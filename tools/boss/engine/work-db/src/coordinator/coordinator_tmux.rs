@@ -612,7 +612,7 @@ mod tests {
 
     #[test]
     fn ensure_handoff_authorization_mints_when_missing_and_is_spawn_token_scoped() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent("boss-coordinator", "token-a", "opus", None)
             .unwrap();
         let original = db.coordinator_handoff_authorization().unwrap().unwrap();
@@ -648,7 +648,7 @@ mod tests {
 
     #[test]
     fn coordinator_intent_is_atomic_and_confirmation_is_token_bound() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent("boss-coordinator", "token-a", "opus", Some("2.1.0"))
             .unwrap();
         let mut record = db.coordinator_tmux_record().unwrap().unwrap();
@@ -684,7 +684,7 @@ mod tests {
 
     #[test]
     fn absent_claude_version_round_trips_as_none_not_empty_string() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent("boss-coordinator", "token-a", "opus", None)
             .unwrap();
         assert_eq!(
@@ -696,7 +696,7 @@ mod tests {
 
     #[test]
     fn pane_observations_are_token_bound_and_round_trip() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent("boss-coordinator", "token-a", "opus", None)
             .unwrap();
 
@@ -723,7 +723,7 @@ mod tests {
 
     #[test]
     fn experiment_arms_round_trip_and_absent_or_empty_read_as_none() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent("boss-coordinator", "token-a", "opus", None)
             .unwrap();
         assert_eq!(
@@ -805,7 +805,7 @@ mod tests {
 
     #[test]
     fn chat_backend_and_generation_id_round_trip_and_absent_backend_defaults_to_terminal() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent_with_backend(
             "boss-coordinator",
             "token-chat",
@@ -840,7 +840,7 @@ mod tests {
 
     #[test]
     fn pending_intent_preserves_predecessor_identity_and_start_reason() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent_with_backend(
             "boss-coordinator",
             "token-a",
@@ -893,7 +893,7 @@ mod tests {
 
     #[test]
     fn effort_metadata_round_trips_and_default_or_absent_reads_as_none() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent_with_backend_and_effort(
             "boss-coordinator",
             "token-high",

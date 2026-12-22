@@ -1219,7 +1219,7 @@ impl crate::host_adapter::HostAdapter for ScratchDestination {
 #[tokio::test]
 async fn fresh_pointer_floor_is_the_positioned_commit_when_trunk_advances_afterwards() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Fresh work");
@@ -1271,7 +1271,7 @@ async fn fresh_pointer_floor_is_the_positioned_commit_when_trunk_advances_afterw
 #[tokio::test]
 async fn failed_positioned_commit_capture_retries_without_creating_a_pointer() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Fresh work");

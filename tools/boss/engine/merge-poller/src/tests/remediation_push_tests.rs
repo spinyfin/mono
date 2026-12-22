@@ -19,7 +19,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let product_id = create_test_product(&db).id;
         let work_item_id = create_test_chore_manual(&db, product_id.clone(), "Remediation push").id;
         db.connect()

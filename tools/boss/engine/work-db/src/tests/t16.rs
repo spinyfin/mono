@@ -176,7 +176,7 @@ pub(super) fn pr(n: u32) -> String {
 /// predicate is excluded.
 #[test]
 fn list_chores_blocked_on_merge_conflict_filters_and_orders() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "mc-list");
 
     // Two genuine rows, planted out of `updated_at` order so the ASC
@@ -234,7 +234,7 @@ fn list_chores_blocked_on_merge_conflict_filters_and_orders() {
 /// empty-PR rows.
 #[test]
 fn list_chores_blocked_on_ci_failure_includes_exhausted_excludes_others() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "ci-list");
 
     let ci_failure = create_test_chore(&db, product_id.clone(), "ci-failure").id;
@@ -283,7 +283,7 @@ fn list_chores_blocked_on_ci_failure_includes_exhausted_excludes_others() {
 /// predicate are excluded.
 #[test]
 fn list_chores_stranded_blocked_remediation_filters() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "stranded-list");
 
     // A: stranded, owned by a conflict-resolution revision → included.
@@ -345,7 +345,7 @@ fn list_chores_stranded_blocked_remediation_filters() {
 /// reason parent, or a non-pending attempt are excluded.
 #[test]
 fn list_stranded_ci_remediation_attempts_filters() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "stranded-ci");
 
     // A: genuinely stranded → included.
@@ -419,7 +419,7 @@ fn list_stranded_ci_remediation_attempts_filters() {
 /// still stranded. Pins the exact `status IN (…)` set the guard uses.
 #[test]
 fn list_stranded_ci_remediation_attempts_ignores_terminal_execution() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "stranded-ci-terminal");
 
     let chore = create_test_chore(&db, product_id.clone(), "terminal-exec").id;
@@ -447,7 +447,7 @@ fn list_stranded_ci_remediation_attempts_ignores_terminal_execution() {
 /// matching `pr_url`) makes a repeat call and a wrong-PR call return `None`.
 #[test]
 fn recanonicalize_blocked_merge_conflict_some_then_none() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "recanon-mc");
     let url = pr(1);
 
@@ -476,7 +476,7 @@ fn recanonicalize_blocked_merge_conflict_some_then_none() {
 /// whose `pr_url` does not match the argument is left untouched (`None`).
 #[test]
 fn recanonicalize_blocked_merge_conflict_pr_mismatch_is_none() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "recanon-mc-mismatch");
 
     let chore = create_test_chore(&db, product_id.clone(), "stranded").id;
@@ -498,7 +498,7 @@ fn recanonicalize_blocked_merge_conflict_pr_mismatch_is_none() {
 /// and a repeat call misses the guard (`None`).
 #[test]
 fn recanonicalize_blocked_ci_failure_some_then_none() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "recanon-ci");
     let url = pr(1);
 
@@ -524,7 +524,7 @@ fn recanonicalize_blocked_ci_failure_some_then_none() {
 /// task, a terminal task status, a soft-delete, or an unknown id are not live.
 #[test]
 fn is_conflict_revision_running_or_queued_reflects_execution_liveness() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "revision-exec-live");
     let parent = make_chore_root(&db, &product_id, "parent");
     let live = |id: &str| db.is_conflict_revision_running_or_queued(id).unwrap();
@@ -591,7 +591,7 @@ fn is_conflict_revision_running_or_queued_reflects_execution_liveness() {
 /// (not blocked, NULL reason, soft-deleted, unknown) is `None`.
 #[test]
 fn task_blocked_reason_some_and_none() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "blocked-reason");
     let url = pr(1);
 
@@ -638,7 +638,7 @@ fn seed_blocked_merge_conflict_with_attempt(
     pr_number: i64,
     base_sha: &str,
 ) -> (WorkDb, String, ConflictResolution) {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_with_repo(&db, label, Some("git@example.invalid:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), format!("Chore {label}"));
     db.update_work_item(
@@ -876,7 +876,7 @@ fn signal_cleared_at(db: &WorkDb, work_item_id: &str, reason: &str) -> Option<St
 /// `effective_ci_budget` prefers the per-PR override over the product default.
 #[test]
 fn effective_ci_budget_prefers_per_pr_override() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "budget-override");
     set_product_ci_budget(&db, &product_id, Some(5));
     let chore = create_test_chore(&db, product_id.clone(), "override").id;
@@ -891,7 +891,7 @@ fn effective_ci_budget_prefers_per_pr_override() {
 /// With no per-PR override the product default applies.
 #[test]
 fn effective_ci_budget_falls_back_to_product_default() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "budget-product");
     set_product_ci_budget(&db, &product_id, Some(6));
     let chore = create_test_chore(&db, product_id.clone(), "no-override").id;
@@ -901,7 +901,7 @@ fn effective_ci_budget_falls_back_to_product_default() {
 /// Neither row carries a value → the documented COALESCE default of 3.
 #[test]
 fn effective_ci_budget_defaults_to_three_when_neither_set() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "budget-default");
     // `make_revision_product` leaves `products.ci_attempt_budget` NULL, and
     // a fresh chore carries no per-PR override.
@@ -917,7 +917,7 @@ fn effective_ci_budget_defaults_to_three_when_neither_set() {
 /// and the product-default fallback paths.
 #[test]
 fn effective_ci_budget_clamps_to_zero_and_ten() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "budget-clamp");
 
     // A per-PR override above the hard cap clamps to 10.
@@ -951,7 +951,7 @@ fn effective_ci_budget_clamps_to_zero_and_ten() {
 /// An unknown task falls through to the documented default of 3.
 #[test]
 fn effective_ci_budget_returns_three_for_unknown_task() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     assert_eq!(
         db.effective_ci_budget("chr_does_not_exist").unwrap(),
         3,
@@ -964,7 +964,7 @@ fn effective_ci_budget_returns_three_for_unknown_task() {
 /// and rows belonging to other work items are excluded.
 #[test]
 fn active_blocked_signals_filters_cleared_and_orders() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "active-signals");
     let chore = create_test_chore(&db, product_id.clone(), "signals").id;
     let other = create_test_chore(&db, product_id.clone(), "other").id;
@@ -999,7 +999,7 @@ fn active_blocked_signals_filters_cleared_and_orders() {
 /// raw per-PR override is echoed unclamped.
 #[test]
 fn ci_budget_snapshot_reports_all_fields_and_clamps_effective() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "snapshot-fields");
     set_product_ci_budget(&db, &product_id, Some(4));
     let chore = create_test_chore(&db, product_id.clone(), "snap").id;
@@ -1027,7 +1027,7 @@ fn ci_budget_snapshot_reports_all_fields_and_clamps_effective() {
 /// is actually `blocked`; a stale reason on a non-blocked row is suppressed.
 #[test]
 fn ci_budget_snapshot_blocked_reason_only_when_blocked() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "snapshot-reason");
     let chore = create_test_chore(&db, product_id.clone(), "reason").id;
 
@@ -1053,7 +1053,7 @@ fn ci_budget_snapshot_blocked_reason_only_when_blocked() {
 /// The snapshot is `None` for an unknown id and for a soft-deleted task.
 #[test]
 fn ci_budget_snapshot_none_for_missing_and_deleted() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "snapshot-missing");
     assert!(db.ci_budget_snapshot("chr_does_not_exist").unwrap().is_none());
 
@@ -1069,7 +1069,7 @@ fn ci_budget_snapshot_none_for_missing_and_deleted() {
 /// `merge_conflict` signal when the parent is `blocked: merge_conflict`.
 #[test]
 fn rearm_blocked_merge_conflict_signal_true_and_arms() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "rearm-mc");
     let chore = create_test_chore(&db, product_id.clone(), "mc").id;
     // Blocked on merge_conflict with NO signal row (the stale-clear shape).
@@ -1091,7 +1091,7 @@ fn rearm_blocked_merge_conflict_signal_true_and_arms() {
 /// NULL) rather than duplicated — recovering from a premature clear.
 #[test]
 fn rearm_blocked_merge_conflict_signal_rearms_a_cleared_row() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "rearm-mc-cleared");
     let chore = create_test_chore(&db, product_id.clone(), "mc").id;
     set_blocking_state(&db, &chore, "blocked", Some("merge_conflict"), Some(&pr(1)), "100");
@@ -1113,7 +1113,7 @@ fn rearm_blocked_merge_conflict_signal_rearms_a_cleared_row() {
 /// is not blocked, or is blocked on a different reason.
 #[test]
 fn rearm_blocked_merge_conflict_signal_false_on_wrong_state() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "rearm-mc-false");
 
     // Not blocked (in_review) → false.
@@ -1134,7 +1134,7 @@ fn rearm_blocked_merge_conflict_signal_false_on_wrong_state() {
 /// parent's exact CI blocked reason.
 #[test]
 fn rearm_blocked_ci_failure_signal_true_for_failure_and_exhausted() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "rearm-ci");
 
     let failing = create_test_chore(&db, product_id.clone(), "failing").id;
@@ -1163,7 +1163,7 @@ fn rearm_blocked_ci_failure_signal_true_for_failure_and_exhausted() {
 /// blocked, or is blocked on a non-CI reason.
 #[test]
 fn rearm_blocked_ci_failure_signal_false_on_wrong_state() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "rearm-ci-false");
 
     // Not blocked (in_review) → false.
@@ -1206,7 +1206,7 @@ const RETARGET_ATTEMPT_ID: &str = "cir_retarget_seed";
 /// armed. Mirrors the arrangement `ci_watch` produces in production. Returns
 /// the db and the chore id.
 fn seed_blocked_ci(label: &str, pr_url: &str, exhausted: bool) -> (WorkDb, String) {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_with_repo(&db, label, Some("git@example.invalid:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), format!("Chore {label}"));
     db.update_work_item(
@@ -1444,7 +1444,7 @@ fn retarget_noop_on_soft_deleted_row() {
 /// duplicating it.
 #[test]
 fn record_merge_conflict_in_flight_arms_signal_without_blocking() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "record-mc-inflight");
     let pr_url = pr(1);
     let chore = make_in_review_chore(&db, &product_id, &pr_url);
@@ -1510,7 +1510,7 @@ fn record_merge_conflict_in_flight_arms_signal_without_blocking() {
 /// nor `ci_failure`).
 #[test]
 fn mark_ci_failure_exhausted_from_in_review_then_idempotent() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "exhausted-in-review");
     let pr_url = pr(1);
     let chore = make_in_review_chore(&db, &product_id, &pr_url);
@@ -1542,7 +1542,7 @@ fn mark_ci_failure_exhausted_from_in_review_then_idempotent() {
 /// alongside the still-active `ci_failure` one (the multi-signal projection).
 #[test]
 fn mark_ci_failure_exhausted_from_ci_failure_arms_alongside() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "exhausted-from-ci");
     let pr_url = pr(1);
     let chore = make_in_review_chore(&db, &product_id, &pr_url);
@@ -1576,7 +1576,7 @@ fn mark_ci_failure_exhausted_from_ci_failure_arms_alongside() {
 /// exhaust. `Ok(None)` and the parent (plus its empty signal set) is untouched.
 #[test]
 fn mark_ci_failure_exhausted_noop_on_pr_url_mismatch() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "exhausted-pr-miss");
     let pr_url = pr(1);
     let chore = make_in_review_chore(&db, &product_id, &pr_url);

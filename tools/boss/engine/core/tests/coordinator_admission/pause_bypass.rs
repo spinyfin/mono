@@ -28,7 +28,8 @@ fn force_input(work_item_id: impl Into<String>, observed_pause_since_epoch_s: Op
 #[tokio::test]
 async fn force_start_dispatches_past_operator_pause_and_records_override_event() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(100, 0, 0, 0))
         .unwrap();
@@ -100,7 +101,8 @@ async fn force_start_dispatches_past_operator_pause_and_records_override_event()
 #[tokio::test]
 async fn automatic_dispatch_reallocates_a_driver_disabled_while_queued() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(100, 0, 0, 0))
         .unwrap();
@@ -139,7 +141,8 @@ async fn automatic_dispatch_reallocates_a_driver_disabled_while_queued() {
 #[tokio::test]
 async fn force_start_refused_by_breaker_pause_leaves_no_residue() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     // `autostart(false)` (create_test_chore_manual) so no ready execution
     // exists yet — the forced request itself must be what creates it.
@@ -189,7 +192,8 @@ async fn force_start_refused_by_interactive_cap_leaves_no_residue() {
     use boss_engine_runtime::coordinator::MAX_CONCURRENT_INTERACTIVE_WORKERS;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Capped");
 
@@ -242,7 +246,8 @@ async fn force_start_refused_by_interactive_cap_leaves_no_residue() {
 #[tokio::test]
 async fn force_start_refused_by_unmet_dependency_no_residue() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let prereq = create_test_chore_manual(&db, product.id.clone(), "Prereq");
     let dependent = create_test_chore_manual(&db, product.id.clone(), "Dependent");
@@ -284,7 +289,8 @@ async fn force_start_refused_by_unmet_dependency_no_residue() {
 #[tokio::test]
 async fn force_start_stale_pause_generation_is_refused() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Held by pause");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -331,7 +337,8 @@ async fn force_start_stale_pause_generation_is_refused() {
 #[tokio::test]
 async fn force_start_proceeds_ordinarily_when_pause_already_lifted() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Never paused");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -379,7 +386,8 @@ async fn force_start_preserves_automation_pool_routing() {
     use boss_engine_runtime::work::CreateAutomationInput;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let automation = db
         .create_automation(CreateAutomationInput {
@@ -448,7 +456,8 @@ async fn force_start_preserves_automation_pool_routing() {
 #[tokio::test]
 async fn force_start_bypasses_autostart_and_churn_guard_informationally() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     // autostart = false, still `todo` — never auto-dispatched.
     let chore = create_test_chore_manual(&db, product.id.clone(), "Autostart disabled");
@@ -501,7 +510,8 @@ async fn force_start_bypasses_autostart_and_churn_guard_informationally() {
 #[tokio::test]
 async fn evaluate_dispatch_admission_exempts_pr_review_from_operator_pause() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (_, chore_id) = make_pr_review_fixture(&db, None);
     let execution = db
         .create_execution(
@@ -562,7 +572,8 @@ async fn evaluate_dispatch_admission_exempts_pr_review_from_operator_pause() {
 #[tokio::test]
 async fn evaluate_dispatch_admission_reports_pause_snapshot() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Plain chore");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -603,7 +614,8 @@ async fn evaluate_dispatch_admission_reports_pause_snapshot() {
 #[tokio::test]
 async fn critical_force_start_creates_execution_under_pause_and_full_cap() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Critical");
     db.update_work_item_as_actor(
@@ -662,7 +674,8 @@ async fn critical_force_start_creates_execution_under_pause_and_full_cap() {
 #[tokio::test]
 async fn automatic_dispatch_fails_visibly_when_no_funded_driver_is_eligible() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(100, 0, 0, 0))
         .unwrap();
@@ -784,7 +797,8 @@ async fn automatic_dispatch_fails_visibly_when_no_funded_driver_is_eligible() {
 #[tokio::test]
 async fn operator_force_launch_is_recorded_on_the_execution() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Force launched");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -814,7 +828,8 @@ async fn operator_force_launch_is_recorded_on_the_execution() {
 #[tokio::test]
 async fn drain_records_force_launch_when_admitting_operator_forced_work() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Answered work");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -846,7 +861,9 @@ async fn drain_records_force_launch_when_admitting_operator_forced_work() {
 async fn forced_and_board_dispatch_fail_visibly_when_no_funded_driver_is_eligible() {
     for board in [false, true] {
         let dir = tempdir().unwrap();
-        let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+        let db = Arc::new(
+            boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap(),
+        );
         let product = create_test_product(&db);
         db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(100, 0, 0, 0))
             .unwrap();

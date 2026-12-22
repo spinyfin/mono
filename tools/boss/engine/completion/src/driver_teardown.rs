@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn memory_db_uses_reclamation_default_without_writing_cwd() {
-        let db = crate::work::WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let cwd_state = std::path::Path::new("feature-flags-state.toml");
         let existed = cwd_state.exists();
         assert!(kiro_workspace_reclamation_enabled(&db));

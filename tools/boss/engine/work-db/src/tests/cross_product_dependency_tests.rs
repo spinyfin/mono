@@ -30,7 +30,7 @@ fn chore(db: &WorkDb, id: &str) -> Task {
 
 #[test]
 fn a_prerequisite_in_another_product_holds_the_dependent_until_it_is_done() {
-    let db = WorkDb::open(temp_db_path("cross-product-hold")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cross-product-hold")).unwrap();
     let (dependent, prerequisite) = two_products(&db);
     blocks(&db, &dependent, &prerequisite).unwrap();
 
@@ -90,7 +90,7 @@ fn blocked_summary(db: &WorkDb, task: &Task) -> boss_protocol::StatusReasonSumma
 
 #[test]
 fn a_blocked_blocker_in_another_product_is_walked_to_its_root() {
-    let db = WorkDb::open(temp_db_path("cross-product-walk")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cross-product-walk")).unwrap();
     let (dependent, prerequisite) = two_products(&db);
     let root = create_test_chore(&db, prerequisite.product_id.clone(), "root");
     blocks(&db, &prerequisite, &root).unwrap();
@@ -112,7 +112,7 @@ fn a_blocked_blocker_in_another_product_is_walked_to_its_root() {
 
 #[test]
 fn only_the_foreign_end_of_a_chain_is_slug_qualified() {
-    let db = WorkDb::open(temp_db_path("cross-product-foreign-root")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cross-product-foreign-root")).unwrap();
     let (dependent, root) = two_products(&db);
     let local = create_test_chore(&db, dependent.product_id.clone(), "local");
     blocks(&db, &local, &root).unwrap();
@@ -128,7 +128,7 @@ fn only_the_foreign_end_of_a_chain_is_slug_qualified() {
 
 #[test]
 fn a_cycle_that_spans_two_products_is_refused() {
-    let db = WorkDb::open(temp_db_path("cross-product-cycle")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cross-product-cycle")).unwrap();
     let (dependent, prerequisite) = two_products(&db);
     let middle = create_test_chore(&db, dependent.product_id.clone(), "middle");
     blocks(&db, &dependent, &prerequisite).unwrap();
@@ -143,7 +143,7 @@ fn a_cycle_that_spans_two_products_is_refused() {
 
 #[test]
 fn the_flag_gates_new_cross_product_edges_only() {
-    let db = WorkDb::open(temp_db_path("cross-product-flag")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cross-product-flag")).unwrap();
     let (dependent, prerequisite) = two_products(&db);
 
     db.set_cross_product_dependencies_enabled(false).unwrap();

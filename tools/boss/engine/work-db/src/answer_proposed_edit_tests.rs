@@ -384,7 +384,7 @@ fn proposal_survives_reopen_and_concurrent_approvals_create_one_revision() {
     let (_, series) = seed_published_guide(&db, 9);
     let (comment, entry) = answered(&db, &series);
     drop(db);
-    let db = Arc::new(WorkDb::open(dir.path().join("state.db")).unwrap());
+    let db = Arc::new(crate::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap());
     assert_eq!(stored(&db, &comment).state, ProposedEditState::Proposed);
     let barrier = Arc::new(std::sync::Barrier::new(2));
     let threads: Vec<_> = (0..2)

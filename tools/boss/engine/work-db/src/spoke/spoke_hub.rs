@@ -1475,7 +1475,7 @@ mod tests {
     use super::*;
 
     fn db() -> WorkDb {
-        WorkDb::open(PathBuf::from(":memory:")).expect("open in-memory work db")
+        crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).expect("open in-memory work db")
     }
 
     /// A db whose test hosts route through the spoke; a host with no transport

@@ -441,7 +441,7 @@ fn reconcile_durable_waits_across_restart_handles_overdue_and_terminal_waits_ide
     drop(db);
 
     // Simulated restart at t = 1_100: overdue_live expired at 1_060; unexpired_live is still active.
-    let reopened = WorkDb::open(path).unwrap();
+    let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
     let first = reopened.reconcile_durable_waits(1_100).unwrap();
     assert_eq!(
         first,

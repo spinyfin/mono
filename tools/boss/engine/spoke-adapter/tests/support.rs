@@ -739,7 +739,7 @@ impl Fixture {
     /// challenge that goes unanswered.
     pub async fn with_hub_contracts(config: SpokeAdapterConfig, contracts: Contracts) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(WorkDb::open(dir.path().join("work.db")).unwrap());
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("work.db")).unwrap());
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign];

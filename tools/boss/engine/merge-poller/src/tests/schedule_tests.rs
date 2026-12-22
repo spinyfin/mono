@@ -141,7 +141,7 @@ fn activation_kick_after_quiesce_window_triggers_pass() {
 async fn pr_reconcile_requests_arm_reconciles_once_and_parks_after_close() {
     use boss_event_bus::{Event, EventBus, EventKind, TopicFilter};
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/example/repo/pull/1";
     make_chore_in_review(&db, "keyed request", pr);
     let probe = StubProbe::new();
@@ -352,7 +352,7 @@ fn sweep_flag_mirror_reads_back_the_latest_value() {
 async fn requested_reconcile_still_probes_while_sweep_is_off() {
     use boss_event_bus::Event;
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/example/repo/pull/7";
     make_chore_in_review(&db, "requested while sweep off", pr);
     let probe = StubProbe::new();

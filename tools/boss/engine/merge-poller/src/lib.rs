@@ -554,7 +554,7 @@ mod coordinator_exhausted_grant_tests {
 
     #[tokio::test]
     async fn coordinator_extra_attempt_cap_preserves_popover_grant_ci_fix_attempt() {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let product = create_test_product(&db).id;
         let chore = create_test_chore_manual(&db, product.clone(), "Popover Try again after coordinator extra").id;
         let pr_url = "https://github.com/spinyfin/mono/pull/4401";
@@ -779,7 +779,7 @@ mod coordinator_judgement_routing_tests {
 
     /// An `in_review` chore on [`PR`] with `used` of its CI-fix budget spent.
     fn seed(used: usize) -> (WorkDb, PendingMergeCheck) {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let product_id = create_test_product(&db).id;
         let work_item_id = create_test_chore_manual(&db, product_id.clone(), "Coordinator routing").id;
         db.connect()

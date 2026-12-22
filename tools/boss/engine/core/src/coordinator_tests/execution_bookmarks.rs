@@ -10,7 +10,7 @@ async fn fresh_dispatch_preserves_and_reports_work_without_legacy_bookmark_failu
     use boss_engine_recovery::execution_bookmark::{create_from, preserved_name};
     for has_work in [false, true] {
         let dir = tempdir().unwrap();
-        let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id, "Preserve workspace work");
         let execution = request_manual_execution(&db, chore.id);
@@ -118,7 +118,7 @@ async fn fresh_dispatch_preserves_and_reports_work_without_legacy_bookmark_failu
 #[tokio::test]
 async fn bookmark_creation_failure_is_recorded_before_a_worker_can_start() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Bookmark failure");
@@ -182,7 +182,7 @@ struct BoundPrFixture {
 async fn bound_pr_fixture(revision: bool) -> BoundPrFixture {
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path.clone()).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap());
     seed_local_claude_driver(&db);
     let (_, chore_id) = make_pr_review_fixture(&db, Some("https://github.com/foo/bar/pull/99"));
     let (item, kind) = if revision {
@@ -336,7 +336,7 @@ async fn wait_for_stage(
 #[tokio::test]
 async fn bookmark_creation_failure_reaches_the_dispatch_event_stream() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Bookmark failure");
@@ -398,7 +398,7 @@ async fn bookmark_creation_failure_reaches_the_dispatch_event_stream() {
 #[tokio::test]
 async fn retried_pre_start_failure_is_recorded_with_its_backoff() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Bookmark failure");
@@ -433,7 +433,7 @@ async fn retried_pre_start_failure_is_recorded_with_its_backoff() {
 async fn bookkeeping_failure_is_terminal_and_recovery_does_not_record_it_twice() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path.clone()).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Bookkeeping failure");
@@ -514,7 +514,7 @@ async fn sweep_reports_real_unpushed_revisions_independent_of_original_workspace
         for has_work in [false, true] {
             let dir = tempdir().unwrap();
             let path = dir.path().join("boss.db");
-            let db = Arc::new(WorkDb::open(path.clone()).unwrap());
+            let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap());
             let product = create_test_product(&db);
             let chore = create_test_chore(&db, product.id, "Recover revision");
             let prior = db
@@ -609,7 +609,7 @@ async fn sweep_reports_real_unpushed_revisions_independent_of_original_workspace
 async fn an_execution_without_a_preserved_tip_is_not_reported_or_failed_by_the_sweep() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path.clone()).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "Never preserved");
     let prior = request_manual_execution(&db, chore.id);
@@ -662,7 +662,7 @@ mod preserved_cleanup_sweep {
 
     fn fixture() -> Fixture {
         let dir = tempdir().unwrap();
-        let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
         let repo = JjRepo::new(dir.path());
         super::super::recovery::configure_recovery_origin(&repo.repo);
         JjRepo::run(&repo.repo, &["git", "fetch", "--remote", "origin", "--branch", "main"]);

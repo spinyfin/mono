@@ -972,7 +972,7 @@ pub fn report_pr_created(db: &WorkDb, execution_id: &str, pr_url: &str) {
 pub fn fixture(workspace_path: &Path) -> (TempDir, Arc<WorkDb>, String, String, String) {
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Detect worker stop");
     let execution = create_ready_chore_execution(&db, chore.id.clone());
@@ -1027,7 +1027,7 @@ async fn completion_without_teardown_proof_retains_workspace() {
 pub fn answer_agent_fixture(workspace_path: &Path) -> (TempDir, Arc<WorkDb>, String, String, String) {
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = db
         .create_product(
             CreateProductInput::builder()
@@ -1099,7 +1099,7 @@ pub fn automation_triage_fixture_dispatched_as(
 ) -> (TempDir, Arc<WorkDb>, String, String) {
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product(&db);
     let automation = db
         .create_automation(boss_protocol::CreateAutomationInput {
@@ -1148,7 +1148,7 @@ pub fn automation_triage_fixture_dispatched_as(
 pub fn ci_remediation_fixture(workspace_path: &Path) -> (TempDir, Arc<WorkDb>, String, String, String, String) {
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Fix CI");
     let pr_url = "https://github.com/spinyfin/mono/pull/88";
@@ -1248,7 +1248,7 @@ pub fn seed_workspace_occupant(
 pub fn fixture_running(workspace_path: &Path) -> (TempDir, Arc<WorkDb>, String, String, String) {
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Running execution");
     let execution = create_ready_chore_execution(&db, chore.id.clone());
@@ -1387,7 +1387,7 @@ pub fn revision_fixture_no_execution_pr_url(
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product_named(&db, "Boss-revision-chain-root-test");
     let parent = create_test_chore_manual(&db, product.id.clone(), "Parent chore");
     {
@@ -1441,7 +1441,7 @@ pub fn revision_fixture_no_execution_pr_url(
 pub fn abandoned_execution_fixture() -> (TempDir, Arc<WorkDb>, String, String, String) {
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss-late.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Late PR chore");
     let execution = db
@@ -1487,7 +1487,7 @@ pub fn revision_fixture(
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product_named(&db, "Boss-revision-test");
     // Parent chore: in_review with a bound pr_url.
     let parent = create_test_chore_manual(&db, product.id.clone(), "Parent chore");
@@ -1568,7 +1568,7 @@ pub fn pure_rebase_revision_fixture(
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product_named(&db, "Boss-pure-rebase-test");
     let parent_pr_url = format!("https://github.com/spinyfin/mono/pull/{pr_number}");
     let parent = create_test_chore_manual(&db, product.id.clone(), "Parent chore");
@@ -1779,7 +1779,7 @@ pub fn conflict_revision_fixture(
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product_named(&db, "Boss-conflict-rev-test");
     // Parent chore: blocked:merge_conflict with a bound pr_url.
     let parent = create_test_chore_manual(&db, product.id.clone(), "Parent chore");
@@ -1887,7 +1887,7 @@ pub fn ci_revision_fixture_with_kind(
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product_named(&db, "Boss-ci-rev-test");
     let parent = create_test_chore_manual(&db, product.id.clone(), "Fix failing CI: Pull Request Description");
     db.update_work_item(
@@ -2080,7 +2080,7 @@ pub fn pr_review_exec_fixture_with_jsonl(
     const PR_URL: &str = "https://github.com/spinyfin/mono/pull/88";
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
 
     let product = create_test_product(&db);
 
@@ -2631,7 +2631,7 @@ pub fn set_pr_url(db: &WorkDb, work_item_id: &str, pr_url: &str) {
 }
 
 pub fn memory_db() -> (WorkDb, String) {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = create_test_product(&db);
     (db, product.id)
 }
@@ -2684,7 +2684,7 @@ async fn merged_design_pr_skips_design_doc_question_reconcile() {
 
     let workspace = tempdir().unwrap();
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let project = db
         .create_project(

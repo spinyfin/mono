@@ -36,7 +36,7 @@ struct Fix {
 /// A chore in review on [`PR`] with a standing merge request approved at
 /// [`APPROVED`].
 fn fixture() -> Fixture {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = crate::test_support::create_test_product_named(&db, "Repair evidence");
     let task = crate::test_support::create_test_chore_manual(&db, product.id.clone(), "Ship it");
     db.update_work_item(

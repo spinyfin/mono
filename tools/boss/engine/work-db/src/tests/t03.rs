@@ -6,7 +6,7 @@ use super::*;
 #[test]
 fn rescan_orders_candidates_by_updated_at_ascending() {
     let (_dir, path) = disk_db_path("rescan-fifo");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let mut chore_ids = Vec::new();
     for index in 0..3 {
@@ -50,7 +50,7 @@ fn rescan_orders_candidates_by_updated_at_ascending() {
 #[test]
 fn rescan_skips_gated_active_chore_silently() {
     let (_dir, path) = disk_db_path("rescan-gated");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let prereq = create_test_chore(&db, product.id.clone(), "Prereq");
     let dependent = create_test_chore(&db, product.id.clone(), "Dependent");
@@ -89,7 +89,7 @@ fn rescan_skips_gated_active_chore_silently() {
 #[test]
 fn records_failed_execution_start_attempt() {
     let path = temp_db_path("fail-run");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
 
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -114,7 +114,7 @@ fn records_failed_execution_start_attempt() {
 #[test]
 fn finishes_active_run_into_waiting_human_with_attention() {
     let path = temp_db_path("finish-run-waiting");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
 
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -170,7 +170,7 @@ fn finishes_active_run_into_waiting_human_with_attention() {
 #[test]
 fn finishes_active_run_as_failed_and_clears_workspace_when_requested() {
     let path = temp_db_path("finish-run-failed");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
 
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -215,7 +215,7 @@ fn finishes_active_run_as_failed_and_clears_workspace_when_requested() {
 #[test]
 fn finish_execution_run_records_worker_failure_basis_and_parks_the_task() {
     let path = temp_db_path("finish-run-dialog-basis");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     let execution = create_ready_chore_execution(&db, chore.id.clone());
@@ -367,7 +367,7 @@ fn worker_failure_parking_is_shared_across_callers_and_task_states() {
     for caller in callers {
         for status in ["todo", "active"] {
             let path = temp_db_path(&format!("park-{status}-{caller:?}"));
-            let db = WorkDb::open(path.clone()).unwrap();
+            let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
             let product = create_test_product(&db);
             let chore = create_test_chore(&db, product.id.clone(), format!("Park {status}"));
             db.connect()
@@ -390,7 +390,7 @@ fn worker_failure_parking_is_shared_across_callers_and_task_states() {
         }
 
         let path = temp_db_path(&format!("park-blocked-{caller:?}"));
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let product = create_test_product(&db);
         let chore = create_test_chore(&db, product.id.clone(), "Already blocked");
         let (execution, run) = start_ready_run(&db, &chore.id);
@@ -427,7 +427,7 @@ fn worker_failure_parking_is_shared_across_callers_and_task_states() {
 #[test]
 fn completes_pane_parked_execution_even_when_its_only_run_is_already_closed() {
     let path = temp_db_path("complete-pane-parked-closed-run");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
 
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -480,7 +480,7 @@ fn completes_pane_parked_execution_even_when_its_only_run_is_already_closed() {
 #[test]
 fn complete_pane_parked_execution_is_idempotent() {
     let path = temp_db_path("complete-pane-parked-idempotent");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
 
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -523,7 +523,7 @@ fn complete_pane_parked_execution_is_idempotent() {
 #[test]
 fn dependency_add_list_and_remove_round_trip() {
     let path = temp_db_path("deps-crud");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let a = create_test_chore(&db, product.id.clone(), "A");
     let b = create_test_chore(&db, product.id.clone(), "B");
@@ -616,7 +616,7 @@ fn dependency_add_list_and_remove_round_trip() {
 /// the periodic safety-net sweep.
 #[test]
 fn archiving_revision_prerequisite_cascades_to_waiting_dependent() {
-    let db = WorkDb::open(temp_db_path("archived-prereq-cascade")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("archived-prereq-cascade")).unwrap();
     let product_id = make_revision_product(&db, "archived-prereq-cascade");
     let root_id = make_chore_root(&db, &product_id, "archived-prereq-cascade");
     let prereq_id = insert_revision_row(&db, &product_id, &root_id);
@@ -673,7 +673,7 @@ fn archiving_revision_prerequisite_cascades_to_waiting_dependent() {
 #[test]
 fn dependency_add_accepts_cross_product_edges() {
     let path = temp_db_path("deps-cross-product");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let p1 = create_test_product_with_repo(&db, "Alpha", Some("git@github.com:spinyfin/alpha.git"));
     let p2 = create_test_product_with_repo(&db, "Beta", Some("git@github.com:spinyfin/beta.git"));
     let a = create_test_chore(&db, p1.id, "Alpha task");
@@ -700,7 +700,7 @@ fn dependency_add_accepts_cross_product_edges() {
 #[test]
 fn deleting_a_task_drops_its_dependency_edges() {
     let path = temp_db_path("deps-delete-cascade");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let a = create_test_chore(&db, product.id.clone(), "A");
     let b = create_test_chore(&db, product.id.clone(), "B");
@@ -732,7 +732,7 @@ fn deleting_a_task_drops_its_dependency_edges() {
 #[test]
 fn auto_block_and_unblock_follow_edge_lifecycle() {
     let path = temp_db_path("deps-auto-block");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let a = create_test_chore(&db, product.id.clone(), "A");
     let b = create_test_chore(&db, product.id.clone(), "B");
@@ -773,7 +773,7 @@ fn auto_block_and_unblock_follow_edge_lifecycle() {
 #[test]
 fn dependent_auto_unblocks_when_prereq_marked_done() {
     let path = temp_db_path("deps-cascade-done");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let a = create_test_chore(&db, product.id.clone(), "A");
     let b = create_test_chore(&db, product.id.clone(), "B");
@@ -808,7 +808,7 @@ fn dependent_auto_unblocks_when_prereq_marked_done() {
 #[test]
 fn auto_unblock_creates_ready_execution() {
     let path = temp_db_path("auto-unblock-creates-ready-exec");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let prereq = create_test_chore(&db, product.id.clone(), "prereq");
     let dep = create_test_chore(&db, product.id.clone(), "dependent");
@@ -855,7 +855,7 @@ fn auto_unblock_creates_ready_execution() {
 #[test]
 fn dependent_stays_blocked_until_all_multi_prereqs_done() {
     let path = temp_db_path("deps-cascade-multi-prereq");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let dependent = create_test_chore(&db, product.id.clone(), "A");
     let prereq_b = create_test_chore(&db, product.id.clone(), "B");
@@ -931,7 +931,7 @@ fn dependent_stays_blocked_until_all_multi_prereqs_done() {
 #[test]
 fn prereq_regression_does_not_re_block_dependents() {
     let path = temp_db_path("deps-cascade-regression");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let dependent = create_test_chore(&db, product.id.clone(), "A");
     let prereq = create_test_chore(&db, product.id.clone(), "B");
@@ -1000,7 +1000,7 @@ fn prereq_regression_does_not_re_block_dependents() {
 #[test]
 fn project_dependent_auto_unblocks_to_planned_not_todo() {
     let path = temp_db_path("deps-cascade-project-unblock");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let dependent = db
         .create_project(CreateProjectInput {
@@ -1092,7 +1092,7 @@ fn project_dependent_auto_unblocks_to_planned_not_todo() {
 #[test]
 fn cyclic_edges_do_not_loop_the_cascade() {
     let path = temp_db_path("deps-cascade-cycle");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let a = create_test_chore(&db, product.id.clone(), "A");
     let b = create_test_chore(&db, product.id.clone(), "B");
@@ -1143,7 +1143,7 @@ fn cyclic_edges_do_not_loop_the_cascade() {
 #[test]
 fn mark_chore_pr_merged_clears_stale_merge_queue_state() {
     let path = temp_db_path("merge-clears-queue-state");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let chore = create_test_chore(&db, product.id.clone(), "A");
     db.connect()
@@ -1203,7 +1203,7 @@ fn mark_chore_pr_merged_clears_stale_merge_queue_state() {
 /// `done`.
 #[test]
 fn revision_unblocks_when_prereq_reaches_in_review() {
-    let db = WorkDb::open(temp_db_path("revision-unblock-in-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-unblock-in-review")).unwrap();
     let product_id = create_test_product(&db).id;
 
     // Parent chore — will transition to in_review.
@@ -1322,7 +1322,7 @@ fn revision_unblocks_when_prereq_reaches_in_review() {
 #[test]
 fn manual_block_is_not_auto_unblocked() {
     let path = temp_db_path("deps-manual-block");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let a = create_test_chore(&db, product.id.clone(), "A");
     // Human moves A to `blocked` (no edges yet).
@@ -1377,7 +1377,7 @@ fn manual_block_is_not_auto_unblocked() {
 #[test]
 fn refuses_manual_move_off_blocked_while_gated() {
     let path = temp_db_path("deps-refuse-move");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let a = create_test_chore(&db, product.id.clone(), "A");
     let b = create_test_chore(&db, product.id.clone(), "B");
@@ -1408,7 +1408,7 @@ fn refuses_manual_move_off_blocked_while_gated() {
 #[test]
 fn allows_manual_archive_off_blocked_while_gated() {
     let path = temp_db_path("deps-allow-archive-move");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let a = create_test_chore(&db, product.id.clone(), "A");
     let b = create_test_chore(&db, product.id.clone(), "B");
@@ -1438,7 +1438,7 @@ fn allows_manual_archive_off_blocked_while_gated() {
 #[test]
 fn dispatcher_holds_gated_dependents_in_waiting_dependency() {
     let path = temp_db_path("deps-dispatcher");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let a = create_test_chore(&db, product.id.clone(), "A");
     let b = create_test_chore(&db, product.id.clone(), "B");
@@ -1477,7 +1477,7 @@ fn dispatcher_holds_gated_dependents_in_waiting_dependency() {
 #[test]
 fn request_execution_refuses_gated_work_item() {
     let path = temp_db_path("deps-req-gated");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let a = create_test_chore(&db, product.id.clone(), "A");
     let b = create_test_chore(&db, product.id.clone(), "B");
@@ -1507,7 +1507,7 @@ fn request_execution_refuses_gated_work_item() {
 #[test]
 fn request_execution_clears_stale_dependency_block_when_prereqs_done() {
     let path = temp_db_path("deps-clear-stale-block");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let prereq = create_test_chore(&db, product.id.clone(), "prereq");
     let dependent = create_test_chore(&db, product.id.clone(), "dependent");
@@ -1603,7 +1603,7 @@ fn request_execution_clears_stale_dependency_block_when_prereqs_done() {
 #[test]
 fn create_via_round_trip_per_source() {
     let path = temp_db_path("created-via");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:test/repo.git"));
 
     let cli_chore = db
@@ -1648,7 +1648,7 @@ fn create_via_round_trip_per_source() {
 #[test]
 fn fresh_init_includes_project_design_doc_columns() {
     let path = temp_db_path("design-doc-fresh");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let conn = db.connect().unwrap();
     assert!(table_has_column(&conn, "projects", "design_doc_repo_remote_url").unwrap());
     assert!(table_has_column(&conn, "projects", "design_doc_branch").unwrap());
@@ -1661,7 +1661,7 @@ fn fresh_init_includes_project_design_doc_columns() {
 #[test]
 fn fresh_init_includes_tasks_repo_remote_url() {
     let path = temp_db_path("tasks-repo-fresh");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let conn = db.connect().unwrap();
 
     assert!(table_has_column(&conn, "tasks", "repo_remote_url").unwrap());
@@ -1694,7 +1694,7 @@ fn fresh_init_includes_tasks_repo_remote_url() {
 #[test]
 fn redispatch_preserves_investigation_execution_kind() {
     let path = temp_db_path("investigation-redispatch-kind");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = db
         .create_product(
             CreateProductInput::builder()
@@ -1779,7 +1779,7 @@ fn redispatch_preserves_investigation_execution_kind() {
 #[test]
 fn investigation_open_pr_exposes_derived_doc_link_in_work_tree() {
     let path = temp_db_path("investigation-doc-link-standard");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let investigation = db
         .create_investigation(
@@ -1872,7 +1872,7 @@ fn investigation_open_pr_exposes_derived_doc_link_in_work_tree() {
 #[test]
 fn redispatched_investigation_open_pr_exposes_derived_doc_link() {
     let path = temp_db_path("investigation-doc-link-redispatch");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let investigation = db
         .create_investigation(
@@ -1954,7 +1954,7 @@ fn redispatched_investigation_open_pr_exposes_derived_doc_link() {
 #[test]
 fn cold_path_pr_detection_covers_investigations() {
     let path = temp_db_path("investigation-doc-link-coldpath");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let investigation = db
         .create_investigation(
@@ -2018,7 +2018,7 @@ fn cold_path_pr_detection_covers_investigations() {
 /// pointer directly and assert the delivery + JSON wire shape.
 #[test]
 fn investigation_with_doc_pointer_exposes_resolved_doc_link_in_work_tree() {
-    let db = WorkDb::open(temp_db_path("investigation-doc-link-resolved")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("investigation-doc-link-resolved")).unwrap();
     let (product, investigation) = seed_investigation_for_doc(&db);
 
     // Simulate the detector's post-scan write (PR head branch while open).
@@ -2094,7 +2094,7 @@ fn investigation_with_doc_pointer_exposes_resolved_doc_link_in_work_tree() {
 #[test]
 fn create_time_depends_on_gates_dispatch_atomically() {
     let path = temp_db_path("create-depends-on");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     // Prerequisite — left in `todo` (unsatisfied).
     let prereq = create_test_chore_manual(&db, product.id.clone(), "Prereq: version-pin mechanism");
@@ -2174,7 +2174,7 @@ fn create_time_depends_on_gates_dispatch_atomically() {
 #[test]
 fn blocking_a_running_dependent_cancels_its_execution() {
     let path = temp_db_path("block-running-dependent");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let prereq = create_test_chore_manual(&db, product.id.clone(), "Prereq");
     let dependent = create_test_chore(&db, product.id.clone(), "Already running dependent");
@@ -2255,7 +2255,7 @@ fn blocking_a_running_dependent_cancels_its_execution() {
 #[tokio::test]
 async fn blocking_a_running_dependent_publishes_execution_terminal() {
     let path = temp_db_path("block-running-dependent-publishes-terminal");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let prereq = create_test_chore_manual(&db, product.id.clone(), "Prereq");
     let dependent = create_test_chore(&db, product.id.clone(), "Already running dependent");
@@ -2304,7 +2304,7 @@ async fn blocking_a_running_dependent_publishes_execution_terminal() {
 #[test]
 fn status_check_constraint_rejects_out_of_enum_values_on_both_tables() {
     let path = temp_db_path("status-check-constraint");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@github.com:test/repo.git"));
     let project = db
         .create_project(CreateProjectInput {
@@ -2343,7 +2343,7 @@ fn status_check_constraint_rejects_out_of_enum_values_on_both_tables() {
 #[test]
 fn resumed_bound_pr_detection_requires_own_applied_proposal_and_active_task() {
     let (_dir, path) = disk_db_path("bound-pr-sweep");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id, "Recorded PR");
     let ready = db

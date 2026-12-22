@@ -426,7 +426,7 @@ mod tests {
     use crate::test_support::*;
 
     fn open() -> WorkDb {
-        WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap()
+        crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap()
     }
 
     fn product_and_project(db: &WorkDb) -> (String, String) {

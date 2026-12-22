@@ -155,7 +155,7 @@ fn bootstrap_last_integer_version_never_replays_legacy_migrations() {
 fn unknown_id_refuses_engine_startup_before_applying_pending_migrations() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("future.db");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let conn = db.connect().unwrap();
     conn.execute_batch(
         "INSERT INTO schema_migrations VALUES ('20990101_0000_future', 'future');
@@ -166,7 +166,7 @@ fn unknown_id_refuses_engine_startup_before_applying_pending_migrations() {
     let before = applied(&conn).unwrap();
     drop(conn);
     drop(db);
-    let error = WorkDb::open(path.clone())
+    let error = crate::test_support::open_with_cached_schema(path.clone())
         .err()
         .expect("unknown migration must reject startup");
     let message = format!("{error:#}");
@@ -338,7 +338,7 @@ fn execution_guardrails_migration_upgrades_older_database_without_backfilling_ev
     }
     drop(db);
 
-    let upgraded = WorkDb::open(path.clone()).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let since_first = upgraded
         .execution_guardrails_since()
         .unwrap()
@@ -373,7 +373,7 @@ fn execution_guardrails_migration_upgrades_older_database_without_backfilling_ev
     drop(upgraded);
 
     // Re-opening must preserve the original coverage-start timestamp and apply nothing again.
-    let reopened = WorkDb::open(path).unwrap();
+    let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
     assert_eq!(reopened.execution_guardrails_since().unwrap(), Some(since_first));
     drop(dir);
 }
@@ -400,7 +400,7 @@ fn host_timing_migration_upgrades_older_database_without_backfilling() {
     }
     drop(db);
 
-    let upgraded = WorkDb::open(path.clone()).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let since_first = upgraded
         .host_timing_since()
         .unwrap()
@@ -436,7 +436,7 @@ fn host_timing_migration_upgrades_older_database_without_backfilling() {
     }
     drop(upgraded);
 
-    let reopened = WorkDb::open(path).unwrap();
+    let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
     assert_eq!(reopened.host_timing_since().unwrap(), Some(since_first));
     drop(dir);
 }
@@ -500,7 +500,7 @@ fn run_turn_timing_migration_upgrades_older_database_without_backfilling() {
     }
     drop(db);
 
-    let upgraded = WorkDb::open(path.clone()).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let since_first = upgraded
         .turn_timing_since()
         .unwrap()
@@ -529,7 +529,7 @@ fn run_turn_timing_migration_upgrades_older_database_without_backfilling() {
     }
     drop(upgraded);
 
-    let reopened = WorkDb::open(path).unwrap();
+    let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
     assert_eq!(reopened.turn_timing_since().unwrap(), Some(since_first));
     drop(dir);
 }
@@ -558,7 +558,7 @@ fn coordinator_history_migration_creates_tables_indexes_and_fts_on_upgrade() {
     }
     drop(db);
 
-    let upgraded = WorkDb::open(path.clone()).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     {
         let conn = upgraded.connect().unwrap();
         for table in [

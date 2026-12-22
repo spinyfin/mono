@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn followup_moves_preserve_provenance_and_project_views() {
     let path = temp_db_path("followup-project-moves");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let mut projects = Vec::new();
     for name in ["First", "Second"] {
@@ -112,7 +112,7 @@ fn followup_moves_preserve_provenance_and_project_views() {
 #[test]
 fn followups_in_a_project_get_distinct_ordinals_and_reorder() {
     let path = temp_db_path("followup-project-ordinals");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let project = db
         .create_project(CreateProjectInput {

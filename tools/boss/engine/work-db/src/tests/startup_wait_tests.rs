@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn failed_and_uncertain_leases_clear_startup_phases_even_after_the_deadline() {
-    let db = WorkDb::open(temp_db_path("startup-wait-retry")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("startup-wait-retry")).unwrap();
     let product = create_test_product(&db);
     for failure in [false, true] {
         let task = create_test_chore(
@@ -49,7 +49,7 @@ fn failed_and_uncertain_leases_clear_startup_phases_even_after_the_deadline() {
 
 #[test]
 fn review_followup_is_queued_before_it_becomes_visible_and_start_consumes_autostart() {
-    let db = WorkDb::open(temp_db_path("followup-startup-wait")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("followup-startup-wait")).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, &product.id, "Merged origin");
     db.update_work_item(
@@ -141,7 +141,7 @@ fn review_followup_is_queued_before_it_becomes_visible_and_start_consumes_autost
 #[test]
 fn unexplained_wait_is_logged_on_read_without_waiting_for_a_heartbeat() {
     let logs = crate::test_support::log_capture::install();
-    let db = WorkDb::open(temp_db_path("unexplained-startup-log")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("unexplained-startup-log")).unwrap();
     let product = create_test_product(&db);
     let task = create_test_chore(&db, &product.id, "Unexplained wait");
     let execution = db
@@ -187,7 +187,7 @@ fn anomaly_records(logs: &crate::test_support::log_capture::SharedBuffer, needle
 #[test]
 fn unexplained_wait_is_logged_once_per_distinct_anomaly() {
     let logs = crate::test_support::log_capture::install();
-    let db = WorkDb::open(temp_db_path("unexplained-log-dedup")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("unexplained-log-dedup")).unwrap();
     let product = create_test_product(&db);
     let task = create_test_chore(&db, &product.id, "Persistent unexplained wait");
     let execution = db
@@ -211,7 +211,7 @@ fn unexplained_wait_is_logged_once_per_distinct_anomaly() {
 #[test]
 fn unexplained_wait_age_follows_the_execution_transition_not_the_task_status() {
     let logs = crate::test_support::log_capture::install();
-    let db = WorkDb::open(temp_db_path("unexplained-log-exec-age")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("unexplained-log-exec-age")).unwrap();
     let product = create_test_product(&db);
     let task = create_test_chore(&db, &product.id, "Execution transition age");
     let execution = db
@@ -272,7 +272,7 @@ fn unexplained_wait_age_follows_the_execution_transition_not_the_task_status() {
 #[test]
 fn unexplained_wait_log_uses_the_given_execution_never_the_newest_row() {
     let logs = crate::test_support::log_capture::install();
-    let db = WorkDb::open(temp_db_path("unexplained-log-selection")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("unexplained-log-selection")).unwrap();
     let product = create_test_product(&db);
     let task = create_test_chore(&db, &product.id, "Shadowed execution");
     let selected = db
@@ -330,7 +330,7 @@ fn unexplained_wait_log_uses_the_given_execution_never_the_newest_row() {
 #[test]
 fn heartbeat_and_card_log_the_same_non_abandoned_execution() {
     let logs = crate::test_support::log_capture::install();
-    let db = WorkDb::open(temp_db_path("unexplained-log-abandoned")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("unexplained-log-abandoned")).unwrap();
     let product = create_test_product(&db);
     let task = create_test_chore(&db, &product.id, "Abandoned duplicate");
     let mut ids = Vec::new();
@@ -402,7 +402,7 @@ fn persistent_anomaly_is_reported_again_after_the_ttl_despite_reads_in_between()
 
 #[test]
 fn stale_startup_phase_on_a_ready_row_is_not_rendered_as_a_hold() {
-    let db = WorkDb::open(temp_db_path("stale-startup-phase")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stale-startup-phase")).unwrap();
     let product = create_test_product(&db);
     let task = create_test_chore(&db, &product.id, "Stale phase");
     db.reconcile_product_executions(&product.id).unwrap();

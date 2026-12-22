@@ -13,7 +13,7 @@ fn stamp_outcome(db: &WorkDb, id: &str, outcome: Option<&str>) {
 #[test]
 fn abandonment_preserves_only_a_durable_blocked_declaration() {
     for outcome in [None, Some("delivered"), Some("no_changes_needed"), Some("blocked")] {
-        let db = WorkDb::open(temp_db_path("blocked-preservation")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path("blocked-preservation")).unwrap();
         let (_, task, id) = make_waiting_human_chore(&db, "park");
         let workspace = db.get_execution(&id).unwrap().cube_workspace_id;
         stamp_outcome(&db, &id, outcome);
@@ -39,7 +39,7 @@ fn abandonment_preserves_only_a_durable_blocked_declaration() {
 
 #[test]
 fn active_reconcile_preserves_park_until_explicit_resume_carries_workspace() {
-    let db = WorkDb::open(temp_db_path("blocked-active-reconcile")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("blocked-active-reconcile")).unwrap();
     let (_, task, id) = make_waiting_human_chore(&db, "park");
     stamp_outcome(&db, &id, Some("blocked"));
     db.record_worker_failure(&id, "decision needed").unwrap();
@@ -58,7 +58,7 @@ fn active_reconcile_preserves_park_until_explicit_resume_carries_workspace() {
 
 #[test]
 fn revision_reconcile_preserves_park_until_explicit_resume_prefers_its_own_workspace() {
-    let db = WorkDb::open(temp_db_path("blocked-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("blocked-revision")).unwrap();
     let product = make_revision_product(&db, "blocked-revision");
     let pr = "https://github.com/spinyfin/mono/pull/2823";
     let parent = make_in_review_chore(&db, &product, pr);
@@ -92,7 +92,7 @@ fn revision_reconcile_preserves_park_until_explicit_resume_prefers_its_own_works
 
 #[test]
 fn recovery_does_not_search_past_a_newer_failed_attempt_or_override_explicit_pin() {
-    let db = WorkDb::open(temp_db_path("blocked-latest-only")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("blocked-latest-only")).unwrap();
     let (_, task, id) = make_waiting_human_chore(&db, "park");
     stamp_outcome(&db, &id, Some("blocked"));
     db.record_worker_failure(&id, "decision needed").unwrap();
@@ -124,7 +124,7 @@ fn recovery_does_not_search_past_a_newer_failed_attempt_or_override_explicit_pin
 /// of the same item still inherits.
 #[test]
 fn read_only_reviews_never_inherit_a_recovery_predecessor() {
-    let db = WorkDb::open(temp_db_path("read-only-review-predecessor")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("read-only-review-predecessor")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "reviewed PR");
     for (kind, inherits) in [

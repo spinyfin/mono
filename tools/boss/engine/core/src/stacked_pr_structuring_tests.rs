@@ -305,7 +305,7 @@ async fn offered(publisher: &RecordingPublisher) -> Vec<(i64, i64, Vec<String>)>
 #[tokio::test]
 async fn predicted_pair_emits_one_offer_with_counters() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let product = create_test_product_with_repo(&db, "StackPair", Some(REPO));
     let c1 = in_review_pr(&db, &product.id, "a", 10);
     let c2 = in_review_pr(&db, &product.id, "b", 20);
@@ -344,7 +344,7 @@ async fn predicted_pair_emits_one_offer_with_counters() {
 #[tokio::test]
 async fn lockfile_only_overlap_is_not_offered() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let product = create_test_product_with_repo(&db, "StackLock", Some(REPO));
     let c1 = in_review_pr(&db, &product.id, "a", 10);
     let c2 = in_review_pr(&db, &product.id, "b", 20);
@@ -368,7 +368,7 @@ async fn lockfile_only_overlap_is_not_offered() {
 async fn opted_out_product_never_fetches_or_offers() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "StackOptOut", Some(REPO));
     let c1 = in_review_pr(&db, &product.id, "a", 10);
     let c2 = in_review_pr(&db, &product.id, "b", 20);
@@ -394,7 +394,7 @@ async fn opted_out_product_never_fetches_or_offers() {
 #[tokio::test]
 async fn a_fetch_error_skips_that_candidate_without_pairing() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let product = create_test_product_with_repo(&db, "StackErr", Some(REPO));
     let c1 = in_review_pr(&db, &product.id, "a", 10);
     let c2 = in_review_pr(&db, &product.id, "b", 20);
@@ -417,7 +417,7 @@ async fn a_fetch_error_skips_that_candidate_without_pairing() {
 #[tokio::test]
 async fn second_pass_in_quick_succession_is_throttled() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let product = create_test_product_with_repo(&db, "StackThrottle", Some(REPO));
     let c1 = in_review_pr(&db, &product.id, "a", 10);
     let c2 = in_review_pr(&db, &product.id, "b", 20);

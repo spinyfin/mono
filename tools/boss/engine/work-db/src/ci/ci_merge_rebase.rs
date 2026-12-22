@@ -274,7 +274,7 @@ mod tests {
 
     #[test]
     fn record_get_and_stop_ci_merge_rebase_is_one_shot_and_marks_disarm() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id, "Rebase CI");
         db.update_work_item(
@@ -335,7 +335,7 @@ mod tests {
 
     #[test]
     fn stop_ci_merge_rebase_marks_active_trunk_intent_withdraw_instead_of_cancelling() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id, "Rebase CI trunk");
         db.update_work_item(
@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn reconcile_stale_ci_merge_rebase_progress_clears_leftover_rebasing_detail() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id.clone(), "Stale rebase progress");
         db.update_work_item(
@@ -436,7 +436,7 @@ mod tests {
 
     #[test]
     fn ci_merge_rebase_clean_halt_transitions_to_deletion_signoff_atomically() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id.clone(), "Clean halt atomic");
         db.update_work_item(
@@ -522,7 +522,7 @@ mod tests {
 
     #[test]
     fn signed_off_halt_then_ci_red_again_survives_restart_without_reblocking() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id.clone(), "Signed off then CI red");
         db.update_work_item(
@@ -577,7 +577,7 @@ mod tests {
 
     #[test]
     fn older_halt_followed_by_newer_attempt_survives_restart_without_reblocking() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id.clone(), "Older halt newer attempt");
         db.update_work_item(
@@ -648,7 +648,7 @@ mod tests {
 
     #[test]
     fn ci_merge_rebase_rung0_halt_reclassifies_and_transitions_atomically() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id.clone(), "Rung-0 halt atomic");
         db.update_work_item(

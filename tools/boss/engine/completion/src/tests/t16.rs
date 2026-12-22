@@ -38,7 +38,7 @@ fn task_row(db: &WorkDb, id: &str) -> boss_protocol::Task {
 /// incident.
 fn followup_fixture(workspace_path: &Path) -> (TempDir, Arc<WorkDb>, String, String, String) {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let followup = db
         .create_chore(

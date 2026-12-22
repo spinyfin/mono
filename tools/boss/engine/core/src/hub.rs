@@ -394,7 +394,7 @@ mod tests {
             .tls_cert(cert)
             .tls_key(key)
             .build();
-        let db = WorkDb::open(root.path().join("state.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(root.path().join("state.db")).unwrap();
         let error = bind_hub_listener_sync(&config, db)
             .err()
             .expect("invalid key rejected at bind");
@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn bind_hub_listener_is_inert_when_unconfigured() {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
         let bound = bind_hub_listener_sync(&HubConfig::default(), db).unwrap();
         assert!(bound.is_none());
     }
@@ -596,7 +596,7 @@ mod tests {
         let key_path = root.path().join("hub.key");
         let pki = ServerPki::new();
         let server_ca = pki.write_identity(&cert_path, &key_path);
-        let db = WorkDb::open(root.path().join("state.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(root.path().join("state.db")).unwrap();
         let config = HubConfig {
             listen: Some("127.0.0.1:0".into()),
             credentials_dir: Some(credentials_dir.clone()),

@@ -164,7 +164,7 @@ mod tests {
     fn ci_merge_rebase_counters_are_withheld_until_reclassified_as_conflict() {
         use crate::test_support::{create_test_chore_manual, create_test_product};
 
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id.clone(), "Telemetry");
         db.update_work_item(

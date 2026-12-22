@@ -45,7 +45,7 @@ fn recovery_coordinator(db: Arc<WorkDb>) -> Arc<ExecutionCoordinator> {
 #[tokio::test]
 async fn merge_cancel_workspace_preference_is_ignored_without_dirty_reuse() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Continue review followup");
     let execution = db
@@ -97,7 +97,7 @@ async fn merge_cancel_workspace_preference_is_ignored_without_dirty_reuse() {
 #[tokio::test]
 async fn revision_resume_uses_fresh_scratch_without_workspace_pinning() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Resume revision");
     let execution = db
@@ -179,7 +179,7 @@ async fn recovery_uses_bookmark_without_replaying_a_legacy_patch() {
     use boss_engine_test_git::jj::JjRepo;
     let dir = tempdir().unwrap();
     let repo = JjRepo::new(dir.path());
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (dead_id, resume) = seed_resume_pair(&db);
     record_recovery_work(&db, &dead_id, &repo.worker).await;
     std::fs::write(repo.worker.join("hello.txt"), "recovered work\n").unwrap();
@@ -240,7 +240,7 @@ async fn recovery_uses_shared_store_when_cube_recovered_nothing() {
     use boss_engine_test_git::jj::JjRepo;
     let dir = tempdir().unwrap();
     let repo = JjRepo::new(dir.path());
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (dead_id, resume) = seed_resume_pair(&db);
     record_recovery_work(&db, &dead_id, &repo.worker).await;
     std::fs::write(repo.worker.join("hello.txt"), "recovered work\n").unwrap();
@@ -288,7 +288,7 @@ async fn an_unrecorded_baseline_commit_is_not_an_integrity_failure() {
     for recorded_commit in [true, false] {
         let dir = tempdir().unwrap();
         let repo = JjRepo::new(dir.path());
-        let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
         let (dead_id, resume) = seed_resume_pair(&db);
         record_recovery_work(&db, &dead_id, &repo.worker).await;
         std::fs::write(repo.worker.join("hello.txt"), "recovered work\n").unwrap();
@@ -346,7 +346,7 @@ async fn bookkeeping_only_work_is_not_reported_as_a_recovery() {
     use boss_engine_test_git::jj::JjRepo;
     let dir = tempdir().unwrap();
     let repo = JjRepo::new(dir.path());
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (dead_id, resume) = seed_resume_pair(&db);
     record_recovery_work(&db, &dead_id, &repo.worker).await;
     std::fs::create_dir(repo.worker.join(".boss")).unwrap();
@@ -371,7 +371,7 @@ async fn bookkeeping_only_work_is_not_reported_as_a_recovery() {
 #[tokio::test]
 async fn recovery_is_a_no_op_for_a_non_resume_dispatch() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (dead_id, _) = seed_resume_pair(&db);
     let patch = dir.path().join(format!("{dead_id}.patch"));
     std::fs::write(&patch, "unrelated evidence").unwrap();
@@ -398,7 +398,7 @@ async fn recovery_is_a_no_op_for_a_non_resume_dispatch() {
 #[tokio::test]
 async fn resume_does_not_reclaim_stale_lease_for_recovery() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Resume me");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -472,7 +472,7 @@ async fn resume_does_not_reclaim_stale_lease_for_recovery() {
 #[tokio::test]
 async fn hard_prefer_resume_does_not_reclaim_unowned_lease() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Resume me");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -524,7 +524,7 @@ async fn hard_prefer_resume_does_not_reclaim_unowned_lease() {
 #[tokio::test]
 async fn lease_falls_back_when_no_prefer_and_first_workspace_refused() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -634,7 +634,7 @@ async fn lease_falls_back_when_no_prefer_and_first_workspace_refused() {
 #[tokio::test]
 async fn lease_fallback_failure_transitions_execution_to_failed() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -691,7 +691,7 @@ async fn lease_fallback_failure_transitions_execution_to_failed() {
 #[tokio::test]
 async fn change_creation_failure_releases_workspace_before_any_recovery_bookmark() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -745,7 +745,7 @@ async fn change_creation_failure_releases_workspace_before_any_recovery_bookmark
 #[tokio::test]
 async fn cancelled_during_spawn_releases_lease_and_skips_completion() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Sort struct definitions");
     db.reconcile_product_executions(&product.id).unwrap();

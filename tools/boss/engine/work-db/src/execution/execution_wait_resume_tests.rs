@@ -58,7 +58,7 @@ fn uncertain_writes_and_observed_resumption_survive_reopening() {
     );
     let path = db.path().to_path_buf();
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     assert!(!db.queue_wait_resume(&wait, "duplicate", 1100).unwrap());
     assert_eq!(db.wait_resume_record(&wait).unwrap().unwrap().state, "writing");
     assert!(db.record_expired_wait_resumed(&run, 1101).unwrap());
@@ -93,7 +93,7 @@ fn migration_upgrades_existing_waits_without_inventing_delivery_evidence() {
         .unwrap();
     let path = db.path().to_path_buf();
     drop(db);
-    let upgraded = WorkDb::open(path).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
     assert!(upgraded.wait_resume_record(&wait).unwrap().is_none());
     assert_eq!(upgraded.latest_declared_wait(&run).unwrap().unwrap().expires_at, 1060);
     assert!(upgraded.queue_wait_resume(&wait, "recovered", 1060).unwrap());

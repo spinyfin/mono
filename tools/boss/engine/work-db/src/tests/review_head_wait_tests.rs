@@ -6,7 +6,7 @@ use boss_engine_storage_values::dispatch_wait::*;
 use boss_protocol::{DispatchFocus, DispatchFocusTargetKind};
 
 fn db() -> WorkDb {
-    WorkDb::open(temp_db_path("review-head-wait")).unwrap()
+    crate::test_support::open_with_cached_schema(temp_db_path("review-head-wait")).unwrap()
 }
 
 fn in_review_item(db: &WorkDb, product_id: &str, name: &str) -> Task {

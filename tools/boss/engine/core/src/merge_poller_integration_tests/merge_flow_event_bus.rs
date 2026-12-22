@@ -90,7 +90,11 @@ impl EventBusMergeFixture {
         let number = NEXT_PR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pr = format!("https://github.com/eventbus/merge/pull/{number}");
         let bus = Arc::new(EventBus::new());
-        let db = Arc::new(WorkDb::open(":memory:".into()).unwrap().with_event_bus(bus.clone()));
+        let db = Arc::new(
+            boss_work_db::test_support::open_with_cached_schema(":memory:".into())
+                .unwrap()
+                .with_event_bus(bus.clone()),
+        );
         let (product_id, id) = make_chore_in_review(&db, "Event-driven merge flow", &pr);
         let _ = product_id;
         db.record_merge_intent(&id, &pr, Some(REJECTED)).unwrap();

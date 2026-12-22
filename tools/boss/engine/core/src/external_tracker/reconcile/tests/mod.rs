@@ -254,7 +254,7 @@ impl ExternalTracker for SpyTracker {
 // ── Helpers ───────────────────────────────────────────────────────────────
 
 fn in_memory_db() -> WorkDb {
-    WorkDb::open(PathBuf::from(":memory:")).expect("open in-memory WorkDb")
+    boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).expect("open in-memory WorkDb")
 }
 
 fn spy_registry(tracker: Arc<SpyTracker>) -> TrackerRegistry {

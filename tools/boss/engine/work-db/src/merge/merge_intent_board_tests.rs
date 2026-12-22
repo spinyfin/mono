@@ -148,7 +148,7 @@ fn pushed_conflict_fix_keeps_merging_with_current_checks_and_review_gate() {
 #[test]
 fn running_repairs_fold_only_while_the_parent_intent_is_active() {
     for source in ["merge-conflict:repair", "ci-fix:repair", "pr_review:repair"] {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let product = crate::test_support::create_test_product_named(&db, "Merge intent");
         let task = crate::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge repaired changes");
         db.update_work_item(
@@ -214,7 +214,7 @@ fn terminal_items_never_inherit_merging_from_an_intent() {
 
 #[test]
 fn merge_request_without_repairs_keeps_current_gate_and_queue_state() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = crate::test_support::create_test_product_named(&db, "Merge request");
     let task = crate::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge approved changes");
     db.update_work_item(
@@ -291,7 +291,7 @@ fn collapsed_merging_counts_no_card_the_board_presents_as_in_review() {
 
 #[test]
 fn halted_repairs_keep_their_own_card_under_an_active_intent() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = crate::test_support::create_test_product_named(&db, "Halted repair");
     let task = crate::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge repaired changes");
     db.update_work_item(

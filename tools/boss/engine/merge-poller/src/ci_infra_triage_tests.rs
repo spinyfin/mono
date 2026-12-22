@@ -146,7 +146,7 @@ fn install_mock(state: MockBuildkiteState) -> Arc<Mutex<MockBuildkiteState>> {
 
 fn open_temp_db() -> (tempfile::TempDir, WorkDb) {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     (dir, db)
 }
 

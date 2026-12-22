@@ -495,7 +495,7 @@ mod tests {
     #[tokio::test]
     async fn interactive_and_background_coordinator_slices_persist_effort_value_and_source() {
         let dir = tempfile::TempDir::new().unwrap();
-        let db = boss_work_db::WorkDb::open(dir.path().join("state.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
         let claude_config = dir.path().join("claude-config");
         let working_dir = dir.path().join("boss-session");
         let bg_working_dir = dir.path().join("bg-coordinator");

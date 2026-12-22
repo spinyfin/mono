@@ -6,7 +6,7 @@ use super::*;
 
 /// Build a product with one project and one task; return their ids.
 fn fixture() -> (WorkDb, String, String, String) {
-    let db = WorkDb::open(temp_db_path("attentions")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attentions")).unwrap();
     let product = create_test_product(&db);
     let project = db
         .create_project(
@@ -2948,7 +2948,7 @@ fn answer_actor_upgrade_preserves_legacy_answers_and_non_owner_authority() {
         )
         .unwrap();
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     assert_eq!(db.attention_submission_actor(&group.id).unwrap(), "human");
     assert_eq!(
         db.list_attentions_for_group(&group.id).unwrap()[0].answer.as_deref(),

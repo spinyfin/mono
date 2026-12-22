@@ -997,7 +997,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn db() -> WorkDb {
-        WorkDb::open(PathBuf::from(":memory:")).expect("open in-memory work db")
+        crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).expect("open in-memory work db")
     }
 
     fn receive(db: &WorkDb, host: &str, count: u64) -> SpokeJournalAdmission {
@@ -1192,12 +1192,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("work.db");
         {
-            let db = WorkDb::open(path.clone()).unwrap();
+            let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
             receive(&db, "host-a", 2);
             db.advance_spoke_projection("host-a", "journal", 1, &[effect("decision", "k", b"payload")])
                 .unwrap();
         }
-        let db = WorkDb::open(path).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path).unwrap();
         let position = db.spoke_projection_position("host-a").unwrap().unwrap();
         assert_eq!((position.received, position.applied), (2, 1));
         assert_eq!(db.pending_spoke_effects(10).unwrap()[0].payload, b"payload");
@@ -1410,7 +1410,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("work.db");
         {
-            let db = WorkDb::open(path.clone()).unwrap();
+            let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
             receive(&db, "host-a", 1);
             db.set_spoke_projection_halt("host-a", "record 1 is received but not stored")
                 .unwrap();
@@ -1421,7 +1421,7 @@ mod tests {
             })
             .unwrap();
         }
-        let db = WorkDb::open(path).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path).unwrap();
         let status = db.spoke_projection_status().unwrap();
         assert_eq!(
             status[0].halt_reason.as_deref(),

@@ -19,7 +19,7 @@ use boss_engine_dispatch::coordinator::DispatchPauseOrigin;
 fn open_temp_work_db() -> (tempfile::TempDir, WorkDb) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = WorkDb::open(path).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(path).unwrap();
     (dir, db)
 }
 

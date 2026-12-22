@@ -23,7 +23,7 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let db = WorkDb::open(temp_db_path("progression-candidates")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("progression-candidates")).unwrap();
     let product = create_test_product_named(&db, "Progression").id;
     Fixture { db, product }
 }
@@ -1588,7 +1588,7 @@ fn the_views_classify_a_stuck_state_the_way_the_stuck_report_does() {
 #[test]
 fn the_migrations_are_idempotent_and_repair_a_database_that_lacks_them() {
     let (_dir, path) = disk_db_path("progression-upgrade");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_named(&db, "Upgrade");
     let id = create_test_chore_manual(&db, &product.id, "Stuck").id;
     db.connect()
@@ -1614,7 +1614,7 @@ fn the_migrations_are_idempotent_and_repair_a_database_that_lacks_them() {
         .unwrap();
     drop(db);
     for _ in 0..2 {
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let candidates = db.list_progression_candidates(None).unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].work_item_id, id);
@@ -1629,7 +1629,7 @@ fn the_migrations_are_idempotent_and_repair_a_database_that_lacks_them() {
 #[test]
 fn dropping_the_views_without_rolling_back_the_migration_is_repaired_on_open() {
     let (_dir, path) = disk_db_path("progression-views-refresh");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_named(&db, "Refresh");
     let id = create_test_chore_manual(&db, &product.id, "Stuck").id;
     db.connect()
@@ -1648,7 +1648,7 @@ fn dropping_the_views_without_rolling_back_the_migration_is_repaired_on_open() {
         ))
         .unwrap();
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let candidates = db.list_progression_candidates(None).unwrap();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].work_item_id, id);

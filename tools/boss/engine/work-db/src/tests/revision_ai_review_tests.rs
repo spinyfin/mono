@@ -18,7 +18,7 @@ struct HeldRevision {
 }
 
 fn held_revision(label: &str) -> HeldRevision {
-    let db = WorkDb::open(temp_db_path(label)).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path(label)).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, product.id, "revision root");
     db.connect()

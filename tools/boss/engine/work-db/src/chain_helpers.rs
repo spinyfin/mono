@@ -1011,7 +1011,7 @@ mod tests {
     /// behavior observed only through the returned value.
     #[test]
     fn chain_root_terminates_on_parent_pointer_cycle() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         let product = create_test_product(&db);
         let conn = db.connect().unwrap();
 

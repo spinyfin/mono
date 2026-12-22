@@ -21,7 +21,7 @@ fn journal_count(db: &WorkDb, root: &str) -> i64 {
 
 #[test]
 fn manual_completion_and_closed_unmerged_are_not_merge_evidence() {
-    let db = WorkDb::open(temp_db_path("manual-completion")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("manual-completion")).unwrap();
     let root = fixture(&db);
     db.update_work_item(
         &root,
@@ -39,7 +39,7 @@ fn manual_completion_and_closed_unmerged_are_not_merge_evidence() {
 
 #[test]
 fn terminal_observations_are_durable_idempotent_and_journaled() {
-    let db = WorkDb::open(temp_db_path("terminal-merge")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("terminal-merge")).unwrap();
     for status in ["done", "archived"] {
         let root = fixture(&db);
         db.connect()
@@ -61,7 +61,7 @@ fn terminal_observations_are_durable_idempotent_and_journaled() {
 
 #[test]
 fn human_driven_merge_records_evidence_without_completing_the_task() {
-    let db = WorkDb::open(temp_db_path("human-merge")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("human-merge")).unwrap();
     let root = fixture(&db);
     db.connect()
         .unwrap()
@@ -80,7 +80,7 @@ fn human_driven_merge_records_evidence_without_completing_the_task() {
 
 #[test]
 fn evidence_follows_the_root_and_current_canonical_binding() {
-    let db = WorkDb::open(temp_db_path("binding")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("binding")).unwrap();
     let product = make_revision_product(&db, "binding");
     let root = make_in_review_chore(&db, &product, PR);
     let revision = insert_revision_row(&db, &product, &root);
@@ -123,7 +123,7 @@ fn evidence_follows_the_root_and_current_canonical_binding() {
 
 #[test]
 fn merge_evidence_and_journal_roll_back_with_the_merge_transition() {
-    let db = WorkDb::open(temp_db_path("rollback-merge")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rollback-merge")).unwrap();
     let root = fixture(&db);
     db.connect()
         .unwrap()
@@ -145,7 +145,7 @@ fn merge_evidence_and_journal_roll_back_with_the_merge_transition() {
 
 #[test]
 fn binding_change_and_projection_invalidation_share_the_transaction() {
-    let db = WorkDb::open(temp_db_path("binding-transaction")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("binding-transaction")).unwrap();
     let root = fixture(&db);
     db.mark_chore_pr_merged(&root, PR).unwrap();
     let mut conn = db.connect().unwrap();
@@ -178,7 +178,7 @@ fn binding_change_and_projection_invalidation_share_the_transaction() {
 #[test]
 fn upgrade_installs_empty_evidence_without_guessing_terminal_history() {
     let (dir, path) = disk_db_path("merge-evidence-upgrade");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let root = fixture(&db);
     db.mark_chore_pr_merged(&root, PR).unwrap();
     {
@@ -191,7 +191,7 @@ fn upgrade_installs_empty_evidence_without_guessing_terminal_history() {
         .unwrap();
     }
     drop(db);
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     assert!(db.get_merge_evidence(&root).unwrap().is_none());
     assert_eq!(task_status(&db, &root), "done");
     db.mark_chore_pr_merged(&root, PR).unwrap();
@@ -227,14 +227,14 @@ fn upgrade_installs_empty_evidence_without_guessing_terminal_history() {
     assert_eq!(journal_count(&db, &root), 4);
     let observed = db.get_merge_evidence(&root).unwrap().unwrap();
     drop(db);
-    let reopened = WorkDb::open(path).unwrap();
+    let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
     assert_eq!(reopened.get_merge_evidence(&root).unwrap(), Some(observed));
     drop(dir);
 }
 
 #[tokio::test]
 async fn worker_merge_observation_records_root_even_after_execution_is_terminal() {
-    let db = WorkDb::open(temp_db_path("worker-merge")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("worker-merge")).unwrap();
     let root = fixture(&db);
     let execution = db
         .create_execution(
@@ -267,7 +267,7 @@ async fn worker_merge_observation_records_root_even_after_execution_is_terminal(
 
 #[test]
 fn worker_observing_merge_on_a_revision_records_the_bound_root() {
-    let db = WorkDb::open(temp_db_path("revision-merge")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-merge")).unwrap();
     let product = make_revision_product(&db, "revision merge");
     let root = make_in_review_chore(&db, &product, PR);
     let revision = insert_revision_row(&db, &product, &root);
@@ -292,7 +292,7 @@ fn worker_observing_merge_on_a_revision_records_the_bound_root() {
 
 #[test]
 fn deleted_and_missing_roots_do_not_acquire_evidence() {
-    let db = WorkDb::open(temp_db_path("deleted-merge")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deleted-merge")).unwrap();
     let root = fixture(&db);
     db.connect()
         .unwrap()
@@ -307,7 +307,7 @@ fn deleted_and_missing_roots_do_not_acquire_evidence() {
 
 #[test]
 fn worker_closed_unmerged_completion_does_not_record_a_merge() {
-    let db = WorkDb::open(temp_db_path("closed-worker")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("closed-worker")).unwrap();
     let root = fixture(&db);
     let execution = db
         .create_execution(
@@ -334,7 +334,7 @@ fn worker_closed_unmerged_completion_does_not_record_a_merge() {
 
 #[test]
 fn worker_superseded_pr_completion_records_completed_without_merge_evidence() {
-    let db = WorkDb::open(temp_db_path("superseded-worker")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("superseded-worker")).unwrap();
     let root = fixture(&db);
     let execution = db
         .create_execution(
@@ -357,7 +357,7 @@ fn worker_superseded_pr_completion_records_completed_without_merge_evidence() {
 
 #[test]
 fn stale_worker_merge_cannot_replace_a_new_pr_binding() {
-    let db = WorkDb::open(temp_db_path("stale-worker-merge")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stale-worker-merge")).unwrap();
     let root = fixture(&db);
     let execution = db
         .create_execution(
@@ -387,7 +387,7 @@ fn stale_worker_merge_cannot_replace_a_new_pr_binding() {
 
 #[test]
 fn blank_pr_url_is_unbound_for_a_worker_merge() {
-    let db = WorkDb::open(temp_db_path("blank-worker-merge")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("blank-worker-merge")).unwrap();
     for (label, bound) in [("empty", ""), ("whitespace", "   ")] {
         let root = fixture(&db);
         let execution = db

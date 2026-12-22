@@ -7,7 +7,7 @@ use super::helpers::*;
 #[tokio::test]
 async fn detection_keeps_parent_in_review_when_revision_spawns() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/10";
     let (product, chore) = make_in_review(&db, "C-detect", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -60,7 +60,7 @@ async fn detection_keeps_parent_in_review_when_revision_spawns() {
 #[tokio::test]
 async fn detection_blocks_parent_when_revision_fails() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/10b";
     let (product, chore) = make_in_review(&db, "C-detect-fail", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -114,7 +114,7 @@ async fn detection_blocks_parent_when_revision_fails() {
 #[tokio::test]
 async fn detection_is_idempotent_on_repeated_probes() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/11";
     let (product, chore) = make_in_review(&db, "C-idem", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -181,7 +181,7 @@ async fn detection_emits_started_event_reuses_existing_row_on_same_base_sha() {
     // created the attempt and emitted ConflictResolutionStarted; that's
     // the authoritative event. Only one crz row must exist.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/23";
     let (product, chore) = make_in_review(&db, "C-detect-evt", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -244,7 +244,7 @@ async fn detection_inserts_attempt_and_emits_started_event() {
     // ConflictResolutionStarted in the same call. Parent stays in_review
     // when revision spawns (no pre-wiring needed for on_resolved to fire).
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/24";
     let (product, chore) = make_in_review(&db, "C-detect-noevt", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -281,7 +281,7 @@ async fn detection_inserts_attempt_and_emits_started_event() {
 #[tokio::test]
 async fn detection_defers_when_rebase_attempt_is_active() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/17";
     let (product, chore) = make_in_review(&db, "C-rebase", pr);
     // Simulate auto-rebase having created its side table and a

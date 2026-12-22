@@ -75,7 +75,7 @@ fn make_product(db: &WorkDb, label: &str) -> String {
 /// coordinator-owned spawn columns, and stamps `started_at`.
 #[test]
 fn mark_ci_remediation_running_flips_pending_and_stamps_spawn_columns() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = make_product(&db, "cir-run-happy");
     let chore = create_test_chore(&db, product.clone(), "run-happy").id;
     let attempt = seed_pending_remediation(&db, &product, &chore, "sha-run-1");
@@ -99,7 +99,7 @@ fn mark_ci_remediation_running_flips_pending_and_stamps_spawn_columns() {
 /// re-spawn after engine restart re-stamps the spawn columns without rejecting.
 #[test]
 fn mark_ci_remediation_running_re_stamps_a_running_row() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = make_product(&db, "cir-run-idem");
     let chore = create_test_chore(&db, product.clone(), "run-idem").id;
     let attempt = seed_pending_remediation(&db, &product, &chore, "sha-run-2");
@@ -131,7 +131,7 @@ fn mark_ci_remediation_running_re_stamps_a_running_row() {
 /// `Ok(None)` and the row keeps its terminal state.
 #[test]
 fn mark_ci_remediation_running_no_ops_on_terminal_row() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = make_product(&db, "cir-run-terminal");
     let chore = create_test_chore(&db, product.clone(), "run-terminal").id;
     let attempt = seed_pending_remediation(&db, &product, &chore, "sha-run-3");
@@ -156,7 +156,7 @@ fn mark_ci_remediation_running_no_ops_on_terminal_row() {
 /// stamped `finished_at`.
 #[test]
 fn mark_ci_remediation_abandoned_flips_pending_and_stamps_reason() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = make_product(&db, "cir-abandon-happy");
     let chore = create_test_chore(&db, product.clone(), "abandon-happy").id;
     let attempt = seed_pending_remediation(&db, &product, &chore, "sha-abandon-1");
@@ -179,7 +179,7 @@ fn mark_ci_remediation_abandoned_flips_pending_and_stamps_reason() {
 /// is likewise `Ok(None)`.
 #[test]
 fn mark_ci_remediation_abandoned_no_ops_on_terminal_and_unknown() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = make_product(&db, "cir-abandon-idem");
     let chore = create_test_chore(&db, product.clone(), "abandon-idem").id;
     let attempt = seed_pending_remediation(&db, &product, &chore, "sha-abandon-2");
@@ -207,7 +207,7 @@ fn mark_ci_remediation_abandoned_no_ops_on_terminal_and_unknown() {
 /// to close the revisions those attempts spawned.
 #[test]
 fn abandon_active_for_work_item_retires_all_non_terminal_attempts() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = make_product(&db, "cir-abandon-all");
     let chore = create_test_chore(&db, product.clone(), "abandon-all").id;
 
@@ -244,7 +244,7 @@ fn abandon_active_for_work_item_retires_all_non_terminal_attempts() {
 /// attempt is left untouched.
 #[test]
 fn abandon_active_for_work_item_skips_terminal_and_other_work_items() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = make_product(&db, "cir-abandon-scope");
     let target = create_test_chore(&db, product.clone(), "abandon-target").id;
     let other = create_test_chore(&db, product.clone(), "abandon-other").id;
@@ -284,7 +284,7 @@ fn abandon_active_for_work_item_skips_terminal_and_other_work_items() {
 /// back-to-back-eviction case in `ci_watch::on_ci_resolved`) sweeps it too.
 #[test]
 fn abandon_active_for_work_item_respects_queue_side_gate() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = make_product(&db, "cir-abandon-queue-side");
     let chore = create_test_chore(&db, product.clone(), "abandon-queue-side").id;
 
@@ -330,7 +330,7 @@ fn abandon_active_for_work_item_respects_queue_side_gate() {
 /// of status (the only guard is `id`), and a second call overwrites it.
 #[test]
 fn set_ci_remediation_log_excerpt_stores_and_overwrites() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = make_product(&db, "cir-log");
     let chore = create_test_chore(&db, product.clone(), "log").id;
     let attempt = seed_pending_remediation(&db, &product, &chore, "sha-log-1");
@@ -355,14 +355,14 @@ fn set_ci_remediation_log_excerpt_stores_and_overwrites() {
 /// Guard miss: an unknown attempt id matches no row and returns `Ok(None)`.
 #[test]
 fn set_ci_remediation_log_excerpt_no_ops_on_unknown_id() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let result = db.set_ci_remediation_log_excerpt("cir-nope", "tail").unwrap();
     assert!(result.is_none(), "unknown id returns Ok(None)");
 }
 
 #[test]
 fn failure_detail_retry_cannot_erase_initial_fallback() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = make_product(&db, "cir-detail");
     let chore = create_test_chore(&db, product.clone(), "detail").id;
     let attempt = seed_pending_remediation(&db, &product, &chore, "sha-detail-1");
@@ -389,7 +389,7 @@ fn failure_detail_retry_cannot_erase_initial_fallback() {
 
 #[test]
 fn set_ci_remediation_failure_detail_no_ops_on_unknown_id() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let result = db
         .set_ci_remediation_failure_detail("cir-nope", r#"{"ok":false}"#)
         .unwrap();
@@ -398,7 +398,7 @@ fn set_ci_remediation_failure_detail_no_ops_on_unknown_id() {
 
 #[test]
 fn every_mint_starts_with_an_explicit_detail_fallback() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = make_product(&db, "cir-fallback");
     let chore = create_test_chore(&db, product.clone(), "fallback").id;
     let id = seed_pending_remediation(&db, &product, &chore, "head");
@@ -415,7 +415,7 @@ fn every_mint_starts_with_an_explicit_detail_fallback() {
 /// overwrites it (pure metadata, no state-machine effect).
 #[test]
 fn set_ci_remediation_triage_class_stores_and_overwrites() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = make_product(&db, "cir-triage");
     let chore = create_test_chore(&db, product.clone(), "triage").id;
     let attempt = seed_pending_remediation(&db, &product, &chore, "sha-triage-1");
@@ -438,7 +438,7 @@ fn set_ci_remediation_triage_class_stores_and_overwrites() {
 /// Guard miss: an unknown attempt id returns `Ok(None)`.
 #[test]
 fn set_ci_remediation_triage_class_no_ops_on_unknown_id() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let result = db.set_ci_remediation_triage_class("cir-nope", "tractable").unwrap();
     assert!(result.is_none(), "unknown id returns Ok(None)");
 }
@@ -450,7 +450,7 @@ fn set_ci_remediation_triage_class_no_ops_on_unknown_id() {
 /// active.
 #[test]
 fn clear_ci_flaky_retrigger_signal_clears_an_active_signal() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = make_product(&db, "cir-clear-happy");
     let chore = create_test_chore(&db, product.clone(), "clear-happy").id;
     let attempt = seed_pending_remediation(&db, &product, &chore, "sha-clear-1");
@@ -476,7 +476,7 @@ fn clear_ci_flaky_retrigger_signal_clears_an_active_signal() {
 /// second clear after one already succeeded also returns `0`.
 #[test]
 fn clear_ci_flaky_retrigger_signal_no_ops_when_none_active() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = make_product(&db, "cir-clear-noop");
     let chore = create_test_chore(&db, product.clone(), "clear-noop").id;
 

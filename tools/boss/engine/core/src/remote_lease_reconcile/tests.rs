@@ -611,7 +611,7 @@ async fn pending_input_restart_requires_confirmed_death_and_preserves_new_attemp
     let path = dir.path().join("work.db");
     let execution;
     {
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap();
         let chore = create_chore(&db);
         db.add_host("anaplian", "user@anaplian", 4, &[]).unwrap();
         execution = start_remote_run(&db, &chore, "anaplian", "lease-1", None);
@@ -619,7 +619,7 @@ async fn pending_input_restart_requires_confirmed_death_and_preserves_new_attemp
         db.mark_remote_input_cleanup_pending("anaplian", "attempt-old", "/remote/ws", &execution)
             .unwrap();
     }
-    let db = WorkDb::open(path).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(path).unwrap();
     for probe in [Probe::Alive, Probe::Unknown, Probe::Error] {
         let (adapter, provider) = provider("anaplian", probe);
         crate::remote_input_lifecycle::retry_pending(&db, &provider).await;

@@ -28,7 +28,7 @@ fn statement_counter_counts_cached_and_nested_queries_and_clears_its_callback() 
 async fn attributed_hold_excludes_non_sql_work_from_query_time() {
     let logs = log_capture::install();
     let directory = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(directory.path().join("timing.db")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(directory.path().join("timing.db")).unwrap();
     let from = logs.lock().len();
     Attribution {
         verb: "diagnostic_slow_section".into(),
@@ -78,7 +78,7 @@ async fn busy_names_actual_writer_and_counts_rate_limited_failures() {
     let logs = log_capture::install();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("busy.db");
-    let writer = WorkDb::open(path.clone()).unwrap();
+    let writer = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let reader = WorkDb::open_existing(path).unwrap();
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let release = barrier.clone();

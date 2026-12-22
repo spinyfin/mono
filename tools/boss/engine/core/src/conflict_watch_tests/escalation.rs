@@ -42,7 +42,7 @@ crate::stub_cube_client! { CleanRebaseCube {
 #[tokio::test]
 async fn conflict_auto_resolved_by_rung1_rebase_without_spawning_worker() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/77";
     let (product, chore) = make_in_review(&db, "C-rung1", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -84,7 +84,7 @@ async fn conflict_auto_resolved_by_rung1_rebase_without_spawning_worker() {
 #[tokio::test]
 async fn conflict_without_cube_client_spawns_worker_as_before() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/78";
     let (product, chore) = make_in_review(&db, "C-noladder", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -156,7 +156,7 @@ crate::stub_cube_client! { ConflictsCube {
 #[tokio::test]
 async fn conflict_with_bounded_residue_spawns_rung2_small_agent_revision() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/79";
     let (product, chore) = make_in_review(&db, "C-rung2", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -206,7 +206,7 @@ async fn conflict_with_bounded_residue_spawns_rung2_small_agent_revision() {
 #[tokio::test]
 async fn conflict_with_unbounded_residue_declines_rung2() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/80";
     let (product, chore) = make_in_review(&db, "C-rung2-decline", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -298,7 +298,7 @@ crate::stub_cube_client! { LeaseFailsCube {
 #[tokio::test]
 async fn conflict_with_lease_unavailable_spawns_no_worker_this_tick() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/81";
     let (product, chore) = make_in_review(&db, "C-lease-unavailable", pr);
     let pub_ = Arc::new(RecordingPublisher::default());

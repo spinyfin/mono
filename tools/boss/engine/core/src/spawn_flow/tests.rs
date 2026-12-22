@@ -1935,7 +1935,7 @@ impl TmuxSpawnStore for GatedWorkDbStore {
 fn a_late_spawn_does_not_create_a_session_after_the_execution_is_orphaned() {
     let workspace = TempDir::new().unwrap();
     let db_dir = TempDir::new().unwrap();
-    let db = crate::work::WorkDb::open(db_dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_dir.path().join("boss.db")).unwrap();
     let product = crate::test_support::create_test_product(&db);
     let chore = crate::test_support::create_test_chore(&db, product.id.clone(), "Late spawn");
     let execution_id = crate::test_support::create_old_execution(&db, &chore.id);

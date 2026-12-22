@@ -35,7 +35,7 @@ impl InterruptedResume {
                 dir.path().join("next").to_str().unwrap(),
             ],
         );
-        let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
         seed_local_claude_driver(&db);
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id.clone(), "Recover interrupted resume");
@@ -294,7 +294,7 @@ async fn interrupted_resume_keeps_the_successor_held_until_workspace_occupancy_c
 #[tokio::test]
 async fn unrelated_task_launches_on_local_after_interrupted_and_protected_unverified_workers() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
 
@@ -381,7 +381,7 @@ async fn unrelated_task_launches_on_local_after_legacy_hold_migration() {
     let db_path = dir.path().join("boss.db");
     let product_id;
     {
-        let db = WorkDb::open(db_path.clone()).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
         let product = create_test_product(&db);
         product_id = product.id.clone();
         let held = create_test_chore(&db, product.id, "Previously held task");
@@ -408,7 +408,7 @@ async fn unrelated_task_launches_on_local_after_legacy_hold_migration() {
             .unwrap();
     }
 
-    let db = Arc::new(WorkDb::open(db_path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(db_path).unwrap());
     assert_eq!(db.get_metadata("local_worker_startup_quarantine").unwrap(), None);
     let attention_status: String = db
         .connect()

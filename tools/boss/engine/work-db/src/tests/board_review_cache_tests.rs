@@ -23,7 +23,7 @@ struct Pass {
 
 impl Board {
     fn new(label: &str) -> Self {
-        let db = WorkDb::open(temp_db_path(label)).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path(label)).unwrap();
         let product_id = make_revision_product(&db, label);
         Self {
             db,

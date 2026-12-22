@@ -2005,7 +2005,7 @@ impl boss_execution_contracts::ExecutionPublisher for CapturingPublisher {
 #[tokio::test]
 async fn clean_ci_merge_rebase_does_not_emit_conflict_cleared_or_consume_churn_guard() {
     let temp = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(temp.path().join("state.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(temp.path().join("state.db")).unwrap();
     let pr_url = "https://github.com/spinyfin/mono/pull/420";
     let (product_id, chore_id) = seed_ci_blocked_chore(&db, "ci-rebase-no-conflict-signal", pr_url, false, false);
     let publisher = CapturingPublisher::new();

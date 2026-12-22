@@ -360,7 +360,7 @@ pub(crate) mod tests {
     const DOC_PATH: &str = "tools/boss/docs/designs/x.md";
 
     pub(crate) fn mem_db() -> WorkDb {
-        WorkDb::open(PathBuf::from(":memory:")).unwrap()
+        crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap()
     }
 
     pub(crate) fn open_checker() -> FakePrStateChecker {

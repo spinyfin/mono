@@ -370,7 +370,7 @@ async fn isolated_engine_agy_review_flow_renders_supervisor_input_and_applies_ve
         other => panic!("expected ReviewDriversResult reply, got {other:?}"),
     }
 
-    let work_db = boss_work_db::WorkDb::open(db_path).unwrap();
+    let work_db = boss_work_db::test_support::open_with_cached_schema(db_path).unwrap();
     let product = boss_engine_runtime::test_support::create_test_product(&work_db);
     let root =
         boss_engine_runtime::test_support::create_test_chore_manual(&work_db, product.id, "Isolated agy review target");

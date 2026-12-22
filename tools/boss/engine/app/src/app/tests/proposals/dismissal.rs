@@ -160,13 +160,13 @@ async fn dismiss_question_upgrade_keeps_history_and_open_question_projection() {
          DELETE FROM schema_migrations WHERE id = '20261117_0210_operator_question_dismissal';",
         )
         .unwrap();
-    let upgraded = boss_work_db::WorkDb::open(dir.path().join("state.db")).unwrap();
+    let upgraded = boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
     assert_eq!(upgraded.list_operator_questions(&id).unwrap(), before);
     assert!(question_task(&state, &id).operator_question.is_some());
     upgraded
         .dismiss_operator_question_from(&id, None, None, "human", Some("upgrade test"))
         .unwrap();
-    let reopened = boss_work_db::WorkDb::open(dir.path().join("state.db")).unwrap();
+    let reopened = boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
     assert_eq!(
         reopened.list_operator_questions(&id).unwrap()[0].status,
         OperatorQuestionStatus::Dismissed

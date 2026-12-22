@@ -362,7 +362,7 @@ pub(crate) mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let db = WorkDb::open(dir.join("state.db")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.join("state.db")).unwrap();
 
         let pr_url = "https://github.com/org/repo/pull/42";
         let now = now_string();

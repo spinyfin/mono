@@ -13,7 +13,8 @@ use boss_protocol::PauseReason;
 #[tokio::test]
 async fn pr_review_execution_routes_to_review_pool() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let cube = Arc::new(FakeCubeClient::default());
     let mut coord = ExecutionCoordinator::new(
@@ -74,7 +75,8 @@ async fn pr_review_execution_routes_to_review_pool() {
 #[tokio::test]
 async fn review_prefix_worker_id_releases_to_review_pool() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let cube = Arc::new(FakeCubeClient::default());
     let mut coord = ExecutionCoordinator::new(
         db.clone(),
@@ -112,7 +114,8 @@ async fn review_prefix_worker_id_releases_to_review_pool() {
 #[tokio::test]
 async fn review_pool_exhaustion_does_not_block_main_pool() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
 
@@ -199,7 +202,8 @@ async fn review_pool_exhaustion_does_not_block_main_pool() {
 #[tokio::test]
 async fn pr_review_with_pr_url_positions_via_goto_not_create_change() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/42";
     let (_, chore_id) = make_pr_review_fixture(&db, Some(pr_url));
@@ -259,7 +263,8 @@ async fn pr_review_with_pr_url_positions_via_goto_not_create_change() {
 #[tokio::test]
 async fn pr_review_lease_failure_records_start_failure() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/7";
     let (_, chore_id) = make_pr_review_fixture(&db, Some(pr_url));
@@ -316,7 +321,8 @@ async fn pr_review_lease_failure_records_start_failure() {
 #[tokio::test]
 async fn pr_review_goto_failure_records_positioning_failed() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/7";
     let (_, chore_id) = make_pr_review_fixture(&db, Some(pr_url));
@@ -377,7 +383,8 @@ async fn pr_review_goto_failure_records_positioning_failed() {
 #[tokio::test]
 async fn pr_review_without_pr_url_uses_create_change_path() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     // No pr_url on the chore.
     let (_, chore_id) = make_pr_review_fixture(&db, None);
@@ -439,7 +446,8 @@ async fn pr_review_without_pr_url_uses_create_change_path() {
 #[tokio::test]
 async fn operator_pause_exempts_ready_pr_review_execution() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (_, chore_id) = make_pr_review_fixture(&db, None);
     let execution = db
         .create_execution(
@@ -481,7 +489,8 @@ async fn operator_pause_exempts_ready_pr_review_execution() {
 #[tokio::test]
 async fn operator_pause_holds_main_pool_row_until_resume() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -535,7 +544,8 @@ async fn operator_pause_holds_main_pool_row_until_resume() {
 #[tokio::test]
 async fn breaker_pause_holds_pr_review_execution_too() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (_, chore_id) = make_pr_review_fixture(&db, None);
     let execution = db
         .create_execution(
@@ -583,7 +593,8 @@ async fn breaker_pause_holds_pr_review_execution_too() {
 #[tokio::test]
 async fn resume_kick_drains_held_row_exactly_once() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -641,7 +652,8 @@ async fn automation_pause_holds_automation_pool_row_until_resume() {
     use boss_engine_runtime::work::CreateAutomationInput;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
 
@@ -709,7 +721,8 @@ async fn automation_pause_holds_automation_pool_row_until_resume() {
 #[tokio::test]
 async fn automation_pause_does_not_hold_main_pool_row() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -752,7 +765,8 @@ async fn automation_pause_does_not_hold_pr_review_guide_but_holds_automation_row
     use boss_engine_runtime::work::CreateAutomationInput;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     boss_engine_test_support::insert_host_capability(&db, "local", "driver=codex", "auto");
     let product = create_product(&db);
@@ -862,7 +876,8 @@ async fn automation_pause_does_not_hold_pr_review_guide_but_holds_automation_row
 #[tokio::test]
 async fn review_guide_refuses_an_explicit_remote_host_before_leasing() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     boss_engine_test_support::insert_host_capability(&db, "local", "driver=codex", "auto");
     let product = create_product(&db);
     let root = create_test_chore_manual(&db, product, "Guide root").id;

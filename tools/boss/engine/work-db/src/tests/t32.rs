@@ -54,7 +54,7 @@ fn status_of(db: &WorkDb, id: &str) -> TaskStatus {
 /// behaviour the deferred classification must not disturb.
 #[test]
 fn normal_item_behind_dependency_auto_dispatches_on_unblock() {
-    let db = WorkDb::open(temp_db_path("deferred-guard-normal")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-guard-normal")).unwrap();
     let product = create_test_product_named(&db, "Boss-deferred-normal");
     let gate = create_test_chore(&db, product.id.clone(), "gate");
     let dependent = create_test_chore(&db, product.id.clone(), "dependent");
@@ -97,7 +97,7 @@ fn normal_item_behind_dependency_auto_dispatches_on_unblock() {
 /// dispatches until a human approves it.
 #[test]
 fn deferred_item_behind_dependency_unblocks_but_mints_no_execution() {
-    let db = WorkDb::open(temp_db_path("deferred-gated")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-gated")).unwrap();
     let product = create_test_product_named(&db, "Boss-deferred-gated");
     let gate = create_test_chore(&db, product.id.clone(), "gate");
     let dependent = db
@@ -148,7 +148,7 @@ fn deferred_item_behind_dependency_unblocks_but_mints_no_execution() {
 /// the ordinary reconcile pass mints nothing for it.
 #[test]
 fn deferred_item_is_not_dispatched_by_normal_reconcile() {
-    let db = WorkDb::open(temp_db_path("deferred-reconcile")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-reconcile")).unwrap();
     let product = create_test_product_named(&db, "Boss-deferred-reconcile");
     let chore = db
         .create_chore(
@@ -173,7 +173,7 @@ fn deferred_item_is_not_dispatched_by_normal_reconcile() {
 /// classification, so subsequent reconciles treat it as ordinary work.
 #[test]
 fn approving_deferred_item_dispatches_and_clears_flag() {
-    let db = WorkDb::open(temp_db_path("deferred-approve")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-approve")).unwrap();
     let product = create_test_product_named(&db, "Boss-deferred-approve");
     let chore = db
         .create_chore(
@@ -209,7 +209,7 @@ fn approving_deferred_item_dispatches_and_clears_flag() {
 /// row that was `ready` can't slip through before the reconcile gate runs.
 #[test]
 fn marking_queued_item_deferred_abandons_its_pending_execution() {
-    let db = WorkDb::open(temp_db_path("deferred-requeue")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-requeue")).unwrap();
     let product = create_test_product_named(&db, "Boss-deferred-requeue");
     let chore = create_test_chore(&db, product.id.clone(), "queued work");
 
@@ -244,7 +244,7 @@ fn marking_queued_item_deferred_abandons_its_pending_execution() {
 /// abandoned row, same as every other terminal-write producer.
 #[tokio::test]
 async fn marking_queued_item_deferred_publishes_execution_terminal() {
-    let db = WorkDb::open(temp_db_path("deferred-requeue-publishes-terminal")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-requeue-publishes-terminal")).unwrap();
     let product = create_test_product_named(&db, "Boss-deferred-requeue-terminal");
     let chore = create_test_chore(&db, product.id.clone(), "queued work");
 
@@ -290,7 +290,7 @@ async fn marking_queued_item_deferred_publishes_execution_terminal() {
 /// autostart item.
 #[test]
 fn clearing_deferred_via_update_then_reconcile_dispatches() {
-    let db = WorkDb::open(temp_db_path("deferred-update-approve")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-update-approve")).unwrap();
     let product = create_test_product_named(&db, "Boss-deferred-update-approve");
     let chore = db
         .create_chore(
@@ -339,7 +339,7 @@ fn clearing_deferred_via_update_then_reconcile_dispatches() {
 /// `reconcile_revision_execution`.
 #[test]
 fn deferred_revision_is_not_auto_dispatched() {
-    let db = WorkDb::open(temp_db_path("deferred-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-revision")).unwrap();
     let product_id = make_revision_product(&db, "deferred-rev");
     let pr_url = "https://github.com/spinyfin/mono/pull/4242";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -393,7 +393,7 @@ fn latest_status(db: &WorkDb, work_item_id: &str) -> ExecutionStatus {
 /// as "last run ended" with no run ever having started.
 #[test]
 fn undeferring_remints_an_abandoned_never_started_execution() {
-    let db = WorkDb::open(temp_db_path("deferred-undefer-remint")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-undefer-remint")).unwrap();
     let product = create_test_product_named(&db, "Boss-deferred-undefer-remint");
     let chore = create_test_chore(&db, product.id.clone(), "queued work");
 
@@ -445,7 +445,7 @@ fn undeferring_remints_an_abandoned_never_started_execution() {
 /// dispatches once both the deferral and the prerequisite clear.
 #[test]
 fn undeferring_a_gated_project_task_remints_once_prerequisites_are_done() {
-    let db = WorkDb::open(temp_db_path("deferred-project-task-remint")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-project-task-remint")).unwrap();
     let product = create_test_product_named(&db, "Boss-deferred-project-task-remint");
     let project = db
         .create_project(CreateProjectInput {
@@ -524,7 +524,7 @@ fn undeferring_a_gated_project_task_remints_once_prerequisites_are_done() {
 /// Completing a run must not auto-remint; the card stays "start it again".
 #[test]
 fn a_finished_run_is_not_reminted_by_reconcile() {
-    let db = WorkDb::open(temp_db_path("finished-run-no-remint")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("finished-run-no-remint")).unwrap();
     let product = create_test_product_named(&db, "Boss-finished-run-no-remint");
     let chore = create_test_chore(&db, product.id.clone(), "already ran");
 
@@ -555,7 +555,7 @@ fn a_finished_run_is_not_reminted_by_reconcile() {
 /// a withdrawn pending row, so reconcile must not remint it.
 #[test]
 fn an_abandoned_execution_that_started_is_not_reminted() {
-    let db = WorkDb::open(temp_db_path("abandoned-started-no-remint")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandoned-started-no-remint")).unwrap();
     let product = create_test_product_named(&db, "Boss-abandoned-started-no-remint");
     let chore = create_test_chore(&db, product.id.clone(), "ran then abandoned");
 
@@ -590,7 +590,7 @@ fn an_abandoned_execution_that_started_is_not_reminted() {
 /// was never stamped, so it must not be reminted as a never-started abandon.
 #[test]
 fn an_abandoned_execution_with_a_run_is_not_reminted() {
-    let db = WorkDb::open(temp_db_path("abandoned-with-run-no-remint")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandoned-with-run-no-remint")).unwrap();
     let product = create_test_product_named(&db, "Boss-abandoned-with-run-no-remint");
     let chore = create_test_chore(&db, product.id.clone(), "has a run row");
 
@@ -632,7 +632,7 @@ fn an_abandoned_execution_with_a_run_is_not_reminted() {
 /// Reconcile must not mint another ready row beside that worker.
 #[test]
 fn reconcile_does_not_remint_beside_a_live_or_claimed_execution() {
-    let db = WorkDb::open(temp_db_path("remint-live-guard")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("remint-live-guard")).unwrap();
     let product = create_test_product_named(&db, "Boss-remint-live-guard");
 
     for (label, status, started_at) in [
@@ -710,7 +710,7 @@ fn reconcile_does_not_remint_beside_a_live_or_claimed_execution() {
 /// reconcile queues a fresh run when the item is still autostart.
 #[test]
 fn heal_ghost_active_never_started_execution_is_reminted_when_runnable() {
-    let db = WorkDb::open(temp_db_path("ghost-heal-remint")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ghost-heal-remint")).unwrap();
     let product = create_test_product_named(&db, "Boss-ghost-heal-remint");
     let chore = create_test_chore(&db, product.id.clone(), "ghost then remint");
 

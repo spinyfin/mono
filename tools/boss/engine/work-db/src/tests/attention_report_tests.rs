@@ -118,7 +118,7 @@ fn seed_proposal(conn: &Connection, id: &str, execution_id: &str, work_item_id: 
 
 #[test]
 fn empty_db_returns_all_five_sections_with_zero_counts_and_none_quantiles() {
-    let db = WorkDb::open(temp_db_path("attn-report-empty")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-empty")).unwrap();
     let report = db.attention_report_at(None, NOW).unwrap();
     assert_eq!(report.generated_at_epoch_s, NOW);
     assert_eq!(report.since_epoch_s, None);
@@ -169,7 +169,7 @@ fn empty_db_returns_all_five_sections_with_zero_counts_and_none_quantiles() {
 
 #[test]
 fn card_questions_reproduces_counts_quantiles_open_age_and_window_filtering() {
-    let db = WorkDb::open(temp_db_path("attn-report-card-questions")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-card-questions")).unwrap();
     let product = create_test_product_named(&db, "Metrics");
     let tasks: Vec<_> = (0..10)
         .map(|i| create_test_chore_manual(&db, &product.id, format!("Task {i}")))
@@ -306,7 +306,7 @@ fn card_questions_reproduces_counts_quantiles_open_age_and_window_filtering() {
 
 #[test]
 fn card_questions_producer_worker() {
-    let db = WorkDb::open(temp_db_path("attn-report-prod-worker")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-prod-worker")).unwrap();
     let product = create_test_product_named(&db, "Prod");
     let t1 = create_test_chore_manual(&db, &product.id, "Direct worker");
     let t2 = create_test_chore_manual(&db, &product.id, "Origin gap");
@@ -339,7 +339,7 @@ fn card_questions_producer_worker() {
 
 #[test]
 fn card_questions_producer_reviewer_rewritten() {
-    let db = WorkDb::open(temp_db_path("attn-report-prod-rewritten")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-prod-rewritten")).unwrap();
     let product = create_test_product_named(&db, "Prod");
     let t1 = create_test_chore_manual(&db, &product.id, "Forwarded card");
     let conn = db.connect().unwrap();
@@ -373,7 +373,7 @@ fn card_questions_producer_reviewer_rewritten() {
 
 #[test]
 fn card_questions_producer_reviewer_raised() {
-    let db = WorkDb::open(temp_db_path("attn-report-prod-raised")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-prod-raised")).unwrap();
     let product = create_test_product_named(&db, "Prod");
     let t1 = create_test_chore_manual(&db, &product.id, "RaiseCard item");
     let t2 = create_test_chore_manual(&db, &product.id, "Candidate raise item");
@@ -419,7 +419,7 @@ fn card_questions_producer_reviewer_raised() {
 
 #[test]
 fn card_questions_producer_fail_open_passthrough() {
-    let db = WorkDb::open(temp_db_path("attn-report-prod-passthrough")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-prod-passthrough")).unwrap();
     let product = create_test_product_named(&db, "Prod");
     let tasks: Vec<_> = (0..4)
         .map(|idx| create_test_chore_manual(&db, &product.id, format!("Passthrough {idx}")))
@@ -468,7 +468,7 @@ fn card_questions_producer_fail_open_passthrough() {
 
 #[test]
 fn card_questions_producer_engine() {
-    let db = WorkDb::open(temp_db_path("attn-report-prod-engine")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-prod-engine")).unwrap();
     let product = create_test_product_named(&db, "Prod");
     let t_ladder = create_test_chore_manual(&db, &product.id, "Ladder");
     let t_conflict = create_test_chore_manual(&db, &product.id, "Conflict");
@@ -563,7 +563,7 @@ fn card_questions_producer_engine() {
 
 #[test]
 fn card_questions_producer_unsplit_coarser_parent_bucket() {
-    let db = WorkDb::open(temp_db_path("attn-report-prod-unsplit")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-prod-unsplit")).unwrap();
     let product = create_test_product_named(&db, "Prod");
     let task = create_test_chore_manual(&db, &product.id, "Legacy ambiguous");
     let conn = db.connect().unwrap();
@@ -595,7 +595,7 @@ fn card_questions_producer_unsplit_coarser_parent_bucket() {
 
 #[test]
 fn card_questions_excludes_dependency_edge_auto_answers_from_owner_answered_and_latencies() {
-    let db = WorkDb::open(temp_db_path("attn-report-dep-edge")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-dep-edge")).unwrap();
     let product = create_test_product_named(&db, "Prod");
     let t_owner = create_test_chore_manual(&db, &product.id, "Owner answered");
     let t_pre = create_test_chore_manual(&db, &product.id, "Pre-answered by existing edge");
@@ -665,7 +665,7 @@ fn card_questions_excludes_dependency_edge_auto_answers_from_owner_answered_and_
 
 #[test]
 fn attention_groups_reproduces_open_by_kind_source_age_bands_and_acted_on_share() {
-    let db = WorkDb::open(temp_db_path("attn-report-groups")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-groups")).unwrap();
     let product = create_test_product_named(&db, "Groups");
     let task = create_test_chore_manual(&db, &product.id, "Source task");
     let conn = db.connect().unwrap();
@@ -786,7 +786,7 @@ fn attention_groups_reproduces_open_by_kind_source_age_bands_and_acted_on_share(
 
 #[test]
 fn engine_signals_reproduces_open_by_kind_older_than_7d_unregistered_and_stale_kinds() {
-    let db = WorkDb::open(temp_db_path("attn-report-signals")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-signals")).unwrap();
     let product = create_test_product_named(&db, "Signals");
     let task = create_test_chore_manual(&db, &product.id, "Signal target");
     let conn = db.connect().unwrap();
@@ -888,7 +888,7 @@ fn engine_signals_reproduces_open_by_kind_older_than_7d_unregistered_and_stale_k
 
 #[test]
 fn engine_signals_treats_accepted_attention_items_as_recently_resolved() {
-    let db = WorkDb::open(temp_db_path("attn-report-signals-accepted")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-signals-accepted")).unwrap();
     let product = create_test_product_named(&db, "Signals");
     let task = create_test_chore_manual(&db, &product.id, "Accepted signal target");
     let conn = db.connect().unwrap();
@@ -930,7 +930,7 @@ fn engine_signals_treats_accepted_attention_items_as_recently_resolved() {
 
 #[test]
 fn automation_tasks_counts_unstarted_tasks_older_than_14d_across_automated_sources() {
-    let db = WorkDb::open(temp_db_path("attn-report-auto-tasks")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-auto-tasks")).unwrap();
     let product = create_test_product_named(&db, "Auto");
     let conn = db.connect().unwrap();
 
@@ -1128,7 +1128,7 @@ fn automation_tasks_counts_unstarted_tasks_older_than_14d_across_automated_sourc
 
 #[test]
 fn reviewer_filter_disposition_bucket_autonomous_resolutions() {
-    let db = WorkDb::open(temp_db_path("attn-report-gk-autonomous")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-gk-autonomous")).unwrap();
     let product = create_test_product_named(&db, "GK");
     let task = create_test_chore_manual(&db, &product.id, "Item");
     let conn = db.connect().unwrap();
@@ -1170,7 +1170,7 @@ fn reviewer_filter_disposition_bucket_autonomous_resolutions() {
 
 #[test]
 fn reviewer_filter_disposition_bucket_forwarded_and_raised_card() {
-    let db = WorkDb::open(temp_db_path("attn-report-gk-fwd-raise")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-gk-fwd-raise")).unwrap();
     let product = create_test_product_named(&db, "GK");
     let task = create_test_chore_manual(&db, &product.id, "Item");
     let conn = db.connect().unwrap();
@@ -1226,7 +1226,7 @@ fn reviewer_filter_disposition_bucket_forwarded_and_raised_card() {
 
 #[test]
 fn reviewer_filter_disposition_bucket_judged() {
-    let db = WorkDb::open(temp_db_path("attn-report-gk-judged")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-gk-judged")).unwrap();
     let product = create_test_product_named(&db, "GK");
     let task = create_test_chore_manual(&db, &product.id, "CI item");
     let conn = db.connect().unwrap();
@@ -1252,7 +1252,7 @@ fn reviewer_filter_disposition_bucket_judged() {
 
 #[test]
 fn reviewer_filter_disposition_bucket_superseded_by_operator() {
-    let db = WorkDb::open(temp_db_path("attn-report-gk-superseded-op")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-gk-superseded-op")).unwrap();
     let product = create_test_product_named(&db, "GK");
     let task = create_test_chore_manual(&db, &product.id, "Edited item");
     let conn = db.connect().unwrap();
@@ -1279,7 +1279,7 @@ fn reviewer_filter_disposition_bucket_superseded_by_operator() {
 
 #[test]
 fn reviewer_filter_disposition_bucket_superseded_by_newer_and_question_withdrawn() {
-    let db = WorkDb::open(temp_db_path("attn-report-gk-superseded-newer")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-gk-superseded-newer")).unwrap();
     let product = create_test_product_named(&db, "GK");
     let task = create_test_chore_manual(&db, &product.id, "Withdrawn item");
     let conn = db.connect().unwrap();
@@ -1318,7 +1318,7 @@ fn reviewer_filter_disposition_bucket_superseded_by_newer_and_question_withdrawn
 
 #[test]
 fn reviewer_filter_disposition_bucket_passthrough_unavailable() {
-    let db = WorkDb::open(temp_db_path("attn-report-gk-pt-unavail")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-gk-pt-unavail")).unwrap();
     let product = create_test_product_named(&db, "GK");
     let task = create_test_chore_manual(&db, &product.id, "Item");
     let conn = db.connect().unwrap();
@@ -1344,7 +1344,7 @@ fn reviewer_filter_disposition_bucket_passthrough_unavailable() {
 
 #[test]
 fn reviewer_filter_disposition_bucket_passthrough_timeout() {
-    let db = WorkDb::open(temp_db_path("attn-report-gk-pt-timeout")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-gk-pt-timeout")).unwrap();
     let product = create_test_product_named(&db, "GK");
     let task = create_test_chore_manual(&db, &product.id, "Item");
     let conn = db.connect().unwrap();
@@ -1370,7 +1370,7 @@ fn reviewer_filter_disposition_bucket_passthrough_timeout() {
 
 #[test]
 fn reviewer_filter_disposition_bucket_passthrough_loop_cap() {
-    let db = WorkDb::open(temp_db_path("attn-report-gk-pt-loop")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-gk-pt-loop")).unwrap();
     let product = create_test_product_named(&db, "GK");
     let task = create_test_chore_manual(&db, &product.id, "Item");
     let conn = db.connect().unwrap();
@@ -1396,7 +1396,7 @@ fn reviewer_filter_disposition_bucket_passthrough_loop_cap() {
 
 #[test]
 fn reviewer_filter_disposition_bucket_passthrough_rate_limit() {
-    let db = WorkDb::open(temp_db_path("attn-report-gk-pt-rate")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-gk-pt-rate")).unwrap();
     let product = create_test_product_named(&db, "GK");
     let task = create_test_chore_manual(&db, &product.id, "Item");
     let conn = db.connect().unwrap();
@@ -1422,7 +1422,7 @@ fn reviewer_filter_disposition_bucket_passthrough_rate_limit() {
 
 #[test]
 fn reviewer_filter_candidate_owner_overrides_and_window_scoping() {
-    let db = WorkDb::open(temp_db_path("attn-report-gk-cand-overrides")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-gk-cand-overrides")).unwrap();
     let product = create_test_product_named(&db, "Candidates");
     let accepted_task_1 = create_test_chore_manual(&db, &product.id, "Accepted override");
     let accepted_task_2 = create_test_chore_manual(&db, &product.id, "Accepted kept");
@@ -1551,7 +1551,7 @@ fn reviewer_filter_candidate_owner_overrides_and_window_scoping() {
 fn reviewer_filter_candidate_overrides_survive_restore_clearing_candidate_reviews() {
     use boss_protocol::{CandidateRejectReason, CandidateReviewVerdict, GatekeeperResolution};
 
-    let db = WorkDb::open(temp_db_path("attn-report-gk-cand-e2e")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attn-report-gk-cand-e2e")).unwrap();
     let product = create_test_product_named(&db, "CandidateE2E");
     let origin_restore = create_test_chore_manual(&db, &product.id, "Origin restore");
     let origin_accept = create_test_chore_manual(&db, &product.id, "Origin accept");

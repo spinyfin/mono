@@ -64,7 +64,7 @@ struct Board {
 }
 
 fn board() -> Board {
-    let db = WorkDb::open(temp_db_path("board-patch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("board-patch")).unwrap();
     let product = make_revision_product(&db, "patch");
     let other_product = make_revision_product(&db, "other");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/7");

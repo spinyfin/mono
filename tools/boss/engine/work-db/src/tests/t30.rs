@@ -26,7 +26,7 @@ use super::*;
 /// Stand up a fresh in-memory `WorkDb` plus a product-with-repo and a
 /// chore under it. Returns `(db, product_id, chore_id)`.
 fn seed_product_and_chore(label: &str) -> (WorkDb, String, String) {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_with_repo(&db, label, Some("git@example.invalid:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), format!("Chore {label}"));
     (db, product.id, chore.id)

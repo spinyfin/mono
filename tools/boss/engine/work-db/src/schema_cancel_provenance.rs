@@ -68,7 +68,7 @@ mod tests {
                 .unwrap();
         }
         drop(db);
-        let upgraded = crate::WorkDb::open(path.clone()).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let conn = upgraded.connect().unwrap();
         for column in COLUMNS {
             assert!(table_has_column(&conn, "work_executions", column).unwrap());
@@ -88,6 +88,6 @@ mod tests {
         assert_eq!(migration.legacy_version, None);
         drop(conn);
         drop(upgraded);
-        crate::WorkDb::open(path).unwrap();
+        crate::test_support::open_with_cached_schema(path).unwrap();
     }
 }

@@ -234,7 +234,7 @@ fn migration_upgrades_existing_database_without_inventing_history() {
     // Reopen the same fixture database, invoking the registered upgrade.
     let db_path = db.connect().unwrap().path().unwrap().to_owned();
     drop(db);
-    let reopened = WorkDb::open(std::path::PathBuf::from(db_path)).unwrap();
+    let reopened = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(db_path)).unwrap();
     assert_eq!(
         reopened.launch_evidence(&execution.id, None, 10).unwrap(),
         StoredLaunchEvidence::Missing

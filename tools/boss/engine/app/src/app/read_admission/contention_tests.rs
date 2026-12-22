@@ -5,7 +5,7 @@ use super::*;
 /// prevent the app's admission task from running despite available permits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn background_database_contention_keeps_read_admission_running() {
-    let db = Arc::new(boss_work_db::WorkDb::open(":memory:".into()).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(":memory:".into()).unwrap());
     let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let holder = std::thread::spawn({
@@ -47,7 +47,7 @@ async fn background_database_contention_keeps_read_admission_running() {
 /// while a slow holder keeps the connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn more_background_waiters_than_workers_keep_read_admission_running() {
-    let db = Arc::new(boss_work_db::WorkDb::open(":memory:".into()).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(":memory:".into()).unwrap());
     let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let holder = std::thread::spawn({

@@ -35,7 +35,7 @@ fn park_blocked(db: &WorkDb, revision: &str) {
 #[tokio::test]
 async fn failed_attempt_then_mergeable_closes_blocked_revision() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/710";
     let (product, chore) = make_in_review(&db, "C-stale-conflict", pr);
     let (attempt, revision) = spawn_conflict_revision(&db, &product, &chore, pr).await;
@@ -58,7 +58,7 @@ async fn failed_attempt_then_mergeable_closes_blocked_revision() {
 #[tokio::test]
 async fn revision_of_a_still_active_attempt_is_not_closed() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/711";
     let (product, chore) = make_in_review(&db, "C-stale-conflict-active", pr);
     let (_attempt, revision) = spawn_conflict_revision(&db, &product, &chore, pr).await;
@@ -73,7 +73,7 @@ async fn revision_of_a_still_active_attempt_is_not_closed() {
 #[tokio::test]
 async fn human_filed_revision_is_untouched() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/712";
     let (product, chore) = make_in_review(&db, "C-stale-conflict-human", pr);
     let (attempt, conflict_revision) = spawn_conflict_revision(&db, &product, &chore, pr).await;

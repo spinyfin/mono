@@ -31,7 +31,7 @@ async fn fail_lease(db: Arc<WorkDb>, execution: &WorkExecution) {
 async fn review_leaf_lease_failure_stamps_only_a_wholly_unstarted_batch() {
     for sibling_started in [false, true] {
         let dir = tempdir().unwrap();
-        let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
         seed_local_claude_driver(&db);
         crate::test_support::insert_host_capability(&db, "local", "driver=codex", "auto");
         let root = create_test_chore_manual(&db, create_test_product(&db).id, "review owner");
@@ -75,7 +75,7 @@ async fn review_leaf_lease_failure_stamps_only_a_wholly_unstarted_batch() {
 async fn ci_lease_failure_preserves_status_and_does_not_poison_review_admission() {
     for status in ["active", "blocked", "in_review"] {
         let dir = tempdir().unwrap();
-        let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
         seed_local_claude_driver(&db);
         let root = create_test_chore_manual(&db, create_test_product(&db).id, "CI owner");
         db.update_work_item(

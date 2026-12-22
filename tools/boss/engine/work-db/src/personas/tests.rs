@@ -104,7 +104,7 @@ fn restart_restores_persisted_leases_before_ordered_legacy_rows() {
     }
     let path = db.path.clone();
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     db.restore_tmux_personas(&[handle(&old, &old_run), handle(&newer, &newer_run)])
         .unwrap();
     assert_eq!(db.lease_persona_for_execution(&persisted.id).unwrap(), "Riker (Remote)");
@@ -221,7 +221,7 @@ fn restart_then_dead_verdict_release_frees_persona_and_keeps_history() {
     let path = db.path.clone();
     drop(db);
     // After a restart the lease is still active: terminal status never frees it.
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let (_, held) = start(&db, "local");
     assert_eq!(held.persona.as_deref(), Some("Data"), "lease survives restart");
     // The startup Dead-verdict branch releases the lease.

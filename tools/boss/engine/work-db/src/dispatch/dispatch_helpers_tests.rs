@@ -5,7 +5,7 @@ use crate::test_support::*;
 /// `temp_db_path` convention in `work/tests.rs`: each
 /// `WorkDb::open(":memory:")` allocates a unique shared-cache db.
 fn open_db() -> WorkDb {
-    WorkDb::open(PathBuf::from(":memory:")).unwrap()
+    crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap()
 }
 
 /// Create a product with the given repo default (or none). Returns

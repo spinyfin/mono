@@ -40,7 +40,7 @@ fn upgrade_moves_all_history_and_preserves_authored_bytes_and_timestamps() {
     drop(conn);
     drop(db);
     for _ in 0..2 {
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         for (table, id) in [
             ("products", &product.id),
             ("projects", &project.id),
@@ -116,7 +116,7 @@ fn failed_upgrade_rolls_back_history_and_description_together() {
     let path = db.path().to_path_buf();
     drop(conn);
     drop(db);
-    assert!(WorkDb::open(path.clone()).is_err());
+    assert!(crate::test_support::open_with_cached_schema(path.clone()).is_err());
     let conn = Connection::open(path).unwrap();
     let stored: String = conn
         .query_row("SELECT description FROM products WHERE id = ?1", [&product.id], |row| {
@@ -155,7 +155,7 @@ fn upgrade_ignores_four_space_indented_fence_markers_inside_fenced_blocks() {
     drop(db);
 
     for _ in 0..2 {
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let WorkItem::Product(item) = db.get_work_item(&product.id).unwrap() else {
             panic!("product")
         };
@@ -195,7 +195,7 @@ fn upgrade_rescans_unclosed_fence_so_trailing_records_still_move() {
     drop(db);
 
     for _ in 0..2 {
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let WorkItem::Product(item) = db.get_work_item(&product.id).unwrap() else {
             panic!("product")
         };

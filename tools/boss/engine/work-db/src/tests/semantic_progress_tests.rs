@@ -49,7 +49,7 @@ fn session_start() -> WorkerEvent {
 
 #[test]
 fn queued_local_checkpoints_share_commits_and_preserve_the_last_accepted_state() {
-    let db = WorkDb::open(temp_db_path("semantic-progress-batch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("semantic-progress-batch")).unwrap();
     let execution = started_execution(&db);
     let held = db.connect().unwrap();
     let mut receipts = Vec::new();
@@ -76,7 +76,7 @@ fn queued_local_checkpoints_share_commits_and_preserve_the_last_accepted_state()
 
 #[test]
 fn semantic_progress_query_round_trips_and_legacy_null_is_none() {
-    let db = WorkDb::open(temp_db_path("semantic-progress-query")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("semantic-progress-query")).unwrap();
     let execution_id = started_execution(&db);
 
     assert!(
@@ -106,7 +106,7 @@ fn semantic_progress_query_round_trips_and_legacy_null_is_none() {
 
 #[test]
 fn session_start_does_not_coerce_legacy_null_to_idle() {
-    let db = WorkDb::open(temp_db_path("semantic-progress-session-start")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("semantic-progress-session-start")).unwrap();
     let execution_id = started_execution(&db);
 
     db.record_semantic_progress(&execution_id, &session_start()).unwrap();
@@ -123,7 +123,7 @@ fn session_start_does_not_coerce_legacy_null_to_idle() {
 
 #[test]
 fn a_future_observed_time_does_not_pin_the_checkpoint_ahead_of_now() {
-    let db = WorkDb::open(temp_db_path("semantic-progress-future")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("semantic-progress-future")).unwrap();
     let execution_id = started_execution(&db);
     let future_ms = (boss_engine_utils::epoch_time::now_epoch_secs() + 3_600) * 1000;
     db.record_semantic_progress_observed(&execution_id, &pre_tool(), Some(future_ms))
@@ -142,14 +142,14 @@ fn a_future_observed_time_does_not_pin_the_checkpoint_ahead_of_now() {
 
 #[test]
 fn record_semantic_progress_returns_false_when_the_execution_has_no_run_row() {
-    let db = WorkDb::open(temp_db_path("semantic-progress-missing-run")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("semantic-progress-missing-run")).unwrap();
     let recorded = db.record_semantic_progress("exec_missing", &pre_tool()).unwrap();
     assert!(!recorded, "missing run must be a benign no-op, not an error");
 }
 
 #[test]
 fn notification_does_not_touch_a_previously_established_tool_condition() {
-    let db = WorkDb::open(temp_db_path("semantic-progress-notification")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("semantic-progress-notification")).unwrap();
     let execution_id = started_execution(&db);
 
     db.record_semantic_progress(&execution_id, &pre_tool()).unwrap();
@@ -170,14 +170,14 @@ fn notification_does_not_touch_a_previously_established_tool_condition() {
 #[test]
 fn unfinished_prompt_confirmation_survives_restart_but_legacy_workers_are_exempt() {
     let (_dir, path) = disk_db_path("prompt-confirmation-restart");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let legacy = started_execution(&db);
     let pending = started_execution(&db);
     assert!(!db.prompt_confirmation_pending(&legacy).unwrap());
     db.begin_prompt_confirmation(&pending).unwrap();
     db.record_semantic_progress(&pending, &session_start()).unwrap();
     drop(db);
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     assert!(!db.prompt_confirmation_pending(&legacy).unwrap());
     assert!(db.prompt_confirmation_pending(&pending).unwrap());
     assert!(!db.prompt_acceptance_recorded(&pending).unwrap());
@@ -189,12 +189,12 @@ fn unfinished_prompt_confirmation_survives_restart_but_legacy_workers_are_exempt
 #[test]
 fn confirmation_success_is_durable_and_cannot_be_rearmed_by_a_spawn_retry() {
     let (_dir, path) = disk_db_path("prompt-confirmation-success");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let execution = started_execution(&db);
     db.begin_prompt_confirmation(&execution).unwrap();
     db.finish_prompt_confirmation(&execution).unwrap();
     drop(db);
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     db.begin_prompt_confirmation(&execution).unwrap();
     assert!(!db.prompt_confirmation_pending(&execution).unwrap());
     assert!(db.prompt_acceptance_recorded(&execution).unwrap());
@@ -203,7 +203,7 @@ fn confirmation_success_is_durable_and_cannot_be_rearmed_by_a_spawn_retry() {
 #[test]
 fn upgrading_existing_runs_does_not_arm_prompt_confirmation() {
     let (_dir, path) = disk_db_path("prompt-confirmation-upgrade");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let execution = started_execution(&db);
     db.record_semantic_progress(&execution, &session_start()).unwrap();
     db.connect()
@@ -214,7 +214,7 @@ fn upgrading_existing_runs_does_not_arm_prompt_confirmation() {
         )
         .unwrap();
     drop(db);
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     assert!(!db.prompt_confirmation_pending(&execution).unwrap());
     assert!(!db.prompt_acceptance_recorded(&execution).unwrap());
 }

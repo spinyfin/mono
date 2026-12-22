@@ -49,7 +49,7 @@ impl DirectMergeExecutor for RecordingMerge {
 async fn clean_sweeps_wait_for_tripwire_and_only_resume_approved_resolution_once() {
     for (rejected, moved) in [(false, false), (true, false), (true, true)] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let (candidate, attempt, id) = blocked_with_attempt(&db);
         db.record_github_merge_intent(
             crate::work::GithubMergeIntentInsertInput::builder()
@@ -151,7 +151,7 @@ async fn clean_sweeps_wait_for_tripwire_and_only_resume_approved_resolution_once
 async fn clean_sweep_recovers_persisted_rejection_before_resuming() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (candidate, attempt, id) = blocked_with_attempt(&db);
     let attempt = supersede_with_decoy(&db, &candidate, &attempt);
     db.start_merge_conflict_resolution(&id, &candidate.pr_url, "main")
@@ -160,7 +160,7 @@ async fn clean_sweep_recovers_persisted_rejection_before_resuming() {
     db.mark_conflict_resolution_succeeded_at_rung(&attempt.id, None, 1)
         .unwrap();
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(path).unwrap();
     let executor = Arc::new(RecordingMerge::default());
     let host =
         crate::merge_poller_adapters::CoreSweepHost::with_remediation(None).with_merge_executor(executor.clone());
@@ -271,7 +271,7 @@ async fn startup_recovery_stops_unverified_merge_requests_before_clean_sweeps() 
     for rejected in [false, true] {
         let dir = tempdir().unwrap();
         let path = dir.path().join("boss.db");
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap();
         let (candidate, attempt, id) = blocked_with_attempt(&db);
         let attempt = if rejected {
             supersede_with_decoy(&db, &candidate, &attempt)
@@ -286,7 +286,7 @@ async fn startup_recovery_stops_unverified_merge_requests_before_clean_sweeps() 
             record_target_halt(&db, &attempt);
         }
         drop(db);
-        let db = WorkDb::open(path).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(path).unwrap();
         assert_eq!(db.reconcile_orphaned_conflict_ladder_attempts().unwrap().len(), 1);
         let executor = Arc::new(RecordingMerge::default());
         let host =
@@ -320,7 +320,7 @@ async fn startup_recovery_stops_unverified_merge_requests_before_clean_sweeps() 
 #[tokio::test]
 async fn clean_sweep_stops_persisted_rejection_after_human_move_to_review() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, id) = blocked_with_attempt(&db);
     db.start_merge_conflict_resolution(&id, &candidate.pr_url, "main")
         .unwrap();
@@ -358,7 +358,7 @@ async fn clean_sweep_stops_persisted_rejection_after_human_move_to_review() {
 #[tokio::test]
 async fn a_card_moved_during_merge_does_not_publish_continuation() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, id) = blocked_with_attempt(&db);
     db.start_merge_conflict_resolution(&id, &candidate.pr_url, "main")
         .unwrap();
@@ -380,7 +380,7 @@ async fn a_card_moved_during_merge_does_not_publish_continuation() {
 #[test]
 fn failed_signoff_write_rolls_back_attempt_retirement() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, id) = blocked_with_attempt(&db);
     db.start_merge_conflict_resolution(&id, &candidate.pr_url, "main")
         .unwrap();
@@ -409,7 +409,7 @@ fn failed_signoff_write_rolls_back_attempt_retirement() {
 #[test]
 fn signoff_attention_lists_every_deleted_surface_on_halt_and_recovery() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, id) = blocked_with_attempt(&db);
     db.start_merge_conflict_resolution(&id, &candidate.pr_url, "main")
         .unwrap();
@@ -429,7 +429,7 @@ fn signoff_attention_lists_every_deleted_surface_on_halt_and_recovery() {
     assert!(body.contains("- b.rs"));
 
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, id) = blocked_with_attempt(&db);
     db.record_conflict_ladder_outcome_with_deletions(
         &attempt.id,
@@ -456,7 +456,7 @@ fn signoff_attention_lists_every_deleted_surface_on_halt_and_recovery() {
 #[tokio::test]
 async fn sweep_disarms_a_deletion_signoff_card() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, id) = blocked_with_attempt(&db);
     db.record_github_merge_intent(
         crate::work::GithubMergeIntentInsertInput::builder()
@@ -497,7 +497,7 @@ async fn sweep_disarms_a_deletion_signoff_card() {
 #[tokio::test]
 async fn sweep_retires_a_pending_disarm_for_a_merged_pr_without_calling_github() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, id) = blocked_with_attempt(&db);
     db.record_github_merge_intent(
         crate::work::GithubMergeIntentInsertInput::builder()

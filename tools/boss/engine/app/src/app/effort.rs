@@ -338,7 +338,7 @@ mod effort_backfill_tests {
     #[test]
     fn backfills_from_mirrors_and_current_stream_and_leaves_unknown_rows_null() {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
         let conn = db.connect().unwrap();
         conn.execute_batch(
             "INSERT INTO products (id, name, slug, status, created_at, updated_at)
@@ -474,7 +474,7 @@ mod effort_backfill_tests {
     }
 
     fn backfill_test_db(path: &Path) -> WorkDb {
-        let db = WorkDb::open(path.join("state.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(path.join("state.db")).unwrap();
         db.connect()
             .unwrap()
             .execute_batch(

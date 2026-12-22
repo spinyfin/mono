@@ -157,13 +157,13 @@ fn upgrade_replays_existing_history_once_and_preserves_recovery() {
         .unwrap();
     }
     drop(fx);
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     assert_eq!(
         db.active_post_start_failure_streaks().unwrap()[0].consecutive_failures,
         5
     );
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     assert_eq!(
         db.active_post_start_failure_streaks().unwrap()[0].consecutive_failures,
         5

@@ -12,7 +12,7 @@ use super::helpers::*;
 #[tokio::test]
 async fn rearm_dispatches_fresh_attempt_when_succeeded_crz_has_stale_frozen_base() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/16";
     let (product, chore) = make_in_review(&db, "C-rearm-stale-base", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -118,7 +118,7 @@ async fn rearm_dispatches_fresh_attempt_when_succeeded_crz_has_stale_frozen_base
 #[tokio::test]
 async fn rearm_invalidates_stale_success_when_head_unchanged_and_breaks_wedge() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1398";
     let (product, chore) = make_in_review(&db, "C-wedge", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -252,7 +252,7 @@ async fn rearm_invalidates_stale_success_when_head_unchanged_and_breaks_wedge() 
 #[tokio::test]
 async fn rearm_reconciles_blocked_parent_when_revision_is_in_flight() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/20r";
     let (product, chore) = make_in_review(&db, "C-rearm-reconcile", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -334,7 +334,7 @@ async fn rearm_reconciles_blocked_parent_when_revision_is_in_flight() {
 #[tokio::test]
 async fn rearm_supersedes_blocked_parent_when_revision_is_dead() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/20d";
     let (product, chore) = make_in_review(&db, "C-rearm-dead", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -427,7 +427,7 @@ async fn rearm_supersedes_blocked_parent_when_revision_is_dead() {
 #[tokio::test]
 async fn rearm_supersedes_blocked_parent_when_revision_execution_died_in_restart() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/20x";
     let (product, chore) = make_in_review(&db, "C-restart-dead-exec", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -546,7 +546,7 @@ fn seed_lockfile_failure(db: &WorkDb, product: &str, chore: &str, pr: &str, head
 #[tokio::test]
 async fn rearm_does_not_retry_lockfile_failure_for_the_same_base_head_pair() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/81";
     let (product, chore) = make_in_review(&db, "C-lockfile-same-pair", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -575,7 +575,7 @@ async fn rearm_does_not_retry_lockfile_failure_for_the_same_base_head_pair() {
 #[tokio::test]
 async fn rearm_does_not_retry_lockfile_failure_when_probe_has_no_head() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/83";
     let (product, chore) = make_in_review(&db, "C-lockfile-no-head", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -600,7 +600,7 @@ async fn rearm_does_not_retry_lockfile_failure_when_probe_has_no_head() {
 #[tokio::test]
 async fn rearm_retries_lockfile_failure_when_head_moves() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/82";
     let (product, chore) = make_in_review(&db, "C-lockfile-moved-pair", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -635,7 +635,7 @@ async fn rearm_retries_lockfile_failure_when_head_moves() {
 #[tokio::test]
 async fn rearm_does_not_retry_lockfile_failure_when_only_base_differs() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/85";
     let (product, chore) = make_in_review(&db, "C-lockfile-moved-base", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -665,7 +665,7 @@ async fn rearm_does_not_retry_lockfile_failure_when_only_base_differs() {
 #[tokio::test]
 async fn repeated_lockfile_failures_keep_one_open_attention_item() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/86";
     let (product, chore) = make_in_review(&db, "C-lockfile-dup-attention", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -725,7 +725,7 @@ async fn repeated_lockfile_failures_keep_one_open_attention_item() {
 #[tokio::test]
 async fn rearm_keeps_blocked_revision_with_running_execution() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/87";
     let (product, chore) = make_in_review(&db, "C-blocked-live-revision", pr);
     let pub_ = Arc::new(RecordingPublisher::default());

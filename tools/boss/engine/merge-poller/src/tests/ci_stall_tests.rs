@@ -524,7 +524,7 @@ impl ExecutionPublisher for ToggleableCiStallPublisher {
 
 #[tokio::test]
 async fn run_one_pass_tracked_gates_on_flag_and_records_open_clear_in_pass_trace() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product_id = create_test_product(&db).id;
     let prs = [
         "https://github.com/spinyfin/mono/pull/501",

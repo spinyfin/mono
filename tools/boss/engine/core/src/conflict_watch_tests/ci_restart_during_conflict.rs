@@ -108,7 +108,7 @@ fn runnable_executions(db: &WorkDb, revision: &str) -> Vec<String> {
 #[tokio::test]
 async fn yes_answer_during_conflict_resolution_keeps_the_ci_fix_revision_resumable() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3079";
     let (product, chore) = make_in_review(&db, "C-ci-restart-during-conflict", pr);
     let (ci_attempt, revision) = ci_fix_revision(&db, &product, &chore, pr);
@@ -217,7 +217,7 @@ async fn yes_answer_during_conflict_resolution_keeps_the_ci_fix_revision_resumab
 #[tokio::test]
 async fn conflict_superseding_a_ci_attempt_publishes_the_abandoned_row() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3080";
     let (product, chore) = make_in_review(&db, "C-conflict-supersedes-ci", pr);
     let (ci_attempt, _revision) = ci_fix_revision(&db, &product, &chore, pr);

@@ -24,7 +24,7 @@ fn concurrent_writes_do_not_return_database_locked() {
     // SQLite's shared-cache in-memory mode, causing
     // SQLITE_LOCKED_SHAREDCACHE errors that busy_timeout cannot retry.
     let (_dir, path) = disk_db_path("concurrent-writes");
-    let db = std::sync::Arc::new(WorkDb::open(path.clone()).unwrap());
+    let db = std::sync::Arc::new(crate::test_support::open_with_cached_schema(path.clone()).unwrap());
 
     let product = create_test_product(&db);
 
@@ -98,7 +98,7 @@ fn concurrent_writes_do_not_return_database_locked() {
 #[test]
 fn noop_status_patch_preserves_last_status_actor_for_task() {
     let path = temp_db_path("noop-status-actor-task");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:example/repo.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "C");
 
@@ -143,7 +143,7 @@ fn noop_status_patch_preserves_last_status_actor_for_task() {
 #[test]
 fn noop_status_patch_preserves_last_status_actor_for_project() {
     let path = temp_db_path("noop-status-actor-project");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Prod", None);
     let project = db
         .create_project(CreateProjectInput {
@@ -198,7 +198,7 @@ fn noop_status_patch_preserves_last_status_actor_for_project() {
 #[test]
 fn real_status_change_sets_last_status_actor_human_for_task() {
     let path = temp_db_path("real-status-actor-task");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:example/repo.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "C");
 
@@ -245,7 +245,7 @@ fn real_status_change_sets_last_status_actor_human_for_task() {
 #[test]
 fn engine_cannot_mark_project_done() {
     let path = temp_db_path("engine-project-completion-refused");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:example/repo.git"));
     let project = db
         .create_project(
@@ -291,7 +291,7 @@ fn engine_cannot_mark_project_done() {
 #[test]
 fn explicit_project_completion_with_open_tasks_records_basis_and_history() {
     let path = temp_db_path("explicit-project-completion-basis");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:example/repo.git"));
     let project = db
         .create_project(

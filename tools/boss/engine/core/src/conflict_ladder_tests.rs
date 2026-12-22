@@ -175,7 +175,7 @@ crate::stub_cube_client! { ScriptCube {
             // Rung 1 stamped the in-flight marker before calling us; snapshot
             // it through a fresh handle to prove it is durably on disk while
             // the rung is executing.
-            let peek_db = WorkDb::open(db_path.clone()).unwrap();
+            let peek_db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
             let marker = peek_db.get_conflict_resolution(attempt_id).unwrap().unwrap().mechanical_rung_in_flight;
             *self.marker_seen_during_rebase.lock().await = Some(marker);
         }
@@ -274,7 +274,7 @@ fn chore_merge_queue_detail(db: &WorkDb, id: &str) -> Option<String> {
 #[tokio::test]
 async fn rung1_clean_rebase_retires_attempt_at_rung_1_with_no_worker() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::new(Script::CleanPushed);
@@ -323,7 +323,7 @@ async fn rung1_deletion_tripwire_hit_halts_for_signoff_instead_of_retiring() {
     // ConflictResolutionSucceeded event, and no worker spawn (the caller
     // sees `HaltedForSignoff`, not `FellThrough`, so it never dispatches).
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::with_tripwire_findings(
@@ -373,7 +373,7 @@ async fn rung1_deletion_tripwire_hit_halts_for_signoff_instead_of_retiring() {
 #[tokio::test]
 async fn rung1_residual_conflicts_falls_through_and_releases() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::new(Script::Conflicts(vec!["src/lib.rs 2-sided conflict".to_owned()]));
@@ -406,7 +406,7 @@ async fn rung1_residual_conflicts_falls_through_and_releases() {
 #[tokio::test]
 async fn rung1_residual_conflicts_beyond_rung2_bound_declines_rung2() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, _chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::new(Script::Conflicts(vec![
@@ -433,7 +433,7 @@ async fn rung1_residual_conflicts_beyond_rung2_bound_declines_rung2() {
 #[tokio::test]
 async fn rung1_rebase_error_falls_through_and_releases() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, _chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::new(Script::RebaseErrors);
@@ -456,7 +456,7 @@ async fn rung1_rebase_error_falls_through_and_releases() {
 #[tokio::test]
 async fn rung1_clean_but_unpushed_falls_through() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::new(Script::CleanUnpushed);
@@ -481,7 +481,7 @@ async fn rung1_clean_but_unpushed_falls_through() {
 #[tokio::test]
 async fn rung1_ensure_repo_error_falls_through_without_lease() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, _chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::new(Script::EnsureRepoErrors);
@@ -508,7 +508,7 @@ async fn rung1_ensure_repo_error_falls_through_without_lease() {
 #[tokio::test]
 async fn rung1_lease_fails_once_then_retry_succeeds_and_proceeds() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, _chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::with_lease_failures(Script::CleanPushed, 1);
@@ -531,7 +531,7 @@ async fn rung1_lease_fails_once_then_retry_succeeds_and_proceeds() {
 #[tokio::test]
 async fn rung1_lease_fails_twice_reports_mechanical_rungs_unavailable() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, _chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::with_lease_failures(Script::CleanPushed, 2);
@@ -603,7 +603,7 @@ async fn rung0_live_resolves_a_lockfile_only_residue_including_on_a_second_confl
     // PR re-conflicts after a prior resolution" case from the operator
     // report), not just the first time.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
 
@@ -844,7 +844,7 @@ impl boss_command_runner::CommandRunner for MissingBaseLock {
 #[tokio::test]
 async fn module_lock_absent_on_base_regenerates_and_retires_without_an_agent() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore_id) = blocked_with_attempt(&db);
     let publisher = RecordingPublisher::default();
     let ws = tempdir().unwrap();
@@ -940,7 +940,7 @@ impl boss_command_runner::CommandRunner for PresentBaseLock {
 #[tokio::test]
 async fn module_lock_present_on_base_regenerates_and_retires_without_an_agent() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore_id) = blocked_with_attempt(&db);
     let publisher = RecordingPublisher::default();
     let ws = tempdir().unwrap();
@@ -982,7 +982,7 @@ async fn module_lock_present_on_base_regenerates_and_retires_without_an_agent() 
 #[tokio::test]
 async fn cargo_lock_present_on_base_regenerates_and_retires_without_an_agent() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore_id) = blocked_with_attempt(&db);
     let publisher = RecordingPublisher::default();
     let ws = tempdir().unwrap();
@@ -1025,7 +1025,7 @@ async fn cargo_lock_present_on_base_regenerates_and_retires_without_an_agent() {
 #[tokio::test]
 async fn ci_merge_rebase_rung0_resolved_lockfile_reclassifies_as_conflict_and_counts_once() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let product = create_test_product_with_repo(&db, "test-ci-rung0", Some("https://github.com/spinyfin/mono.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "CI merge rebase with Cargo.lock conflict");
     let pr_url = "https://github.com/spinyfin/mono/pull/42";
@@ -1148,13 +1148,13 @@ async fn mechanical_exits_persist_reasons_and_list_json_survives_reopen() {
     ] {
         let dir = tempdir().unwrap();
         let path = dir.path().join("boss.db");
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap();
         let (candidate, attempt, _) = blocked_with_attempt(&db);
         let publisher = RecordingPublisher::default();
         let cube = ScriptCube::new(script);
         try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt).await;
         drop(db);
-        let reopened = WorkDb::open(path).unwrap();
+        let reopened = boss_work_db::test_support::open_with_cached_schema(path).unwrap();
         // This is the query and serialization used by conflicts list --json.
         let rows = reopened
             .list_conflict_resolutions(None, &[], Some(&candidate.work_item_id), None)
@@ -1176,7 +1176,7 @@ async fn mechanical_exits_persist_reasons_and_list_json_survives_reopen() {
 #[test]
 fn agent_scheduling_keeps_the_mechanical_fallthrough_reason() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (_, attempt, _) = blocked_with_attempt(&db);
     record_tier(
         &db,
@@ -1200,7 +1200,7 @@ fn agent_scheduling_keeps_the_mechanical_fallthrough_reason() {
 #[test]
 fn rung0_declined_with_empty_lists_still_persists_a_reason() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (_, attempt, _) = blocked_with_attempt(&db);
     record_rung0_registry_decline(
         &db,
@@ -1224,7 +1224,7 @@ fn rung0_declined_with_empty_lists_still_persists_a_reason() {
 #[test]
 fn record_tier_falls_back_when_the_detail_string_is_empty() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (_, attempt, _) = blocked_with_attempt(&db);
     record_tier(&db, &attempt, "engine_rebase", "deferred", "   ");
     let row = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
@@ -1258,7 +1258,7 @@ async fn rung0_all_resolved_pushes_and_retires_at_rung_0() {
     // Drives rung 0 with a hermetic lockfile resolver injected through the
     // registry seam, so it needs no host `cargo` and never skips.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
 
@@ -1311,7 +1311,7 @@ async fn rung0_deletion_tripwire_hit_halts_for_signoff_instead_of_retiring() {
     // Same halt contract as rung 1 — a rung-0 push the deletion
     // tripwire flags must not auto-retire as a success.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
 
@@ -1366,7 +1366,7 @@ async fn rung0_deletion_tripwire_hit_halts_for_signoff_instead_of_retiring() {
 #[tokio::test]
 async fn rung0_declined_file_falls_through_without_pushing() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, _chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     let lease = CubeWorkspaceLease {
@@ -1409,7 +1409,7 @@ async fn rung0_declined_file_falls_through_without_pushing() {
 #[tokio::test]
 async fn lockfile_only_tool_failure_fails_the_attempt_loudly_without_pushing_or_worker_fallback() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, _) = blocked_with_attempt(&db);
     let publisher = Arc::new(RecordingPublisher::default());
     let workspace = tempdir().unwrap();
@@ -1460,7 +1460,7 @@ async fn rung0_declines_both_no_resolver_and_resolver_ran_files_together() {
     // (`DeclinedFile::matched_resolver`) and the ladder must fall through
     // cleanly for a batch mixing both, not just for one class in isolation.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, _chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     let lease = CubeWorkspaceLease {
@@ -1502,7 +1502,7 @@ async fn rung0_declines_both_no_resolver_and_resolver_ran_files_together() {
 #[tokio::test]
 async fn rung0_lockfile_only_push_failure_halts_without_a_worker() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
 
@@ -1546,7 +1546,7 @@ async fn rung0_lockfile_only_push_failure_halts_without_a_worker() {
 #[tokio::test]
 async fn rung0_seeds_resolvers_from_the_remote_cube_rebased_onto() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, _) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     let ws = tempdir().unwrap();
@@ -1601,7 +1601,7 @@ fn chore_blocked_attempt_id(db: &WorkDb, id: &str) -> Option<String> {
 #[tokio::test]
 async fn retire_with_already_terminal_attempt_still_clears_signal_and_broadcasts() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     // A concurrent abandon wins the race: the succeeded mark becomes a no-op.
@@ -1636,7 +1636,7 @@ async fn retire_with_already_terminal_attempt_still_clears_signal_and_broadcasts
 async fn mechanical_retire_clears_a_label_left_by_an_earlier_stop() {
     use boss_event_bus::{EventKind, TopicFilter};
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, first, chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
 
@@ -1697,7 +1697,7 @@ async fn mechanical_retire_clears_a_label_left_by_an_earlier_stop() {
 async fn mechanical_rung_marker_is_persisted_during_rung1_and_cleared_after_retire() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let (candidate, attempt, _chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     // The peek double snapshots the marker mid-rebase (rung 1 in flight).
@@ -1732,7 +1732,7 @@ async fn mechanical_rung_marker_is_persisted_during_rung1_and_cleared_after_reti
 #[tokio::test]
 async fn mechanical_rung_marker_is_cleared_on_fall_through() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, _chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::new(Script::Conflicts(vec!["src/lib.rs 2-sided conflict".to_owned()]));
@@ -1753,7 +1753,7 @@ async fn mechanical_rung_marker_is_cleared_on_fall_through() {
 #[tokio::test]
 async fn reconcile_recovers_orphaned_mechanical_attempt_and_frees_its_slot() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (_candidate, attempt, chore_id) = blocked_with_attempt(&db);
 
     // Model the incident: the engine stamped the in-flight rung-0 marker and
@@ -1834,7 +1834,7 @@ async fn reconcile_recovers_orphaned_mechanical_attempt_and_frees_its_slot() {
 #[tokio::test]
 async fn reconcile_recovers_bare_pending_attempt_with_no_mechanical_marker() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     // A bare pending, no-marker, no-revision attempt: no rung was ever
     // stamped (e.g. the engine died before entering rung 0, or between
     // rungs with no marker live). `rung` must be reported as `None`, not
@@ -1872,7 +1872,7 @@ async fn reconcile_recovers_bare_pending_attempt_with_no_mechanical_marker() {
 #[tokio::test]
 async fn reconcile_recovers_parent_when_blocked_attempt_row_is_missing() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     // `blocked_attempt_id` points at a row that no longer exists (e.g.
     // hard-deleted out of band). The LEFT JOIN reports `cr.id IS NULL`, so
     // there is nothing to abandon, but the parent must still be flipped
@@ -1905,7 +1905,7 @@ async fn reconcile_recovers_parent_when_blocked_attempt_row_is_missing() {
 #[tokio::test]
 async fn reconcile_leaves_revision_backed_and_terminal_attempts_alone() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
 
     // (a) A revision-backed in-flight attempt is owned by a dispatched worker
     // (supersede_if_stale handles a dead revision on re-detect), not this sweep.
@@ -1929,7 +1929,7 @@ async fn reconcile_leaves_revision_backed_and_terminal_attempts_alone() {
     // (b) A terminal (failed) attempt the parent still points at is a
     // legitimate resting state (churn/human-owned), not a wedge.
     let dir2 = tempdir().unwrap();
-    let db2 = WorkDb::open(dir2.path().join("boss.db")).unwrap();
+    let db2 = boss_work_db::test_support::open_with_cached_schema(dir2.path().join("boss.db")).unwrap();
     let (_c2, attempt2, chore2) = blocked_with_attempt(&db2);
     db2.mark_conflict_resolution_failed(&attempt2.id, "gave_up").unwrap();
 
@@ -1946,7 +1946,7 @@ async fn reconcile_leaves_revision_backed_and_terminal_attempts_alone() {
 #[tokio::test]
 async fn lockfile_only_conflict_with_failing_resolver_never_falls_through_to_a_worker() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     let ws = tempdir().unwrap();
@@ -1997,7 +1997,7 @@ fn conflicted_list_workspace() -> tempfile::TempDir {
 #[tokio::test]
 async fn rung0_applies_a_per_path_rule_from_the_recipes_file_beside_the_database() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     std::fs::write(dir.path().join("conflict-recipes.toml"), KEEP_BOTH_RULE).unwrap();
     let (candidate, attempt, chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -2033,7 +2033,7 @@ async fn rung0_without_a_rule_leaves_the_same_conflict_to_a_worker() {
     // No recipes file: the rule mechanism is inert until a
     // `conflict-recipes.toml` exists, and nothing built in claims this path.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, _chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
     let ws = conflicted_list_workspace();
@@ -2068,7 +2068,7 @@ async fn rung0_keep_both_resolution_is_still_halted_by_the_deletion_tripwire() {
     // judges the pushed result, not the resolver's intent. A flagged
     // deletion halts a keep-both resolution like any other.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     std::fs::write(dir.path().join("conflict-recipes.toml"), KEEP_BOTH_RULE).unwrap();
     let (candidate, attempt, chore_id) = blocked_with_attempt(&db);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -2097,7 +2097,7 @@ async fn rung0_keep_both_resolution_is_still_halted_by_the_deletion_tripwire() {
 #[tokio::test]
 async fn an_invalid_recipes_file_applies_none_of_its_rules() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     // The first rule is fine; the second has an unparsable glob.
     std::fs::write(
         dir.path().join("conflict-recipes.toml"),
@@ -2123,7 +2123,7 @@ async fn an_invalid_recipes_file_applies_none_of_its_rules() {
 #[test]
 fn conflict_rules_are_read_from_beside_the_work_database() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     assert!(load_conflict_rules(&db).is_empty(), "no file means no rules");
 
     std::fs::write(dir.path().join("conflict-recipes.toml"), KEEP_BOTH_RULE).unwrap();
@@ -2144,7 +2144,7 @@ fn a_github_read_that_still_shows_the_pre_push_head_is_not_the_rung_push() {
 #[test]
 fn conflict_rules_view_delivers_configured_recipes_and_keep_both_rules() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     assert_eq!(conflict_rules_view(&db), ConflictRulesView::default());
 
     std::fs::write(

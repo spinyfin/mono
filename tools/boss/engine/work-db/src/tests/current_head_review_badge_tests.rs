@@ -52,7 +52,7 @@ fn card(db: &WorkDb, product: &str, root: &str) -> Task {
 
 #[test]
 fn current_head_review_badge_never_projects_a_self_referencing_findings_revision() {
-    let db = WorkDb::open(temp_db_path("current-head-review-self-link")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("current-head-review-self-link")).unwrap();
     let product = make_revision_product(&db, "current-head-self-link");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8006");
     let revision = insert_revision_row(&db, &product, &root);
@@ -94,7 +94,7 @@ fn current_head_review_badge_never_projects_a_self_referencing_findings_revision
 
 #[test]
 fn current_head_review_badge_findings_revision_clean_then_new_unreviewed_head() {
-    let db = WorkDb::open(temp_db_path("current-head-review-transition")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("current-head-review-transition")).unwrap();
     let product = make_revision_product(&db, "current-head-transition");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8002");
     let revision = insert_revision_row(&db, &product, &root);
@@ -192,7 +192,7 @@ fn current_head_review_badge_findings_revision_clean_then_new_unreviewed_head() 
 
 #[test]
 fn current_head_review_badge_clean_does_not_imply_ready_with_ci_conflicts_or_pending_revisions() {
-    let db = WorkDb::open(temp_db_path("current-head-review-readiness")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("current-head-review-readiness")).unwrap();
     let product = make_revision_product(&db, "current-head-readiness");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8003");
     verdict(&db, &root, "clean", "completed_clean");
@@ -256,7 +256,7 @@ fn poll(db: &WorkDb, root: &str, sha: &str, ci: &str) {
 
 #[test]
 fn current_head_review_badge_ci_success_for_old_head_is_not_all_clear() {
-    let db = WorkDb::open(temp_db_path("current-head-review-ci-head")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("current-head-review-ci-head")).unwrap();
     let product = make_revision_product(&db, "current-head-ci-head");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8004");
     poll(&db, &root, "a", "success");
@@ -277,7 +277,7 @@ fn current_head_review_badge_ci_success_for_old_head_is_not_all_clear() {
 
 #[test]
 fn current_head_review_badge_done_card_without_matching_verdict_shows_no_badge() {
-    let db = WorkDb::open(temp_db_path("current-head-review-done")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("current-head-review-done")).unwrap();
     let product = make_revision_product(&db, "current-head-done");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8005");
     observe(&db, &root, None, "success", "mergeable");
@@ -329,7 +329,7 @@ fn findings_with_revision(db: &WorkDb, product: &str, root: &str, sha: &str) -> 
 
 #[test]
 fn current_head_review_badge_findings_revision_delivered_without_head_change_is_not_orange() {
-    let db = WorkDb::open(temp_db_path("current-head-review-no-commit-fix")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("current-head-review-no-commit-fix")).unwrap();
     let product = make_revision_product(&db, "current-head-no-commit-fix");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8006");
     observe(&db, &root, Some("h1"), "success", "mergeable");
@@ -429,7 +429,7 @@ fn current_head_review_badge_findings_revision_delivered_without_head_change_is_
 
 #[test]
 fn current_head_review_badge_findings_revision_with_new_commit_keeps_head_rules() {
-    let db = WorkDb::open(temp_db_path("current-head-review-commit-fix")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("current-head-review-commit-fix")).unwrap();
     let product = make_revision_product(&db, "current-head-commit-fix");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8007");
     observe(&db, &root, Some("h1"), "success", "mergeable");
@@ -484,7 +484,7 @@ fn current_head_review_badge_findings_revision_with_new_commit_keeps_head_rules(
 
 #[test]
 fn review_badge_follows_resolved_review_state_outside_the_review_lane() {
-    let db = WorkDb::open(temp_db_path("review-badge-lanes")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-badge-lanes")).unwrap();
     let product = make_revision_product(&db, "review-badge-lanes");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8010");
     let revision = insert_revision_row(&db, &product, &root);
@@ -510,7 +510,7 @@ fn review_badge_follows_resolved_review_state_outside_the_review_lane() {
 
 #[test]
 fn active_revision_inherits_current_head_findings_count() {
-    let db = WorkDb::open(temp_db_path("active-revision-findings-count")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("active-revision-findings-count")).unwrap();
     let product = make_revision_product(&db, "active-revision-findings-count");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8012");
     let revision = insert_revision_row(&db, &product, &root);
@@ -537,7 +537,7 @@ fn active_revision_inherits_current_head_findings_count() {
 
 #[test]
 fn review_badge_does_not_attribute_a_headless_verdict_to_a_legacy_reviewed_sha() {
-    let db = WorkDb::open(temp_db_path("review-badge-headless-verdict")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-badge-headless-verdict")).unwrap();
     let product = make_revision_product(&db, "review-badge-headless-verdict");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8011");
     db.create_attention_item(CreateAttentionItemInput {
@@ -577,7 +577,7 @@ fn review_badge_does_not_attribute_a_headless_verdict_to_a_legacy_reviewed_sha()
 
 #[test]
 fn single_item_primary_review_badge_matches_the_board_projection() {
-    let db = WorkDb::open(temp_db_path("single-item-primary-review-badge")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("single-item-primary-review-badge")).unwrap();
     let product = make_revision_product(&db, "single-item-badge");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8007");
     observe(&db, &root, Some("reviewed-head"), "success", "mergeable");
@@ -608,7 +608,7 @@ fn skip_execution(db: &WorkDb, owner: &str) -> String {
 /// findings history stays readable.
 #[test]
 fn current_head_review_badge_findings_revision_delivered_unmoved_with_skip_is_not_required() {
-    let db = WorkDb::open(temp_db_path("current-head-review-unmoved-skip")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("current-head-review-unmoved-skip")).unwrap();
     let product = make_revision_product(&db, "current-head-unmoved-skip");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8007");
     observe(&db, &root, Some("h1"), "success", "mergeable");
@@ -678,7 +678,7 @@ fn current_head_review_badge_findings_revision_delivered_unmoved_with_skip_is_no
 /// admission guard would let a second review of the same SHA through.
 #[test]
 fn skip_verdict_does_not_defeat_the_already_reviewed_at_head_guard() {
-    let db = WorkDb::open(temp_db_path("skip-verdict-already-reviewed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("skip-verdict-already-reviewed")).unwrap();
     let product = make_revision_product(&db, "skip-verdict-already-reviewed");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8008");
     observe(&db, &root, Some("h1"), "success", "mergeable");
@@ -701,7 +701,7 @@ fn skip_verdict_does_not_defeat_the_already_reviewed_at_head_guard() {
 /// "not reviewed" nor "review not required".
 #[test]
 fn merged_card_without_a_verdict_for_its_head_shows_no_review_state() {
-    let db = WorkDb::open(temp_db_path("done-card-no-verdict")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("done-card-no-verdict")).unwrap();
     let product = make_revision_product(&db, "done-card-no-verdict");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8009");
     observe(&db, &root, Some("h1"), "success", "mergeable");
@@ -718,7 +718,7 @@ fn merged_card_without_a_verdict_for_its_head_shows_no_review_state() {
 /// failed newest one) both stand down.
 #[test]
 fn dead_review_recovery_eligibility_matches_the_recovery_sweep() {
-    let db = WorkDb::open(temp_db_path("dead-review-equivalence")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dead-review-equivalence")).unwrap();
     let product = make_revision_product(&db, "dead-review-equivalence");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8010");
     observe(&db, &root, Some("h1"), "success", "mergeable");
@@ -770,7 +770,8 @@ fn dead_review_recovery_eligibility_matches_the_recovery_sweep() {
 /// root. The board projection and recovery sweep must agree on them too.
 #[test]
 fn dead_review_recovery_eligibility_matches_the_recovery_sweep_for_legacy_revision_owned_attempt() {
-    let db = WorkDb::open(temp_db_path("dead-review-legacy-revision-equivalence")).unwrap();
+    let db =
+        crate::test_support::open_with_cached_schema(temp_db_path("dead-review-legacy-revision-equivalence")).unwrap();
     let product = make_revision_product(&db, "dead-review-legacy-revision-equivalence");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/8011");
     observe(&db, &root, Some("h1"), "success", "mergeable");

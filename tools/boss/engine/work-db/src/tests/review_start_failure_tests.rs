@@ -5,7 +5,7 @@ use super::*;
 /// clean verdict from a single source.
 #[test]
 fn quorum_fails_the_batch_when_fewer_than_two_leaves_report() {
-    let db = WorkDb::open(temp_db_path("quorum-insufficient")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("quorum-insufficient")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id.clone(), "review target");
     let executions: Vec<_> = (0..3)
@@ -102,7 +102,7 @@ fn quorum_fails_the_batch_when_fewer_than_two_leaves_report() {
 /// sweep, and fails before start again.
 #[test]
 fn quorum_failure_names_reviewers_that_never_started_and_the_spent_generation_cap() {
-    let db = WorkDb::open(temp_db_path("quorum-never-started")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("quorum-never-started")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id.clone(), "review target");
     db.connect()

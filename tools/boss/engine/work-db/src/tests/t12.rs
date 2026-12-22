@@ -15,7 +15,7 @@ use super::*;
 /// of discovering the state change during a later debugging session.
 #[test]
 fn mark_chore_pr_merged_surfaces_moot_revision_archival() {
-    let db = WorkDb::open(temp_db_path("rev-moot-surfaced")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-moot-surfaced")).unwrap();
     let product_id = make_revision_product(&db, "moot-surfaced");
     let pr_url = "https://github.com/spinyfin/mono/pull/823";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -102,7 +102,7 @@ fn mark_chore_pr_merged_surfaces_moot_revision_archival() {
 /// just strands a phantom pending row.
 #[test]
 fn request_execution_refuses_archived_work_item() {
-    let db = WorkDb::open(temp_db_path("request-execution-refuses-archived")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("request-execution-refuses-archived")).unwrap();
     let product_id = make_revision_product(&db, "req-exec-archived");
     let chore = create_test_chore_manual(&db, product_id.clone(), "archived chore");
 
@@ -148,7 +148,7 @@ fn request_execution_refuses_archived_work_item() {
 /// by a silent revert the incident reported.
 #[test]
 fn move_off_archived_moot_revision_is_refused() {
-    let db = WorkDb::open(temp_db_path("move-off-archived-moot-refused")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("move-off-archived-moot-refused")).unwrap();
     let product_id = make_revision_product(&db, "move-refused");
     let pr_url = "https://github.com/spinyfin/mono/pull/824";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -190,7 +190,7 @@ fn move_off_archived_moot_revision_is_refused() {
 /// will provably re-archive.
 #[test]
 fn move_off_archived_revision_with_open_chain_root_succeeds() {
-    let db = WorkDb::open(temp_db_path("move-off-archived-open-root-ok")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("move-off-archived-open-root-ok")).unwrap();
     let product_id = make_revision_product(&db, "move-ok");
     let pr_url = "https://github.com/spinyfin/mono/pull/825";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -235,7 +235,7 @@ fn move_off_archived_revision_with_open_chain_root_succeeds() {
 /// minting a `ready` row.
 #[test]
 fn dependency_unblock_of_moot_revision_does_not_strand_ready_execution() {
-    let db = WorkDb::open(temp_db_path("dep-unblock-moot-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dep-unblock-moot-revision")).unwrap();
     let product_id = make_revision_product(&db, "dep-unblock-moot");
     let pr_url = "https://github.com/spinyfin/mono/pull/826";
     let parent_id = make_done_chore(&db, &product_id, pr_url);
@@ -282,7 +282,7 @@ fn dependency_unblock_of_moot_revision_does_not_strand_ready_execution() {
 /// the backstop for the create-time guards.
 #[test]
 fn abandon_stranded_executions_on_closed_work_items_sweep() {
-    let db = WorkDb::open(temp_db_path("abandon-stranded-sweep")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-stranded-sweep")).unwrap();
     let product_id = make_revision_product(&db, "stranded-sweep");
     let chore = create_test_chore_manual(&db, product_id.clone(), "stranded");
 
@@ -331,7 +331,7 @@ fn abandon_stranded_executions_on_closed_work_items_sweep() {
 /// this startup backstop just because its bound work item reads `done`.
 #[test]
 fn abandon_stranded_executions_on_closed_work_items_exempts_post_merge_review_members() {
-    let db = WorkDb::open(temp_db_path("abandon-stranded-post-merge-exempt")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-stranded-post-merge-exempt")).unwrap();
     let product_id = make_revision_product(&db, "stranded-post-merge");
     let cycle_root = create_test_chore_manual(&db, product_id, "post-merge-root");
 
@@ -398,7 +398,7 @@ fn abandon_stranded_executions_on_closed_work_items_exempts_post_merge_review_me
 /// reason must survive — `update_task` must not blanket-null it.
 #[test]
 fn human_archive_keeps_a_supplied_reason() {
-    let db = WorkDb::open(temp_db_path("human-archive-keeps-reason")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("human-archive-keeps-reason")).unwrap();
     let product_id = make_revision_product(&db, "human-keep-reason");
     let chore = create_test_chore_manual(&db, product_id, "archive me");
 
@@ -431,7 +431,7 @@ fn human_archive_keeps_a_supplied_reason() {
 /// manual mechanism or drop the reason.
 #[test]
 fn boss_archive_requires_a_reason_and_stamps_its_own_mechanism() {
-    let db = WorkDb::open(temp_db_path("boss-archive-reason")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boss-archive-reason")).unwrap();
     let product_id = make_revision_product(&db, "boss-archive-reason");
     let chore = create_test_chore_manual(&db, product_id.clone(), "archive me");
 
@@ -482,7 +482,7 @@ fn boss_archive_requires_a_reason_and_stamps_its_own_mechanism() {
 /// `archived_reason` from the armed rationale when the patch omitted one.
 #[test]
 fn boothby_archive_uses_armed_verb_and_rationale() {
-    let db = WorkDb::open(temp_db_path("boothby-archive-provenance")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-archive-provenance")).unwrap();
     let product_id = make_revision_product(&db, "boothby-archive-prov");
     let chore = create_test_chore_manual(&db, product_id, "stale chore");
     db.connect()
@@ -529,7 +529,7 @@ fn boothby_archive_uses_armed_verb_and_rationale() {
 /// by the archival-provenance invariant.
 #[test]
 fn archived_reason_on_a_non_archived_row_is_refused() {
-    let db = WorkDb::open(temp_db_path("archived-reason-not-archived")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("archived-reason-not-archived")).unwrap();
     let product_id = make_revision_product(&db, "reason-not-archived");
     let chore = create_test_chore_manual(&db, product_id, "still open");
 

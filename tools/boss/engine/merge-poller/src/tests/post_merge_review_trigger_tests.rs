@@ -83,7 +83,7 @@ fn merged_probe(pr_url: &str, merge_commit_oid: Option<&str>, head_ref_oid: Opti
 #[tokio::test]
 async fn no_post_merge_review_without_a_pre_merge_batch_on_record() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/501";
     let (product_id, work_item_id) = make_chore_in_review(&db, "C-no-pre-merge-batch", pr);
     let publisher = RecordingPublisher::default();
@@ -104,7 +104,7 @@ async fn no_post_merge_review_without_a_pre_merge_batch_on_record() {
 #[tokio::test]
 async fn no_post_merge_review_when_pre_merge_profile_is_not_deep() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/502";
     let (product_id, work_item_id) = make_chore_in_review(&db, "C-standard-profile", pr);
     seed_pre_merge_batch(&db, &work_item_id, "head-sha-1", ReviewProfile::Standard);
@@ -128,7 +128,7 @@ async fn no_post_merge_review_when_pre_merge_profile_is_not_deep() {
 #[tokio::test]
 async fn deep_pr_gets_a_post_merge_batch_keyed_on_the_merge_commit_and_is_idempotent() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/503";
     let (product_id, work_item_id) = make_chore_in_review(&db, "C-deep-profile", pr);
     seed_pre_merge_batch(&db, &work_item_id, "head-sha-1", ReviewProfile::Deep);
@@ -172,7 +172,7 @@ async fn deep_pr_gets_a_post_merge_batch_keyed_on_the_merge_commit_and_is_idempo
 #[tokio::test]
 async fn skips_when_only_head_ref_oid_is_available() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/504";
     let (product_id, work_item_id) = make_chore_in_review(&db, "C-no-merge-commit", pr);
     seed_pre_merge_batch(&db, &work_item_id, "head-sha-1", ReviewProfile::Deep);
@@ -198,7 +198,7 @@ async fn skips_when_only_head_ref_oid_is_available() {
 #[tokio::test]
 async fn skips_when_neither_merge_commit_nor_head_sha_is_available() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/505";
     let (product_id, work_item_id) = make_chore_in_review(&db, "C-no-sha-at-all", pr);
     seed_pre_merge_batch(&db, &work_item_id, "head-sha-1", ReviewProfile::Deep);
@@ -224,7 +224,7 @@ async fn review_minted_families_are_skipped() {
     for minted in [false, true] {
         for revision in [false, true] {
             let dir = tempdir().unwrap();
-            let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+            let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
             let pr = "https://github.com/foo/bar/pull/506";
             let (product_id, root) = make_chore_in_review(&db, "follow-up", pr);
             if minted {
@@ -273,7 +273,7 @@ async fn review_minted_families_are_skipped() {
 #[tokio::test]
 async fn legacy_review_provenance_is_resolved_through_the_verdict_batch() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/507";
     let (product, origin) = make_chore_in_review(&db, "origin", pr);
     let source = db
@@ -339,7 +339,7 @@ async fn size_treatment_uses_frozen_metadata_and_preserves_deep_profile() {
     ] {
         for treated in [false, true] {
             let dir = tempdir().unwrap();
-            let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+            let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
             let pr = "https://github.com/foo/bar/pull/600";
             let (product_id, root) = make_chore_in_review(&db, "size-policy", pr);
             let mut snapshot = classification(ReviewProfile::Deep);

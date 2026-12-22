@@ -14,7 +14,7 @@ const FIXTURE_PRAGMAS: &str = "PRAGMA synchronous = OFF; PRAGMA journal_mode = M
 /// to this file.
 static SEEDED: LazyLock<(tempfile::TempDir, PathBuf)> = LazyLock::new(|| {
     let (dir, path) = disk_db_path("scale-fixture");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     seed(&db.connect().unwrap());
     // The in-memory journal leaves nothing beside the database file, and
     // closing the only connection means no page is still unwritten.
@@ -670,7 +670,7 @@ fn work_tree_authorized_snapshot_measurement() {
             .unwrap()
             .success()
     );
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product: String = db
         .connect()
         .unwrap()

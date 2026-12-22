@@ -33,7 +33,7 @@ fn sql(db: &WorkDb, statement: &str, params: impl rusqlite::Params) {
 /// yet recorded for the hold: the state before any admission or completion
 /// has named the head its review is for.
 fn held(label: &str) -> Held {
-    let db = WorkDb::open(temp_db_path(label)).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path(label)).unwrap();
     let product_id = make_revision_product(&db, label);
     let root_id = make_in_review_chore(&db, &product_id, PR_URL);
     let checker = FakePrStateChecker::always(PrOpenState::Open);

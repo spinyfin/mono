@@ -87,7 +87,7 @@ fn migration_replay_recovers_legacy_zero_share_reset() {
         );
     }
     drop(fx);
-    let upgraded = WorkDb::open(path).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
     assert!(upgraded.active_post_start_failure_streaks().unwrap().is_empty());
     upgraded.set_post_start_streak_intentional_outcomes(false).unwrap();
     assert!(upgraded.active_post_start_failure_streaks().unwrap().is_empty());

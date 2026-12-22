@@ -48,22 +48,22 @@ mod tests {
     fn defaults_off_and_persists_both_levels_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap();
         assert!(!snapshot(&db).unwrap().enabled);
         assert!(!snapshot(&db).unwrap().default_enabled);
         set(&db, true).unwrap();
         assert!(enabled(&db).unwrap());
         drop(db);
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap();
         assert!(enabled(&db).unwrap());
         set(&db, false).unwrap();
         drop(db);
-        assert!(!enabled(&WorkDb::open(path.clone()).unwrap()).unwrap());
+        assert!(!enabled(&boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap()).unwrap());
     }
 
     #[test]
     fn unknown_stored_level_defaults_off() {
-        let db = WorkDb::open(":memory:".into()).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(":memory:".into()).unwrap();
         db.set_metadata(SETTING_KEY, "unknown").unwrap();
         assert!(!enabled(&db).unwrap());
         assert!(!snapshot(&db).unwrap().enabled);

@@ -93,7 +93,7 @@ fn ready_execution(db: &WorkDb, work_item_id: &str, kind: ExecutionKind) -> Work
 fn explicit_launch_admits_only_its_lineage_after_database_reload() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let focused = project(&db, &product.id, "Focused", false);
     let focus = focus_on_project(&focused.id);
@@ -152,7 +152,7 @@ fn explicit_launch_admits_only_its_lineage_after_database_reload() {
         )
         .unwrap();
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let restored_focus = db.load_dispatch_focus().unwrap();
     assert_eq!(restored_focus, focus);
     let expected: HashSet<_> = held.iter().map(|execution| execution.id.clone()).collect();
@@ -166,7 +166,7 @@ fn explicit_launch_admits_only_its_lineage_after_database_reload() {
 
 #[test]
 fn launching_an_intermediate_revision_admits_descendants_but_not_its_root_or_siblings() {
-    let db = WorkDb::open(temp_db_path("focus-launched-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-launched-revision")).unwrap();
     let product = create_test_product(&db);
     let focus = focus_on_project("proj_elsewhere");
     let root = merged_origin(&db, &product.id, None, "Unlaunched root");
@@ -188,7 +188,7 @@ fn launching_an_intermediate_revision_admits_descendants_but_not_its_root_or_sib
 
 #[test]
 fn a_refused_launch_and_a_pause_only_override_do_not_grant_focus_admission() {
-    let db = WorkDb::open(temp_db_path("focus-launch-refusal")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-launch-refusal")).unwrap();
     let product = create_test_product(&db);
     let focus = focus_on_project("proj_elsewhere");
     let task = create_test_chore_manual(&db, &product.id, "Pause override");
@@ -218,7 +218,7 @@ fn a_refused_launch_and_a_pause_only_override_do_not_grant_focus_admission() {
 
 #[test]
 fn an_empty_focus_set_contains_everything() {
-    let db = WorkDb::open(temp_db_path("focus-empty")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-empty")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Anything");
     let focus = DispatchFocus::default();
@@ -234,7 +234,7 @@ fn an_empty_focus_set_contains_everything() {
 
 #[test]
 fn a_focused_project_admits_its_tasks_and_design_seed_task_and_nothing_else() {
-    let db = WorkDb::open(temp_db_path("focus-project")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-project")).unwrap();
     let product = create_test_product(&db);
     let focused = project(&db, &product.id, "Focused", true);
     let other = project(&db, &product.id, "Other", true);
@@ -277,7 +277,7 @@ fn a_focused_project_admits_its_tasks_and_design_seed_task_and_nothing_else() {
 
 #[test]
 fn a_focused_product_admits_every_project_and_loose_work_in_it() {
-    let db = WorkDb::open(temp_db_path("focus-product")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-product")).unwrap();
     let focused = create_test_product_named(&db, "Focused");
     let other = create_test_product_named(&db, "Other");
     let in_project = {
@@ -295,7 +295,7 @@ fn a_focused_product_admits_every_project_and_loose_work_in_it() {
 
 #[test]
 fn a_revision_is_in_scope_through_its_chain_root() {
-    let db = WorkDb::open(temp_db_path("focus-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-revision")).unwrap();
     let product = create_test_product(&db);
     let focused = project(&db, &product.id, "Focused", false);
     let other = project(&db, &product.id, "Other", false);
@@ -321,7 +321,7 @@ fn a_revision_is_in_scope_through_its_chain_root() {
 
 #[test]
 fn a_post_merge_followup_is_in_scope_through_its_origin_even_after_leaving_the_project() {
-    let db = WorkDb::open(temp_db_path("focus-followup")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-followup")).unwrap();
     let product = create_test_product(&db);
     let focused = project(&db, &product.id, "Focused", false);
     let other = project(&db, &product.id, "Other", false);
@@ -354,7 +354,7 @@ fn a_post_merge_followup_is_in_scope_through_its_origin_even_after_leaving_the_p
 
 #[test]
 fn review_executions_are_attributed_to_the_task_they_review() {
-    let db = WorkDb::open(temp_db_path("focus-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-review")).unwrap();
     let product = create_test_product(&db);
     let focused = project(&db, &product.id, "Focused", false);
     let other = project(&db, &product.id, "Other", false);
@@ -374,7 +374,7 @@ fn review_executions_are_attributed_to_the_task_they_review() {
 
 #[test]
 fn an_unattributable_execution_is_out_of_scope() {
-    let db = WorkDb::open(temp_db_path("focus-unattributable")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-unattributable")).unwrap();
     let product = create_test_product(&db);
     let focus = focus_on_product(&product.id);
     assert!(!in_focus(&db, "task_does_not_exist", &focus));
@@ -387,7 +387,7 @@ fn an_unattributable_execution_is_out_of_scope() {
 
 #[test]
 fn the_focus_set_round_trips_through_the_metadata_kv() {
-    let db = WorkDb::open(temp_db_path("focus-persist")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-persist")).unwrap();
     assert_eq!(db.load_dispatch_focus().unwrap(), DispatchFocus::default());
     let mut focus = focus_on_project("proj_a");
     focus.insert(DispatchFocusTargetKind::Product, "prod_b".to_owned());
@@ -399,7 +399,7 @@ fn the_focus_set_round_trips_through_the_metadata_kv() {
 
 #[test]
 fn targets_resolve_by_id_short_id_and_product_slug_and_refuse_tasks() {
-    let db = WorkDb::open(temp_db_path("focus-targets")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-targets")).unwrap();
     let product = create_test_product(&db);
     let focused = project(&db, &product.id, "Focused", false);
     let task = project_task(&db, &product.id, &focused.id, "A task");
@@ -439,7 +439,7 @@ fn targets_resolve_by_id_short_id_and_product_slug_and_refuse_tasks() {
 
 #[test]
 fn describe_resolves_names_and_survives_missing_rows() {
-    let db = WorkDb::open(temp_db_path("focus-describe")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-describe")).unwrap();
     let product = create_test_product(&db);
     let focused = project(&db, &product.id, "Focused", false);
     let mut focus = focus_on_project(&focused.id);
@@ -475,7 +475,7 @@ fn comment_on(db: &WorkDb, artifact_kind: &str, artifact_id: &str) -> WorkCommen
 fn answer_agent_on_a_pr_doc_comment_follows_the_design_task_that_owns_the_doc() {
     const REPO: &str = "https://github.com/acme/widget.git";
     const DOC_PATH: &str = "docs/design.md";
-    let db = WorkDb::open(temp_db_path("focus-answer-pr-doc")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-answer-pr-doc")).unwrap();
     let product = create_test_product(&db);
     let focused = project(&db, &product.id, "Focused", true);
     let other = project(&db, &product.id, "Other", true);

@@ -99,7 +99,7 @@ fn observations_survive_restart_and_failed_emission_retries() {
     db.observe_merge_lifecycle(&task, "deferred", "waiting_for_review");
     let path = db.path().to_path_buf();
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let history = db.list_task_field_audit(&task).unwrap();
     let events: Vec<_> = history.iter().filter(|row| row.property == "merge_intent").collect();
     assert_eq!(events.len(), 2, "unchanged deferral is coalesced");
@@ -117,7 +117,7 @@ fn observations_survive_restart_and_failed_emission_retries() {
     assert_eq!(attempted, 2);
     let path = db.path().to_path_buf();
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let mut emitted = vec![];
     db.emit_merge_intent_audit(|event| {
         emitted.push(event.clone());
@@ -236,9 +236,9 @@ fn upgrade_preserves_old_intents_without_inventing_callers_and_is_idempotent() {
         .unwrap();
     let path = db.path().to_path_buf();
     drop(db);
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
 
     let waiting_events: Vec<_> = db
         .list_task_field_audit(&task)

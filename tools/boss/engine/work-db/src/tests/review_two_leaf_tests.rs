@@ -4,7 +4,7 @@ use super::*;
 #[test]
 fn both_reports_dispatch_supervisor_and_grok_citations_are_rejected() {
     for profile in [ReviewProfile::Light, ReviewProfile::Standard, ReviewProfile::Deep] {
-        let db = WorkDb::open(temp_db_path("two-leaf-verdict")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path("two-leaf-verdict")).unwrap();
         let product = create_test_product(&db);
         let root = create_test_chore_manual(&db, product.id, "review target");
         let mut input = batch_input(root.id.clone(), "head-sha", ReviewBatchPhase::PreMerge);
@@ -84,7 +84,7 @@ fn both_reports_dispatch_supervisor_and_grok_citations_are_rejected() {
 
 #[test]
 fn new_batch_fails_if_either_leaf_exhausts_its_retry() {
-    let db = WorkDb::open(temp_db_path("two-leaf-insufficient")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("two-leaf-insufficient")).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, product.id, "review target");
     let (batch, _) = db

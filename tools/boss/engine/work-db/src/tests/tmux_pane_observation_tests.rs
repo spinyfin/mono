@@ -17,7 +17,7 @@ fn dead_record() -> TmuxPaneObservationRecord {
 
 #[test]
 fn pane_observation_survives_identity_clear() {
-    let db = WorkDb::open(temp_db_path("tmux-pane-observation")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("tmux-pane-observation")).unwrap();
     let (execution_id, token) = start_tmux_run(&db);
     let record = dead_record();
 
@@ -63,7 +63,7 @@ fn pane_observation_survives_identity_clear() {
 
 #[test]
 fn unreadable_observation_is_not_an_observed_dead_pane() {
-    let db = WorkDb::open(temp_db_path("tmux-pane-observation-unreadable")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("tmux-pane-observation-unreadable")).unwrap();
     let (execution_id, token) = start_tmux_run(&db);
     let unreadable = TmuxPaneObservationRecord {
         kind: TmuxPaneObservationKind::Unreadable,
@@ -91,7 +91,7 @@ fn unreadable_observation_is_not_an_observed_dead_pane() {
 
 #[test]
 fn session_missing_observation_is_not_an_observed_dead_pane() {
-    let db = WorkDb::open(temp_db_path("tmux-pane-observation-absent")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("tmux-pane-observation-absent")).unwrap();
     let (execution_id, token) = start_tmux_run(&db);
     let absent = TmuxPaneObservationRecord {
         kind: TmuxPaneObservationKind::SessionMissing,
@@ -110,7 +110,7 @@ fn session_missing_observation_is_not_an_observed_dead_pane() {
 
 #[test]
 fn stale_spawn_token_matches_no_row_and_writes_nothing() {
-    let db = WorkDb::open(temp_db_path("tmux-pane-observation-stale-token")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("tmux-pane-observation-stale-token")).unwrap();
     let (execution_id, _token) = start_tmux_run(&db);
 
     // A token that changed between probe and write (e.g. a resume minted a
@@ -131,7 +131,8 @@ fn stale_spawn_token_matches_no_row_and_writes_nothing() {
 
 #[test]
 fn latest_run_without_an_observation_does_not_fall_back_to_an_older_run() {
-    let db = WorkDb::open(temp_db_path("tmux-pane-observation-current-run-only")).unwrap();
+    let db =
+        crate::test_support::open_with_cached_schema(temp_db_path("tmux-pane-observation-current-run-only")).unwrap();
     let (execution_id, token) = start_tmux_run(&db);
     db.record_tmux_pane_observation(&execution_id, &token, &dead_record())
         .unwrap()
@@ -164,7 +165,7 @@ fn latest_run_without_an_observation_does_not_fall_back_to_an_older_run() {
 
 #[test]
 fn dead_observation_is_not_clobbered_by_a_later_alive_poll() {
-    let db = WorkDb::open(temp_db_path("tmux-pane-observation-dead-guard")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("tmux-pane-observation-dead-guard")).unwrap();
     let (execution_id, token) = start_tmux_run(&db);
 
     let dead_outcome = db

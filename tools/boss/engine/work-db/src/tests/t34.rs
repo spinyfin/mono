@@ -51,7 +51,7 @@ fn fixture_timeout_question() -> boss_protocol::OperatorQuestion {
 /// execution survives the next reconcile tick, and a worker can pick it up.
 #[test]
 fn ci_fix_revision_question_answered_yes_resumes_after_attempt_retired() {
-    let db = WorkDb::open(temp_db_path("ci-fix-question-yes-resume")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ci-fix-question-yes-resume")).unwrap();
     let product_id = make_revision_product(&db, "ci-fix-q-yes");
     let pr_url = "https://github.com/spinyfin/mono/pull/3142";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -144,7 +144,7 @@ fn ci_fix_revision_question_answered_yes_resumes_after_attempt_retired() {
 /// block, and produce a run that the next reconcile does not abandon.
 #[test]
 fn manual_start_of_ci_fix_revision_with_retired_attempt_reopens_it() {
-    let db = WorkDb::open(temp_db_path("ci-fix-manual-start-retired")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ci-fix-manual-start-retired")).unwrap();
     let product_id = make_revision_product(&db, "ci-fix-manual");
     let pr_url = "https://github.com/spinyfin/mono/pull/3143";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -213,7 +213,7 @@ fn manual_start_of_ci_fix_revision_with_retired_attempt_reopens_it() {
 /// still win: attempt re-opened, row unblocked, execution survives.
 #[test]
 fn kanban_drag_of_ci_fix_revision_with_retired_attempt_wins_the_reconcile_race() {
-    let db = WorkDb::open(temp_db_path("ci-fix-drag-retired")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ci-fix-drag-retired")).unwrap();
     let product_id = make_revision_product(&db, "ci-fix-drag");
     let pr_url = "https://github.com/spinyfin/mono/pull/3144";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -265,7 +265,7 @@ fn kanban_drag_of_ci_fix_revision_with_retired_attempt_wins_the_reconcile_race()
 /// treatment as a `ci_remediations` one.
 #[test]
 fn manual_start_of_merge_conflict_revision_with_retired_attempt_reopens_it() {
-    let db = WorkDb::open(temp_db_path("crz-manual-start-retired")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("crz-manual-start-retired")).unwrap();
     let product_id = make_revision_product(&db, "crz-manual");
     let pr_url = "https://github.com/spinyfin/mono/pull/3145";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -325,7 +325,7 @@ fn manual_start_of_merge_conflict_revision_with_retired_attempt_reopens_it() {
 /// nothing to re-open, attempt untouched, one execution.
 #[test]
 fn manual_start_of_ci_fix_revision_with_active_attempt_leaves_it_alone() {
-    let db = WorkDb::open(temp_db_path("ci-fix-manual-start-active")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ci-fix-manual-start-active")).unwrap();
     let product_id = make_revision_product(&db, "ci-fix-manual-active");
     let pr_url = "https://github.com/spinyfin/mono/pull/3146";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -351,7 +351,7 @@ fn manual_start_of_ci_fix_revision_with_active_attempt_leaves_it_alone() {
 /// nothing.
 #[test]
 fn manual_start_of_ci_fix_revision_refused_when_parent_pr_closed() {
-    let db = WorkDb::open(temp_db_path("ci-fix-manual-start-parent-closed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ci-fix-manual-start-parent-closed")).unwrap();
     let product_id = make_revision_product(&db, "ci-fix-parent-closed");
     let pr_url = "https://github.com/spinyfin/mono/pull/3147";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -411,7 +411,7 @@ fn insert_pending_conflict_attempt(db: &WorkDb, product_id: &str, chore_id: &str
 /// same start is accepted once the conflict attempt has retired.
 #[test]
 fn manual_start_of_ci_fix_revision_refused_while_conflict_resolution_is_active() {
-    let db = WorkDb::open(temp_db_path("ci-fix-manual-start-conflict-active")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ci-fix-manual-start-conflict-active")).unwrap();
     let product_id = make_revision_product(&db, "ci-fix-conflict-active");
     let pr_url = "https://github.com/spinyfin/mono/pull/3150";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -500,7 +500,7 @@ fn manual_start_of_ci_fix_revision_refused_while_conflict_resolution_is_active()
 /// conflict resolution.
 #[test]
 fn conflict_preemption_only_refuses_ci_fix_reopens() {
-    let db = WorkDb::open(temp_db_path("crz-manual-start-conflict-active")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("crz-manual-start-conflict-active")).unwrap();
     let product_id = make_revision_product(&db, "crz-conflict-active");
     let pr_url = "https://github.com/spinyfin/mono/pull/3151";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -614,7 +614,8 @@ fn assert_revision_settled(db: &WorkDb, revision_id: &str, name: &str, succeeded
 fn reconcile_active_dispatch_does_not_reopen_retired_attempt() {
     for succeeded in [false, true] {
         let name = if succeeded { "succeeded" } else { "failed" };
-        let db = WorkDb::open(temp_db_path(&format!("ci-fix-reconcile-active-{name}"))).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path(&format!("ci-fix-reconcile-active-{name}")))
+            .unwrap();
         let (product_id, rem_id, revision_id, _exec) =
             active_revision_with_retired_attempt(&db, &format!("rad-{name}"), succeeded);
 
@@ -632,7 +633,7 @@ fn reconcile_active_dispatch_does_not_reopen_retired_attempt() {
 #[tokio::test]
 async fn settling_retired_revision_publishes_its_board_change() {
     use boss_event_bus::{Event, EventKind, TopicFilter};
-    let db = WorkDb::open(temp_db_path("retired-revision-board-change")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("retired-revision-board-change")).unwrap();
     let (product_id, _rem_id, revision_id, _execution_id) =
         active_revision_with_retired_attempt(&db, "board-change", true);
     let mut sub = db.event_bus().subscribe(TopicFilter::kind(EventKind::WorkItemChanged));
@@ -655,7 +656,8 @@ async fn settling_retired_revision_publishes_its_board_change() {
 fn rescan_active_dispatch_does_not_reopen_retired_attempt() {
     for succeeded in [false, true] {
         let name = if succeeded { "succeeded" } else { "failed" };
-        let db = WorkDb::open(temp_db_path(&format!("ci-fix-rescan-active-{name}"))).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path(&format!("ci-fix-rescan-active-{name}")))
+            .unwrap();
         let (product_id, rem_id, revision_id, _exec) =
             active_revision_with_retired_attempt(&db, &format!("rsc-{name}"), succeeded);
 
@@ -675,7 +677,8 @@ fn rescan_active_dispatch_does_not_reopen_retired_attempt() {
 fn automatic_request_execution_does_not_reopen_retired_attempt() {
     for succeeded in [false, true] {
         let name = if succeeded { "succeeded" } else { "failed" };
-        let db = WorkDb::open(temp_db_path(&format!("ci-fix-auto-no-reopen-{name}"))).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path(&format!("ci-fix-auto-no-reopen-{name}")))
+            .unwrap();
         let (product_id, rem_id, revision_id, _exec) =
             active_revision_with_retired_attempt(&db, &format!("auto-{name}"), succeeded);
         db.reconcile_product_executions(&product_id).unwrap();
@@ -702,7 +705,7 @@ fn automatic_request_execution_does_not_reopen_retired_attempt() {
 /// attempt.
 #[test]
 fn explicit_start_reopens_succeeded_attempt() {
-    let db = WorkDb::open(temp_db_path("ci-fix-explicit-succeeded")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ci-fix-explicit-succeeded")).unwrap();
     let product_id = make_revision_product(&db, "ci-fix-explicit-succ");
     let pr_url = "https://github.com/spinyfin/mono/pull/3149";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -731,7 +734,7 @@ fn explicit_start_reopens_succeeded_attempt() {
 #[test]
 fn answering_a_gated_revision_records_the_answer_and_waits_for_its_gate() {
     for (answer, split_question) in [(true, false), (false, false), (true, true), (false, true)] {
-        let db = WorkDb::open(temp_db_path("gated-revision-answer")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path("gated-revision-answer")).unwrap();
         let product_id = make_revision_product(&db, "gated-answer");
         let pr_url = "https://github.com/spinyfin/mono/pull/3150";
         let chore_id = make_in_review_chore(&db, &product_id, pr_url);

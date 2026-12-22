@@ -2,7 +2,7 @@ use super::helpers::*;
 use super::recovery_restage::bookmark_targets;
 
 pub(super) fn blocked_pair(path: &std::path::Path) -> (Arc<WorkDb>, WorkExecution, WorkExecution) {
-    let db = Arc::new(WorkDb::open(path.to_path_buf()).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path.to_path_buf()).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id, "Blocked revision");
     let prior = db
@@ -752,7 +752,7 @@ pub(super) async fn chain_harness(chain_root_pr: bool, origin: bool, conflict: b
     use boss_engine_test_git::jj::JjRepo;
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path.clone()).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let parent = create_test_chore_manual(&db, product.id, "Chain root");

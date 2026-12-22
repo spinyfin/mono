@@ -37,7 +37,7 @@ fn create_test_project_task(
 #[test]
 fn chore_moves_into_project_becomes_project_task_with_ordinal() {
     let path = temp_db_path("move-chore-into-project");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let project = create_test_project(&db, product.id.clone(), "Target project");
     let chore = create_test_chore_manual(&db, product.id.clone(), "A chore");
@@ -78,7 +78,7 @@ fn chore_moves_into_project_becomes_project_task_with_ordinal() {
 #[test]
 fn project_task_moves_to_no_project_becomes_chore_ordinal_cleared() {
     let path = temp_db_path("move-project-task-to-no-project");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let project = create_test_project(&db, product.id.clone(), "Source project");
     let project_task = create_test_project_task(&db, product.id.clone(), project.id.clone(), "A project task");
@@ -120,7 +120,7 @@ fn project_task_moves_to_no_project_becomes_chore_ordinal_cleared() {
 #[test]
 fn project_task_moves_between_projects_reassigns_ordinal() {
     let path = temp_db_path("move-project-task-between-projects");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let project_a = create_test_project(&db, product.id.clone(), "Project A");
     let project_b = create_test_project(&db, product.id.clone(), "Project B");
@@ -170,7 +170,7 @@ fn project_task_moves_between_projects_reassigns_ordinal() {
 #[test]
 fn move_preserves_execution_history() {
     let path = temp_db_path("move-preserves-execution-history");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let project = create_test_project(&db, product.id.clone(), "Target project");
     let chore = create_test_chore_manual(&db, product.id.clone(), "A chore with history");
@@ -197,7 +197,7 @@ fn move_preserves_execution_history() {
 #[test]
 fn moving_into_a_project_from_another_product_is_rejected() {
     let path = temp_db_path("move-cross-product-rejected");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product_a = create_test_product_named(&db, "Product A");
     let product_b = create_test_product_named(&db, "Product B");
     let other_project = create_test_project(&db, product_b.id.clone(), "Other product's project");
@@ -223,7 +223,7 @@ fn moving_into_a_project_from_another_product_is_rejected() {
 #[test]
 fn moving_to_current_project_is_a_noop() {
     let path = temp_db_path("move-to-current-project-noop");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let project = create_test_project(&db, product.id.clone(), "Same project");
     let project_task = create_test_project_task(&db, product.id.clone(), project.id.clone(), "Task");
@@ -248,7 +248,7 @@ fn moving_to_current_project_is_a_noop() {
 #[test]
 fn design_task_kind_is_refused_for_project_move() {
     let path = temp_db_path("move-refuses-design-kind");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let project = db
         .create_project(CreateProjectInput {
@@ -340,7 +340,7 @@ fn assert_no_revision_project_divergence(db: &WorkDb) {
 #[test]
 fn moving_a_chore_with_a_revision_into_a_project_cascades_to_the_revision() {
     let path = temp_db_path("move-chore-with-revision-into-project");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let project = create_test_project(&db, product.id.clone(), "Target project");
     let chore = create_test_chore_manual(&db, product.id.clone(), "A chore with a revision");
@@ -369,7 +369,7 @@ fn moving_a_chore_with_a_revision_into_a_project_cascades_to_the_revision() {
 #[test]
 fn moving_a_project_task_with_a_revision_out_of_its_project_clears_the_revision() {
     let path = temp_db_path("unset-project-task-with-revision");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let project = create_test_project(&db, product.id.clone(), "Source project");
     let project_task = create_test_project_task(&db, product.id.clone(), project.id.clone(), "A project task");
@@ -407,7 +407,7 @@ fn moving_a_project_task_with_a_revision_out_of_its_project_clears_the_revision(
 #[test]
 fn cascade_reaches_a_multi_level_revision_chain() {
     let path = temp_db_path("cascade-multi-level-revision-chain");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let project = create_test_project(&db, product.id.clone(), "Target project");
     let chore = create_test_chore_manual(&db, product.id.clone(), "Root chore");
@@ -438,7 +438,7 @@ fn cascade_reaches_a_multi_level_revision_chain() {
 #[test]
 fn moving_a_parent_updates_an_independently_deleted_revision_before_restore() {
     let path = temp_db_path("move-parent-with-deleted-revision");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let source_project = create_test_project(&db, product.id.clone(), "Source project");
     let target_project = create_test_project(&db, product.id.clone(), "Target project");
@@ -485,7 +485,7 @@ fn reapplying_the_current_project_still_repairs_a_drifted_revision() {
     // already has must still cascade and repair it, not short-circuit as a
     // no-op.
     let path = temp_db_path("noop-reapply-still-repairs-revision");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let project = create_test_project(&db, product.id.clone(), "Project");
     let project_task = create_test_project_task(&db, product.id.clone(), project.id.clone(), "Task");
@@ -518,7 +518,7 @@ fn reapplying_the_current_project_still_repairs_a_drifted_revision() {
 #[test]
 fn direct_set_project_on_a_revision_is_still_refused() {
     let path = temp_db_path("direct-set-project-on-revision-refused");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let project = create_test_project(&db, product.id.clone(), "Some project");
     let chore = create_test_chore_manual(&db, product.id.clone(), "Chore");
@@ -550,7 +550,7 @@ fn direct_set_project_on_a_revision_is_still_refused() {
 #[test]
 fn unset_project_on_already_project_less_chore_is_a_noop() {
     let path = temp_db_path("unset-project-noop");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Already a chore");
 

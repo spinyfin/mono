@@ -139,7 +139,7 @@ fn registry_with_counters() -> Registry {
 #[tokio::test]
 async fn clean_prediction_increments_counters_and_writes_no_row() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, product_id, work_item_id) = in_review_candidate(&db, "SpecClean");
     let cube = ScriptCube::new(Script::Clean);
     let registry = registry_with_counters();
@@ -173,7 +173,7 @@ async fn clean_prediction_increments_counters_and_writes_no_row() {
 #[tokio::test]
 async fn conflict_prediction_records_telemetry_row() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, _product_id, work_item_id) = in_review_candidate(&db, "SpecConflict");
     let cube = ScriptCube::new(Script::Conflicts(vec![
         "Cargo.lock".to_owned(),
@@ -212,7 +212,7 @@ async fn conflict_prediction_records_telemetry_row() {
 #[tokio::test]
 async fn rebase_error_skips_without_recording() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, _product_id, work_item_id) = in_review_candidate(&db, "SpecRebaseErr");
     let cube = ScriptCube::new(Script::RebaseErrors);
     let registry = registry_with_counters();
@@ -234,7 +234,7 @@ async fn rebase_error_skips_without_recording() {
 #[tokio::test]
 async fn ensure_repo_error_never_leases() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, _product_id, _work_item_id) = in_review_candidate(&db, "SpecEnsureErr");
     let cube = ScriptCube::new(Script::EnsureRepoErrors);
     let registry = registry_with_counters();
@@ -250,7 +250,7 @@ async fn ensure_repo_error_never_leases() {
 #[tokio::test]
 async fn lease_error_is_non_fatal() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, _product_id, _work_item_id) = in_review_candidate(&db, "SpecLeaseErr");
     let cube = ScriptCube::new(Script::LeaseErrors);
     let registry = registry_with_counters();
@@ -266,7 +266,7 @@ async fn lease_error_is_non_fatal() {
 async fn opted_out_product_is_skipped_without_leasing() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let (candidate, product_id, _work_item_id) = in_review_candidate(&db, "SpecOptOut");
     set_product_auto_pr_maintenance(&db_path, &product_id, false);
     let cube = ScriptCube::new(Script::Clean);
@@ -286,7 +286,7 @@ async fn opted_out_product_is_skipped_without_leasing() {
 #[tokio::test]
 async fn pass_caps_checks_per_sweep() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let mut candidates = Vec::new();
     for i in 0..(MAX_CHECKS_PER_PASS + 2) {
         let (candidate, _product_id, _work_item_id) = in_review_candidate(&db, &format!("SpecCap{i}"));
@@ -308,7 +308,7 @@ async fn pass_caps_checks_per_sweep() {
 #[tokio::test]
 async fn live_writer_on_the_chain_skips_the_candidate_without_marking_it_checked() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, _product_id, work_item_id) = in_review_candidate(&db, "SpecLiveWriter");
     let execution = db
         .create_execution(

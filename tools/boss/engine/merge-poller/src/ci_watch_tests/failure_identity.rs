@@ -3,7 +3,7 @@ use super::helpers::*;
 #[tokio::test]
 async fn failure_identity_survives_terminal_attempts_and_repeated_linking() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3277";
     let (product, chore) = make_in_review(&db, "failure identity", pr);
     let publisher = RecordingPublisher::default();
@@ -67,7 +67,7 @@ async fn failure_identity_survives_terminal_attempts_and_repeated_linking() {
 #[tokio::test]
 async fn refused_revision_does_not_charge_budget() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3277";
     let (product, chore) = make_in_review(&db, "closed PR", pr);
     let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Merged);
@@ -86,7 +86,7 @@ async fn refused_revision_does_not_charge_budget() {
 #[tokio::test]
 async fn green_fix_and_rebase_heads_do_not_mint_stale_mac_revision() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3277";
     let (product, chore) = make_in_review(&db, "green heads", pr);
     let publisher = RecordingPublisher::default();
@@ -128,7 +128,7 @@ async fn green_fix_and_rebase_heads_do_not_mint_stale_mac_revision() {
 #[tokio::test]
 async fn prior_fix_does_not_suppress_a_budget_free_infrastructure_retrigger() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3277";
     let (product, chore) = make_in_review(&db, "infrastructure retrigger", pr);
     let publisher = RecordingPublisher::default();
@@ -171,7 +171,7 @@ async fn prior_fix_does_not_suppress_a_budget_free_infrastructure_retrigger() {
 #[tokio::test]
 async fn multiple_failures_select_one_unattempted_check_after_prior_revision_finishes() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3277";
     let (product, chore) = make_in_review(&db, "multiple failures", pr);
     let publisher = RecordingPublisher::default();
@@ -220,7 +220,7 @@ async fn multiple_failures_select_one_unattempted_check_after_prior_revision_fin
 #[tokio::test]
 async fn mixed_infrastructure_and_real_failures_select_the_real_failure() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3277";
     let (product, chore) = make_in_review(&db, "mixed failures", pr);
     let real = failure("ci/build", "FAILURE");
@@ -247,7 +247,7 @@ async fn mixed_infrastructure_and_real_failures_select_the_real_failure() {
 #[tokio::test]
 async fn retrigger_remains_once_per_head_when_first_failure_changes() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3277";
     let (product, chore) = make_in_review(&db, "retrigger identity", pr);
     let publisher = RecordingPublisher::default();

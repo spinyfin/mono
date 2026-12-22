@@ -604,7 +604,7 @@ fn coordinator_raised_card_supports_null_execution_and_proposal_ids() {
 fn migration_preserves_existing_operator_questions_and_foreign_key_links() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("upgrade_with_links.db");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore_a = create_test_chore(&db, product.id.clone(), "Canonical item");
     let chore_b = create_test_chore(&db, product.id, "Linked item");
@@ -667,7 +667,7 @@ fn migration_preserves_existing_operator_questions_and_foreign_key_links() {
     drop(db);
 
     // Opening the database applies the migration in an immediate transaction with foreign keys enabled.
-    let reopened = WorkDb::open(path).unwrap();
+    let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = reopened.connect().unwrap();
     let dependency_trigger_restored: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'gatekeeper_operator_dep_insert')",

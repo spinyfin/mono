@@ -4,7 +4,7 @@ use boss_engine_recovery::execution_bookmark::{ExecutionBookmark, LegacyArchive,
 #[test]
 fn repeated_failures_surface_once_per_store_including_after_restart_and_dismissal() {
     let (_dir, path) = disk_db_path("legacy-store-failure");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "Store maintenance");
     recorded_execution(&db, &chore.id, "remote", "/stores/mono", "mono");
@@ -31,7 +31,7 @@ fn repeated_failures_surface_once_per_store_including_after_restart_and_dismissa
         [kind],
     );
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     db.begin_legacy_store_cleanup("remote", repo).unwrap();
     db.fail_legacy_store_cleanup("remote", repo, "still unavailable")
         .unwrap();
@@ -84,7 +84,7 @@ fn reapply_migration(path: &Path) -> WorkDb {
         )
         .unwrap();
     }
-    WorkDb::open(path.to_path_buf()).unwrap()
+    crate::test_support::open_with_cached_schema(path.to_path_buf()).unwrap()
 }
 
 fn report(archived: &[&str], forgotten: usize, kept: usize) -> LegacyCleanupReport {
@@ -108,7 +108,7 @@ fn report(archived: &[&str], forgotten: usize, kept: usize) -> LegacyCleanupRepo
 #[test]
 fn the_upgrade_lists_each_store_the_engine_ever_used_once() {
     let (_dir, path) = disk_db_path("legacy-store-cleanup-seed");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     assert!(db.pending_legacy_store_cleanups(0).unwrap().is_empty(), "fresh install");
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "dispatched twice");
@@ -143,13 +143,13 @@ fn the_upgrade_lists_each_store_the_engine_ever_used_once() {
     // is never listed.
     recorded_execution(&db, &chore.id, "local", "/stores/new", "new");
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     assert_eq!(db.pending_legacy_store_cleanups(0).unwrap().len(), 3);
 }
 
 #[test]
 fn a_failed_attempt_waits_before_the_store_is_offered_again() {
-    let db = WorkDb::open(temp_db_path("legacy-store-cleanup-retry")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("legacy-store-cleanup-retry")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "retry");
     recorded_execution(&db, &chore.id, "local", "/stores/mono", "mono");
@@ -183,7 +183,7 @@ fn a_failed_attempt_waits_before_the_store_is_offered_again() {
 
 #[test]
 fn finishing_completes_the_store_for_good_and_queues_the_archives_for_cleanup() {
-    let db = WorkDb::open(temp_db_path("legacy-store-cleanup-finish")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("legacy-store-cleanup-finish")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "archived work");
     let archived = recorded_execution(&db, &chore.id, "local", "/stores/mono", "mono");
@@ -236,7 +236,7 @@ fn finishing_completes_the_store_for_good_and_queues_the_archives_for_cleanup() 
 
 #[test]
 fn pushed_heads_come_from_every_recorded_source_as_lowercase_full_commit_ids() {
-    let db = WorkDb::open(temp_db_path("legacy-store-cleanup-heads")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("legacy-store-cleanup-heads")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "pushed");
     let execution = recorded_execution(&db, &chore.id, "local", "/stores/mono", "mono");
@@ -277,7 +277,7 @@ fn pushed_heads_come_from_every_recorded_source_as_lowercase_full_commit_ids() {
 
 #[test]
 fn new_archives_on_an_old_closed_chain_survive_until_inspected() {
-    let db = WorkDb::open(temp_db_path("legacy-old-chain-archives")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("legacy-old-chain-archives")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "old closed chain");
     let execution = recorded_execution(&db, &chore.id, "local", "/stores/mono", "mono");
@@ -326,7 +326,7 @@ fn new_archives_on_an_old_closed_chain_survive_until_inspected() {
 
 #[test]
 fn archives_are_protected_for_as_long_as_the_store_cleanup_is_unfinished() {
-    let db = WorkDb::open(temp_db_path("legacy-archives-protected")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("legacy-archives-protected")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "old closed chain");
     let execution = recorded_execution(&db, &chore.id, "local", "/stores/mono", "mono");

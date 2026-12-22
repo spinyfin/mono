@@ -13,7 +13,7 @@ use crate::attentions::InsertAttentionMergeInput;
 /// A product plus one chore to hang work-item-scoped attention items off.
 /// Returns `(db, product_id, chore_id)`.
 fn chore_fixture(label: &str) -> (WorkDb, String, String) {
-    let db = WorkDb::open(temp_db_path(label)).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path(label)).unwrap();
     let product = create_test_product_named(&db, label);
     let chore = create_test_chore(&db, product.id.clone(), "Do the thing");
     (db, product.id, chore.id)
@@ -258,7 +258,7 @@ fn resolve_legacy_pr_base_refused_only_clears_cannot_bind_rows() {
 fn unclearable_pr_base_attention_migration_resolves_legacy_rows() {
     use boss_engine_storage_values::attention_kinds::{ATTENTION_KIND_PR_BINDING_REPAIR, PR_BASE_REFUSED};
     let (_dir, path) = disk_db_path("legacy-migration");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_named(&db, "legacy-migration").id;
     let chore = create_test_chore(&db, product.clone(), "Do the thing").id;
     let sibling = create_test_chore(&db, product.clone(), "Sibling").id;
@@ -298,7 +298,7 @@ fn unclearable_pr_base_attention_migration_resolves_legacy_rows() {
         )
         .unwrap();
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     assert!(open_item_of_kind(&db, &chore, PR_BASE_REFUSED).is_none());
     assert!(open_item_of_kind(&db, &chore, ATTENTION_KIND_PR_BINDING_REPAIR).is_none());
     assert!(
@@ -721,7 +721,7 @@ fn insert_attention_merge_rejects_a_duplicate_canonical_duplicate_pair() {
 
 #[test]
 fn product_design_spawn_failure_stays_out_of_tracker_sync_attentions() {
-    let db = WorkDb::open(temp_db_path("product-spawn-attention")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("product-spawn-attention")).unwrap();
     let product = create_test_product_named(&db, "Product spawn attention");
     let execution = db
         .create_execution(

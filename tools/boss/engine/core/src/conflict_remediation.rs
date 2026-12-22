@@ -1172,7 +1172,7 @@ mod tests {
         }
 
         fn memory_db() -> Arc<WorkDb> {
-            Arc::new(WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap())
+            Arc::new(boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap())
         }
 
         fn ladder_job(db: &Arc<WorkDb>, cube: Arc<dyn CubeClient>, pr_state: PrOpenState) -> Arc<LadderRemediationJob> {

@@ -201,7 +201,7 @@ fn upgrade_backfills_unknown_origin_and_keeps_legacy_repair_continuation() {
         .unwrap();
     }
     drop(f.db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let origin: String = db
         .connect()
         .unwrap()
@@ -512,8 +512,8 @@ fn two_connections_serialize_accept_against_a_veto() {
     f.propose();
     let (input, _) = f.snapshot();
     let path = f.db.path().to_path_buf();
-    let writer = WorkDb::open(path.clone()).unwrap();
-    let competitor = WorkDb::open(path).unwrap();
+    let writer = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
+    let competitor = crate::test_support::open_with_cached_schema(path).unwrap();
     let outcome = std::thread::scope(|scope| {
         let accept = scope.spawn(|| writer.accept_auto_merge_decision(input.clone()).unwrap());
         scope.spawn(|| {

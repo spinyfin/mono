@@ -120,7 +120,7 @@ fn live_delivery_and_bulk_withdrawals_stamp_the_transition_once() {
 #[test]
 fn full_schema_snapshot_projects_delivery_and_withdrawal_times() {
     let dir = tempfile::tempdir().unwrap();
-    let db = crate::WorkDb::open(dir.path().join("history.db")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(dir.path().join("history.db")).unwrap();
     let conn = db.connect().unwrap();
     conn.execute_batch(
         "INSERT INTO products (id, name, slug, status, created_at, updated_at)
@@ -145,7 +145,7 @@ fn full_schema_snapshot_projects_delivery_and_withdrawal_times() {
 #[test]
 fn new_runs_record_start_and_terminal_times_without_overwriting_explicit_times() {
     let dir = tempfile::tempdir().unwrap();
-    let db = crate::WorkDb::open(dir.path().join("runs.db")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(dir.path().join("runs.db")).unwrap();
     db.connect()
         .unwrap()
         .execute_batch(
@@ -250,7 +250,7 @@ fn unsuccessful_declarations_never_record_delivery_live_or_during_migration() {
 #[test]
 fn parent_merge_preserves_migrated_unknown_delivery_time() {
     let dir = tempfile::tempdir().unwrap();
-    let db = crate::WorkDb::open(dir.path().join("legacy-review.db")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(dir.path().join("legacy-review.db")).unwrap();
     let conn = db.connect().unwrap();
     conn.execute_batch(
         "DROP TRIGGER history_revision_insert_delivered;

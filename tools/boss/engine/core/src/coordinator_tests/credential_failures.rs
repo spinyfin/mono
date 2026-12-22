@@ -8,7 +8,7 @@ async fn credential_failure_waits_without_charging_or_parking_the_item() {
 
 async fn credential_failure_waits_for_driver(driver: &str, owner: &'static str) {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     crate::test_support::insert_host_capability(&db, "local", &format!("driver={driver}"), "auto");
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Credential recovery");
@@ -95,7 +95,7 @@ async fn credential_failure_waits_for_driver(driver: &str, owner: &'static str) 
 #[tokio::test]
 async fn disabled_credential_gate_retains_per_item_spawn_failure_handling() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     db.set_driver_credential_availability(false).unwrap();
     let product = create_test_product(&db);
@@ -127,7 +127,7 @@ async fn disabled_credential_gate_retains_per_item_spawn_failure_handling() {
 #[tokio::test]
 async fn persist_failure_uses_per_item_handling_instead_of_requeueing() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Persist failure");

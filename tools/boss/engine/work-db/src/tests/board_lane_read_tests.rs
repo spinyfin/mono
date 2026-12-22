@@ -75,7 +75,7 @@ fn insert_card(conn: &Connection, product: &str, id: &str, kind: &str, ordinal: 
 fn lane_reads_do_not_sort_in_sqlite() {
     // A freshly initialised database, planned from the statistics startup
     // leaves behind.
-    let db = WorkDb::open(temp_db_path("lane-plan")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("lane-plan")).unwrap();
     let product = make_revision_product(&db, "lane-plan");
     {
         let conn = db.connect().unwrap();
@@ -105,7 +105,7 @@ mod board_lane_scale_tests {
 
 #[test]
 fn lanes_keep_the_order_the_sql_sort_produced() {
-    let db = WorkDb::open(temp_db_path("lane-order")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("lane-order")).unwrap();
     let product = make_revision_product(&db, "lane-order");
     let other = make_revision_product(&db, "lane-order-other");
     {
@@ -207,7 +207,7 @@ fn lanes_keep_the_order_the_sql_sort_produced() {
 
 #[test]
 fn a_complete_read_times_the_snapshot_and_each_lane_with_cpu_time() {
-    let db = WorkDb::open(temp_db_path("lane-timing")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("lane-timing")).unwrap();
     let product = make_revision_product(&db, "lane-timing");
     create_test_chore_manual(&db, product.clone(), "a card");
 

@@ -159,7 +159,8 @@ async fn wait_until(mut pred: impl FnMut() -> bool) -> bool {
 
 #[tokio::test]
 async fn blocked_remediation_does_not_delay_detection_of_an_unrelated_pr() {
-    let db = Arc::new(WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap());
+    let db =
+        Arc::new(boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap());
     let publisher = Arc::new(RecordingPublisher::default());
     let probe = StubProbe::new();
     let flags_dir = tempdir().unwrap();
@@ -245,7 +246,8 @@ async fn blocked_remediation_does_not_delay_detection_of_an_unrelated_pr() {
 
 #[tokio::test]
 async fn repeat_passes_do_not_stack_ladder_runs_on_the_same_pr() {
-    let db = Arc::new(WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap());
+    let db =
+        Arc::new(boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap());
     let publisher = Arc::new(RecordingPublisher::default());
     let probe = StubProbe::new();
     let flags_dir = tempdir().unwrap();
@@ -307,7 +309,8 @@ async fn repeat_passes_do_not_stack_ladder_runs_on_the_same_pr() {
 /// second ladder run against the same still-pending attempt.
 #[tokio::test]
 async fn a_declined_enqueue_is_retried_by_a_later_pass_rather_than_stranding_the_row() {
-    let db = Arc::new(WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap());
+    let db =
+        Arc::new(boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap());
     let publisher = Arc::new(RecordingPublisher::default());
     let probe = StubProbe::new();
     let flags_dir = tempdir().unwrap();

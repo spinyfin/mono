@@ -19,7 +19,7 @@ fn source_capture_handler(
 #[tokio::test]
 async fn open_probe_does_not_recollect_an_unchanged_complete_comparison() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let pr = "https://github.com/foo/bar/pull/2";
     let (_pid, chore_id) = make_chore_in_review(&db, "C-source", pr);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -117,7 +117,7 @@ async fn open_probe_does_not_recollect_an_unchanged_complete_comparison() {
 #[tokio::test]
 async fn open_probe_without_head_ref_oid_persists_nothing() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let pr = "https://github.com/foo/bar/pull/3";
     let (_pid, chore_id) = make_chore_in_review(&db, "C-missing-head", pr);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));

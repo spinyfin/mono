@@ -14,7 +14,7 @@ struct Fixture {
 
 /// A chore in review on [`PR`] whose last probed head is `head-1`.
 fn fixture() -> Fixture {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = crate::test_support::create_test_product_named(&db, "Merge intent");
     let task = crate::test_support::create_test_chore_manual(&db, product.id.clone(), "Ship it");
     db.update_work_item(
@@ -699,7 +699,7 @@ fn parking_ends_the_request_for_the_item_and_for_a_parked_project() {
     );
     assert_eq!(f.on_card().unwrap().id, intent.id, "the un-parked card says why");
 
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = crate::test_support::create_test_product_named(&db, "Parked project").id;
     let project = db
         .create_project(

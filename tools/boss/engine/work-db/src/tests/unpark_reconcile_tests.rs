@@ -8,7 +8,7 @@ use boss_protocol::{CreateProjectInput, CreateTaskInput, OperatorQuestion};
 // that call GitHub or the dispatcher are tested in the engine core crate.
 
 fn open() -> WorkDb {
-    WorkDb::open(temp_db_path("unpark-reconcile")).unwrap()
+    crate::test_support::open_with_cached_schema(temp_db_path("unpark-reconcile")).unwrap()
 }
 
 fn park(db: &WorkDb, id: &str) {

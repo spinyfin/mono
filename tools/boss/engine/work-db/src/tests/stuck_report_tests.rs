@@ -29,7 +29,7 @@ fn question() -> boss_protocol::OperatorQuestion {
 
 #[test]
 fn missing_ledger_uses_task_age_and_does_not_fail_the_report() {
-    let db = WorkDb::open(temp_db_path("stuck-missing-ledger")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-missing-ledger")).unwrap();
     let product = create_test_product_named(&db, "Legacy");
     let task = create_test_chore_manual(&db, &product.id, "Missing history");
     let intact = create_test_chore_manual(&db, &product.id, "Intact history");
@@ -55,7 +55,7 @@ fn missing_ledger_uses_task_age_and_does_not_fail_the_report() {
 
 #[test]
 fn project_prerequisite_is_progressing_until_terminal_or_missing() {
-    let db = WorkDb::open(temp_db_path("stuck-project-prerequisite")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-project-prerequisite")).unwrap();
     let product = create_test_product_named(&db, "Projects");
     let project = db
         .create_project(CreateProjectInput {
@@ -131,7 +131,7 @@ fn project_prerequisite_is_progressing_until_terminal_or_missing() {
 
 #[test]
 fn report_fixtures_cover_human_capacity_dependency_and_engine_stuck() {
-    let db = WorkDb::open(temp_db_path("stuck-buckets")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-buckets")).unwrap();
     let (product, failed, execution) = make_waiting_human_chore(&db, "Buckets");
     db.record_worker_failure_with_basis(&execution, "failed", WorkerFailureBasis::DeclaredBlocked)
         .unwrap();
@@ -210,7 +210,7 @@ fn report_fixtures_cover_human_capacity_dependency_and_engine_stuck() {
 
 #[test]
 fn minimum_age_filters_young_rows_and_negative_age_is_rejected() {
-    let db = WorkDb::open(temp_db_path("stuck-min-age")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-min-age")).unwrap();
     let product = create_test_product_named(&db, "Ages");
     let task = create_test_chore_manual(&db, &product.id, "Fresh");
     assert!(
@@ -232,7 +232,7 @@ fn minimum_age_filters_young_rows_and_negative_age_is_rejected() {
 
 #[test]
 fn entered_since_filters_old_stuck_and_parked_items_at_boundary() {
-    let db = WorkDb::open(temp_db_path("stuck-entered-since")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-entered-since")).unwrap();
     let product = create_test_product_named(&db, "Recency");
     let timestamp = now();
     let cutoff = timestamp - 86_400; // 1d ago
@@ -298,7 +298,7 @@ fn entered_since_filters_old_stuck_and_parked_items_at_boundary() {
 
 #[test]
 fn questions_keep_their_filed_classification_after_answer_and_state_changes() {
-    let db = WorkDb::open(temp_db_path("stuck-question-counts")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-question-counts")).unwrap();
     let (_, id, execution) = make_waiting_human_chore(&db, "Question counts");
     let q = question();
     crate::pr_flow::insert_question(&db.connect().unwrap(), &execution, "proposal", &q).unwrap();
@@ -315,7 +315,7 @@ fn questions_keep_their_filed_classification_after_answer_and_state_changes() {
 
 #[test]
 fn bare_stuck_report_without_time_flags_counts_recent_week_questions() {
-    let db = WorkDb::open(temp_db_path("stuck-bare-question-window")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-bare-question-window")).unwrap();
     let timestamp = now();
     let (_, recent_id, recent_exec) = make_waiting_human_chore(&db, "Recent question");
     let (_, old_id, old_exec) = make_waiting_human_chore(&db, "Old question");
@@ -357,7 +357,7 @@ fn bare_stuck_report_without_time_flags_counts_recent_week_questions() {
 
 #[test]
 fn waiting_human_age_tracks_execution_transition_and_live_work_is_excluded() {
-    let db = WorkDb::open(temp_db_path("stuck-human-transition")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-human-transition")).unwrap();
     let (_, id, execution) = make_waiting_human_chore(&db, "Human transition");
     let timestamp = now();
     db.connect()
@@ -423,7 +423,7 @@ fn waiting_human_age_tracks_execution_transition_and_live_work_is_excluded() {
 #[test]
 fn waiting_human_migration_backfills_lower_bound_and_survives_reopen() {
     let (_dir, path) = disk_db_path("stuck-wait-upgrade");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_, id, _) = make_waiting_human_chore(&db, "Historical wait");
     let conn = db.connect().unwrap();
     conn.execute_batch(
@@ -436,7 +436,7 @@ fn waiting_human_migration_backfills_lower_bound_and_survives_reopen() {
     drop(conn);
     drop(db);
     for _ in 0..2 {
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let entry = row(&db, &id);
         assert_eq!(entry.classification, "S19_waiting_human");
         assert!(entry.age_is_lower_bound);
@@ -453,7 +453,7 @@ fn waiting_human_migration_backfills_lower_bound_and_survives_reopen() {
 
 #[test]
 fn liveness_observer_runs_after_the_connection_lock_is_released() {
-    let db = WorkDb::open(temp_db_path("stuck-observer-lock")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-observer-lock")).unwrap();
     let (_, id, execution) = make_waiting_human_chore(&db, "Observer lock");
     let conn = db.connect().unwrap();
     conn.execute(
@@ -486,7 +486,7 @@ fn liveness_observer_runs_after_the_connection_lock_is_released() {
 
 #[test]
 fn orphan_with_durable_live_pid_is_distinguished_from_missing_pid() {
-    let db = WorkDb::open(temp_db_path("stuck-orphan-pid")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-orphan-pid")).unwrap();
     let (_, id, execution) = make_waiting_human_chore(&db, "Orphan pid");
     db.connect()
         .unwrap()
@@ -564,7 +564,7 @@ fn orphan_with_durable_live_pid_is_distinguished_from_missing_pid() {
 
 #[test]
 fn unfinished_prerequisites_keep_dependents_waiting_even_at_human_gates() {
-    let db = WorkDb::open(temp_db_path("stuck-human-gates")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-human-gates")).unwrap();
     let product = create_test_product_named(&db, "Human gates");
     for (status, reason, human_driven, actor, expected) in [
         (
@@ -615,7 +615,7 @@ fn unfinished_prerequisites_keep_dependents_waiting_even_at_human_gates() {
 
 #[test]
 fn declared_blocker_count_includes_park_and_nudge_but_excludes_operator_no() {
-    let db = WorkDb::open(temp_db_path("stuck-declared-count")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-declared-count")).unwrap();
     for (basis, expected) in [
         (WorkerFailureBasis::DeclaredBlocked, 1),
         (WorkerFailureBasis::NudgeBreaker, 2),
@@ -650,7 +650,7 @@ fn declared_blocker_count_includes_park_and_nudge_but_excludes_operator_no() {
 
 #[test]
 fn classification_table_covers_failure_attention_and_global_hold_precedence() {
-    let db = WorkDb::open(temp_db_path("stuck-classifications")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-classifications")).unwrap();
     let product = create_test_product_named(&db, "Classifications");
     let root = create_test_chore_manual(&db, &product.id, "Green parent");
     db.connect()
@@ -800,7 +800,7 @@ fn classification_table_covers_failure_attention_and_global_hold_precedence() {
 
 #[test]
 fn ended_human_wait_does_not_replace_task_age_or_basis() {
-    let db = WorkDb::open(temp_db_path("stuck-ended-wait")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-ended-wait")).unwrap();
     let timestamp = now();
     for (status, legacy) in [("active", false), ("in_review", true)] {
         let (_, id, execution) = make_waiting_human_chore(&db, status);
@@ -846,7 +846,7 @@ fn ended_human_wait_does_not_replace_task_age_or_basis() {
 
 #[test]
 fn non_task_waits_never_enter_task_history() {
-    let db = WorkDb::open(temp_db_path("stuck-non-task-wait")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-non-task-wait")).unwrap();
     let product = create_test_product_named(&db, "Design waits");
     let project = db
         .create_project(CreateProjectInput {
@@ -918,7 +918,8 @@ fn question_classification_uses_pre_transaction_liveness_and_rechecks_eligibilit
         ("todo", true, false, false, "todo", false, "S2_churn_guard"),
         ("replaced", true, false, false, "active", true, "S2_churn_guard"),
     ] {
-        let db = WorkDb::open(temp_db_path(&format!("question-liveness-{case}"))).unwrap();
+        let db =
+            crate::test_support::open_with_cached_schema(temp_db_path(&format!("question-liveness-{case}"))).unwrap();
         let (_, id, execution) = make_waiting_human_chore(&db, "Question failure reason");
         {
             let conn = db.connect().unwrap();

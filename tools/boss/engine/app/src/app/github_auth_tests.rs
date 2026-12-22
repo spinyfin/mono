@@ -3,7 +3,8 @@ use boss_protocol::CreateProductInput;
 
 #[tokio::test]
 async fn tracker_binding_during_probe_is_seen_by_coalesced_rerun() {
-    let db = Arc::new(WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap());
+    let db =
+        Arc::new(boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap());
     let product = db
         .create_product(CreateProductInput {
             name: "Probe test".into(),

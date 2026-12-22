@@ -161,7 +161,7 @@ fn migration_survives_reopen_and_enforces_one_open_question() {
     .unwrap();
     drop(conn);
     drop(db);
-    let reopened = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let reopened = crate::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
     let conn = reopened.connect().unwrap();
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM operator_questions", [], |row| row.get(0))

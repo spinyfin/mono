@@ -47,7 +47,7 @@ fn open_pr() -> FakePrStateChecker {
 
 /// An in-review PR whose conflict revision is running (the attempt is live).
 fn fixture() -> Fixture {
-    let db = WorkDb::open(temp_db_path("conflict-mismatch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("conflict-mismatch")).unwrap();
     let product_id = make_revision_product(&db, "conflict-mismatch");
     let chore_id = make_in_review_chore(&db, &product_id, PR_URL);
     let crz = db

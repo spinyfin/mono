@@ -52,7 +52,7 @@ const LOOKBACK_SECS: i64 = 7 * 24 * 60 * 60;
 
 #[test]
 fn list_abandoned_finds_terminated_execution_for_todo_task() {
-    let db = WorkDb::open(temp_db_path("abandoned-pr-todo")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandoned-pr-todo")).unwrap();
     // The whole point of this query vs. the Bug-B late-PR query: it must
     // still find the row after the task fell back to `todo`, not just
     // `active`.
@@ -68,7 +68,7 @@ fn list_abandoned_finds_terminated_execution_for_todo_task() {
 
 #[test]
 fn list_abandoned_finds_terminated_execution_for_active_and_blocked_task() {
-    let db = WorkDb::open(temp_db_path("abandoned-pr-active-blocked")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandoned-pr-active-blocked")).unwrap();
     let (_, _, exec_active) = make_terminal_chore(&db, "abandoned-pr-active", "active", GRACE_SECS + 60);
     let (_, _, exec_blocked) = make_terminal_chore(&db, "abandoned-pr-blocked", "blocked", GRACE_SECS + 60);
 
@@ -82,7 +82,7 @@ fn list_abandoned_finds_terminated_execution_for_active_and_blocked_task() {
 
 #[test]
 fn list_abandoned_excludes_execution_still_within_grace_period() {
-    let db = WorkDb::open(temp_db_path("abandoned-pr-grace")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandoned-pr-grace")).unwrap();
     // Finished only 60s ago — well inside the 15-minute grace window, so
     // this looks like "worker hasn't reached PR creation yet," not
     // abandoned.
@@ -99,7 +99,7 @@ fn list_abandoned_excludes_execution_still_within_grace_period() {
 
 #[test]
 fn list_abandoned_excludes_execution_beyond_lookback() {
-    let db = WorkDb::open(temp_db_path("abandoned-pr-lookback")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandoned-pr-lookback")).unwrap();
     make_terminal_chore(&db, "abandoned-pr-lookback", "todo", LOOKBACK_SECS + 3600);
 
     let candidates = db
@@ -113,7 +113,7 @@ fn list_abandoned_excludes_execution_beyond_lookback() {
 
 #[test]
 fn list_abandoned_excludes_task_with_pr_url_already_set() {
-    let db = WorkDb::open(temp_db_path("abandoned-pr-has-pr")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandoned-pr-has-pr")).unwrap();
     let (_, chore_id, _) = make_terminal_chore(&db, "abandoned-pr-has-pr", "todo", GRACE_SECS + 60);
     db.update_work_item(
         &chore_id,
@@ -136,7 +136,7 @@ fn list_abandoned_excludes_task_with_pr_url_already_set() {
 
 #[test]
 fn list_abandoned_excludes_closed_task_statuses() {
-    let db = WorkDb::open(temp_db_path("abandoned-pr-closed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandoned-pr-closed")).unwrap();
     make_terminal_chore(&db, "abandoned-pr-done", "done", GRACE_SECS + 60);
     make_terminal_chore(&db, "abandoned-pr-archived", "archived", GRACE_SECS + 60);
 
@@ -151,7 +151,7 @@ fn list_abandoned_excludes_closed_task_statuses() {
 
 #[test]
 fn list_abandoned_excludes_work_item_with_a_live_execution() {
-    let db = WorkDb::open(temp_db_path("abandoned-pr-live-worker")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandoned-pr-live-worker")).unwrap();
     let (_, chore_id, _terminal_exec) = make_terminal_chore(&db, "abandoned-pr-live", "todo", GRACE_SECS + 60);
 
     // The reconcile sweep re-enqueued a fresh execution on the same work
@@ -179,7 +179,7 @@ fn list_abandoned_excludes_work_item_with_a_live_execution() {
 
 #[test]
 fn bind_pr_to_task_from_terminal_execution_refuses_work_item_with_live_execution() {
-    let db = WorkDb::open(temp_db_path("bind-pr-live-worker")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("bind-pr-live-worker")).unwrap();
     let (_, chore_id, _) = make_terminal_chore(&db, "bind-pr-live", "todo", GRACE_SECS + 60);
 
     // A live execution appears on the work item between the candidate
@@ -205,7 +205,7 @@ fn bind_pr_to_task_from_terminal_execution_refuses_work_item_with_live_execution
 
 #[test]
 fn bind_pr_to_task_from_terminal_execution_transitions_todo_task_to_in_review() {
-    let db = WorkDb::open(temp_db_path("bind-pr-todo")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("bind-pr-todo")).unwrap();
     let (_, chore_id, _) = make_terminal_chore(&db, "bind-pr-todo", "todo", GRACE_SECS + 60);
 
     let updated = db
@@ -220,7 +220,7 @@ fn bind_pr_to_task_from_terminal_execution_transitions_todo_task_to_in_review() 
 
 #[test]
 fn bind_pr_to_task_from_terminal_execution_is_idempotent_when_pr_url_already_set() {
-    let db = WorkDb::open(temp_db_path("bind-pr-idempotent")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("bind-pr-idempotent")).unwrap();
     let (_, chore_id, _) = make_terminal_chore(&db, "bind-pr-idempotent", "todo", GRACE_SECS + 60);
 
     let first = db
@@ -241,7 +241,7 @@ fn bind_pr_to_task_from_terminal_execution_is_idempotent_when_pr_url_already_set
 
 #[test]
 fn bind_pr_to_task_from_terminal_execution_refuses_closed_task() {
-    let db = WorkDb::open(temp_db_path("bind-pr-closed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("bind-pr-closed")).unwrap();
     let (_, chore_id, _) = make_terminal_chore(&db, "bind-pr-closed", "done", GRACE_SECS + 60);
 
     let updated = db

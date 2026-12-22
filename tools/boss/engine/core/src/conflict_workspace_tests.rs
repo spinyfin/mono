@@ -22,7 +22,7 @@ async fn legacy_churn_stop_retains_its_scheduling_error_and_recovers() {
     use crate::work::CreateExecutionInput;
     use boss_protocol::{CreateRevisionInput, ExecutionKind, ExecutionStatus};
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, first, chore) = blocked_with_attempt(&db);
     let checker = StaticPrStateChecker(PrOpenState::Open);
     let revision = db
@@ -118,7 +118,7 @@ async fn legacy_churn_stop_retains_its_scheduling_error_and_recovers() {
 async fn cube_refusal_is_one_durable_stop_until_preparation_recovers() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (candidate, attempt, chore) = blocked_with_attempt(&db);
     let publisher = RecordingPublisher::default();
     let refused = ScriptCube::new(Script::GotoDivergence);
@@ -144,7 +144,7 @@ async fn cube_refusal_is_one_durable_stop_until_preparation_recovers() {
     assert_eq!(items[0].status, "open");
     // Reopen the DB to prove that neither a process-local retry flag nor the
     // trace is carrying the explanation on behalf of the task/card.
-    let reopened = WorkDb::open(path).unwrap();
+    let reopened = boss_work_db::test_support::open_with_cached_schema(path).unwrap();
     let WorkItem::Chore(task) = reopened.get_work_item(&chore).unwrap() else {
         panic!()
     };
@@ -183,7 +183,7 @@ async fn cube_refusal_is_one_durable_stop_until_preparation_recovers() {
 #[tokio::test]
 async fn recovered_workspace_can_fall_through_to_one_worker_revision() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, _) = blocked_with_attempt(&db);
     let publisher = RecordingPublisher::default();
     let checker = StaticPrStateChecker(PrOpenState::Open);
@@ -207,7 +207,7 @@ async fn recovered_workspace_can_fall_through_to_one_worker_revision() {
 #[tokio::test]
 async fn clean_pr_clears_workspace_failure_without_another_cube_call() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore) = blocked_with_attempt(&db);
     db.fail_conflict_workspace(&attempt.id, "cube divergence").unwrap();
     rusqlite::Connection::open(dir.path().join("boss.db"))
@@ -246,7 +246,7 @@ async fn clean_pr_clears_workspace_failure_without_another_cube_call() {
 async fn workspace_recovery_is_eligible_after_head_or_base_moves() {
     for (head, base) in [("new-head", "base111"), ("head222", "new-base")] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let (candidate, attempt, _) = blocked_with_attempt(&db);
         db.fail_conflict_workspace(&attempt.id, "cube divergence").unwrap();
         let mut moved = probe();
@@ -269,7 +269,7 @@ async fn workspace_recovery_is_eligible_after_head_or_base_moves() {
 async fn background_workspace_refusal_holds_cooldown_without_respawning() {
     use crate::conflict_remediation::{ConflictRemediationJob, LadderRemediationJob, RemediationDisposition};
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (candidate, attempt, chore) = blocked_with_attempt(&db);
     let job = LadderRemediationJob::new(
         db.clone(),
@@ -310,7 +310,7 @@ fn stopped_attempt_does_not_raise_attention_after_parent_moves_on() {
         },
     ] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let (_, attempt, chore) = blocked_with_attempt(&db);
         db.update_work_item(&chore, patch).unwrap();
         db.fail_conflict_workspace(&attempt.id, "cube divergence").unwrap();
@@ -324,7 +324,7 @@ async fn workspace_recovery_waits_for_live_writer_before_positioning() {
     use crate::work::CreateExecutionInput;
     use boss_protocol::{ExecutionKind, ExecutionStatus};
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore) = blocked_with_attempt(&db);
     db.fail_conflict_workspace(&attempt.id, "cube divergence").unwrap();
     let writer = db
@@ -354,7 +354,7 @@ async fn workspace_recovery_waits_for_live_writer_before_positioning() {
 fn churn_stop_with_old_positioning_failure_stays_terminal_when_later_attempts_died_elsewhere() {
     use boss_protocol::CreateRevisionInput;
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, first, chore) = blocked_with_attempt(&db);
     let checker = StaticPrStateChecker(PrOpenState::Open);
     let mut attempts = vec![first];
@@ -406,7 +406,7 @@ fn churn_stop_with_old_positioning_failure_stays_terminal_when_later_attempts_di
 fn workspace_failure_is_surfaced_when_a_foreign_blocker_owns_the_parent() {
     use crate::work::WorkItemPatch;
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (_, attempt, chore) = blocked_with_attempt(&db);
     db.update_work_item(
         &chore,
@@ -433,7 +433,7 @@ fn workspace_failure_is_surfaced_when_a_foreign_blocker_owns_the_parent() {
 fn workspace_resumes_on_an_unchanged_head_are_bounded() {
     use boss_protocol::CreateRevisionInput;
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (_, attempt, chore) = blocked_with_attempt(&db);
     let checker = StaticPrStateChecker(PrOpenState::Open);
     let mut resumed = 0;
@@ -533,7 +533,7 @@ impl boss_execution_contracts::HostAdapterProvider for RemoteProvider {
 #[tokio::test]
 async fn remote_refusal_is_probed_on_the_remote_host_and_recovers_after_a_bookmark_repair() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     db.add_host("remote-1", "user@remote-1", 1, &[]).unwrap();
     let (candidate, attempt, chore) = blocked_with_attempt(&db);
     db.fail_conflict_workspace_on_host(&attempt.id, "remote bookmark pr/42 diverged", Some("remote-1"))
@@ -614,7 +614,7 @@ async fn mechanical_refusal_under_a_foreign_blocker_keeps_the_blocker_and_shows_
     use crate::work::WorkItemPatch;
     for blocker in ["dependency", "review_feedback"] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let (candidate, attempt, chore) = blocked_with_attempt(&db);
         db.update_work_item(
             &chore,
@@ -652,7 +652,7 @@ async fn mechanical_refusal_under_a_foreign_blocker_keeps_the_blocker_and_shows_
 #[test]
 fn resumes_without_a_revision_are_counted_on_the_attempt() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (_, attempt, _) = blocked_with_attempt(&db);
     let mut resumed = 0;
     for _ in 0..6 {
@@ -686,7 +686,7 @@ fn resumes_without_a_revision_are_counted_on_the_attempt() {
 #[test]
 fn only_a_changed_host_head_or_base_reopens_the_resume_budget() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (_, attempt, _) = blocked_with_attempt(&db);
     for _ in 0..3 {
         db.fail_conflict_workspace(&attempt.id, "cube divergence").unwrap();
@@ -707,7 +707,7 @@ fn only_a_changed_host_head_or_base_reopens_the_resume_budget() {
 #[test]
 fn an_unchanged_episode_reopens_after_the_hourly_cooldown() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (_, attempt, _) = blocked_with_attempt(&db);
     for _ in 0..3 {
         db.fail_conflict_workspace(&attempt.id, "cube divergence").unwrap();
@@ -730,7 +730,7 @@ fn an_unchanged_episode_reopens_after_the_hourly_cooldown() {
 fn persistent_rung1_lease_failure_fails_the_attempt_once_and_stops_spinning() {
     use crate::conflict_ladder::{LadderOutcome, try_mechanical_rungs};
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore) = blocked_with_attempt(&db);
     let publisher = RecordingPublisher::default();
     let cube = ScriptCube::with_lease_failures(Script::CleanPushed, u32::MAX);
@@ -766,7 +766,7 @@ fn persistent_rung1_lease_failure_fails_the_attempt_once_and_stops_spinning() {
 fn a_consumed_churn_stop_is_not_reclassified_again() {
     use boss_protocol::CreateRevisionInput;
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, first, chore) = blocked_with_attempt(&db);
     let checker = StaticPrStateChecker(PrOpenState::Open);
     let revision = db
@@ -918,7 +918,7 @@ fn churn_stop_for(db: &WorkDb, product: &str, chore: &str, bases: &[&str]) -> Co
 #[test]
 fn a_source_revision_archived_before_recovery_is_still_consumed() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (_first, second, chore, _revision) = churn_stop_with_failed_revision(&db, None, true);
     db.fail_conflict_workspace(&second.id, "refused").unwrap();
     assert!(
@@ -940,7 +940,7 @@ fn a_source_revision_archived_before_recovery_is_still_consumed() {
 fn legacy_churn_reclassification_records_the_failing_host() {
     for (host, expected) in [(Some("remote-1"), Some("remote-1")), (None, None)] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let (_first, second, chore, revision) = churn_stop_with_failed_revision(&db, host, false);
         db.abandon_conflict_resolution_for_supersede(&second.id, "superseded_stale_head")
             .unwrap();
@@ -959,7 +959,7 @@ fn legacy_churn_reclassification_records_the_failing_host() {
 async fn retryable_goto_uses_the_bounded_mechanical_retry_budget() {
     use crate::conflict_ladder::{LadderOutcome, try_mechanical_rungs};
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore) = blocked_with_attempt(&db);
     let publisher = RecordingPublisher::default();
     let cube = ScriptCube::new(Script::GotoRetryable);
@@ -988,7 +988,7 @@ async fn retryable_goto_uses_the_bounded_mechanical_retry_budget() {
 async fn unclassified_goto_uses_the_bounded_mechanical_retry_budget() {
     use crate::conflict_ladder::{LadderOutcome, try_mechanical_rungs};
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (candidate, attempt, chore) = blocked_with_attempt(&db);
     let publisher = RecordingPublisher::default();
     let cube = ScriptCube::new(Script::GotoUnclassified);

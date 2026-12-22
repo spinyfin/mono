@@ -63,14 +63,14 @@ async fn detect(db: &WorkDb, product: &str, chore: &str) {
 async fn restart_mid_ladder_schedules_fresh_revision_without_spending_retries() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let mut db = WorkDb::open(path.clone()).unwrap();
+    let mut db = boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (product, chore) = make_in_review(&db, "Restart recovery", PR);
     let mut retired = Vec::new();
     // More interruptions than the normal limit must still admit a real attempt.
     for _ in 0..=CHURN_GUARD_THRESHOLD {
         let attempt = start_inline_attempt(&db, &product, &chore, "abc123");
         drop(db);
-        db = WorkDb::open(path.clone()).unwrap();
+        db = boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap();
         let recovered = db.reconcile_orphaned_conflict_ladder_attempts().unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].attempt_id.as_deref(), Some(attempt.id.as_str()));
@@ -105,7 +105,7 @@ async fn restart_repairs_previously_surfaced_orphan_and_clean_pr_closes_attentio
     for still_conflicting in [true, false] {
         let dir = tempdir().unwrap();
         let path = dir.path().join("boss.db");
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap();
         let (product, chore) = make_in_review(&db, "Legacy restart recovery", PR);
         let attempt = start_inline_attempt(&db, &product, &chore, "abc123");
         db.reconcile_orphaned_conflict_ladder_attempts().unwrap();
@@ -126,7 +126,7 @@ async fn restart_repairs_previously_surfaced_orphan_and_clean_pr_closes_attentio
         )
         .unwrap();
         drop(db);
-        let db = WorkDb::open(path).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(path).unwrap();
         assert_eq!(db.reconcile_orphaned_conflict_ladder_attempts().unwrap().len(), 1);
         assert!(db.reconcile_orphaned_conflict_ladder_attempts().unwrap().is_empty());
         if still_conflicting {
@@ -160,7 +160,7 @@ async fn restart_repairs_previously_surfaced_orphan_and_clean_pr_closes_attentio
 async fn restart_does_not_erase_genuine_exhaustion_and_card_requires_human_action() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (product, chore) = make_in_review(&db, "Exhausted conflict recovery", PR);
     let orphan = start_inline_attempt(&db, &product, &chore, "abc123");
     db.reconcile_orphaned_conflict_ladder_attempts().unwrap();
@@ -170,7 +170,7 @@ async fn restart_does_not_erase_genuine_exhaustion_and_card_requires_human_actio
             .unwrap();
     }
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(path).unwrap();
     assert!(db.reconcile_orphaned_conflict_ladder_attempts().unwrap().is_empty());
     detect(&db, &product, &chore).await;
     let parent = card(&db, &chore);

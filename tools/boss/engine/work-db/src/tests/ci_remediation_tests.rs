@@ -12,7 +12,7 @@ use super::*;
 #[test]
 fn list_ci_remediations_filters_and_orders_freshest_first() {
     let (_dir, path) = disk_db_path("list-ci-remediations-filters");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:foo/bar.git"));
     let chore_a = create_test_chore_manual(&db, product.id.clone(), "chore-a");
     let chore_b = create_test_chore_manual(&db, product.id.clone(), "chore-b");
@@ -112,7 +112,7 @@ fn list_ci_remediations_filters_and_orders_freshest_first() {
 #[test]
 fn ci_budget_snapshot_combines_override_and_product_default() {
     let (_dir, path) = disk_db_path("ci-budget-snapshot");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "chore-budget");
 
@@ -152,7 +152,7 @@ fn ci_budget_snapshot_combines_override_and_product_default() {
 /// the last live value survives unchanged.
 #[test]
 fn ci_attempts_used_increment_and_reset_accounting() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "attempts-accounting");
     let pr = "https://github.com/spinyfin/mono/pull/903";
     let chore = make_in_review_chore(&db, &product_id, pr);
@@ -216,7 +216,7 @@ fn ci_attempts_used_increment_and_reset_accounting() {
 /// park the worker instead of looping. Idempotent on a re-marker.
 #[test]
 fn mark_ci_remediation_retriggered_records_flaky_signal_without_blocking() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "flaky");
     let pr = "https://github.com/spinyfin/mono/pull/71";
     let chore = make_in_review_chore(&db, &product_id, pr);
@@ -289,7 +289,7 @@ fn mark_ci_remediation_retriggered_records_flaky_signal_without_blocking() {
 /// supersedes the verdict (`insert_ci_remediation`).
 #[test]
 fn ci_flaky_retrigger_signal_clears_on_resolve_and_supersede() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "flaky-clear");
     let pr = "https://github.com/spinyfin/mono/pull/72";
     let chore = make_in_review_chore(&db, &product_id, pr);
@@ -374,7 +374,7 @@ fn task_of(db: &WorkDb, work_item_id: &str) -> Task {
 /// behaviours side by side so the divergence is intentional, not drift.
 #[test]
 fn effective_ci_budget_resolves_override_default_and_clamps() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "eff-budget");
     let pr = "https://github.com/spinyfin/mono/pull/900";
     let chore = make_in_review_chore(&db, &product_id, pr);
@@ -450,7 +450,7 @@ fn effective_ci_budget_resolves_override_default_and_clamps() {
 /// task status / active-signal projection, never internal columns.
 #[test]
 fn ci_failure_block_mark_clear_rearm_lifecycle() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "ci-block-lifecycle");
     let pr = "https://github.com/spinyfin/mono/pull/901";
     let chore = make_in_review_chore(&db, &product_id, pr);
@@ -517,7 +517,7 @@ fn ci_failure_block_mark_clear_rearm_lifecycle() {
 /// Idempotent on a terminal row.
 #[test]
 fn validated_green_noop_retires_attempt_and_unblocks_parent() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "ci-validated-green");
     let pr = "https://github.com/spinyfin/mono/pull/950";
     let chore = make_in_review_chore(&db, &product_id, pr);
@@ -591,7 +591,7 @@ fn validated_green_noop_retires_attempt_and_unblocks_parent() {
 /// signal so the merge-poller's clear path does not re-fire.
 #[test]
 fn validated_green_noop_clears_in_flight_signal_without_blocked_status() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "ci-validated-green-inflight");
     let pr = "https://github.com/spinyfin/mono/pull/951";
     let chore = make_in_review_chore(&db, &product_id, pr);
@@ -637,7 +637,7 @@ fn validated_green_noop_clears_in_flight_signal_without_blocked_status() {
 /// re-block → signal-only clear → rearm reactivates.
 #[test]
 fn merge_conflict_block_mark_clear_rearm_lifecycle() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "mc-block-lifecycle");
     let pr = "https://github.com/spinyfin/mono/pull/902";
     let chore = make_in_review_chore(&db, &product_id, pr);
@@ -700,7 +700,7 @@ fn merge_conflict_block_mark_clear_rearm_lifecycle() {
 /// toward the chip once a revision is stamped.
 #[test]
 fn insert_granted_ci_remediation_records_distinct_failure_check() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_with_repo(&db, "P-grant", Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "chore-grant");
     let input = CiRemediationInsertInput {
@@ -768,7 +768,7 @@ fn insert_granted_ci_remediation_records_distinct_failure_check() {
 
 #[test]
 fn insert_granted_ci_remediation_abandons_stale_unstamped_grant() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_with_repo(&db, "P-grant-stale", Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "chore-grant-stale");
     let input = CiRemediationInsertInput {

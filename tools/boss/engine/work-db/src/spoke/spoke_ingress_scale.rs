@@ -14,7 +14,7 @@ fn durable_ingress_scale_measurement() {
         for sample in 0..samples {
             for batched in [false, true] {
                 let dir = tempfile::tempdir().unwrap();
-                let db = WorkDb::open(dir.path().join("work.db")).unwrap();
+                let db = crate::test_support::open_with_cached_schema(dir.path().join("work.db")).unwrap();
                 let admissions: Vec<_> = (0..workers)
                     .map(|host| {
                         let host = format!("host-{host}");

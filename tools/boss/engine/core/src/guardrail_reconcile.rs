@@ -126,7 +126,7 @@ mod tests {
         drop(db);
 
         // Simulated restart after the deadline (10_120) has passed.
-        let reopened = WorkDb::open(path).unwrap();
+        let reopened = boss_work_db::test_support::open_with_cached_schema(path).unwrap();
         let first = reconcile_on_startup(&reopened, 10_300);
         assert_eq!(
             first,
@@ -175,7 +175,7 @@ mod tests {
         drop(db);
 
         // Engine restarts BEFORE the 20_300 deadline at 20_100: nothing expires yet.
-        let reopened = WorkDb::open(path).unwrap();
+        let reopened = boss_work_db::test_support::open_with_cached_schema(path).unwrap();
         assert_eq!(
             reconcile_on_startup(&reopened, 20_100),
             GuardrailReconcileOutcome::default()

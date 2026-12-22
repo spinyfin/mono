@@ -30,7 +30,7 @@ fn assert_preserved_chore_flag_rows(db: &WorkDb, chore_id: &str, autostart: bool
 /// archived.  The operator's ask is preserved in the new chore's description.
 #[test]
 fn mark_chore_pr_merged_converts_todo_revision_to_chore() {
-    let db = WorkDb::open(temp_db_path("rev-convert-todo")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-convert-todo")).unwrap();
     let product_id = make_revision_product(&db, "conv-todo");
     let pr_url = "https://github.com/spinyfin/mono/pull/805";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -90,7 +90,7 @@ fn mark_chore_pr_merged_converts_todo_revision_to_chore() {
 /// renumbered position (mono#58-shown-for-4).
 #[test]
 fn mark_chore_pr_merged_clears_merge_queue_state_on_converted_revision() {
-    let db = WorkDb::open(temp_db_path("rev-convert-clears-queue")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-convert-clears-queue")).unwrap();
     let product_id = make_revision_product(&db, "conv-todo-queue");
     let pr_url = "https://github.com/spinyfin/mono/pull/807";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -130,7 +130,7 @@ fn mark_chore_pr_merged_clears_merge_queue_state_on_converted_revision() {
 /// `blocked`) — it delivered its commit before the parent merged.
 #[test]
 fn mark_chore_pr_merged_keeps_in_review_revision_done_not_blocked() {
-    let db = WorkDb::open(temp_db_path("rev-invalidate-in-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-invalidate-in-review")).unwrap();
     let product_id = make_revision_product(&db, "inv-ir");
     let pr_url = "https://github.com/spinyfin/mono/pull/806";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -163,7 +163,7 @@ fn mark_chore_pr_merged_keeps_in_review_revision_done_not_blocked() {
 /// A revision already `done` must not be touched.
 #[test]
 fn mark_chore_pr_merged_does_not_re_block_done_revision() {
-    let db = WorkDb::open(temp_db_path("rev-invalidate-done")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-invalidate-done")).unwrap();
     let product_id = make_revision_product(&db, "inv-done");
     let pr_url = "https://github.com/spinyfin/mono/pull/807";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -201,7 +201,7 @@ fn mark_chore_pr_merged_does_not_re_block_done_revision() {
 /// revision must be archived silently (no follow-up chore, no attention item).
 #[test]
 fn mark_chore_pr_merged_retires_moot_merge_conflict_revision() {
-    let db = WorkDb::open(temp_db_path("rev-moot-merge-conflict")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-moot-merge-conflict")).unwrap();
     let product_id = make_revision_product(&db, "moot-crz");
     let pr_url = "https://github.com/spinyfin/mono/pull/820";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -249,7 +249,7 @@ fn mark_chore_pr_merged_retires_moot_merge_conflict_revision() {
 /// for the moot (silent-archive) branch instead of the convert-to-chore one.
 #[test]
 fn mark_chore_pr_merged_clears_merge_queue_state_on_moot_revision() {
-    let db = WorkDb::open(temp_db_path("rev-moot-clears-queue")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-moot-clears-queue")).unwrap();
     let product_id = make_revision_product(&db, "moot-crz-queue");
     let pr_url = "https://github.com/spinyfin/mono/pull/821";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -283,7 +283,7 @@ fn mark_chore_pr_merged_clears_merge_queue_state_on_moot_revision() {
 /// is failing.  Archive it silently without creating a follow-up chore.
 #[test]
 fn mark_chore_pr_merged_retires_moot_ci_fix_revision() {
-    let db = WorkDb::open(temp_db_path("rev-moot-ci-fix")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-moot-ci-fix")).unwrap();
     let product_id = make_revision_product(&db, "moot-ci");
     let pr_url = "https://github.com/spinyfin/mono/pull/821";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -320,7 +320,7 @@ fn mark_chore_pr_merged_retires_moot_ci_fix_revision() {
 /// redundant standalone chore.
 #[test]
 fn mark_chore_pr_merged_leaves_archived_moot_merge_conflict_revision_closed() {
-    let db = WorkDb::open(temp_db_path("rev-archived-moot-merge-conflict")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-archived-moot-merge-conflict")).unwrap();
     let product_id = make_revision_product(&db, "archived-moot-crz");
     let pr_url = "https://github.com/spinyfin/mono/pull/2473";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -373,7 +373,7 @@ fn mark_chore_pr_merged_leaves_archived_moot_merge_conflict_revision_closed() {
 /// status or its name.
 #[test]
 fn mark_chore_pr_merged_leaves_archived_pr_review_revision_untouched() {
-    let db = WorkDb::open(temp_db_path("rev-archived-pr-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-archived-pr-review")).unwrap();
     let product_id = make_revision_product(&db, "archived-pr-review");
     let pr_url = "https://github.com/spinyfin/mono/pull/2474";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -421,7 +421,7 @@ fn mark_chore_pr_merged_leaves_archived_pr_review_revision_untouched() {
 /// fresh PR.  The revision itself is archived.
 #[test]
 fn mark_chore_pr_merged_converts_active_revision_to_autostart_chore() {
-    let db = WorkDb::open(temp_db_path("rev-convert-active")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-convert-active")).unwrap();
     let product_id = make_revision_product(&db, "conv-active");
     let pr_url = "https://github.com/spinyfin/mono/pull/822";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -477,7 +477,7 @@ fn mark_chore_pr_merged_converts_active_revision_to_autostart_chore() {
 /// cube lease but not ones that are already terminal.
 #[test]
 fn list_active_revision_executions_for_chain_returns_leased_only() {
-    let db = WorkDb::open(temp_db_path("rev-list-active-exec")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-list-active-exec")).unwrap();
     let product_id = make_revision_product(&db, "lare");
     let pr_url = "https://github.com/spinyfin/mono/pull/808";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -527,7 +527,7 @@ fn list_active_revision_executions_for_chain_returns_leased_only() {
 /// root with no revisions.
 #[test]
 fn list_active_revision_executions_for_chain_empty_for_no_revisions() {
-    let db = WorkDb::open(temp_db_path("rev-list-exec-empty")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-list-exec-empty")).unwrap();
     let product_id = make_revision_product(&db, "lare-empty");
     let pr_url = "https://github.com/spinyfin/mono/pull/809";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -546,7 +546,7 @@ fn list_active_revision_executions_for_chain_empty_for_no_revisions() {
 /// leaks forever.
 #[test]
 fn list_active_revision_executions_for_chain_finds_execution_after_revision_archived_and_tombstoned() {
-    let db = WorkDb::open(temp_db_path("rev-list-exec-after-archive")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-list-exec-after-archive")).unwrap();
     let product_id = make_revision_product(&db, "lare-archived");
     let pr_url = "https://github.com/spinyfin/mono/pull/810";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -616,7 +616,7 @@ fn list_active_revision_executions_for_chain_finds_execution_after_revision_arch
 /// gets the correct revision prelude and cannot open a new PR.
 #[test]
 fn request_execution_for_revision_task_produces_revision_implementation_kind() {
-    let db = WorkDb::open(temp_db_path("req-exec-revision-kind")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("req-exec-revision-kind")).unwrap();
     let product_id = make_revision_product(&db, "req-exec-kind");
     let pr_url = "https://github.com/spinyfin/mono/pull/818";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -655,7 +655,7 @@ fn request_execution_for_revision_task_produces_revision_implementation_kind() {
 /// `request_execution` creates a new `ready` execution.
 #[test]
 fn request_execution_redispatch_of_revision_preserves_revision_kind_and_pr_url() {
-    let db = WorkDb::open(temp_db_path("req-exec-revision-redispatch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("req-exec-revision-redispatch")).unwrap();
     let product_id = make_revision_product(&db, "req-exec-redispatch");
     let pr_url = "https://github.com/spinyfin/mono/pull/818";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -729,7 +729,7 @@ fn request_execution_redispatch_of_revision_preserves_revision_kind_and_pr_url()
 /// the revision to `in_review`; no new execution is created.
 #[test]
 fn merge_conflict_revision_stops_dispatch_after_attempt_succeeds() {
-    let db = WorkDb::open(temp_db_path("crz-revision-stop-dispatch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("crz-revision-stop-dispatch")).unwrap();
     let product_id = make_revision_product(&db, "crz-stop");
     let pr_url = "https://github.com/spinyfin/mono/pull/970";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -803,7 +803,7 @@ fn merge_conflict_revision_stops_dispatch_after_attempt_succeeds() {
 /// still be re-dispatched. The fix only short-circuits *retired* attempts.
 #[test]
 fn merge_conflict_revision_still_redispatches_while_attempt_active() {
-    let db = WorkDb::open(temp_db_path("crz-revision-active-redispatch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("crz-revision-active-redispatch")).unwrap();
     let product_id = make_revision_product(&db, "crz-active");
     let pr_url = "https://github.com/spinyfin/mono/pull/971";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -873,7 +873,7 @@ fn merge_conflict_revision_still_redispatches_while_attempt_active() {
 /// execution and settles the revision to `in_review`; no new execution is created.
 #[test]
 fn ci_fix_revision_stops_dispatch_after_attempt_succeeds() {
-    let db = WorkDb::open(temp_db_path("ci-fix-revision-stop-succeeds")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ci-fix-revision-stop-succeeds")).unwrap();
     let product_id = make_revision_product(&db, "ci-fix-stop-ok");
     let pr_url = "https://github.com/spinyfin/mono/pull/980";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -931,7 +931,7 @@ fn ci_fix_revision_stops_dispatch_after_attempt_succeeds() {
 /// settles to `blocked` with a stable reason instead of a false `in_review`.
 #[test]
 fn ci_fix_revision_stops_dispatch_after_attempt_fails() {
-    let db = WorkDb::open(temp_db_path("ci-fix-revision-stop-fails")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ci-fix-revision-stop-fails")).unwrap();
     let product_id = make_revision_product(&db, "ci-fix-stop-fail");
     let pr_url = "https://github.com/spinyfin/mono/pull/981";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -997,7 +997,7 @@ fn ci_fix_revision_stops_dispatch_after_attempt_fails() {
 /// short-circuits *retired* attempts.
 #[test]
 fn ci_fix_revision_still_redispatches_while_attempt_active() {
-    let db = WorkDb::open(temp_db_path("ci-fix-revision-active-redispatch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ci-fix-revision-active-redispatch")).unwrap();
     let product_id = make_revision_product(&db, "ci-fix-active");
     let pr_url = "https://github.com/spinyfin/mono/pull/982";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1136,7 +1136,7 @@ fn assert_started_execution_keeps_base_in_review(db: &WorkDb, base_id: &str) {
 /// Base is a `chore`.
 #[test]
 fn revision_completion_keeps_base_chore_in_review() {
-    let db = WorkDb::open(temp_db_path("rev-base-chore-in-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-base-chore-in-review")).unwrap();
     let product_id = make_revision_product(&db, "base-chore-review");
     let pr_url = "https://github.com/spinyfin/mono/pull/533";
     let base_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1148,7 +1148,7 @@ fn revision_completion_keeps_base_chore_in_review() {
 /// applied to only one kind / only the revision row).
 #[test]
 fn revision_completion_keeps_base_project_task_in_review() {
-    let db = WorkDb::open(temp_db_path("rev-base-pt-in-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-base-pt-in-review")).unwrap();
     let product_id = make_revision_product(&db, "base-pt-review");
     let pr_url = "https://github.com/spinyfin/mono/pull/534";
     let base_id = make_in_review_project_task(&db, &product_id, pr_url);
@@ -1167,7 +1167,7 @@ fn revision_completion_keeps_base_project_task_in_review() {
 /// Review chip with an invisible worker underneath.
 #[test]
 fn redispatching_in_review_revision_advances_to_active() {
-    let db = WorkDb::open(temp_db_path("rev-self-in-review-active")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-self-in-review-active")).unwrap();
     let product_id = make_revision_product(&db, "self-in-review");
     let pr_url = "https://github.com/spinyfin/mono/pull/3042";
     let base_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1225,7 +1225,7 @@ fn redispatching_in_review_revision_advances_to_active() {
 /// the child guard in `start_execution_run_on_host`.
 #[test]
 fn redispatching_in_review_revision_with_later_sibling_advances_to_active() {
-    let db = WorkDb::open(temp_db_path("rev-with-sibling-in-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-with-sibling-in-review")).unwrap();
     let product_id = make_revision_product(&db, "rev-with-sibling");
     let pr_url = "https://github.com/spinyfin/mono/pull/3044";
     let base_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1290,7 +1290,7 @@ fn redispatching_in_review_revision_with_later_sibling_advances_to_active() {
 /// revision with a non-terminal revision child must NOT advance to `active`.
 #[test]
 fn redispatching_in_review_revision_with_legacy_nested_child_stays_in_review() {
-    let db = WorkDb::open(temp_db_path("rev-with-legacy-nested-child")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-with-legacy-nested-child")).unwrap();
     let product_id = make_revision_product(&db, "rev-legacy-nested");
     let pr_url = "https://github.com/spinyfin/mono/pull/3045";
     let base_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1341,7 +1341,7 @@ fn redispatching_in_review_revision_with_legacy_nested_child_stays_in_review() {
 /// when they start; automated reviews use their dedicated admission path.
 #[test]
 fn redispatching_in_review_base_with_no_revision_stays_in_review() {
-    let db = WorkDb::open(temp_db_path("base-no-rev-in-review-active")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("base-no-rev-in-review-active")).unwrap();
     let product_id = make_revision_product(&db, "base-no-rev");
     let pr_url = "https://github.com/spinyfin/mono/pull/3043";
     let base_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1400,7 +1400,7 @@ fn redispatching_in_review_base_with_no_revision_stays_in_review() {
 /// path (no `work_runs` row → `has_run_row_for_execution` returns false).
 #[test]
 fn conflict_resolution_revision_execution_records_transcript_path() {
-    let db = WorkDb::open(temp_db_path("crz-transcript-path")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("crz-transcript-path")).unwrap();
     let product_id = make_revision_product(&db, "crz-transcript");
     let pr_url = "https://github.com/spinyfin/mono/pull/1291";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1490,7 +1490,7 @@ fn conflict_resolution_revision_execution_records_transcript_path() {
 /// generic "no transcript path recorded" error.
 #[test]
 fn abandoned_conflict_resolution_revision_execution_has_no_run_row() {
-    let db = WorkDb::open(temp_db_path("crz-abandoned-no-run")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("crz-abandoned-no-run")).unwrap();
     let product_id = make_revision_product(&db, "crz-abandoned");
     let pr_url = "https://github.com/spinyfin/mono/pull/1292";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1549,7 +1549,7 @@ fn abandoned_conflict_resolution_revision_execution_has_no_run_row() {
 /// any sibling revision's dispatch onto the shared jj backing store.
 #[test]
 fn live_execution_elsewhere_in_chain_finds_live_root_from_revision() {
-    let db = WorkDb::open(temp_db_path("chain-live-root-from-rev")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("chain-live-root-from-rev")).unwrap();
     let product_id = make_revision_product(&db, "live-root");
     let pr_url = "https://github.com/spinyfin/mono/pull/1577";
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1579,7 +1579,7 @@ fn live_execution_elsewhere_in_chain_finds_live_root_from_revision() {
 /// conflict-resolution worker rebasing the stack must block the root resume.
 #[test]
 fn live_execution_elsewhere_in_chain_finds_live_revision_from_root() {
-    let db = WorkDb::open(temp_db_path("chain-live-rev-from-root")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("chain-live-rev-from-root")).unwrap();
     let product_id = make_revision_product(&db, "live-rev");
     let pr_url = "https://github.com/spinyfin/mono/pull/1815";
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1608,7 +1608,7 @@ fn live_execution_elsewhere_in_chain_finds_live_revision_from_root() {
 /// a live execution on a DIFFERENT chain member counts.
 #[test]
 fn live_execution_elsewhere_in_chain_ignores_self_and_terminal() {
-    let db = WorkDb::open(temp_db_path("chain-live-ignores")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("chain-live-ignores")).unwrap();
     let product_id = make_revision_product(&db, "ignores");
     let pr_url = "https://github.com/spinyfin/mono/pull/300";
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1647,7 +1647,7 @@ fn live_execution_elsewhere_in_chain_ignores_self_and_terminal() {
 /// preserves the historical per-work-item behaviour for chain-less work.
 #[test]
 fn live_execution_elsewhere_in_chain_noop_for_choreless_chain() {
-    let db = WorkDb::open(temp_db_path("chain-live-choreless")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("chain-live-choreless")).unwrap();
     let product_id = make_revision_product(&db, "choreless");
     let chore_id = make_chore_root(&db, &product_id, "solo");
 
@@ -1685,7 +1685,7 @@ fn make_active_chore_with_pr(db: &WorkDb, product_id: &str, pr_url: &str) -> Str
 /// strands the implementation worker in the Review lane with no Doing card.
 #[test]
 fn reviewer_fallback_refuses_while_impl_exec_live() {
-    let db = WorkDb::open(temp_db_path("reviewer-refuse-impl-live")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("reviewer-refuse-impl-live")).unwrap();
     let product_id = make_revision_product(&db, "refuse-impl");
     let pr_url = "https://github.com/spinyfin/mono/pull/1577";
     let chore_id = make_active_chore_with_pr(&db, &product_id, pr_url);
@@ -1722,7 +1722,7 @@ fn reviewer_fallback_refuses_while_impl_exec_live() {
 /// reviewer-fallback must keep its row in Doing.
 #[test]
 fn reviewer_fallback_keeps_live_reviewer_in_doing() {
-    let db = WorkDb::open(temp_db_path("reviewer-advance-reviewer")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("reviewer-advance-reviewer")).unwrap();
     let product_id = make_revision_product(&db, "advance-rev");
     let pr_url = "https://github.com/spinyfin/mono/pull/42";
     let chore_id = make_active_chore_with_pr(&db, &product_id, pr_url);
@@ -1754,7 +1754,7 @@ fn reviewer_fallback_keeps_live_reviewer_in_doing() {
 /// signal instead of a status write.
 #[test]
 fn starting_pr_review_keeps_in_review_base_in_review() {
-    let db = WorkDb::open(temp_db_path("review-start-keeps-in-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-start-keeps-in-review")).unwrap();
     let product_id = make_revision_product(&db, "review-start-keeps-in-review");
     let chore_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/43");
     let review = db
@@ -1796,7 +1796,7 @@ fn starting_pr_review_keeps_in_review_base_in_review() {
 /// single-shot consumption is independent of the status-advance guard.
 #[test]
 fn start_execution_run_pr_review_still_clears_autostart() {
-    let db = WorkDb::open(temp_db_path("review-start-clears-autostart")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-start-clears-autostart")).unwrap();
     let product_id = make_revision_product(&db, "review-start-clears-autostart");
     let chore_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/44");
     db.connect()
@@ -1836,7 +1836,7 @@ fn start_execution_run_pr_review_still_clears_autostart() {
 /// status advance; every other execution kind leaves it intact.
 #[test]
 fn start_execution_run_non_review_keeps_autostart_on_in_review_root() {
-    let db = WorkDb::open(temp_db_path("non-review-keeps-review-autostart")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("non-review-keeps-review-autostart")).unwrap();
     let product_id = make_revision_product(&db, "non-review-keeps-review-autostart");
     let chore_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/44");
     db.connect()
@@ -1877,7 +1877,7 @@ fn start_execution_run_non_review_keeps_autostart_on_in_review_root() {
 /// `pr_review`; every other kind's happy path is untouched.
 #[test]
 fn start_execution_run_non_pr_review_still_advances_todo_to_active() {
-    let db = WorkDb::open(temp_db_path("non-pr-review-advances")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("non-pr-review-advances")).unwrap();
     let product_id = make_revision_product(&db, "non-pr-review-advances");
     let chore = create_test_chore_manual(&db, &product_id, "Ordinary chore");
 
@@ -1911,7 +1911,7 @@ fn start_execution_run_non_pr_review_still_advances_todo_to_active() {
 /// disjunct and must remain symmetric.
 #[test]
 fn start_execution_run_does_not_clear_autostart_for_revision_with_live_child() {
-    let db = WorkDb::open(temp_db_path("rev-live-child-keeps-autostart")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-live-child-keeps-autostart")).unwrap();
     let product_id = make_revision_product(&db, "rev-live-child-autostart");
     let pr_url = "https://github.com/spinyfin/mono/pull/3046";
     let base_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1978,7 +1978,7 @@ fn measured_task_runtime_queries(count: usize) -> i64 {
     use boss_metrics::population_timing::{PopulationTrace, segment};
     use std::time::Instant;
 
-    let db = WorkDb::open(temp_db_path("pop-timing-batched")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("pop-timing-batched")).unwrap();
     let product = db
         .create_product(
             CreateProductInput::builder()
@@ -2056,7 +2056,7 @@ fn measured_task_runtime_queries(count: usize) -> i64 {
 /// returns early without creating anything.
 #[test]
 fn reconcile_does_not_create_duplicate_execution_for_live_revision() {
-    let db = WorkDb::open(temp_db_path("revision-no-dup-live")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-no-dup-live")).unwrap();
     let product_id = make_revision_product(&db, "no-dup-live");
     let pr_url = "https://github.com/spinyfin/mono/pull/1425";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -2111,7 +2111,7 @@ fn reconcile_does_not_create_duplicate_execution_for_live_revision() {
 /// receive a duplicate.
 #[test]
 fn reconcile_does_not_create_duplicate_execution_for_running_revision() {
-    let db = WorkDb::open(temp_db_path("revision-no-dup-running")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-no-dup-running")).unwrap();
     let product_id = make_revision_product(&db, "no-dup-running");
     let pr_url = "https://github.com/spinyfin/mono/pull/1426";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -2158,7 +2158,7 @@ fn reconcile_does_not_create_duplicate_execution_for_running_revision() {
 /// shadowed the genuinely-completed revision in `agents status`.
 #[test]
 fn reconcile_does_not_create_duplicate_when_pr_review_live() {
-    let db = WorkDb::open(temp_db_path("revision-no-dup-pr-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-no-dup-pr-review")).unwrap();
     let product_id = make_revision_product(&db, "no-dup-pr-review");
     let pr_url = "https://github.com/spinyfin/mono/pull/1500";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -2287,7 +2287,7 @@ fn make_in_review_investigation(db: &WorkDb, product_id: &str, pr_url: &str) -> 
 
 #[test]
 fn create_revision_defaults_to_large_effort_for_design_task_parent() {
-    let db = WorkDb::open(temp_db_path("default-large-design")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("default-large-design")).unwrap();
     let product_id = make_revision_product(&db, "default-large-design");
     let design_id = make_in_review_design_task(&db, &product_id, "https://github.com/spinyfin/mono/pull/920");
 
@@ -2302,7 +2302,7 @@ fn create_revision_defaults_to_large_effort_for_design_task_parent() {
 
 #[test]
 fn create_revision_defaults_to_large_effort_for_investigation_parent() {
-    let db = WorkDb::open(temp_db_path("default-large-investigation")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("default-large-investigation")).unwrap();
     let product_id = make_revision_product(&db, "default-large-investigation");
     let investigation_id = make_in_review_investigation(&db, &product_id, "https://github.com/spinyfin/mono/pull/921");
 
@@ -2317,7 +2317,7 @@ fn create_revision_defaults_to_large_effort_for_investigation_parent() {
 
 #[test]
 fn create_revision_of_revision_of_design_task_still_defaults_to_large() {
-    let db = WorkDb::open(temp_db_path("default-large-chain")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("default-large-chain")).unwrap();
     let product_id = make_revision_product(&db, "default-large-chain");
     let design_id = make_in_review_design_task(&db, &product_id, "https://github.com/spinyfin/mono/pull/922");
 
@@ -2337,7 +2337,7 @@ fn create_revision_of_revision_of_design_task_still_defaults_to_large() {
 fn create_revision_explicit_effort_overrides_design_family_default() {
     // Effort-precedence regression: an explicit --effort must always win over the
     // design-family default, on either side (up or down).
-    let db = WorkDb::open(temp_db_path("explicit-overrides-default")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("explicit-overrides-default")).unwrap();
     let product_id = make_revision_product(&db, "explicit-overrides-default");
     let design_id = make_in_review_design_task(&db, &product_id, "https://github.com/spinyfin/mono/pull/923");
 
@@ -2357,7 +2357,7 @@ fn create_revision_explicit_effort_overrides_design_family_default() {
 
 #[test]
 fn create_revision_persists_explicit_effort_provenance_and_leaves_it_unset_when_omitted() {
-    let db = WorkDb::open(temp_db_path("revision-effort-provenance")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-effort-provenance")).unwrap();
     let product_id = make_revision_product(&db, "revision-effort-provenance");
     let parent_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/925");
     let checker = FakePrStateChecker::always(PrOpenState::Open);
@@ -2401,7 +2401,7 @@ fn create_revision_still_defaults_to_small_for_non_design_family_parent() {
     // existing default for ordinary chore/task parents (revision-tasks.md
     // §Q7). Covered indirectly by `create_revision_inherits_product_and_project_from_root`;
     // pinned here explicitly next to the design-family cases for contrast.
-    let db = WorkDb::open(temp_db_path("default-small-unchanged")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("default-small-unchanged")).unwrap();
     let product_id = make_revision_product(&db, "default-small-unchanged");
     let pr_url = "https://github.com/spinyfin/mono/pull/924";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);

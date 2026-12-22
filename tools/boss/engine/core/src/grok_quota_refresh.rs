@@ -206,7 +206,7 @@ mod tests {
             std::env::set_var(boss_engine_driver::BOSS_BEDROCK_TOKEN_FILE_ENV, &token_file);
         }
 
-        let db = crate::work::WorkDb::open(tmp.path().join("work.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(tmp.path().join("work.db")).unwrap();
         let product = crate::test_support::create_test_product(&db);
         let task = crate::test_support::create_test_chore(&db, &product.id, "bedrock-hold");
         let execution = crate::test_support::create_ready_chore_execution(&db, &task.id);

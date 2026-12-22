@@ -50,7 +50,7 @@ fn pr_doc_artifact_id(repo: &str, branch: &str, path: &str) -> String {
 #[test]
 fn resolve_doc_owner_returns_none_for_work_item_artifact_kind() {
     let path = temp_db_path("doc-owner-work-item");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
 
     let resolved = db.resolve_doc_owner("work_item", "task-123").unwrap();
     assert!(resolved.is_none());
@@ -61,7 +61,7 @@ fn resolve_doc_owner_returns_none_for_work_item_artifact_kind() {
 #[test]
 fn resolve_doc_owner_returns_none_for_unparseable_artifact_id() {
     let path = temp_db_path("doc-owner-unparseable");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
 
     assert!(db.resolve_doc_owner("pr_doc", "not-a-pr-doc-id").unwrap().is_none());
     assert!(db.resolve_doc_owner("pr_doc", "pr_doc:only-repo").unwrap().is_none());
@@ -72,7 +72,7 @@ fn resolve_doc_owner_returns_none_for_unparseable_artifact_id() {
 #[test]
 fn resolve_doc_owner_returns_none_when_nothing_matches() {
     let path = temp_db_path("doc-owner-no-match");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
 
     let artifact_id = pr_doc_artifact_id(MONO_REPO, "main", "tools/boss/docs/designs/nowhere.md");
     assert!(db.resolve_doc_owner("pr_doc", &artifact_id).unwrap().is_none());
@@ -85,7 +85,7 @@ fn resolve_doc_owner_returns_none_when_nothing_matches() {
 #[test]
 fn resolve_doc_owner_matches_execution_branch_for_investigation_with_no_pr() {
     let path = temp_db_path("doc-owner-exec-branch-no-pr");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (investigation, execution) = seed_investigation_with_execution(&db);
 
     let branch = execution_branch(&execution);
@@ -107,7 +107,7 @@ fn resolve_doc_owner_matches_execution_branch_for_investigation_with_no_pr() {
 #[test]
 fn resolve_doc_owner_execution_branch_reads_open_when_pr_open() {
     let path = temp_db_path("doc-owner-exec-branch-open");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (investigation, execution) = seed_investigation_with_execution(&db);
     let pr_url = "https://github.com/spinyfin/mono/pull/42".to_owned();
     db.update_work_item(
@@ -136,7 +136,7 @@ fn resolve_doc_owner_execution_branch_reads_open_when_pr_open() {
 #[test]
 fn resolve_doc_owner_execution_branch_reads_merged_when_task_done() {
     let path = temp_db_path("doc-owner-exec-branch-merged");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (investigation, execution) = seed_investigation_with_execution(&db);
     let pr_url = "https://github.com/spinyfin/mono/pull/42".to_owned();
     db.update_work_item(
@@ -164,7 +164,7 @@ fn resolve_doc_owner_execution_branch_reads_merged_when_task_done() {
 #[test]
 fn resolve_doc_owner_execution_branch_scope_guards_non_design_investigation_task() {
     let path = temp_db_path("doc-owner-exec-branch-scope-guard");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some(MONO_REPO));
     let chore = create_test_chore(&db, product.id.clone(), "Fix the thing");
     let execution = create_ready_chore_execution(&db, chore.id.clone());
@@ -182,7 +182,7 @@ fn resolve_doc_owner_execution_branch_scope_guards_non_design_investigation_task
 #[test]
 fn resolve_doc_owner_execution_branch_returns_none_when_execution_unknown() {
     let path = temp_db_path("doc-owner-exec-branch-unknown");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
 
     let artifact_id = pr_doc_artifact_id(MONO_REPO, "boss/exec_does_not_exist", "docs/investigation.md");
     assert!(db.resolve_doc_owner("pr_doc", &artifact_id).unwrap().is_none());
@@ -195,7 +195,7 @@ fn resolve_doc_owner_execution_branch_returns_none_when_execution_unknown() {
 #[test]
 fn resolve_doc_owner_matches_project_design_doc_pointer() {
     let path = temp_db_path("doc-owner-project-pointer");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (product, project) = seed_project_for_design_doc(&db);
     db.set_project_design_doc(SetProjectDesignDocInput {
         project_id: project.id.clone(),
@@ -224,7 +224,7 @@ fn resolve_doc_owner_matches_project_design_doc_pointer() {
 #[test]
 fn resolve_doc_owner_project_pointer_match_requires_exact_branch() {
     let path = temp_db_path("doc-owner-project-pointer-branch-mismatch");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
     db.set_project_design_doc(SetProjectDesignDocInput {
         project_id: project.id.clone(),
@@ -244,7 +244,7 @@ fn resolve_doc_owner_project_pointer_match_requires_exact_branch() {
 #[test]
 fn resolve_doc_owner_matches_task_doc_pointer_for_project_less_investigation() {
     let path = temp_db_path("doc-owner-task-pointer");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, investigation) = seed_investigation_for_doc(&db);
     db.set_task_doc_pointer(
         &investigation.id,
@@ -269,7 +269,7 @@ fn resolve_doc_owner_matches_task_doc_pointer_for_project_less_investigation() {
 #[test]
 fn resolve_doc_owner_prefers_revision_capable_task_when_doc_pointers_collide() {
     let path = temp_db_path("doc-owner-colliding-task-pointers");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some(MONO_REPO));
     let chore = create_test_chore(&db, product.id.clone(), "Older chore");
     let investigation = db

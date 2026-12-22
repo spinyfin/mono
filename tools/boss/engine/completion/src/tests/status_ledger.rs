@@ -88,7 +88,7 @@ fn start_waiting_human_run(db: &WorkDb, exec: crate::work::WorkExecution) -> cra
 
 #[test]
 fn operator_declined_answer_records_restart_after_answer() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id, "Needs a decision");
     let execution = start_waiting_human(&db, &chore.id);
@@ -116,7 +116,7 @@ fn operator_declined_answer_records_restart_after_answer() {
 
 #[test]
 fn create_revision_records_caller_actor() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = create_test_product(&db);
     let parent = create_test_chore(&db, product.id, "Parent");
     let pr_url = "https://github.com/spinyfin/mono/pull/42";
@@ -167,7 +167,7 @@ fn create_revision_records_caller_actor() {
 
 #[test]
 fn bounce_and_explicit_start_clears_record_exact_bases() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = create_test_product(&db);
 
     let bounced = create_test_chore(&db, product.id.clone(), "Bounced");
@@ -197,7 +197,7 @@ fn bounce_and_explicit_start_clears_record_exact_bases() {
 
 #[test]
 fn merge_conflict_and_dependency_producers_record_their_basis() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Conflicted");
     let pr_url = "https://github.com/spinyfin/mono/pull/77";

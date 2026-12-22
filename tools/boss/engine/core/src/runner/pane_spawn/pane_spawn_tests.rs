@@ -442,7 +442,7 @@ fn sample_execution_id(workspace: &Path) -> String {
 fn sample_execution(workspace_path: &Path) -> WorkExecution {
     // Claude now records its private input home on the execution. Keep this
     // fixture backed by a real row, as production spawn always is.
-    let db = WorkDb::open(workspace_path.join("state.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(workspace_path.join("state.db")).unwrap();
     if db.get_execution(&sample_execution_id(workspace_path)).is_err() {
         let product = create_test_product(&db);
         let chore = create_test_chore(&db, &product.id, "pane spawn fixture");
@@ -566,7 +566,8 @@ fn spawn_test_env_for_driver(
             .control_token_path(workspace.path().join("engine-control.token"))
             .build(),
     );
-    let work_db = Arc::new(WorkDb::open(workspace.path().join("state.db")).unwrap());
+    let work_db =
+        Arc::new(boss_work_db::test_support::open_with_cached_schema(workspace.path().join("state.db")).unwrap());
     (spawner, weak, cfg, work_db)
 }
 
@@ -610,7 +611,7 @@ async fn writes_initial_prompt_to_workspace_dot_claude() {
     let prompt_path = workspace.path().join(".claude").join("initial-prompt.txt");
     assert!(prompt_path.exists(), "expected {} to exist", prompt_path.display());
     let prompt = std::fs::read_to_string(&prompt_path).unwrap();
-    let db = WorkDb::open(workspace.path().join("state.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(workspace.path().join("state.db")).unwrap();
     let execution_id = sample_execution_id(workspace.path());
     let crate::work::StoredLaunchEvidence::Recorded(records) = db.launch_evidence(&execution_id, None, 1).unwrap()
     else {
@@ -1943,7 +1944,8 @@ async fn spawn_request_includes_engine_claimed_slot() {
             .automation_pool_size(3)
             .build(),
     );
-    let work_db = Arc::new(WorkDb::open(workspace.path().join("state.db")).unwrap());
+    let work_db =
+        Arc::new(boss_work_db::test_support::open_with_cached_schema(workspace.path().join("state.db")).unwrap());
     let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         workspace.path().join("feature-flags.toml"),
     ));

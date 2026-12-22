@@ -9,7 +9,7 @@ use boss_engine_storage_values::RunCostSnapshot;
 type Shape = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
 
 fn running_execution() -> (WorkDb, String, String) {
-    let db = WorkDb::open(temp_db_path("run-context-shape")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("run-context-shape")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "context shape");
     let execution = create_ready_chore_execution(&db, chore.id.clone());

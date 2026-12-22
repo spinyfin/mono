@@ -11,7 +11,7 @@ fn task(db: &WorkDb, id: &str) -> boss_protocol::Task {
 #[tokio::test]
 async fn deterministic_positioning_refusal_holds_once_and_manual_launch_recovers() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let (product_id, root) = make_pr_review_fixture(&db, Some("https://github.com/spinyfin/mono/pull/99"));
     let item = create_test_chore(&db, product_id.clone(), "Revise PR").id;
@@ -151,7 +151,7 @@ async fn deterministic_positioning_refusal_holds_once_and_manual_launch_recovers
 #[tokio::test]
 async fn transient_positioning_failure_keeps_pre_start_backoff() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let (_, item) = make_pr_review_fixture(&db, None);
     let execution = db
@@ -316,7 +316,7 @@ fn unpositionable_checker() -> Arc<dyn crate::work::PrStateChecker> {
 #[tokio::test]
 async fn recheck_sweep_restarts_a_held_item_on_its_own_once_the_refusal_clears() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let (item, _) = refused_revision_fixture(&db);
     let coordinator = recheck_coordinator(&db);
@@ -359,7 +359,7 @@ async fn recheck_sweep_restarts_a_held_item_on_its_own_once_the_refusal_clears()
 #[tokio::test]
 async fn recheck_sweep_never_approves_a_deferred_held_item() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let (item, _) = refused_revision_fixture(&db);
     db.connect()
@@ -392,7 +392,7 @@ async fn recheck_sweep_never_approves_a_deferred_held_item() {
 #[tokio::test]
 async fn review_phase_refusal_keeps_in_review_and_rejects_automatic_starts() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (product_id, _) = make_pr_review_fixture(&db, None);
     let item = create_test_chore_manual(&db, product_id, "Reviewed").id;
     db.connect()
@@ -450,7 +450,7 @@ async fn review_phase_refusal_keeps_in_review_and_rejects_automatic_starts() {
 #[tokio::test]
 async fn review_phase_hold_label_ignores_an_earlier_ci_diagnostic() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (product_id, _) = make_pr_review_fixture(&db, None);
     let item = create_test_chore_manual(&db, product_id, "Reviewed with CI diagnostic").id;
     db.connect()
@@ -504,7 +504,7 @@ async fn review_phase_hold_label_ignores_an_earlier_ci_diagnostic() {
 #[tokio::test]
 async fn review_hold_probe_uses_the_task_pr_when_the_execution_has_none() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let (product_id, _) = make_pr_review_fixture(&db, None);
     let item = create_test_chore_manual(&db, product_id, "Reviewed without execution PR").id;
@@ -554,7 +554,7 @@ async fn review_hold_probe_uses_the_task_pr_when_the_execution_has_none() {
 #[tokio::test]
 async fn recheck_sweep_does_not_reopen_a_retired_spawning_attempt() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let (product_id, root) = make_pr_review_fixture(&db, Some("https://github.com/spinyfin/mono/pull/99"));
     let item = create_test_chore_manual(&db, product_id.clone(), "Fix CI").id;
@@ -613,7 +613,7 @@ async fn recheck_sweep_does_not_reopen_a_retired_spawning_attempt() {
 #[tokio::test]
 async fn recheck_sweep_lowers_a_hold_on_a_done_item_without_probing() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (product_id, _) = make_pr_review_fixture(&db, None);
     let item = create_test_chore_manual(&db, product_id, "Reviewed then merged").id;
     db.connect()
@@ -678,7 +678,7 @@ async fn recheck_sweep_lowers_a_hold_on_a_done_item_without_probing() {
 #[tokio::test]
 async fn recheck_sweep_converges_after_deleting_a_blocked_refused_chore() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let item = refused_blocked_chore(&db);
     db.delete_work_item(&item).unwrap();
     // Deleting resolves the attention; the tombstone keeps its reason but is no
@@ -708,7 +708,7 @@ async fn recheck_sweep_converges_after_deleting_a_blocked_refused_chore() {
 #[tokio::test]
 async fn recheck_sweep_converges_after_archiving_a_blocked_refused_revision() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let item = refused_blocked_revision(&db);
     let now = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
     assert_eq!(
@@ -740,7 +740,7 @@ async fn recheck_sweep_converges_after_archiving_a_blocked_refused_revision() {
 #[test]
 fn refusal_without_a_pr_says_the_item_must_be_launched_manually() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (product_id, _) = make_pr_review_fixture(&db, None);
     let item = create_test_chore_manual(&db, product_id, "No PR").id;
     let execution = db

@@ -1,5 +1,4 @@
 use super::*;
-use crate::work::WorkDb;
 use boss_engine_coordinator_chat::{ChatService, Generation, GenerationStore};
 use boss_protocol::{CoordinatorBackend, CoordinatorChatConnectionPhase};
 use boss_tmux::{CommandOutput, CommandRunner};
@@ -258,7 +257,7 @@ for line in sys.stdin:
     .await
     .unwrap();
     fs::write(generation.dir().join("setup-complete"), "").unwrap();
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     db.record_coordinator_tmux_spawn_intent_with_driver(
         "boss-coordinator",
         "spawn",

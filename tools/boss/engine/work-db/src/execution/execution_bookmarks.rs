@@ -425,14 +425,13 @@ mod has_recovery_head_migration_tests {
 
 #[cfg(test)]
 mod pr_head_before_loader_tests {
-    use super::*;
     use crate::test_support::{create_ready_chore_execution, create_test_chore_manual, create_test_product};
     use boss_engine_recovery::execution_bookmark::ExecutionBookmark;
     use std::path::PathBuf;
 
     #[test]
     fn loader_attaches_pr_head_before_from_the_execution_row() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id, "bound PR");
         let execution = create_ready_chore_execution(&db, chore.id);
@@ -485,7 +484,6 @@ fn inspect_body(inspect: &boss_engine_recovery::execution_bookmark::PreserveInsp
 
 #[cfg(test)]
 mod inspect_attention_tests {
-    use super::*;
     use crate::test_support::{create_ready_chore_execution, create_test_chore_manual, create_test_product};
     use boss_engine_recovery::execution_bookmark::PreserveInspect;
     use std::path::PathBuf;
@@ -502,7 +500,7 @@ mod inspect_attention_tests {
 
     #[test]
     fn a_later_reason_is_appended_to_the_open_item_once() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id, "inspect");
         let execution = create_ready_chore_execution(&db, chore.id);

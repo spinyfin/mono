@@ -156,7 +156,11 @@ impl MergeProbe for PanicOnceProbe {
 
 fn seed_in_review_with_intent(pr_url: &str) -> (Arc<WorkDb>, Arc<EventBus>, String) {
     let bus = Arc::new(EventBus::new());
-    let db = Arc::new(WorkDb::open(":memory:".into()).unwrap().with_event_bus(bus.clone()));
+    let db = Arc::new(
+        boss_work_db::test_support::open_with_cached_schema(":memory:".into())
+            .unwrap()
+            .with_event_bus(bus.clone()),
+    );
     let (_, id) = make_chore_in_review(&db, "Event-driven merge", pr_url);
     db.record_merge_intent(&id, pr_url, Some("head-1")).unwrap();
     (db, bus, id)

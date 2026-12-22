@@ -118,7 +118,7 @@ async fn stale_conflict(
 #[tokio::test]
 async fn clean_pr_closes_stale_conflict_revision_and_publishes_once() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/8002";
     let probe = StubProbe::new();
     let publisher = Arc::new(RecordingPublisher::default());
@@ -140,7 +140,7 @@ async fn clean_pr_closes_stale_conflict_revision_and_publishes_once() {
 #[tokio::test]
 async fn conflicting_pr_with_green_ci_closes_stale_ci_fix_revision() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/8001";
     let probe = StubProbe::new();
     let publisher = Arc::new(RecordingPublisher::default());
@@ -168,7 +168,7 @@ async fn conflicting_pr_with_green_ci_closes_stale_ci_fix_revision() {
 #[tokio::test]
 async fn pr_label_opt_out_skips_both_sweeps() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let probe = StubProbe::new();
     let publisher = Arc::new(RecordingPublisher::default());
     let ci_pr = "https://github.com/foo/bar/pull/8004";
@@ -194,7 +194,7 @@ async fn pr_label_opt_out_skips_both_sweeps() {
 #[tokio::test]
 async fn product_opt_out_skips_both_sweeps() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let probe = StubProbe::new();
     let publisher = Arc::new(RecordingPublisher::default());
     let ci_pr = "https://github.com/foo/bar/pull/8006";
@@ -218,7 +218,7 @@ async fn product_opt_out_skips_both_sweeps() {
 #[tokio::test]
 async fn unknown_mergeability_leaves_conflict_revision_alone() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/8003";
     let probe = StubProbe::new();
     let publisher = Arc::new(RecordingPublisher::default());

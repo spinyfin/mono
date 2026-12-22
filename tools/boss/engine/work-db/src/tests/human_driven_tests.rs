@@ -18,7 +18,7 @@ fn create_human_driven_chore(db: &WorkDb, product_id: &str, name: &str) -> Task 
 
 #[test]
 fn human_driven_create_forces_autostart_false() {
-    let db = WorkDb::open(temp_db_path("hd-autostart")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("hd-autostart")).unwrap();
     let product = create_test_product(&db);
     let chore = create_human_driven_chore(&db, &product.id, "Watch the sweep");
     assert!(chore.human_driven);
@@ -28,7 +28,7 @@ fn human_driven_create_forces_autostart_false() {
 
 #[test]
 fn human_driven_can_enter_doing_without_execution() {
-    let db = WorkDb::open(temp_db_path("hd-doing")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("hd-doing")).unwrap();
     let product = create_test_product(&db);
     let chore = create_human_driven_chore(&db, &product.id, "Manual acceptance");
     let updated = db
@@ -55,7 +55,7 @@ fn human_driven_can_enter_doing_without_execution() {
 
 #[test]
 fn request_execution_refuses_human_driven() {
-    let db = WorkDb::open(temp_db_path("hd-req-exec")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("hd-req-exec")).unwrap();
     let product = create_test_product_with_repo(&db, "p", Some("git@github.com:test/repo.git"));
     let chore = create_human_driven_chore(&db, &product.id, "No worker please");
     let err = db
@@ -70,7 +70,7 @@ fn request_execution_refuses_human_driven() {
 
 #[test]
 fn human_driven_cannot_move_to_done_without_summary() {
-    let db = WorkDb::open(temp_db_path("hd-done-no-summary")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("hd-done-no-summary")).unwrap();
     let product = create_test_product(&db);
     let chore = create_human_driven_chore(&db, &product.id, "Needs summary");
     db.update_work_item_as_actor(
@@ -106,7 +106,7 @@ fn human_driven_cannot_move_to_done_without_summary() {
 
 #[test]
 fn human_driven_complete_with_summary_moves_to_done() {
-    let db = WorkDb::open(temp_db_path("hd-complete")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("hd-complete")).unwrap();
     let product = create_test_product(&db);
     let chore = create_human_driven_chore(&db, &product.id, "Sweep row");
     db.update_work_item_as_actor(
@@ -144,7 +144,7 @@ fn human_driven_complete_with_summary_moves_to_done() {
 
 #[test]
 fn heal_ghost_active_skips_human_driven() {
-    let db = WorkDb::open(temp_db_path("hd-ghost")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("hd-ghost")).unwrap();
     let product = create_test_product(&db);
     let chore = create_human_driven_chore(&db, &product.id, "Long-running human work");
     // Sit in Doing with no work_runs — exactly the ghost-active shape for
@@ -172,7 +172,7 @@ fn heal_ghost_active_skips_human_driven() {
 
 #[test]
 fn mark_chore_pr_merged_skips_human_driven() {
-    let db = WorkDb::open(temp_db_path("hd-merge")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("hd-merge")).unwrap();
     let product = create_test_product(&db);
     let chore = create_human_driven_chore(&db, &product.id, "Bound PR accidentally");
     db.update_work_item_as_actor(
@@ -198,7 +198,7 @@ fn mark_chore_pr_merged_skips_human_driven() {
 
 #[test]
 fn mark_chore_pr_closed_unmerged_skips_human_driven() {
-    let db = WorkDb::open(temp_db_path("hd-closed-unmerged")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("hd-closed-unmerged")).unwrap();
     let product = create_test_product(&db);
     let chore = create_human_driven_chore(&db, &product.id, "Bound PR then abandoned");
     let pr_url = "https://github.com/spinyfin/mono/pull/99998";
@@ -230,7 +230,7 @@ fn mark_chore_pr_closed_unmerged_skips_human_driven() {
 
 #[test]
 fn work_item_is_human_driven_reads_column() {
-    let db = WorkDb::open(temp_db_path("hd-column")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("hd-column")).unwrap();
     let product = create_test_product(&db);
     let chore = create_human_driven_chore(&db, &product.id, "Column check");
     let ordinary = create_test_chore(&db, product.id.clone(), "Ordinary");

@@ -88,7 +88,7 @@ struct Fixture {
 
 async fn fixture() -> Fixture {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let product = create_test_product_with_repo(&db, "LiveWriter", Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "Live writer");
     let pr_url = "https://github.com/foo/bar/pull/42".to_owned();

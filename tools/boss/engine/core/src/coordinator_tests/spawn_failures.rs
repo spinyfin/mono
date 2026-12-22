@@ -20,7 +20,7 @@ async fn lease_failure_logs_cube_stderr_at_error_before_recording_failure() {
     let starting_offset = buffer.lock().len();
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -110,7 +110,7 @@ async fn lease_failure_logs_cube_stderr_at_error_before_recording_failure() {
 #[tokio::test]
 async fn pane_spawn_failure_raises_attention_item_and_dispatch_event() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -261,7 +261,7 @@ async fn blocking_dialog_spawn_refusal_is_terminalized_by_the_dispatcher() {
     let starting_offset = buffer.lock().len();
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -349,7 +349,7 @@ async fn blocking_dialog_spawn_refusal_is_terminalized_by_the_dispatcher() {
 #[tokio::test]
 async fn missing_turn_start_evidence_persists_pane_spawn_failed_status_and_reason() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -416,7 +416,7 @@ async fn missing_turn_start_evidence_persists_pane_spawn_failed_status_and_reaso
 #[tokio::test]
 async fn composer_never_ready_persists_pane_spawn_failed_without_claiming_the_driver_started() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -477,7 +477,7 @@ async fn composer_never_ready_persists_pane_spawn_failed_without_claiming_the_dr
 #[tokio::test]
 async fn pre_start_failure_is_recorded_in_the_dispatch_stream_with_its_decision() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -606,7 +606,7 @@ async fn spawn_abort_is_reported_before_the_cube_release_completes() {
     let starting_offset = buffer.lock().len();
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -709,7 +709,7 @@ async fn spawn_abort_survives_a_cancel_landing_during_the_cube_release() {
     let starting_offset = buffer.lock().len();
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -840,7 +840,7 @@ async fn spawn_abort_survives_a_cancel_landing_during_the_cube_release() {
 #[tokio::test]
 async fn tmux_spawn_is_tracked_not_failed_or_duplicated() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -914,7 +914,7 @@ async fn pane_spawn_failure_finalises_automation_run_to_failed_gave_up() {
     use boss_protocol::{AUTOMATION_OUTCOME_FAILED_GAVE_UP, AutomationTrigger};
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let automation = db
         .create_automation(CreateAutomationInput {
@@ -998,7 +998,7 @@ async fn pane_spawn_failure_finalises_automation_run_to_failed_gave_up() {
 #[tokio::test]
 async fn pane_spawn_failure_for_pr_review_does_not_demote_work_item() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     // Create the chore with autostart=false so `rescan_active_dispatch`
     // never re-queues it after the PrReview execution fails. Only the
@@ -1084,7 +1084,7 @@ async fn slot_busy_pane_spawn_failure_requeues_without_demoting_and_holds_slot()
     let starting_offset = buffer.lock().len();
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -1177,7 +1177,7 @@ async fn slot_busy_pane_spawn_failure_requeues_without_demoting_and_holds_slot()
 #[tokio::test]
 async fn viewer_abort_failure_retains_the_workspace_and_records_the_reason() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Viewer conflict");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -1298,7 +1298,7 @@ async fn slot_busy_pane_spawn_failure_requeues_automation_triage_instead_of_givi
     use boss_protocol::AutomationTrigger;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let automation = db
         .create_automation(CreateAutomationInput {
@@ -1418,7 +1418,7 @@ async fn automation_triage_execution_advances_past_worker_claimed_to_lease() {
     use boss_protocol::AutomationTrigger;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let automation = db
         .create_automation(CreateAutomationInput {
@@ -1514,7 +1514,7 @@ async fn automation_triage_execution_advances_past_worker_claimed_to_lease() {
 #[tokio::test]
 async fn revision_implementation_execution_advances_past_worker_claimed_to_lease() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     // Seed an automatically admitted implementation for the dispatch timeline.
     let chore = create_test_chore(&db, product.id.clone(), "Impl chore");
@@ -1597,7 +1597,7 @@ async fn revision_implementation_execution_advances_past_worker_claimed_to_lease
 #[tokio::test]
 async fn pane_spawned_event_carries_spawn_config_details() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = db
         .create_chore(
@@ -1676,7 +1676,7 @@ async fn pane_spawned_event_carries_spawn_config_details() {
 #[tokio::test]
 async fn cube_lease_failure_raises_attention_item_and_dispatch_event() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -1765,7 +1765,7 @@ async fn cube_lease_failure_raises_attention_item_and_dispatch_event() {
 #[tokio::test]
 async fn provisioning_failure_lists_the_execution_under_its_allocated_driver() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     for cap in ["driver=kiro", "drivers-probed=true", "os=macos"] {
         crate::test_support::insert_host_capability(&db, "local", cap, "auto");
     }
@@ -1855,7 +1855,7 @@ async fn provisioning_failure_lists_the_execution_under_its_allocated_driver() {
 #[tokio::test]
 async fn cube_lease_failure_surfaces_exit_code_and_stderr_in_details() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -1926,7 +1926,7 @@ async fn cube_lease_failure_surfaces_exit_code_and_stderr_in_details() {
 #[tokio::test]
 async fn cube_repo_ensure_failure_emits_dedicated_failed_stage() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = db
         .create_product(
             CreateProductInput::builder()
@@ -1997,7 +1997,7 @@ async fn cube_repo_ensure_failure_emits_dedicated_failed_stage() {
 #[tokio::test]
 async fn cube_lease_failure_bounces_work_item_to_backlog_with_error() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -2081,7 +2081,7 @@ async fn cube_lease_failure_bounces_work_item_to_backlog_with_error() {
 #[tokio::test]
 async fn pre_start_failure_retries_then_permanently_fails() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Retry Chore");
@@ -2161,7 +2161,7 @@ async fn pre_start_failure_retries_then_permanently_fails() {
 #[tokio::test]
 async fn pre_start_failure_retries_and_succeeds_on_second_attempt() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Retry Then Succeed");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -2234,7 +2234,7 @@ async fn pre_start_failure_retries_and_succeeds_on_second_attempt() {
 #[tokio::test]
 async fn lease_failure_retries_clean_scratch_even_with_old_preference() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -2356,7 +2356,7 @@ async fn a_spawn_abort_never_terminalizes_driverless_without_a_recorded_reason()
         ),
     ] {
         let dir = tempdir().unwrap();
-        let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
         seed_local_claude_driver(&db);
         let product = create_test_product(&db);
         let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -2432,7 +2432,7 @@ async fn a_spawn_abort_never_terminalizes_driverless_without_a_recorded_reason()
 #[tokio::test]
 async fn pane_spawn_failure_fails_review_guide_attempt_with_cause_chain() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let fixture = seed_review_guide_dispatch(&db);
 
@@ -2512,7 +2512,7 @@ async fn pane_spawn_failure_fails_review_guide_attempt_with_cause_chain() {
 #[tokio::test]
 async fn slot_busy_pane_spawn_failure_fails_review_guide_attempt() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let fixture = seed_review_guide_dispatch(&db);
 
@@ -2581,7 +2581,7 @@ async fn slot_busy_pane_spawn_failure_fails_review_guide_attempt() {
 #[tokio::test]
 async fn cube_lease_failure_fails_review_guide_attempt_with_cause_chain() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let fixture = seed_review_guide_dispatch(&db);
 
@@ -2641,7 +2641,7 @@ async fn cube_lease_failure_fails_review_guide_attempt_with_cause_chain() {
 #[tokio::test]
 async fn requested_host_became_ineligible_fails_review_guide_card() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let fixture = seed_review_guide_dispatch(&db);
     let publisher = Arc::new(RecordingPublisher::default());
@@ -2774,7 +2774,7 @@ const INGRESS_PRECONDITION: &str = "/tmp/boss-test-missing/sessions is not a rea
 #[tokio::test]
 async fn pane_spawn_precondition_failure_reaches_all_three_operator_surfaces() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -2875,7 +2875,7 @@ async fn pane_spawn_precondition_failure_reaches_all_three_operator_surfaces() {
 #[tokio::test]
 async fn a_repeat_pane_spawn_failure_does_not_resolve_the_previous_signal() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");

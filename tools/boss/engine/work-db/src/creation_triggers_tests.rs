@@ -172,7 +172,7 @@ fn migration_creates_the_table_on_fresh_and_upgraded_databases() {
     }
     drop(db);
 
-    let upgraded = WorkDb::open(path).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = upgraded.connect().unwrap();
     assert!(table_exists(&conn, "work_item_creation_triggers").unwrap());
     let applied: i64 = conn

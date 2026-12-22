@@ -26,7 +26,7 @@ fn seed_blocked_chore_with_attempt(
     pr_number: i64,
     base_sha: &str,
 ) -> (WorkDb, String, ConflictResolution) {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_with_repo(&db, label, Some("git@example.invalid:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), format!("Chore {label}"));
     db.update_work_item(

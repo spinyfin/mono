@@ -11,7 +11,7 @@ const MIGRATION_ID: &str = "20261214_0125_ci_observed_head_sha";
 #[test]
 fn ci_observed_head_sha_migration_backfills_polled_rows_and_is_idempotent() {
     let (_dir, path) = disk_db_path("ci-observed-head-sha-migration");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = db
         .create_product(
             CreateProductInput::builder()
@@ -87,7 +87,7 @@ fn ci_observed_head_sha_migration_backfills_polled_rows_and_is_idempotent() {
     drop(db);
 
     // Re-opening runs the pending migration.
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let observed_of = |db: &WorkDb, id: &str| -> Option<String> {
         db.connect()
             .unwrap()
@@ -143,7 +143,7 @@ fn ci_observed_head_sha_migration_backfills_polled_rows_and_is_idempotent() {
     }
     drop(db);
 
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     assert_eq!(
         observed_of(&db, &polled).as_deref(),
         Some("sha-polled"),

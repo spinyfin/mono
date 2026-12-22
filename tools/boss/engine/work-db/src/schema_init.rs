@@ -944,7 +944,9 @@ mod floor_tests {
                     .unwrap();
             }
             let before = capture(&conn);
-            let error = WorkDb::open(path).err().expect("unsupported database must fail");
+            let error = crate::test_support::open_with_cached_schema(path)
+                .err()
+                .expect("unsupported database must fail");
             let message = format!("{error:#}");
             assert!(
                 message.contains("1.0.707") && message.contains("schema 32"),
@@ -1026,7 +1028,7 @@ mod floor_tests {
             conn.execute_batch("COMMIT").unwrap();
             drop(conn);
             for _ in 0..2 {
-                let db = WorkDb::open(path.clone()).unwrap();
+                let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
                 let conn = db.connect().unwrap();
                 assert_eq!(
                     capture(&conn),
@@ -1095,7 +1097,9 @@ mod floor_tests {
             .unwrap();
             conn.execute_batch(remove).unwrap();
             let before = capture(&conn);
-            let error = WorkDb::open(path).err().expect("incomplete floor must fail");
+            let error = crate::test_support::open_with_cached_schema(path)
+                .err()
+                .expect("incomplete floor must fail");
             let message = format!("{error:#}");
             for expected in [
                 "database schema version 32",

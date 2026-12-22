@@ -12,7 +12,7 @@ use super::helpers::*;
 #[tokio::test]
 async fn revision_with_pr_url_positions_via_goto_not_create_change() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
 
     let pr_url = "https://github.com/spinyfin/mono/pull/99";
@@ -74,7 +74,7 @@ async fn revision_with_pr_url_positions_via_goto_not_create_change() {
 #[tokio::test]
 async fn revision_without_pr_url_falls_back_to_chain_root_for_goto() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let root_pr_url = "https://github.com/spinyfin/mono/pull/88";
     // Chain root: a chore with a bound PR URL.
@@ -154,7 +154,7 @@ async fn revision_without_pr_url_falls_back_to_chain_root_for_goto() {
 #[tokio::test]
 async fn revision_lease_failure_records_start_failure() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
 
     let pr_url = "https://github.com/spinyfin/mono/pull/100";
@@ -213,7 +213,7 @@ async fn revision_lease_failure_records_start_failure() {
 #[tokio::test]
 async fn revision_clean_lease_positions_via_goto() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/42";
     let (_, chore_id) = make_pr_review_fixture(&db, None);
@@ -295,7 +295,7 @@ async fn revision_clean_lease_positions_via_goto() {
 #[tokio::test]
 async fn schedule_execution_rejects_gated_ready_execution() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let product = create_test_product(&db);
 
@@ -367,7 +367,7 @@ async fn schedule_execution_rejects_gated_ready_execution() {
 #[tokio::test]
 async fn schedule_execution_defers_revision_behind_live_chain_sibling() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/1467";
     // Chain root: a chore in_review with a bound PR (the implementation task).
@@ -490,7 +490,7 @@ async fn schedule_execution_defers_revision_behind_live_chain_sibling() {
 #[tokio::test]
 async fn schedule_execution_bypasses_live_review_sibling_for_merge_conflict_revision() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/1467";
     let (_, root_id) = make_pr_review_fixture(&db, Some(pr_url));
@@ -576,7 +576,7 @@ async fn schedule_execution_bypasses_live_review_sibling_for_merge_conflict_revi
 #[tokio::test]
 async fn schedule_execution_blocks_conflict_revision_when_review_masks_live_descendant_writer() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/1467";
     let (_, root_id) = make_pr_review_fixture(&db, Some(pr_url));
@@ -686,7 +686,7 @@ async fn schedule_execution_blocks_conflict_revision_when_review_masks_live_desc
 #[tokio::test]
 async fn schedule_execution_bypasses_live_review_sibling_for_non_conflict_revision() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/1467";
     let (_, root_id) = make_pr_review_fixture(&db, Some(pr_url));
@@ -763,7 +763,7 @@ async fn schedule_execution_bypasses_live_review_sibling_for_non_conflict_revisi
 #[tokio::test]
 async fn schedule_execution_defers_non_conflict_revision_behind_live_writer_despite_review() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/1467";
     let (_, root_id) = make_pr_review_fixture(&db, Some(pr_url));
@@ -855,7 +855,7 @@ async fn schedule_execution_defers_non_conflict_revision_behind_live_writer_desp
 #[tokio::test]
 async fn drain_admits_revision_despite_live_review_without_wait_reason() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/9001";
     let (_, root_id) = make_pr_review_fixture(&db, Some(pr_url));
@@ -938,7 +938,7 @@ async fn drain_admits_revision_despite_live_review_without_wait_reason() {
 #[tokio::test]
 async fn drain_records_writer_held_wait_reason_names_blocking_task_and_pr() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/1901";
     let (_, root_id) = make_pr_review_fixture(&db, Some(pr_url));
@@ -1038,7 +1038,7 @@ async fn drain_records_writer_held_wait_reason_names_blocking_task_and_pr() {
 #[tokio::test]
 async fn redundant_spawn_guard_emits_terminal_host_selected_error() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Redundant-spawn chore");
@@ -1136,7 +1136,7 @@ async fn redundant_spawn_guard_emits_terminal_host_selected_error() {
 #[tokio::test]
 async fn redundant_spawn_guard_reconciles_lost_workspace_zombie_and_proceeds() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Zombie-blocked chore");
@@ -1244,7 +1244,7 @@ async fn redundant_spawn_guard_reconciles_lost_workspace_zombie_and_proceeds() {
 #[tokio::test]
 async fn chain_serialized_backstop_emits_terminal_host_selected_error() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/1849";
     let (_, root_id) = make_pr_review_fixture(&db, Some(pr_url));
@@ -1371,7 +1371,7 @@ async fn chain_serialized_backstop_emits_terminal_host_selected_error() {
 #[tokio::test]
 async fn chain_serialized_pre_claim_reconciles_lost_workspace_zombie_and_dispatches() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/1852";
     let (_, root_id) = make_pr_review_fixture(&db, Some(pr_url));
@@ -1484,7 +1484,7 @@ async fn chain_serialized_pre_claim_reconciles_lost_workspace_zombie_and_dispatc
 #[tokio::test]
 async fn chain_serialized_stall_raises_durable_attention_after_threshold() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/1853";
     let (_, root_id) = make_pr_review_fixture(&db, Some(pr_url));
@@ -1584,7 +1584,7 @@ async fn chain_serialized_stall_raises_durable_attention_after_threshold() {
 #[tokio::test]
 async fn gating_prereqs_guard_emits_terminal_host_selected_error() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let product = create_test_product(&db);
 
@@ -1689,7 +1689,7 @@ async fn merge_conflict_already_resolved_guard_short_circuits_dispatch() {
     use boss_protocol::CreateRevisionInput;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let product = db
         .create_product(
@@ -1838,7 +1838,7 @@ async fn occupancy_refusal_excludes_workspace_on_retry() {
     use boss_protocol::WorkerEvent;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Anti-livelock task");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -1940,7 +1940,7 @@ async fn workspace_state_spawn_failure_triage_redispatches_to_another_workspace_
     use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Upper comparison job");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -2087,7 +2087,7 @@ async fn workspace_state_spawn_failure_retries_despite_same_workspace_streak_and
     use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Same-workspace streak chore");
@@ -2283,7 +2283,7 @@ async fn workspace_state_spawn_failure_retries_despite_same_workspace_streak_and
 #[tokio::test]
 async fn two_revision_writers_never_run_concurrently_on_one_pr_then_second_dispatches_after_first_in_review() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
 
     let pr_url = "https://github.com/spinyfin/mono/pull/6820";

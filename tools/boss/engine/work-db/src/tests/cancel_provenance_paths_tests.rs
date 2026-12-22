@@ -42,7 +42,7 @@ fn seed_ready_chore(db: &WorkDb, label: &str) -> (Task, WorkExecution) {
 
 #[test]
 fn cancel_execution_with_provenance_records_the_supplied_columns() {
-    let db = WorkDb::open(temp_db_path("cancel-prov-rpc")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cancel-prov-rpc")).unwrap();
     let (_, execution) = seed_ready_chore(&db, "rpc cancel");
     let provenance =
         boss_protocol::CancelProvenance::new(CancelSource::Bossctl, "operator", "wrong repo; stopping this run")
@@ -62,7 +62,7 @@ fn cancel_execution_with_provenance_records_the_supplied_columns() {
 
 #[test]
 fn cancel_execution_without_provenance_leaves_columns_null() {
-    let db = WorkDb::open(temp_db_path("cancel-prov-unattributed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cancel-prov-unattributed")).unwrap();
     let (_, execution) = seed_ready_chore(&db, "unattributed cancel");
 
     let cancelled = db.cancel_execution(&execution.id).unwrap();
@@ -77,7 +77,7 @@ fn cancel_execution_without_provenance_leaves_columns_null() {
 #[tokio::test]
 async fn cancel_running_execution_with_provenance_preserves_supplied_columns() {
     let sink = std::sync::Arc::new(boss_dispatch_events::RecordingDispatchEventSink::new());
-    let db = WorkDb::open(temp_db_path("cancel-prov-kanban"))
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cancel-prov-kanban"))
         .unwrap()
         .with_dispatch_events(sink.clone());
     let (chore, execution) = seed_ready_chore(&db, "kanban cancel");
@@ -118,7 +118,7 @@ async fn cancel_running_execution_with_provenance_preserves_supplied_columns() {
 #[tokio::test]
 async fn mark_execution_redundant_with_provenance_records_columns_and_dispatch_event() {
     let sink = std::sync::Arc::new(boss_dispatch_events::RecordingDispatchEventSink::new());
-    let db = WorkDb::open(temp_db_path("cancel-prov-redundant"))
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cancel-prov-redundant"))
         .unwrap()
         .with_dispatch_events(sink.clone());
     let (_, execution) = seed_ready_chore(&db, "redundant");
@@ -150,7 +150,7 @@ async fn mark_execution_redundant_with_provenance_records_columns_and_dispatch_e
 #[tokio::test]
 async fn cancel_execution_with_provenance_reaches_the_sink_only_after_commit() {
     let sink = std::sync::Arc::new(boss_dispatch_events::RecordingDispatchEventSink::new());
-    let db = WorkDb::open(temp_db_path("cancel-prov-post-commit"))
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cancel-prov-post-commit"))
         .unwrap()
         .with_dispatch_events(sink.clone());
     let (_, execution) = seed_ready_chore(&db, "post-commit");
@@ -178,7 +178,7 @@ async fn cancel_execution_with_provenance_reaches_the_sink_only_after_commit() {
 
 #[test]
 fn decision_terminal_update_without_provenance_still_succeeds() {
-    let db = WorkDb::open(temp_db_path("cancel-prov-no-trigger")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cancel-prov-no-trigger")).unwrap();
     let (_, execution) = seed_ready_chore(&db, "no trigger");
     {
         let conn = db.connect().unwrap();
@@ -199,7 +199,7 @@ fn decision_terminal_update_without_provenance_still_succeeds() {
 #[tokio::test]
 async fn failed_cancel_commit_rolls_back_columns_and_discards_dispatch() {
     let sink = std::sync::Arc::new(boss_dispatch_events::RecordingDispatchEventSink::new());
-    let db = WorkDb::open(temp_db_path("cancel-prov-failed-commit"))
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cancel-prov-failed-commit"))
         .unwrap()
         .with_dispatch_events(sink.clone());
     let (_, execution) = seed_ready_chore(&db, "failed commit");
@@ -232,7 +232,7 @@ async fn failed_cancel_commit_rolls_back_columns_and_discards_dispatch() {
 #[test]
 fn jsonl_sink_records_cancel_in_current_and_execution_mirror() {
     let dir = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("work.db"))
+    let db = crate::test_support::open_with_cached_schema(dir.path().join("work.db"))
         .unwrap()
         .with_dispatch_events(std::sync::Arc::new(boss_dispatch_events::JsonlFileSink::new(
             dir.path(),
@@ -268,7 +268,7 @@ fn jsonl_sink_records_cancel_in_current_and_execution_mirror() {
 #[tokio::test]
 async fn rejected_and_terminal_cancels_leave_provenance_and_sink_untouched() {
     let sink = std::sync::Arc::new(boss_dispatch_events::RecordingDispatchEventSink::new());
-    let db = WorkDb::open(temp_db_path("cancel-prov-rejected"))
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cancel-prov-rejected"))
         .unwrap()
         .with_dispatch_events(sink.clone());
     let (_, execution) = seed_ready_chore(&db, "rejected cancel");

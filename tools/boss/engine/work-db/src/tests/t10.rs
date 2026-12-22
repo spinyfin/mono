@@ -23,7 +23,7 @@ fn task_completed_at(db: &WorkDb, task_id: &str) -> Option<String> {
 /// chores traveled — it was the primary missing site.
 #[test]
 fn mark_chore_pr_merged_sets_completed_at_on_parent() {
-    let db = WorkDb::open(temp_db_path("mcp-completed-at-parent")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mcp-completed-at-parent")).unwrap();
     let product_id = make_revision_product(&db, "mcp-cat-p");
     let pr_url = "https://github.com/spinyfin/mono/pull/9001";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -47,7 +47,7 @@ fn mark_chore_pr_merged_sets_completed_at_on_parent() {
 /// (the second call is a no-op on status but tests that completed_at is stable).
 #[test]
 fn completed_at_not_re_bumped_by_coalesce() {
-    let db = WorkDb::open(temp_db_path("mcp-completed-at-coalesce")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mcp-completed-at-coalesce")).unwrap();
     let product_id = make_revision_product(&db, "mcp-cat-c");
     let pr_url = "https://github.com/spinyfin/mono/pull/9002";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -77,7 +77,7 @@ fn completed_at_not_re_bumped_by_coalesce() {
 /// also set completed_at on the in_review revision that rides the parent PR.
 #[test]
 fn flip_in_review_revision_to_done_sets_completed_at() {
-    let db = WorkDb::open(temp_db_path("flip-rev-completed-at")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("flip-rev-completed-at")).unwrap();
     let product_id = make_revision_product(&db, "flip-cat");
     let pr_url = "https://github.com/spinyfin/mono/pull/9003";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -117,7 +117,7 @@ fn flip_in_review_revision_to_done_sets_completed_at() {
 /// must set completed_at when it transitions a row to done.
 #[test]
 fn reconciler_close_work_item_sets_completed_at() {
-    let db = WorkDb::open(temp_db_path("reconciler-close-completed-at")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("reconciler-close-completed-at")).unwrap();
     let product_id = make_revision_product(&db, "rec-close-cat");
     let pr_url = "https://github.com/spinyfin/mono/pull/9004";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -147,7 +147,7 @@ fn reconciler_close_work_item_sets_completed_at() {
 /// renumbered position (mono#58-shown-for-4).
 #[test]
 fn reconciler_close_work_item_clears_merge_queue_state() {
-    let db = WorkDb::open(temp_db_path("reconciler-close-clears-queue")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("reconciler-close-clears-queue")).unwrap();
     let product_id = make_revision_product(&db, "rec-close-queue");
     let pr_url = "https://github.com/spinyfin/mono/pull/9006";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -181,7 +181,7 @@ fn reconciler_close_work_item_clears_merge_queue_state() {
 /// re-opening a done row must clear completed_at back to NULL.
 #[test]
 fn reopen_done_row_clears_completed_at() {
-    let db = WorkDb::open(temp_db_path("reopen-clears-completed-at")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("reopen-clears-completed-at")).unwrap();
     let product_id = make_revision_product(&db, "reopen-cat");
     let pr_url = "https://github.com/spinyfin/mono/pull/9005";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -214,7 +214,7 @@ fn reopen_done_row_clears_completed_at() {
 /// already merged at Stop time (PrStatus::Merged → Done in completion.rs).
 #[test]
 fn record_worker_pr_completion_done_sets_completed_at() {
-    let db = WorkDb::open(temp_db_path("rwpc-done-completed-at")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwpc-done-completed-at")).unwrap();
     let (_product_id, chore_id, exec_id) = make_waiting_human_chore(&db, "rwpc-done");
     let pr_url = "https://github.com/spinyfin/mono/pull/9010";
 
@@ -239,7 +239,7 @@ fn record_worker_pr_completion_done_sets_completed_at() {
 /// armed (the poller's clear paths only probe merge_conflict/ci_failure).
 #[test]
 fn record_worker_pr_completion_blocked_deletion_signoff_holds_task() {
-    let db = WorkDb::open(temp_db_path("rwpc-deletion-signoff")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwpc-deletion-signoff")).unwrap();
     let (_product_id, chore_id, exec_id) = make_waiting_human_chore(&db, "rwpc-signoff");
     let pr_url = "https://github.com/spinyfin/mono/pull/9020";
 
@@ -277,7 +277,7 @@ fn record_worker_pr_completion_blocked_deletion_signoff_holds_task() {
 /// re-bump completed_at (COALESCE stability).
 #[test]
 fn record_worker_pr_completion_done_coalesce_stability() {
-    let db = WorkDb::open(temp_db_path("rwpc-done-coalesce")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwpc-done-coalesce")).unwrap();
     let (_product_id, chore_id, exec_id) = make_waiting_human_chore(&db, "rwpc-coalesce");
     let pr_url = "https://github.com/spinyfin/mono/pull/9011";
 
@@ -307,7 +307,7 @@ fn record_worker_pr_completion_done_coalesce_stability() {
 /// change is already present on main (completion.rs:3685).
 #[test]
 fn record_worker_no_op_completion_sets_completed_at() {
-    let db = WorkDb::open(temp_db_path("rwnoc-completed-at")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwnoc-completed-at")).unwrap();
     let (_product_id, chore_id, exec_id) = make_waiting_human_chore(&db, "rwnoc");
 
     assert!(
@@ -328,7 +328,7 @@ fn record_worker_no_op_completion_sets_completed_at() {
 /// return Ok(None) (idempotent) and leave completed_at unchanged.
 #[test]
 fn record_worker_no_op_completion_coalesce_stability() {
-    let db = WorkDb::open(temp_db_path("rwnoc-coalesce")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwnoc-coalesce")).unwrap();
     let (_product_id, chore_id, exec_id) = make_waiting_human_chore(&db, "rwnoc-c");
 
     db.record_worker_no_op_completion(&exec_id, "already done on main", None)
@@ -355,7 +355,7 @@ fn record_worker_no_op_completion_coalesce_stability() {
 /// Failure retains the lease for teardown and records a task failure atomically.
 #[test]
 fn record_worker_failure_finalizes_execution_and_records_task_failure() {
-    let db = WorkDb::open(temp_db_path("rwia-finalize")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwia-finalize")).unwrap();
     let (_product_id, chore_id, exec_id) = make_waiting_human_chore(&db, "rwia");
 
     let completion = db
@@ -410,7 +410,7 @@ fn record_worker_failure_finalizes_execution_and_records_task_failure() {
 /// out just because a best-effort work-item lookup came up empty.
 #[test]
 fn record_worker_failure_frees_execution_even_if_task_row_missing() {
-    let db = WorkDb::open(temp_db_path("rwia-no-task")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwia-no-task")).unwrap();
     let (_product_id, chore_id, exec_id) = make_waiting_human_chore(&db, "rwia-no-task");
 
     {
@@ -439,7 +439,7 @@ fn record_worker_failure_frees_execution_even_if_task_row_missing() {
 /// Stop-hook fire, mirroring record_worker_no_op_completion's contract.
 #[test]
 fn record_worker_failure_is_idempotent() {
-    let db = WorkDb::open(temp_db_path("rwia-idempotent")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwia-idempotent")).unwrap();
     let (_product_id, _chore_id, exec_id) = make_waiting_human_chore(&db, "rwia-idem");
 
     db.record_worker_failure(&exec_id, "breaker tripped").unwrap();
@@ -496,7 +496,7 @@ fn expect_chore(db: &WorkDb, id: &str) -> Task {
 /// and dropped the row out of `list_chores_pending_merge_check`.
 #[test]
 fn record_worker_failure_preserves_in_review_parent_for_helper_execution() {
-    let db = WorkDb::open(temp_db_path("rwf-in-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwf-in-review")).unwrap();
     let product_id = make_revision_product(&db, "rwf-ir");
     let pr_url = "https://github.com/spinyfin/mono/pull/2989";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -534,7 +534,7 @@ fn record_worker_failure_preserves_in_review_parent_for_helper_execution() {
 /// end automatic CI-green recovery.
 #[test]
 fn record_worker_failure_preserves_ci_failure_parent_for_helper_execution() {
-    let db = WorkDb::open(temp_db_path("rwf-ci-failure")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwf-ci-failure")).unwrap();
     let product_id = make_revision_product(&db, "rwf-ci");
     let pr_url = "https://github.com/spinyfin/mono/pull/2990";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -594,7 +594,7 @@ fn record_worker_failure_preserves_ci_failure_parent_for_helper_execution() {
 /// conflict-recovery sweep when its helper execution fails.
 #[test]
 fn record_worker_failure_preserves_merge_conflict_parent_for_helper_execution() {
-    let db = WorkDb::open(temp_db_path("rwf-merge-conflict")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwf-merge-conflict")).unwrap();
     let product_id = make_revision_product(&db, "rwf-mc");
     let pr_url = "https://github.com/spinyfin/mono/pull/2991";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -688,7 +688,7 @@ fn parked_active_chore(db: &WorkDb, label: &str) -> (String, String) {
 /// declared blocked, even when `autostart` is still 1.
 #[test]
 fn rescan_does_not_remint_a_blocked_declaration() {
-    let db = WorkDb::open(temp_db_path("park-rescan")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("park-rescan")).unwrap();
     let (chore_id, exec_id) = parked_active_chore(&db, "rescan");
 
     let redispatched = db.rescan_active_dispatch().unwrap();
@@ -710,7 +710,7 @@ fn rescan_does_not_remint_a_blocked_declaration() {
 /// park the implementation run declared.
 #[test]
 fn rescan_preserves_park_after_automatic_review() {
-    let db = WorkDb::open(temp_db_path("park-after-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("park-after-review")).unwrap();
     let (chore_id, blocked_id) = parked_active_chore(&db, "after-review");
     let review = db
         .create_execution(
@@ -749,7 +749,7 @@ fn rescan_preserves_park_after_automatic_review() {
 /// flag, holds the row.
 #[test]
 fn reconcile_active_does_not_remint_a_blocked_declaration() {
-    let db = WorkDb::open(temp_db_path("park-reconcile-active")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("park-reconcile-active")).unwrap();
     let (chore_id, exec_id) = parked_active_chore(&db, "reconcile-active");
     // Production leaves `autostart = 0` on any row that has actually run.
     // Stamp that so this test cannot pass by accidentally consulting it.
@@ -777,7 +777,7 @@ fn reconcile_active_does_not_remint_a_blocked_declaration() {
 /// only the chore/orphan paths.
 #[test]
 fn reconcile_revision_does_not_remint_a_blocked_declaration() {
-    let db = WorkDb::open(temp_db_path("park-reconcile-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("park-reconcile-revision")).unwrap();
     let product_id = make_revision_product(&db, "park-rev");
     let parent_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/55");
     let revision_id = insert_revision_row(&db, &product_id, &parent_id);
@@ -841,7 +841,7 @@ fn unparked_active_chore(db: &WorkDb, label: &str) -> (String, String) {
 /// the identical fixture minus the blocked stamp must still be redispatched.
 #[test]
 fn rescan_reminted_an_unblocked_declaration() {
-    let db = WorkDb::open(temp_db_path("park-rescan-control")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("park-rescan-control")).unwrap();
     let (chore_id, _exec_id) = unparked_active_chore(&db, "rescan-control");
 
     let redispatched = db.rescan_active_dispatch().unwrap();
@@ -854,7 +854,7 @@ fn rescan_reminted_an_unblocked_declaration() {
 /// Negative control for [`reconcile_active_does_not_remint_a_blocked_declaration`].
 #[test]
 fn reconcile_active_reminted_an_unblocked_declaration() {
-    let db = WorkDb::open(temp_db_path("park-reconcile-active-control")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("park-reconcile-active-control")).unwrap();
     let (chore_id, _exec_id) = unparked_active_chore(&db, "reconcile-active-control");
     db.connect()
         .unwrap()
@@ -874,7 +874,7 @@ fn reconcile_active_reminted_an_unblocked_declaration() {
 /// Negative control for [`reconcile_revision_does_not_remint_a_blocked_declaration`].
 #[test]
 fn reconcile_revision_reminted_an_unblocked_declaration() {
-    let db = WorkDb::open(temp_db_path("park-reconcile-revision-control")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("park-reconcile-revision-control")).unwrap();
     let product_id = make_revision_product(&db, "park-rev-control");
     let parent_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/56");
     let revision_id = insert_revision_row(&db, &product_id, &parent_id);
@@ -908,7 +908,7 @@ fn reconcile_revision_reminted_an_unblocked_declaration() {
 /// `request_execution` must still mint a replacement for a parked row.
 #[test]
 fn request_execution_still_dispatches_a_blocked_declaration() {
-    let db = WorkDb::open(temp_db_path("park-explicit-start")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("park-explicit-start")).unwrap();
     let (chore_id, exec_id) = parked_active_chore(&db, "explicit-start");
 
     let minted = request_manual_execution(&db, chore_id.clone());
@@ -919,7 +919,7 @@ fn request_execution_still_dispatches_a_blocked_declaration() {
 }
 
 fn assert_converted_followup_dispatch(blocked: bool, sweep: bool) {
-    let db = WorkDb::open(temp_db_path("park-converted-followup")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("park-converted-followup")).unwrap();
     let product = create_test_product_named(&db, "Converted followup");
     let chore = create_test_chore(&db, product.id.clone(), "Continue review findings");
     db.connect()
@@ -987,7 +987,7 @@ fn reconcile_converted_followup_starts_after_unblocked_revision() {
 
 #[test]
 fn explicit_start_resolves_execution_scoped_park_attention_synchronously() {
-    let db = WorkDb::open(temp_db_path("park-explicit-attention")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("park-explicit-attention")).unwrap();
     let (chore_id, execution_id) = unparked_active_chore(&db, "explicit-attention");
     for kind in [
         boss_engine_storage_values::attention_kinds::RUN_DONE_BLOCKED_ATTENTION_KIND,
@@ -1025,7 +1025,7 @@ fn sweep_converted_followup_preserves_deliberate_park() {
 
 #[test]
 fn sweep_preserves_terminal_chore_after_churn_guard_bounce() {
-    let db = WorkDb::open(temp_db_path("sweep-churn-bounced-chore")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("sweep-churn-bounced-chore")).unwrap();
     let (chore_id, execution_id) = unparked_active_chore(&db, "sweep-churn-bounce");
     db.connect()
         .unwrap()

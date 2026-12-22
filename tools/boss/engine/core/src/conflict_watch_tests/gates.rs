@@ -3,7 +3,7 @@ use super::helpers::*;
 #[tokio::test]
 async fn detection_skipped_when_human_moved_row_off_in_review() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/15";
     let (product, chore) = make_in_review(&db, "C-human", pr);
     // Human flipped the row to `active` after PR was opened.
@@ -40,7 +40,7 @@ async fn resolution_skipped_when_human_moved_row_off_blocked() {
     // the blocked row to `active` (manual override). on_resolved must
     // be a no-op because the active crz is abandoned (not pending/running).
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/16";
     let (product, chore) = make_in_review(&db, "C-human-2", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -84,7 +84,7 @@ async fn detection_skipped_when_product_opt_out_flag_disabled() {
     // Acceptance: an opted-out product's conflict-watch is a no-op.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/600";
     let (product, chore) = make_in_review(&db, "C-optout-prod", pr);
     set_product_auto_pr_maintenance(&db_path, &product, false);
@@ -112,7 +112,7 @@ async fn detection_skipped_when_pr_has_opt_out_label() {
     // product with auto-maintenance enabled, a single labelled PR
     // is left alone.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/601";
     let (product, chore) = make_in_review(&db, "C-optout-label", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -142,7 +142,7 @@ async fn opt_out_label_match_is_case_insensitive() {
     // BOSS/No-Auto-Rebase / etc. on the same gate so users don't
     // need to remember exact casing.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/602";
     let (product, chore) = make_in_review(&db, "C-optout-case", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -170,7 +170,7 @@ async fn resolution_skipped_when_product_opt_out_flag_disabled() {
     // intervention on a row it has stopped auto-managing.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/603";
     let (product, chore) = make_in_review(&db, "C-optout-retire", pr);
     let pub_ = Arc::new(RecordingPublisher::default());

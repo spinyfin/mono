@@ -7,7 +7,7 @@ mod scale;
 use std::path::PathBuf;
 
 fn db() -> WorkDb {
-    WorkDb::open(PathBuf::from(":memory:")).expect("open in-memory work db")
+    crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).expect("open in-memory work db")
 }
 
 fn spoke_db() -> WorkDb {
@@ -223,7 +223,7 @@ fn a_result_survives_reopen_after_receipt() {
     let path = dir.path().join("work.db");
     let run;
     {
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         db.set_host_transport("host-a", HostTransport::SpokeReady).unwrap();
         let owned = db.reserve_spoke_assignment("exec_1", "host-a").unwrap();
         run = key(&owned);
@@ -247,7 +247,7 @@ fn a_result_survives_reopen_after_receipt() {
         ))
         .unwrap();
     }
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     assert_eq!(db.spoke_journal("host-a").unwrap().unwrap().received, 1);
     assert_eq!(
         db.host_command_result("host-a", "c1").unwrap().as_deref(),

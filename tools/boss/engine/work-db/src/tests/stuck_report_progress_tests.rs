@@ -33,7 +33,7 @@ fn plant_gated_execution(db: &WorkDb, work_item_id: &str, kind: ExecutionKind) {
 fn related_live_executions_and_chain_waits_are_not_engine_defects() {
     for status in ["queued", "ready", "claimed", "running", "waiting_human"] {
         for relation in ["revision", "same_pr", "nested_revision"] {
-            let db = WorkDb::open(temp_db_path("stuck-live-family")).unwrap();
+            let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-live-family")).unwrap();
             let product = create_test_product_named(&db, "Family");
             let parent = create_test_chore_manual(&db, &product.id, "Parent");
             let worker = create_test_chore_manual(&db, &product.id, "Fix");
@@ -90,7 +90,7 @@ fn related_live_executions_and_chain_waits_are_not_engine_defects() {
             assert_eq!(bucket(&db, &parent.id), Some(StuckBucket::EngineStuck));
         }
     }
-    let db = WorkDb::open(temp_db_path("stuck-chain-wait")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-chain-wait")).unwrap();
     let product = create_test_product_named(&db, "Chain");
     let task = create_test_chore_manual(&db, &product.id, "Serialized");
     let execution = db
@@ -117,7 +117,7 @@ fn related_live_executions_and_chain_waits_are_not_engine_defects() {
 #[test]
 fn waiting_human_row_is_kept_when_a_sibling_revision_is_queued() {
     for sibling_status in ["queued", "waiting_dependency"] {
-        let db = WorkDb::open(temp_db_path("stuck-s19-sibling")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-s19-sibling")).unwrap();
         let product = create_test_product_named(&db, "S19 sibling");
         let parent = create_test_chore_manual(&db, &product.id, "Parent");
         let waiting = create_test_chore_manual(&db, &product.id, "Waiting");
@@ -165,7 +165,7 @@ fn waiting_human_row_is_kept_when_a_sibling_revision_is_queued() {
 
 #[test]
 fn workspace_capacity_and_coordinator_manual_start_are_expected_waits() {
-    let db = WorkDb::open(temp_db_path("stuck-capacity-actor")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-capacity-actor")).unwrap();
     let product = create_test_product_named(&db, "Capacity");
     for actor in ["human", "boss", "boothby", "progression"] {
         let task = db
@@ -198,7 +198,7 @@ fn workspace_capacity_and_coordinator_manual_start_are_expected_waits() {
 
 #[test]
 fn waiting_human_prerequisite_is_live() {
-    let db = WorkDb::open(temp_db_path("stuck-human-prerequisite")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-human-prerequisite")).unwrap();
     let (product, prerequisite, _) = make_waiting_human_chore(&db, "Human prerequisite");
     let dependent = create_test_chore_manual(&db, &product, "Dependent");
     db.add_dependency(AddDependencyInput {
@@ -213,7 +213,7 @@ fn waiting_human_prerequisite_is_live() {
 
 #[test]
 fn gated_waiting_dependency_sibling_does_not_hide_dead_revision_chain() {
-    let db = WorkDb::open(temp_db_path("stuck-s13-gated-sibling")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-s13-gated-sibling")).unwrap();
     let product = create_test_product_named(&db, "S13");
     let parent = create_test_chore_manual(&db, &product.id, "Parent");
     let dead = create_test_chore_manual(&db, &product.id, "Dead revision");
@@ -252,7 +252,7 @@ fn gated_waiting_dependency_sibling_does_not_hide_dead_revision_chain() {
 
 #[test]
 fn approved_review_is_waiting_for_merge_but_failures_remain_defects() {
-    let db = WorkDb::open(temp_db_path("stuck-review-signals")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-review-signals")).unwrap();
     let product = create_test_product_named(&db, "Reviews");
     for (review, ci, expected) in [
         ("approved", Some("success"), StuckBucket::WaitingOnHuman),
@@ -281,7 +281,7 @@ fn approved_review_is_waiting_for_merge_but_failures_remain_defects() {
 
 #[test]
 fn behind_does_not_outrank_a_dead_review() {
-    let db = WorkDb::open(temp_db_path("stuck-behind-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-behind-review")).unwrap();
     let product = create_test_product_named(&db, "Behind");
     let healthy = create_test_chore_manual(&db, &product.id, "Healthy behind");
     db.connect()
@@ -338,7 +338,7 @@ fn behind_does_not_outrank_a_dead_review() {
 
 #[test]
 fn execution_wait_migration_preserves_ages_and_removes_ledger_coupling() {
-    let db = WorkDb::open(temp_db_path("stuck-execution-history")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-execution-history")).unwrap();
     let (_, id, execution) = make_waiting_human_chore(&db, "Wait");
     let conn = db.connect().unwrap();
     conn.execute_batch("DROP TRIGGER execution_wait_history_insert; DROP TRIGGER execution_wait_history_update; DROP TABLE execution_wait_history;").unwrap();
@@ -396,7 +396,7 @@ fn execution_wait_migration_preserves_ages_and_removes_ledger_coupling() {
 
 #[test]
 fn productive_ai_review_waits_for_human_review_but_dead_review_is_stuck() {
-    let db = WorkDb::open(temp_db_path("stuck-review-lifecycle")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stuck-review-lifecycle")).unwrap();
     let product = create_test_product_named(&db, "Review lifecycle");
     let task = create_test_chore_manual(&db, &product.id, "Review");
     db.connect().unwrap().execute("UPDATE tasks SET status = 'in_review', ci_required_state = 'success', review_required_state = 'required' WHERE id = ?1", [&task.id]).unwrap();

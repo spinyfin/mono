@@ -17,7 +17,7 @@ async fn assert_changed(sub: &mut boss_event_bus::Subscription, task: &Task) {
 
 #[tokio::test]
 async fn dependency_block_and_recovery_publish_committed_card_changes() {
-    let db = WorkDb::open(temp_db_path("dependency-board-events")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dependency-board-events")).unwrap();
     let product = create_test_product(&db);
     let prerequisite = create_test_chore(&db, product.id.clone(), "Prerequisite");
     let dependent = create_test_chore(&db, product.id, "Dependent");
@@ -40,7 +40,7 @@ async fn dependency_block_and_recovery_publish_committed_card_changes() {
 
 #[tokio::test]
 async fn execution_request_publishes_before_dispatch_and_rollback_drops_event() {
-    let db = WorkDb::open(temp_db_path("request-board-events")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("request-board-events")).unwrap();
     let product = create_test_product(&db);
     let task = create_test_chore(&db, product.id, "Request");
     let mut sub = db.event_bus().subscribe(TopicFilter::kind(EventKind::WorkItemChanged));

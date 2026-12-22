@@ -15,7 +15,7 @@ async fn structured_scheduling_refusal_survives_watcher_probes_and_recovers() {
 
 async fn scheduling_refusal_survives(structured: bool) {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let repo = "git@github.com:foo/bar.git";
     let product = create_test_product_with_repo(&db, "Conflicts", Some(repo));
@@ -197,7 +197,7 @@ async fn scheduling_refusal_survives(structured: bool) {
 #[tokio::test]
 async fn recheck_sweep_does_not_mint_a_conflict_revision_after_structured_refusal() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (_parent, attempt, revision, exec_id) = conflict_revision_fixture(&db, None).await;
     let exec = db.get_execution(&exec_id).unwrap();
     let diagnostic = "cube will not pick a side with unique content";
@@ -322,7 +322,7 @@ async fn conflict_revision_fixture(db: &Arc<WorkDb>, blocker: Option<&str>) -> (
 async fn scheduling_refusal_under_a_foreign_blocker_keeps_the_blocker_and_shows_the_stop() {
     for blocker in ["dependency", "review_feedback"] {
         let dir = tempdir().unwrap();
-        let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
         let (parent, attempt, _revision, exec_id) = conflict_revision_fixture(&db, Some(blocker)).await;
         let exec = db.get_execution(&exec_id).unwrap();
         let diagnostic = "cube will not pick a side with unique content; --allow-backwards";
@@ -392,7 +392,7 @@ enum PreparationFailure {
 
 async fn preparation_retries_until_exhausted(kind: PreparationFailure) {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (parent, attempt, _revision, exec_id) = conflict_revision_fixture(&db, None).await;
     let exec = db.get_execution(&exec_id).unwrap();
     let cube = Arc::new(match kind {
@@ -459,7 +459,7 @@ async fn preparation_retries_until_exhausted(kind: PreparationFailure) {
 #[tokio::test]
 async fn transient_lease_failure_then_success_starts_the_conflict_worker() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (parent, attempt, _revision, exec_id) = conflict_revision_fixture(&db, None).await;
     let exec = db.get_execution(&exec_id).unwrap();
     let cube = Arc::new(FakeCubeClient {
@@ -499,7 +499,7 @@ async fn transient_lease_failure_then_success_starts_the_conflict_worker() {
 #[tokio::test]
 async fn refusal_after_a_retry_moves_hosts_is_attributed_to_the_latest_host() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (parent, attempt, _revision, exec_id) = conflict_revision_fixture(&db, None).await;
     db.record_pre_start_host(&exec_id, "remote-1").unwrap();
     let exec = db.get_execution(&exec_id).unwrap();

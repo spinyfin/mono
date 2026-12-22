@@ -322,7 +322,7 @@ struct Fixture {
 
 /// A chore in review on [`PR`], probed green and mergeable at `head`.
 fn fixture(head: &str) -> Fixture {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = boss_work_db::test_support::create_test_product_named(&db, "Merge intent");
     let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Ship it");
     db.update_work_item(
@@ -2740,7 +2740,7 @@ async fn retired_conflict_revision_leaves_resolving_conflicts_while_settlement_w
 async fn claimed_parked_trunk_request_recovers_after_db_reopen_on_clean_probe() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("state.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let product = boss_work_db::test_support::create_test_product_named(&db, "Parked claim recovery");
     let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Recoverable");
     db.update_work_item(
@@ -2789,7 +2789,7 @@ async fn claimed_parked_trunk_request_recovers_after_db_reopen_on_clean_probe() 
 
     // Simulate engine restart by dropping and reopening the database.
     drop(db);
-    let reopened = WorkDb::open(db_path).unwrap();
+    let reopened = boss_work_db::test_support::open_with_cached_schema(db_path).unwrap();
 
     settle_after_clean_probe(
         &reopened,

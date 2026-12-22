@@ -23,7 +23,7 @@ fn seed_trunk_intent(db: &WorkDb, chore: &str, pr: &str, pr_number: i64) {
 #[tokio::test]
 async fn conflict_detection_supersedes_a_live_trunk_intent() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/9001";
     let (product, chore) = make_in_review(&db, "C-trunk-conflict", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -53,7 +53,7 @@ async fn conflict_detection_supersedes_a_live_trunk_intent() {
 #[tokio::test]
 async fn conflict_detection_does_not_clobber_an_intent_already_evicted() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/9002";
     let (product, chore) = make_in_review(&db, "C-trunk-conflict-evicted", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -91,7 +91,7 @@ async fn conflict_detection_does_not_clobber_an_intent_already_evicted() {
 #[tokio::test]
 async fn conflict_detection_that_declines_ownership_does_not_strand_the_trunk_intent() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/9004";
     let (product, chore) = make_in_review(&db, "C-trunk-declined", pr);
     seed_trunk_intent(&db, &chore, pr, 9004);
@@ -145,7 +145,7 @@ async fn conflict_detection_that_declines_ownership_does_not_strand_the_trunk_in
 #[tokio::test]
 async fn conflict_detection_on_a_manually_moved_row_does_not_strand_the_trunk_intent() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/9005";
     let (product, chore) = make_in_review(&db, "C-trunk-manually-moved", pr);
     seed_trunk_intent(&db, &chore, pr, 9005);
@@ -187,7 +187,7 @@ async fn conflict_detection_on_a_manually_moved_row_does_not_strand_the_trunk_in
 #[tokio::test]
 async fn conflict_resolution_clears_a_superseded_intent_for_resubmit() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/9003";
     let (product, chore) = make_in_review(&db, "C-trunk-conflict-resolve", pr);
     let pub_ = Arc::new(RecordingPublisher::default());

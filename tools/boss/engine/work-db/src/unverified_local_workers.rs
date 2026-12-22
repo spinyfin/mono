@@ -149,7 +149,7 @@ mod tests {
             .unwrap();
         drop(db);
 
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
 
         assert_eq!(upgraded.get_metadata(LEGACY_HOLD_METADATA_KEY).unwrap(), None);
         let status: String = upgraded

@@ -218,7 +218,7 @@ async fn finalize_pr_transition_holds_on_admission_deferral_then_sweep_admits() 
 #[tokio::test]
 async fn deferred_admission_query_includes_a_prior_cycle_terminal_review() {
     let workspace = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(workspace.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(workspace.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "prior-cycle");
     db.update_work_item(

@@ -1412,7 +1412,7 @@ mod tests {
     fn family_descent_uses_parent_index() {
         // Use the real schema, including the parent index and task columns.
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("navigator-plan.db")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.path().join("navigator-plan.db")).unwrap();
         let conn = db.connect().unwrap();
         let plan = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {}", family_members_sql()))

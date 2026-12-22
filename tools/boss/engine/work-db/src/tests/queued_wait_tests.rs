@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 // name is asserted to be reported as unclassified, never given a default.
 
 fn db() -> WorkDb {
-    WorkDb::open(temp_db_path("queued-wait")).unwrap()
+    crate::test_support::open_with_cached_schema(temp_db_path("queued-wait")).unwrap()
 }
 
 fn pending(db: &WorkDb, work_item_id: &str, kind: ExecutionKind, status: ExecutionStatus) -> WorkExecution {

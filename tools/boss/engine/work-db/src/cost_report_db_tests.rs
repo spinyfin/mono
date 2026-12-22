@@ -887,7 +887,7 @@ fn a_database_without_the_created_at_index_gains_it_on_open() {
         .unwrap();
     }
     drop(db);
-    let upgraded = crate::WorkDb::open(path).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = upgraded.connect().unwrap();
     let composite_present: bool = conn
         .query_row(

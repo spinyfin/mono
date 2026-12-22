@@ -30,7 +30,7 @@ fn start_pinned_run_for_test(
 
 #[test]
 fn latest_local_execution_id_for_agent_id_ignores_remote_rows() {
-    let db = WorkDb::open(temp_db_path("latest-local-exec-remote")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("latest-local-exec-remote")).unwrap();
     let product = create_test_product_named(&db, "p");
     let local = start_pinned_run_for_test(&db, &product.id, "local", "worker-1", "local", "1000000000");
     // The remote row is NEWER, so only the host filter can exclude it.
@@ -43,7 +43,7 @@ fn latest_local_execution_id_for_agent_id_ignores_remote_rows() {
 
 #[test]
 fn latest_local_execution_id_for_agent_id_returns_the_newest_local_row() {
-    let db = WorkDb::open(temp_db_path("latest-local-exec-newest")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("latest-local-exec-newest")).unwrap();
     let product = create_test_product_named(&db, "p");
     let _older = start_pinned_run_for_test(&db, &product.id, "older", "worker-1", "local", "1000000000");
     let newer = start_pinned_run_for_test(&db, &product.id, "newer", "worker-1", "local", "1000000100");
@@ -57,7 +57,7 @@ fn latest_local_execution_id_for_agent_id_returns_the_newest_local_row() {
 
 #[test]
 fn latest_local_execution_id_for_agent_id_is_none_without_rows() {
-    let db = WorkDb::open(temp_db_path("latest-local-exec-none")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("latest-local-exec-none")).unwrap();
     assert_eq!(db.latest_local_execution_id_for_agent_id("worker-9").unwrap(), None);
 }
 
@@ -65,7 +65,7 @@ fn latest_local_execution_id_for_agent_id_is_none_without_rows() {
 /// resolver that ranks `transcript_path IS NOT NULL` above recency.
 #[test]
 fn latest_local_agent_id_for_execution_follows_created_at_not_transcript() {
-    let db = WorkDb::open(temp_db_path("latest-local-agent-transcript")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("latest-local-agent-transcript")).unwrap();
     let product = create_test_product_named(&db, "p");
     let chore = create_test_chore_manual(&db, product.id, "transcript trap");
     let execution = request_manual_execution(&db, chore.id.clone());

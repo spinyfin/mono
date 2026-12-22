@@ -776,7 +776,7 @@ async fn dispatch_projection_change_publishes_quota_snapshot_without_credit_cond
 fn seed_zero_share_and_funded_post_start_streaks(db_path: &std::path::Path) -> Vec<String> {
     use boss_protocol::{CreateExecutionInput, DriverTrafficSplit, ExecutionKind, ExecutionStatus};
 
-    let db = WorkDb::open(db_path.to_path_buf()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.to_path_buf()).unwrap();
     let product = boss_engine_runtime::test_support::create_test_product(&db).id;
     let item_a = boss_engine_runtime::test_support::create_test_chore_manual(&db, &product, "Item A").id;
     let item_b = boss_engine_runtime::test_support::create_test_chore_manual(&db, &product, "Item B").id;

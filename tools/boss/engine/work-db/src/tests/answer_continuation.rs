@@ -25,7 +25,7 @@ struct RetiredConflictRevision {
 }
 
 fn retired_conflict_revision_awaiting_answer(label: &str) -> RetiredConflictRevision {
-    let db = WorkDb::open(temp_db_path(label)).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path(label)).unwrap();
     let product_id = make_revision_product(&db, label);
     let pr_url = "https://github.com/spinyfin/mono/pull/3160";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);

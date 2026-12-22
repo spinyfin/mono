@@ -604,7 +604,7 @@ fn provider_cause_migration_upgrades_existing_database() {
         .unwrap();
     }
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = db.connect().unwrap();
     assert!(table_has_column(&conn, "work_executions", "terminal_cause").unwrap());
     assert!(table_has_column(&conn, "work_executions", "provider_resume_id").unwrap());

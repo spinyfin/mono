@@ -6,7 +6,8 @@ use super::helpers::*;
 #[tokio::test]
 async fn a_ready_revision_waits_while_the_engine_rebases_its_chain() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let pr_url = "https://github.com/spinyfin/mono/pull/3486";
     let (_, root_id) = make_pr_review_fixture(&db, Some(pr_url));

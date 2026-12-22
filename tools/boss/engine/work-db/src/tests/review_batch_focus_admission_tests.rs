@@ -70,7 +70,7 @@ fn created_batch(dispatch: ReviewBatchDispatch) -> (ReviewBatch, Vec<WorkExecuti
 /// While focus is on, an out-of-focus root is deferred and leaves no batch.
 #[test]
 fn focus_defers_an_out_of_scope_pre_merge_batch() {
-    let db = WorkDb::open(temp_db_path("focus-defer-out-of-scope")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-defer-out-of-scope")).unwrap();
     let product = create_test_product(&db);
     let focused = project(&db, &product.id, "Focused");
     let other = project(&db, &product.id, "Other");
@@ -93,7 +93,7 @@ fn focus_defers_an_out_of_scope_pre_merge_batch() {
 /// when an in-focus PR is admitted, so the in-focus batch is created.
 #[test]
 fn in_focus_admission_releases_four_never_started_out_of_focus_reservations() {
-    let db = WorkDb::open(temp_db_path("focus-release-four-out-of-focus")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-release-four-out-of-focus")).unwrap();
     let product = create_test_product(&db);
     let focused = project(&db, &product.id, "Focused");
     let other = project(&db, &product.id, "Other");
@@ -153,7 +153,7 @@ fn in_focus_admission_releases_four_never_started_out_of_focus_reservations() {
 /// of the set, while a batch with a started member keeps its reservation.
 #[test]
 fn narrowing_focus_releases_never_started_out_of_scope_and_keeps_a_started_batch() {
-    let db = WorkDb::open(temp_db_path("focus-narrow-keeps-started")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-narrow-keeps-started")).unwrap();
     let product = create_test_product(&db);
     let keep = project(&db, &product.id, "Keep");
     let drop = project(&db, &product.id, "Drop");
@@ -211,7 +211,7 @@ fn narrowing_focus_releases_never_started_out_of_scope_and_keeps_a_started_batch
 /// generation: once the root is in focus, admission is generation 1.
 #[test]
 fn released_never_started_batch_readmits_at_generation_one() {
-    let db = WorkDb::open(temp_db_path("focus-release-preserves-generation")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-release-preserves-generation")).unwrap();
     let product = create_test_product(&db);
     let focused = project(&db, &product.id, "Focused");
     let other = project(&db, &product.id, "Other");
@@ -236,7 +236,7 @@ fn released_never_started_batch_readmits_at_generation_one() {
 /// The default new_work pause does not.
 #[test]
 fn all_spawns_pause_defers_pre_merge_admission_and_new_work_does_not() {
-    let db = WorkDb::open(temp_db_path("pause-all-spawns-defers-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("pause-all-spawns-defers-review")).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, product.id.clone(), "review target");
 
@@ -262,7 +262,7 @@ fn all_spawns_pause_defers_pre_merge_admission_and_new_work_does_not() {
 /// they cannot occupy the pool while reviews cannot start.
 #[test]
 fn all_spawns_pause_releases_never_started_pre_merge_reservations() {
-    let db = WorkDb::open(temp_db_path("pause-all-spawns-releases")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("pause-all-spawns-releases")).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, product.id, "review target");
     let (batch, executions) = created_batch(create_batch(&db, &root.id, "head-sha"));
@@ -295,7 +295,7 @@ fn all_spawns_pause_releases_never_started_pre_merge_reservations() {
 /// reviews, so it neither defers admission nor releases reservations.
 #[test]
 fn operator_pause_without_scope_does_not_hold_reviews() {
-    let db = WorkDb::open(temp_db_path("pause-missing-scope-operator")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("pause-missing-scope-operator")).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, product.id.clone(), "review target");
     let (batch, _) = created_batch(create_batch(&db, &root.id, "head-a"));
@@ -316,7 +316,7 @@ fn operator_pause_without_scope_does_not_hold_reviews() {
 /// admission nor releases reservations, with or without a persisted scope.
 #[test]
 fn breaker_pause_does_not_hold_or_release_reviews() {
-    let db = WorkDb::open(temp_db_path("pause-breaker-no-hold")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("pause-breaker-no-hold")).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, product.id.clone(), "review target");
     let (batch, _) = created_batch(create_batch(&db, &root.id, "head-a"));
@@ -344,7 +344,7 @@ fn breaker_pause_does_not_hold_or_release_reviews() {
 /// pause: deleting it would re-admit it later as a non-explicit batch.
 #[test]
 fn all_spawns_pause_keeps_explicit_never_started_batches() {
-    let db = WorkDb::open(temp_db_path("pause-keeps-explicit")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("pause-keeps-explicit")).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, product.id, "review target");
     db.connect()
@@ -373,7 +373,7 @@ fn all_spawns_pause_keeps_explicit_never_started_batches() {
 /// earlier pool-full deferral already opened.
 #[test]
 fn release_refreshes_an_existing_admission_deferred_item() {
-    let db = WorkDb::open(temp_db_path("focus-release-refreshes-attention")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-release-refreshes-attention")).unwrap();
     let product = create_test_product(&db);
     let focused = project(&db, &product.id, "Focused");
     let other = project(&db, &product.id, "Other");
@@ -419,7 +419,7 @@ fn deferred_attention_text_is_specific_to_each_hold_cause() {
             .find(|item| item.work_item_id.as_deref() == Some(root))
             .expect("attention item filed")
     };
-    let db = WorkDb::open(temp_db_path("deferred-attention-causes")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-attention-causes")).unwrap();
     let product = create_test_product(&db);
     let other = project(&db, &product.id, "Other");
     let root = project_task(&db, &product.id, &other.id, "Held root");
@@ -457,7 +457,7 @@ fn deferred_attention_text_is_specific_to_each_hold_cause() {
 #[test]
 fn focus_admission_survives_deleted_reservation_owners() {
     for deleted_root in [true, false] {
-        let db = WorkDb::open(temp_db_path("focus-deleted-reservation-owner")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-deleted-reservation-owner")).unwrap();
         let product = create_test_product(&db);
         let keep = project(&db, &product.id, "Keep");
         let other = project(&db, &product.id, "Other");
@@ -499,7 +499,7 @@ fn focus_admission_survives_deleted_reservation_owners() {
 
 #[test]
 fn focus_admission_checks_capacity_even_when_release_fails() {
-    let db = WorkDb::open(temp_db_path("focus-release-error")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-release-error")).unwrap();
     let product = create_test_product(&db);
     let keep = project(&db, &product.id, "Keep");
     let other = project(&db, &product.id, "Other");
@@ -525,7 +525,7 @@ fn focus_admission_checks_capacity_even_when_release_fails() {
 /// the in-flight spawn.
 #[test]
 fn release_keeps_batch_with_claimed_member() {
-    let db = WorkDb::open(temp_db_path("focus-release-keeps-claimed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-release-keeps-claimed")).unwrap();
     let product = create_test_product(&db);
     let focused = project(&db, &product.id, "Focused");
     let other = project(&db, &product.id, "Other");
@@ -550,7 +550,7 @@ fn release_keeps_batch_with_claimed_member() {
 /// A garbage persisted focus value is treated as focus off for admission.
 #[test]
 fn unreadable_persisted_focus_does_not_block_admission() {
-    let db = WorkDb::open(temp_db_path("focus-garbage-admits")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-garbage-admits")).unwrap();
     let product = create_test_product(&db);
     let proj = project(&db, &product.id, "P");
     let root = project_task(&db, &product.id, &proj.id, "PR");
@@ -563,7 +563,7 @@ fn unreadable_persisted_focus_does_not_block_admission() {
 #[test]
 fn explicit_start_is_admitted_and_retained_under_holds() {
     for hold in ["focus", "all_spawns"] {
-        let db = WorkDb::open(temp_db_path("focus-explicit-admitted")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path("focus-explicit-admitted")).unwrap();
         let product = create_test_product(&db);
         let focused = project(&db, &product.id, "Focused");
         let other = project(&db, &product.id, "Other");
@@ -602,7 +602,7 @@ fn explicit_start_is_admitted_and_retained_under_holds() {
 /// under the reaper's own cause.
 #[test]
 fn reaping_a_batch_of_a_closed_cycle_root_records_the_reaper_as_the_cause() {
-    let db = WorkDb::open(temp_db_path("reap-abandon-audit")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("reap-abandon-audit")).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, product.id, "Reaped root");
     let (batch, members) = created_batch(create_batch(&db, &root.id, "head-reaped"));

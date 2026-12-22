@@ -906,7 +906,7 @@ mod tests {
     #[tokio::test]
     async fn reaped_cleanup_leaves_a_replacement_run_in_the_same_slot() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
         let coordinator = Arc::new(crate::coordinator::ExecutionCoordinator::new(
             db,
             boss_execution_contracts::WorkerPool::new(1),

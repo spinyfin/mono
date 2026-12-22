@@ -53,7 +53,7 @@ const MIN_AGE: i64 = 300;
 /// while an ordinary un-parked `todo` sibling in the same product is not.
 #[test]
 fn list_dispatch_failed_recovery_candidates_returns_parked_items_past_cooldown() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "dfr-happy").id;
     let parked = create_test_chore(&db, product.clone(), "parked").id;
     let healthy = create_test_chore(&db, product, "never failed").id;
@@ -73,7 +73,7 @@ fn list_dispatch_failed_recovery_candidates_returns_parked_items_past_cooldown()
 /// `dispatch_failed_at` ages past the cutoff.
 #[test]
 fn list_dispatch_failed_recovery_candidates_excludes_items_still_in_cooldown() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "dfr-cooldown").id;
     let chore = create_test_chore(&db, product, "just failed").id;
     park_dispatch_failed(&db, &chore, MIN_AGE / 10);
@@ -97,7 +97,7 @@ fn list_dispatch_failed_recovery_candidates_excludes_items_still_in_cooldown() {
 /// touched since.
 #[test]
 fn list_dispatch_failed_recovery_candidates_excludes_item_a_human_already_retried() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "dfr-human").id;
     let chore = create_test_chore(&db, product, "human retried").id;
     park_dispatch_failed(&db, &chore, MIN_AGE * 2);
@@ -122,7 +122,7 @@ fn list_dispatch_failed_recovery_candidates_excludes_item_a_human_already_retrie
 /// ever run.
 #[test]
 fn list_dispatch_failed_recovery_candidates_excludes_soft_deleted_and_terminal_items() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "dfr-gone").id;
     let deleted = create_test_chore(&db, product.clone(), "deleted").id;
     let finished = create_test_chore(&db, product.clone(), "done").id;
@@ -159,7 +159,7 @@ fn list_dispatch_failed_recovery_candidates_excludes_soft_deleted_and_terminal_i
 /// recovery attempt rather than being starved by newer arrivals.
 #[test]
 fn list_dispatch_failed_recovery_candidates_orders_by_dispatch_failed_at_ascending() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "dfr-order").id;
     let newest = create_test_chore(&db, product.clone(), "newest").id;
     let oldest = create_test_chore(&db, product.clone(), "oldest").id;
@@ -190,7 +190,7 @@ fn list_dispatch_failed_recovery_candidates_orders_by_dispatch_failed_at_ascendi
 /// explicit `ORDER BY ... id ASC` can put the lower-id row first here.
 #[test]
 fn list_dispatch_failed_recovery_candidates_breaks_dispatch_failed_at_ties_by_id() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "dfr-tie").id;
     let first_inserted = create_test_chore(&db, product.clone(), "tie a").id;
     let second_inserted = create_test_chore(&db, product, "tie b").id;
@@ -249,7 +249,7 @@ fn list_dispatch_failed_recovery_candidates_breaks_dispatch_failed_at_ties_by_id
 /// Backlog) and mints the fresh `ready` execution that actually re-runs it.
 #[test]
 fn reenable_and_request_execution_reenables_autostart_and_creates_execution() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "reen-happy").id;
     let chore = create_test_chore_manual(&db, product, "retry me").id;
     park_dispatch_failed(&db, &chore, MIN_AGE * 2);
@@ -284,7 +284,7 @@ fn reenable_and_request_execution_reenables_autostart_and_creates_execution() {
 /// rather than minting a second execution alongside the human's.
 #[test]
 fn reenable_and_request_execution_returns_none_when_item_is_not_parked() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "reen-none").id;
     let chore = create_test_chore_manual(&db, product, "not parked").id;
 
@@ -315,7 +315,7 @@ fn reenable_and_request_execution_returns_none_when_item_is_not_parked() {
 /// `rescan_active_dispatch` (needs `status = 'active'`) — permanently stranded.
 #[test]
 fn reenable_and_request_execution_rolls_back_autostart_when_request_execution_fails() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "reen-atomic").id;
     let prereq = create_test_chore_manual(&db, product.clone(), "prereq").id;
     let chore = create_test_chore_manual(&db, product, "gated").id;
@@ -435,7 +435,7 @@ fn next_created_at_offset() -> i64 {
 /// is nothing for a successor to reuse.
 #[test]
 fn execution_superseded_in_workspace_false_without_a_workspace_id() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "sup-nows").id;
     let chore = create_test_chore_manual(&db, product, "no workspace").id;
     let execution = execution_in_workspace(&db, &chore, None, ExecutionStatus::Running);
@@ -454,7 +454,7 @@ fn execution_superseded_in_workspace_false_without_a_workspace_id() {
 /// filter is the only reason this is `false`.
 #[test]
 fn execution_superseded_in_workspace_false_for_an_empty_workspace_id() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "sup-empty").id;
     let chore = create_test_chore_manual(&db, product, "empty workspace").id;
     let mut stale = execution_in_workspace(&db, &chore, None, ExecutionStatus::Running);
@@ -486,7 +486,7 @@ fn set_workspace_id_raw(db: &WorkDb, execution_id: &str, workspace_id: &str) {
 /// finalizes it.
 #[test]
 fn execution_superseded_in_workspace_false_for_the_newest_live_occupant() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "sup-newest").id;
     let chore = create_test_chore_manual(&db, product, "newest").id;
     execution_in_workspace(&db, &chore, Some("ws-newest"), ExecutionStatus::Running);
@@ -503,7 +503,7 @@ fn execution_superseded_in_workspace_false_for_the_newest_live_occupant() {
 /// that now holds the workspace.
 #[test]
 fn execution_superseded_in_workspace_true_when_a_newer_live_execution_claims_it() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "sup-true").id;
     let chore = create_test_chore_manual(&db, product, "stale occupant").id;
     let stale = execution_in_workspace(&db, &chore, Some("ws-reused"), ExecutionStatus::Running);
@@ -520,7 +520,7 @@ fn execution_superseded_in_workspace_true_when_a_newer_live_execution_claims_it(
 /// older row's Stop is still its own.
 #[test]
 fn execution_superseded_in_workspace_false_when_the_newer_execution_is_terminal() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "sup-terminal").id;
     let chore = create_test_chore_manual(&db, product, "terminal successor").id;
     let subject = execution_in_workspace(&db, &chore, Some("ws-term"), ExecutionStatus::Running);
@@ -536,7 +536,7 @@ fn execution_superseded_in_workspace_false_when_the_newer_execution_is_terminal(
 /// scoped to the workspace being reused.
 #[test]
 fn execution_superseded_in_workspace_false_when_the_newer_live_execution_is_elsewhere() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "sup-other-ws").id;
     let chore = create_test_chore_manual(&db, product, "other workspace").id;
     let subject = execution_in_workspace(&db, &chore, Some("ws-mine"), ExecutionStatus::Running);
@@ -574,7 +574,7 @@ fn prior_execution(db: &WorkDb, work_item_id: &str, status: ExecutionStatus, pr_
 /// Nothing to resume when this is the item's first execution.
 #[test]
 fn get_prior_orphaned_execution_none_when_there_are_no_priors() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "orph-first").id;
     let chore = create_test_chore_manual(&db, product, "first run").id;
     let current = prior_execution(&db, &chore, ExecutionStatus::Ready, None);
@@ -585,7 +585,7 @@ fn get_prior_orphaned_execution_none_when_there_are_no_priors() {
 /// Priors that ended cleanly left no mid-flight branch to resume.
 #[test]
 fn get_prior_orphaned_execution_none_when_all_priors_are_non_orphaned() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "orph-clean").id;
     let chore = create_test_chore_manual(&db, product, "clean priors").id;
     prior_execution(&db, &chore, ExecutionStatus::Completed, None);
@@ -600,7 +600,7 @@ fn get_prior_orphaned_execution_none_when_all_priors_are_non_orphaned() {
 /// business, not the branch-resume path's.
 #[test]
 fn get_prior_orphaned_execution_none_when_the_latest_orphan_has_a_pr_url() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "orph-pr").id;
     let chore = create_test_chore_manual(&db, product, "orphan with pr").id;
     prior_execution(
@@ -622,7 +622,7 @@ fn get_prior_orphaned_execution_none_when_the_latest_orphan_has_a_pr_url() {
 /// branch to resume.
 #[test]
 fn get_prior_orphaned_execution_none_when_a_newer_orphan_has_a_pr_url_even_if_an_older_one_does_not() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "orph-pr-newer").id;
     let chore = create_test_chore_manual(&db, product, "newer orphan has pr").id;
     prior_execution(&db, &chore, ExecutionStatus::Orphaned, None);
@@ -644,7 +644,7 @@ fn get_prior_orphaned_execution_none_when_a_newer_orphan_has_a_pr_url_even_if_an
 /// never matches itself.
 #[test]
 fn get_prior_orphaned_execution_excludes_the_current_execution() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "orph-self").id;
     let chore = create_test_chore_manual(&db, product, "self").id;
     let current = prior_execution(&db, &chore, ExecutionStatus::Orphaned, None);
@@ -659,7 +659,7 @@ fn get_prior_orphaned_execution_excludes_the_current_execution() {
 /// carrying the most work.
 #[test]
 fn get_prior_orphaned_execution_returns_the_most_recent_match() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "orph-recent").id;
     let chore = create_test_chore_manual(&db, product, "several orphans").id;
     prior_execution(&db, &chore, ExecutionStatus::Orphaned, None);
@@ -679,7 +679,7 @@ fn get_prior_orphaned_execution_returns_the_most_recent_match() {
 /// Orphans belonging to a different work item are never offered up for resume.
 #[test]
 fn get_prior_orphaned_execution_is_scoped_to_the_work_item() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "orph-scope").id;
     let mine = create_test_chore_manual(&db, product.clone(), "mine").id;
     let theirs = create_test_chore_manual(&db, product, "theirs").id;

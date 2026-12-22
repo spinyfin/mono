@@ -30,7 +30,7 @@ fn file_deferred_scope_attention(db: &WorkDb, execution_id: &str, marker_line: &
 
 #[test]
 fn resolve_deferred_scope_attention_accepts_an_open_item() {
-    let db = WorkDb::open(temp_db_path("dsa-accept")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dsa-accept")).unwrap();
     let product = create_test_product_named(&db, "Boss-dsa-accept");
     let chore = create_test_chore_manual(&db, product.id.clone(), "Source chore");
     let execution = create_ready_chore_execution(&db, chore.id.clone());
@@ -48,7 +48,7 @@ fn resolve_deferred_scope_attention_accepts_an_open_item() {
 
 #[test]
 fn resolve_deferred_scope_attention_rejects_wrong_kind() {
-    let db = WorkDb::open(temp_db_path("dsa-wrong-kind")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dsa-wrong-kind")).unwrap();
     let product = create_test_product_named(&db, "Boss-dsa-wrong-kind");
     let chore = create_test_chore_manual(&db, product.id.clone(), "Source chore");
     let execution = create_ready_chore_execution(&db, chore.id.clone());
@@ -73,7 +73,7 @@ fn resolve_deferred_scope_attention_rejects_wrong_kind() {
 
 #[test]
 fn resolve_deferred_scope_attention_rejects_already_closed_item() {
-    let db = WorkDb::open(temp_db_path("dsa-double-close")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dsa-double-close")).unwrap();
     let product = create_test_product_named(&db, "Boss-dsa-double-close");
     let chore = create_test_chore_manual(&db, product.id.clone(), "Source chore");
     let execution = create_ready_chore_execution(&db, chore.id.clone());
@@ -90,7 +90,7 @@ fn resolve_deferred_scope_attention_rejects_already_closed_item() {
 
 #[test]
 fn create_task_from_deferred_scope_attention_files_a_followup_with_provenance() {
-    let db = WorkDb::open(temp_db_path("dsa-create-task")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dsa-create-task")).unwrap();
     let product = create_test_product_named(&db, "Boss-dsa-create-task");
     let chore = create_test_chore_manual(&db, product.id.clone(), "Source chore");
     let pr_url = "https://github.com/spinyfin/mono/pull/4242";
@@ -148,7 +148,7 @@ fn create_task_from_deferred_scope_attention_files_a_followup_with_provenance() 
 
 #[test]
 fn create_task_from_deferred_scope_attention_tolerates_a_malformed_marker() {
-    let db = WorkDb::open(temp_db_path("dsa-malformed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dsa-malformed")).unwrap();
     let product = create_test_product_named(&db, "Boss-dsa-malformed");
     let chore = create_test_chore_manual(&db, product.id.clone(), "Source chore");
     let execution = create_ready_chore_execution(&db, chore.id.clone());
@@ -162,7 +162,7 @@ fn create_task_from_deferred_scope_attention_tolerates_a_malformed_marker() {
 
 #[test]
 fn list_open_deferred_scope_attentions_for_product_excludes_closed_and_other_kinds() {
-    let db = WorkDb::open(temp_db_path("dsa-list")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dsa-list")).unwrap();
     let product = create_test_product_named(&db, "Boss-dsa-list");
     let other_product = create_test_product_named(&db, "Boss-dsa-list-other");
 

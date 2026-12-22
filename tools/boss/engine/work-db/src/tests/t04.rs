@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn conflict_resolution_round_trip() {
     let path = temp_db_path("conflict-resolution-rt");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@example.invalid:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "C");
     // Flip the chore into `blocked: merge_conflict` so the
@@ -122,7 +122,7 @@ fn conflict_resolution_round_trip() {
 #[test]
 fn premature_rung_stamp_is_cleared_on_failed_and_abandoned() {
     let path = temp_db_path("conflict-resolution-rung-clear");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@example.invalid:foo/bar.git"));
 
     // Attempt A: stamped rung 2 up front, then fails.
@@ -192,7 +192,7 @@ fn premature_rung_stamp_is_cleared_on_failed_and_abandoned() {
 #[test]
 fn fresh_init_includes_merge_conflict_schema() {
     let path = temp_db_path("mc-fresh");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let conn = db.connect().unwrap();
     assert!(table_has_column(&conn, "tasks", "blocked_reason").unwrap());
     assert!(table_has_column(&conn, "tasks", "blocked_attempt_id").unwrap());
@@ -221,7 +221,7 @@ fn fresh_init_includes_merge_conflict_schema() {
 #[test]
 fn fresh_init_includes_ci_phase7_schema() {
     let path = temp_db_path("ci-p7-fresh");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     {
         let conn = db.connect().unwrap();
         for table in ["task_blocked_signals", "ci_remediations", "ci_failure_suppressions"] {
@@ -266,7 +266,7 @@ fn fresh_init_includes_ci_phase7_schema() {
 #[test]
 fn fresh_init_includes_effort_escalations_table() {
     let path = temp_db_path("effort-escalations-fresh");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let conn = db.connect().unwrap();
     let exists: i64 = conn
         .query_row(
@@ -305,7 +305,7 @@ fn fresh_init_includes_effort_escalations_table() {
 #[test]
 fn record_and_list_effort_escalations_round_trip() {
     let path = temp_db_path("effort-escalations-rt");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@github.com:test/repo.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "Rename helper");
     let chore_id = chore.id.clone();
@@ -343,7 +343,7 @@ fn record_and_list_effort_escalations_round_trip() {
 #[test]
 fn fresh_init_includes_external_tracker_schema() {
     let path = temp_db_path("ext-tracker-fresh");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let conn = db.connect().unwrap();
     for column in ["external_tracker_kind", "external_tracker_config"] {
         assert!(
@@ -661,7 +661,7 @@ fn derive_external_ref_web_url_github() {
 /// adds the columns with NULL defaults, so no rows qualify).
 #[test]
 fn list_external_refs_returns_empty_when_no_refs_set() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_with_repo(&db, "NoRefs", None);
     let refs = db.list_external_refs_for_product(&product.id).unwrap();
     assert!(refs.is_empty());
@@ -676,7 +676,7 @@ fn list_external_refs_returns_empty_when_no_refs_set() {
 #[test]
 fn ci_remediations_unique_key_enforced() {
     let (_dir, path) = disk_db_path("ci-rem-unique");
-    let _db = WorkDb::open(path.clone()).unwrap();
+    let _db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     let insert = |id: &str, head: &str, kind: &str| -> rusqlite::Result<usize> {
         conn.execute(
@@ -716,7 +716,7 @@ fn ci_remediations_unique_key_enforced() {
 #[test]
 fn task_blocked_signals_pk_enforced() {
     let (_dir, path) = disk_db_path("tbs-pk");
-    let _db = WorkDb::open(path.clone()).unwrap();
+    let _db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute(
         "INSERT INTO task_blocked_signals
@@ -770,7 +770,7 @@ fn task_blocked_signals_pk_enforced() {
 #[test]
 fn manual_override_writes_ci_failure_suppression() {
     let (_dir, path) = disk_db_path("ci-manual-override");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "chore-manual");
     let pr_url = "https://github.com/foo/bar/pull/77".to_owned();
@@ -834,7 +834,7 @@ fn manual_override_writes_ci_failure_suppression() {
 #[test]
 fn manual_override_from_exhausted_writes_suppression() {
     let (_dir, path) = disk_db_path("ci-manual-override-exh");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "chore-exh");
     let pr_url = "https://github.com/foo/bar/pull/78".to_owned();
@@ -884,7 +884,7 @@ fn manual_override_from_exhausted_writes_suppression() {
 #[test]
 fn ci_retry_rate_limit_fires_after_five_attempts_in_one_hour() {
     let (_dir, path) = disk_db_path("ci-churn");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "chore-churn");
 
@@ -967,7 +967,7 @@ fn ci_retry_rate_limit_fires_after_five_attempts_in_one_hour() {
 #[test]
 fn manual_move_unrelated_to_ci_does_not_write_suppression() {
     let (_dir, path) = disk_db_path("ci-manual-override-noop");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "chore-noop");
     let pr_url = "https://github.com/foo/bar/pull/79".to_owned();
@@ -1002,7 +1002,7 @@ fn manual_move_unrelated_to_ci_does_not_write_suppression() {
 #[test]
 fn set_project_design_doc_rejects_empty_path() {
     let path = temp_db_path("design-doc-empty-path");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     let err = db
@@ -1017,7 +1017,7 @@ fn set_project_design_doc_rejects_empty_path() {
 #[test]
 fn set_project_design_doc_rejects_absolute_path() {
     let path = temp_db_path("design-doc-abs-path");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     let err = db
@@ -1032,7 +1032,7 @@ fn set_project_design_doc_rejects_absolute_path() {
 #[test]
 fn set_project_design_doc_rejects_dotdot_segments() {
     let path = temp_db_path("design-doc-dotdot");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     let err = db
@@ -1051,7 +1051,7 @@ fn set_project_design_doc_rejects_cube_workspace_path() {
     // without `/` so the absolute-path guard misses it. The explicit
     // `cube/workspaces/` check catches it.
     let path = temp_db_path("design-doc-cube-ws-path");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     let err = db
@@ -1072,7 +1072,7 @@ fn set_project_design_doc_rejects_cube_workspace_path() {
 #[test]
 fn set_project_design_doc_rejects_bad_extension() {
     let path = temp_db_path("design-doc-bad-ext");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     let err = db
@@ -1096,7 +1096,7 @@ fn set_project_design_doc_rejects_bad_extension() {
 #[test]
 fn set_project_design_doc_unset_clears_all_three_columns() {
     let path = temp_db_path("design-doc-unset");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     db.set_project_design_doc(SetProjectDesignDocInput {
@@ -1135,7 +1135,7 @@ fn set_project_design_doc_unset_clears_all_three_columns() {
 #[test]
 fn set_project_design_doc_canonicalises_repo_url() {
     let path = temp_db_path("design-doc-canonical-repo");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     // Surrounding whitespace and a blank branch should normalise
@@ -1162,7 +1162,7 @@ fn set_project_design_doc_canonicalises_repo_url() {
 #[test]
 fn set_project_design_doc_is_last_writer_wins() {
     let path = temp_db_path("design-doc-last-writer");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     db.set_project_design_doc(set_design_doc_input(&project.id, "tools/boss/docs/designs/first.md"))
@@ -1200,7 +1200,7 @@ fn set_project_design_doc_is_last_writer_wins() {
 #[test]
 fn set_project_design_doc_with_no_path_only_updates_overrides() {
     let path = temp_db_path("design-doc-overrides-only");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     db.set_project_design_doc(SetProjectDesignDocInput {
@@ -1234,7 +1234,7 @@ fn set_project_design_doc_with_no_path_only_updates_overrides() {
 #[test]
 fn resolve_project_design_doc_returns_not_set_when_path_null() {
     let path = temp_db_path("resolve-not-set");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     let resolved = db.resolve_project_design_doc(&project.id, |_| None).unwrap();
@@ -1247,7 +1247,7 @@ fn resolve_project_design_doc_returns_not_set_when_path_null() {
 #[test]
 fn resolve_project_design_doc_same_product_inherits_repo_and_default_branch() {
     let path = temp_db_path("resolve-same-product");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (product, project) = seed_project_for_design_doc(&db);
 
     db.set_project_design_doc(set_design_doc_input(&project.id, "tools/boss/docs/designs/foo.md"))
@@ -1292,7 +1292,7 @@ fn resolve_project_design_doc_same_product_inherits_repo_and_default_branch() {
 #[test]
 fn resolve_project_design_doc_classifies_other_product() {
     let path = temp_db_path("resolve-other-product");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     // A second Boss product whose repo owns the design doc.
@@ -1337,7 +1337,7 @@ fn resolve_project_design_doc_classifies_other_product() {
 #[test]
 fn resolve_project_design_doc_classifies_external() {
     let path = temp_db_path("resolve-external");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     db.set_project_design_doc(SetProjectDesignDocInput {
@@ -1367,7 +1367,7 @@ fn resolve_project_design_doc_classifies_external() {
 #[test]
 fn resolve_project_design_doc_raw_content_url_built_for_ssh_remote_on_pr_branch() {
     let path = temp_db_path("resolve-raw-content-ssh-pr-branch");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     // seed_project_for_design_doc uses `git@github.com:spinyfin/mono.git` (SSH form).
     let (_, project) = seed_project_for_design_doc(&db);
 
@@ -1412,7 +1412,7 @@ fn resolve_project_design_doc_raw_content_url_built_for_ssh_remote_on_pr_branch(
 #[test]
 fn resolve_project_design_doc_raw_content_url_encodes_slashed_branch() {
     let path = temp_db_path("resolve-raw-content-slashed-branch");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_, project) = seed_project_for_design_doc(&db);
 
     db.set_project_design_doc(SetProjectDesignDocInput {
@@ -1443,7 +1443,7 @@ fn resolve_project_design_doc_raw_content_url_encodes_slashed_branch() {
 #[test]
 fn resolve_project_design_doc_surfaces_broken_when_no_repo() {
     let path = temp_db_path("resolve-broken");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
 
     // Product without a repo_remote_url, so a project that
     // doesn't supply one either has nothing to resolve against.
@@ -1496,7 +1496,7 @@ fn resolve_project_design_doc_surfaces_broken_when_no_repo() {
 #[test]
 fn resolve_project_design_doc_returns_pr_head_branch_for_non_boss_product_path() {
     let path = temp_db_path("resolve-pr-head-non-boss");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     // seed_project_for_design_doc uses `git@github.com:spinyfin/mono.git`.
     let (_, project) = seed_project_for_design_doc(&db);
 
@@ -1552,7 +1552,7 @@ fn resolve_project_design_doc_returns_pr_head_branch_for_non_boss_product_path()
 #[test]
 fn fresh_init_includes_editorial_controls_schema() {
     let path = temp_db_path("editorial-fresh");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let conn = db.connect().unwrap();
 
     assert!(

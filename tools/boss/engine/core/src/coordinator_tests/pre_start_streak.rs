@@ -38,7 +38,7 @@ fn coordinator_failing_first(db: &Arc<WorkDb>, failures: usize) -> Arc<Execution
 
 fn review_guide_db() -> (tempfile::TempDir, Arc<WorkDb>, String) {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     crate::test_support::insert_host_capability(&db, "local", "driver=codex", "auto");
     let product = create_product(&db);
@@ -207,7 +207,7 @@ async fn failures_for_a_different_combination_do_not_merge_into_the_alert() {
 #[tokio::test]
 async fn slot_busy_rejections_never_count_towards_a_streak() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
 
@@ -437,7 +437,7 @@ fn requeued_execution_on_ordinary_worker_ignores_stale_launched_driver() {
 #[test]
 fn batch_requested_driver_takes_precedence_over_pool_driver() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let coordinator = ExecutionCoordinator::new(
         db.clone(),
         WorkerPool::new(1),

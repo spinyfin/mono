@@ -399,7 +399,7 @@ mod tests {
     // ── awaiting_resubmit / superseded_by_conflict sentinel transitions ────
 
     fn test_db() -> WorkDb {
-        WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap()
+        boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap()
     }
 
     fn seed_active_intent(db: &WorkDb, name: &str) -> String {

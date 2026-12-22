@@ -65,7 +65,7 @@ fn insert_verdict_with_outcome(
 /// callers must treat this as "unknown", never infer a clean verdict from it.
 #[test]
 fn latest_review_verdict_is_none_for_work_item_with_no_verdict() {
-    let db = WorkDb::open(temp_db_path("latest-verdict-none")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("latest-verdict-none")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "never reviewed");
 
@@ -76,7 +76,7 @@ fn latest_review_verdict_is_none_for_work_item_with_no_verdict() {
 /// row for a work item wins, not the first one inserted.
 #[test]
 fn latest_review_verdict_returns_most_recent_by_created_at() {
-    let db = WorkDb::open(temp_db_path("latest-verdict-ordering")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("latest-verdict-ordering")).unwrap();
     let product = create_test_product(&db);
     let (chore, exec_a) = seed_pr_review_execution(&db, &product.id, "a");
     let (_chore2, exec_b) = seed_pr_review_execution(&db, &product.id, "b");
@@ -94,7 +94,7 @@ fn latest_review_verdict_returns_most_recent_by_created_at() {
     );
 
     // Reversed insertion order must not change the outcome.
-    let db2 = WorkDb::open(temp_db_path("latest-verdict-ordering-reversed")).unwrap();
+    let db2 = crate::test_support::open_with_cached_schema(temp_db_path("latest-verdict-ordering-reversed")).unwrap();
     let product2 = create_test_product(&db2);
     let (chore2, exec_c) = seed_pr_review_execution(&db2, &product2.id, "c");
     let (_chore3, exec_d) = seed_pr_review_execution(&db2, &product2.id, "d");
@@ -112,7 +112,7 @@ fn latest_review_verdict_returns_most_recent_by_created_at() {
 /// renders, not just the latest row.
 #[test]
 fn review_verdicts_for_work_item_returns_full_history_most_recent_first() {
-    let db = WorkDb::open(temp_db_path("verdict-history")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("verdict-history")).unwrap();
     let product = create_test_product(&db);
     let (chore, exec_a) = seed_pr_review_execution(&db, &product.id, "a");
     let (_chore2, exec_b) = seed_pr_review_execution(&db, &product.id, "b");
@@ -135,7 +135,7 @@ fn review_verdicts_for_work_item_returns_full_history_most_recent_first() {
 /// at all comes back empty, not an error.
 #[test]
 fn review_verdicts_for_work_item_is_empty_for_never_reviewed_item() {
-    let db = WorkDb::open(temp_db_path("verdict-history-empty")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("verdict-history-empty")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "never reviewed");
 
@@ -176,7 +176,7 @@ fn is_informative_gate_outcome_distinguishes_completed_from_abandoned() {
 /// newest row.
 #[test]
 fn history_filtered_by_informative_outcome_skips_abandoned_passes() {
-    let db = WorkDb::open(temp_db_path("verdict-informative")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("verdict-informative")).unwrap();
     let product = create_test_product(&db);
     let (chore, exec_a) = seed_pr_review_execution(&db, &product.id, "a");
     let (_chore2, exec_b) = seed_pr_review_execution(&db, &product.id, "b");
@@ -211,7 +211,7 @@ fn history_filtered_by_informative_outcome_skips_abandoned_passes() {
     );
 
     // No informative pass at all -> None, distinct from an empty history.
-    let db2 = WorkDb::open(temp_db_path("verdict-informative-none")).unwrap();
+    let db2 = crate::test_support::open_with_cached_schema(temp_db_path("verdict-informative-none")).unwrap();
     let product2 = create_test_product(&db2);
     let (chore2, exec_d) = seed_pr_review_execution(&db2, &product2.id, "d");
     insert_verdict_with_outcome(&db2, &exec_d.id, &chore2.id, "100", crate::REVIEW_GATE_OUTCOME_GAVE_UP);

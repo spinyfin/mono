@@ -181,7 +181,9 @@ impl Dispatched {
     /// the window before a spawn produces one.
     fn new(cube: FakeCubeClient, runner: FakeExecutionRunner) -> Self {
         let dir = tempdir().unwrap();
-        let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+        let db = Arc::new(
+            boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap(),
+        );
         let product = create_test_product(&db);
         let chore = create_test_chore(&db, product.id.clone(), "Just dispatched");
         db.reconcile_product_executions(&product.id).unwrap();

@@ -209,7 +209,7 @@ fn design_task_in_review(db: &WorkDb, pr: &str) -> (String, String, String) {
 #[tokio::test]
 async fn merged_design_pr_updates_the_doc_pointer_then_requests_population() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/7001";
     let (product_id, project_id, design_id) = design_task_in_review(&db, pr);
     let probe = StubProbe::new();
@@ -245,7 +245,7 @@ async fn merged_design_pr_updates_the_doc_pointer_then_requests_population() {
 #[tokio::test]
 async fn merged_chore_pr_only_maintains_the_task_doc_pointer() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/7002";
     let (_product, chore) = make_chore_in_review(&db, "C-merged-host", pr);
     let probe = StubProbe::new();
@@ -268,7 +268,7 @@ async fn merged_chore_pr_only_maintains_the_task_doc_pointer() {
 #[tokio::test]
 async fn a_pass_without_a_host_still_promotes_the_merge_and_calls_nothing() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/7003";
     let (_product, chore) = make_chore_in_review(&db, "C-merged-no-host", pr);
     let probe = StubProbe::new();
@@ -288,7 +288,7 @@ async fn a_pass_without_a_host_still_promotes_the_merge_and_calls_nothing() {
 async fn a_conflicting_pr_is_handed_to_the_host_and_its_answer_is_counted() {
     for flagged in [true, false] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let pr = "https://github.com/foo/bar/pull/7004";
         make_chore_in_review(&db, "C-conflicting-host", pr);
         let probe = StubProbe::new();
@@ -321,7 +321,7 @@ async fn a_conflicting_pr_is_handed_to_the_host_and_its_answer_is_counted() {
 #[tokio::test]
 async fn the_ladder_flag_and_cube_client_reach_the_host_with_the_conflict() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/7005";
     make_chore_in_review(&db, "C-conflicting-cube", pr);
     let probe = StubProbe::new();
@@ -357,7 +357,7 @@ async fn the_ladder_flag_and_cube_client_reach_the_host_with_the_conflict() {
 #[tokio::test]
 async fn a_clean_pr_with_a_recorded_conflict_asks_the_host_to_retire_it() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/7006";
     let (_product, chore) = make_chore_in_review(&db, "C-resolved-host", pr);
     db.mark_chore_blocked_merge_conflict(&chore, pr).unwrap();
@@ -384,7 +384,7 @@ async fn a_clean_pr_with_a_recorded_conflict_asks_the_host_to_retire_it() {
 #[tokio::test]
 async fn mergeable_prs_ask_the_host_to_retire_moot_conflict_revisions_and_conflicting_ones_do_not() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let clean_pr = "https://github.com/foo/bar/pull/7007";
     let conflicting_pr = "https://github.com/foo/bar/pull/7008";
     make_chore_in_review(&db, "C-moot-clean", clean_pr);
@@ -429,7 +429,7 @@ fn unpark(db: &WorkDb, id: &str) {
 #[tokio::test]
 async fn a_parked_in_review_row_whose_pr_merges_still_goes_to_done() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/7101";
     let (_product, chore) = make_chore_in_review(&db, "C-parked-merged", pr);
     park(&db, &chore);
@@ -450,7 +450,7 @@ async fn a_parked_in_review_row_whose_pr_merges_still_goes_to_done() {
 #[tokio::test]
 async fn a_parked_row_whose_pr_closes_unmerged_takes_the_closed_unmerged_path() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/7102";
     let (_product, chore) = make_chore_in_review(&db, "C-parked-closed", pr);
     park(&db, &chore);
@@ -470,7 +470,7 @@ async fn a_parked_row_whose_pr_closes_unmerged_takes_the_closed_unmerged_path() 
 #[tokio::test]
 async fn a_parked_row_with_a_conflicting_pr_is_not_handed_to_the_host_until_unparked() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/7103";
     let (_product, chore) = make_chore_in_review(&db, "C-parked-conflict", pr);
     park(&db, &chore);
@@ -517,7 +517,7 @@ async fn merge_resumption_is_offered_only_for_clean_unparked_prs() {
         ("parked", PrLifecycleState::Open(OpenPrStatus::clean()), true, 0),
     ] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let pr = "https://github.com/foo/bar/pull/7110";
         let (_product, chore) = make_chore_in_review(&db, "C-resume-gate", pr);
         if parked {
@@ -555,7 +555,7 @@ async fn merge_resumption_is_offered_only_for_clean_unparked_prs() {
 #[tokio::test]
 async fn a_parked_row_with_red_ci_gets_no_ci_fix_revision_until_unparked() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/7104";
     let (_product, chore) = make_chore_in_review(&db, "C-parked-ci", pr);
     park(&db, &chore);
@@ -595,7 +595,7 @@ async fn a_conflicting_probe_records_the_wait_for_conflict_resolution_durably() 
     let path = dir.path().join("boss.db");
     let pr = "https://github.com/foo/bar/pull/7111";
     let chore = {
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap();
         let (_product, chore) = make_chore_in_review(&db, "C-conflict-deferral", pr);
         assert!(db.start_merge_conflict_resolution(&chore, pr, "main").unwrap());
         let probe = StubProbe::new();
@@ -618,7 +618,7 @@ async fn a_conflicting_probe_records_the_wait_for_conflict_resolution_durably() 
         chore
     };
 
-    let reopened = WorkDb::open(path.clone()).unwrap();
+    let reopened = boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap();
     let deferrals: Vec<_> = reopened
         .list_task_field_audit(&chore)
         .unwrap()

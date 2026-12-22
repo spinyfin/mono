@@ -36,7 +36,7 @@ fn blocked_attempt_id(db: &WorkDb, chore: &str) -> Option<String> {
 #[tokio::test]
 async fn newer_attempt_retires_older_pending_attempts() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (product, chore) = make_in_review(&db, "C-supersede-pending", PR);
     block_on_merge_conflict(&db, &chore);
 
@@ -68,7 +68,7 @@ async fn newer_attempt_retires_older_pending_attempts() {
 #[tokio::test]
 async fn running_attempt_is_not_retired_by_a_newer_attempt() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (product, chore) = make_in_review(&db, "C-keep-running", PR);
     block_on_merge_conflict(&db, &chore);
 
@@ -87,7 +87,7 @@ async fn collision_does_not_adopt_a_stale_attempt_with_a_different_key() {
     // must not adopt the stale one.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let (product, chore) = make_in_review(&db, "C-no-adopt", PR);
     block_on_merge_conflict(&db, &chore);
 
@@ -135,7 +135,7 @@ async fn collision_does_not_adopt_a_stale_attempt_with_a_different_key() {
 #[tokio::test]
 async fn adopting_a_live_attempt_records_it_as_the_blocked_attempt() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (product, chore) = make_in_review(&db, "C-record-adopted", PR);
     block_on_merge_conflict(&db, &chore);
 
@@ -175,7 +175,7 @@ async fn recording_an_adopted_attempt_stamps_blocked_attempt_id() {
     // blocked, so the outcome is observable (a spawned fix would otherwise
     // return the parent to review and clear it).
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (product, chore) = make_in_review(&db, "C-record-direct", PR);
     block_on_merge_conflict(&db, &chore);
     let attempt = insert_attempt(&db, &product, &chore, "abc123", "head-A");
@@ -198,7 +198,7 @@ async fn mergeable_pr_unblocks_task_despite_stale_pending_attempt_and_null_block
     // mergeable; the task must leave `blocked`.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let (product, chore) = make_in_review(&db, "C-stale-mergeable", PR);
     block_on_merge_conflict(&db, &chore);
 
@@ -261,7 +261,7 @@ async fn genuinely_conflicting_pr_still_blocks() {
     // `blocked: merge_conflict`. Re-detecting the still-conflicting PR must
     // leave it blocked.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (product, chore) = make_in_review(&db, "C-still-conflicting", PR);
     for head in ["s1", "s2", "s3"] {
         insert_attempt(&db, &product, &chore, "abc123", head);
@@ -327,7 +327,7 @@ async fn full_sequence_stale_attempt_collision_then_mergeable_unblocks_task() {
     // must leave `blocked` once GitHub reports the PR mergeable.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let (product, chore) = make_in_review(&db, "C-full-sequence", PR);
     block_on_merge_conflict(&db, &chore);
     let (stale, holder) = seed_legacy_stale_and_holder(&db, &db_path, &product, &chore);
@@ -399,7 +399,7 @@ async fn mergeable_unblocked_task_retires_stale_pending_attempt() {
     // the leftover row.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let (product, chore) = make_in_review(&db, "C-unblocked-stale", PR);
 
     let stale = insert_attempt(&db, &product, &chore, "abc123", "head-1");
@@ -441,7 +441,7 @@ async fn mergeable_unblocked_task_retires_stale_pending_attempt() {
 #[tokio::test]
 async fn revision_backed_pending_attempt_is_not_retired_by_a_newer_attempt() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (product, chore) = make_in_review(&db, "C-keep-revision-backed", PR);
     block_on_merge_conflict(&db, &chore);
 

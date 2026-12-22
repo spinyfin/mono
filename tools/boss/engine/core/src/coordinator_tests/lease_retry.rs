@@ -53,7 +53,7 @@ async fn schedule(coordinator: &Arc<ExecutionCoordinator>, execution: &WorkExecu
 #[tokio::test]
 async fn positioning_failure_then_success_reaches_spawn() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let execution = pr_review_execution(&db);
     let cube = Arc::new(FakeCubeClient {
@@ -86,7 +86,7 @@ async fn positioning_failure_then_success_reaches_spawn() {
 #[tokio::test]
 async fn post_lease_chain_sibling_refusal_releases_lease_and_redispatch_succeeds() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let pr_url = "https://github.com/spinyfin/mono/pull/1849";
     let (_, root_id) = make_pr_review_fixture(&db, Some(pr_url));
@@ -170,7 +170,7 @@ async fn post_lease_chain_sibling_refusal_releases_lease_and_redispatch_succeeds
 #[tokio::test]
 async fn bookmark_failure_retry_releases_the_workspace_and_spawns() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Bookmark retry");
@@ -217,7 +217,7 @@ async fn bookmark_failure_retry_releases_the_workspace_and_spawns() {
 #[tokio::test]
 async fn pre_start_cube_release_failure_is_retried_by_the_sweep() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let execution = pr_review_execution(&db);
     let cube = Arc::new(FakeCubeClient {
@@ -259,7 +259,7 @@ async fn pre_start_cube_release_failure_is_retried_by_the_sweep() {
 #[tokio::test]
 async fn retry_after_cube_release_failure_keeps_the_lease_tracked() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let execution = pr_review_execution(&db);
     db.restore_execution_workspace(

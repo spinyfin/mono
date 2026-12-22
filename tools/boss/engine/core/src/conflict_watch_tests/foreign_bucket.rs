@@ -12,7 +12,7 @@ use super::helpers::*;
 #[tokio::test]
 async fn foreign_bucket_takeover_rebuckets_stuck_ci_failure_row_to_conflict() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1861";
     let (product, chore) = make_in_review(&db, "C-t2381", pr);
 
@@ -99,7 +99,7 @@ async fn foreign_bucket_takeover_rebuckets_stuck_ci_failure_row_to_conflict() {
 #[tokio::test]
 async fn conflict_detection_preempting_ci_closes_the_ci_fix_revision() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1863";
     let (product, chore) = make_in_review(&db, "C-preempt-ci-revision", pr);
 
@@ -177,7 +177,7 @@ async fn conflict_detection_preempting_ci_closes_the_ci_fix_revision() {
 #[tokio::test]
 async fn foreign_bucket_takeover_declines_higher_priority_reason() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1862";
     let (product, chore) = make_in_review(&db, "C-higher-prio", pr);
     db.update_work_item(
@@ -230,7 +230,7 @@ async fn foreign_bucket_takeover_declines_higher_priority_reason() {
 #[tokio::test]
 async fn foreign_bucket_conflict_resolution_clears_signal_on_a_dependency_blocked_parent() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1863";
     let (product, chore) = make_in_review(&db, "C-dep-conflict-resolve", pr);
     db.update_work_item(

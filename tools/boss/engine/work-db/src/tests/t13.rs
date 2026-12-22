@@ -37,7 +37,7 @@ fn backdate_first_observed_at(db: &WorkDb, work_item_id: &str, head_sha: &str, s
 /// head shas track independently.
 #[test]
 fn observe_ci_in_flight_first_observation_wins() {
-    let db = WorkDb::open(temp_db_path("observe-first-wins")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("observe-first-wins")).unwrap();
 
     // First observation stamps the row and starts at 'none'.
     let first = db.observe_ci_in_flight("task_a", "sha_1").unwrap();
@@ -89,7 +89,7 @@ fn observe_ci_in_flight_first_observation_wins() {
 /// persisted level through `observe_ci_in_flight`.
 #[test]
 fn mark_ci_inflight_alert_level_is_monotonic() {
-    let db = WorkDb::open(temp_db_path("alert-monotonic")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("alert-monotonic")).unwrap();
 
     let level = |wid: &str, sha: &str| db.observe_ci_in_flight(wid, sha).unwrap().alert_level_emitted;
 
@@ -132,7 +132,7 @@ fn mark_ci_inflight_alert_level_is_monotonic() {
 /// `first_observed_at`; a sibling work item's rows are untouched.
 #[test]
 fn clear_ci_inflight_observations_scoped_to_work_item() {
-    let db = WorkDb::open(temp_db_path("clear-scoped")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("clear-scoped")).unwrap();
 
     // Seed two shas under the target work item, plus one under a sibling.
     db.observe_ci_in_flight("target", "sha_1").unwrap();

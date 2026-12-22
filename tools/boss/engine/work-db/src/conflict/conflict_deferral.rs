@@ -426,7 +426,7 @@ mod tests {
     const PR: &str = "https://github.com/o/r/pull/7";
 
     fn db_with_review_item() -> (WorkDb, String, String) {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         let product = create_test_product_named(&db, "Deferral");
         let task = create_test_chore_manual(&db, &product.id, "Conflicted PR");
         db.connect()

@@ -1,7 +1,7 @@
 use super::*;
 
 fn setup() -> (WorkDb, String) {
-    let db = WorkDb::open(temp_db_path("revision-priority")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-priority")).unwrap();
     let product = make_revision_product(&db, "priority");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/42");
     (db, root)

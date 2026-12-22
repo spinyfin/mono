@@ -17,7 +17,9 @@ fn reload(h: Harness) -> Harness {
     drop(coordinator);
     drop(runner);
     drop(db);
-    let db = Arc::new(WorkDb::open(_dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(
+        boss_engine_runtime::work::test_support::open_with_cached_schema(_dir.path().join("boss.db")).unwrap(),
+    );
     let runner = Arc::new(FakeExecutionRunner {
         pending: true,
         ..FakeExecutionRunner::default()

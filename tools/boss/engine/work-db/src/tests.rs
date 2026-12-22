@@ -111,7 +111,7 @@ fn product_task_execution_with_prefix(db: &WorkDb, worker_branch_prefix: Option<
 /// Helper: create a product and a chore in a fresh in-memory db.
 /// Returns `(db, product_id, chore_id)`.
 fn setup_product_and_chore() -> (WorkDb, String, String) {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "TestProduct");
     let chore = create_test_chore(&db, product.id.clone(), "Fix thing");
     (db, product.id, chore.id)
@@ -223,7 +223,7 @@ fn make_resolve_scaffold(
     // disk_db_path so that resolve_repo_errors_when_parent_product_is_missing
     // can open a second raw connection to the same database file.
     let (dir, path) = disk_db_path(label);
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", product_repo);
     let project = db
         .create_project(CreateProjectInput {

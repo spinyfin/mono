@@ -5,7 +5,7 @@ use std::time::Duration;
 #[test]
 fn committed_write_before_publication_cannot_join_the_old_tree() {
     let dir = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("tree.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("tree.db")).unwrap();
     let product = db
         .create_product(boss_protocol::CreateProductInput::builder().name("Before").build())
         .unwrap();
@@ -66,7 +66,7 @@ fn committed_write_before_publication_cannot_join_the_old_tree() {
 #[test]
 fn invalidation_without_a_database_write_changes_the_fence() {
     let dir = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("tree.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("tree.db")).unwrap();
     let loads = WorkTreeLoads::default();
     let revision = AtomicU64::new(0);
     let before = loads.freshness(&db, &revision).unwrap();
@@ -79,7 +79,7 @@ fn invalidation_without_a_database_write_changes_the_fence() {
 #[test]
 fn freshness_probe_and_tree_read_do_not_wait_for_an_uncommitted_writer() {
     let dir = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("tree.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("tree.db")).unwrap();
     let product = db
         .create_product(boss_protocol::CreateProductInput::builder().name("Committed").build())
         .unwrap();
@@ -194,7 +194,7 @@ fn repeated_toggles_and_rollover_do_not_evict_other_products() {
 fn a_burst_of_loads_on_unchanged_state_builds_the_board_once() {
     const BURST: usize = 16;
     let dir = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("burst.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("burst.db")).unwrap();
     let product = db
         .create_product(boss_protocol::CreateProductInput::builder().name("Burst").build())
         .unwrap();

@@ -83,7 +83,7 @@ fn mergeable_state(db: &WorkDb, chore: &str) -> Option<String> {
 #[tokio::test]
 async fn a_conflicted_pr_nobody_asked_to_merge_is_recorded_but_not_resolved() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3559";
     let (product, chore) = make_in_review(&db, "C-deferred", pr);
     let publisher = RecordingPublisher::default();
@@ -157,7 +157,7 @@ async fn a_deferred_conflict_is_resolved_when_a_merge_is_requested() {
         "merge_intent",
     ] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let pr = "https://github.com/foo/bar/pull/3559";
         let (product, chore) = make_in_review(&db, &format!("C-ready-{signal}"), pr);
         let publisher = RecordingPublisher::default();
@@ -289,7 +289,7 @@ crate::stub_cube_client! { CountingRebaseCube {
 #[tokio::test]
 async fn a_released_conflict_goes_through_the_escalation_ladder() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3559";
     let (product, chore) = make_in_review(&db, "C-ladder", pr);
     let publisher = RecordingPublisher::default();
@@ -340,7 +340,7 @@ async fn a_released_conflict_goes_through_the_escalation_ladder() {
 #[tokio::test]
 async fn a_human_request_releases_a_deferred_conflict() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3559";
     let (product, chore) = make_in_review(&db, "C-human", pr);
     let publisher = RecordingPublisher::default();
@@ -403,7 +403,7 @@ async fn a_human_request_releases_a_deferred_conflict() {
 #[tokio::test]
 async fn an_unknown_poll_after_a_human_request_does_not_defer_the_conflict_again() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3559";
     let (product, chore) = make_in_review(&db, "C-unknown", pr);
     let publisher = RecordingPublisher::default();
@@ -448,7 +448,7 @@ async fn an_unknown_poll_after_a_human_request_does_not_defer_the_conflict_again
 #[tokio::test]
 async fn a_released_deferral_does_not_wedge_behind_a_stale_succeeded_attempt() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3559";
     let (product, chore) = make_in_review(&db, "C-stale", pr);
     let publisher = RecordingPublisher::default();
@@ -533,7 +533,7 @@ async fn deferral_off_or_the_control_arm_resolves_on_detection() {
         (ConflictDeferralArm::Control, Some("control")),
     ] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let pr = "https://github.com/foo/bar/pull/3559";
         let (product, chore) = make_in_review(&db, &format!("C-{arm:?}"), pr);
         let publisher = RecordingPublisher::default();
@@ -569,7 +569,7 @@ async fn deferral_off_or_the_control_arm_resolves_on_detection() {
         (ConflictDeferralArm::Control, Some("control")),
     ] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let pr = "https://github.com/foo/bar/pull/3560";
         let (product, chore) = make_in_review(&db, &format!("C-fresh-{arm:?}"), pr);
         let publisher = RecordingPublisher::default();
@@ -586,7 +586,7 @@ async fn deferral_off_or_the_control_arm_resolves_on_detection() {
 #[tokio::test]
 async fn a_conflict_already_being_resolved_is_not_deferred() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3559";
     let (product, chore) = make_in_review(&db, "C-in-flight", pr);
     let publisher = RecordingPublisher::default();
@@ -648,7 +648,7 @@ async fn host_detects(host: &CoreSweepHost, db: &WorkDb, product: &str, chore: &
 #[tokio::test]
 async fn the_sweep_host_assigns_arms_by_pr_number_parity() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let odd = "https://github.com/foo/bar/pull/3559";
     let even = "https://github.com/foo/bar/pull/3560";
     let (odd_product, odd_chore) = make_in_review(&db, "C-odd", odd);
@@ -673,7 +673,7 @@ async fn the_sweep_host_assigns_arms_by_pr_number_parity() {
     // Without the split every PR is deferred; without the flag, none is.
     for (deferral, ab_split, expected) in [(true, false, CONFLICT_STATUS_DEFERRED), (false, true, "pending")] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let (product, chore) = make_in_review(&db, "C-even-again", even);
         let host = CoreSweepHost::with_remediation(None).with_feature_flags(flags(&dir, deferral, ab_split));
         assert!(host_detects(&host, &db, &product, &chore, even).await);
@@ -682,7 +682,7 @@ async fn the_sweep_host_assigns_arms_by_pr_number_parity() {
         assert_eq!(rows[0].status, expected, "deferral={deferral} ab_split={ab_split}");
     }
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (product, chore) = make_in_review(&db, "C-no-flags", odd);
     assert!(host_detects(&CoreSweepHost::with_remediation(None), &db, &product, &chore, odd).await);
     assert_eq!(ledger(&db, &chore)[0].status, "pending");
@@ -693,7 +693,7 @@ async fn the_sweep_host_assigns_arms_by_pr_number_parity() {
 #[tokio::test]
 async fn a_deferred_conflict_that_clears_on_its_own_is_closed_without_a_resolution() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3559";
     let (product, chore) = make_in_review(&db, "C-cleared", pr);
     let host = CoreSweepHost::with_remediation(None).with_feature_flags(flags(&dir, true, true));

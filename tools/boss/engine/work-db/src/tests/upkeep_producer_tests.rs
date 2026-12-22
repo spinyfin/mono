@@ -605,7 +605,7 @@ fn park_through_project(db: &WorkDb, project_id: &str, id: &str) {
 /// another producer's listing.
 #[test]
 fn a_parked_row_is_nominated_by_no_upkeep_producer() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "upkeep-registry").id;
     let project = db
         .create_project(
