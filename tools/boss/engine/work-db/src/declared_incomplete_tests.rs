@@ -220,8 +220,8 @@ fn forwarding_preserves_explanation_owner_can_rerun_or_edit_then_save() {
             )
             .unwrap();
         let stored_question: OperatorQuestion = serde_json::from_str(&stored_before).unwrap();
-        assert_ne!(stored_question.text, "Rewritten");
-        assert!(!stored_question.explanation.contains("Must not replace evidence"));
+        assert_eq!(stored_question.text, text);
+        assert_eq!(stored_question.explanation, explanation);
         db.answer_operator_question(
             &question.id,
             OperatorAnswer::MultipleChoice {

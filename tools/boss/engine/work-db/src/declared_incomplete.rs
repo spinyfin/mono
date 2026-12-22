@@ -80,9 +80,7 @@ fn validate_forward_rewrite(
     explanation: &str,
     answer_type: &OperatorAnswerType,
 ) -> std::result::Result<(), String> {
-    if text.trim().is_empty() || text.chars().count() > 500 || text.contains(['\n', '\r']) {
-        return Err("The question must be one nonempty line of at most 500 characters.".into());
-    }
+    boss_protocol::validate_gatekeeper_card_prose(text, explanation)?;
     let submitted = OperatorQuestion {
         text: text.to_owned(),
         explanation: explanation.to_owned(),
@@ -90,10 +88,6 @@ fn validate_forward_rewrite(
     };
     if let Some((_, message)) = boss_protocol::question_internal_id_error(&submitted) {
         return Err(message);
-    }
-    let visible = format!("{text}\n{}", boss_protocol::explanation_user_facing_text(explanation));
-    if let Some(phrase) = boss_protocol::owner_handoff_wording(&visible) {
-        return Err(format!("The card asks the human to do coordinator work: {phrase}"));
     }
     Ok(())
 }
