@@ -18,6 +18,7 @@
 //! latencies:
 //!   bazel test //tools/boss/engine/core:selective_done_board_measurement_test --test_arg=--nocapture --test_output=all
 
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use anyhow::{Result, anyhow};
@@ -30,6 +31,49 @@ use boss_protocol::{
 mod common;
 use common::{TestEngine, TestEngineOptions};
 
+static HARNESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn elapsed_ms(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1000.0
+}
+
+#[derive(Default)]
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Exact UTF-8 JSON byte length matching `serde_json::to_vec(value)?.len()`
+/// without allocating, faulting, or copying multi-megabyte temporary buffers.
+fn json_encoded_len(value: &FrontendEvent) -> serde_json::Result<usize> {
+    let mut counter = ByteCounter::default();
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+/// Configure a short-lived bulk-seeding connection so multi-megabyte single-tx
+/// fixture loads do not spill SQLite's default 2 MiB page cache mid-transaction.
+fn open_bulk_seed_connection(path: &std::path::Path) -> Result<rusqlite::Connection> {
+    let conn = rusqlite::Connection::open(path)?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -65536;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(conn)
+}
+
 /// Reference local-day timestamp: Wednesday 2026-04-08T12:00:00Z (UTC, Sun week start).
 const REFERENCE_NOW_EPOCH_SECS: i64 = 1_775_649_600;
 
@@ -38,11 +82,16 @@ const REFERENCE_NOW_EPOCH_SECS: i64 = 1_775_649_600;
 /// their normal behavior. Timings include the socket round trip and decoding.
 #[tokio::test]
 async fn navigator_history_socket_scale_measurement() -> Result<()> {
+    let start_offset_ms = elapsed_ms(*HARNESS_START);
+    let case_start = Instant::now();
+    let t_spawn = Instant::now();
     let engine = TestEngine::spawn_with(TestEngineOptions {
         on_disk_db: true,
         ..Default::default()
     })
     .await?;
+    let engine_spawn_ms = elapsed_ms(t_spawn);
+    let t_rpc_setup = Instant::now();
     let mut client = BossClient::connect_socket(engine.socket_str()).await?;
     let FrontendEvent::WorkItemCreated {
         item: WorkItem::Product(product),
@@ -56,29 +105,66 @@ async fn navigator_history_socket_scale_measurement() -> Result<()> {
     else {
         return Err(anyhow!("expected product"));
     };
+    let rpc_setup_ms = elapsed_ms(t_rpc_setup);
     let path = engine.db_path.clone();
     let product_id = product.id.clone();
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut conn = rusqlite::Connection::open(path)?;
+    let t_seed = Instant::now();
+    let (seed_open_ms, seed_insert_ms, seed_commit_ms) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let t_open = Instant::now();
+        let mut conn = open_bulk_seed_connection(&path)?;
         let tx = conn.transaction()?;
-        let description = "Synthetic completed work with representative implementation and revision notes. ".repeat(40);
-        for i in 0..10_900 {
-            let done = i < 10_000;
-            let revision = done && i % 2 == 1;
-            tx.execute("INSERT INTO tasks(id,product_id,kind,name,description,status,parent_task_id,created_at,updated_at,completed_at,autostart)
-                VALUES (?1,?2,?3,?1,?4,?5,?6,'1','1',?7,0)",
-                rusqlite::params![format!("navigator-{i:05}"), product_id,
-                    if revision { "revision" } else { "chore" }, description,
+        let open_ms = elapsed_ms(t_open);
+        let t_insert = Instant::now();
+        let description =
+            "Synthetic completed work with representative implementation and revision notes. ".repeat(40);
+        {
+            // Prepare once so SQLite compiles the statement and ~55 task/journal
+            // triggers once for the transaction rather than 10,900 times.
+            // Supplying `revision_delivered_at` directly for completed revisions
+            // writes the exact column value `history_revision_insert_delivered`
+            // would backfill (`COALESCE(NEW.completed_at, ...)` = `'1'`) without
+            // 5,000 follow-up `UPDATE tasks` row rewrites.
+            let mut stmt = tx.prepare(
+                "INSERT INTO tasks(id,product_id,kind,name,description,status,parent_task_id,created_at,updated_at,completed_at,revision_delivered_at,autostart)
+                 VALUES (?1,?2,?3,?1,?4,?5,?6,'1','1',?7,?8,0)",
+            )?;
+            for i in 0..10_900 {
+                let done = i < 10_000;
+                let revision = done && i % 2 == 1;
+                let id = format!("navigator-{i:05}");
+                let parent_id = revision.then(|| format!("navigator-{:05}", i - 1));
+                stmt.execute(rusqlite::params![
+                    id,
+                    product_id,
+                    if revision { "revision" } else { "chore" },
+                    description,
                     if done { "done" } else { "todo" },
-                    revision.then(|| format!("navigator-{:05}", i - 1)), done.then_some("1")])?;
+                    parent_id,
+                    done.then_some("1"),
+                    revision.then_some("1"),
+                ])?;
+            }
         }
+        let insert_ms = elapsed_ms(t_insert);
+        let t_commit = Instant::now();
         tx.commit()?;
-        Ok(())
-    }).await??;
+        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+        let commit_ms = elapsed_ms(t_commit);
+        Ok((open_ms, insert_ms, commit_ms))
+    })
+    .await??;
+    let fixture_seed_ms = elapsed_ms(t_seed);
     let selection = DoneSectionSelection::for_local_day(REFERENCE_NOW_EPOCH_SECS, 0, 1, [DONE_BUCKET_MERGING.into()]);
+    let t_loop = Instant::now();
+    let mut measured_work_ms = 0.0;
+    let mut encode_len_ms = 0.0;
+    let mut connect_ms = 0.0;
+    let mut repo_urls_ms = 0.0;
     for sample in 0..3 {
         for bounded in if sample % 2 == 0 { [false, true] } else { [true, false] } {
+            let t_conn = Instant::now();
             let mut session = BossClient::connect_socket(engine.socket_str()).await?;
+            connect_ms += elapsed_ms(t_conn);
             let start = Instant::now();
             let reply = session
                 .send_request(&FrontendRequest::GetWorkTree {
@@ -89,7 +175,10 @@ async fn navigator_history_socket_scale_measurement() -> Result<()> {
                 })
                 .await?;
             let total_ms = start.elapsed().as_secs_f64() * 1000.0;
-            let bytes = serde_json::to_vec(&reply)?.len();
+            measured_work_ms += total_ms;
+            let t_enc = Instant::now();
+            let bytes = json_encoded_len(&reply)?;
+            encode_len_ms += elapsed_ms(t_enc);
             let FrontendEvent::WorkTreeUpdate { update } = reply else {
                 return Err(anyhow!("expected snapshot"));
             };
@@ -114,7 +203,10 @@ async fn navigator_history_socket_scale_measurement() -> Result<()> {
                 })
                 .await?;
             let history_ms = start.elapsed().as_secs_f64() * 1000.0;
-            let history_bytes = serde_json::to_vec(&history)?.len();
+            measured_work_ms += history_ms;
+            let t_enc = Instant::now();
+            let history_bytes = json_encoded_len(&history)?;
+            encode_len_ms += elapsed_ms(t_enc);
             let FrontendEvent::DoneHistoryPage { page } = history else {
                 return Err(anyhow!("expected history page"));
             };
@@ -125,11 +217,13 @@ async fn navigator_history_socket_scale_measurement() -> Result<()> {
                 page.root_ids.len(),
                 page.items.len()
             );
+            let t_urls = Instant::now();
             let _urls = session
                 .send_request(&FrontendRequest::GetWorkRepositoryUrls {
                     product_id: product.id.clone(),
                 })
                 .await?;
+            repo_urls_ms += elapsed_ms(t_urls);
             let start = Instant::now();
             let refreshed = session
                 .send_request(&FrontendRequest::GetWorkTree {
@@ -140,7 +234,10 @@ async fn navigator_history_socket_scale_measurement() -> Result<()> {
                 })
                 .await?;
             let refresh_ms = start.elapsed().as_secs_f64() * 1000.0;
-            let refresh_bytes = serde_json::to_vec(&refreshed)?.len();
+            measured_work_ms += refresh_ms;
+            let t_enc = Instant::now();
+            let refresh_bytes = json_encoded_len(&refreshed)?;
+            encode_len_ms += elapsed_ms(t_enc);
             eprintln!(
                 "navigator_refresh sample={sample} changed_items=0 bytes={refresh_bytes} total_ms={refresh_ms:.3}"
             );
@@ -151,16 +248,36 @@ async fn navigator_history_socket_scale_measurement() -> Result<()> {
             assert_eq!(refreshed.changes, serde_json::json!({}));
         }
     }
+    let loop_total_ms = elapsed_ms(t_loop);
+    let harness_overhead_ms = (loop_total_ms - measured_work_ms).max(0.0);
+    let t_teardown = Instant::now();
+    drop(client);
+    drop(engine);
+    let teardown_ms = elapsed_ms(t_teardown);
+    let case_total_ms = elapsed_ms(case_start);
+    eprintln!(
+        "navigator_phases start_offset_ms={start_offset_ms:.1} engine_spawn_ms={engine_spawn_ms:.1} \
+         rpc_setup_ms={rpc_setup_ms:.1} fixture_seed_ms={fixture_seed_ms:.1} \
+         (open={seed_open_ms:.1}, insert={seed_insert_ms:.1}, commit={seed_commit_ms:.1}) \
+         measured_work_ms={measured_work_ms:.1} harness_overhead_ms={harness_overhead_ms:.1} \
+         (connect={connect_ms:.1}, encode_len={encode_len_ms:.1}, repo_urls={repo_urls_ms:.1}) \
+         teardown_ms={teardown_ms:.1} case_total_ms={case_total_ms:.1}"
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
+    let start_offset_ms = elapsed_ms(*HARNESS_START);
+    let case_start = Instant::now();
+    let t_spawn = Instant::now();
     let engine = TestEngine::spawn_with(TestEngineOptions {
         on_disk_db: true,
         ..TestEngineOptions::default()
     })
     .await?;
+    let engine_spawn_ms = elapsed_ms(t_spawn);
+    let t_rpc_setup = Instant::now();
     let mut client = BossClient::connect_socket(engine.socket_str()).await?;
 
     let product = match client
@@ -201,111 +318,131 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
         };
         project_ids.push(project.id);
     }
+    let rpc_setup_ms = elapsed_ms(t_rpc_setup);
 
     // Seed 20 open + 5 merging + 2,700 done rows directly into the isolated
     // test fixture DB in one transaction so seeding stays fast and repeatable.
     let db_path = engine.db_path.clone();
     let product_id = product.id.clone();
     let proj_ids_clone = project_ids.clone();
-    let (open_ids, last_week_sample_id, earlier_prereq_id) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let mut conn = rusqlite::Connection::open(&db_path)?;
-        let tx = conn.transaction()?;
-        let body = "Realistic task description with implementation notes, acceptance criteria, and context. ".repeat(7);
-        let mut next_short_id = 100i64;
-        let mut insert_row = |id: &str,
-                              project_id: Option<&str>,
-                              kind: &str,
-                              status: &str,
-                              merge_queue_state: Option<&str>,
-                              completed_at: Option<&str>,
-                              updated_at: &str|
-         -> Result<()> {
-            next_short_id += 1;
-            tx.execute(
-                "INSERT INTO tasks (
-                    id, product_id, project_id, kind, name, description, status,
-                    created_at, updated_at, autostart, last_status_actor, priority,
-                    created_via, short_id, merge_queue_state, completed_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 'human', 'medium', 'manual', ?10, ?11, ?12)",
-                rusqlite::params![
-                    id,
-                    product_id,
-                    project_id,
-                    kind,
-                    format!("Card {id}"),
-                    &body,
-                    status,
-                    updated_at,
-                    updated_at,
-                    next_short_id,
-                    merge_queue_state,
-                    completed_at,
-                ],
-            )?;
-            Ok(())
-        };
-
-        let mut open_ids = Vec::new();
-        for i in 0..20 {
-            let id = format!("task_open_{i:04}");
-            let pid = proj_ids_clone[i % proj_ids_clone.len()].as_str();
-            insert_row(
-                &id,
-                Some(pid),
-                "project_task",
-                "todo",
-                None,
-                None,
-                "2026-04-08T10:00:00Z",
-            )?;
-            open_ids.push(id);
-        }
-        for i in 0..5 {
-            let id = format!("task_merging_{i:04}");
-            let pid = proj_ids_clone[i % proj_ids_clone.len()].as_str();
-            insert_row(
-                &id,
-                Some(pid),
-                "project_task",
-                "in_review",
-                Some("queued"),
-                None,
-                "2026-04-08T11:00:00Z",
-            )?;
-        }
-
-        // 2,700 Done rows across recency buckets:
-        // 15 Today, 20 Yesterday, 40 weekday-2/3, 125 Last Week, 2,500 Earlier.
-        let buckets: &[(&str, usize, &str)] = &[
-            ("today", 15, "2026-04-08T08:00:00Z"),
-            ("yesterday", 20, "2026-04-07T15:00:00Z"),
-            ("weekday", 40, "2026-04-06T15:00:00Z"),
-            ("lastweek", 125, "2026-04-01T15:00:00Z"),
-            ("earlier", 2500, "2026-02-15T15:00:00Z"),
-        ];
-        let mut last_week_sample_id = String::new();
-        let mut earlier_prereq_id = String::new();
-        for &(tag, count, ts) in buckets {
-            for i in 0..count {
-                let id = format!("task_done_{tag}_{i:04}");
-                let (pid, kind) = if i % 4 == 0 {
-                    (None, "chore")
-                } else {
-                    (Some(proj_ids_clone[i % proj_ids_clone.len()].as_str()), "project_task")
+    let t_seed = Instant::now();
+    let (open_ids, last_week_sample_id, earlier_prereq_id, seed_open_ms, seed_insert_ms, seed_commit_ms) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let t_open = Instant::now();
+            let mut conn = open_bulk_seed_connection(&db_path)?;
+            let tx = conn.transaction()?;
+            let open_ms = elapsed_ms(t_open);
+            let t_insert = Instant::now();
+            let body =
+                "Realistic task description with implementation notes, acceptance criteria, and context. ".repeat(7);
+            let mut next_short_id = 100i64;
+            let mut open_ids = Vec::new();
+            let mut last_week_sample_id = String::new();
+            let mut earlier_prereq_id = String::new();
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO tasks (
+                        id, product_id, project_id, kind, name, description, status,
+                        created_at, updated_at, autostart, last_status_actor, priority,
+                        created_via, short_id, merge_queue_state, completed_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 'human', 'medium', 'manual', ?10, ?11, ?12)",
+                )?;
+                let mut insert_row = |id: &str,
+                                      project_id: Option<&str>,
+                                      kind: &str,
+                                      status: &str,
+                                      merge_queue_state: Option<&str>,
+                                      completed_at: Option<&str>,
+                                      updated_at: &str|
+                 -> Result<()> {
+                    next_short_id += 1;
+                    stmt.execute(rusqlite::params![
+                        id,
+                        product_id,
+                        project_id,
+                        kind,
+                        format!("Card {id}"),
+                        &body,
+                        status,
+                        updated_at,
+                        updated_at,
+                        next_short_id,
+                        merge_queue_state,
+                        completed_at,
+                    ])?;
+                    Ok(())
                 };
-                insert_row(&id, pid, kind, "done", None, Some(ts), ts)?;
-                if tag == "lastweek" && i == 0 {
-                    last_week_sample_id = id.clone();
+
+                for i in 0..20 {
+                    let id = format!("task_open_{i:04}");
+                    let pid = proj_ids_clone[i % proj_ids_clone.len()].as_str();
+                    insert_row(
+                        &id,
+                        Some(pid),
+                        "project_task",
+                        "todo",
+                        None,
+                        None,
+                        "2026-04-08T10:00:00Z",
+                    )?;
+                    open_ids.push(id);
                 }
-                if tag == "earlier" && i == 0 {
-                    earlier_prereq_id = id;
+                for i in 0..5 {
+                    let id = format!("task_merging_{i:04}");
+                    let pid = proj_ids_clone[i % proj_ids_clone.len()].as_str();
+                    insert_row(
+                        &id,
+                        Some(pid),
+                        "project_task",
+                        "in_review",
+                        Some("queued"),
+                        None,
+                        "2026-04-08T11:00:00Z",
+                    )?;
+                }
+
+                // 2,700 Done rows across recency buckets:
+                // 15 Today, 20 Yesterday, 40 weekday-2/3, 125 Last Week, 2,500 Earlier.
+                let buckets: &[(&str, usize, &str)] = &[
+                    ("today", 15, "2026-04-08T08:00:00Z"),
+                    ("yesterday", 20, "2026-04-07T15:00:00Z"),
+                    ("weekday", 40, "2026-04-06T15:00:00Z"),
+                    ("lastweek", 125, "2026-04-01T15:00:00Z"),
+                    ("earlier", 2500, "2026-02-15T15:00:00Z"),
+                ];
+                for &(tag, count, ts) in buckets {
+                    for i in 0..count {
+                        let id = format!("task_done_{tag}_{i:04}");
+                        let (pid, kind) = if i % 4 == 0 {
+                            (None, "chore")
+                        } else {
+                            (Some(proj_ids_clone[i % proj_ids_clone.len()].as_str()), "project_task")
+                        };
+                        insert_row(&id, pid, kind, "done", None, Some(ts), ts)?;
+                        if tag == "lastweek" && i == 0 {
+                            last_week_sample_id = id.clone();
+                        }
+                        if tag == "earlier" && i == 0 {
+                            earlier_prereq_id = id;
+                        }
+                    }
                 }
             }
-        }
-        tx.commit()?;
-        Ok((open_ids, last_week_sample_id, earlier_prereq_id))
-    })
-    .await??;
+            let insert_ms = elapsed_ms(t_insert);
+            let t_commit = Instant::now();
+            tx.commit()?;
+            conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+            let commit_ms = elapsed_ms(t_commit);
+            Ok((
+                open_ids,
+                last_week_sample_id,
+                earlier_prereq_id,
+                open_ms,
+                insert_ms,
+                commit_ms,
+            ))
+        })
+        .await??;
 
     // Add a dependency from an open task to a hidden Earlier prerequisite.
     client
@@ -317,8 +454,11 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
             },
         })
         .await?;
+    let fixture_seed_ms = elapsed_ms(t_seed);
 
     let now_secs = REFERENCE_NOW_EPOCH_SECS;
+    let t_queries = Instant::now();
+    let mut encode_len_ms = 0.0;
 
     // 1. Measure legacy full GetWorkTree (`done_sections: None`).
     let t_full = Instant::now();
@@ -331,7 +471,9 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
         })
         .await?;
     let full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
-    let full_bytes = serde_json::to_vec(&full_reply)?.len();
+    let t_enc = Instant::now();
+    let full_bytes = json_encoded_len(&full_reply)?;
+    encode_len_ms += elapsed_ms(t_enc);
     let FrontendEvent::WorkTree {
         tasks: full_tasks,
         chores: full_chores,
@@ -356,7 +498,9 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
         })
         .await?;
     let sel_ms = t_sel.elapsed().as_secs_f64() * 1000.0;
-    let sel_bytes = serde_json::to_vec(&sel_reply)?.len();
+    let t_enc = Instant::now();
+    let sel_bytes = json_encoded_len(&sel_reply)?;
+    encode_len_ms += elapsed_ms(t_enc);
     let FrontendEvent::WorkTree {
         tasks: sel_tasks,
         chores: sel_chores,
@@ -414,7 +558,9 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
         })
         .await?;
     let delta_ms = t_delta.elapsed().as_secs_f64() * 1000.0;
-    let delta_bytes = serde_json::to_vec(&delta_reply)?.len();
+    let t_enc = Instant::now();
+    let delta_bytes = json_encoded_len(&delta_reply)?;
+    encode_len_ms += elapsed_ms(t_enc);
     let FrontendEvent::WorkTreeUpdate { update } = delta_reply else {
         return Err(anyhow!("expected WorkTreeUpdate"));
     };
@@ -443,7 +589,9 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
         })
         .await?;
     let exp_ms = t_exp.elapsed().as_secs_f64() * 1000.0;
-    let exp_bytes = serde_json::to_vec(&expanded_reply)?.len();
+    let t_enc = Instant::now();
+    let exp_bytes = json_encoded_len(&expanded_reply)?;
+    encode_len_ms += elapsed_ms(t_enc);
     let FrontendEvent::WorkTree {
         tasks: exp_tasks,
         chores: exp_chores,
@@ -465,6 +613,7 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
     // Measure both historical sections expanded, then the complete history.
     let mut expanded = sel_with_earlier;
     expanded.expanded_buckets.insert(DONE_BUCKET_LAST_WEEK.into());
+    let mut extra_exp_ms = 0.0;
     for (fetch_seq, label, expected_cards) in [(6, "earlier_and_last_week", 2_665), (7, "all_done", 2_725)] {
         if fetch_seq == 7 {
             expanded
@@ -480,16 +629,34 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
                 done_sections: Some(expanded.clone()),
             })
             .await?;
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let bytes = serde_json::to_vec(&reply)?.len();
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        extra_exp_ms += elapsed;
+        let t_enc = Instant::now();
+        let bytes = json_encoded_len(&reply)?;
+        encode_len_ms += elapsed_ms(t_enc);
         let FrontendEvent::WorkTree { tasks, chores, .. } = reply else {
             return Err(anyhow!("expected expanded history WorkTree"));
         };
         let cards = tasks.len() + chores.len();
         assert_eq!(cards, expected_cards);
         eprintln!(
-            "selective_done_board_measurement expanded_{label}={{cards={cards}, bytes={bytes}, ms={elapsed_ms:.1}}}"
+            "selective_done_board_measurement expanded_{label}={{cards={cards}, bytes={bytes}, ms={elapsed:.1}}}"
         );
     }
+    let queries_total_ms = elapsed_ms(t_queries);
+    let measured_work_ms = full_ms + sel_ms + delta_ms + exp_ms + extra_exp_ms;
+    let harness_overhead_ms = (queries_total_ms - measured_work_ms).max(0.0);
+    let t_teardown = Instant::now();
+    drop(client);
+    drop(engine);
+    let teardown_ms = elapsed_ms(t_teardown);
+    let case_total_ms = elapsed_ms(case_start);
+    eprintln!(
+        "selective_done_board_phases start_offset_ms={start_offset_ms:.1} engine_spawn_ms={engine_spawn_ms:.1} \
+         rpc_setup_ms={rpc_setup_ms:.1} fixture_seed_ms={fixture_seed_ms:.1} \
+         (open={seed_open_ms:.1}, insert={seed_insert_ms:.1}, commit={seed_commit_ms:.1}) \
+         measured_work_ms={measured_work_ms:.1} harness_overhead_ms={harness_overhead_ms:.1} \
+         (encode_len={encode_len_ms:.1}) teardown_ms={teardown_ms:.1} case_total_ms={case_total_ms:.1}"
+    );
     Ok(())
 }
