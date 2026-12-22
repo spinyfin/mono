@@ -147,45 +147,29 @@ def always_run_path(path):
     return None
 
 
-def parse_name_status_entries(data):
-    """Parse NUL-delimited `git diff --name-status -z --no-renames` output."""
+def parse_name_status(data):
+    """Parse `git diff --name-status -z --no-renames` output into Changes."""
     fields = data.decode('utf-8', 'surrogateescape').split('\0')
     if fields and fields[-1] == '':
         fields.pop()
-    entries = []
+    changes = []
     index = 0
     while index < len(fields):
-        raw_status = fields[index]
-        if not raw_status:
-            raise CannotDecide('unparseable git diff output: empty status field')
-        status = raw_status[:1]
+        status = fields[index][:1]
         if status in ('R', 'C'):
+            # Not produced with --no-renames; handled so a config change cannot
+            # make a rename look like one unrelated path.
             if index + 2 >= len(fields):
-                raise CannotDecide('truncated rename/copy entry in git diff output')
-            old_path = fields[index + 1]
-            new_path = fields[index + 2]
-            if not old_path or not new_path:
-                raise CannotDecide('empty path in rename/copy entry in git diff output')
-            entries.append(('D' if status == 'R' else 'C_SRC', old_path))
-            entries.append(('A', new_path))
+                raise CannotDecide('truncated rename entry in git diff output')
+            changes.append(Change('D' if status == 'R' else 'M', fields[index + 1]))
+            changes.append(Change('A', fields[index + 2]))
             index += 3
             continue
-        if index + 1 >= len(fields):
-            raise CannotDecide('truncated entry in git diff output for status %s' % raw_status)
-        path = fields[index + 1]
-        if not path:
-            raise CannotDecide('empty path in git diff output for status %s' % raw_status)
-        if status == 'U':
-            raise CannotDecide('unmerged path %s in git diff output' % path)
-        entries.append((status, path))
+        if not status or index + 1 >= len(fields):
+            raise CannotDecide('unparseable git diff output')
+        changes.append(Change(status if status in ('A', 'D') else 'M', fields[index + 1]))
         index += 2
-    return entries
-
-
-def parse_name_status(data):
-    """Normalize validated entries for the build-decision consumers."""
-    return [Change(status if status in ('A', 'D') else 'M', path)
-            for status, path in parse_name_status_entries(data)]
+    return changes
 
 
 def label_path(label):

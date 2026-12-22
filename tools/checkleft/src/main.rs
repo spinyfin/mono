@@ -203,7 +203,7 @@ enum Commands {
         #[arg(long)]
         default_branch: Option<String>,
     },
-    // Expose the authoritative base and scenario to CI scope probes without running checks.
+    // Display the authoritative base and scenario without running checks.
     ShowPlan {
         #[arg(long)]
         base_ref: Option<String>,
@@ -392,7 +392,7 @@ async fn run_cli(started: Instant) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        // Keep CI scope probes on the same resolver as normal checks.
+        // Display the same resolved plan used by normal checks.
         Some(Commands::ShowPlan {
             base_ref,
             default_branch,
@@ -636,6 +636,7 @@ async fn dispatch_run(
         let _phase = timings::phase("resolve changeset and descriptions");
         attach_description_context(changeset_from_plan(vcs, &plan)?, vcs, env, &plan).await?
     };
+    let expanded = checkleft::config_scope::resolve_file_scope(vcs, &plan, &changeset)?;
     let file_count = changeset.changed_files.len();
     info!(changed_files = file_count, "resolved changeset for run");
 
@@ -649,7 +650,7 @@ async fn dispatch_run(
     // With no modified files (and no `--all`), there is nothing for any check
     // to run against — skip invoking the runner entirely rather than letting
     // every check independently discover it has zero files to look at.
-    let skip_run = !matches!(plan, ChangePlan::All) && file_count == 0;
+    let skip_run = !matches!(plan, ChangePlan::All) && file_count == 0 && expanded.is_none();
 
     let (results, elapsed) = if skip_run {
         if matches!(format, OutputFormat::Json) {
@@ -679,9 +680,27 @@ async fn dispatch_run(
         let mut results = {
             let _phase = timings::phase("run checks");
             runner
-                .run_changeset_with_progress(&changeset, with_timings(reporter))
+                .run_changeset_with_progress(&changeset, with_timings(Arc::clone(&reporter)))
                 .await?
         };
+        if let Some(expanded) = &expanded {
+            // Run even when the diff pass found errors. Keep one result stream
+            // for JSON, annotations and the final exit code.
+            let supplemental = runner
+                .run_file_scope_with_progress(expanded, with_timings(reporter))
+                .await?;
+            for result in supplemental {
+                if let Some(existing) = results.iter_mut().find(|r| r.check_id == result.check_id) {
+                    for finding in result.findings {
+                        if !existing.findings.contains(&finding) {
+                            existing.findings.push(finding);
+                        }
+                    }
+                } else {
+                    results.push(result);
+                }
+            }
+        }
         let elapsed = run_started_at.elapsed();
         sort_results_for_output(&mut results);
 

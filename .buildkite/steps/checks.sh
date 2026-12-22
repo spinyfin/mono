@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # checks.sh — CHECKS.yaml runner (checkleft, no-generated-artifacts, etc.).
 # Scoped to what changed — checkleft classifies the environment automatically.
-# Ordinary changes stay diff-scoped; CHECKS config changes follow up with
-# --all through checkleft-run.sh.
+# Checkleft expands file coverage automatically when CHECKS configuration changes.
 #
 # checkleft is invoked via repobin (bin/checkleft) rather than `bazel run` so
 # that the binary runs with the repository root as its working directory.
@@ -27,10 +26,9 @@ set -euo pipefail
 # Do not set CI_BAZEL_VERIFY_ONLY: ci-strip is not used here.
 CI_BAZEL_CHECKLEFT=1
 CI_REMOTE_EXECUTION_ALLOWED=1
-steps_dir="$(dirname "${BASH_SOURCE[0]}")"
-source "${steps_dir}/ci-env.sh"
-source "${steps_dir}/checkleft-analysis-log.sh"
-source "${steps_dir}/checkleft-run.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/checkleft-analysis-log.sh"
 ci_checkleft_analysis_start
 
-ci_run_checks_with_scope_guard "$steps_dir"
+echo "--- [checks] running checks"
+RUST_LOG="${RUST_LOG:-checkleft::runner=info}" CLICOLOR_FORCE=1 bin/checkleft run

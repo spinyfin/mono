@@ -48,13 +48,14 @@ pub struct ChangeSet {
     pub change_id: Option<String>,
     #[serde(default)]
     pub repository: Option<String>,
-    /// True when this changeset is the full tracked-tree scan produced by
-    /// `checkleft run --all` / [`crate::vcs::Vcs::all_files_changeset`].
+    /// True for a tracked-tree scan rather than a real diff: `run --all`,
+    /// [`crate::vcs::Vcs::all_files_changeset`], or supplemental coverage below
+    /// changed CHECKS configurations.
     ///
-    /// In that mode every tracked file is listed as `ChangeKind::Modified`
-    /// with no diff hunks — it is not a real PR-sized change. Checks that
-    /// gate on change *size* (e.g. `change/file-count`) must treat this as a
-    /// no-op; integrity pipelines use `--all` and would otherwise always fail.
+    /// Scanned files are listed as `ChangeKind::Modified` with no diff hunks.
+    /// Checks that gate on change *size* (e.g. `change/file-count`) must treat
+    /// this as a no-op; the original diff is checked separately when coverage
+    /// expands after a configuration change.
     #[serde(default)]
     pub whole_repo: bool,
 }
