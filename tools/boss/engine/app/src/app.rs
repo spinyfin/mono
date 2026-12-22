@@ -246,10 +246,6 @@ use process_signals::{
     resolve_status_actor, resolve_write_basis, signal_shell_pids,
 };
 
-// Re-import pane-op error types for child test modules.
-#[cfg(test)]
-use pane_ops::{RetirePaneError, SlotOccupancy};
-
 // Re-import worker event dispatch functions so child modules can access them via `use super::*`.
 use worker_events::{dispatch_codex_unobserved_command_on_notification, dispatch_probe_now};
 

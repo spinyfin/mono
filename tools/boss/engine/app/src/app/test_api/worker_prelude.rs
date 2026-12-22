@@ -1,4 +1,5 @@
 //! Vocabulary for the worker pane and probe suites.
+pub use super::dispatch;
 pub use super::worker_routes::ServerState;
 pub use super::worker_routes::process_signals::*;
 pub use super::worker_routes::worker_events::*;

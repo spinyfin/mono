@@ -73,7 +73,7 @@ pub(super) fn test_server_state_with_fakes_and_pr_detector(
     (state.inner.clone(), dir)
 }
 
-pub(super) use super::test_api::proposal_server::{FixedPrDetector, SettableHeadRefVerifier};
+pub(super) use super::test_api::proposal_server::SettableHeadRefVerifier;
 
 pub(super) fn test_server_state_with_fakes_branch_verifier_and_pr_state(
     branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
@@ -86,7 +86,7 @@ pub(super) fn test_server_state_with_fakes_branch_verifier_and_pr_state(
     (state.inner.clone(), dir)
 }
 
-mod tmux_stub;
+pub(super) use boss_engine_app_test_support::tmux_stub;
 pub(super) use boss_engine_app_test_support::worker_helpers::*;
 mod coordinator_chat;
 mod coordinator_chat_stream;
@@ -557,10 +557,6 @@ impl boss_engine_app_test_support::worker_fixture::WorkerFixture for ServerState
     }
 }
 
-use boss_engine_app_test_support::probe_helpers as probe_interrupt;
-
-use boss_engine_app_test_support::worker_shared as worker_pane_reattach;
 use boss_engine_app_test_support::worker_shared as worker_probe_dispatch;
 
-use boss_engine_app_test_support::worker_helpers as worker_pane_interaction;
 mod tmux_teardown_private;
