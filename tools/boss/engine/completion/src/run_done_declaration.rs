@@ -1822,7 +1822,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
             &execution.id,
             &cycle_root_id,
             skip_head_sha,
-            "cycle_cap",
+            boss_work_db::ReviewSkipReason::CycleCap.as_str(),
             None,
         ) {
             tracing::warn!(
@@ -1852,7 +1852,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
             &execution.id,
             &cycle_root_id,
             skip_head_sha,
-            "cycle_cap",
+            boss_work_db::ReviewSkipReason::CycleCap.as_str(),
             None,
         ) {
             tracing::warn!(

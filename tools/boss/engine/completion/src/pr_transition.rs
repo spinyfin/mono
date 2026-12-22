@@ -995,7 +995,7 @@ impl WorkerCompletionHandler {
                             execution_id,
                             &cycle_root_id,
                             skip_head_sha,
-                            "cycle_cap",
+                            boss_work_db::ReviewSkipReason::CycleCap.as_str(),
                             None,
                         ) {
                             tracing::warn!(
@@ -1025,7 +1025,7 @@ impl WorkerCompletionHandler {
                                 execution_id,
                                 &cycle_root_id,
                                 skip_head_sha,
-                                "cycle_cap",
+                                boss_work_db::ReviewSkipReason::CycleCap.as_str(),
                                 None,
                             ) {
                                 tracing::warn!(

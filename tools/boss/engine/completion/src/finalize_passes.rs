@@ -2573,7 +2573,7 @@ pub(super) async fn pure_rebase_skip_gate(
     // `review_cycle` / `last_reviewed_sha` are tracked on.
     record_pure_rebase_skip(work_db, root, &created_via, &pre_head, &post_head);
     PureRebaseGateOutcome {
-        skip_reason: Some("pure_rebase"),
+        skip_reason: Some(boss_work_db::ReviewSkipReason::PureRebase.as_str()),
         post_head: Some(post_head),
     }
 }

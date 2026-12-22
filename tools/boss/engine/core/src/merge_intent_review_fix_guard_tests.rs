@@ -327,5 +327,33 @@ async fn review_fix_refused_skip_still_reconciles_awaiting_delta_review() {
         "card={}",
         serde_json::to_string(card).unwrap()
     );
-    assert!(popover.detail.contains("automatic review"));
+    assert_eq!(popover.summary, "Merge: reviewing automatic fix");
+    assert!(popover.detail.contains("running an automatic AI review"));
+}
+
+#[test]
+fn skipped_fix_preserves_delta_review_progress_and_failure_details() {
+    for detail in [
+        "Merge requested: running AI review on automatic fix",
+        "The automatic review found issues that need attention.",
+    ] {
+        let scene = skipped_fix();
+        scene
+            .db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET reason = 'awaiting_delta_review', detail = ?2 WHERE work_item_id = ?1",
+                rusqlite::params![scene.candidate.work_item_id, detail],
+            )
+            .unwrap();
+        assert!(!approve(&scene, "pure_rebase", true, true));
+        let intent = scene
+            .db
+            .active_merge_intent(&scene.candidate.work_item_id, PR)
+            .unwrap()
+            .unwrap();
+        assert_eq!(intent.detail.as_deref(), Some(detail));
+        assert_eq!(intent.approved_head_sha.as_deref(), Some(APPROVED));
+    }
 }

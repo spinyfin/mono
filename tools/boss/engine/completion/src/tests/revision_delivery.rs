@@ -224,3 +224,96 @@ async fn repaired_publication_requests_reconciliation_at_both_completion_boundar
         assert_eq!(*publisher.pr_reconcile_requests.lock().await, vec![pr.to_owned()]);
     }
 }
+
+#[tokio::test]
+async fn trivial_review_fix_completion_advances_held_intent_and_wakes_reconciliation() {
+    for declared in [false, true] {
+        let workspace = tempdir().unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/4415";
+        let (_dir, db, _, revision, execution) = revision_fixture(workspace.path(), pr, "old-head");
+        for unused in db.list_executions(Some(&revision)).unwrap() {
+            if unused.id != execution && !unused.status.is_terminal() {
+                db.mark_execution_redundant(&unused.id).unwrap();
+            }
+        }
+        let root = db.review_cycle_root_id(&revision);
+        db.record_merge_intent(&root, pr, Some("old-head")).unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET created_via = 'pr_review:findings' WHERE id = ?1",
+            [&revision],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'in_review', review_cycle = 1, last_reviewed_sha = 'old-head' WHERE id = ?1",
+            [&root],
+        )
+        .unwrap();
+        conn.execute("UPDATE merge_intents SET reason = 'waiting_for_review_fix', created_at = '1',
+            detail = 'The unchanged review-fix push does not resolve the findings; an authored fix or a clean review is required.' WHERE work_item_id = ?1", [&root]).unwrap();
+        drop(conn);
+        db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+            execution_id: &execution,
+            work_item_id: &revision,
+            kind: ProposalKind::PrCreated,
+            payload_json: &serde_json::json!({"pr_url": pr}).to_string(),
+            idempotency_key: "published-fix",
+        })
+        .unwrap()
+        .unwrap();
+        // The owner responds to the unchanged-push hold by publishing an authored fix.
+        let verifier = StubBranchVerifier::ok("feature");
+        verifier.set_head_oid(Ok("fixed-head".into())).await;
+        verifier.set_fresh_head_oid(Ok("fixed-head".into())).await;
+        verifier.set_diff_line_count(Ok(5)).await;
+        let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+            workspace.path().join("flags.toml"),
+        ));
+        flags.load().unwrap();
+        flags
+            .set(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG, true)
+            .unwrap();
+        let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+        let publisher = harness.publisher.clone();
+        let handler = harness
+            .handler
+            .with_feature_flags(flags)
+            .with_branch_verifier(verifier)
+            .with_enable_revision_triggered_reviews(true)
+            .with_min_review_changed_lines(20)
+            .with_merge_probe(Arc::new(FixedMergeabilityProbe {
+                mergeability: OpenPrMergeability::Clean,
+            }));
+        let outcome = if declared {
+            handler
+                .finalize_declared_run_done(&execution, boss_protocol::RunDoneOutcome::Delivered)
+                .await
+        } else {
+            handler
+                .finalize_pr_transition(&execution, pr.into(), WorkerPrCompletionTarget::InReview, "test")
+                .await
+        };
+        assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while publisher.pr_reconcile_requests.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("completion must request reconciliation without a sweep");
+        assert_eq!(
+            db.review_skip_reason(&root, "fixed-head").unwrap().as_deref(),
+            Some("trivial_diff"),
+            "verdicts={:?}",
+            db.review_verdicts_for_work_item(&root).unwrap()
+        );
+        let intent = db.active_merge_intent(&root, pr).unwrap().unwrap();
+        assert_eq!(
+            intent.approved_head_sha.as_deref(),
+            Some("fixed-head"),
+            "declared={declared}: {intent:?}"
+        );
+        assert_eq!(intent.reason, None);
+        assert_eq!(*publisher.pr_reconcile_requests.lock().await, [pr.to_owned()]);
+    }
+}

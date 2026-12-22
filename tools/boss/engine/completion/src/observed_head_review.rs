@@ -49,7 +49,7 @@ impl WorkerCompletionHandler {
                 self.branch_verifier.as_ref(),
                 &repo,
                 pr_url,
-                "pure_rebase",
+                boss_work_db::ReviewSkipReason::PureRebase.as_str(),
                 reviewed_head.as_deref(),
                 Some(head),
             )
@@ -75,7 +75,7 @@ impl WorkerCompletionHandler {
                 &review_execution,
                 root,
                 Some(head),
-                "pure_rebase",
+                boss_work_db::ReviewSkipReason::PureRebase.as_str(),
                 Some(&baseline),
             )?;
             self.work_db.release_review_hold(root, None)?;
@@ -87,7 +87,7 @@ impl WorkerCompletionHandler {
                     root,
                     pr_url,
                     head,
-                    Some("pure_rebase"),
+                    Some(boss_work_db::ReviewSkipReason::PureRebase.as_str()),
                     self.feature_flags
                         .is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG),
                     self.feature_flags
@@ -115,7 +115,7 @@ impl WorkerCompletionHandler {
                 &review_execution,
                 root,
                 Some(head),
-                "cycle_cap",
+                boss_work_db::ReviewSkipReason::CycleCap.as_str(),
                 None,
             )?;
             self.work_db.release_review_hold(root, None)?;

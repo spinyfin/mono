@@ -7,6 +7,16 @@ pub(crate) const REVIEW_FIX_REVIEW_PREFIX: &str = "Review updated commits before
 pub(crate) const DELTA_REVIEW_ERROR_CLASS: &str = "awaiting_delta_review";
 pub(crate) const DELTA_REVIEW_APPROVED_ERROR_CLASS: &str = "delta_review_approved";
 pub(crate) const DELTA_REVIEW_IN_PROGRESS_DETAIL: &str = "Merge requested: running AI review on automatic fix";
+pub(crate) const REVIEW_FIX_UNCHANGED_DETAIL: &str =
+    "The unchanged review-fix push does not resolve the findings; an authored fix or a clean review is required.";
+pub(crate) const REVIEW_FIX_REVIEW_HOLD_DETAIL: &str =
+    "The review-fix merge request remains held while the automatic review of this head is outstanding.";
+pub(crate) const REVIEW_FIX_CARD_HOLD_DETAIL: &str = "The review-fix merge request remains held while a card hold, unanswered decision, review, or repair is outstanding.";
+
+pub(crate) fn is_review_fix_hold(detail: &str) -> bool {
+    matches!(detail, REVIEW_FIX_REVIEW_HOLD_DETAIL | REVIEW_FIX_CARD_HOLD_DETAIL)
+}
+
 const REVIEW_FIX_SETTLEMENT_METADATA_KEY: &str = "merge_intent_review_fix_settlement";
 
 pub(crate) fn review_fix_settlement_enabled_in(conn: &Connection) -> Result<bool> {
@@ -977,23 +987,21 @@ impl WorkDb {
         ) {
             return Ok(false);
         }
-        let evidence_key = format!("review_fix_skip:{work_item_id}:{head}");
-        let recorded_reason: Option<String> = tx
-            .query_row("SELECT value FROM metadata WHERE key = ?1", [&evidence_key], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        let reason = skip_reason.or(recorded_reason.as_deref());
+        let recorded_reason = crate::review_skip_policy::reason_at_head(&tx, work_item_id, head)?;
+        let reason = skip_reason
+            .or(recorded_reason.as_deref())
+            .map(str::parse::<ReviewSkipReason>)
+            .transpose()?;
         if reason.is_none() && outcome.as_deref() == Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP) {
             // Older skip verdicts have no size evidence. Assess their authored diff.
             return Ok(false);
         }
-        let trivial = reason == Some("trivial_diff");
+        let trivial = reason == Some(ReviewSkipReason::TrivialDiff);
         let hold = if outcome.as_deref() != Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN) && !trivial {
             if intent.reason.as_deref() == Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
-                Some("The review-fix merge request remains held while the automatic review of this head is outstanding.")
+                Some(REVIEW_FIX_REVIEW_HOLD_DETAIL)
             } else {
-                Some("The unchanged review-fix push does not resolve the findings; an authored fix or a clean review is required.")
+                Some(REVIEW_FIX_UNCHANGED_DETAIL)
             }
         } else if rebase_active || crate::parking::is_parked(&tx, work_item_id)? || tx.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND status = 'in_review'
@@ -1015,9 +1023,18 @@ impl WorkDb {
         )? || crate::review_batches::has_live_pre_merge_review_batch_in(&tx, work_item_id)?
             || merge_intent_repair_pending_in(&tx, &intent)?
         {
-            Some("The review-fix merge request remains held while a card hold, unanswered decision, review, or repair is outstanding.")
+            Some(REVIEW_FIX_CARD_HOLD_DETAIL)
         } else { None };
         if let Some(detail) = hold {
+            // Delta-review progress and failure details own their display state.
+            if intent.detail.as_deref().is_some_and(|existing| {
+                existing == DELTA_REVIEW_IN_PROGRESS_DETAIL
+                    || existing.contains("found issues")
+                    || (intent.reason.as_deref() == Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+                        && !is_review_fix_hold(existing))
+            }) {
+                return Ok(false);
+            }
             let changed = tx.execute(
                 "UPDATE merge_intents SET detail = ?2 WHERE id = ?1 AND detail IS NOT ?2",
                 params![intent.id, detail],

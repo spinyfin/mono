@@ -492,14 +492,8 @@ impl WorkDb {
 
     /// Size-gate evidence for a skipped head, absent for verdicts from older engines.
     pub fn review_skip_reason(&self, work_item_id: &str, head: &str) -> Result<Option<String>> {
-        self.connect()?
-            .query_row(
-                "SELECT value FROM metadata WHERE key = ?1",
-                [format!("review_fix_skip:{work_item_id}:{head}")],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(Into::into)
+        let conn = self.connect()?;
+        crate::review_skip_policy::reason_at_head(&conn, work_item_id, head)
     }
 
     fn record_review_skip(
@@ -534,13 +528,6 @@ impl WorkDb {
                 .optional()?
                 .flatten(),
         };
-        if let (Some(head), Some(reason)) = (resolved_head.as_deref(), skip_reason) {
-            tx.execute(
-                "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![format!("review_fix_skip:{cycle_root_id}:{head}"), reason],
-            )?;
-        }
         let exists: bool = tx.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM pr_review_verdicts
@@ -563,6 +550,21 @@ impl WorkDb {
                     revision_warranted: false,
                     gate_outcome,
                 },
+            )?;
+        }
+        if let Some(reason) = skip_reason {
+            let reason: ReviewSkipReason = reason.parse()?;
+            tx.execute(
+                "UPDATE pr_review_verdicts SET skip_reason = ?5
+                 WHERE execution_id = ?1 AND work_item_id = ?2 AND gate_outcome = ?3
+                   AND COALESCE(head_sha, '') = COALESCE(?4, '')",
+                params![
+                    execution_id,
+                    cycle_root_id,
+                    gate_outcome,
+                    resolved_head,
+                    reason.as_str()
+                ],
             )?;
         }
         if matches!(recording, SkipRecording::Settled(_))
