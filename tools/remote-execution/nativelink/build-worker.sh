@@ -2,7 +2,7 @@
 # build-worker.sh -- build the NativeLink binary the workers and hub run.
 #
 # Both roles build from the pinned spinyfin/nativelink fork commit (see
-# ../README.md, "Version and patches"). One tree serves the hub, Linux workers,
+# ../README.md, "Version and fork changes"). One tree serves the hub, Linux workers,
 # and macOS workers; Darwin-only code is cfg-gated on Linux.
 #
 #   build-worker.sh [--role worker|hub] --src <dir> --out <dir> [--prepare-only]

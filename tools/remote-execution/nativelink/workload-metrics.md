@@ -1,6 +1,8 @@
 # NativeLink workload accounting
 
-The hub's `workload-metrics.patch` records scheduler events through the existing
+The hub's workload-metrics instrumentation in the `spinyfin/nativelink` fork
+(see the [fork ledger](https://github.com/spinyfin/nativelink/blob/v1.8.6-spinyfin/SPINYFIN_PATCHES.md),
+formerly `workload-metrics.patch`) records scheduler events through the existing
 NativeLink OTel meter and collector. Prometheus's existing `nativelink` job
 scrapes them on port 8889; the worker-slots exporter on 9108 still provides live
 capacity and occupancy. No additional polling, journal parsing, CAS reads, or

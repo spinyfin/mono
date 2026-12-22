@@ -44,7 +44,7 @@ import pathlib, sys
 patches = list(pathlib.Path(sys.argv[1]).rglob("*.patch"))
 if patches:
     sys.exit("Change the NativeLink fork instead of adding patches: " + str(patches))
-' "${dir}/nativelink/patches" || fail "retired NativeLink patches must remain absent"
+' "${dir}/nativelink" || fail "retired NativeLink patches must remain absent"
 
 # Prints the lines of a JSON5 file that are not comments, without indentation.
 settings() {

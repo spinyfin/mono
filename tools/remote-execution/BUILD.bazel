@@ -305,7 +305,7 @@ sh_test(
         "//tools/remote-execution/grafana:preview-alerts.py",
         "//tools/remote-execution/grafana:provisioning/nativelink.yaml",
     ] + glob(
-        ["nativelink/patches/**/*.patch"],
+        ["nativelink/**/*.patch"],
         allow_empty = True,
     ),
 )
