@@ -1,0 +1,77 @@
+load("@mono_crates_rs//capture-client:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "capture_client",
+    srcs = glob(
+        ["src/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_name = "capture_client",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [
+        "//tools/boss/backoff",
+        "//tools/capture-service/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_binary(
+    name = "capture-client",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    deps = [
+        ":capture_client",
+        "//tools/capture-service/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "capture_client_test",
+    size = "small",
+    crate = ":capture_client",
+    edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "cli_test",
+    size = "small",
+    crate = ":capture-client",
+    edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "router_test",
+    size = "medium",
+    srcs = glob(["tests/*.rs"]),
+    crate_root = "tests/router.rs",
+    edition = "2024",
+    deps = [
+        ":capture_client",
+        "//tools/capture-service:capture_service",
+        "//tools/capture-service:client_test_support",
+        "//tools/capture-service/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

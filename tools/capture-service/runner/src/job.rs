@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use capture_protocol::plan::{Capture, CapturePlan};
+use capture_protocol::plan::CapturePlan;
 use serde::{Deserialize, Serialize};
 
 use crate::command::Commands;
@@ -26,20 +26,7 @@ pub const CAPTURE_MODES: &[&str] = &["app-produced-capture/1"];
 
 /// The capture modes a plan requires from the installed runner.
 pub fn required_modes(plan: &CapturePlan) -> Vec<&'static str> {
-    let mut required = Vec::new();
-    if !plan.fixtures.is_empty() {
-        required.push("fixtures/1");
-    }
-    if plan.states.iter().any(|s| matches!(s.capture, Capture::AppProduced)) {
-        required.push("app-produced-capture/1");
-    }
-    if plan.states.iter().any(|s| matches!(s.capture, Capture::Window { .. })) {
-        required.push("window-capture/1");
-    }
-    if plan.states.iter().any(|s| s.reuse_previous_app) {
-        required.push("app-reuse/1");
-    }
-    required
+    capture_protocol::plan::required_modes(plan)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
