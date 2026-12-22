@@ -13,6 +13,6 @@ boss-engine-test-git = { path = "../test-git" }
 boss-execution-contracts = { path = "../execution-contracts", features = ["test-support"] }
 boss-host-execution = { path = "../host-execution" }
 boss-protocol = { path = "../../protocol" }
-boss-work-db = { path = "../work-db", features = ["test-support"] }
+boss-work-db = { path = "../work-db" }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

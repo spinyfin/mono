@@ -66,7 +66,7 @@ async fn live_origin(title: &str, body: &str) -> Arc<StubBranchVerifier> {
 /// work item's source capture holding the reviewed title/body.
 fn metadata_followup_fixture(workspace_path: &Path, description: String) -> (TempDir, Arc<WorkDb>, String, String) {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let origin = create_test_chore(&db, product.id.clone(), "Extract reporting RPC owners");
     persist_reviewed_capture(&db, &origin.id);
