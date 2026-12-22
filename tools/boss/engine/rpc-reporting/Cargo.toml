@@ -23,6 +23,7 @@ chrono = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 boss-work-db = { path = "../work-db" }
+boss-work-db-test-support = { path = "../work-db-test-support" }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
 

@@ -29,6 +29,17 @@ _TEST_SUPPORT_DEPS = [d for d in _DEPS if d not in [
     "//tools/boss/engine/work-db:work_db_test_support",
 ]
 
+# Standalone rust_test: production WorkDb plus the handler-context sink fixture
+# compiled against that same WorkDb type.
+_PROD_TEST_ALIASES = {
+    "//tools/boss/engine/rpc-handler-context:rpc_handler_context_prod_test_support": "boss_rpc_handler_context",
+}
+
+_PROD_TEST_DEPS = [d for d in _DEPS if d != "//tools/boss/engine/rpc-handler-context"] + [
+    "//tools/boss/engine/rpc-handler-context:rpc_handler_context_prod_test_support",
+    "//tools/boss/engine/work-db-test-support",
+]
+
 _SRCS = glob(
     ["src/**/*.rs"],
     exclude = [
@@ -56,7 +67,7 @@ rust_test(
     size = "small",
     timeout = "moderate",
     srcs = glob(["src/**/*.rs"]),
-    aliases = _TEST_SUPPORT_ALIASES,
+    aliases = _PROD_TEST_ALIASES,
     compile_data = [
         "//tools/boss/engine/usage-report:token_usage_seed_sql",
         "//tools/boss/engine/work-db:experiment_comparison_seed",
@@ -68,13 +79,14 @@ rust_test(
         "BOSS_USAGE_SEED_SQL": "$(execpath //tools/boss/engine/usage-report:token_usage_seed_sql)",
         "BOSS_EXPERIMENT_SCALE_SQL": "$(execpath //tools/boss/engine/work-db:experiment_comparison_seed)",
     },
-    deps = _TEST_SUPPORT_DEPS + all_crate_deps(
+    deps = _PROD_TEST_DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
 )
 
+# Compatibility library for the unmigrated application test graph.
 rust_library(
     name = "rpc_reporting_test_support",
     testonly = True,

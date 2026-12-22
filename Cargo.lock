@@ -2494,6 +2494,7 @@ dependencies = [
  "boss-rpc-handler-context",
  "boss-usage-report",
  "boss-work-db",
+ "boss-work-db-test-support",
  "boss-work-item-history",
  "chrono",
  "rusqlite",
@@ -2533,7 +2534,7 @@ dependencies = [
  "boss-rpc-handler-context",
  "boss-task-scope",
  "boss-work-db",
- "tempfile",
+ "boss-work-db-test-support",
  "tokio",
  "tracing",
 ]

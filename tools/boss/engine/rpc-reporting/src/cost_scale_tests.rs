@@ -11,7 +11,7 @@ async fn experiment_comparison_rpc_at_scale() {
         conn.execute_batch(include_str!(env!("BOSS_USAGE_SEED_SQL"))).unwrap();
         conn.execute_batch(include_str!(env!("BOSS_EXPERIMENT_SCALE_SQL")))
             .unwrap();
-        boss_work_db::test_support::SqliteVmSteps::install(&conn)
+        boss_work_db_test_support::SqliteVmSteps::install(&conn)
     };
     for (label, since) in [("7d", Some(1796700000 - 7 * 86400)), ("all-time", None)] {
         let sink = make_session_sink();
