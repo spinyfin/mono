@@ -15,7 +15,6 @@
 //! which is where the row has to survive the reconcile.
 
 use super::*;
-use crate::app::work_items::{handle_move_work_item_on_board, handle_update_work_item};
 use boss_engine_dispatch::coordinator::DispatchPauseOrigin;
 use boss_engine_runtime::test_support::{create_test_chore_manual, create_test_product_with_repo};
 use boss_protocol::{
@@ -23,16 +22,8 @@ use boss_protocol::{
     FrontendRequest, PauseReason, Task, TaskKind, TaskStatus, WorkItem, WorkItemPatch,
 };
 
-fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id("session-test")
-        .request_id("req-transition-dispatch-gap")
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .build()
+fn dispatch(state: &TestServer, sink: &Arc<SessionSink>) -> Dispatch {
+    state.dispatch_ctx(sink, "session-test", "req-transition-dispatch-gap")
 }
 
 /// A project whose design is done, whose first task is held by a
@@ -40,7 +31,7 @@ fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
 /// to move it. The first task stays the head of the project's ordinal chain
 /// for the whole test, which is what made the second one's execution the
 /// chain's to demote.
-fn seed_project(state: &Arc<ServerState>) -> (Task, Task) {
+fn seed_project(state: &TestServer) -> (Task, Task) {
     let db = &state.work_db;
     let product = create_test_product_with_repo(
         db,
@@ -106,11 +97,11 @@ enum Move {
 
 /// Move `task` to `active` and return the execution its `status_transition`
 /// event reports as dispatched.
-async fn move_to_active(state: &Arc<ServerState>, task: &Task, how: Move) -> String {
+async fn move_to_active(state: &TestServer, task: &Task, how: Move) -> String {
     let sink = make_session_sink();
     match how {
         Move::BoardDrop => {
-            handle_move_work_item_on_board(
+            route(
                 dispatch(state, &sink),
                 FrontendRequest::MoveWorkItemOnBoard {
                     id: task.id.clone(),
@@ -123,7 +114,7 @@ async fn move_to_active(state: &Arc<ServerState>, task: &Task, how: Move) -> Str
             .await
         }
         Move::StatusEdit => {
-            handle_update_work_item(
+            route(
                 dispatch(state, &sink),
                 FrontendRequest::UpdateWorkItem {
                     id: task.id.clone(),
@@ -154,7 +145,7 @@ async fn move_to_active(state: &Arc<ServerState>, task: &Task, how: Move) -> Str
         .to_owned()
 }
 
-fn dispatch_events(state: &ServerState) -> Vec<boss_dispatch_events::DispatchEvent> {
+fn dispatch_events(state: &TestServer) -> Vec<boss_dispatch_events::DispatchEvent> {
     boss_dispatch_reader::read_current(&state.dispatch_event_root)
         .expect("read dispatch events")
         .events
@@ -164,7 +155,7 @@ fn dispatch_events(state: &ServerState) -> Vec<boss_dispatch_events::DispatchEve
 /// when the scheduler picked a queued row up, `run_started` when a launch
 /// started its worker. No sweep runs in these tests, so only the request
 /// under test and the scheduler's own pass can produce either.
-async fn assert_reached_without_a_sweep(state: &ServerState, execution_id: &str, stage: &str) {
+async fn assert_reached_without_a_sweep(state: &TestServer, execution_id: &str, stage: &str) {
     let mut requested = false;
     for _ in 0..100 {
         requested = dispatch_events(state)
@@ -191,7 +182,7 @@ async fn assert_reached_without_a_sweep(state: &ServerState, execution_id: &str,
     );
 }
 
-fn assert_preconditions(state: &ServerState, first: &Task, second: &Task) {
+fn assert_preconditions(state: &TestServer, first: &Task, second: &Task) {
     let db = &state.work_db;
     assert_eq!(
         db.list_executions(Some(&first.id)).expect("list executions")[0].status,

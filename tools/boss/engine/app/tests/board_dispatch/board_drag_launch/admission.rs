@@ -184,7 +184,7 @@ async fn confirmed_board_launch_bypasses_focus_and_interactive_cap() {
                 .any(|b| matches!(b.code.as_str(), "focus_mode" | "interactive_concurrency_cap"))
         );
         let sink = make_session_sink();
-        handle_move_work_item_on_board(
+        route(
             dispatch(&state, &sink),
             FrontendRequest::MoveWorkItemOnBoard {
                 id: seeded.task.id.clone(),
@@ -296,7 +296,7 @@ async fn board_launch_refuses_open_question_moves_without_mutating_state() {
 
     for column in [BoardColumn::Doing, BoardColumn::Backlog] {
         let sink = make_session_sink();
-        handle_move_work_item_on_board(
+        route(
             dispatch(&state, &sink),
             FrontendRequest::MoveWorkItemOnBoard {
                 id: seeded.task.id.clone(),
@@ -594,7 +594,7 @@ async fn confirmed_board_override_emits_audit_events_on_refusal_and_acceptance()
             PauseReason::new("inspection").unwrap(),
         );
         let sink = make_session_sink();
-        handle_move_work_item_on_board(
+        route(
             dispatch(&state, &sink),
             FrontendRequest::MoveWorkItemOnBoard {
                 id: seeded.task.id.clone(),
@@ -650,7 +650,7 @@ async fn confirmed_board_override_emits_audit_events_on_refusal_and_acceptance()
             PauseReason::new("maintenance").unwrap(),
         );
         let sink = make_session_sink();
-        handle_move_work_item_on_board(
+        route(
             dispatch(&state, &sink),
             FrontendRequest::MoveWorkItemOnBoard {
                 id: seeded.task.id.clone(),
@@ -707,7 +707,7 @@ async fn confirmed_board_override_emits_audit_events_on_refusal_and_acceptance()
             PauseReason::new("release window").unwrap(),
         );
         let sink = make_session_sink();
-        handle_move_work_item_on_board(
+        route(
             dispatch(&state, &sink),
             FrontendRequest::MoveWorkItemOnBoard {
                 id: seeded.task.id.clone(),

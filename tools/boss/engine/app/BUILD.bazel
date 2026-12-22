@@ -250,6 +250,49 @@ rust_test(
     ),
 )
 
+_BOARD_DISPATCH_DEPS = [
+    "//tools/boss/engine/app-test-support",
+    "//tools/boss/engine/core:runtime_test_support",
+    "//tools/boss/engine/dispatch:dispatch_test_support",
+    "//tools/boss/engine/event-bus",
+    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/work-db:work_db_test_support",
+    "//tools/boss/protocol",
+    "//tools/boss/engine/completion:completion_test_support",
+    "//tools/boss/engine/dispatch-events",
+    "//tools/boss/engine/dispatch-reader",
+    "//tools/boss/engine/storage-values",
+    "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/observation-contracts:observation_contracts_test_support",
+    "//tools/boss/engine/utils",
+    "//tools/boss/engine/merge-poller:merge_poller_test_support",
+]
+
+rust_test(
+    name = "board_dispatch_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["tests/board_dispatch/**/*.rs"]),
+    aliases = app_fixture_aliases(_BOARD_DISPATCH_DEPS),
+    crate_root = "tests/board_dispatch/main.rs",
+    edition = "2024",
+    env = {
+        "HOME": "/tmp",
+    },
+    experimental_enable_sharding = True,
+    shard_count = 8,
+    visibility = ["//visibility:private"],
+    deps = _BOARD_DISPATCH_DEPS + [
+        "@mono_crates_rs//anyhow",
+        "@mono_crates_rs//async-trait",
+        "@mono_crates_rs//libc",
+        "@mono_crates_rs//rusqlite",
+        "@mono_crates_rs//serde_json",
+        "@mono_crates_rs//tempfile",
+        "@mono_crates_rs//tokio",
+    ],
+)
+
 rust_test(
     name = "app_test",
     size = "small",

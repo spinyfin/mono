@@ -8,8 +8,6 @@
 //! the force gesture a guaranteed no-op in exactly that state.
 
 use super::*;
-use crate::app::handler_helpers::work_item_needs_dispatch;
-use crate::app::work_items::handle_move_work_item_on_board;
 use boss_engine_dispatch::coordinator::DispatchPauseOrigin;
 use boss_engine_runtime::test_support::{
     create_ready_chore_execution, create_spawned_execution, create_test_chore_manual, create_test_product_with_repo,
@@ -18,16 +16,8 @@ use boss_protocol::{
     BoardColumn, BoardDropTarget, ExecutionStatus, FrontendRequest, PauseReason, TaskStatus, WorkItem, WorkItemPatch,
 };
 
-fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id("session-test")
-        .request_id("req-pause-bypass-held-ready")
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .build()
+fn dispatch(state: &TestServer, sink: &Arc<SessionSink>) -> Dispatch {
+    state.dispatch_ctx(sink, "session-test", "req-pause-bypass-held-ready")
 }
 
 async fn sole_response(sink: &SessionSink) -> FrontendEvent {
@@ -40,7 +30,7 @@ async fn sole_response(sink: &SessionSink) -> FrontendEvent {
     response
 }
 
-fn pause_operator(state: &ServerState, since_epoch_s: u64) {
+fn pause_operator(state: &TestServer, since_epoch_s: u64) {
     state.execution_coordinator.pause_dispatch(
         since_epoch_s,
         DispatchPauseOrigin::Operator,
@@ -77,7 +67,7 @@ async fn board_drag_pause_bypass_dispatches_held_ready_execution() {
 
     let sink = make_session_sink();
     let ctx = dispatch(&server_state, &sink);
-    handle_move_work_item_on_board(
+    route(
         ctx,
         FrontendRequest::MoveWorkItemOnBoard {
             id: chore.id.clone(),
@@ -163,7 +153,7 @@ async fn board_drag_without_bypass_is_refused_and_leaves_the_held_ready_executio
 
     let sink = make_session_sink();
     let ctx = dispatch(&server_state, &sink);
-    handle_move_work_item_on_board(
+    route(
         ctx,
         FrontendRequest::MoveWorkItemOnBoard {
             id: chore.id.clone(),
@@ -293,7 +283,7 @@ async fn assert_board_drag_pause_bypass_onto_already_live_execution_reports_no_d
 
     let sink = make_session_sink();
     let ctx = dispatch(&server_state, &sink);
-    handle_move_work_item_on_board(
+    route(
         ctx,
         FrontendRequest::MoveWorkItemOnBoard {
             id: chore.id.clone(),

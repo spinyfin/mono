@@ -5,18 +5,9 @@
 // reason on record.
 
 use super::*;
-use crate::app::engine_meta;
 
-fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id("session-test")
-        .request_id("req-1")
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .build()
+fn dispatch(state: &TestServer, sink: &Arc<SessionSink>) -> Dispatch {
+    state.dispatch_ctx(sink, "session-test", "req-1")
 }
 
 async fn sole_response(sink: &SessionSink) -> FrontendEvent {
@@ -29,10 +20,10 @@ async fn sole_response(sink: &SessionSink) -> FrontendEvent {
     response
 }
 
-async fn set_dispatch_paused(state: &Arc<ServerState>, paused: bool, reason: Option<&str>) -> FrontendEvent {
+async fn set_dispatch_paused(state: &TestServer, paused: bool, reason: Option<&str>) -> FrontendEvent {
     let sink = make_session_sink();
     let ctx = dispatch(state, &sink);
-    engine_meta::handle_set_dispatch_paused(
+    route(
         ctx,
         FrontendRequest::SetDispatchPaused {
             paused,
@@ -78,16 +69,15 @@ async fn pause_with_whitespace_only_reason_is_rejected_and_dispatch_stays_unpaus
 
 // ── pause scope: what the pause holds, chosen by the operator ─────────────
 
-use crate::app::handler_helpers::{
-    METADATA_KEY_DISPATCH_PAUSE_ORIGIN, METADATA_KEY_DISPATCH_PAUSE_SCOPE, METADATA_KEY_DISPATCH_PAUSED,
-    restore_persisted_dispatch_pause,
-};
 use boss_engine_dispatch::coordinator::DispatchPauseOrigin;
+use boss_execution_contracts::{
+    METADATA_KEY_DISPATCH_PAUSE_ORIGIN, METADATA_KEY_DISPATCH_PAUSE_SCOPE, METADATA_KEY_DISPATCH_PAUSED,
+};
 use boss_protocol::DispatchPauseScope;
 
-async fn pause_with_scope(state: &Arc<ServerState>, scope: Option<DispatchPauseScope>) -> FrontendEvent {
+async fn pause_with_scope(state: &TestServer, scope: Option<DispatchPauseScope>) -> FrontendEvent {
     let sink = make_session_sink();
-    engine_meta::handle_set_dispatch_paused(
+    route(
         dispatch(state, &sink),
         FrontendRequest::SetDispatchPaused {
             paused: true,
@@ -188,7 +178,7 @@ async fn resume_reports_no_scope_and_clears_persisted_scope() {
     pause_with_scope(&server_state, Some(DispatchPauseScope::AllSpawns)).await;
 
     let sink = make_session_sink();
-    engine_meta::handle_set_dispatch_paused(
+    route(
         dispatch(&server_state, &sink),
         FrontendRequest::SetDispatchPaused {
             paused: false,
@@ -244,9 +234,7 @@ async fn scope_survives_an_engine_restart_via_persisted_metadata() {
                 .build(),
             None,
         ));
-        let server_state =
-            ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default())
-                .unwrap();
+        let server_state = TestServer::from_config(cfg).unwrap();
 
         let restored = server_state.execution_coordinator.dispatch_pause().expect("restored");
         assert_eq!(restored.scope, scope);
@@ -313,7 +301,7 @@ async fn pause_persisted_without_a_scope_restores_as_its_origins_default() {
 async fn health_banner_states_the_pause_scope() {
     let (server_state, _dir) = test_server_state();
     let coordinator = &server_state.execution_coordinator;
-    let banner = |state: &Arc<ServerState>| {
+    let banner = |state: &TestServer| {
         let report = build_engine_health_report(state);
         let issue = report
             .issues
@@ -378,7 +366,7 @@ async fn weaker_pause_requests_preserve_existing_full_holds() {
 
 // ── review-pool reservations released by the handlers ─────────────────────
 
-fn never_started_pre_merge_batch(state: &ServerState, project_id: &str, product_id: &str, name: &str) -> String {
+fn never_started_pre_merge_batch(state: &TestServer, project_id: &str, product_id: &str, name: &str) -> String {
     use boss_protocol::{ReviewBatchPhase, ReviewClassification, ReviewLanguageBucket, ReviewProfile};
     let task = state
         .work_db
@@ -420,7 +408,7 @@ fn never_started_pre_merge_batch(state: &ServerState, project_id: &str, product_
     }
 }
 
-fn test_project(state: &ServerState, product_id: &str, name: &str) -> boss_protocol::Project {
+fn test_project(state: &TestServer, product_id: &str, name: &str) -> boss_protocol::Project {
     state
         .work_db
         .create_project(boss_protocol::CreateProjectInput {
@@ -435,7 +423,7 @@ fn test_project(state: &ServerState, product_id: &str, name: &str) -> boss_proto
         .unwrap()
 }
 
-fn started_pre_merge_batch(state: &ServerState, project_id: &str, product_id: &str) -> String {
+fn started_pre_merge_batch(state: &TestServer, project_id: &str, product_id: &str) -> String {
     let id = never_started_pre_merge_batch(state, project_id, product_id, "Started review");
     let members = state.work_db.review_batch_members(&id).unwrap();
     state
@@ -458,7 +446,7 @@ async fn update_dispatch_focus_releases_never_started_out_of_scope_reservations(
     let started_batch = started_pre_merge_batch(&state, &drop.id, &product.id);
 
     let sink = make_session_sink();
-    crate::app::dispatch_focus::handle_update_dispatch_focus(
+    route(
         dispatch(&state, &sink),
         FrontendRequest::UpdateDispatchFocus {
             action: boss_protocol::DispatchFocusAction::Set,
@@ -595,11 +583,9 @@ async fn restored_focus_and_pause_readmit_after_reconnect_and_gate_change() {
                 .build(),
             None,
         ));
-        let restarted =
-            ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default())
-                .unwrap();
+        let restarted = TestServer::from_config(cfg).unwrap();
         // Startup restores focus; repeating restore must remain idempotent.
-        crate::app::dispatch_focus::restore_persisted_dispatch_focus(&restarted);
+        restarted.restore_dispatch_focus();
         assert!(restarted.work_db.review_batch(&batch_id).unwrap().is_none());
         assert!(restarted.work_db.list_dead_pr_review_candidates().unwrap().is_empty());
         let held = boss_engine_merge_poller::test_support::sweep_deferred_review_admission(
@@ -612,26 +598,18 @@ async fn restored_focus_and_pause_readmit_after_reconnect_and_gate_change() {
 
         // Disconnect the first frontend, then read through a new session.
         let first = make_session_sink();
-        crate::app::dispatch_focus::handle_get_dispatch_focus(
-            dispatch(&restarted, &first),
-            FrontendRequest::GetDispatchFocus,
-        )
-        .await;
+        route(dispatch(&restarted, &first), FrontendRequest::GetDispatchFocus).await;
         let before_reconnect = sole_response(&first).await;
         assert!(matches!(before_reconnect, FrontendEvent::DispatchFocusResult { focus } if focus.active == !pause));
         let reconnected = make_session_sink();
-        crate::app::dispatch_focus::handle_get_dispatch_focus(
-            dispatch(&restarted, &reconnected),
-            FrontendRequest::GetDispatchFocus,
-        )
-        .await;
+        route(dispatch(&restarted, &reconnected), FrontendRequest::GetDispatchFocus).await;
         let response = sole_response(&reconnected).await;
         assert!(matches!(response, FrontendEvent::DispatchFocusResult { focus } if focus.active == !pause));
         if pause {
             set_dispatch_paused(&restarted, false, None).await;
         } else {
             let sink = make_session_sink();
-            crate::app::dispatch_focus::handle_update_dispatch_focus(
+            route(
                 dispatch(&restarted, &sink),
                 FrontendRequest::UpdateDispatchFocus {
                     action: boss_protocol::DispatchFocusAction::Add,

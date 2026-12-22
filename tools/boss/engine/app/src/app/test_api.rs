@@ -24,13 +24,14 @@ use boss_work_db::WorkDb;
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 
+mod board_dispatch;
+pub use board_dispatch::*;
 pub mod proposal_fixtures;
 pub mod proposal_prelude;
 pub mod proposal_probes;
 pub mod proposal_server;
 pub(in crate::app) mod socket_peer;
 pub mod tmux_stub;
-
 use super::{BrokerExecutionPublisher, Credentials, ServerState};
 
 pub use super::{AppChannelHealth, AppChannelHealthSnapshot, Dispatch, SendToAppError, ServerStateOverrides};
@@ -59,6 +60,9 @@ pub struct TestServer {
     pub completion_handler: Arc<WorkerCompletionHandler>,
     pub live_worker_states: Arc<LiveWorkerStateRegistry>,
     pub app_channel_health: Arc<AppChannelHealth>,
+    pub dispatch_events: Arc<dyn boss_dispatch_events::DispatchEventSink>,
+    pub dispatch_event_root: std::path::PathBuf,
+    pub spawn_health: Arc<boss_engine_runtime::spawn_health::SpawnHealthTracker>,
     pub worker_registry: boss_engine_runtime::worker_registry::WorkerRegistry,
     pub feature_flags: Arc<boss_feature_flags::FeatureFlagsStore>,
     pub settings: Arc<boss_engine_runtime::settings::SettingsStore>,
@@ -136,6 +140,9 @@ fn wrap(state: Arc<ServerState>) -> TestServer {
         completion_handler: state.completion_handler.clone(),
         live_worker_states: state.live_worker_states.clone(),
         app_channel_health: state.app_channel_health.clone(),
+        dispatch_events: state.dispatch_events.clone(),
+        dispatch_event_root: state.dispatch_event_root.clone(),
+        spawn_health: state.spawn_health.clone(),
         worker_registry: state.worker_registry.clone(),
         feature_flags: state.feature_flags.clone(),
         settings: state.settings.clone(),

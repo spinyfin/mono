@@ -3,7 +3,6 @@
 //! row is refused with a `WorkItemRefused` naming the prerequisite.
 
 use super::*;
-use crate::app::work_items::handle_move_work_item_on_board;
 use boss_engine_runtime::test_support::{
     create_spawned_execution, create_test_chore_manual, create_test_product_with_repo,
 };
@@ -13,16 +12,8 @@ use boss_protocol::{
 };
 use boss_work_db::{PrOpenState, StaticPrStateChecker};
 
-fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>, request_id: &str) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id("session-test")
-        .request_id(request_id)
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .build()
+fn dispatch(state: &TestServer, sink: &Arc<SessionSink>, request_id: &str) -> Dispatch {
+    state.dispatch_ctx(sink, "session-test", request_id)
 }
 
 async fn sole_response(sink: &SessionSink) -> FrontendEvent {
@@ -47,14 +38,14 @@ fn drop_on_doing(id: &str) -> FrontendRequest {
     }
 }
 
-fn task_row(state: &ServerState, id: &str) -> Task {
+fn task_row(state: &TestServer, id: &str) -> Task {
     match state.work_db.get_work_item(id).expect("get work item") {
         WorkItem::Task(t) | WorkItem::Chore(t) => t,
         other => panic!("expected a task row for {id}, got {other:?}"),
     }
 }
 
-fn set_status(state: &ServerState, id: &str, status: &str) {
+fn set_status(state: &TestServer, id: &str, status: &str) {
     state
         .work_db
         .update_work_item(
@@ -67,7 +58,7 @@ fn set_status(state: &ServerState, id: &str, status: &str) {
         .unwrap_or_else(|err| panic!("set {id} to {status}: {err:#}"));
 }
 
-fn create_manual_revision(state: &ServerState, parent_id: &str, description: &str) -> Task {
+fn create_manual_revision(state: &TestServer, parent_id: &str, description: &str) -> Task {
     state
         .work_db
         .create_revision(
@@ -89,7 +80,7 @@ fn create_manual_revision(state: &ServerState, parent_id: &str, description: &st
 /// - `ci_fix`: the next revision, auto-gated on `review_findings` at
 ///   creation, whose worker then failed — `blocked / worker_failed`,
 ///   `autostart = false`, with the chain-tail `blocks` edge still in place.
-fn seed_ci_fix_behind_in_review_revision(state: &Arc<ServerState>) -> (Task, Task, Task) {
+fn seed_ci_fix_behind_in_review_revision(state: &TestServer) -> (Task, Task, Task) {
     let product = create_test_product_with_repo(
         &state.work_db,
         "BoardDragGatedRevision",
@@ -170,7 +161,7 @@ async fn blocked_worker_failed_revision_dropped_on_doing_dispatches() {
 
     let sink = make_session_sink();
     let ctx = dispatch(&server_state, &sink, "req-drop-ci-fix");
-    handle_move_work_item_on_board(ctx, drop_on_doing(&ci_fix.id)).await;
+    route(ctx, drop_on_doing(&ci_fix.id)).await;
 
     match sole_response(&sink).await {
         FrontendEvent::WorkItemUpdated { item } => {
@@ -253,7 +244,7 @@ async fn gated_revision_dropped_on_doing_is_refused_with_the_gate_named() {
 
     let sink = make_session_sink();
     let ctx = dispatch(&server_state, &sink, "req-drop-gated-revision");
-    handle_move_work_item_on_board(ctx, drop_on_doing(&second.id)).await;
+    route(ctx, drop_on_doing(&second.id)).await;
 
     match sole_response(&sink).await {
         FrontendEvent::WorkItemRefused { code, message, .. } => {
@@ -327,7 +318,7 @@ async fn chore_gated_on_in_review_prerequisite_dropped_on_doing_is_refused() {
 
     let sink = make_session_sink();
     let ctx = dispatch(&server_state, &sink, "req-drop-gated-chore");
-    handle_move_work_item_on_board(ctx, drop_on_doing(&dependent.id)).await;
+    route(ctx, drop_on_doing(&dependent.id)).await;
 
     match sole_response(&sink).await {
         FrontendEvent::WorkItemRefused { code, message, .. } => {
@@ -390,7 +381,7 @@ async fn blocked_chore_and_project_task_with_satisfied_prerequisite_dispatch() {
         .unwrap();
         assert!(db.gating_prereqs_for(&task.id).unwrap().is_empty());
         let sink = make_session_sink();
-        handle_move_work_item_on_board(dispatch(&state, &sink, "blocked-drop"), drop_on_doing(&task.id)).await;
+        route(dispatch(&state, &sink, "blocked-drop"), drop_on_doing(&task.id)).await;
         assert!(matches!(
             sole_response(&sink).await,
             FrontendEvent::WorkItemUpdated { .. }
@@ -410,7 +401,7 @@ async fn folded_revision_drop_is_refused_and_preserves_status() {
     let (state, _dir) = test_server_state_with_fakes();
     let (_, revision, _) = seed_ci_fix_behind_in_review_revision(&state);
     let sink = make_session_sink();
-    handle_move_work_item_on_board(dispatch(&state, &sink, "folded-drop"), drop_on_doing(&revision.id)).await;
+    route(dispatch(&state, &sink, "folded-drop"), drop_on_doing(&revision.id)).await;
     match sole_response(&sink).await {
         FrontendEvent::WorkItemRefused {
             id,
@@ -453,7 +444,7 @@ async fn held_active_revision_reorder_preserves_review_hold() {
     let before = task_row(&state, &revision.id);
     let executions = state.work_db.list_executions(Some(&revision.id)).unwrap();
     let sink = make_session_sink();
-    handle_move_work_item_on_board(dispatch(&state, &sink, "held-reorder"), drop_on_doing(&revision.id)).await;
+    route(dispatch(&state, &sink, "held-reorder"), drop_on_doing(&revision.id)).await;
     assert!(matches!(
         sole_response(&sink).await,
         FrontendEvent::WorkItemUpdated { .. }
@@ -482,7 +473,7 @@ async fn folded_ci_failure_revision_drop_is_refused_and_preserves_block() {
         )
         .unwrap();
     let sink = make_session_sink();
-    handle_move_work_item_on_board(
+    route(
         dispatch(&state, &sink, "folded-blocked-drop"),
         drop_on_doing(&revision.id),
     )

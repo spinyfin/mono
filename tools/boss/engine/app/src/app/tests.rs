@@ -4,7 +4,6 @@ mod blocking_dialog;
 mod credentials;
 mod frontend_metrics;
 mod guardrail_events;
-mod work_tree_delta;
 pub(super) use super::test_api::{engine_request_envelope, make_session_sink, response_envelope, topic_envelope};
 
 /// Build a `ServerState` backed by a throwaway on-disk DB. The returned
@@ -127,18 +126,11 @@ pub(super) fn test_server_state_with_fakes_branch_verifier_and_pr_state(
 /// until the first SessionStart/Stop; tests that only exercise the
 /// pane-write path skip that lifecycle and park the worker at Idle.
 pub(super) fn register_idle_worker(server_state: &ServerState, run_id: &str, slot_id: u8) {
-    use boss_protocol::WorkerActivity;
-    server_state.worker_registry.register_run_slot(run_id, slot_id);
-    server_state
-        .live_worker_states
-        .register_spawn(slot_id, run_id.to_owned(), "claude-opus-4-7", 0, None);
-    server_state
-        .live_worker_states
-        .set_activity_for_test(slot_id, WorkerActivity::Idle);
-    assert_eq!(
-        server_state.live_worker_states.get(slot_id).unwrap().activity,
-        WorkerActivity::Idle,
-        "register_idle_worker precondition: slot must be Idle",
+    super::test_api::register_idle_worker_handles(
+        &server_state.worker_registry,
+        &server_state.live_worker_states,
+        run_id,
+        slot_id,
     );
 }
 
@@ -297,9 +289,6 @@ mod approval_prompt;
 mod attachments;
 mod automation_payloads;
 mod awaiting_input_status;
-mod board_drag_gated_revision;
-mod board_drag_launch;
-mod board_drag_refusal;
 mod context;
 mod coordinator_chat;
 mod coordinator_chat_stream;
@@ -309,8 +298,6 @@ mod coordinator_history;
 mod coordinator_reset;
 mod coordinator_thread_followup;
 mod coordinator_threads;
-mod dispatch_focus;
-mod dispatch_pause;
 mod driver_start_signal;
 mod driver_traffic_levels;
 mod driver_traffic_split;
@@ -472,15 +459,12 @@ mod interleaved_frames;
 mod metadata_persistence;
 mod open_document;
 mod parked_delivery;
-mod pause_broadcast;
-mod pause_bypass_held_ready;
 mod pause_bypass_recheck;
 mod pr_status;
 mod probe_delivery;
 mod probe_delivery_deadline;
 mod probe_interrupt;
 mod probe_nudge_displacement;
-mod project_archive_cascade;
 mod proposals;
 mod resumed_turn_activity;
 mod reveal_deadline;
@@ -502,7 +486,6 @@ mod tmux_stub;
 mod tmux_teardown;
 mod tmux_worker_statuses;
 mod transient_recovery_slot_release;
-mod transition_dispatch_gap;
 mod trust_authorization;
 mod unpark_reconcile;
 mod viewer_reconcile;
