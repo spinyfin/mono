@@ -167,6 +167,62 @@ final class CoordinatorChatWithdrawalTests: XCTestCase {
         XCTAssertEqual(accepted?.cancellationAllowed, true)
     }
 
+    func testOlderFetchPreservesNewSendAcknowledgementAndRetryableCancellation() {
+        let model = model()
+        var fetches = 0
+        model.fetch = { _ in fetches += 1; return "fetch-\(fetches)" }
+        model.appSessionRegistered()
+        model.sendMessage = { _, _, _ in "send" }
+        model.makeClientMessageId = { "new-message" }
+        XCTAssertTrue(model.send(text: "One more message"))
+        model.apply(.sent(clientMessageId: "new-message"), requestId: "send")
+        model.withdrawMessage = { _, _ in "withdraw" }
+        model.cancelQueuedMessage(clientMessageId: "new-message")
+        XCTAssertTrue(model.handleRequestError("Answer was lost", requestId: "withdraw"))
+        model.apply(.fetch(CoordinatorChatFetchOutcome(
+            generation: "generation", items: [], lastSeq: 100, state: model.connectionState, inProgress: nil,
+            messageQueue: CoordinatorChatMessageQueue(
+                withdrawalEnabled: true, queuedClientMessageIds: ["first", "middle", "last"], withdrawnClientMessageIds: []
+            )
+        )), requestId: "fetch-1")
+        let accepted = model.outgoing.first { $0.id == "new-message" }
+        XCTAssertEqual(accepted?.status, .queued)
+        XCTAssertEqual(accepted?.cancellationAllowed, true)
+        XCTAssertEqual(accepted?.withdrawal, .failed("Answer was lost"))
+        // A subsequent snapshot is authoritative once this acknowledgement predates the request.
+        XCTAssertEqual(fetches, 2)
+        model.apply(.fetch(CoordinatorChatFetchOutcome(
+            generation: "generation", items: [], lastSeq: 101, state: model.connectionState, inProgress: nil,
+            messageQueue: CoordinatorChatMessageQueue(
+                withdrawalEnabled: true, queuedClientMessageIds: ["first", "middle", "last"], withdrawnClientMessageIds: []
+            )
+        )), requestId: "fetch-2")
+        XCTAssertEqual(model.outgoing.first { $0.id == "new-message" }?.cancellationAllowed, false)
+        XCTAssertEqual(model.outgoing.first { $0.id == "new-message" }?.withdrawal, .deliveryStarted)
+    }
+
+    func testDisabledWithdrawalAfterReconnectRestoresQueuedFooter() {
+        let model = model()
+        var calls = 0
+        model.withdrawMessage = { _, _ in calls += 1; return "withdraw" }
+        model.cancelQueuedMessage(clientMessageId: "middle")
+        model.connectionLost()
+        XCTAssertEqual(model.outgoing[1].withdrawal, .failed("Checking cancellation after reconnecting…"))
+        model.fetch = { _ in "fetch" }
+        model.appSessionRegistered()
+        model.apply(.fetch(CoordinatorChatFetchOutcome(
+            generation: "generation", items: [], lastSeq: 100, state: model.connectionState, inProgress: nil,
+            messageQueue: CoordinatorChatMessageQueue(
+                withdrawalEnabled: false, queuedClientMessageIds: ["first", "middle", "last"], withdrawnClientMessageIds: []
+            )
+        )), requestId: "fetch")
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(model.outgoing.map(\.id), ["first", "middle", "last"])
+        XCTAssertEqual(model.outgoing[1].status, .queued)
+        XCTAssertNil(model.outgoing[1].withdrawal)
+        XCTAssertTrue(model.outgoing.allSatisfy { !$0.cancellationAllowed })
+    }
+
     func testSnapshotConfirmsLostCancellationAndDisablesNewCancellations() {
         let model = model()
         model.withdrawMessage = { _, _ in "withdraw" }

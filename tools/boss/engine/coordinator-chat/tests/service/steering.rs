@@ -428,3 +428,83 @@ async fn activity_and_replacement_account_for_pending_steering() {
     );
     service.shutdown().await;
 }
+
+#[tokio::test]
+async fn withdrawal_cannot_cancel_steering_while_injection_is_unacknowledged() {
+    let release = rpc(json!({"jsonrpc":"2.0", "id":100, "method":"test/release", "params":{}}));
+    let mut script = setup();
+    script.extend([
+        expects(prompt_request(3, "work")),
+        says(turn_started("copy-turn")),
+        says(tool_call("work", "waiting")),
+        expects(steer(4, "question")),
+        expects(release.clone()),
+        says(receipt(4, true)),
+        says(prompt_response(3, "end_turn")),
+        expects(prompt_request(999, "never sent")),
+    ]);
+    let harness = Harness::start(&script, &[]).await;
+    harness.establish_session().await;
+    let service = harness.start_service().await;
+    wait_live(&service).await;
+    send(&service, "work", "work").await;
+    wait_fetch(&service, "running work", |f| f.items.len() >= 2).await;
+    send(&service, "question", "question").await;
+    // Observe the actual host write, with its receipt held by the scripted peer.
+    tokio::time::timeout(STEP_TIMEOUT, async {
+        loop {
+            let records = boss_agent_host::journal::read_records(std::io::BufReader::new(
+                std::fs::File::open(harness.generation.wire_path()).unwrap(),
+            ))
+            .unwrap();
+            if records
+                .iter()
+                .any(|r| r.dir == Direction::ToAgent && r.line == steer(4, "question"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        service
+            .withdraw_message(service.generation_id().to_owned(), "question".into())
+            .await
+            .unwrap(),
+        boss_protocol::CoordinatorChatWithdrawalStatus::AlreadyDispatched
+    );
+    let pending = service.fetch(0).await.unwrap();
+    let queue = pending.message_queue.unwrap();
+    assert!(!queue.queued_client_message_ids.iter().any(|id| id == "question"));
+    assert!(queue.withdrawn_client_message_ids.is_empty());
+    assert_eq!(
+        texts(&service.fetch(0).await.unwrap(), CoordinatorChatMessageRole::Operator),
+        ["work"]
+    );
+    let mut raw = RawClient::connect(&harness.socket, 1).await;
+    raw.send(&release).await;
+    drop(raw);
+    let complete = wait_fetch(&service, "injected question", |f| turns_ended(f) == 1).await;
+    assert_eq!(
+        texts(&complete, CoordinatorChatMessageRole::Operator),
+        ["work", "question"]
+    );
+    service.shutdown().await;
+    // Full intent replay must preserve delivery without an OperatorCancelled tombstone.
+    std::fs::remove_file(harness.generation.snapshot_path()).unwrap();
+    let service = harness.start_service().await;
+    wait_live(&service).await;
+    let replayed = service.fetch(0).await.unwrap();
+    assert_eq!(replayed.items, complete.items);
+    assert!(replayed.message_queue.unwrap().withdrawn_client_message_ids.is_empty());
+    assert_eq!(
+        service
+            .withdraw_message(service.generation_id().to_owned(), "question".into())
+            .await
+            .unwrap(),
+        boss_protocol::CoordinatorChatWithdrawalStatus::AlreadyDispatched
+    );
+    service.shutdown().await;
+}

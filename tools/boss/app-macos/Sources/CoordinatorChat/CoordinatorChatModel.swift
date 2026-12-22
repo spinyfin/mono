@@ -572,6 +572,7 @@ final class CoordinatorChatModel: ObservableObject {
     /// Set when a state push is applied while a fetch is in flight, so the
     /// older fetch snapshot does not overwrite the newer pushed state.
     private var statePushedSinceFetchRequest = false
+    private var sendsAcceptedSinceFetchRequest: Set<String> = []
 
     /// Authoritative unthrottled streaming buffer used for exact UTF-8 byte
     /// offset checks even while `streamingDisplay` waits for the next publish tick.
@@ -1567,6 +1568,7 @@ final class CoordinatorChatModel: ObservableObject {
         case let .sent(clientMessageId):
             sendLedger.markAccepted(clientMessageId: clientMessageId)
             messageWithdrawals.markAccepted(clientMessageId: clientMessageId)
+            if pendingFetchRequestId != nil { sendsAcceptedSinceFetchRequest.insert(clientMessageId) }
             publishOutgoing()
             return
         case let .attachmentsRejected(clientMessageId, rejections):
@@ -1807,6 +1809,7 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     private func supersedePendingFetch() {
+        sendsAcceptedSinceFetchRequest.removeAll()
         if let pending = pendingFetchRequestId {
             supersededFetchRequestIds.insert(pending)
             pendingFetchRequestId = nil
@@ -2138,6 +2141,7 @@ final class CoordinatorChatModel: ObservableObject {
             return
         }
         pendingFetchAfterSeq = afterSeq
+        sendsAcceptedSinceFetchRequest.removeAll()
         statePushedSinceFetchRequest = false
         if afterSeq == 0 && items.isEmpty {
             isLoadingBacklog = true
@@ -2371,6 +2375,8 @@ final class CoordinatorChatModel: ObservableObject {
         // snapshot's; keep it.
         let keepPushedState = statePushedSinceFetchRequest && !generationChanged
         statePushedSinceFetchRequest = false
+        let newerAcceptedIds = generationChanged ? [] : sendsAcceptedSinceFetchRequest
+        sendsAcceptedSinceFetchRequest.removeAll()
         if !keepPushedState {
             connectionState = snapshot.state
             failureReason = snapshot.state.phase.failedReason
@@ -2400,7 +2406,7 @@ final class CoordinatorChatModel: ObservableObject {
         reconcileDeliveredSends()
         reconcilePermissionAnswers()
         if let queue = snapshot.messageQueue {
-            messageWithdrawals.applyQueue(queue, generation: snapshot.generation)
+            messageWithdrawals.applyQueue(queue, generation: snapshot.generation, preservingAccepted: newerAcceptedIds)
             for id in queue.withdrawnClientMessageIds {
                 if let message = sendLedger.message(clientMessageId: id),
                    message.generation == nil || message.generation == snapshot.generation,

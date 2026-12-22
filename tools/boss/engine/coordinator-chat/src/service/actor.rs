@@ -970,6 +970,7 @@ impl Actor {
                     .queued()
                     .iter()
                     .filter(|prompt| prompt.origin == PromptOrigin::Operator)
+                    .filter(|prompt| !self.convo.reducer.queue().has_steering_attempt_for(prompt.intent_id))
                     .filter_map(|prompt| prompt.client_message_id.clone())
                     .collect(),
                 withdrawn_client_message_ids: {

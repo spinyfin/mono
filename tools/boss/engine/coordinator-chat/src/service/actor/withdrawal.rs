@@ -36,6 +36,11 @@ impl Actor {
                 CoordinatorChatWithdrawalStatus::NotFound
             });
         };
+        // Steering keeps its prompt in queued() until the host acknowledges it.
+        // Once reserved, injection may already have happened.
+        if self.convo.reducer.queue().has_steering_attempt_for(intent_id) {
+            return Ok(CoordinatorChatWithdrawalStatus::AlreadyDispatched);
+        }
         let record = self
             .convo
             .intent

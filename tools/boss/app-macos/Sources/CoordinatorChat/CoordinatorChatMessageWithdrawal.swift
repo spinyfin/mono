@@ -60,12 +60,17 @@ struct CoordinatorChatMessageWithdrawals {
         }
     }
 
-    mutating func applyQueue(_ queue: CoordinatorChatMessageQueue, generation: String) {
+    mutating func applyQueue(
+        _ queue: CoordinatorChatMessageQueue, generation: String, preservingAccepted: Set<String> = []
+    ) {
         enabled = queue.withdrawalEnabled
-        let queued = Set(queue.queuedClientMessageIds)
+        // A send accepted after the fetch began is newer than its queue snapshot.
+        let queued = Set(queue.queuedClientMessageIds).union(preservingAccepted)
         knownQueued = queued
         for (id, entry) in entries where entry.generation == generation && entry.requestId == nil {
-            if queued.contains(id), entry.state == .deliveryStarted {
+            if queued.contains(id), !enabled {
+                entries[id] = nil
+            } else if queued.contains(id), entry.state == .deliveryStarted {
                 entries[id]?.state = .failed("The message is still queued. Retry cancellation.")
             } else if !queued.contains(id) {
                 entries[id]?.state = .deliveryStarted

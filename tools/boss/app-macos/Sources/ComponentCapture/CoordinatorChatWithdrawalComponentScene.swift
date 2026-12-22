@@ -8,7 +8,7 @@ enum CoordinatorChatWithdrawalComponentScene {
         name: "coordinator-chat-withdrawal",
         summary: "Withdraw one waiting message without changing the active turn or draft",
         defaultSize: CGSize(width: 380, height: 850),
-        states: ["single", "multiple", "pending", "failure", "after-cancellation", "delivered", "delivery-started"]
+        states: ["single", "multiple", "pending", "failure", "after-cancellation", "delivered", "delivery-started", "stale-fetch", "reconnect-disabled"]
     ) { context in
         let model = CoordinatorChatModel()
         func message(_ id: String, _ seq: UInt64, _ role: CoordinatorChatMessageRole, _ text: String) -> CoordinatorChatItem {
@@ -53,6 +53,28 @@ enum CoordinatorChatWithdrawalComponentScene {
                 generation: "fixture-gen-1", clientMessageId: "middle",
                 status: context.state == "after-cancellation" ? .withdrawn : .alreadyDispatched
             ), requestId: "withdrawal-fixture")
+        }
+        if context.state == "stale-fetch" || context.state == "reconnect-disabled" {
+            model.fetch = { _ in "fetch-fixture" }
+            if context.state == "reconnect-disabled" {
+                model.cancelQueuedMessage(clientMessageId: "middle")
+                model.connectionLost()
+            }
+            model.appSessionRegistered()
+            if context.state == "stale-fetch" {
+                model.sendMessage = { _, _, _ in "send-fixture" }
+                model.makeClientMessageId = { "new-message" }
+                _ = model.send(text: "Also verify the destination.")
+                model.apply(.sent(clientMessageId: "new-message"), requestId: "send-fixture")
+            }
+            model.apply(.fetch(CoordinatorChatFetchOutcome(
+                generation: "fixture-gen-1", items: items, lastSeq: 3,
+                state: model.connectionState, inProgress: nil,
+                messageQueue: CoordinatorChatMessageQueue(
+                    withdrawalEnabled: context.state != "reconnect-disabled",
+                    queuedClientMessageIds: outgoing.map(\.id), withdrawnClientMessageIds: []
+                )
+            )), requestId: "fetch-fixture")
         }
         return AnyView(HostedCoordinatorChatPanel(model: model))
     }
