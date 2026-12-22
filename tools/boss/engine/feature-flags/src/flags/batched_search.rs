@@ -8,20 +8,26 @@ mod tests {
     #[test]
     fn batched_search_is_retired_and_does_not_hold_worker_prompt() {
         assert_eq!(ExperimentLane::WorkerPrompt.as_str(), "worker_prompt");
-        let holders: Vec<&str> = EXPERIMENT_REGISTRY
+        for spec in EXPERIMENT_REGISTRY
             .iter()
             .filter(|spec| spec.lane == Some(ExperimentLane::WorkerPrompt))
-            .map(|spec| spec.key)
-            .collect();
-        assert_eq!(
-            holders,
-            [
-                BLOCKING_WAITS_EXPERIMENT,
-                CI_FIX_DETAILED_BRIEF_EXPERIMENT,
-                crate::flags::ci_as_checkleft::KEY,
-                crate::flags::CONTAINING_PROJECT_SLIM_EXPERIMENT
-            ]
-        );
+        {
+            // Stale enabled settings for the retired experiment must not hold
+            // the lane when a registered experiment is enabled on its own.
+            let enabled = |name: &str| {
+                name == TOKEN_EXPERIMENTS_FLAG
+                    || name == spec.key
+                    || name == ab_split_flag_name(spec.key)
+                    || name == BATCHED_SEARCH_EXPERIMENT
+                    || name == ab_split_flag_name(BATCHED_SEARCH_EXPERIMENT)
+                    || spec.requires.contains(&name)
+            };
+            assert!(
+                experiment_state(&EXPERIMENT_REGISTRY, spec.key, &enabled).is_running(),
+                "retired settings must not block {}",
+                spec.key
+            );
+        }
         assert!(
             !EXPERIMENT_REGISTRY
                 .iter()
