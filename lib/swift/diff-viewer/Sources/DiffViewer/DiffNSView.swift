@@ -181,7 +181,9 @@ public final class DiffNSView: NSView {
         applyTheme()
 
         let fontSize = theme.fontSize
-        Task.detached(priority: .userInitiated) { LineText.warmUp(fontSize: fontSize) }
+        if !LineText.warmedFontSizes.contains(fontSize) {
+            Task { @MainActor in LineText.warmUp(fontSize: fontSize) }
+        }
     }
 
     @available(*, unavailable)
