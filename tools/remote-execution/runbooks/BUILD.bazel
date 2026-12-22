@@ -18,3 +18,17 @@ py_test(
     main = "serve_test.py",
     deps = [":serve"],
 )
+
+py_test(
+    name = "azure_spot_walkthrough_test",
+    size = "small",
+    srcs = ["azure_spot_walkthrough_test.py"],
+    data = [
+        "ci-worker-order-audit.md",
+        "ci-worker-runbook.md",
+        "//tools/remote-execution:release_files",
+    ],
+    imports = ["."],
+    main = "azure_spot_walkthrough_test.py",
+    deps = [":serve"],
+)
