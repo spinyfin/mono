@@ -230,7 +230,7 @@ async fn focus_survives_an_engine_restart() {
             .build(),
         None,
     ));
-    let restarted = TestServer::from_config(cfg).unwrap();
+    let restarted = TestServer::try_from_config(cfg).unwrap();
 
     assert_eq!(restarted.execution_coordinator.dispatch_focus(), before);
     let shown = show(&restarted).await;
@@ -275,7 +275,7 @@ async fn restart_with_focus_seeds_queue_order_without_out_of_scope_rows() {
             .build(),
         None,
     ));
-    let restarted = TestServer::from_config(cfg).unwrap();
+    let restarted = TestServer::try_from_config(cfg).unwrap();
 
     let order = restarted.queued_dispatch();
     assert_eq!(order[&ready[0]].position, Some(0), "in-scope row is ranked: {order:?}");
@@ -300,7 +300,7 @@ async fn an_unreadable_persisted_focus_is_reported_in_the_focus_state() {
             .build(),
         None,
     ));
-    let restarted = TestServer::from_config(cfg).unwrap();
+    let restarted = TestServer::try_from_config(cfg).unwrap();
 
     let shown = show(&restarted).await;
     assert!(!shown.active, "an unreadable set starts with focus off");

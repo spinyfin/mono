@@ -243,6 +243,13 @@ pub mod worker_events {
     use super::super::TestServer;
     use crate::app::probes::ProbeDispatchOutcome;
 
+    pub fn dispatch_codex_unobserved_command_on_notification(
+        server: &TestServer,
+        event: &boss_engine_runtime::events_socket::IncomingHookEvent,
+    ) {
+        crate::app::worker_events::dispatch_codex_unobserved_command_on_notification(&server.inner, event);
+    }
+
     pub async fn dispatch_live_worker_state(
         server: &TestServer,
         incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,

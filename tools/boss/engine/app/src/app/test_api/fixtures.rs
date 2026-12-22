@@ -16,17 +16,11 @@ use std::time::Duration;
 /// Register `run_id` → `slot_id` and seed live state at
 /// [`boss_protocol::WorkerActivity::Idle`] so typed-input helpers accept text.
 pub(in crate::app) fn register_idle_worker_state(server_state: &ServerState, run_id: &str, slot_id: u8) {
-    server_state.worker_registry.register_run_slot(run_id, slot_id);
-    server_state
-        .live_worker_states
-        .register_spawn(slot_id, run_id.to_owned(), "claude-opus-4-7", 0, None);
-    server_state
-        .live_worker_states
-        .set_activity_for_test(slot_id, WorkerActivity::Idle);
-    assert_eq!(
-        server_state.live_worker_states.get(slot_id).unwrap().activity,
-        WorkerActivity::Idle,
-        "register_idle_worker precondition: slot must be Idle",
+    super::register_idle_worker_handles(
+        &server_state.worker_registry,
+        &server_state.live_worker_states,
+        run_id,
+        slot_id,
     );
 }
 

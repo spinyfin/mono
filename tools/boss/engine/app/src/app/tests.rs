@@ -1,6 +1,6 @@
+pub(super) use super::test_api::{engine_request_envelope, make_session_sink, topic_envelope};
 use super::*;
 use boss_engine_runtime::test_support::request_manual_execution;
-pub(super) use super::test_api::{engine_request_envelope, make_session_sink, topic_envelope};
 
 /// Build a `ServerState` backed by a throwaway on-disk DB. The returned
 /// `TempDir` must be kept alive for as long as the `ServerState` is used —
@@ -10,26 +10,10 @@ pub(super) fn test_server_state() -> (Arc<ServerState>, tempfile::TempDir) {
     (state.inner.clone(), dir)
 }
 
-pub(super) fn test_server_state_with_flag_registries(
-    flags: Vec<boss_feature_flags::FeatureFlagSpec>,
-    experiments: Vec<boss_feature_flags::ExperimentSpec>,
-) -> (Arc<ServerState>, tempfile::TempDir) {
-    let (state, dir) = super::test_api::proposal_server::test_server_state_with_flag_registries(flags, experiments);
-    (state.inner.clone(), dir)
-}
-
 pub(super) fn test_server_state_with_overrides(
     overrides: ServerStateOverrides,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
     let (state, dir) = super::test_api::proposal_server::test_server_state_with_overrides(overrides);
-    (state.inner.clone(), dir)
-}
-
-fn test_server_state_with_credentials(
-    overrides: ServerStateOverrides,
-    credentials: Credentials,
-) -> (Arc<ServerState>, tempfile::TempDir) {
-    let (state, dir) = super::test_api::proposal_server::test_server_state_with_credentials(overrides, credentials);
     (state.inner.clone(), dir)
 }
 
@@ -85,19 +69,6 @@ pub(super) fn test_server_state_with_fakes_and_pr_detector(
     let (state, dir) = super::test_api::proposal_server::test_server_state_with_fakes_and_pr_detector(
         pr_detector,
         workspace_diff_verifier,
-    );
-    (state.inner.clone(), dir)
-}
-
-pub(super) fn test_server_state_with_fakes_pr_detector_and_verifier(
-    pr_detector: Arc<dyn boss_engine_completion::PrDetector>,
-    workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
-    branch_verifier: Option<Arc<dyn boss_engine_completion::BranchVerifier>>,
-) -> (Arc<ServerState>, tempfile::TempDir) {
-    let (state, dir) = super::test_api::proposal_server::test_server_state_with_fakes_pr_detector_and_verifier(
-        pr_detector,
-        workspace_diff_verifier,
-        branch_verifier,
     );
     (state.inner.clone(), dir)
 }

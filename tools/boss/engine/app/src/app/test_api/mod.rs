@@ -154,6 +154,8 @@ pub struct TestServer {
     pub cube_client: Arc<dyn boss_execution_contracts::CubeClient>,
     pub teardown_registry: Arc<boss_engine_completion::teardown_registry::TeardownRegistry>,
     pub utility_model: Arc<dyn boss_engine_utility_model::UtilityModel>,
+    pub staged_unobserved_commands: Arc<boss_engine_completion::codex_unobserved_command::UnobservedCommandTracker>,
+    pub hold_registry: Arc<boss_engine_completion::hold_registry::HoldRegistry>,
     pub(in crate::app) inner: Arc<ServerState>,
 }
 
@@ -263,6 +265,8 @@ fn wrap_state(state: Arc<ServerState>) -> TestServer {
         cube_client: state.cube_client.clone(),
         teardown_registry: state.teardown_registry.clone(),
         utility_model: state.utility_model.clone(),
+        staged_unobserved_commands: state.background.staged_unobserved_commands.clone(),
+        hold_registry: state.hold_registry.clone(),
         inner: state,
     }
 }
