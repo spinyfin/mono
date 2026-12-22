@@ -39,7 +39,6 @@ pub(super) async fn send(app: &mut App, text: &str, attachments: Vec<Coordinator
                 text: text.into(),
                 client_message_id: format!("scenario-{after}"),
                 attachments,
-                queue_only: false,
             },
         })
         .await;
