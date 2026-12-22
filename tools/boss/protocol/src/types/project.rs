@@ -235,12 +235,15 @@ pub enum ProjectDesignDocState {
 /// tells the open affordance which fast path it can take.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResolvedDesignDoc {
+    /// Stored project pointer branch. Also the `pr_doc:<repo>:<branch>:<path>`
+    /// comment artifact key. A later detector update of this pointer (default
+    /// branch → PR head, or PR head → default after merge) therefore opens a
+    /// different artifact; comments left against the previous key stay there.
     pub branch: String,
     /// Git ref used to fetch content and to build `web_url` /
     /// `raw_content_url`. When absent, consumers fetch [`Self::branch`].
     /// Set to an immutable plan SHA while approval is pending, or `HEAD`
-    /// after a confirmed merge, without changing the logical branch used
-    /// for `pr_doc` comment identity.
+    /// after a confirmed merge. Never part of the `pr_doc` comment key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch_ref: Option<String>,
     pub kind: ResolvedDesignDocKind,

@@ -562,6 +562,61 @@ async fn same_card_follows_approval_later_pr_push_merge_and_revise_ownership() {
 }
 
 #[tokio::test]
+async fn comments_from_the_blocked_window_stay_on_the_stored_branch_key() {
+    let f = Fixture::new();
+    let blocked = f.resolve().await;
+    assert_eq!(blocked.branch, "main");
+    let blocked_key = f.comment_on(&blocked);
+    f.seed_revision_comment(&blocked_key);
+    assert_eq!(f.db.list_comments("pr_doc", &blocked_key, false).unwrap().len(), 1);
+
+    f.approve_and_point_at_pr_branch();
+    let in_review = f.resolve().await;
+    assert_eq!(in_review.branch, PR_BRANCH);
+    assert!(in_review.fetch_ref.is_none());
+    let in_review_key = f.comment_on(&in_review);
+    assert_ne!(
+        blocked_key, in_review_key,
+        "moving the stored pointer must change the pr_doc comment artifact"
+    );
+    assert_eq!(
+        f.db.list_comments("pr_doc", &blocked_key, false).unwrap().len(),
+        1,
+        "comments authored while the pointer named main stay on that key"
+    );
+    assert!(
+        f.db.list_comments("pr_doc", &in_review_key, false).unwrap().is_empty(),
+        "the in-review view keys a different artifact and does not inherit blocked-window comments"
+    );
+
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE projects SET design_doc_branch = 'main' WHERE id = ?1",
+            [&f.project],
+        )
+        .unwrap();
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO pr_merge_evidence(root_task_id, canonical_pr_url, observed_at) VALUES (?1, ?2, 'now')",
+            (&f.design, PR),
+        )
+        .unwrap();
+    let merged = f.resolve().await;
+    assert_eq!(merged.branch, "main");
+    assert_eq!(merged.fetch_ref.as_deref(), Some("HEAD"));
+    assert_eq!(f.comment_on(&merged), blocked_key);
+    assert_eq!(
+        f.db.list_comments("pr_doc", &f.comment_on(&merged), false)
+            .unwrap()
+            .len(),
+        1,
+        "after the pointer returns to main the blocked-window comments are visible again"
+    );
+}
+
+#[tokio::test]
 async fn done_without_merge_evidence_uses_default_branch_head() {
     let f = Fixture::new();
     f.db.connect()

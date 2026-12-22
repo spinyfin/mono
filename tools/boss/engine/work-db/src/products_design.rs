@@ -323,10 +323,19 @@ impl WorkDb {
     /// transition yet. Its persisted project pointer can therefore still name
     /// main, or a previous PR branch. Do not mutate that pointer. Pin the
     /// reviewed SHA only while the plan awaits approval, the task is blocked
-    /// on the operator, or the stored pointer has not moved off the default
-    /// branch. After approval the stored PR-branch pointer stays in force so
-    /// later pushes are visible. `resolved.branch` remains the stored logical
-    /// branch (comment identity); `fetch_ref` carries the GitHub ref.
+    /// awaiting an answer (`blocked_reason = awaiting_operator_answer`), or
+    /// the stored pointer has not moved off the default branch. After approval
+    /// the stored PR-branch pointer stays in force so later pushes are visible.
+    ///
+    /// `resolved.branch` is the stored logical branch and the
+    /// `pr_doc:<repo>:<branch>:<path>` comment artifact key. `fetch_ref`
+    /// overlays the GitHub content ref and is never part of that key.
+    /// Comments authored while the stored pointer still names the default
+    /// branch therefore stay on that key after the detector later moves the
+    /// pointer to the PR branch; the in-review view then opens a different
+    /// artifact and those comments do not follow. Merge writing the pointer
+    /// back to the default branch reopens the original key. That is the same
+    /// identity rule as before this overlay existed.
     pub fn resolve_project_design_doc_for_reader<F>(
         &self,
         project_id: &str,
