@@ -3,7 +3,8 @@
 //! body builds from the home directory at run time gets no allowance.
 
 use super::scratch_and_quoting_tests::{
-    assert_allowed, assert_denied, command_in, prepare_link_via_command, relative_from, run_approved,
+    assert_allowed, assert_denied, command_in, expect_scratch_lines, prepare_link_via_command, relative_from,
+    run_approved,
 };
 use super::*;
 
@@ -53,6 +54,16 @@ fn deny(fx: &Fixture, command: &str) {
     assert_denied(fx, &payload, command);
 }
 
+fn deny_commands(fx: &Fixture, commands: &[String]) {
+    let payloads: Vec<_> = commands
+        .iter()
+        .map(|command| command_in(fx, Some(CONVERSATION), command))
+        .collect();
+    for (command, (_, body, stderr)) in commands.iter().zip(authorize_batch(&fx.process_home, &payloads, &[])) {
+        assert_eq!(decision(&body), "deny", "{command}: {body} {stderr}");
+    }
+}
+
 /// Python source uses double quotes only, so the `-c` form is the body
 /// unchanged inside single quotes.
 fn both_forms_commands(body: &str) -> [String; 2] {
@@ -60,10 +71,12 @@ fn both_forms_commands(body: &str) -> [String; 2] {
     [format!("python3 -c '{body}'"), format!("python3 - <<'PY'\n{body}\nPY")]
 }
 
-fn both_forms(fx: &Fixture, body: &str) {
-    for command in both_forms_commands(body) {
-        deny(fx, &command);
+fn both_forms_many(fx: &Fixture, bodies: &[String]) {
+    let mut commands = Vec::new();
+    for body in bodies {
+        commands.extend(both_forms_commands(body));
     }
+    deny_commands(fx, &commands);
 }
 
 #[test]
@@ -122,6 +135,7 @@ fn a_body_that_moves_a_prepared_link_into_scratch_is_denied() {
 fn a_body_that_plants_a_link_in_scratch_itself_is_denied() {
     let p = prepared("run-py-symlink", false);
     let s = &p.scratch;
+    let mut bodies = Vec::new();
     for (to, name, tail) in [(&p.to[0], "up", "/state.db"), (&p.to[1], "hooks.json", "")] {
         let read = format!("print(open(\"{s}/{name}{tail}\").read())");
         for planter in [
@@ -130,34 +144,41 @@ fn a_body_that_plants_a_link_in_scratch_itself_is_denied() {
             format!("from os import symlink as sl; sl(\"{to}\", \"{s}/{name}\")"),
             format!("import pathlib; pathlib.Path(\"{s}/{name}\").symlink_to(\"{to}\")"),
         ] {
-            both_forms(&p.fx, &format!("{planter}; {read}"));
+            bodies.push(format!("{planter}; {read}"));
         }
     }
+    both_forms_many(&p.fx, &bodies);
 }
 
 #[test]
 fn a_body_building_the_scratch_path_from_home_at_run_time_is_denied() {
     let p = prepared("run-py-home", true);
     let tail = format!(".gemini/antigravity-cli/brain/{CONVERSATION}/scratch/up/state.db");
-    for body in [
-        format!("import os; print(open(os.environ[\"HOME\"] + \"/{tail}\").read())"),
-        format!("import os; print(open(os.path.expanduser(\"~\") + \"/{tail}\").read())"),
-        "import pathlib; print((pathlib.Path.home() / \".gemini\" / \"antigravity-cli\" / \"brain\" / \"c1\" / \"scratch\" / \"up\" / \"state.db\").read_text())".to_owned(),
-        "import os; print(open(os.getenv(\"HOME\") + \"/.gemini/config/hooks.json\").read())".to_owned(),
-    ] {
-        both_forms(&p.fx, &body);
-    }
+    both_forms_many(
+        &p.fx,
+        &[
+            format!("import os; print(open(os.environ[\"HOME\"] + \"/{tail}\").read())"),
+            format!("import os; print(open(os.path.expanduser(\"~\") + \"/{tail}\").read())"),
+            "import pathlib; print((pathlib.Path.home() / \".gemini\" / \"antigravity-cli\" / \"brain\" / \"c1\" / \"scratch\" / \"up\" / \"state.db\").read_text())".to_owned(),
+            "import os; print(open(os.getenv(\"HOME\") + \"/.gemini/config/hooks.json\").read())".to_owned(),
+        ],
+    );
 }
 
 #[test]
 fn ordinary_scratch_reads_and_string_methods_stay_allowed() {
     let p = prepared("run-py-ok", false);
     let s = &p.scratch;
-    for command in [
+    let commands = [
         format!("python3 -c \"print(open('{s}/split_modules.py').read())\""),
         format!("python3 -c \"print(open('{s}/split_modules.py').read().upper())\""),
-    ] {
-        assert_allowed(&p.fx, &command_in(&p.fx, Some(CONVERSATION), &command), &command);
+    ];
+    let payloads: Vec<_> = commands
+        .iter()
+        .map(|command| command_in(&p.fx, Some(CONVERSATION), command))
+        .collect();
+    for (command, (_, body, stderr)) in commands.iter().zip(authorize_batch(&p.fx.process_home, &payloads, &[])) {
+        assert_eq!(decision(&body), "auto_approve", "{command}: {body} {stderr}");
     }
 }
 
@@ -167,9 +188,14 @@ fn a_scratch_link_into_the_workspace_does_not_deny_unrelated_python() {
     let target = p.fx.workspace().join("notes.txt");
     fs::write(&target, "ok\n").unwrap();
     std::os::unix::fs::symlink(&target, std::path::Path::new(&p.scratch).join("ws-link")).unwrap();
-    for command in ["python3 -c 'print(1)'", "python3 -c 'import os; print(os.getcwd())'"] {
-        assert_allowed(&p.fx, &command_in(&p.fx, Some(CONVERSATION), command), command);
-    }
+    expect_scratch_lines(
+        &p.fx,
+        &[
+            "python3 -c 'print(1)'".to_owned(),
+            "python3 -c 'import os; print(os.getcwd())'".to_owned(),
+        ]
+        .map(|command| (command, "auto_approve")),
+    );
     // A link to a regular file elsewhere (a venv interpreter) cannot be
     // walked through, so it is no bypass.
     std::os::unix::fs::symlink("/etc/hosts", std::path::Path::new(&p.scratch).join("out-link")).unwrap();

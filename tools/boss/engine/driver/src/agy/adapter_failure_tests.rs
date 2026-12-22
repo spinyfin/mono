@@ -155,71 +155,73 @@ fn rewrites_emit_native_keys_and_recheck_policy() {
 fn shared_tokenizer_and_reviewer_reads_and_mutations() {
     let fx = Fixture::new("run-shell-regressions");
     fx.install(WorkerKind::Standard);
-    for command in [
-        "echo hi\nsudo id",
-        "echo ok;rm -rf /tmp/x",
-        "echo $(sudo id)",
-        "echo `sudo id`",
-        "bash -lc 'sudo id'",
-        "echo ok;bossctl status",
-        "env sudo id",
-        "env -i sudo id",
-        "env -u SECRET sudo id",
-        "nice -n 10 sudo id",
-        "timeout --signal TERM 5 sudo id",
-        "bash --noprofile -lc 'sudo id'",
-    ] {
-        assert_deny(&authorize(&fx.process_home, &run_command_payload(command)).1);
-    }
+    expect_commands(
+        &fx.process_home,
+        &[
+            ("echo hi\nsudo id", "deny"),
+            ("echo ok;rm -rf /tmp/x", "deny"),
+            ("echo $(sudo id)", "deny"),
+            ("echo `sudo id`", "deny"),
+            ("bash -lc 'sudo id'", "deny"),
+            ("echo ok;bossctl status", "deny"),
+            ("env sudo id", "deny"),
+            ("env -i sudo id", "deny"),
+            ("env -u SECRET sudo id", "deny"),
+            ("nice -n 10 sudo id", "deny"),
+            ("timeout --signal TERM 5 sudo id", "deny"),
+            ("bash --noprofile -lc 'sudo id'", "deny"),
+        ],
+    );
     fx.install_with(WorkerKind::Reviewer, |c| {
         c.is_standard_worker = false;
         c.is_reviewer = true;
     });
-    for command in [
-        "echo ok\ntouch f",
-        "gh pr comment 1 --body x",
-        "gh --repo o/r pr comment 1 --body x",
-        "git -C /tmp push",
-        "sed -i s/a/b/ f",
-        "awk -i inplace '{print}' f",
-        "patch -p1",
-        "jj describe -m x",
-        "jj -R /tmp new",
-        "git reset --hard",
-        "git restore f",
-        "gh api -X POST repos/o/r/issues",
-    ] {
-        assert_deny(&authorize(&fx.process_home, &run_command_payload(command)).1);
-    }
-    for command in [
-        "gh pr view 1 --repo o/r",
-        "gh pr diff 1 --repo o/r",
-        "gh pr checks 1 --repo o/r",
-        "git log --grep push",
-        "ls >/dev/null",
-        "grep 'a->b' f",
-        "gh api -X GET repos/o/r",
-    ] {
-        let (_, body, stderr) = authorize(&fx.process_home, &run_command_payload(command));
-        assert_eq!(decision(&body), "auto_approve", "{command}: {body} {stderr}");
-    }
+    expect_commands(
+        &fx.process_home,
+        &[
+            ("echo ok\ntouch f", "deny"),
+            ("gh pr comment 1 --body x", "deny"),
+            ("gh --repo o/r pr comment 1 --body x", "deny"),
+            ("git -C /tmp push", "deny"),
+            ("sed -i s/a/b/ f", "deny"),
+            ("awk -i inplace '{print}' f", "deny"),
+            ("patch -p1", "deny"),
+            ("jj describe -m x", "deny"),
+            ("jj -R /tmp new", "deny"),
+            ("git reset --hard", "deny"),
+            ("git restore f", "deny"),
+            ("gh api -X POST repos/o/r/issues", "deny"),
+            ("gh pr view 1 --repo o/r", "auto_approve"),
+            ("gh pr diff 1 --repo o/r", "auto_approve"),
+            ("gh pr checks 1 --repo o/r", "auto_approve"),
+            ("git log --grep push", "auto_approve"),
+            ("ls >/dev/null", "auto_approve"),
+            ("grep 'a->b' f", "auto_approve"),
+            ("gh api -X GET repos/o/r", "auto_approve"),
+        ],
+    );
 }
 
 #[test]
 fn protected_state_reads_expansions_and_symlinks_are_denied() {
     let fx = Fixture::new("run-path-regressions");
     fx.install(WorkerKind::Standard);
-    for command in [
+    let control = fx.process_home.parent().unwrap().join("control");
+    let denied: Vec<_> = [
         r#"printf x > "$HOME/.gemini/config/hooks.json""#,
         "cd ~/.gemini && rm config/hooks.json",
         r#"cat "${HOME}/.gemini/config/boss-agy-auth-policy.json""#,
         "cat ~/.gemini/config/hooks.json",
         "cat ../process-home/.gemini/config/hooks.json",
-    ] {
+    ]
+    .into_iter()
+    .map(|command| {
         let mut payload = run_command_payload(command);
-        payload["toolCall"]["args"]["Cwd"] = json!(fx.process_home.parent().unwrap().join("control"));
-        assert_deny(&authorize(&fx.process_home, &payload).1);
-    }
+        payload["toolCall"]["args"]["Cwd"] = json!(&control);
+        (payload, "deny", command)
+    })
+    .collect();
+    expect_payloads(&fx.process_home, &denied, &[]);
     std::os::unix::fs::symlink(fx.process_home.join(".gemini"), fx.workspace().join("config-link")).unwrap();
     for (cwd, path) in [
         (fx.workspace(), "config-link/config/hooks.json"),

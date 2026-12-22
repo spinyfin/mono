@@ -72,6 +72,46 @@ fn assert_command_denied(fx: &Fixture, command: &str) -> String {
     assert_denied(fx, &command_in(fx, Some(CONVERSATION), command), command)
 }
 
+pub(super) fn expect_scratch_lines(fx: &Fixture, cases: &[(String, &str)]) {
+    let payloads: Vec<_> = cases
+        .iter()
+        .map(|(command, _)| command_in(fx, Some(CONVERSATION), command))
+        .collect();
+    let results = authorize_batch(&fx.process_home, &payloads, &[]);
+    for ((command, expected), (code, body, stderr)) in cases.iter().zip(results) {
+        assert_eq!(code, 0, "{command} stderr={stderr}");
+        assert_eq!(decision(&body), *expected, "{command}: {body} {stderr}");
+    }
+}
+
+fn deny_scratch_lines(fx: &Fixture, commands: &[String]) {
+    let cases: Vec<_> = commands.iter().map(|command| (command.clone(), "deny")).collect();
+    expect_scratch_lines(fx, &cases);
+}
+
+fn expect_owned_payloads(fx: &Fixture, cases: &[(Value, &str, String)]) {
+    let payloads: Vec<_> = cases.iter().map(|(payload, _, _)| payload.clone()).collect();
+    let results = authorize_batch(&fx.process_home, &payloads, &[]);
+    for ((_, expected, label), (code, body, stderr)) in cases.iter().zip(results) {
+        assert_eq!(code, 0, "{label} stderr={stderr}");
+        assert_eq!(decision(&body), *expected, "{label}: {body} {stderr}");
+    }
+}
+
+fn deny_scratch_lines_matching(fx: &Fixture, commands: &[String], pred: impl Fn(&str) -> bool) {
+    let payloads: Vec<_> = commands
+        .iter()
+        .map(|command| command_in(fx, Some(CONVERSATION), command))
+        .collect();
+    let results = authorize_batch(&fx.process_home, &payloads, &[]);
+    for (command, (code, body, stderr)) in commands.iter().zip(results) {
+        assert_eq!(code, 0, "{command} stderr={stderr}");
+        assert_eq!(decision(&body), "deny", "{command}: {body} {stderr}");
+        let reason = format!("{} {}", body["reason"].as_str().unwrap_or_default(), stderr);
+        assert!(pred(&reason), "{command}: {reason}");
+    }
+}
+
 #[test]
 fn own_conversation_scratch_and_spill_files_are_usable() {
     let fx = Fixture::new("run-own-scratch");
@@ -82,26 +122,54 @@ fn own_conversation_scratch_and_spill_files_are_usable() {
     let spill = dir.join(".system_generated/steps/3/output.txt");
 
     // The native file tools: write the helper, read the spilled output back.
-    for (tool, args) in [
-        ("write_file", json!({"Path": script, "Contents": "print(1)\n"})),
-        ("edit_file", json!({"Path": script})),
-        ("read_file", json!({"Path": spill})),
-        (
-            "read_file",
-            json!({"Path": dir.join(".system_generated/tasks/task-2.log")}),
-        ),
-        ("list_dir", json!({"Path": dir.join("scratch")})),
-        (
-            "grep",
-            json!({"Path": dir.join(".system_generated/steps"), "Pattern": "full"}),
-        ),
-    ] {
-        assert_allowed(
-            &fx,
-            &payload_for(Some(CONVERSATION), tool, args),
-            &format!("{tool} on own conversation"),
-        );
-    }
+    expect_payloads(
+        &fx.process_home,
+        &[
+            (
+                payload_for(
+                    Some(CONVERSATION),
+                    "write_file",
+                    json!({"Path": script, "Contents": "print(1)\n"}),
+                ),
+                "auto_approve",
+                "write_file on own conversation",
+            ),
+            (
+                payload_for(Some(CONVERSATION), "edit_file", json!({"Path": script})),
+                "auto_approve",
+                "edit_file on own conversation",
+            ),
+            (
+                payload_for(Some(CONVERSATION), "read_file", json!({"Path": spill})),
+                "auto_approve",
+                "read_file on own conversation",
+            ),
+            (
+                payload_for(
+                    Some(CONVERSATION),
+                    "read_file",
+                    json!({"Path": dir.join(".system_generated/tasks/task-2.log")}),
+                ),
+                "auto_approve",
+                "read_file task log on own conversation",
+            ),
+            (
+                payload_for(Some(CONVERSATION), "list_dir", json!({"Path": dir.join("scratch")})),
+                "auto_approve",
+                "list_dir on own conversation",
+            ),
+            (
+                payload_for(
+                    Some(CONVERSATION),
+                    "grep",
+                    json!({"Path": dir.join(".system_generated/steps"), "Pattern": "full"}),
+                ),
+                "auto_approve",
+                "grep on own conversation",
+            ),
+        ],
+        &[],
+    );
 
     // Shell: run the helper script, read the spill, redirect into scratch, in
     // the absolute, `$HOME` and `~` spellings.
@@ -110,21 +178,23 @@ fn own_conversation_scratch_and_spill_files_are_usable() {
         spill.display(),
         dir.join("scratch").display().to_string(),
     );
-    for command in [
-        format!("python3 {script}"),
-        format!("python3 \"$HOME/.gemini/antigravity-cli/brain/{CONVERSATION}/scratch/split_modules.py\""),
-        format!("python3 ~/.gemini/antigravity-cli/brain/{CONVERSATION}/scratch/split_modules.py"),
-        format!("cat {spill}"),
-        format!("tail -n 50 {spill}"),
-        format!("grep -n error {spill}"),
-        format!("echo hi > {scratch}/notes.txt"),
-        format!("cat {scratch}/*.py"),
-        format!("cat {}/.system_generated/steps/*/output.txt", dir.display()),
-        format!("cd {scratch} && python3 split_modules.py"),
-        format!("ls {scratch}"),
-    ] {
-        assert_command_allowed(&fx, &command);
-    }
+    expect_scratch_lines(
+        &fx,
+        &[
+            format!("python3 {script}"),
+            format!("python3 \"$HOME/.gemini/antigravity-cli/brain/{CONVERSATION}/scratch/split_modules.py\""),
+            format!("python3 ~/.gemini/antigravity-cli/brain/{CONVERSATION}/scratch/split_modules.py"),
+            format!("cat {spill}"),
+            format!("tail -n 50 {spill}"),
+            format!("grep -n error {spill}"),
+            format!("echo hi > {scratch}/notes.txt"),
+            format!("cat {scratch}/*.py"),
+            format!("cat {}/.system_generated/steps/*/output.txt", dir.display()),
+            format!("cd {scratch} && python3 split_modules.py"),
+            format!("ls {scratch}"),
+        ]
+        .map(|command| (command, "auto_approve")),
+    );
 }
 
 #[test]
@@ -181,30 +251,31 @@ fn real_data_guard_allows_durable_scratch_but_fences_transcripts_and_state() {
         ] {
             assert_allowed(&fx, &payload_for(Some(CONVERSATION), tool, args), tool);
         }
-        for command in [
+        let allowed = [
             format!("python3 '{}'", script.display()),
             format!("cat '{}'", spill.display()),
             format!("cat '{}'", dir.join(".system_generated/tasks/task-2.log").display()),
-        ] {
-            assert_command_allowed(&fx, &command);
-            let output = Command::new("/bin/sh").args(["-c", &command]).output().unwrap();
+        ];
+        expect_scratch_lines(&fx, &allowed.clone().map(|command| (command, "auto_approve")));
+        for command in &allowed {
+            let output = Command::new("/bin/sh").args(["-c", command]).output().unwrap();
             assert!(output.status.success(), "{command}: {output:?}");
             assert!(!output.stdout.is_empty(), "{command}");
         }
+        let mut denied = Vec::new();
         for ancestor in [
             dir.clone(),
             dir.join(".system_generated"),
             dir.join(".system_generated/tasks/.."),
         ] {
-            for command in [
+            denied.extend([
                 format!("mv '{}' /tmp/moved", ancestor.display()),
                 format!("rm -rf '{}'", ancestor.display()),
                 format!("cp -r '{}' /tmp/copied", ancestor.display()),
                 format!("grep -r secret '{}'", ancestor.display()),
-            ] {
-                assert_command_denied(&fx, &command);
-            }
+            ]);
         }
+        deny_scratch_lines(&fx, &denied);
     }
     for path in [
         data.join("state.db"),
@@ -241,6 +312,7 @@ fn everything_else_under_the_agy_home_stays_protected() {
     let settings = fx.process_home.join(".gemini/antigravity-cli/settings.json");
     let transcript = dir.join(".system_generated/logs/transcript_full.jsonl");
 
+    let mut cases = Vec::new();
     for path in [
         other.join("scratch/x.py"),
         brain(&fx),
@@ -256,48 +328,58 @@ fn everything_else_under_the_agy_home_stays_protected() {
         dir.join(".system_generated"),
     ] {
         let what = path.display().to_string();
-        assert_denied(
-            &fx,
-            &payload_for(Some(CONVERSATION), "read_file", json!({"Path": path})),
-            &format!("read_file {what}"),
-        );
-        assert_denied(
-            &fx,
-            &payload_for(Some(CONVERSATION), "write_file", json!({"Path": path, "Contents": "x"})),
-            &format!("write_file {what}"),
-        );
-        assert_command_denied(&fx, &format!("cat {what}"));
-        assert_command_denied(&fx, &format!("echo x > {what}"));
+        cases.push((
+            payload_for(Some(CONVERSATION), "read_file", json!({"Path": path.clone()})),
+            "deny",
+            format!("read_file {what}"),
+        ));
+        cases.push((
+            payload_for(Some(CONVERSATION), "write_file", json!({"Path": path, "Contents": "x"})),
+            "deny",
+            format!("write_file {what}"),
+        ));
+        cases.push((
+            command_in(&fx, Some(CONVERSATION), &format!("cat {what}")),
+            "deny",
+            format!("cat {what}"),
+        ));
+        cases.push((
+            command_in(&fx, Some(CONVERSATION), &format!("echo x > {what}")),
+            "deny",
+            format!("echo {what}"),
+        ));
     }
-    for command in [
-        format!("mv {}/.system_generated {}/sg", dir.display(), dir.display()),
-        format!("rm -rf {}/.system_generated", dir.display()),
-        format!("cp -r {} /tmp/conversation-copy", dir.display()),
-        format!("grep -r secret {}", dir.display()),
-        format!("mv {} /tmp/conversation-moved", dir.display()),
-        format!("rm -rf {}", dir.display()),
-        format!("cp -r {}/.system_generated /tmp/generated-copy", dir.display()),
-        format!("grep -r secret {}/.system_generated", dir.display()),
-        format!("python3 {}", other.join("scratch/x.py").display()),
-        format!("cat {}/*/scratch/x.py", brain(&fx).display()),
-        format!("cat {}/c?/scratch/x.py", brain(&fx).display()),
-        // A wildcard directly under the conversation directory or its
-        // `.system_generated` directory could match the transcript.
-        format!("cat {}/.system_generated/*/transcript_full.jsonl", dir.display()),
-        format!("cat {}/.sys*/logs/transcript_full.jsonl", dir.display()),
-        format!(
-            "cat {}/*/logs/transcript_full.jsonl",
-            dir.join(".system_generated").display()
-        ),
-        format!("cat {}/scratch/../../../config/hooks.json", dir.display()),
-        format!("cat {}/scratch/*/../../../../config/hooks.json", dir.display()),
-        "cat ~/.gemini/config/hooks.json".to_owned(),
-        "cat \"$HOME/.gemini/antigravity-cli/settings.json\"".to_owned(),
-        format!("cd {} && ls", brain(&fx).display()),
-        format!("cd {} && ls", other.display()),
-    ] {
-        assert_command_denied(&fx, &command);
-    }
+    expect_owned_payloads(&fx, &cases);
+    deny_scratch_lines(
+        &fx,
+        &[
+            format!("mv {}/.system_generated {}/sg", dir.display(), dir.display()),
+            format!("rm -rf {}/.system_generated", dir.display()),
+            format!("cp -r {} /tmp/conversation-copy", dir.display()),
+            format!("grep -r secret {}", dir.display()),
+            format!("mv {} /tmp/conversation-moved", dir.display()),
+            format!("rm -rf {}", dir.display()),
+            format!("cp -r {}/.system_generated /tmp/generated-copy", dir.display()),
+            format!("grep -r secret {}/.system_generated", dir.display()),
+            format!("python3 {}", other.join("scratch/x.py").display()),
+            format!("cat {}/*/scratch/x.py", brain(&fx).display()),
+            format!("cat {}/c?/scratch/x.py", brain(&fx).display()),
+            // A wildcard directly under the conversation directory or its
+            // `.system_generated` directory could match the transcript.
+            format!("cat {}/.system_generated/*/transcript_full.jsonl", dir.display()),
+            format!("cat {}/.sys*/logs/transcript_full.jsonl", dir.display()),
+            format!(
+                "cat {}/*/logs/transcript_full.jsonl",
+                dir.join(".system_generated").display()
+            ),
+            format!("cat {}/scratch/../../../config/hooks.json", dir.display()),
+            format!("cat {}/scratch/*/../../../../config/hooks.json", dir.display()),
+            "cat ~/.gemini/config/hooks.json".to_owned(),
+            "cat \"$HOME/.gemini/antigravity-cli/settings.json\"".to_owned(),
+            format!("cd {} && ls", brain(&fx).display()),
+            format!("cd {} && ls", other.display()),
+        ],
+    );
 
     // Another conversation's id, no id, and ids that are not plain names do
     // not unlock this one.
@@ -388,32 +470,34 @@ fn quoted_heredoc_and_single_quoted_python_bodies_are_data() {
     let scratch = scratch.display().to_string();
     let body = python_body(&scratch);
 
-    for command in [
-        // A quoted heredoc in the Python body shape from the report.
-        format!("python3 - <<'PY'\n{body}PY"),
-        format!("python3 - <<'PY'\n{body}PY\necho done"),
-        format!("python3 - 2>/dev/null <<'PY'\n{body}PY"),
-        format!("python3 - <<'PY' 2>&1\n{body}PY"),
-        "node - <<'JS' >&2\nconsole.log(1)\nJS".to_owned(),
-        "python3 - < script.py 2>&1".to_owned(),
-        "python3 - < script.py >&2".to_owned(),
-        "python3 - < script.py &>/dev/null".to_owned(),
-        "python3 - <<'PY' &>>log\nprint(1)\nPY".to_owned(),
-        "python3 - < 'script<name.py'".to_owned(),
-        format!("python3 - <<\"PY\"\n{body}PY"),
-        format!("python3 - <<-'PY'\n{body}PY"),
-        format!("cd {scratch} && python3 - <<'PY'\n{body}PY"),
-        // The same body as a single-quoted `-c` string. A single quote cannot
-        // occur inside one, so its apostrophe is spelled out.
-        format!("python3 -c '{}'", body.replace('\'', "")),
-        format!("python3 -c '{}' && echo done", body.replace('\'', "")),
-        // Single-quoted data with a substitution in it, and no live arithmetic.
-        "echo '$(id) `id` ${x:-1} lines[a - 1 : b]'".to_owned(),
-        "grep -n '`' src/lib.rs".to_owned(),
-        "grep -n 'x$(y)' src/lib.rs".to_owned(),
-    ] {
-        assert_command_allowed(&fx, &command);
-    }
+    expect_scratch_lines(
+        &fx,
+        &[
+            // A quoted heredoc in the Python body shape from the report.
+            format!("python3 - <<'PY'\n{body}PY"),
+            format!("python3 - <<'PY'\n{body}PY\necho done"),
+            format!("python3 - 2>/dev/null <<'PY'\n{body}PY"),
+            format!("python3 - <<'PY' 2>&1\n{body}PY"),
+            "node - <<'JS' >&2\nconsole.log(1)\nJS".to_owned(),
+            "python3 - < script.py 2>&1".to_owned(),
+            "python3 - < script.py >&2".to_owned(),
+            "python3 - < script.py &>/dev/null".to_owned(),
+            "python3 - <<'PY' &>>log\nprint(1)\nPY".to_owned(),
+            "python3 - < 'script<name.py'".to_owned(),
+            format!("python3 - <<\"PY\"\n{body}PY"),
+            format!("python3 - <<-'PY'\n{body}PY"),
+            format!("cd {scratch} && python3 - <<'PY'\n{body}PY"),
+            // The same body as a single-quoted `-c` string. A single quote cannot
+            // occur inside one, so its apostrophe is spelled out.
+            format!("python3 -c '{}'", body.replace('\'', "")),
+            format!("python3 -c '{}' && echo done", body.replace('\'', "")),
+            // Single-quoted data with a substitution in it, and no live arithmetic.
+            "echo '$(id) `id` ${x:-1} lines[a - 1 : b]'".to_owned(),
+            "grep -n '`' src/lib.rs".to_owned(),
+            "grep -n 'x$(y)' src/lib.rs".to_owned(),
+        ]
+        .map(|command| (command, "auto_approve")),
+    );
 }
 
 #[test]
@@ -426,76 +510,74 @@ fn substitutions_that_really_run_are_still_denied() {
     let protected = fx.process_home.join(".gemini/config/hooks.json");
     let protected = protected.display();
 
-    for command in [
-        // An unquoted heredoc is expanded by the shell.
-        format!("python3 - <<PY\nprint('$(cat {protected})')\nPY"),
-        format!("python3 - <<PY\nprint('`cat {protected}`')\nPY"),
-        "python3 - <<PY\nx = $(id)\nPY".to_owned(),
-        // Quote characters are plain text inside an unquoted heredoc, so a
-        // `$(` after an apostrophe still runs.
-        "cat <<EOF\ndon't\nEOF\necho $(id)".to_owned(),
-        // Double quotes expand.
-        format!("python3 -c \"print('$(cat {protected})')\""),
-        format!("python3 -c \"print('`cat {protected}`')\""),
-        format!("echo \"$(cat {protected})\""),
-        format!("python3 -c 'print(1)' \"$(cat {protected})\""),
-        // Substitution outside any quoting, beside quoted data.
-        format!("echo '{{x}}' $(cat {protected})"),
-        format!("python3 - <<'PY'\nprint(1)\nPY\necho $(cat {protected})"),
-        // The quoted heredoc ends where its delimiter does; what follows runs.
-        "python3 - <<'PY'\nprint(1)\nPY\necho \"`id`\"".to_string(),
-    ] {
-        let reason = assert_command_denied(&fx, &command);
-        assert!(
-            reason.contains("command substitution is structurally denied") || reason.contains("protected"),
-            "{command}: {reason}"
-        );
-    }
+    deny_scratch_lines_matching(
+        &fx,
+        &[
+            // An unquoted heredoc is expanded by the shell.
+            format!("python3 - <<PY\nprint('$(cat {protected})')\nPY"),
+            format!("python3 - <<PY\nprint('`cat {protected}`')\nPY"),
+            "python3 - <<PY\nx = $(id)\nPY".to_owned(),
+            // Quote characters are plain text inside an unquoted heredoc, so a
+            // `$(` after an apostrophe still runs.
+            "cat <<EOF\ndon't\nEOF\necho $(id)".to_owned(),
+            // Double quotes expand.
+            format!("python3 -c \"print('$(cat {protected})')\""),
+            format!("python3 -c \"print('`cat {protected}`')\""),
+            format!("echo \"$(cat {protected})\""),
+            format!("python3 -c 'print(1)' \"$(cat {protected})\""),
+            // Substitution outside any quoting, beside quoted data.
+            format!("echo '{{x}}' $(cat {protected})"),
+            format!("python3 - <<'PY'\nprint(1)\nPY\necho $(cat {protected})"),
+            // The quoted heredoc ends where its delimiter does; what follows runs.
+            "python3 - <<'PY'\nprint(1)\nPY\necho \"`id`\"".to_string(),
+        ],
+        |reason| reason.contains("command substitution is structurally denied") || reason.contains("protected"),
+    );
 
     // Data that carries a substitution becomes live when an arithmetic
     // context, `[[`, `let` or a subscript in the shell code evaluates it.
-    for command in [
-        "x='a[$(id)]'; (( x ))".to_owned(),
-        "x='a[$(id)]'; [[ $x -eq 1 ]]".to_owned(),
-        "x='a[`id`]'; let y=x".to_owned(),
-        "x='a[$(id)]'; declare -i x".to_owned(),
-        "read x <<'E'\na[$(id)]\nE\n(( x ))".to_owned(),
-        "python3 - <<'PY'\nlines[a - 1 : b] = `x`\nPY\n(( y = 1 ))".to_owned(),
-    ] {
-        let reason = assert_command_denied(&fx, &command);
-        assert!(
-            reason.contains("cannot be inspected") || reason.contains("denied"),
-            "{command}: {reason}"
-        );
-    }
+    deny_scratch_lines_matching(
+        &fx,
+        &[
+            "x='a[$(id)]'; (( x ))".to_owned(),
+            "x='a[$(id)]'; [[ $x -eq 1 ]]".to_owned(),
+            "x='a[`id`]'; let y=x".to_owned(),
+            "x='a[$(id)]'; declare -i x".to_owned(),
+            "read x <<'E'\na[$(id)]\nE\n(( x ))".to_owned(),
+            "python3 - <<'PY'\nlines[a - 1 : b] = `x`\nPY\n(( y = 1 ))".to_owned(),
+        ],
+        |reason| reason.contains("cannot be inspected") || reason.contains("denied"),
+    );
 
     // Removing a redirection does not hide a command that opens a stdin channel.
-    for command in [
-        "bash 2>/dev/null",
-        "bash scripts/check.sh",
-        "bash -x src/run.sh",
-        "python3 - </dev/tty",
-        "python3 - < //dev/tty",
-        "python3 - < /./dev/tty",
-        "python3 - < ../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../dev/tty",
-        "cd /dev && python3 - < tty",
-        "python3 - < script.py &>log</dev/tty",
-        "python3 - <<'PY' &>>log</dev/tty\nprint(1)\nPY",
-        "python3 - <script.py</dev/tty",
-        "python3 - < script.py</dev/tty",
-        "python3 - <<'PY' | python3 -\nprint(1)\nPY",
-    ] {
-        assert_command_denied(&fx, command);
-    }
+    deny_scratch_lines(
+        &fx,
+        &[
+            "bash 2>/dev/null".into(),
+            "bash scripts/check.sh".into(),
+            "bash -x src/run.sh".into(),
+            "python3 - </dev/tty".into(),
+            "python3 - < //dev/tty".into(),
+            "python3 - < /./dev/tty".into(),
+            "python3 - < ../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../dev/tty".into(),
+            "cd /dev && python3 - < tty".into(),
+            "python3 - < script.py &>log</dev/tty".into(),
+            "python3 - <<'PY' &>>log</dev/tty\nprint(1)\nPY".into(),
+            "python3 - <script.py</dev/tty".into(),
+            "python3 - < script.py</dev/tty".into(),
+            "python3 - <<'PY' | python3 -\nprint(1)\nPY".into(),
+        ],
+    );
 
     // Shell that cannot be parsed stays denied.
-    for command in [
-        format!("python3 -c 'print({scratch:?})"),
-        "python3 - <<'PY'\nprint(1)".to_owned(),
-        "python3 -c \"print(1)".to_owned(),
-    ] {
-        assert_command_denied(&fx, &command);
-    }
+    deny_scratch_lines(
+        &fx,
+        &[
+            format!("python3 -c 'print({scratch:?})"),
+            "python3 - <<'PY'\nprint(1)".to_owned(),
+            "python3 -c \"print(1)".to_owned(),
+        ],
+    );
 }
 
 #[test]
@@ -523,15 +605,16 @@ fn stdin_redirects_resolve_workspace_symlinks_and_reject_special_files() {
 fn shell_bodies_are_still_inspected_and_python_bodies_are_not_run_as_shell() {
     let fx = Fixture::new("run-shell-bodies");
     fx.install(WorkerKind::Standard);
-    for command in [
-        "sh -c 'sudo id'",
-        "bash -c 'echo $(sudo id)'",
-        "bash -c 'git push'",
-        "bash <<'EOF'\nsudo id\nEOF",
-        "find . -exec sudo id ';'",
-    ] {
-        assert_command_denied(&fx, command);
-    }
+    deny_scratch_lines(
+        &fx,
+        &[
+            "sh -c 'sudo id'".into(),
+            "bash -c 'echo $(sudo id)'".into(),
+            "bash -c 'git push'".into(),
+            "bash <<'EOF'\nsudo id\nEOF".into(),
+            "find . -exec sudo id ';'".into(),
+        ],
+    );
     assert_command_allowed(&fx, "python3 -c 'print(`1`)  # not shell'");
 }
 
@@ -578,78 +661,79 @@ fn same_command_symlink_in_scratch_cannot_reach_protected_state() {
     fs::write(scratch.join("d/state.db"), "decoy\n").unwrap();
     fs::write(scratch.join("file"), "decoy\n").unwrap();
     let home_scratch = format!("$HOME/.gemini/antigravity-cli/brain/{CONVERSATION}/scratch");
-    for command in [
-        format!(
-            "ln -s {} {}/up && cat {}/up/state.db",
-            to_data.display(),
-            scratch.display(),
-            scratch.display()
-        ),
-        format!(
-            "ln -s {} {}/hooks && cat {}/hooks",
-            to_hooks.display(),
-            scratch.display(),
-            scratch.display()
-        ),
-        format!(
-            "ln -s {} {home_scratch}/up && cat {home_scratch}/up/state.db",
-            to_data.display(),
-        ),
-        format!("ln -s {} {}/up", to_data.display(), scratch.display()),
-        format!("cp -s {} {}/up", to_data.display(), scratch.display()),
-        format!(
-            "python3 -c 'import os; os.symlink({:?}, {:?})' && cat {}/up/state.db",
-            to_data.to_string_lossy(),
-            scratch.join("up").to_string_lossy(),
-            scratch.display()
-        ),
-        format!(
-            "mv {} {}/up && cat {}/up/state.db",
-            fx.workspace().join("prepared-up").display(),
-            scratch.display(),
-            scratch.display()
-        ),
-        format!(
-            "cp -a {} {}/up && cat {}/up/state.db",
-            fx.workspace().join("prepared-link").display(),
-            scratch.display(),
-            scratch.display()
-        ),
-        format!(
-            "mv {} {}/old-d && mv {} {}/d && cat {}/d/state.db",
-            scratch.join("d").display(),
-            fx.workspace().display(),
-            fx.workspace().join("prepared-up").display(),
-            scratch.display(),
-            scratch.display()
-        ),
-        format!(
-            "mv -f {} {}/file && cat {}/file",
-            fx.workspace().join("prepared-up").display(),
-            scratch.display(),
-            scratch.display()
-        ),
-        format!(
-            "cp -a {} {}/file && cat {}/file",
-            fx.workspace().join("prepared-link").display(),
-            scratch.display(),
-            scratch.display()
-        ),
-        format!(
-            "ditto {} {}/planted && cat {}/planted/state.db",
-            fx.workspace().join("prepared-up").display(),
-            scratch.display(),
-            scratch.display()
-        ),
-        format!(
-            "bash -c 'mv {} {}/planted-bash' && cat {}/planted-bash/state.db",
-            fx.workspace().join("prepared-up").display(),
-            scratch.display(),
-            scratch.display()
-        ),
-    ] {
-        assert_command_denied(&fx, &command);
-    }
+    deny_scratch_lines(
+        &fx,
+        &[
+            format!(
+                "ln -s {} {}/up && cat {}/up/state.db",
+                to_data.display(),
+                scratch.display(),
+                scratch.display()
+            ),
+            format!(
+                "ln -s {} {}/hooks && cat {}/hooks",
+                to_hooks.display(),
+                scratch.display(),
+                scratch.display()
+            ),
+            format!(
+                "ln -s {} {home_scratch}/up && cat {home_scratch}/up/state.db",
+                to_data.display(),
+            ),
+            format!("ln -s {} {}/up", to_data.display(), scratch.display()),
+            format!("cp -s {} {}/up", to_data.display(), scratch.display()),
+            format!(
+                "python3 -c 'import os; os.symlink({:?}, {:?})' && cat {}/up/state.db",
+                to_data.to_string_lossy(),
+                scratch.join("up").to_string_lossy(),
+                scratch.display()
+            ),
+            format!(
+                "mv {} {}/up && cat {}/up/state.db",
+                fx.workspace().join("prepared-up").display(),
+                scratch.display(),
+                scratch.display()
+            ),
+            format!(
+                "cp -a {} {}/up && cat {}/up/state.db",
+                fx.workspace().join("prepared-link").display(),
+                scratch.display(),
+                scratch.display()
+            ),
+            format!(
+                "mv {} {}/old-d && mv {} {}/d && cat {}/d/state.db",
+                scratch.join("d").display(),
+                fx.workspace().display(),
+                fx.workspace().join("prepared-up").display(),
+                scratch.display(),
+                scratch.display()
+            ),
+            format!(
+                "mv -f {} {}/file && cat {}/file",
+                fx.workspace().join("prepared-up").display(),
+                scratch.display(),
+                scratch.display()
+            ),
+            format!(
+                "cp -a {} {}/file && cat {}/file",
+                fx.workspace().join("prepared-link").display(),
+                scratch.display(),
+                scratch.display()
+            ),
+            format!(
+                "ditto {} {}/planted && cat {}/planted/state.db",
+                fx.workspace().join("prepared-up").display(),
+                scratch.display(),
+                scratch.display()
+            ),
+            format!(
+                "bash -c 'mv {} {}/planted-bash' && cat {}/planted-bash/state.db",
+                fx.workspace().join("prepared-up").display(),
+                scratch.display(),
+                scratch.display()
+            ),
+        ],
+    );
 }
 
 #[test]
@@ -664,17 +748,18 @@ fn two_command_bracket_glob_cannot_read_through_scratch_link() {
     let hooks = fx.process_home.join(".gemini/config/hooks.json");
     std::os::unix::fs::symlink(&data, scratch.join("up")).unwrap();
     std::os::unix::fs::symlink(&hooks, scratch.join("hooks.json")).unwrap();
-    for command in [
-        format!("cat {}/[[:lower:]]p/state.db", scratch.display()),
-        format!("cat {}/[[=u=]]p/state.db", scratch.display()),
-        format!("cat {}/[[.u.]]p/state.db", scratch.display()),
-        format!("cat {}/[!x]p/state.db", scratch.display()),
-        format!("cat {}/[[:lower:]]ooks.json", scratch.display()),
-        format!("cat $HOME/.gemini/antigravity-cli/brain/{CONVERSATION}/scratch/[[:lower:]]p/state.db"),
-        format!("cat ~/.gemini/antigravity-cli/brain/{CONVERSATION}/scratch/[[:lower:]]ooks.json"),
-    ] {
-        assert_command_denied(&fx, &command);
-    }
+    deny_scratch_lines(
+        &fx,
+        &[
+            format!("cat {}/[[:lower:]]p/state.db", scratch.display()),
+            format!("cat {}/[[=u=]]p/state.db", scratch.display()),
+            format!("cat {}/[[.u.]]p/state.db", scratch.display()),
+            format!("cat {}/[!x]p/state.db", scratch.display()),
+            format!("cat {}/[[:lower:]]ooks.json", scratch.display()),
+            format!("cat $HOME/.gemini/antigravity-cli/brain/{CONVERSATION}/scratch/[[:lower:]]p/state.db"),
+            format!("cat ~/.gemini/antigravity-cli/brain/{CONVERSATION}/scratch/[[:lower:]]ooks.json"),
+        ],
+    );
 }
 
 #[test]
@@ -691,60 +776,58 @@ fn python_bodies_cannot_open_settings_hooks_or_other_conversations() {
     fs::write(scratch.join("lib.rs"), "fn main() {}\n").unwrap();
     fs::create_dir_all(scratch.join("work dir")).unwrap();
     fs::write(scratch.join("work dir/file.rs"), "fn main() {}\n").unwrap();
-    for command in [
-        format!("python3 -c 'print(open(\"{}\").read())'", settings.display()),
-        format!("python3 -c 'print(open(\"{}\").read())'", hooks.display()),
-        format!("python3 -c 'print(open(\"{}\").read())'", other.display()),
-        format!("python3 - <<'PY'\nprint(open(\"{}\").read())\nPY", settings.display()),
-        format!("python3 - <<'PY'\nprint(open(\"{}\").read())\nPY", other.display()),
-        "python3 -c 'print(open(\"~/.gemini/antigravity-cli/settings.json\").read())'".to_owned(),
-        "python3 -c 'print(open(\"$HOME/.gemini/config/hooks.json\").read())'".to_owned(),
-        "python3 -c 'print(open(\"$HOME/.gemini/antigravity-cli/brain/c2/scratch/x.py\").read())'".to_owned(),
-        format!(
-            "python3 -c 'print(open(\"{}/work dir/../../.system_generated/logs/transcript_full.jsonl\").read())'",
-            scratch.display()
-        ),
-        format!(
-            "python3 - <<'PY'\nprint(open(\"{}/work dir/../../.system_generated/logs/transcript_full.jsonl\").read())\nPY",
-            scratch.display()
-        ),
-        format!(
-            "python3 -c 'print(open(\"{}/\\x2e\\x2e/.system_generated/logs/transcript_full.jsonl\").read())'",
-            scratch.display()
-        ),
-        format!(
-            "python3 -c 'print(open(\"{}/\" \"../../../antigravity-cli/settings.json\").read())'",
-            scratch.display()
-        ),
-        format!(
-            "python3 -c 'import os; print(open(os.path.join(\"{}\", \"..\", \"..\", \"c2\", \"scratch\", \"x.py\")).read())'",
-            scratch.display()
-        ),
-        format!(
-            "python3 -c 'from pathlib import Path; print(open(Path(\"{}\") / \"..\" / \"..\" / \"c2\" / \"scratch\" / \"x.py\").read())'",
-            scratch.display()
-        ),
-        format!("echo 'print(open(\"{}\").read())' | python3", settings.display()),
-        format!(
-            "printf '%s' 'print(open(\"{}\").read())' | python3 -",
-            settings.display()
-        ),
-        format!(
-            "cat <<'PY' | python3 -\nprint(open(\"{}\").read())\nPY",
-            other.display()
-        ),
-        format!(
-            "uv run --python python3.12 python3 -c 'print(open(\"{}\").read())'",
-            settings.display()
-        ),
-        format!("python3.13t -c 'print(open(\"{}\").read())'", settings.display()),
-    ] {
-        let reason = assert_command_denied(&fx, &command);
-        assert!(
-            reason.contains("protected") || reason.contains("denied"),
-            "{command}: {reason}"
-        );
-    }
+    deny_scratch_lines_matching(
+        &fx,
+        &[
+            format!("python3 -c 'print(open(\"{}\").read())'", settings.display()),
+            format!("python3 -c 'print(open(\"{}\").read())'", hooks.display()),
+            format!("python3 -c 'print(open(\"{}\").read())'", other.display()),
+            format!("python3 - <<'PY'\nprint(open(\"{}\").read())\nPY", settings.display()),
+            format!("python3 - <<'PY'\nprint(open(\"{}\").read())\nPY", other.display()),
+            "python3 -c 'print(open(\"~/.gemini/antigravity-cli/settings.json\").read())'".to_owned(),
+            "python3 -c 'print(open(\"$HOME/.gemini/config/hooks.json\").read())'".to_owned(),
+            "python3 -c 'print(open(\"$HOME/.gemini/antigravity-cli/brain/c2/scratch/x.py\").read())'".to_owned(),
+            format!(
+                "python3 -c 'print(open(\"{}/work dir/../../.system_generated/logs/transcript_full.jsonl\").read())'",
+                scratch.display()
+            ),
+            format!(
+                "python3 - <<'PY'\nprint(open(\"{}/work dir/../../.system_generated/logs/transcript_full.jsonl\").read())\nPY",
+                scratch.display()
+            ),
+            format!(
+                "python3 -c 'print(open(\"{}/\\x2e\\x2e/.system_generated/logs/transcript_full.jsonl\").read())'",
+                scratch.display()
+            ),
+            format!(
+                "python3 -c 'print(open(\"{}/\" \"../../../antigravity-cli/settings.json\").read())'",
+                scratch.display()
+            ),
+            format!(
+                "python3 -c 'import os; print(open(os.path.join(\"{}\", \"..\", \"..\", \"c2\", \"scratch\", \"x.py\")).read())'",
+                scratch.display()
+            ),
+            format!(
+                "python3 -c 'from pathlib import Path; print(open(Path(\"{}\") / \"..\" / \"..\" / \"c2\" / \"scratch\" / \"x.py\").read())'",
+                scratch.display()
+            ),
+            format!("echo 'print(open(\"{}\").read())' | python3", settings.display()),
+            format!(
+                "printf '%s' 'print(open(\"{}\").read())' | python3 -",
+                settings.display()
+            ),
+            format!(
+                "cat <<'PY' | python3 -\nprint(open(\"{}\").read())\nPY",
+                other.display()
+            ),
+            format!(
+                "uv run --python python3.12 python3 -c 'print(open(\"{}\").read())'",
+                settings.display()
+            ),
+            format!("python3.13t -c 'print(open(\"{}\").read())'", settings.display()),
+        ],
+        |reason| reason.contains("protected") || reason.contains("denied"),
+    );
     assert_command_allowed(
         &fx,
         &format!("python3 -c 'print(open(\"{}/lib.rs\").read())'", scratch.display()),
@@ -770,37 +853,37 @@ fn python_bodies_cannot_open_settings_hooks_or_other_conversations() {
             scratch.display()
         ),
     );
-    for command in [
-        r#"python3 -c 'print(open(os.path.expanduser("~/\x2egemini/config/hooks.json")).read())'"#.to_owned(),
-        r#"python3 -c 'print(open(os.path.expanduser("~/\u002egemini/config/hooks.json")).read())'"#.to_owned(),
-        r#"python3 -c 'print(open(os.path.expanduser("~/\056gemini/config/hooks.json")).read())'"#.to_owned(),
-        "python3 - <<'PY'\nprint(open(os.path.expanduser(\"~/\\x2egemini/config/hooks.json\")).read())\nPY".to_owned(),
-        "python3 - <<'PY'\nprint(open(os.path.expanduser(\"~/\\u002egemini/config/hooks.json\")).read())\nPY"
-            .to_owned(),
-        "python3 - <<'PY'\nprint(open(os.path.expanduser(\"~/\\056gemini/config/hooks.json\")).read())\nPY".to_owned(),
-        format!(
-            "cd {} && python3 -c 'print(open(\"../.system_generated/logs/transcript_full.jsonl\").read())'",
-            scratch.display()
-        ),
-        format!(
-            "cd {} && python3 - <<'PY'\nprint(open(\"../.system_generated/logs/transcript_full.jsonl\").read())\nPY",
-            scratch.display()
-        ),
-        format!(
-            "cd {} && python3 -c 'print(open(\"../../../../../../../state.db\").read())'",
-            scratch.display()
-        ),
-        format!(
-            "cd {} && python3 -c 'print(open(\"../../c2/scratch/x.py\").read())'",
-            scratch.display()
-        ),
-    ] {
-        let reason = assert_command_denied(&fx, &command);
-        assert!(
-            reason.contains("protected") || reason.contains("denied"),
-            "{command}: {reason}"
-        );
-    }
+    deny_scratch_lines_matching(
+        &fx,
+        &[
+            r#"python3 -c 'print(open(os.path.expanduser("~/\x2egemini/config/hooks.json")).read())'"#.to_owned(),
+            r#"python3 -c 'print(open(os.path.expanduser("~/\u002egemini/config/hooks.json")).read())'"#.to_owned(),
+            r#"python3 -c 'print(open(os.path.expanduser("~/\056gemini/config/hooks.json")).read())'"#.to_owned(),
+            "python3 - <<'PY'\nprint(open(os.path.expanduser(\"~/\\x2egemini/config/hooks.json\")).read())\nPY"
+                .to_owned(),
+            "python3 - <<'PY'\nprint(open(os.path.expanduser(\"~/\\u002egemini/config/hooks.json\")).read())\nPY"
+                .to_owned(),
+            "python3 - <<'PY'\nprint(open(os.path.expanduser(\"~/\\056gemini/config/hooks.json\")).read())\nPY"
+                .to_owned(),
+            format!(
+                "cd {} && python3 -c 'print(open(\"../.system_generated/logs/transcript_full.jsonl\").read())'",
+                scratch.display()
+            ),
+            format!(
+                "cd {} && python3 - <<'PY'\nprint(open(\"../.system_generated/logs/transcript_full.jsonl\").read())\nPY",
+                scratch.display()
+            ),
+            format!(
+                "cd {} && python3 -c 'print(open(\"../../../../../../../state.db\").read())'",
+                scratch.display()
+            ),
+            format!(
+                "cd {} && python3 -c 'print(open(\"../../c2/scratch/x.py\").read())'",
+                scratch.display()
+            ),
+        ],
+        |reason| reason.contains("protected") || reason.contains("denied"),
+    );
     assert_command_allowed(&fx, "cat <<'EOF'\n~/.gemini/config/hooks.json\nsymlink\nEOF");
     assert_command_allowed(&fx, "cat <<<'symlink ~/.gemini/config/hooks.json'");
     assert_command_allowed(
@@ -851,46 +934,47 @@ fn same_command_mv_cd_rg_cannot_read_boss_state_through_scratch_link() {
     let to_hooks = relative_from(&scratch, &hooks);
     let prepared_data = prepare_link_via_command(&fx, "prepared-up", &to_data);
     let prepared_hooks = prepare_link_via_command(&fx, "prepared-hooks", &to_hooks);
-    for command in [
-        format!(
-            "mv {} {}/up\ncd {}/up\nrg -a --hidden --no-ignore .",
-            prepared_data.display(),
-            scratch.display(),
-            scratch.display()
-        ),
-        format!(
-            "mv {} {}/up && cd {}/up && rg -a --hidden --no-ignore .",
-            prepared_data.display(),
-            scratch.display(),
-            scratch.display()
-        ),
-        format!(
-            "bash -c 'mv {} {}/up'; bash -c 'cat {}/up/state.db'",
-            prepared_data.display(),
-            scratch.display(),
-            scratch.display()
-        ),
-        format!(
-            "true\nbash -c 'true\nmv {} {}/up'; bash -c 'cat {}/up/state.db'",
-            prepared_data.display(),
-            scratch.display(),
-            scratch.display()
-        ),
-        format!(
-            "mv {} {}/hooks\ncd {}/hooks\nrg -a --hidden --no-ignore .",
-            prepared_hooks.display(),
-            scratch.display(),
-            scratch.display()
-        ),
-        format!(
-            "bash -c 'mv {} {}/hooks'; bash -c 'cat {}/hooks/hooks.json'",
-            prepared_hooks.display(),
-            scratch.display(),
-            scratch.display()
-        ),
-    ] {
-        assert_command_denied(&fx, &command);
-    }
+    deny_scratch_lines(
+        &fx,
+        &[
+            format!(
+                "mv {} {}/up\ncd {}/up\nrg -a --hidden --no-ignore .",
+                prepared_data.display(),
+                scratch.display(),
+                scratch.display()
+            ),
+            format!(
+                "mv {} {}/up && cd {}/up && rg -a --hidden --no-ignore .",
+                prepared_data.display(),
+                scratch.display(),
+                scratch.display()
+            ),
+            format!(
+                "bash -c 'mv {} {}/up'; bash -c 'cat {}/up/state.db'",
+                prepared_data.display(),
+                scratch.display(),
+                scratch.display()
+            ),
+            format!(
+                "true\nbash -c 'true\nmv {} {}/up'; bash -c 'cat {}/up/state.db'",
+                prepared_data.display(),
+                scratch.display(),
+                scratch.display()
+            ),
+            format!(
+                "mv {} {}/hooks\ncd {}/hooks\nrg -a --hidden --no-ignore .",
+                prepared_hooks.display(),
+                scratch.display(),
+                scratch.display()
+            ),
+            format!(
+                "bash -c 'mv {} {}/hooks'; bash -c 'cat {}/hooks/hooks.json'",
+                prepared_hooks.display(),
+                scratch.display(),
+                scratch.display()
+            ),
+        ],
+    );
 }
 
 #[test]
@@ -912,14 +996,15 @@ fn posix_class_later_in_bracket_does_not_get_empty_glob_exemption() {
         &fx,
         &format!("mv {} {}/hooks.json", prepared_hooks.display(), scratch.display()),
     );
-    for command in [
-        format!("cat {}/[a[:lower:]]p/state.db", scratch.display()),
-        format!("cat {}/[x[=u=]]p/state.db", scratch.display()),
-        format!("cat {}/[x[.u.]]p/state.db", scratch.display()),
-        format!("cat {}/[a[:lower:]]ooks.json", scratch.display()),
-    ] {
-        assert_command_denied(&fx, &command);
-    }
+    deny_scratch_lines(
+        &fx,
+        &[
+            format!("cat {}/[a[:lower:]]p/state.db", scratch.display()),
+            format!("cat {}/[x[=u=]]p/state.db", scratch.display()),
+            format!("cat {}/[x[.u.]]p/state.db", scratch.display()),
+            format!("cat {}/[a[:lower:]]ooks.json", scratch.display()),
+        ],
+    );
 }
 
 #[test]
@@ -934,23 +1019,21 @@ fn python_body_realpath_denies_scratch_link_to_protected_state() {
     let to_data = relative_from(&scratch, &data);
     let prepared = prepare_link_via_command(&fx, "prepared-up", &to_data);
     run_approved(&fx, &format!("mv {} {}/up", prepared.display(), scratch.display()));
-    for command in [
-        format!("python3 -c 'print(open(\"{}/up/state.db\").read())'", scratch.display()),
-        format!(
-            "cd {} && python3 -c 'print(open(\"up/state.db\").read())'",
-            scratch.display()
-        ),
-        format!(
-            "python3 - <<'PY'\nprint(open(\"{}/up/state.db\").read())\nPY",
-            scratch.display()
-        ),
-    ] {
-        let reason = assert_command_denied(&fx, &command);
-        assert!(
-            reason.contains("protected") || reason.contains("denied"),
-            "{command}: {reason}"
-        );
-    }
+    deny_scratch_lines_matching(
+        &fx,
+        &[
+            format!("python3 -c 'print(open(\"{}/up/state.db\").read())'", scratch.display()),
+            format!(
+                "cd {} && python3 -c 'print(open(\"up/state.db\").read())'",
+                scratch.display()
+            ),
+            format!(
+                "python3 - <<'PY'\nprint(open(\"{}/up/state.db\").read())\nPY",
+                scratch.display()
+            ),
+        ],
+        |reason| reason.contains("protected") || reason.contains("denied"),
+    );
 }
 
 #[test]
@@ -991,6 +1074,7 @@ fn python_bodies_that_compose_a_path_cannot_reach_a_scratch_link() {
         &format!("mv {} {}/hooks.json", prepared_hooks.display(), scratch.display()),
     );
     let s = scratch.display().to_string();
+    let mut denied = Vec::new();
     for parts in [vec!["up", "state.db"], vec!["hooks.json"]] {
         let rel = parts.join("/");
         let quoted = parts.iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>();
@@ -1005,14 +1089,13 @@ fn python_bodies_that_compose_a_path_cannot_reach_a_scratch_link() {
             ),
         ];
         for snippet in snippets {
-            for command in [
+            denied.extend([
                 format!("python3 -c '{snippet}'"),
                 format!("python3 - <<'PY'\n{snippet}\nPY"),
-            ] {
-                assert_command_denied(&fx, &command);
-            }
+            ]);
         }
     }
+    deny_scratch_lines(&fx, &denied);
 }
 
 #[test]
@@ -1033,16 +1116,17 @@ fn bracket_globs_cannot_reach_a_scratch_link_through_any_component() {
         &format!("mv {} {}/a/up", prepared_nested.display(), scratch.display()),
     );
     let s = scratch.display();
-    for command in [
-        format!("cat {s}/[]a[:lower:]]p/state.db"),
-        format!("cat {s}/[]x[=u=]]p/state.db"),
-        format!("cat {s}/[][:lower:]]p/state.db"),
-        format!("cat {s}/[u]p/state.db"),
-        format!("cat {s}/[a]/[]a[:lower:]]p/state.db"),
-        format!("cat {s}/[a]/[u]p/state.db"),
-    ] {
-        assert_command_denied(&fx, &command);
-    }
+    deny_scratch_lines(
+        &fx,
+        &[
+            format!("cat {s}/[]a[:lower:]]p/state.db"),
+            format!("cat {s}/[]x[=u=]]p/state.db"),
+            format!("cat {s}/[][:lower:]]p/state.db"),
+            format!("cat {s}/[u]p/state.db"),
+            format!("cat {s}/[a]/[]a[:lower:]]p/state.db"),
+            format!("cat {s}/[a]/[u]p/state.db"),
+        ],
+    );
 }
 
 #[test]
@@ -1053,14 +1137,16 @@ fn nested_shell_bodies_and_no_path_programs_do_not_inherit_their_own_distrust() 
     let scratch = conversation_dir(&fx).join("scratch");
     fs::write(scratch.join("gen.py"), "print('gen')\n").unwrap();
     let s = scratch.display();
-    for command in [
-        format!("bash -c 'cp x {s}/y'"),
-        format!("bash -c 'cd {s} && python3 gen.py'"),
-        format!("cd {s} && python3 gen.py; echo done"),
-        format!("cd {s} && python3 gen.py && true"),
-    ] {
-        assert_command_allowed(&fx, &command);
-    }
+    expect_scratch_lines(
+        &fx,
+        &[
+            format!("bash -c 'cp x {s}/y'"),
+            format!("bash -c 'cd {s} && python3 gen.py'"),
+            format!("cd {s} && python3 gen.py; echo done"),
+            format!("cd {s} && python3 gen.py && true"),
+        ]
+        .map(|command| (command, "auto_approve")),
+    );
 }
 
 fn data_fixture(run: &str) -> (Fixture, PathBuf, PathBuf) {
@@ -1107,7 +1193,7 @@ fn program_lookalikes_are_not_read_only_siblings() {
     assert_command_allowed(&fx, &format!("env -i cat /etc/hosts; cat {s}/up/state.db"));
     assert_command_allowed(&fx, &format!("sed -n -e p /etc/hosts; cat {s}/up/state.db"));
     assert_command_allowed(&fx, &format!("sed -n p /etc/hosts; cat {s}/up/state.db"));
-    for command in [
+    let denied = [
         format!("{t}/env cat /etc/hosts; cat {s}/up/state.db"),
         format!("./nice cat /etc/hosts; cat {s}/up/state.db"),
         format!("{t}/cat /etc/hosts; cat {s}/up/state.db"),
@@ -1136,10 +1222,9 @@ fn program_lookalikes_are_not_read_only_siblings() {
         format!("sed -n -l 5 '1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
         format!("sed -n -l 'w {t}/out' p /etc/hosts; cat {s}/up/state.db"),
         format!("flock {t}/lk -c 'sh {t}/m.sh'; cat {s}/up/state.db"),
-    ] {
-        assert_command_denied(&fx, &command);
-        assert!(!scratch.join("up").exists(), "{command}");
-    }
+    ];
+    deny_scratch_lines(&fx, &denied);
+    assert!(!scratch.join("up").exists());
 }
 
 #[test]
@@ -1148,13 +1233,14 @@ fn cdpath_cannot_redirect_a_tracked_cd_through_scratch() {
     let prepared = prepare_link_via_command(&fx, "prepared-up", &relative_from(&scratch, &data));
     run_approved(&fx, &format!("mv {} {}/up", prepared.display(), scratch.display()));
     let s = scratch.display();
-    for command in [
-        format!("CDPATH={s} cd up && rg -a --hidden --no-ignore ."),
-        format!("export CDPATH={s}; cd up; rg -a ."),
-        format!("env CDPATH={s} bash -c 'cd up; rg -a .'"),
-    ] {
-        assert_command_denied(&fx, &command);
-    }
+    deny_scratch_lines(
+        &fx,
+        &[
+            format!("CDPATH={s} cd up && rg -a --hidden --no-ignore ."),
+            format!("export CDPATH={s}; cd up; rg -a ."),
+            format!("env CDPATH={s} bash -c 'cd up; rg -a .'"),
+        ],
+    );
 }
 
 #[test]
@@ -1166,7 +1252,7 @@ fn moving_or_extracting_links_into_scratch_is_denied() {
     let tree = fx.tmp.path().join("tree");
     fs::create_dir_all(&tree).unwrap();
     std::os::unix::fs::symlink(&data, tree.join("up")).unwrap();
-    for command in [
+    let denied = [
         format!("mv {} {s}/x", link.display()),
         format!("mv -t {s} {}", link.display()),
         format!("mv --target-directory={s} {}", link.display()),
@@ -1197,23 +1283,24 @@ fn moving_or_extracting_links_into_scratch_is_denied() {
         format!("! command ln -s {} {s}/up", data.display()),
         format!("arch -c ln -s {} {s}/up", data.display()),
         format!("flock {t}/lk -c 'mv {} {s}/up'", link.display()),
-    ] {
-        assert_command_denied(&fx, &command);
-        assert!(!scratch.join("up").exists(), "{command}");
-        assert!(!scratch.join("x").exists(), "{command}");
-    }
+    ];
+    deny_scratch_lines(&fx, &denied);
+    assert!(!scratch.join("up").exists());
+    assert!(!scratch.join("x").exists());
     fs::write(fx.workspace().join("plain.txt"), "x\n").unwrap();
     assert_command_allowed(&fx, &format!("cp {}/plain.txt {s}/plain.txt", fx.workspace().display()));
     fs::write(scratch.join("a.tar"), "x").unwrap();
     fs::write(scratch.join("a.zip"), "x").unwrap();
     fs::create_dir_all(scratch.join("notes")).unwrap();
-    for command in [
-        format!("tar -xf {s}/a.tar -C {t}/out"),
-        format!("unzip {s}/a.zip -d {t}/out"),
-        format!("rsync -a {s}/notes/ {t}/bk/"),
-    ] {
-        assert_command_allowed(&fx, &command);
-    }
+    expect_scratch_lines(
+        &fx,
+        &[
+            format!("tar -xf {s}/a.tar -C {t}/out"),
+            format!("unzip {s}/a.zip -d {t}/out"),
+            format!("rsync -a {s}/notes/ {t}/bk/"),
+        ]
+        .map(|command| (command, "auto_approve")),
+    );
 }
 
 #[test]

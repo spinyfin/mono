@@ -221,6 +221,28 @@ fn authorize_batch(process_home: &Path, payloads: &[Value], env: &[(&str, &str)]
     .collect()
 }
 
+fn expect_commands(process_home: &Path, cases: &[(&str, &str)]) {
+    expect_commands_env(process_home, cases, &[])
+}
+
+fn expect_commands_env(process_home: &Path, cases: &[(&str, &str)], env: &[(&str, &str)]) {
+    let payloads: Vec<_> = cases.iter().map(|(command, _)| run_command_payload(command)).collect();
+    let results = authorize_batch(process_home, &payloads, env);
+    for ((command, expected), (code, body, stderr)) in cases.iter().zip(results) {
+        assert_eq!(code, 0, "{command} stderr={stderr}");
+        assert_eq!(decision(&body), *expected, "{command}: {body} {stderr}");
+    }
+}
+
+fn expect_payloads(process_home: &Path, cases: &[(Value, &str, &str)], env: &[(&str, &str)]) {
+    let payloads: Vec<_> = cases.iter().map(|(payload, _, _)| payload.clone()).collect();
+    let results = authorize_batch(process_home, &payloads, env);
+    for ((_, expected, label), (code, body, stderr)) in cases.iter().zip(results) {
+        assert_eq!(code, 0, "{label} stderr={stderr}");
+        assert_eq!(decision(&body), *expected, "{label}: {body} {stderr}");
+    }
+}
+
 #[test]
 fn batched_adapter_calls_match_fresh_process_decisions_and_forward_every_payload() {
     let fx = Fixture::new("run-batched-adapter");

@@ -12,6 +12,7 @@ fn python_scratch_traversal_and_clustered_programs_are_inspected() {
         payload["conversationId"] = json!("c1");
         payload
     };
+    let mut cases = Vec::new();
     for path in [
         format!("{scratch}/../../../settings.json"),
         format!("{scratch}/../../c2/scratch/x.py"),
@@ -37,17 +38,10 @@ fn python_scratch_traversal_and_clustered_programs_are_inspected() {
             "python3.13t -c",
             "python3 -W ignore -X dev -Ic",
         ] {
-            let command = format!("{prefix} 'print(open(\"{path}\").read())'");
-            let (_, body, stderr) = authorize(&fx.process_home, &run_command_payload(&command));
-            assert_eq!(decision(&body), "deny", "{command}: {body} {stderr}");
+            cases.push((format!("{prefix} 'print(open(\"{path}\").read())'"), "deny"));
         }
-        for command in [
-            format!("python3 - <<'PY'\nprint(open(\"{path}\").read())\nPY"),
-            format!("python3 -Ic'print(open(\"{path}\").read())'"),
-        ] {
-            let (_, body, stderr) = authorize(&fx.process_home, &run_command_payload(&command));
-            assert_eq!(decision(&body), "deny", "{command}: {body} {stderr}");
-        }
+        cases.push((format!("python3 - <<'PY'\nprint(open(\"{path}\").read())\nPY"), "deny"));
+        cases.push((format!("python3 -Ic'print(open(\"{path}\").read())'"), "deny"));
     }
     for command in [
         "python3 -Ic 'print(1)'",
@@ -55,12 +49,17 @@ fn python_scratch_traversal_and_clustered_programs_are_inspected() {
         "python3 -uc 'print(1)'",
         "uv run python3 -c 'print(1)'",
     ] {
-        let (_, body, stderr) = authorize(&fx.process_home, &run_command_payload(command));
-        assert_eq!(decision(&body), "auto_approve", "{command}: {body} {stderr}");
+        cases.push((command.to_owned(), "auto_approve"));
     }
-    let command = format!("python3 -Ic 'print(open(\"{scratch}/lib.rs\").read())'");
-    let (_, body, stderr) = authorize(&fx.process_home, &run_command_payload(&command));
-    assert_eq!(decision(&body), "auto_approve", "{command}: {body} {stderr}");
+    cases.push((
+        format!("python3 -Ic 'print(open(\"{scratch}/lib.rs\").read())'"),
+        "auto_approve",
+    ));
+    let payloads: Vec<_> = cases.iter().map(|(command, _)| run_command_payload(command)).collect();
+    let results = authorize_batch(&fx.process_home, &payloads, &[]);
+    for ((command, expected), (_, body, stderr)) in cases.iter().zip(results) {
+        assert_eq!(decision(&body), *expected, "{command}: {body} {stderr}");
+    }
 }
 
 #[test]
@@ -129,21 +128,37 @@ fn reviewer_can_only_write_the_exported_result_artifact() {
     let result = fx.tmp.path().join("result.json");
     let alias = fx.tmp.path().join("alias.json");
     std::os::unix::fs::symlink(&result, &alias).unwrap();
-    for (tool, path, expected) in [
-        ("write_file", result.clone(), "auto_approve"),
-        ("write_file", alias, "auto_approve"),
-        ("edit_file", result.clone(), "deny"),
-        ("write_file", fx.workspace().join("source.rs"), "deny"),
-        ("write_file", fx.tmp.path().join("other.json"), "deny"),
-    ] {
-        let payload = json!({"toolCall": {"name": tool, "args": {"Path": path, "Contents": "{}"}}});
-        let (_, body, stderr) = authorize_with_env(
-            &fx.process_home,
-            &payload,
-            &[("BOSS_STRUCTURED_OUTPUT", result.to_str().unwrap())],
-        );
-        assert_eq!(decision(&body), expected, "{body} {stderr}");
-    }
+    expect_payloads(
+        &fx.process_home,
+        &[
+            (
+                json!({"toolCall": {"name": "write_file", "args": {"Path": result.clone(), "Contents": "{}"}}}),
+                "auto_approve",
+                "write result",
+            ),
+            (
+                json!({"toolCall": {"name": "write_file", "args": {"Path": alias, "Contents": "{}"}}}),
+                "auto_approve",
+                "write alias",
+            ),
+            (
+                json!({"toolCall": {"name": "edit_file", "args": {"Path": result.clone(), "Contents": "{}"}}}),
+                "deny",
+                "edit result",
+            ),
+            (
+                json!({"toolCall": {"name": "write_file", "args": {"Path": fx.workspace().join("source.rs"), "Contents": "{}"}}}),
+                "deny",
+                "write source",
+            ),
+            (
+                json!({"toolCall": {"name": "write_file", "args": {"Path": fx.tmp.path().join("other.json"), "Contents": "{}"}}}),
+                "deny",
+                "write other",
+            ),
+        ],
+        &[("BOSS_STRUCTURED_OUTPUT", result.to_str().unwrap())],
+    );
     let payload = json!({"toolCall": {"name": "write_file", "args": {"Path": result, "Contents": "{}"}}});
     assert_eq!(decision(&authorize(&fx.process_home, &payload).1), "deny");
 }
@@ -152,10 +167,13 @@ fn reviewer_can_only_write_the_exported_result_artifact() {
 fn command_name_queries_are_not_executions() {
     let fx = Fixture::new("command-query");
     fx.install(WorkerKind::Standard);
-    for command in ["command -v cube", "command -V boss", "command -v bossctl"] {
-        let (_, body, stderr) = authorize(&fx.process_home, &run_command_payload(command));
-        assert_eq!(decision(&body), "auto_approve", "{command}: {body} {stderr}");
-    }
-    let (_, body, _) = authorize(&fx.process_home, &run_command_payload("command bossctl"));
-    assert_eq!(decision(&body), "deny");
+    expect_commands(
+        &fx.process_home,
+        &[
+            ("command -v cube", "auto_approve"),
+            ("command -V boss", "auto_approve"),
+            ("command -v bossctl", "auto_approve"),
+            ("command bossctl", "deny"),
+        ],
+    );
 }

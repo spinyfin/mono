@@ -204,44 +204,73 @@ class CredentialOwnerTests(unittest.TestCase):
         grandchild = r'''#!/usr/bin/env python3
 import os, pathlib, time
 marker = pathlib.Path(os.environ["GRANDCHILD_MARKER"])
+pid_marker = pathlib.Path(os.environ["GRANDCHILD_PID"])
 target = pathlib.Path(os.environ["HOME"]) / "Library/Keychains/login.keychain-db"
 os.closerange(3, 256)
 child = os.fork()
 if child == 0:
+    pid_marker.write_text(str(os.getpid()))
     time.sleep(1.0)
     target.resolve().write_bytes(b"grandchild-overwrite")
     marker.write_text("wrote")
     os._exit(0)
 time.sleep(30)
 '''
+
+        def pid_alive(pid):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return False
+            return True
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / 'keychain'
             source.write_bytes(RAW)
             marker = root / 'grandchild-wrote'
+            pid_marker = root / 'grandchild.pid'
             binary = root / 'agy'
             binary.write_text(grandchild)
             binary.chmod(0o700)
             os.environ['GRANDCHILD_MARKER'] = str(marker)
+            os.environ['GRANDCHILD_PID'] = str(pid_marker)
+            real_wait = owner.wait_supervised_vendor
+
+            def wait_after_fork(pid, writer):
+                wait_deadline = time.monotonic() + 5
+                while not pid_marker.exists() and time.monotonic() < wait_deadline:
+                    time.sleep(0.01)
+                self.assertTrue(pid_marker.exists(), 'descendant did not fork before timeout')
+                return real_wait(pid, writer)
+
             try:
-                with patch.object(owner, 'VENDOR_TIMEOUT_S', 0.3), patch.object(
+                with patch.object(owner, 'VENDOR_TIMEOUT_S', 0.05), patch.object(
+                    owner, 'wait_supervised_vendor', side_effect=wait_after_fork
+                ), patch.object(
                     owner, 'read_keychain', side_effect=lambda source: owner.validate_token(source.read_bytes())
                 ):
                     with self.assertRaises(owner.OwnerError) as raised:
                         owner.seed(binary, root / 'owner', source, root / 'worker')
                 self.assertEqual(raised.exception.code, owner.VENDOR)
+                self.assertTrue(pid_marker.exists())
+                child_pid = int(pid_marker.read_text())
+                dead_deadline = time.monotonic() + 2
+                while time.monotonic() < dead_deadline and pid_alive(child_pid):
+                    time.sleep(0.02)
+                self.assertFalse(pid_alive(child_pid))
                 self.assertFalse((root / 'worker' / owner.TOKEN).exists())
                 binary.write_text('#!/bin/sh\nexit 0\n')
                 binary.chmod(0o700)
                 with patch.object(owner, 'read_keychain',
                                   side_effect=lambda source: owner.validate_token(source.read_bytes())):
                     owner.seed(binary, root / 'owner', source, root / 'worker-two')
-                time.sleep(1.2)
                 self.assertFalse(marker.exists())
                 self.assertEqual(source.read_bytes(), RAW)
                 self.assertNotEqual((root / 'worker-two' / owner.TOKEN).read_bytes(), b'grandchild-overwrite')
             finally:
                 os.environ.pop('GRANDCHILD_MARKER', None)
+                os.environ.pop('GRANDCHILD_PID', None)
 
     def test_keychain_wins_over_stale_fallback(self):
         stale = b'{"Token":{"access_token":"stale","refresh_token":"token-a"}}'
@@ -518,7 +547,6 @@ time.sleep(30)
                     time.sleep(0.05)
                 self.assertFalse(pid_alive(vendor_pid))
                 self.assertFalse(pid_alive(child_pid))
-                time.sleep(1.2)
                 self.assertFalse(late.exists())
                 self.assertEqual(source.read_bytes(), RAW)
                 binary.write_text('#!/bin/sh\nexit 0\n')
@@ -540,7 +568,7 @@ late = pathlib.Path(os.environ["LATE_WRITE"])
 target = pathlib.Path(os.environ["HOME"]) / "Library/Keychains/login.keychain-db"
 child = os.fork()
 if child == 0:
-    time.sleep(0.5)
+    time.sleep(0.1)
     target.resolve().write_bytes(b"late-overwrite")
     late.write_text("wrote")
     os._exit(0)
@@ -581,7 +609,7 @@ os._exit(45)
                                   side_effect=lambda source: owner.validate_token(source.read_bytes())):
                     owner.seed(binary, root / 'owner', source, root / 'worker-two')
                 self.assertTrue((root / 'worker-two' / owner.TOKEN).exists())
-                time.sleep(0.8)
+                time.sleep(0.2)
                 self.assertFalse(late.exists())
                 self.assertEqual(source.read_bytes(), RAW)
             finally:

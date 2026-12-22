@@ -4,7 +4,7 @@ use super::*;
 fn standard_shell_execution_positions_preserve_denials() {
     let fx = Fixture::new("run-execution-edges");
     fx.install(WorkerKind::Standard);
-    for command in [
+    let mut cases: Vec<(&str, &str)> = [
         "2>/dev/null sudo id",
         "2>/dev/null rm -rf /tmp/x",
         "2>/dev/null bossctl status",
@@ -50,35 +50,42 @@ fn standard_shell_execution_positions_preserve_denials() {
         "cd ~ && sh -c 'mv .gemini x'",
         "cd ~ && rm .gemini/config/hooks.*",
         "cat ~/.gem*/config/*",
-    ] {
-        let (_, body, stderr) = authorize(&fx.process_home, &run_command_payload(command));
-        assert_eq!(decision(&body), "deny", "{command}: {body} {stderr}");
-    }
-    for command in [
-        "rg hooks.json tools/boss",
-        "cat some/other/hooks.json",
-        "cd tools 2>/dev/null && ls",
-        "echo ok >/dev/null",
-        "echo ok 2>&1",
-    ] {
-        let (_, body, stderr) = authorize(&fx.process_home, &run_command_payload(command));
-        assert_eq!(decision(&body), "auto_approve", "{command}: {body} {stderr}");
-    }
+    ]
+    .into_iter()
+    .map(|command| (command, "deny"))
+    .collect();
+    cases.extend(
+        [
+            "rg hooks.json tools/boss",
+            "cat some/other/hooks.json",
+            "cd tools 2>/dev/null && ls",
+            "echo ok >/dev/null",
+            "echo ok 2>&1",
+        ]
+        .into_iter()
+        .map(|command| (command, "auto_approve")),
+    );
+    expect_commands(&fx.process_home, &cases);
 }
 
 #[test]
 fn substitutions_are_denied_at_each_shell_depth() {
     let fx = Fixture::new("run-nested-substitutions");
     fx.install(WorkerKind::Standard);
+    let mut cases = Vec::new();
     for forbidden in ["rm -rf /tmp/x", "sudo id", "git push"] {
         for substitution in [format!("`{forbidden}`"), format!("$({forbidden})")] {
             let mut command = format!("echo {substitution}");
             for _ in 0..2 {
                 command = format!("sh -c {}", shell_quote(&command));
-                let (_, body, stderr) = authorize(&fx.process_home, &run_command_payload(&command));
-                assert_eq!(decision(&body), "deny", "{command}: {body} {stderr}");
+                cases.push((command.clone(), "deny"));
             }
         }
+    }
+    let payloads: Vec<_> = cases.iter().map(|(command, _)| run_command_payload(command)).collect();
+    let results = authorize_batch(&fx.process_home, &payloads, &[]);
+    for ((command, expected), (_, body, stderr)) in cases.iter().zip(results) {
+        assert_eq!(decision(&body), *expected, "{command}: {body} {stderr}");
     }
 }
 
@@ -90,7 +97,7 @@ fn readonly_redirects_distinguish_files_from_descriptors() {
             c.is_standard_worker = false;
             c.is_reviewer = kind == WorkerKind::Reviewer;
         });
-        for (command, expected) in [
+        let cases = [
             ("2>/dev/null touch f", "deny"),
             ("awk '{print > \"f\"}' x", "deny"),
             ("sed -n 'w out' file", "deny"),
@@ -121,8 +128,10 @@ fn readonly_redirects_distinguish_files_from_descriptors() {
             ("sh -c 'echo x > f'", "deny"),
             ("python3 -c \"open('f','w')\"", "deny"),
             ("if true; then touch f; fi", "deny"),
-        ] {
-            let (_, body, stderr) = authorize(&fx.process_home, &run_command_payload(command));
+        ];
+        let payloads: Vec<_> = cases.iter().map(|(command, _)| run_command_payload(command)).collect();
+        let results = authorize_batch(&fx.process_home, &payloads, &[]);
+        for ((command, expected), (_, body, stderr)) in cases.into_iter().zip(results) {
             assert_eq!(decision(&body), expected, "{kind:?} {command}: {body} {stderr}");
         }
     }
@@ -181,56 +190,71 @@ fn engine_executable_variables_are_resolved_before_the_guards() {
     {
         let standard = Fixture::new("run-tool-vars-standard");
         standard.install(WorkerKind::Standard);
-        for command in [
-            "\"$BOSS_BIN\" propose done --outcome delivered --summary ok",
-            "\"${BOSS_BIN}\" propose done --outcome delivered --summary ok",
-            "\"$CUBE_BIN\" pr update --branch my-feature",
-            "\"${CUBE_BIN}\" pr update --branch my-feature",
-            "$BOSS_BIN pr status --json",
-        ] {
-            let (body, stderr) = authorize_tools(&standard, command);
-            assert_eq!(decision(&body), "auto_approve", "{command}: {body} {stderr}");
-        }
+        expect_commands_env(
+            &standard.process_home,
+            &[
+                (
+                    "\"$BOSS_BIN\" propose done --outcome delivered --summary ok",
+                    "auto_approve",
+                ),
+                (
+                    "\"${BOSS_BIN}\" propose done --outcome delivered --summary ok",
+                    "auto_approve",
+                ),
+                ("\"$CUBE_BIN\" pr update --branch my-feature", "auto_approve"),
+                ("\"${CUBE_BIN}\" pr update --branch my-feature", "auto_approve"),
+                ("$BOSS_BIN pr status --json", "auto_approve"),
+            ],
+            &[("BOSS_BIN", BOSS_BIN), ("CUBE_BIN", CUBE_BIN)],
+        );
     }
     // A progression run's grant names the program `BOSS_BIN` holds, so every
     // spelling that resolves to it is the granted verb.
     let progression = Fixture::new("run-tool-vars-progression");
     progression.install(WorkerKind::Progression);
-    for command in [
-        "\"$BOSS_BIN\" propose done --outcome delivered --summary ok",
-        "\"${BOSS_BIN}\" propose done --outcome delivered --summary ok",
-    ] {
-        let (body, stderr) = authorize_tools(&progression, command);
-        assert_eq!(decision(&body), "auto_approve", "{command}: {body} {stderr}");
-    }
+    expect_commands_env(
+        &progression.process_home,
+        &[
+            (
+                "\"$BOSS_BIN\" propose done --outcome delivered --summary ok",
+                "auto_approve",
+            ),
+            (
+                "\"${BOSS_BIN}\" propose done --outcome delivered --summary ok",
+                "auto_approve",
+            ),
+        ],
+        &[("BOSS_BIN", BOSS_BIN), ("CUBE_BIN", CUBE_BIN)],
+    );
 }
 
 #[test]
 fn engine_executable_variables_cannot_evade_structural_denies() {
     let fx = Fixture::new("run-tool-vars-negative");
     fx.install(WorkerKind::Standard);
-    for command in [
-        "BOSS_BIN=/tmp/evil \"$BOSS_BIN\" propose done",
-        "export CUBE_BIN=/tmp/evil; \"$CUBE_BIN\" pr update",
-        "unset BOSS_BIN; \"$BOSS_BIN\" propose done",
-        "env BOSS_BIN=/tmp/evil sh -c '\"$BOSS_BIN\" propose'",
-        "read BOSS_BIN; \"$BOSS_BIN\" propose",
-        "\"${BOSS_BIN:-sudo}\" id",
-        "\"${BOSS_BIN/boss/sudo}\" id",
-        "X=sudo; \"$X\" id",
-        "\"$BOSS_BIN_OTHER\" propose",
-        "\"$BOSS_BIN\" propose; sudo id",
-        "\"$BOSS_BIN\" propose && git push",
-        "\"$CUBE_BIN\" pr update $(sudo id)",
-        "sh -c '\"$BOSS_BIN\" propose; sudo id'",
-        "export BOSS_{BIN,X}=/bin/sh; \"$BOSS_BIN\" -c 'sudo id'",
-        "declare -n r=BOSS_BIN; r=/bin/sh; \"$BOSS_BIN\" -c 'sudo id'",
-        "printf -v BOSS_BIN %s /bin/sh; \"$BOSS_BIN\" -c 'sudo id'",
-        "export \"$NAME=/bin/sh\"; \"$BOSS_BIN\" -c 'sudo id'",
-    ] {
-        let (body, stderr) = authorize_tools(&fx, command);
-        assert_eq!(decision(&body), "deny", "{command}: {body} {stderr}");
-    }
+    expect_commands_env(
+        &fx.process_home,
+        &[
+            ("BOSS_BIN=/tmp/evil \"$BOSS_BIN\" propose done", "deny"),
+            ("export CUBE_BIN=/tmp/evil; \"$CUBE_BIN\" pr update", "deny"),
+            ("unset BOSS_BIN; \"$BOSS_BIN\" propose done", "deny"),
+            ("env BOSS_BIN=/tmp/evil sh -c '\"$BOSS_BIN\" propose'", "deny"),
+            ("read BOSS_BIN; \"$BOSS_BIN\" propose", "deny"),
+            ("\"${BOSS_BIN:-sudo}\" id", "deny"),
+            ("\"${BOSS_BIN/boss/sudo}\" id", "deny"),
+            ("X=sudo; \"$X\" id", "deny"),
+            ("\"$BOSS_BIN_OTHER\" propose", "deny"),
+            ("\"$BOSS_BIN\" propose; sudo id", "deny"),
+            ("\"$BOSS_BIN\" propose && git push", "deny"),
+            ("\"$CUBE_BIN\" pr update $(sudo id)", "deny"),
+            ("sh -c '\"$BOSS_BIN\" propose; sudo id'", "deny"),
+            ("export BOSS_{BIN,X}=/bin/sh; \"$BOSS_BIN\" -c 'sudo id'", "deny"),
+            ("declare -n r=BOSS_BIN; r=/bin/sh; \"$BOSS_BIN\" -c 'sudo id'", "deny"),
+            ("printf -v BOSS_BIN %s /bin/sh; \"$BOSS_BIN\" -c 'sudo id'", "deny"),
+            ("export \"$NAME=/bin/sh\"; \"$BOSS_BIN\" -c 'sudo id'", "deny"),
+        ],
+        &[("BOSS_BIN", BOSS_BIN), ("CUBE_BIN", CUBE_BIN)],
+    );
     for value in ["", "boss"] {
         let (_, body, stderr) = authorize_with_env(
             &fx.process_home,
@@ -437,24 +461,25 @@ fn probe_kills_a_hung_forwarder_at_its_deadline() {
 fn engine_executable_variable_names_are_plain_data_outside_binding_positions() {
     let fx = Fixture::new("run-tool-var-names");
     fx.install(WorkerKind::Standard);
-    for command in [
-        "rg BOSS_BIN tools/",
-        "grep -rn CUBE_BIN .",
-        "rg 'BOSS_BIN=' tools/",
-        "printenv BOSS_BIN",
-        "grep -E 'foo$' f",
-        "awk '{print $1}' f",
-        "rg 'bar$' .",
-        "grep -n x'$' f",
-        "grep -n x\\$ f",
-        "echo cost$",
-        "printf '%s' a$",
-        "grep \"$X\" f",
-        "sed -n '10,$p' f",
-    ] {
-        let (body, stderr) = authorize_tools(&fx, command);
-        assert_eq!(decision(&body), "auto_approve", "{command}: {body} {stderr}");
-    }
+    expect_commands_env(
+        &fx.process_home,
+        &[
+            ("rg BOSS_BIN tools/", "auto_approve"),
+            ("grep -rn CUBE_BIN .", "auto_approve"),
+            ("rg 'BOSS_BIN=' tools/", "auto_approve"),
+            ("printenv BOSS_BIN", "auto_approve"),
+            ("grep -E 'foo$' f", "auto_approve"),
+            ("awk '{print $1}' f", "auto_approve"),
+            ("rg 'bar$' .", "auto_approve"),
+            ("grep -n x'$' f", "auto_approve"),
+            ("grep -n x\\$ f", "auto_approve"),
+            ("echo cost$", "auto_approve"),
+            ("printf '%s' a$", "auto_approve"),
+            ("grep \"$X\" f", "auto_approve"),
+            ("sed -n '10,$p' f", "auto_approve"),
+        ],
+        &[("BOSS_BIN", BOSS_BIN), ("CUBE_BIN", CUBE_BIN)],
+    );
     let (body, stderr) = authorize_tools(&fx, "cat \"$HOME_CONFIG\"");
     assert_eq!(decision(&body), "deny", "{body} {stderr}");
 }
@@ -468,15 +493,16 @@ fn non_writing_kinds_deny_rebinding_and_sed_option_permutation() {
             c.is_reviewer = kind == WorkerKind::Reviewer;
             c.is_review_guide = kind == WorkerKind::ReviewGuide;
         });
-        for command in [
-            "export BOSS_{BIN,X}=/bin/sh; \"$BOSS_BIN\" -c 'touch x'",
-            "declare -n r=BOSS_BIN; r=/bin/sh; \"$BOSS_BIN\" -c 'touch x'",
-            "sed -n 1p -i f",
-            "sed -n 1p -e 'w out' f",
-        ] {
-            let (body, stderr) = authorize_tools(&fx, command);
-            assert_eq!(decision(&body), "deny", "{kind:?} {command}: {body} {stderr}");
-        }
+        expect_commands_env(
+            &fx.process_home,
+            &[
+                ("export BOSS_{BIN,X}=/bin/sh; \"$BOSS_BIN\" -c 'touch x'", "deny"),
+                ("declare -n r=BOSS_BIN; r=/bin/sh; \"$BOSS_BIN\" -c 'touch x'", "deny"),
+                ("sed -n 1p -i f", "deny"),
+                ("sed -n 1p -e 'w out' f", "deny"),
+            ],
+            &[("BOSS_BIN", BOSS_BIN), ("CUBE_BIN", CUBE_BIN)],
+        );
     }
     for kind in [WorkerKind::AnswerAgent, WorkerKind::Progression] {
         let fx = Fixture::new("run-nonwriting-sed-range");
@@ -492,16 +518,18 @@ fn non_writing_kinds_deny_rebinding_and_sed_option_permutation() {
 fn quoted_worker_clis_and_literal_dollar_operands_are_not_fail_closed() {
     let fx = Fixture::new("run-dollar-ok");
     fx.install(WorkerKind::Standard);
-    for command in [
-        r#""$BOSS_BIN" propose done --outcome completed --summary x"#,
-        r#"grep -n 'x$' f"#,
-        r#"awk '{print $1}' f"#,
-        "cat <<'EOF'\n`whoami` $(id)\nEOF",
-    ] {
-        let (code, body, stderr) = authorize(&fx.process_home, &run_command_payload(command));
-        assert_eq!(code, 0, "{command} stderr={stderr}");
-        assert_eq!(decision(&body), "auto_approve", "{command}: {body} {stderr}");
-    }
+    expect_commands(
+        &fx.process_home,
+        &[
+            (
+                r#""$BOSS_BIN" propose done --outcome completed --summary x"#,
+                "auto_approve",
+            ),
+            (r#"grep -n 'x$' f"#, "auto_approve"),
+            (r#"awk '{print $1}' f"#, "auto_approve"),
+            ("cat <<'EOF'\n`whoami` $(id)\nEOF", "auto_approve"),
+        ],
+    );
     let (code, body, stderr) = authorize(&fx.process_home, &run_command_payload(r#"cat "$HOME_CONFIG""#));
     assert_eq!(code, 0, "stderr={stderr}");
     assert_eq!(decision(&body), "deny", "{body} {stderr}");
