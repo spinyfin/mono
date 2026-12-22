@@ -474,7 +474,7 @@ Read runs and tokens with `boss cost rows --experiment <key> --group-by experime
 
 The flags and control path have been retired. Automatic pre-merge verdicts use the raised bar unconditionally. The key is never reused. Historical arms remain readable with `boss cost experiment revision_gate_bar` and `boss cost rows --experiment revision_gate_bar --group-by experiment_arm,pipeline_stage`. New launches do not enrol in the retired experiment, and it no longer occupies the `pre_merge_review` lane.
 
-**Lane hold:** `delta_rereview`, `revision_gate_bar`, and `min_review_changed_lines` are retired and no longer hold `pre_merge_review`.
+**Lane hold:** `delta_rereview`, `revision_gate_bar`, `min_review_changed_lines`, and `min_review_changed_lines_v2` are retired and no longer hold `pre_merge_review`.
 
 ### `min_review_changed_lines`
 
@@ -482,44 +482,22 @@ Dropped on 2026-12-15. The experiment and its split companion are removed, and i
 
 The retired treatment skipped re-reviews for pushes changing fewer than 10 lines (or the operator's larger threshold). Historical arms and outcomes remain readable with `boss cost rows --experiment min_review_changed_lines --group-by experiment_arm,pipeline_stage` and `boss cost experiment min_review_changed_lines`; the key will never be reused.
 
-### `min_review_changed_lines_v2`
+### Retired: `min_review_changed_lines_v2`
 
-**DEFAULT OFF: ships inert.** The operator enables `min_review_changed_lines_v2`
-(with `token_experiments` on) to start the experiment. Its companion
-`min_review_changed_lines_v2_ab_split` defaults on: stable half-family treatment;
-turn the companion off to treat every family. The experiment flag is the kill
-switch. It occupies `pre_merge_review`, with primary-stage qualification and
-merged-family guardrails, as v1 did. V1 remains retired and its key is not reused.
+Dropped on 2026-12-22: no clear token savings. The experiment, its split companion,
+the under-20-line interdiff threshold path, and its lane hold are removed; stale
+overrides are ignored and cannot reactivate it. Both automatic completion and
+declared delivery keep the control compare-API count and operator
+`BOSS_MIN_REVIEW_CHANGED_LINES` setting (default `0`), along with existing
+first-review, unchanged-SHA, and empty-diff skip logic. Historical arms and
+outcomes remain readable with `boss cost rows --experiment min_review_changed_lines_v2 --group-by experiment_arm,pipeline_stage`
+and `boss cost experiment min_review_changed_lines_v2`, and the app retains its
+display label; the key will never be reused.
 
-Treatment skips automatic re-reviews below **20 changed lines**, fixed for the
-life of this key. For each head H, P(H) is the diff from merge-base(H, the PR
-base branch) to H. The interdiff is the per-file multiset symmetric difference
-of signed added/removed lines in P(last reviewed) and P(current head). Duplicate
-lines count individually; context and hunk positions do not. Removing a previous
-addition counts too. A pure rebase counts zero (`empty_diff`); 1–19 lines use
-`trivial_diff`. First review, unchanged SHA, empty diff, then trivial diff remain
-the gate order. Control and flag-off retain the existing compare count and
-`BOSS_MIN_REVIEW_CHANGED_LINES`; treatment uses exactly 20, independent of that
-operator setting.
-
-The engine reuses GitHub compare calls and the complete-hunk validator, pinning
-the PR base tip before fetching both patches so a moving main cannot race the
-measurement. Missing SHAs, API failures, malformed or truncated patches, missing
-counts, omitted/binary patches, and unsupported metadata/rename changes all
-warn and run the review. A compare with 300 files is conservatively rejected
-because GitHub's cap cannot distinguish exactly 300 from a truncated result.
-Structured `re-review interdiff outcome` logs carry the experiment, execution,
-work item, optional `interdiff_lines`, `decision`, and `skipped` for both skip
-and review outcomes; failed/unattempted measurements have no count.
-
-Rationale: the December 1–15 analysis of 1,022 mono PRs and 2,138 revision pushes
-found 85% were history rewrites, including 1,751 that moved base. The old
-merge-base-to-head count included the original PR and main's drift: median
-about 5,800 lines, tenth percentile 110. Thresholds 10/25/50/100 skipped only
-4/7/8/10%. Interdiff was zero for all 422 pure rebases and would skip about 40%
-at 10 and 50% at 25. Twenty tests a point between those thresholds. Re-review
-finding rates by interdiff bucket were 0: 7% (noise floor), 1–9: 8%, 10–24: 11%,
-25–49: 15%, 50–99: 11%, 100–199: 12%, 200–499: 16%, and 500+: 20%.
+The retired treatment skipped automatic re-reviews below **20 changed lines**
+using the per-file multiset symmetric difference of signed added/removed lines
+between P(last reviewed) and P(current head), where P(H) is the diff from
+merge-base(H, the PR base branch) to H.
 
 ### `review_fix_severity_bar`
 
@@ -529,9 +507,9 @@ finding rates by interdiff bucket were 0: 7% (noise floor), 1–9: 8%, 10–24: 
 
 **Treatment.** An automatic pre-merge review mints a review-fix revision only when it has a high or critical finding. Low and medium findings, always-on categories included, are posted as one non-blocking PR comment. When a high or critical finding does mint a revision, the revision carries every finding, as before. Scope-expanding findings keep their human-decision flow. **Control** is the current gate: any critical or high finding, or a medium one in an always-on category. Explicit reviews and post-merge reviews are unchanged in both arms.
 
-**Lane.** `pre_merge_review`, so it cannot split at the same time as `min_review_changed_lines_v2`, which was registered ahead of it and wins the lane. Any other experiment that changes pre-merge review or review-fix behaviour, including a single-review-pass experiment, must declare the same lane.
+**Lane.** `pre_merge_review`, registered ahead of `single_review_pass`. Any other experiment that changes pre-merge review or review-fix behaviour must declare the same lane.
 
-**Exclusion with `codex_reasoning_effort`.** `codex_reasoning_effort` changes the effort of Codex review-finding revisions, this experiment's primary stage, so the two never split together. While `codex_reasoning_effort` is splitting, this experiment shows as held by it and records nothing, even if it was already running. A shared lane would also let `codex_reasoning_effort` hold `min_review_changed_lines_v2`, so the exclusion names only this pair. With `codex_reasoning_effort_ab_split` off, every family gets the same effort treatment and nothing is held.
+**Exclusion with `codex_reasoning_effort`.** `codex_reasoning_effort` changes the effort of Codex review-finding revisions, this experiment's primary stage, so the two never split together. While `codex_reasoning_effort` is splitting, this experiment shows as held by it and records nothing, even if it was already running. With `codex_reasoning_effort_ab_split` off, every family gets the same effort treatment and nothing is held.
 
 **Reading it.** `boss cost experiment review_fix_severity_bar`. The primary stage is `review_finding_revision`: read its tokens per family first, then total tokens per family, merge rate, first CI pass and time to merge. Do not add `--reached-stage`: the treatment changes which families reach that stage, so it selects on the outcome.
 
@@ -569,7 +547,7 @@ The 30-day pattern is the same: round 1 1,642 → 700, round 2 1,130 → 226, ro
 - **What those are compared with:** an unreviewed fix head that is newer than the last completed review replaces the reviewed head as the no-op gates' baseline. A rebase of the fix therefore does not bring the fix back to review, while a real change on top of it does.
 - **Unchanged:** manual reviews, the merge-intent delta review and post-merge review.
 
-**Lane.** `pre_merge_review`, behind `min_review_changed_lines_v2` and `review_fix_severity_bar`: while either is splitting this experiment resolves to off and records nothing, so no family gets both.
+**Lane.** `pre_merge_review`, behind `review_fix_severity_bar`: while it is splitting this experiment resolves to off and records nothing, so no family gets both.
 
 **Exclusion with `codex_reasoning_effort`.** As for the severity bar: it changes the effort of Codex review-finding revisions, so while it splits, this experiment is held.
 

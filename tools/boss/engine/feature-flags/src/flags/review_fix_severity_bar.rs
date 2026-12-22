@@ -26,8 +26,8 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
         capability_id: None,
     },
 )];
-/// Behind `min_review_changed_lines_v2`, so switching this on does not take the lane from a split
-/// that is already running.
+/// First active split experiment in the `pre_merge_review` lane (ahead of
+/// `single_review_pass`).
 pub const EXPERIMENT_PRIORITY: u32 = 135;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
     description: "Treatment pre-merge reviews create a fix revision only for high or critical findings; control reviews also do so for some medium findings.",
@@ -62,14 +62,6 @@ mod tests {
         assert_eq!(arms.get(codex), Some(ExperimentArm::Treatment));
         assert_eq!(arms.get(key), None);
 
-        // The exclusion is for this pair only: the other lane experiment still splits.
-        flags.set(MIN_REVIEW_CHANGED_LINES_V2_EXPERIMENT, true).unwrap();
-        assert_eq!(
-            flags.experiment_state(MIN_REVIEW_CHANGED_LINES_V2_EXPERIMENT),
-            ExperimentState::Split
-        );
-        flags.set(MIN_REVIEW_CHANGED_LINES_V2_EXPERIMENT, false).unwrap();
-
         // Treating every family mixes nothing, so it does not hold.
         flags.set(CODEX_REASONING_EFFORT_AB_SPLIT_FLAG, false).unwrap();
         assert_eq!(flags.experiment_state(key), ExperimentState::Split);
@@ -88,10 +80,14 @@ mod tests {
         assert!(flags.is_experiment_treated(key, 99));
         flags.set(REVIEW_FIX_SEVERITY_BAR_AB_SPLIT_FLAG, true).unwrap();
 
-        // Another split in the lane holds this one off.
-        flags.set(MIN_REVIEW_CHANGED_LINES_V2_EXPERIMENT, true).unwrap();
-        assert!(!flags.is_experiment_treated(key, 0));
-        flags.set(MIN_REVIEW_CHANGED_LINES_V2_EXPERIMENT, false).unwrap();
+        // While splitting, this holds the later pre_merge_review experiment off.
+        flags.set(SINGLE_REVIEW_PASS_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            flags.experiment_state(SINGLE_REVIEW_PASS_EXPERIMENT),
+            ExperimentState::Held { holder: key }
+        );
+        assert!(!flags.is_experiment_treated(SINGLE_REVIEW_PASS_EXPERIMENT, 0));
+        flags.set(SINGLE_REVIEW_PASS_EXPERIMENT, false).unwrap();
 
         flags.set("token_experiments", false).unwrap();
         assert!(!flags.is_experiment_treated(key, 0));

@@ -9,10 +9,16 @@ use super::*;
 use crate::feature_flags::FeatureFlagsStore;
 
 fn flags_in(dir: &Path) -> Arc<FeatureFlagsStore> {
-    // Persisted experiment overrides cannot reinstate the dropped treatment.
+    // Persisted experiment overrides cannot reinstate either dropped treatment.
     std::fs::write(
         dir.join("feature-flags.toml"),
-        "token_experiments = true\nmin_review_changed_lines = true\nmin_review_changed_lines_ab_split = true\n",
+        concat!(
+            "token_experiments = true\n",
+            "min_review_changed_lines = true\n",
+            "min_review_changed_lines_ab_split = true\n",
+            "min_review_changed_lines_v2 = true\n",
+            "min_review_changed_lines_v2_ab_split = false\n",
+        ),
     )
     .unwrap();
     let flags = Arc::new(FeatureFlagsStore::new(dir.join("feature-flags.toml")));
@@ -264,21 +270,13 @@ async fn declared_delivery_honors_the_operator_threshold() {
 }
 
 #[tokio::test]
-async fn declared_delivery_uses_interdiff_for_treated_family() {
+async fn stale_v2_overrides_cannot_reactivate_interdiff_skip_on_stop_or_declared_delivery() {
     let workspace = tempdir().unwrap();
-    let (dir, db, chore_id, execution_id, _staged, branch) = noop_skip_fixture(workspace.path(), Some("old"));
+    let (dir, db, chore_id, execution_id, staged, branch) = noop_skip_fixture(workspace.path(), Some("old"));
     let verifier = StubBranchVerifier::ok(&branch);
     verifier.set_head_oid(Ok("new".into())).await;
-    let flags = flags_in(dir.path());
-    flags
-        .set(boss_feature_flags::MIN_REVIEW_CHANGED_LINES_V2_EXPERIMENT, true)
-        .unwrap();
-    flags
-        .set(boss_feature_flags::MIN_REVIEW_CHANGED_LINES_V2_AB_SPLIT_FLAG, false)
-        .unwrap();
-    let enqueuer = CountingEnqueuer(std::sync::atomic::AtomicUsize::new(0));
-    let publisher = RecordingPublisher::default();
-    let execution = db.get_execution(&execution_id).unwrap();
+    // If interdiff were reactivated, an empty patch pair would skip with empty_diff.
+    verifier.set_diff_line_count(Ok(15)).await;
     for head in ["old", "new"] {
         verifier
             .compare_files_results
@@ -286,6 +284,22 @@ async fn declared_delivery_uses_interdiff_for_treated_family() {
             .await
             .insert(("unchanged-base".into(), head.into()), Ok("[]".into()));
     }
+    let flags = flags_in(dir.path());
+    assert!(flags.get("min_review_changed_lines_v2").is_none());
+    assert!(flags.get("min_review_changed_lines_v2_ab_split").is_none());
+
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_staged_pr_urls(staged)
+        .with_branch_verifier(verifier.clone())
+        .with_feature_flags(flags.clone())
+        .with_min_review_changed_lines(0);
+    let outcome = handler.on_stop(&execution_id).await;
+    assert!(matches!(outcome, StopOutcome::ReviewerEnqueued { .. }), "{outcome:?}");
+
+    let enqueuer = CountingEnqueuer(std::sync::atomic::AtomicUsize::new(0));
+    let publisher = RecordingPublisher::default();
+    let execution = db.get_execution(&execution_id).unwrap();
     crate::run_done_declaration::maybe_enqueue_declared_delivery_reviewer(
         &db,
         &publisher,
@@ -294,6 +308,25 @@ async fn declared_delivery_uses_interdiff_for_treated_family() {
         &flags,
         5,
         0,
+        1,
+        &execution,
+        &chore_id,
+        &execution.repo_remote_url,
+        "https://github.com/spinyfin/mono/pull/88",
+    )
+    .await;
+    assert_eq!(enqueuer.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Operator compare threshold continues to govern declared delivery.
+    let enqueuer = CountingEnqueuer(std::sync::atomic::AtomicUsize::new(0));
+    crate::run_done_declaration::maybe_enqueue_declared_delivery_reviewer(
+        &db,
+        &publisher,
+        verifier.as_ref(),
+        &enqueuer,
+        &flags,
+        5,
+        20,
         1,
         &execution,
         &chore_id,
