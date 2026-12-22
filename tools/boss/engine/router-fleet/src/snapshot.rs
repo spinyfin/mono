@@ -5,8 +5,8 @@ use std::str::FromStr;
 
 use anyhow::Result;
 use boss_engine_router::{
-    AllowanceId, Band, BurnInterval, DriverState, FleetSnapshot, Hold, QuotaWindow, ReviewRole, SampleStatus,
-    WindowRole, WorkContext,
+    AllowanceId, Band, BurnInterval, DriverState, FleetSnapshot, Hold, IncludedBudget, QuotaWindow, ReviewRole,
+    SampleStatus, WindowRole, WorkContext,
 };
 use boss_protocol::{
     CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK,
@@ -21,7 +21,7 @@ use boss_work_db::{
 use crate::concurrency_cap;
 
 /// Cache TTL and sampler cadence: a completed sample is fresh through this age.
-const SAMPLE_FRESH_SECS: i64 = 15 * 60;
+const SAMPLE_FRESH_SECS: i64 = boss_work_db::DRIVER_QUOTA_SAMPLE_INTERVAL.as_secs() as i64;
 
 /// Build a [`FleetSnapshot`] from stored probes, holds, launches and history.
 /// Reads inside one work-db transaction and does not contact any provider.
@@ -79,7 +79,7 @@ fn apply_windows_and_burn(drivers: &mut BTreeMap<String, DriverState>, inputs: &
             continue;
         };
         let samples = by_driver.get(*slug).map(Vec::as_slice).unwrap_or(&[]);
-        let Some(sample) = usable_sample(slug, samples) else {
+        let Some(sample) = usable_sample(slug, samples, now) else {
             continue;
         };
         let DriverQuotaOutcome::Reading(reading) = &sample.outcome else {
@@ -91,6 +91,46 @@ fn apply_windows_and_burn(drivers: &mut BTreeMap<String, DriverState>, inputs: &
             .iter()
             .filter_map(|limit| map_window(slug, limit, observed, now))
             .collect();
+        let used_up = reading.windows.iter().any(|limit| {
+            (*slug != DRIVER_SLUG_KIRO
+                && (limit.is_summary || limit.applies_to_dispatch)
+                && limit.used_percent >= 100.0)
+                || (slug == &DRIVER_SLUG_KIRO
+                    && matches!((limit.used_amount, limit.limit_amount), (Some(used), Some(total)) if used >= total))
+        });
+        let included_unknown = reading.windows.iter().all(is_reset_sentinel)
+            || (*slug == DRIVER_SLUG_KIRO
+                && !reading
+                    .windows
+                    .iter()
+                    .any(|limit| limit.used_amount.is_some() && limit.limit_amount.is_some()));
+        for window in &mut state.windows {
+            window.included_budget = if used_up {
+                if *slug == "claude" {
+                    IncludedBudget::InferredUsedUp
+                } else {
+                    IncludedBudget::UsedUp
+                }
+            } else if included_unknown {
+                IncludedBudget::Unknown
+            } else {
+                IncludedBudget::Available
+            };
+            window.funded_credit_coverage = inputs.funded_credit_coverage.get(*slug).copied().unwrap_or(false);
+            window.worker_seconds_by_consumer = Some(
+                window
+                    .allowance
+                    .consumers()
+                    .iter()
+                    .map(|consumer| {
+                        (
+                            (*consumer).to_owned(),
+                            worker_seconds(&inputs.live, &inputs.finished, consumer, observed, now),
+                        )
+                    })
+                    .collect(),
+            );
+        }
         state.worker_seconds_since_reading = worker_seconds(&inputs.live, &inputs.finished, slug, observed, now);
     }
 }
@@ -105,10 +145,21 @@ fn samples_by_driver(samples: &[DriverQuotaEntry]) -> BTreeMap<&str, Vec<&Driver
 
 /// Latest usable sample for `driver`. Kiro keeps the last current-period
 /// plan reading even when later samples failed or aged.
-fn usable_sample<'a>(driver: &str, samples: &'a [&DriverQuotaEntry]) -> Option<&'a DriverQuotaEntry> {
+fn usable_sample<'a>(driver: &str, samples: &'a [&DriverQuotaEntry], now: i64) -> Option<&'a DriverQuotaEntry> {
     let usable = |sample: &&DriverQuotaEntry| matches!(&sample.outcome, DriverQuotaOutcome::Reading(reading) if !reading.windows.is_empty());
     if driver == DRIVER_SLUG_KIRO {
-        samples.iter().rev().copied().find(usable)
+        samples.iter().rev().copied().filter(usable).find(|sample| {
+            let DriverQuotaOutcome::Reading(reading) = &sample.outcome else {
+                return false;
+            };
+            reading.windows.iter().all(|window| {
+                window
+                    .resets_at_text
+                    .as_deref()
+                    .and_then(boss_engine_router::conservative_date_reset_epoch)
+                    .is_none_or(|reset| reset > now)
+            })
+        })
     } else {
         samples.last().copied().filter(usable)
     }
@@ -210,9 +261,7 @@ fn apply_quota_holds(drivers: &mut BTreeMap<String, DriverState>, inputs: &Route
         .unwrap_or_default();
     if let Some(agy_3p) = drivers.get_mut(DRIVER_SLUG_AGY_3P) {
         for hold in gemini_holds {
-            if !agy_3p.holds.iter().any(|existing| existing.reason == hold.reason) {
-                agy_3p.holds.push(hold);
-            }
+            agy_3p.holds.push(hold);
         }
     }
 }

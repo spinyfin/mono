@@ -10,6 +10,7 @@ pub(crate) mod driver_lookup;
 pub(crate) mod driver_pacing;
 pub(crate) mod driver_quota_failures;
 pub(crate) mod driver_quota_history;
+pub(crate) mod execution_slices;
 pub(crate) mod fleet_inputs;
 
 pub use agy_credits::AGY_CREDIT_FRESHNESS_SECS;

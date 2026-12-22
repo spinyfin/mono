@@ -594,3 +594,5 @@ fn skipped_failed_samples_are_not_burn_endpoints() {
     assert_eq!(grok_intervals[0].start_epoch_s, now - 180);
     assert_eq!(grok_intervals[0].end_epoch_s, now - 20);
 }
+
+mod regressions;

@@ -9,7 +9,7 @@ use boss_protocol::{
     BedrockConcurrencyLimit, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE,
     DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO, DriverQuotaEntry, DriverTrafficSplit, KiroConcurrencyLimit,
 };
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 
 use crate::*;
 
@@ -33,6 +33,7 @@ pub struct RouterFleetInputs {
     pub traffic_split: DriverTrafficSplit,
     pub bedrock_traffic_allocation: bool,
     pub quota_samples: Vec<DriverQuotaEntry>,
+    pub funded_credit_coverage: BTreeMap<String, bool>,
     pub exhaustion: BTreeMap<String, DriverExhaustion>,
     pub credential_failures: BTreeMap<String, DriverCredentialFailure>,
     pub cli_refusals: BTreeMap<String, String>,
@@ -90,8 +91,8 @@ pub(crate) fn load_router_fleet_inputs_conn(conn: &Connection, now_epoch_s: i64)
         .into_iter()
         .map(|row| row.entry)
         .collect();
-    let (mut exhaustion, _) = super::driver_exhaustion::reconcile_view(conn)?;
-    super::driver_exhaustion::credits::project(conn, &mut exhaustion)?;
+    let (mut exhaustion, _) = super::driver_exhaustion::reconcile_view_at(conn, now_epoch_s)?;
+    super::driver_exhaustion::credits::project_at(conn, &mut exhaustion, now_epoch_s)?;
     exhaustion.retain(|driver, entry| {
         entry.until_epoch_s > now_epoch_s
             && !entry.covered_by_credits()
@@ -104,16 +105,24 @@ pub(crate) fn load_router_fleet_inputs_conn(conn: &Connection, now_epoch_s: i64)
             credential_failures.insert((*driver).to_owned(), failure.clone());
         }
     }
-    let cli_refusals = super::driver_cli_admission::refusals(conn)?;
+    let cli_refusals = super::driver_cli_admission::refusals_at(conn, now_epoch_s)?;
+    let mut funded_credit_coverage = crate::agy_credits::available(conn, now_epoch_s)?;
+    for driver in [DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX] {
+        funded_credit_coverage.insert(
+            driver.to_owned(),
+            super::driver_exhaustion::credits::available(conn, driver, now_epoch_s)?,
+        );
+    }
     let live = load_live(conn)?;
     let queued = load_queued(conn)?;
     let finished = load_finished(conn, since, now_epoch_s)?;
-    let kiro_concurrency = crate::kiro_concurrency::status(conn, now_epoch_s)?;
+    let kiro_concurrency = crate::kiro_concurrency::projected_status(conn, now_epoch_s)?;
     let bedrock_concurrency = crate::kiro_concurrency::bedrock_limit_status(conn)?;
     Ok(RouterFleetInputs {
         traffic_split,
         bedrock_traffic_allocation,
         quota_samples,
+        funded_credit_coverage,
         exhaustion,
         credential_failures,
         cli_refusals,
@@ -126,28 +135,13 @@ pub(crate) fn load_router_fleet_inputs_conn(conn: &Connection, now_epoch_s: i64)
 }
 
 fn load_live(conn: &Connection) -> Result<Vec<RouterFleetLive>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT COALESCE(we.driver, edd.driver), CAST(we.started_at AS INTEGER)
-           FROM work_executions we
-           LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
-          WHERE we.status IN ('claimed', 'running', 'waiting_human')",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<i64>>(1)?))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (Some(driver), started_at) = row? else {
-            continue;
-        };
-        if !driver.is_empty() {
-            out.push(RouterFleetLive {
-                driver,
-                started_at_epoch_s: started_at,
-            });
-        }
-    }
-    Ok(out)
+    Ok(super::execution_slices::query_live_executions(conn, true)?
+        .into_iter()
+        .map(|row| RouterFleetLive {
+            driver: row.driver,
+            started_at_epoch_s: row.started_at,
+        })
+        .collect())
 }
 
 fn load_queued(conn: &Connection) -> Result<Vec<RouterFleetQueued>> {
@@ -191,38 +185,14 @@ fn load_queued(conn: &Connection) -> Result<Vec<RouterFleetQueued>> {
 }
 
 fn load_finished(conn: &Connection, since_epoch_s: i64, until_epoch_s: i64) -> Result<Vec<RouterFleetFinished>> {
-    if since_epoch_s >= until_epoch_s {
-        return Ok(Vec::new());
-    }
-    let mut stmt = conn.prepare_cached(
-        "SELECT COALESCE(we.driver, edd.driver),
-                CAST(we.started_at AS INTEGER),
-                CAST(we.finished_at AS INTEGER)
-           FROM work_executions we
-           LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
-          WHERE CAST(we.finished_at AS INTEGER) > ?1
-            AND CAST(we.finished_at AS INTEGER) <= ?2
-            AND we.started_at IS NOT NULL",
-    )?;
-    let rows = stmt.query_map(params![since_epoch_s, until_epoch_s], |row| {
-        Ok((
-            row.get::<_, Option<String>>(0)?,
-            row.get::<_, Option<i64>>(1)?,
-            row.get::<_, Option<i64>>(2)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (Some(driver), Some(started_at), Some(finished_at)) = row? else {
-            continue;
-        };
-        if !driver.is_empty() && finished_at > started_at {
-            out.push(RouterFleetFinished {
-                driver,
-                started_at_epoch_s: started_at,
-                finished_at_epoch_s: finished_at,
-            });
-        }
-    }
-    Ok(out)
+    Ok(
+        super::execution_slices::query_finished_since(conn, since_epoch_s, until_epoch_s)?
+            .into_iter()
+            .map(|row| RouterFleetFinished {
+                driver: row.driver,
+                started_at_epoch_s: row.started_at,
+                finished_at_epoch_s: row.finished_at,
+            })
+            .collect(),
+    )
 }

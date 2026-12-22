@@ -167,9 +167,32 @@ pub enum SampleStatus {
     ResetSentinel,
 }
 
+/// Included plan state, independent of whether funded credits cover dispatch.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncludedBudget {
+    #[default]
+    Unknown,
+    Available,
+    UsedUp,
+    /// Claude does not report a separate included-budget balance.
+    InferredUsedUp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct QuotaWindow {
+    #[serde(default)]
+    #[builder(default)]
+    pub included_budget: IncludedBudget,
+    /// Effective fresh, enabled funded coverage, separate from raw plan readings.
+    #[serde(default)]
+    #[builder(default)]
+    pub funded_credit_coverage: bool,
+    /// Per-consumer overlap since this window's observation, including consumers
+    /// without their own successful probe. None supports older snapshot callers.
+    #[serde(default)]
+    pub worker_seconds_by_consumer: Option<BTreeMap<String, u64>>,
     pub id: String,
     pub allowance: AllowanceId,
     #[builder(default = WindowRole::Pacing)]

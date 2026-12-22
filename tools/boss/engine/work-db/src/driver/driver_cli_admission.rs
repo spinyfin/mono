@@ -8,6 +8,10 @@ const RETRY_KEY: &str = "driver_cli_launch_retry_after";
 const FLAG: &str = "driver_cli_admission_enabled";
 
 pub(crate) fn refusals(conn: &Connection) -> Result<BTreeMap<String, String>> {
+    refusals_at(conn, boss_engine_utils::epoch_time::now_epoch_secs())
+}
+
+pub(crate) fn refusals_at(conn: &Connection, now: i64) -> Result<BTreeMap<String, String>> {
     let enabled: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [FLAG], |r| r.get(0))
         .optional()?;
@@ -16,7 +20,6 @@ pub(crate) fn refusals(conn: &Connection) -> Result<BTreeMap<String, String>> {
     }
     let mut entries = load_key(conn, KEY)?;
     let retry_after = load_key(conn, RETRY_KEY)?;
-    let now = boss_engine_utils::epoch_time::now_epoch_secs();
     entries.extend(load_key(conn, LAUNCH_KEY)?.into_iter().filter(|(driver, _)| {
         retry_after
             .get(driver)
