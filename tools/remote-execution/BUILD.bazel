@@ -1,5 +1,4 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
-load("@rules_python//python:py_test.bzl", "py_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 sh_test(
@@ -87,9 +86,8 @@ sh_test(
     srcs = ["tests/hub_compression_test.sh"],
     args = [
         "$(location @nativelink_hub_source//file)",
-        "$(location @nativelink_rustfmt//:rustfmt)",
     ],
-    data = glob(["nativelink/patches/*.patch"]) + [
+    data = [
         "nativelink/build-worker.sh",
         "nativelink/hub.json5",
         "nativelink/macos-worker-info.plist",
@@ -98,8 +96,8 @@ sh_test(
         "nativelink/release/macho_uuid.py",
         "nativelink/release/macos_metadata.py",
         "tests/hub_compression_test.py",
+        "//:MODULE.bazel",
         "@nativelink_hub_source//file",
-        "@nativelink_rustfmt//:rustfmt",
     ],
 )
 
@@ -266,10 +264,10 @@ sh_test(
 
 # Pins what the files promise each other: every scheduler timeout and the
 # arithmetic between the hub's and the workers', the variables the configs
-# expand against the units that set them, the pinned NativeLink version across
-# the build script, the patches and the runbook (with the version each binary,
-# worker or hub, reports), the hub restart and CAS exporters, the Grafana
-# dashboard and alerting rules, and that no address is written into any of them.
+# expand against the units that set them, the pinned NativeLink fork commit
+# across the build script and the runbook (with the version the binary reports),
+# the hub restart and CAS exporters, the Grafana dashboard and alerting rules,
+# and that no address is written into any of them.
 sh_test(
     name = "config_test",
     size = "small",
@@ -296,29 +294,6 @@ sh_test(
         "nativelink/nativelink-macos-hub-health.service",
         "nativelink/nativelink-macos-hub-health.timer",
         "nativelink/nativelink-worker-slots-exporter.service",
-        "nativelink/patches/cache-events-core.patch",
-        "nativelink/patches/cache-events-stores.patch",
-        "nativelink/patches/cache-events-tests.patch",
-        "nativelink/patches/compressed-upload-flow-control.patch",
-        "nativelink/patches/compressed-upload-restart.patch",
-        "nativelink/patches/duration-histogram-buckets.patch",
-        "nativelink/patches/fast-filesystem-startup-core.patch",
-        "nativelink/patches/fast-filesystem-startup-store.patch",
-        "nativelink/patches/fast-filesystem-startup-tests.patch",
-        "nativelink/patches/grpc-wire.patch",
-        "nativelink/patches/hub-cpu-default-test.patch",
-        "nativelink/patches/local-network-probe.patch",
-        "nativelink/patches/macos-clonefile-executables.patch",
-        "nativelink/patches/rules-rust-objcopy.patch",
-        "nativelink/patches/shard-wire.patch",
-        "nativelink/patches/size-partitioning-wire.patch",
-        "nativelink/patches/stale-entry-recovery.patch",
-        "nativelink/patches/store-lookups.patch",
-        "nativelink/patches/workload-metrics.patch",
-        "nativelink/patches/zstd-at-rest-config.patch",
-        "nativelink/patches/zstd-at-rest-store.patch",
-        "nativelink/patches/zstd-at-rest-tests.patch",
-        "nativelink/patches/zstd-at-rest-wire.patch",
         "nativelink/worker-macos.json5",
         "nativelink/worker-slots-exporter.py",
         "remote-status.sh",
@@ -335,27 +310,4 @@ sh_test(
 exports_files(
     ["nativelink/release/hosts.json"],
     visibility = ["//tools/remote-execution/prometheus:__pkg__"],
-)
-
-py_test(
-    name = "port_patches_to_fork_test",
-    size = "medium",
-    srcs = [
-        "nativelink/port_patches_to_fork.py",
-        "tests/port_patches_to_fork_test.py",
-    ],
-    args = ["$(location @nativelink_hub_source//file)"],
-    data = glob([
-        "nativelink/patches/*.md",
-        "nativelink/patches/*.patch",
-    ]) + [
-        "nativelink/build-worker.sh",
-        "nativelink/hub.json5",
-        "nativelink/macos-worker-info.plist",
-        "nativelink/release/macho_uuid.py",
-        "nativelink/release/macos_metadata.py",
-        "@nativelink_hub_source//file",
-    ],
-    imports = ["nativelink"],
-    main = "tests/port_patches_to_fork_test.py",
 )

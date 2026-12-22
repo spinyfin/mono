@@ -1,44 +1,24 @@
 #!/bin/bash
-# build-worker.sh -- build the NativeLink binary the workers, or the hub, run.
+# build-worker.sh -- build the NativeLink binary the workers and hub run.
 #
-# Neither runs an upstream release. Fixes they need are not upstream yet (see
-# ../README.md, "Version and patches"). The workers need two:
-#
-#   - On macOS upstream hardlinks executables out of the worker's store, dyld
-#     then resolves @loader_path against the store, and rustc fails to load
-#     its own driver library.
-#   - On every platform a store entry whose file is gone is never fetched
-#     again, and every action that needs the blob fails until the worker
-#     restarts.
-#
-# The hub stages no inputs, so it needs neither. It needs these other patches:
-#
-#   - With --remote_cache_compression a compressed upload that is cut off is
-#     resumed by the client at the offset QueryWriteStatus reports. The hub
-#     reports the compressed bytes received and then refuses a compressed
-#     write that does not start at 0, which fails the client's upload.
-#
-#   - Duration histograms need boundaries between one and five minutes so
-#     queue and action duration quantiles resolve the tail.
-#   - Zstd at-rest CAS storage serves compressed downloads without re-encoding.
-#
-# So a binary is the pinned upstream release with the patches in patches/ that
-# apply to its role and platform, built from source on a host of that platform,
-# and this script is the whole recipe: there is no fork branch to keep in step.
+# Both roles build from the pinned spinyfin/nativelink fork commit (see
+# ../README.md, "Version and patches"). One tree serves the hub, Linux workers,
+# and macOS workers; Darwin-only code is cfg-gated on Linux.
 #
 #   build-worker.sh [--role worker|hub] --src <dir> --out <dir> [--prepare-only]
 #
-#   --role          Which binary: a worker's (the default) or the hub's. The hub
-#                   runs on Linux, so this is built on the hub's host.
-#   --src           Checkout to build in. Created if missing: the pinned commit
-#                   is fetched and the patches applied. If it exists it must be
-#                   that commit with exactly those patches applied, and nothing
-#                   else; anything different is an error, never rebuilt over.
-#                   Keep the directory between builds to keep bazel's outputs.
+#   --role          Which binary's test gate and fixture to run: a worker's
+#                   (the default) or the hub's. The hub runs on Linux, so it is
+#                   built on the hub's host.
+#   --src           Checkout to build in. Created if missing: the pinned fork
+#                   commit is fetched and stamped. If it exists it must be that
+#                   commit with only the build stamp applied; anything different
+#                   is an error, never rebuilt over. Keep the directory between
+#                   builds to keep bazel's outputs.
 #   --out           Where to put the result: the `nativelink` binary and
 #                   `nativelink.sha256`.
 #   --prepare-only  Stop after the checkout is prepared and verified.
-#   --verify-only   Run the release build and patch tests, then stop before
+#   --verify-only   Run the release build and role tests, then stop before
 #                   staging, signing or publishing any binary.
 #
 # Run it on a Mac with the Xcode the workers have, for the macOS workers, and
@@ -48,44 +28,16 @@
 # of minutes the first time.
 set -euo pipefail
 
-# What every binary runs, worker or hub. Change these together with patches/
-# and with the version the runbook names; ../tests/config_test.sh keeps the
-# three in step.
-NATIVELINK_REPOSITORY="https://github.com/TraceMachina/nativelink"
+# Pinned fork commit every binary runs, worker or hub. Change these together
+# with MODULE.bazel (@nativelink_hub_source) and the version the runbook names;
+# ../tests/config_test.sh keeps the runbook in step and
+# ../tests/hub_compression_test.py keeps MODULE.bazel in step.
+NATIVELINK_REPOSITORY="https://github.com/spinyfin/nativelink"
 NATIVELINK_VERSION="1.8.6"
-NATIVELINK_COMMIT="37f3b206a8e6d55613abae2b18a0665fff24e096"
+NATIVELINK_COMMIT="c64e4bb75ff38473caa4fcf2467885e123a1d6a7"
 # Stable Developer ID identifier. Grants carry across later signed UUIDs by
 # this identifier; do not change it per release.
 MACOS_SIGNING_IDENTIFIER="com.brianduff.nativelink"
-# The patches, in the order they are applied. Each line is the file in
-# patches/, the marker it adds to the version the binary reports, the
-# platforms (`uname -s`) whose binaries carry it, and the roles that do.
-PATCHES=(
-  "rules-rust-objcopy.patch - Darwin,Linux worker"
-  "macos-clonefile-executables.patch macos-clonefile Darwin worker"
-  "stale-entry-recovery.patch stale-entry Darwin,Linux worker"
-  "local-network-probe.patch local-network Darwin worker"
-  "rules-rust-objcopy.patch - Linux hub"
-  "compressed-upload-restart.patch compressed-restart Linux hub"
-  "duration-histogram-buckets.patch duration-buckets Linux hub"
-  "zstd-at-rest-config.patch zstd-at-rest Linux hub"
-  "zstd-at-rest-store.patch - Linux hub"
-  "zstd-at-rest-tests.patch - Linux hub"
-  "zstd-at-rest-wire.patch - Linux hub"
-  "size-partitioning-wire.patch size-partitioning Linux hub"
-  "compressed-upload-flow-control.patch compressed-flow Linux hub"
-  "shard-wire.patch shard-wire Linux hub"
-  "grpc-wire.patch grpc-wire-retry Linux hub"
-  "workload-metrics.patch workload-metrics Linux hub"
-  "cache-events-core.patch cache-events Linux hub"
-  "cache-events-stores.patch - Linux hub"
-  "cache-events-tests.patch - Linux hub"
-  "store-lookups.patch store-lookups Linux hub"
-  "hub-cpu-default-test.patch - Linux hub"
-  "fast-filesystem-startup-core.patch fast-startup Linux hub"
-  "fast-filesystem-startup-store.patch - Linux hub"
-  "fast-filesystem-startup-tests.patch - Linux hub"
-)
 
 die() {
   echo "build-worker: error: $*" >&2
@@ -113,44 +65,23 @@ done
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 platform="$(uname -s)"
-patches=()
-markers=()
-for entry in "${PATCHES[@]}"; do
-  # Parameter expansion also works in Bash 3.2 sandboxes where here-strings
-  # attempt to create a temporary file outside the private test directory.
-  patch_file="${entry%% *}"
-  entry="${entry#* }"
-  patch_marker="${entry%% *}"
-  entry="${entry#* }"
-  patch_platforms="${entry%% *}"
-  patch_role="${entry#* }"
-  [[ -f "$script_dir/patches/$patch_file" ]] || die "$patch_file is not in $script_dir/patches"
-  if [[ ",${patch_platforms}," == *",${platform},"* && "$patch_role" == "$role" ]]; then
-    patches+=("$script_dir/patches/$patch_file")
-    # A patch series has one version marker, on its first part.
-    [[ "$patch_marker" == - ]] || markers+=("$patch_marker")
-  fi
-done
-[[ ${#patches[@]} -gt 0 ]] || die "no patch applies to a ${role} on ${platform}; workers are built on macOS and Linux, the hub on Linux"
-# What `nativelink --version` reports for this build: the release, then the
-# marker of every patch in it, so a binary says what it carries and an
-# upstream release given to a worker or the hub by mistake can be told apart.
-reported_version="${NATIVELINK_VERSION}+$(IFS=.; echo "${markers[*]}")"
+# What `nativelink --version` reports for this build: upstream release plus the
+# pinned spinyfin fork commit prefix, so a binary says what it runs and an
+# upstream release or older patched build can be told apart.
+reported_version="${NATIVELINK_VERSION}+spinyfin.${NATIVELINK_COMMIT:0:12}"
 
-# The tests that cover what the patches change. Neither platform can run all
-# of upstream's suites, patch or no patch:
+# The tests that gate each role/platform build. Neither platform can run all
+# of upstream's suites:
 #   - macOS: the store's test file does not pass upstream's own lint there, so
-#     the store-level tests of the stale-entry patch run on Linux only. The
-#     worker-level test, which stages a tree through both paths the patch
-#     changes, runs on both.
-#   - Linux: the worker's suite has tests of process control that a bazel
+#     the store-level tests of stale-entry recovery run on Linux only. The
+#     worker-level test, which stages a tree through both paths, runs on both.
+#   - Linux worker: the worker's suite has process-control tests that a bazel
 #     sandbox on these hosts does not let pass, so its tests are named one by
 #     one and filtered.
-#   - The hub: the ByteStream server and duration histogram patches are
-#     covered by their respective integration suites.
+#   - Linux hub: matches spinyfin/nativelink's Linux CI gate.
 case "${role}-${platform}" in
   hub-Linux)
-    patch_tests=(
+    role_tests=(
       //nativelink-service:integration_tests/bytestream_server_test_test
       //nativelink-service:integration_tests/cas_server_test_test
       //nativelink-config:integration_tests/json5_test_test
@@ -183,22 +114,26 @@ case "${role}-${platform}" in
       //nativelink-service:integration_tests/hub_store_lookups_test_test
       //nativelink-store:integration_tests/filesystem_store_startup_test_test
       //:nativelink_test
+      //:nativelink_signal_test
     )
     ;;
   worker-Darwin)
-    patch_tests=(
+    role_tests=(
       //nativelink-util:integration
       //nativelink-worker:integration
     )
     ;;
   worker-Linux)
-    patch_tests=(
+    role_tests=(
       //nativelink-store:integration_tests/filesystem_store_test_test
       //nativelink-worker:integration_tests/running_actions_manager_test_test
       --test_arg=download_to_directory
       --test_arg=variant
       --test_arg=forget_if_missing
     )
+    ;;
+  *)
+    die "unsupported role/platform combination: ${role} on ${platform}; workers are built on macOS and Linux, the hub on Linux"
     ;;
 esac
 
@@ -209,9 +144,9 @@ esac
 # the UUID is a pure function of those inputs.
 #
 # The stamp is a copy-and-append of src/bin/nativelink.rs, not a git checkout
-# of the pinned commit: a later patch that touches that file must survive
-# restore. The pre-stamp copy lives under the checkout's .git so an interrupted
-# (SIGKILL) stamped build can be unwound on the next run.
+# of the pinned commit, so any fork changes in that file survive restore. The
+# pre-stamp copy lives under the checkout's .git so an interrupted (SIGKILL)
+# stamped build can be unwound on the next run.
 developer_id_rs() {
   echo "$src/src/bin/nativelink.rs"
 }
@@ -288,9 +223,9 @@ PY
   fi
 }
 
-# Gives the binary its version. A Bazel build otherwise reports 0.0.0. It is a
-# patch like the others so that the checkout check below covers it, written
-# here because the version depends on which patches the platform takes.
+# Gives the binary its version. A Bazel build otherwise reports 0.0.0. Applied
+# as a working-tree edit so the checkout verification below covers it, written
+# here because the fork's BUILD.bazel omits version.
 stamp_version() {
   if [[ "$role" == "hub" ]]; then
     # Compile the real deployment config into the HTTP/2 ByteStream regression.
@@ -306,7 +241,7 @@ stamp_version() {
     '     srcs = [' \
     '         "src/bin/nativelink.rs",' \
     '     ],' \
-    '+    # Stamped by build-worker.sh: the release and the patches applied to it.' \
+    '+    # Stamped by build-worker.sh: upstream release and pinned fork commit.' \
     "+    version = \"${reported_version}\"," \
     '     deps = [' \
     '         ":nativelink_lib",' \
@@ -317,8 +252,8 @@ stamp_version() {
   fi
 }
 
-# The checkout's difference from the pinned commit, as one patch. Comparing
-# this with the patches is what proves a reused checkout is what it claims.
+# The checkout's difference from the pinned commit, as one diff. Comparing
+# this with the expected build stamp proves a reused checkout is what it claims.
 applied_diff() {
   git -C "$src" diff --no-color --no-ext-diff "$NATIVELINK_COMMIT" --
 }
@@ -327,12 +262,6 @@ expected_diff() {
   local scratch
   scratch="$(mktemp -d "${TMPDIR:-/tmp}/nativelink-diff.XXXXXX")"
   git -C "$src" worktree add --quiet --detach "$scratch/tree" "$NATIVELINK_COMMIT"
-  local patch
-  for patch in "${patches[@]}"; do
-    git -C "$scratch/tree" apply "$patch"
-  done
-  # See the other apply loop for why new files are marked separately.
-  git -C "$scratch/tree" add --intent-to-add .
   stamp_version "$scratch/tree"
   git -C "$scratch/tree" diff --no-color --no-ext-diff "$NATIVELINK_COMMIT" --
   git -C "$src" worktree remove --force "$scratch/tree"
@@ -340,19 +269,11 @@ expected_diff() {
 }
 
 if [[ ! -e "$src" ]]; then
-  echo "--- [build-worker] fetching NativeLink v${NATIVELINK_VERSION} (${NATIVELINK_COMMIT})"
+  echo "--- [build-worker] fetching NativeLink ${reported_version} (${NATIVELINK_COMMIT})"
   mkdir -p "$src"
   git -C "$src" init --quiet
   git -C "$src" fetch --quiet --depth 1 "$NATIVELINK_REPOSITORY" "$NATIVELINK_COMMIT"
   git -C "$src" checkout --quiet --detach FETCH_HEAD
-  for patch in "${patches[@]}"; do
-    echo "--- [build-worker] applying $(basename "$patch")"
-    git -C "$src" apply "$patch"
-  done
-  # Record new files as intent-to-add so `git diff` includes them. Do not use
-  # `git apply --intent-to-add`: before git 2.52 it wrote the index from an
-  # empty one, recording every existing file as deleted.
-  git -C "$src" add --intent-to-add .
   stamp_version "$src"
 fi
 
@@ -370,11 +291,11 @@ trap 'rm -rf "$verify_dir"' EXIT
 expected_diff > "$verify_dir/expected"
 applied_diff > "$verify_dir/applied"
 if ! diff "$verify_dir/expected" "$verify_dir/applied" > /dev/null; then
-  die "$src does not differ from the pinned commit by exactly the ${role}'s ${platform} patches in $script_dir/patches and the version ${reported_version}; use a fresh --src"
+  die "$src does not differ from the pinned commit ${NATIVELINK_COMMIT} by exactly the ${role} ${platform} build stamp for ${reported_version}; use a fresh --src"
 fi
 rm -rf "$verify_dir"
 trap - EXIT
-echo "--- [build-worker] $src is v${NATIVELINK_VERSION} plus ${#patches[@]} patch(es)"
+echo "--- [build-worker] $src is ${reported_version} (${role} on ${platform})"
 
 if [[ "$prepare_only" == 1 ]]; then
   exit 0
@@ -415,13 +336,13 @@ nativelink_bazel() {
   fi
 }
 
-echo "--- [build-worker] building and running the tests that cover the patches"
+echo "--- [build-worker] building and running the tests for ${role} on ${platform}"
 (
   cd "$src"
   # Signing credentials are used only after Bazel has produced the binary.
   unset BOSS_DEVELOPER_ID_P12_BASE64 BOSS_DEVELOPER_ID_P12_PASSWORD
   unset BOSS_CODESIGN_KEYCHAIN_PASSWORD APP_STORE_CONNECT_PRIVATE_KEY
-  nativelink_bazel test -c opt --remote_download_outputs=toplevel "${patch_tests[@]}" //:nativelink
+  nativelink_bazel test -c opt --remote_download_outputs=toplevel "${role_tests[@]}" //:nativelink
 )
 [[ "$verify_only" != 1 ]] || exit 0
 

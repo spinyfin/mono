@@ -14,7 +14,18 @@ import unittest
 REPO = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
 SOURCE = REPO / "tools/remote-execution/nativelink"
 ARCHIVE = Path(sys.argv.pop(1)).resolve()
-RUSTFMT = Path(sys.argv.pop(1)).resolve()
+
+
+def parse_build_worker_pin():
+    """Read NATIVELINK_REPOSITORY, NATIVELINK_VERSION, and NATIVELINK_COMMIT from build-worker.sh."""
+    text = (SOURCE / "build-worker.sh").read_text()
+    values = {}
+    for key in ("NATIVELINK_REPOSITORY", "NATIVELINK_VERSION", "NATIVELINK_COMMIT"):
+        match = re.search(rf'^{key}="([^"]+)"$', text, flags=re.M)
+        if not match:
+            raise AssertionError(f"build-worker.sh is missing {key}")
+        values[key] = match.group(1)
+    return values
 
 
 def hub_config(policy):
@@ -70,16 +81,19 @@ def recipe_fixture(test, root, role="hub", platform="Linux"):
     commit = git("rev-parse", "HEAD")
     recipe = root / "recipe"
     recipe.mkdir()
-    shutil.copytree(SOURCE / "patches", recipe / "patches")
     shutil.copyfile(SOURCE / "hub.json5", recipe / "hub.json5")
     shutil.copyfile(SOURCE / "macos-worker-info.plist", recipe / "macos-worker-info.plist")
     (recipe / "release").mkdir()
     shutil.copyfile(SOURCE / "release/macho_uuid.py", recipe / "release/macho_uuid.py")
     shutil.copyfile(SOURCE / "release/macos_metadata.py", recipe / "release/macos_metadata.py")
     text = (SOURCE / "build-worker.sh").read_text()
-    test.assertIn('NATIVELINK_COMMIT="37f3b206a8e6d55613abae2b18a0665fff24e096"', text)
+    pin = parse_build_worker_pin()
+    test.assertEqual(pin["NATIVELINK_REPOSITORY"], "https://github.com/spinyfin/nativelink")
+    test.assertRegex(pin["NATIVELINK_COMMIT"], r"^[0-9a-f]{40}$")
+    test.assertNotIn("PATCHES=(", text)
     text = re.sub(r'^NATIVELINK_REPOSITORY=.*$', f'NATIVELINK_REPOSITORY="{base.as_uri()}"', text, flags=re.M)
     text = re.sub(r'^NATIVELINK_COMMIT=.*$', f'NATIVELINK_COMMIT="{commit}"', text, flags=re.M)
+    expected_version = f'{pin["NATIVELINK_VERSION"]}+spinyfin.{commit[:12]}'
     script = recipe / "build-worker.sh"
     script.write_text(text)
     bin_dir = root / "bin"
@@ -94,7 +108,7 @@ def recipe_fixture(test, root, role="hub", platform="Linux"):
     def prepare():
         return subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
-    return checkout, text, prepare
+    return checkout, text, expected_version, prepare
 
 
 def hub_fixture(test, root):
@@ -102,6 +116,24 @@ def hub_fixture(test, root):
 
 
 class HubCompressionTests(unittest.TestCase):
+    def test_module_bazel_hub_source_matches_build_worker_pin(self):
+        pin = parse_build_worker_pin()
+        repo = pin["NATIVELINK_REPOSITORY"]
+        version = pin["NATIVELINK_VERSION"]
+        commit = pin["NATIVELINK_COMMIT"]
+        module_text = (REPO / "MODULE.bazel").read_text()
+        match = re.search(
+            r'http_file\(\s*name\s*=\s*"nativelink_hub_source"(.*?)\)',
+            module_text,
+            flags=re.S,
+        )
+        self.assertIsNotNone(match, "MODULE.bazel is missing http_file(name = 'nativelink_hub_source')")
+        block = match.group(1)
+        expected_url = f"{repo}/archive/{commit}.tar.gz"
+        expected_archive = f"nativelink-{version}-spinyfin-{commit[:12]}.tar.gz"
+        self.assertIn(f'urls = ["{expected_url}"]', block)
+        self.assertIn(f'downloaded_file_path = "{expected_archive}"', block)
+
     def test_rendered_hub_partitions_compressed_cas_with_bounded_budget(self):
         policy = json.loads((SOURCE / "release/hub.json").read_text())
         config = hub_config(policy)
@@ -141,19 +173,16 @@ class HubCompressionTests(unittest.TestCase):
             self.assertEqual(services[name][0]["cas_store"], "CAS_MAIN_STORE")
         self.assertTrue(services["capabilities"][0]["remote_cache_compression"])
 
-    def test_real_recipe_applies_and_reuses_exact_patch_set(self):
+    def test_real_recipe_stamps_and_reuses_pinned_fork_commit(self):
         with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as tmp:
             root = Path(tmp)
-            checkout, text, prepare = hub_fixture(self, root)
+            checkout, text, expected_version, prepare = hub_fixture(self, root)
             for _ in range(2):
                 result = prepare()
                 self.assertEqual(result.returncode, 0, result.stdout)
-            self.assertIn('version = "1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire-retry.workload-metrics.cache-events.store-lookups.fast-startup"',
-                          (checkout / "BUILD.bazel").read_text())
-            self.assertIn('"//tools:rules_rust-toolchain-rust-objcopy.diff"',
-                          (checkout / "MODULE.bazel").read_text())
-            objcopy_diff = (checkout / "tools/rules_rust-toolchain-rust-objcopy.diff").read_text()
-            self.assertIn("+    rust_objcopy = {rust_objcopy_label},", objcopy_diff)
+            build_bazel = (checkout / "BUILD.bazel").read_text()
+            self.assertIn(f'version = "{expected_version}"', build_bazel)
+            self.assertNotIn('version = "0.0.0"', build_bazel)
             self.assertEqual((checkout / "nativelink-service/tests/data/mono-hub.json5").read_bytes(),
                              (SOURCE / "hub.json5").read_bytes())
             service = (checkout / "nativelink-service/src/bytestream_server.rs").read_text()
@@ -171,6 +200,7 @@ class HubCompressionTests(unittest.TestCase):
             self.assertIn("size_partitioning_preserves_compressed_frames_on_both_routes", store_tests)
             self.assertIn("size_partitioning_requires_wire_capability_on_both_routes", store_tests)
             self.assertIn("//nativelink-store:integration_tests/size_partitioning_store_test_test", text)
+            self.assertIn("//:nativelink_signal_test", text)
             unrelated = checkout / "unrelated-file"
             unrelated.write_text("unexpected")
             result = prepare()
@@ -181,49 +211,39 @@ class HubCompressionTests(unittest.TestCase):
                 stream.write("\n// Unexpected edit\n")
             result = prepare()
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("does not differ from the pinned commit by exactly", result.stdout)
+            self.assertIn("does not differ from the pinned commit", result.stdout)
 
-    def test_patched_rust_sources_are_rustfmt_clean(self):
+    def test_darwin_worker_recipe_embeds_plist_and_version_stamp(self):
         with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as tmp:
             root = Path(tmp)
-            checkout, _, prepare = hub_fixture(self, root)
-            result = prepare()
-            self.assertEqual(result.returncode, 0, result.stdout)
-            # The release build's rustfmt aspect checks every source file of
-            # every patched target. Stage the prepared tree so the comparison
-            # with the pinned commit covers every patch in the stack, even on
-            # git versions where `git apply --intent-to-add` leaves a partial
-            # index and `git diff HEAD` would hide earlier patches' files.
-            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-            subprocess.run(["git", "-C", str(checkout), "add", "-A"], env=env, check=True)
-            rust_files = subprocess.check_output(
-                ["git", "-C", str(checkout), "diff", "--cached", "--name-only",
-                 "--diff-filter=ACMR", "HEAD", "--", "*.rs"],
-                env=env, text=True,
-            ).splitlines()
-            self.assertIn("nativelink-service/src/bytestream_server.rs", rust_files)
-            self.assertIn("nativelink-store/tests/zstd_store_test.rs", rust_files)
-            result = subprocess.run(
-                [str(RUSTFMT), "--config-path", str(checkout / ".rustfmt.toml"),
-                 "--edition", "2024", "--config", "skip_children=true",
-                 "--check", *rust_files],
-                cwd=checkout, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            )
-            self.assertEqual(result.returncode, 0, result.stdout)
-
-    def test_darwin_worker_recipe_applies_rules_rust_objcopy_patch(self):
-        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as tmp:
-            root = Path(tmp)
-            checkout, _, prepare = recipe_fixture(self, root, role="worker", platform="Darwin")
+            checkout, _, expected_version, prepare = recipe_fixture(self, root, role="worker", platform="Darwin")
             for _ in range(2):
                 result = prepare()
                 self.assertEqual(result.returncode, 0, result.stdout)
-            self.assertIn('version = "1.8.6+macos-clonefile.stale-entry.local-network"',
-                          (checkout / "BUILD.bazel").read_text())
+            build_bazel = (checkout / "BUILD.bazel").read_text()
+            self.assertIn(f'version = "{expected_version}"', build_bazel)
+            self.assertIn('name = "nativelink_info_plist"', build_bazel)
+            self.assertIn("-sectcreate,__TEXT,__info_plist", build_bazel)
             self.assertIn('"//tools:rules_rust-toolchain-rust-objcopy.diff"',
                           (checkout / "MODULE.bazel").read_text())
             objcopy_diff = (checkout / "tools/rules_rust-toolchain-rust-objcopy.diff").read_text()
             self.assertIn("+    rust_objcopy = {rust_objcopy_label},", objcopy_diff)
+
+    def test_linux_worker_recipe_stamps_fork_version_and_refuses_darwin_hub(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as tmp:
+            root = Path(tmp)
+            checkout, _, expected_version, prepare = recipe_fixture(self, root, role="worker", platform="Linux")
+            result = prepare()
+            self.assertEqual(result.returncode, 0, result.stdout)
+            build_bazel = (checkout / "BUILD.bazel").read_text()
+            self.assertIn(f'version = "{expected_version}"', build_bazel)
+            self.assertNotIn('name = "nativelink_info_plist"', build_bazel)
+        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as tmp:
+            root = Path(tmp)
+            _, _, _, prepare = recipe_fixture(self, root, role="hub", platform="Darwin")
+            result = prepare()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("unsupported role/platform combination", result.stdout)
 
 
 if __name__ == "__main__":
