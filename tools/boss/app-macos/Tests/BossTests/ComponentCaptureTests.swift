@@ -264,6 +264,8 @@ final class ComponentCaptureTests: XCTestCase {
         XCTAssertEqual(WorkHistoryComponentScene.canonicalFixtureState(from: "empty"), "history-empty")
         XCTAssertEqual(WorkHistoryComponentScene.canonicalFixtureState(from: "error"), "history-error")
         XCTAssertEqual(WorkHistoryComponentScene.canonicalFixtureState(from: "history-single"), "history-single")
+        XCTAssertEqual(WorkHistoryComponentScene.canonicalFixtureState(from: "attempts"), "history-attempts")
+        XCTAssertEqual(WorkHistoryComponentScene.canonicalFixtureState(from: "attempts-details"), "history-attempts-details")
     }
 
     func testDisconnectedModelNeverStarts() {

@@ -7,6 +7,33 @@ enum WorkItemHistoryPresentation {
         var id: Date? { date }
     }
 
+    struct AttemptGroup: Identifiable {
+        let key: String?
+        let label: String?
+        var rows: [WorkHistoryRowPresentation]
+        var id: String { (key ?? "unattributed") + "-" + (rows.first?.id ?? "") }
+    }
+
+    /// Split a day's newest-first events into consecutive attempt groups.
+    /// Unattributed events (no `execution_id`) stay in unlabeled groups.
+    static func attemptGroups(
+        _ events: [WorkItemHistoryEvent],
+        rowsByID: [String: WorkHistoryRowPresentation]
+    ) -> [AttemptGroup] {
+        var groups: [AttemptGroup] = []
+        for event in events {
+            guard let row = rowsByID[event.id] else { continue }
+            let key = row.event.metadata["execution_id"]?.string
+            let label = row.event.metadata["attempt_label"]?.string
+            if let last = groups.last, last.key == key {
+                groups[groups.count - 1].rows.append(row)
+            } else {
+                groups.append(AttemptGroup(key: key, label: label, rows: [row]))
+            }
+        }
+        return groups
+    }
+
     /// Reverse the server's stable chronological order, preserving ties.
     /// Unknown dates stay last rather than appearing newer than known events.
     static func days(_ events: [WorkItemHistoryEvent], calendar: Calendar = .current) -> [Day] {

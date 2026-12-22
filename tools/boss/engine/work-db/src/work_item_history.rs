@@ -5,7 +5,7 @@
 //! bound PR. Timestamp normalization, event synthesis, and deterministic
 //! ordering live in the pure `boss-work-item-history` crate.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, bail};
 use boss_engine_storage_values::work_item_history::{
@@ -109,7 +109,7 @@ fn load_executions(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histo
     );
     let mut stmt = conn.prepare(&sql)?;
     let params_vec: Vec<&String> = family_ids.iter().chain(family_ids.iter()).collect();
-    let rows = stmt
+    let mut rows = stmt
         .query_map(params_from_iter(params_vec), |row| {
             Ok(HistoryExecutionRecord {
                 id: row.get(0)?,
@@ -130,10 +130,60 @@ fn load_executions(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histo
                 started_at: row.get(15)?,
                 finished_at: row.get(16)?,
                 pr_head_recorded_at: row.get(17)?,
+                stale_reap_last_progress_at: None,
+                stale_reap_threshold_secs: None,
+                stale_reap_path: None,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    let reaps = load_stale_reaps(conn, &ids)?;
+    for row in &mut rows {
+        if let Some(reap) = reaps.get(&row.id) {
+            row.stale_reap_last_progress_at = reap.last_progress_at.clone();
+            row.stale_reap_threshold_secs = reap.threshold_secs;
+            row.stale_reap_path = reap.path.clone();
+        }
+    }
     Ok(rows)
+}
+
+struct HistoryStaleReap {
+    last_progress_at: Option<String>,
+    threshold_secs: Option<i64>,
+    path: Option<String>,
+}
+
+fn load_stale_reaps(conn: &Connection, execution_ids: &[String]) -> Result<HashMap<String, HistoryStaleReap>> {
+    if execution_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ph = placeholders(execution_ids.len());
+    let sql = format!(
+        "SELECT execution_id,
+                json_extract(details_json, '$.last_progress_at'),
+                CAST(json_extract(details_json, '$.threshold_secs') AS INTEGER),
+                reap_path
+         FROM execution_guardrail_events
+         WHERE event_kind = 'stale_reap' AND execution_id IN ({ph})"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(execution_ids.iter()), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            HistoryStaleReap {
+                last_progress_at: row.get(1)?,
+                threshold_secs: row.get(2)?,
+                path: row.get(3)?,
+            },
+        ))
+    })?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (id, reap) = row?;
+        out.insert(id, reap);
+    }
+    Ok(out)
 }
 
 fn load_runs(conn: &Connection, execution_ids: &[String]) -> Result<Vec<HistoryRunRecord>> {
@@ -145,7 +195,7 @@ fn load_runs(conn: &Connection, execution_ids: &[String]) -> Result<Vec<HistoryR
         "SELECT wr.id, wr.execution_id, COALESCE(we.owner_task_id, we.work_item_id), we.kind,
                 wr.status, we.driver, COALESCE(wr.model, we.model),
                 wr.error_text, wr.result_summary, wr.transcript_path,
-                wr.created_at, wr.started_at, wr.finished_at
+                wr.created_at, wr.started_at, wr.finished_at, wr.semantic_progress_at
          FROM work_runs wr
          JOIN work_executions we ON we.id = wr.execution_id
          WHERE wr.execution_id IN ({ph})
@@ -168,6 +218,7 @@ fn load_runs(conn: &Connection, execution_ids: &[String]) -> Result<Vec<HistoryR
                 created_at: row.get(10)?,
                 started_at: row.get(11)?,
                 finished_at: row.get(12)?,
+                semantic_progress_at: row.get(13)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

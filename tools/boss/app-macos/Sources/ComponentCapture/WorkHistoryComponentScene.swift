@@ -17,6 +17,8 @@ enum WorkHistoryComponentScene {
         "empty",
         "error",
         "disabled-empty",
+        "attempts",
+        "attempts-details",
         "routed-before",
         "routed-single",
         "routed-multiple",
@@ -136,7 +138,9 @@ enum WorkHistoryComponentScene {
             )
             WorkNavigatorHistory(
                 context: context,
-                initiallyExpandedEventID: state == "history-details" ? "event-2" : state == "history-routed-details" ? "event-1" : nil
+                initiallyExpandedEventID: state == "history-details" ? "event-2"
+                    : state == "history-attempts-details" ? "event-2"
+                    : state == "history-routed-details" ? "event-1" : nil
             )
         }
         .padding(24)

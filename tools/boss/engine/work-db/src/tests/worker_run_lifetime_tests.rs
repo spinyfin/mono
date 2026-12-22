@@ -183,6 +183,38 @@ fn pane_run_closes_at_stale_reap() {
 }
 
 #[test]
+fn history_snapshot_projects_stale_reap_and_semantic_progress() {
+    let (db, execution, run) = spawned_run();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_runs SET semantic_progress_at = ?2 WHERE id = ?1",
+            params![run.id, "1790001234"],
+        )
+        .unwrap();
+    let now = now_string().parse::<i64>().unwrap();
+    db.mark_execution_orphaned_with_stale_reap(
+        &execution.id,
+        "idle worker reaped",
+        StaleReapGuardrailInput::builder()
+            .reap_path(StaleReapPath::TmuxAutoReap)
+            .occurred_at(now)
+            .observed_at(now)
+            .threshold_secs(7200)
+            .last_progress_at("1790001234")
+            .build(),
+    )
+    .unwrap();
+    let snapshot = db.work_item_history_snapshot(&execution.work_item_id).unwrap();
+    let exec = snapshot.executions.iter().find(|row| row.id == execution.id).unwrap();
+    assert_eq!(exec.stale_reap_threshold_secs, Some(7200));
+    assert_eq!(exec.stale_reap_path.as_deref(), Some("tmux_auto_reap"));
+    assert_eq!(exec.stale_reap_last_progress_at.as_deref(), Some("1790001234"));
+    let projected = snapshot.runs.iter().find(|row| row.id == run.id).unwrap();
+    assert_eq!(projected.semantic_progress_at.as_deref(), Some("1790001234"));
+}
+
+#[test]
 fn confirmed_live_retry_clears_spawn_failure_attention() {
     let (db, execution, run) = spawned_run();
     let attention = db

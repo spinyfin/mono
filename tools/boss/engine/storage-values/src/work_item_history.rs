@@ -101,6 +101,11 @@ pub struct HistoryExecutionRecord {
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+    /// Last driver-event time recorded on the stale-reap guardrail, when this
+    /// execution was reaped as a stale idle worker.
+    pub stale_reap_last_progress_at: Option<String>,
+    pub stale_reap_threshold_secs: Option<i64>,
+    pub stale_reap_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
@@ -119,6 +124,8 @@ pub struct HistoryRunRecord {
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+    /// Durable last driver-event time (`work_runs.semantic_progress_at`).
+    pub semantic_progress_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]

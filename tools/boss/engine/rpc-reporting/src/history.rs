@@ -41,7 +41,17 @@ pub async fn handle_get_work_item_history(ctx: Dispatch, req: FrontendRequest) {
     };
 
     let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
-    let history = boss_work_item_history::build_work_item_history(&snapshot, estimate_usd, generated_at_epoch_s);
+    let attempt_story = services
+        .feature_flags()
+        .is_enabled(boss_feature_flags::WORK_ITEM_HISTORY_ATTEMPT_STORY_FLAG);
+    let history = boss_work_item_history::build_work_item_history_with(
+        &snapshot,
+        boss_work_item_history::WorkItemHistoryBuildOptions {
+            estimate_usd,
+            generated_at_epoch_s,
+            attempt_story,
+        },
+    );
     send_response(
         &sink,
         &request_id,

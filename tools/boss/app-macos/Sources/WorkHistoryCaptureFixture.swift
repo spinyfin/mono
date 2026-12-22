@@ -91,6 +91,62 @@ enum WorkHistoryCaptureFixture {
                 append("revision_delivered", "Legacy revision delivered", at: after ? nil : morning + 600)
             }
         }
+        if state.hasPrefix("history-attempts") {
+            events = []
+            // 11:55 start, 12:03 last activity, 14:04 reap, 14:20 retry, 18:49 PR.
+            let start1 = morning + 2 * 3600 + 55 * 60
+            let lastActivity = morning + 3 * 3600 + 3 * 60
+            let reap = morning + 5 * 3600 + 4 * 60
+            let start2 = morning + 5 * 3600 + 20 * 60
+            let prAt = morning + 9 * 3600 + 49 * 60
+            append("work_item_created", "Work item created", at: morning - 3600)
+            let startMeta: [String: HistoryDetailValue] = [
+                "execution_id": .string("exec-1"), "run_id": .string("run-1"),
+                "execution_kind": .string("chore_implementation"), "driver": .string("codex"),
+                "attempt_number": .number(1), "attempt_label": .string("Attempt 1")
+            ]
+            events.append(WorkItemHistoryEvent(id: "event-\(events.count)", workItemId: task.id, kind: "run_started",
+                                               title: "codex implementation run started", links: [transcript],
+                                               metadata: startMeta, actor: "codex", occurredAtEpochS: start1))
+            var finish1 = startMeta
+            finish1["outcome_cause"] = .string("orphaned (idle >2h, reaped as stale)")
+            finish1["last_activity_epoch_s"] = .number(Double(lastActivity))
+            events.append(WorkItemHistoryEvent(id: "event-\(events.count)", workItemId: task.id, kind: "run_finished",
+                                               title: "codex implementation run finished (orphaned (idle >2h, reaped as stale), 2h 9m)",
+                                               links: [transcript], metadata: finish1, actor: "codex",
+                                               durationSecs: 7740, occurredAtEpochS: reap, outcome: "orphaned"))
+            events.append(WorkItemHistoryEvent(id: "event-\(events.count)", workItemId: task.id, kind: "attention_raised",
+                                               title: "Attention raised: Worker hung", metadata: startMeta,
+                                               occurredAtEpochS: reap))
+            let start2Meta: [String: HistoryDetailValue] = [
+                "execution_id": .string("exec-2"), "run_id": .string("run-2"),
+                "execution_kind": .string("chore_implementation"), "driver": .string("codex"),
+                "attempt_number": .number(2),
+                "attempt_label": .string("Attempt 2 — retry after attempt 1 was reaped"),
+                "predecessor_attempt": .number(1), "predecessor_outcome": .string("orphaned")
+            ]
+            events.append(WorkItemHistoryEvent(id: "event-\(events.count)", workItemId: task.id, kind: "run_started",
+                                               title: "codex implementation run started", links: [transcript],
+                                               metadata: start2Meta, actor: "codex", occurredAtEpochS: start2))
+            var finish2 = start2Meta
+            finish2["outcome_cause"] = .string("completed")
+            events.append(WorkItemHistoryEvent(id: "event-\(events.count)", workItemId: task.id, kind: "run_finished",
+                                               title: "codex implementation run finished (completed, 4h 29m)",
+                                               links: [transcript], metadata: finish2, actor: "codex",
+                                               durationSecs: 16140, occurredAtEpochS: prAt, outcome: "completed"))
+            events.append(WorkItemHistoryEvent(id: "event-\(events.count)", workItemId: task.id, kind: "pr_opened",
+                                               title: "Pull request linked", links: [pr],
+                                               metadata: [
+                                                "execution_id": .string("exec-2"), "pr_url": .string(task.prURL!),
+                                                "attempt_number": .number(2),
+                                                "attempt_label": .string("Attempt 2 — retry after attempt 1 was reaped"),
+                                                "execution_attributed_via": .string("pr_url")
+                                               ],
+                                               occurredAtEpochS: prAt))
+            if state == "history-attempts-details" {
+                events = events.filter { ["event-1", "event-2"].contains($0.id) }
+            }
+        }
         if state.hasPrefix("history-routed-") {
             events = []
             append("work_item_created", "Work item created", at: morning - 3600)
@@ -104,7 +160,10 @@ enum WorkHistoryCaptureFixture {
                 }
             }
         }
-        let runs = state == "history-empty" ? 0 : state == "history-single" ? 1 : 5
+        let runs = state == "history-empty" ? 0
+            : state == "history-single" ? 1
+            : state.hasPrefix("history-attempts") ? 2
+            : 5
         var cost = CostMeasurement.empty
         cost.totalTokens = runs == 0 ? 0 : 21_090_855
         cost.estimatedUsd = runs == 0 ? 0 : 8.42
