@@ -473,7 +473,6 @@ fn explicit_cancel_with_a_completed_report_drops_the_member_and_finishes() {
     let batch = batch(&db);
     report(&db, &batch, serde_json::json!([]));
     let before = agy_slot(&db, &batch);
-    db.set_review_driver_recovery(true).unwrap();
     db.cancel_execution_with_provenance(
         before.execution_id.as_ref().unwrap(),
         crate::CancelExecutionOpts::builder().build(),
@@ -481,6 +480,7 @@ fn explicit_cancel_with_a_completed_report_drops_the_member_and_finishes() {
         Default::default(),
     )
     .unwrap();
+    db.set_review_driver_recovery(true).unwrap();
     let mut conn = db.connect().unwrap();
     let tx = conn.transaction().unwrap();
     let mut pending = crate::PendingEvents::new();
