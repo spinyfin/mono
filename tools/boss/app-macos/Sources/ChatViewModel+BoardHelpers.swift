@@ -48,7 +48,7 @@ extension ChatViewModel {
         return .revealed(cardID: parent.id)
     }
 
-    private func revealLabel(for task: WorkTask) -> String {
+    func revealLabel(for task: WorkTask) -> String {
         task.shortID.map { "T\($0)" } ?? task.id
     }
 

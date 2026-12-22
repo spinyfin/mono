@@ -494,16 +494,34 @@ final class LazyDoneSectionsTests: XCTestCase {
 
     func testRevealFetchesHistoryThenRetainsOnlyTargetBucketWithoutSavingPreference() throws {
         let model = makeModel()
+        apply(model, rows: [], metadata: metadata("earlier", count: 1))
         model.isConnected = true
         model.engine.simulateConnectedForTesting = true
         var requests: [[String: Any]] = []
         model.engine.outboundRecorder = { requests.append($0) }
         defer { model.applyEventForTest(.disconnected); model.engine.outboundRecorder = nil }
         XCTAssertEqual(model.revealWorkCard("old", productID: "product"), .deferred)
-        let request = try XCTUnwrap(requests.first { $0["type"] as? String == "get_work_tree" })
-        let selection = try XCTUnwrap(request["done_sections"] as? [String: Any])
-        XCTAssertTrue((selection["expanded_buckets"] as? [String] ?? []).contains("earlier"))
-        apply(model, rows: [task("old", stamp: "1")], metadata: metadata("earlier", count: 1, expanded: true))
+        XCTAssertFalse(
+            requests.contains { req in
+                guard req["type"] as? String == "get_work_tree",
+                      let sel = req["done_sections"] as? [String: Any],
+                      let expanded = sel["expanded_buckets"] as? [String] else { return false }
+                return expanded.contains("earlier") || expanded.contains("last-week")
+            },
+            "reveal must not expand full history up front"
+        )
+        let patchReq = try XCTUnwrap(requests.first { $0["type"] as? String == "get_work_runtime_patch" })
+        XCTAssertEqual(patchReq["item_ids"] as? [String], ["old"])
+        let lookupID = try XCTUnwrap(model.revealLookup.requestID)
+        let oldCard = task("old", stamp: "1")
+        model.applyEventForTest(.workRuntimePatch(
+            productId: "product",
+            cards: [WorkRuntimePatchCard(item: .chore(oldCard), runtime: runtime("old"))],
+            absent: [],
+            isComplete: true,
+            requestId: lookupID,
+            revision: nil
+        ))
         XCTAssertTrue(model.engine.doneRequests.isPinned("earlier", productID: "product"))
         XCTAssertFalse(WorkBoardSectionCollapse.isExpanded(sectionID: "done-earlier", defaultExpanded: false))
         XCTAssertEqual(model.workSections(in: .done).first?.expandedOverride, true)
@@ -606,7 +624,7 @@ final class LazyDoneSectionsTests: XCTestCase {
         XCTAssertEqual(model.workSections(in: .done).first?.count, 1)
     }
 
-    func testSelectingAnOmittedPrerequisiteFetchesAndRevealsIt() {
+    func testSelectingAnOmittedPrerequisiteFetchesAndRevealsIt() throws {
         let model = makeModel()
         let hidden = task("hidden", stamp: "1")
         var data = metadata("earlier", count: 1)
@@ -619,7 +637,19 @@ final class LazyDoneSectionsTests: XCTestCase {
         defer { model.applyEventForTest(.disconnected); model.engine.outboundRecorder = nil }
         model.selectWorkCard(hidden.id)
         XCTAssertEqual(model.pendingRevealScrollID, hidden.id)
-        XCTAssertTrue(requests.contains { $0["type"] as? String == "get_work_tree" })
+        let patchReq = try XCTUnwrap(requests.first { $0["type"] as? String == "get_work_runtime_patch" })
+        XCTAssertEqual(patchReq["item_ids"] as? [String], [hidden.id])
+        let lookupID = try XCTUnwrap(model.revealLookup.requestID)
+        model.applyEventForTest(.workRuntimePatch(
+            productId: "product",
+            cards: [WorkRuntimePatchCard(item: .chore(hidden), runtime: runtime(hidden.id))],
+            absent: [],
+            isComplete: true,
+            requestId: lookupID,
+            revision: nil
+        ))
+        XCTAssertEqual(model.revealScrollTarget, hidden.id)
+        XCTAssertTrue(model.engine.doneRequests.isPinned("earlier", productID: "product"))
     }
 
     func testHiddenRuntimeInvalidationAndMutationDoNotReinsertCards() {
@@ -635,16 +665,28 @@ final class LazyDoneSectionsTests: XCTestCase {
         XCTAssertNil(model.task(withID: "hidden"))
     }
 
-    func testMissingRevealTargetDoesNotLeaveFullHistoryEnabled() {
+    func testMissingRevealTargetDoesNotLeaveFullHistoryEnabled() throws {
         let model = makeModel()
+        apply(model, rows: [], metadata: metadata("earlier", count: 0))
         model.isConnected = true
         model.engine.simulateConnectedForTesting = true
         defer { model.applyEventForTest(.disconnected) }
-        model.revealWorkCard("missing", productID: "product")
-        var data = metadata("earlier", count: 0, expanded: true)
-        data.selection = model.engine.doneRequests.current(productID: "product")
-        data.countsOnly = true
-        apply(model, rows: [], metadata: data)
+        var result: EngineRevealResult?
+        model.revealWorkCard("missing", productID: "product") { result = $0 }
+        XCTAssertFalse(model.engine.doneRequests.selection(productID: "product", requestID: "during").expanded.contains("earlier"))
+        let lookupID = try XCTUnwrap(model.revealLookup.requestID)
+        model.applyEventForTest(.workRuntimePatch(
+            productId: "product",
+            cards: [],
+            absent: ["missing"],
+            isComplete: true,
+            requestId: lookupID,
+            revision: nil
+        ))
+        guard case .failure(.internalFailure(let reason)) = result else {
+            return XCTFail("missing target must fail fast once runtime patch confirms absence")
+        }
+        XCTAssertTrue(reason.contains("deleted or archived"))
         XCTAssertTrue(model.doneRevealTargets.isEmpty)
         XCTAssertTrue(model.revealHistoryProducts.isEmpty)
         XCTAssertFalse(model.engine.doneRequests.selection(productID: "product", requestID: "after").expanded.contains("earlier"))
@@ -825,21 +867,40 @@ final class LazyDoneSectionsTests: XCTestCase {
         defer { model.applyEventForTest(.disconnected); model.engine.outboundRecorder = nil }
 
         // A selective read was already in flight while the cached card completed.
-        let staleSelection = model.engine.doneRequests.selection(productID: "product", requestID: "cached")
+        var staleSelection = WorkDoneSelection()
+        staleSelection.expanded.insert("last-week")
         var result: EngineRevealResult?
         XCTAssertEqual(model.revealWorkCard("target", productID: "product") { result = $0 }, .deferred)
-        let request = try XCTUnwrap(requests.last { $0["type"] as? String == "get_work_tree" })
-        let expanded = try XCTUnwrap((request["done_sections"] as? [String: Any])?["expanded_buckets"] as? [String])
-        XCTAssertTrue(expanded.contains("earlier"))
-        XCTAssertTrue(expanded.contains("last-week"))
+        let treeReq = try XCTUnwrap(requests.last { $0["type"] as? String == "get_work_tree" })
+        let expanded = try XCTUnwrap((treeReq["done_sections"] as? [String: Any])?["expanded_buckets"] as? [String])
+        XCTAssertFalse(expanded.contains("earlier"), "cross-product reveal must stay selective")
+        XCTAssertFalse(expanded.contains("last-week"), "cross-product reveal must not expand full history")
+        let patchReq = try XCTUnwrap(requests.last { $0["type"] as? String == "get_work_runtime_patch" })
+        XCTAssertEqual(patchReq["item_ids"] as? [String], ["target"])
+        let treeRequestID = try XCTUnwrap(model.boardReadFences["product"]?.trees.keys.first)
+        let lookupID = try XCTUnwrap(model.revealLookup.requestID)
+
         model.applyEventForTest(.workTree(product: product, projects: [], tasks: [], chores: [], taskRuntimes: [],
                                          dependencies: [], ideas: [], doneMetadata: WorkDoneMetadata(
                                             selection: staleSelection, summaries: [WorkDoneSummary(summaryWire("earlier", count: 1))!]
                                          )))
-        XCTAssertEqual(model.pendingRevealScrollID, "target", "the omitted stale tree must not settle the reveal")
+        XCTAssertEqual(model.pendingRevealScrollID, "target", "the mismatched stale tree must not settle the reveal")
         XCTAssertNil(result)
 
-        apply(model, rows: [task("target", stamp: "1")], metadata: metadata("earlier", count: 1, expanded: true))
+        var selectiveMeta = metadata("earlier", count: 1, expanded: false)
+        selectiveMeta.selection = model.engine.doneRequests.current(productID: "product")
+        model.applyEventForTest(.workTree(product: product, projects: [], tasks: [], chores: [], taskRuntimes: [],
+                                         dependencies: [], ideas: [], requestId: treeRequestID, doneMetadata: selectiveMeta))
+        XCTAssertEqual(model.pendingRevealScrollID, "target", "selective tree omits earlier; wait for targeted patch")
+
+        model.applyEventForTest(.workRuntimePatch(
+            productId: "product",
+            cards: [WorkRuntimePatchCard(item: .chore(task("target", stamp: "1")), runtime: runtime("target"))],
+            absent: [],
+            isComplete: true,
+            requestId: lookupID,
+            revision: nil
+        ))
         XCTAssertEqual(model.task(withID: "target")?.status, "done")
         XCTAssertEqual(model.revealScrollTarget, "target")
         XCTAssertTrue(model.engine.doneRequests.isPinned("earlier", productID: "product"))
@@ -912,6 +973,10 @@ final class LazyDoneSectionsTests: XCTestCase {
     private func task(_ id: String, stamp: String, status: String = "done") -> WorkTask {
         WorkTask(id: id, productID: "product", projectID: nil, kind: "chore", name: id, description: "",
                  status: status, priority: "medium", ordinal: nil, prURL: nil, deletedAt: nil, createdAt: stamp, updatedAt: stamp)
+    }
+    private func runtime(_ id: String) -> WorkTaskRuntime {
+        WorkTaskRuntime(workItemID: id, executionStatus: nil, runStatus: nil, executionID: nil,
+                        dispatchWaitReason: nil, dispatchWaitSince: nil)
     }
     private func taskWire(_ id: String, stamp: String) -> [String: Any] {
         ["id": id, "product_id": "product", "kind": "chore", "name": id, "description": "", "status": "done", "created_at": stamp, "updated_at": stamp]

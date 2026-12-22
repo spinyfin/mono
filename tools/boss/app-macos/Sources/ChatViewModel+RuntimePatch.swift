@@ -127,6 +127,9 @@ extension ChatViewModel {
     /// Settle only the read named by the error envelope.
     func failBoardRead(requestID: String?) {
         guard let requestID else { return }
+        if receiveRevealLookupError("Could not read the requested work item from the board.", requestID: requestID) {
+            return
+        }
         for (productID, var fence) in boardReadFences {
             if fence.trees.removeValue(forKey: requestID) != nil {
                 fence.needsTreeSince = .now

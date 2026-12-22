@@ -317,6 +317,231 @@ final class RevealClearsFiltersTests: XCTestCase {
         XCTAssertTrue(reason.contains("no card"))
     }
 
+    func testRevealDoneItemOutsideLoadedWindowThenActiveItemBothSucceedWithoutFullHistory() throws {
+        let model = makeModel()
+        let now = Date()
+        let todayStamp = String(Int64(now.timeIntervalSince1970))
+        let yesterdayStamp = String(Int64(now.addingTimeInterval(-86_400).timeIntervalSince1970))
+
+        var todayDone = makeTask(id: "chore_today", name: "Merged today", status: "done", projectID: nil, kind: "chore")
+        todayDone.completedAt = todayStamp
+        let activeReview = makeTask(id: "task_active_review", name: "In review task", status: "in_review")
+
+        let selection = WorkDoneSelection(now: now)
+        let summaries = [
+            WorkDoneSummary(["id": "today", "expanded": true, "total_count": 1, "chore_count": 1])!,
+            WorkDoneSummary(["id": "yesterday", "expanded": false, "total_count": 1, "chore_count": 1])!,
+            WorkDoneSummary(["id": "earlier", "expanded": false, "total_count": 5000, "chore_count": 5000])!,
+        ]
+        model.applyEventForTest(.workTree(
+            product: model.products[0],
+            projects: [WorkProject(
+                id: "proj_test", productID: "prod_test", name: "Test Project", slug: "test-project",
+                description: "", goal: "", status: "active", priority: "medium",
+                createdAt: todayStamp, updatedAt: todayStamp
+            )],
+            tasks: [activeReview],
+            chores: [todayDone],
+            taskRuntimes: [],
+            dependencies: [],
+            ideas: [],
+            doneMetadata: WorkDoneMetadata(selection: selection, summaries: summaries)
+        ))
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        var requests: [[String: Any]] = []
+        model.engine.outboundRecorder = { requests.append($0) }
+        defer {
+            model.applyEventForTest(.disconnected)
+            model.engine.outboundRecorder = nil
+        }
+
+        // 1. Reveal a done chore from Yesterday (omitted from the loaded window).
+        var doneResult: EngineRevealResult?
+        XCTAssertEqual(
+            model.revealWorkCard("chore_yesterday", productID: "prod_test") { doneResult = $0 },
+            .deferred
+        )
+        XCTAssertFalse(
+            requests.contains { req in
+                guard req["type"] as? String == "get_work_tree",
+                      let sel = req["done_sections"] as? [String: Any],
+                      let expanded = sel["expanded_buckets"] as? [String] else { return false }
+                return expanded.contains("earlier")
+            },
+            "revealing a Yesterday chore must never expand the 5000-row Earlier bucket"
+        )
+        let patchReq = try XCTUnwrap(requests.first { $0["type"] as? String == "get_work_runtime_patch" })
+        XCTAssertEqual(patchReq["item_ids"] as? [String], ["chore_yesterday"])
+        let lookupID = try XCTUnwrap(model.revealLookup.requestID)
+
+        var yesterdayChore = makeTask(
+            id: "chore_yesterday", name: "Merged yesterday", status: "done", projectID: nil, kind: "chore"
+        )
+        yesterdayChore.completedAt = yesterdayStamp
+        model.applyEventForTest(.workRuntimePatch(
+            productId: "prod_test",
+            cards: [WorkRuntimePatchCard(
+                item: .chore(yesterdayChore),
+                runtime: WorkTaskRuntime(workItemID: yesterdayChore.id, executionStatus: nil, runStatus: nil,
+                                         executionID: nil, dispatchWaitReason: nil, dispatchWaitSince: nil)
+            )],
+            absent: [],
+            isComplete: true,
+            requestId: lookupID,
+            revision: nil
+        ))
+
+        XCTAssertTrue(model.engine.doneRequests.isPinned("yesterday", productID: "prod_test"))
+        XCTAssertFalse(model.engine.doneRequests.isPinned("earlier", productID: "prod_test"))
+        let yesterdaySection = try XCTUnwrap(model.workSections(in: .done).first { $0.id == "done-yesterday" })
+        XCTAssertEqual(yesterdaySection.expandedOverride, true)
+        XCTAssertTrue(yesterdaySection.items.contains { $0.id == "chore_yesterday" })
+        XCTAssertEqual(model.revealScrollTarget, "chore_yesterday")
+        model.confirmReveal(cardID: "chore_yesterday", generation: model.revealGeneration)
+        guard case .success = doneResult else {
+            return XCTFail("expected Yesterday done chore reveal to succeed, got \(String(describing: doneResult))")
+        }
+        XCTAssertEqual(model.revealHighlightID, "chore_yesterday")
+
+        // 2. Reveal an active in-review task right afterwards.
+        var activeResult: EngineRevealResult?
+        XCTAssertEqual(
+            model.revealWorkCard("task_active_review", productID: "prod_test") { activeResult = $0 },
+            .revealed(cardID: "task_active_review")
+        )
+        XCTAssertEqual(model.revealScrollTarget, "task_active_review")
+        model.confirmReveal(cardID: "task_active_review", generation: model.revealGeneration)
+        guard case .success = activeResult else {
+            return XCTFail("expected active task reveal to succeed, got \(String(describing: activeResult))")
+        }
+        XCTAssertEqual(model.revealHighlightID, "task_active_review")
+    }
+
+    func testRevealDeletedItemFailsFastWithSpecificReadableMessageWithoutWaitingForDeadline() throws {
+        let model = makeModel()
+        let deadlines = captureRevealDeadlines(of: model)
+        model.applyEventForTest(makeWorkTreeEvent(tasks: [makeTask(id: "live", name: "Live")]))
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        defer { model.applyEventForTest(.disconnected) }
+
+        var result: EngineRevealResult?
+        XCTAssertEqual(
+            model.revealWorkCard("task_deleted", productID: "prod_test") { result = $0 },
+            .deferred
+        )
+        XCTAssertEqual(deadlines.armed.count, 1)
+        let lookupID = try XCTUnwrap(model.revealLookup.requestID)
+        model.applyEventForTest(.workRuntimePatch(
+            productId: "prod_test",
+            cards: [],
+            absent: ["task_deleted"],
+            isComplete: true,
+            requestId: lookupID,
+            revision: nil
+        ))
+        // Must fail immediately when absence is returned — before any deadline fires.
+        guard case .failure(.internalFailure(let reason)) = result else {
+            return XCTFail("deleted item must fail fast, got \(String(describing: result))")
+        }
+        XCTAssertTrue(reason.contains("deleted or archived"), "got: \(reason)")
+        XCTAssertFalse(reason.contains("work tree did not arrive"), "got: \(reason)")
+
+        // In-app reveal errors strip internal RPC prefix and leave unrelated viewers untouched.
+        model.executionsInFlightTaskIDs.insert("live")
+        model.applyEventForTest(.workError(
+            message: "reveal_work_item: boss/T7 (\"Old item\") was deleted and is no longer on the board.",
+            requestId: "req-reveal"
+        ))
+        XCTAssertEqual(model.workErrorMessage, "boss/T7 (\"Old item\") was deleted and is no longer on the board.")
+        XCTAssertTrue(model.executionsInFlightTaskIDs.contains("live"))
+    }
+
+    func testRevealTaskInArchivedProjectEnablesArchivedProjectsForSessionWithoutPersisting() {
+        let model = makeModel()
+        let archivedProject = WorkProject(
+            id: "proj_archived",
+            productID: "prod_test",
+            name: "Archived Project",
+            slug: "archived-project",
+            description: "",
+            goal: "",
+            status: "archived",
+            priority: "medium",
+            createdAt: "2026-05-26T00:00:00Z",
+            updatedAt: "2026-05-26T00:00:00Z"
+        )
+        let archivedProjectTask = makeTask(
+            id: "task_in_archived_project",
+            name: "Visible when archived projects shown",
+            status: "done",
+            projectID: "proj_archived"
+        )
+        model.applyEventForTest(.workTree(
+            product: model.products[0],
+            projects: [archivedProject],
+            tasks: [archivedProjectTask],
+            chores: [],
+            taskRuntimes: [],
+            dependencies: [],
+            ideas: []
+        ))
+        XCTAssertFalse(model.showArchivedProjects)
+        XCTAssertFalse(model.visibleWorkItems.contains { $0.id == archivedProjectTask.id })
+
+        var result: EngineRevealResult?
+        XCTAssertEqual(
+            model.revealWorkCard(archivedProjectTask.id, productID: "prod_test") { result = $0 },
+            .revealed(cardID: archivedProjectTask.id)
+        )
+        XCTAssertTrue(model.showArchivedProjects, "reveal must show archived projects for the session")
+        XCTAssertFalse(model.defaults.bool(forKey: model.showArchivedProjectsDefaultsKey))
+        XCTAssertTrue(model.visibleWorkItems.contains { $0.id == archivedProjectTask.id })
+        XCTAssertEqual(model.revealScrollTarget, archivedProjectTask.id)
+        model.confirmReveal(cardID: archivedProjectTask.id, generation: model.revealGeneration)
+        guard case .success = result else {
+            return XCTFail("expected task in archived project to reveal, got \(String(describing: result))")
+        }
+    }
+
+    func testRevealAutomationDoneChoreFromNavigatorPromotesToKanbanWithoutLosingCard() throws {
+        let model = makeModel()
+        model.applyEventForTest(makeWorkTreeEvent())
+        model.navigator.mode = .navigator
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        defer { model.applyEventForTest(.disconnected) }
+
+        var result: EngineRevealResult?
+        XCTAssertEqual(
+            model.revealWorkCard("chore_auto_done", productID: "prod_test") { result = $0 },
+            .deferred
+        )
+        let historyReqID = try XCTUnwrap(model.doneHistoryReveal.requestID)
+        var autoChore = makeTask(
+            id: "chore_auto_done", name: "Nightly sweep", status: "done", projectID: nil, kind: "chore"
+        )
+        autoChore.sourceAutomationId = "auto_1"
+        autoChore.navigator = nil
+        model.receiveDoneHistory(
+            WorkDoneHistoryPage(
+                productID: "prod_test",
+                rootIDs: [autoChore.id],
+                tasks: [autoChore],
+                runtimes: [],
+                nextCursor: nil
+            ),
+            requestID: historyReqID
+        )
+        XCTAssertEqual(model.navigator.mode, .kanban)
+        XCTAssertEqual(model.revealScrollTarget, autoChore.id)
+        model.confirmReveal(cardID: autoChore.id, generation: model.revealGeneration)
+        guard case .success = result else {
+            return XCTFail("expected automation done chore fallback to Kanban to succeed")
+        }
+    }
+
     // MARK: - Helpers
 
     /// Captured reveal deadlines, fired by the test instead of waiting

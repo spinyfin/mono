@@ -176,3 +176,97 @@ async fn app_session_can_send_reveal_work_item_over_its_own_connection() {
     drop(reader);
     let _ = conn.await;
 }
+
+#[tokio::test]
+async fn reveal_deleted_work_item_fails_fast_with_specific_message_without_contacting_app() {
+    let (server, _dir) = test_server_state();
+    let product = boss_engine_runtime::test_support::create_test_product_named(&server.work_db, "Boss");
+    let chore = boss_engine_runtime::test_support::create_test_chore(&server.work_db, &product.id, "Removed chore");
+    let short_id = chore.short_id.expect("chore short_id");
+    let bare = boss_protocol::short_id_wire_form(short_id);
+    let qualified = format!("{}/{bare}", product.slug);
+    server.work_db.delete_work_item(&chore.id).expect("soft-delete chore");
+
+    let sink = make_session_sink();
+    server.register_app_session("app".into(), sink.clone()).await;
+
+    for selector in [&qualified, &bare, &chore.id] {
+        let err = server
+            .reveal_work_item(selector)
+            .await
+            .expect_err("deleted item must fail reveal immediately");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("deleted") && msg.contains("Removed chore"),
+            "expected specific deleted message for {selector}, got: {msg}"
+        );
+        assert!(
+            !msg.contains("work tree did not arrive") && !msg.contains("Internal {"),
+            "must never surface timeout or Rust Debug wrapper, got: {msg}"
+        );
+    }
+    assert!(
+        sink.queue.lock().unwrap().pop_front().is_none(),
+        "deleted item must fail before sending any RevealWorkItem RPC to the app"
+    );
+}
+
+#[tokio::test]
+async fn reveal_archived_item_and_orphaned_folded_revision_fail_fast_with_specific_messages() {
+    let (server, _dir) = test_server_state();
+    let product = boss_engine_runtime::test_support::create_test_product_named(&server.work_db, "Boss");
+    let archived = boss_engine_runtime::test_support::create_test_chore(&server.work_db, &product.id, "Archived chore");
+    let parent = boss_engine_runtime::test_support::create_test_chore(&server.work_db, &product.id, "Archived parent");
+    let revision = boss_engine_runtime::test_support::create_test_chore(&server.work_db, &product.id, "Done revision");
+    {
+        let conn = server.work_db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'archived' WHERE id = ?1",
+            rusqlite::params![archived.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'archived' WHERE id = ?1",
+            rusqlite::params![parent.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET kind = 'revision', status = 'done', parent_task_id = ?2 WHERE id = ?1",
+            rusqlite::params![revision.id, parent.id],
+        )
+        .unwrap();
+    }
+
+    let sink = make_session_sink();
+    server.register_app_session("app".into(), sink.clone()).await;
+
+    let archived_msg = server
+        .reveal_work_item(&archived.id)
+        .await
+        .expect_err("archived leaf item is not on the board")
+        .to_string();
+    assert!(
+        archived_msg.contains("archived") && archived_msg.contains("Archived chore"),
+        "got: {archived_msg}"
+    );
+
+    let revision_msg = server
+        .reveal_work_item(&revision.id)
+        .await
+        .expect_err("folded revision with archived parent has no host card")
+        .to_string();
+    assert!(
+        revision_msg.contains("parent task is archived") && revision_msg.contains("Done revision"),
+        "got: {revision_msg}"
+    );
+
+    let app_err = pane_ops::RevealItemError::App(EngineToAppError::Internal {
+        message: "Card is not visible on the current board.".to_owned(),
+    })
+    .to_string();
+    assert_eq!(app_err, "Card is not visible on the current board.");
+    assert!(
+        sink.queue.lock().unwrap().pop_front().is_none(),
+        "non-board items must fail before contacting the app"
+    );
+}

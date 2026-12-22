@@ -232,6 +232,84 @@ pub(crate) fn resolve_friendly_work_item_id_inner(
     }
 }
 
+impl WorkDb {
+    /// When live work-item resolution misses for `reveal_work_item`, check
+    /// whether `selector` names a soft-deleted task row so callers can explain
+    /// that the item was deleted instead of reporting a generic not-found or
+    /// waiting for a board refresh that will never contain it.
+    pub fn describe_deleted_work_item_for_reveal(&self, selector: &str) -> Result<Option<String>> {
+        let selector = selector.trim();
+        if selector.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.connect()?;
+        let format_deleted = |short_id: Option<i64>, slug: &str, fallback_id: &str, name: &str| {
+            let label = match short_id {
+                Some(n) if !slug.is_empty() => {
+                    format!("{slug}/{} (\"{name}\")", boss_protocol::short_id_wire_form(n))
+                }
+                Some(n) => format!("{} (\"{name}\")", boss_protocol::short_id_wire_form(n)),
+                None => format!("{fallback_id} (\"{name}\")"),
+            };
+            format!("{label} was deleted and is no longer on the board.")
+        };
+        match boss_protocol::parse_work_item_selector(selector) {
+            boss_protocol::WorkItemSelector::PrimaryId(id) if id.starts_with("task_") => conn
+                .query_row(
+                    "SELECT t.short_id, p.slug, t.name
+                     FROM tasks t JOIN products p ON p.id = t.product_id
+                     WHERE t.id = ?1 AND t.deleted_at IS NOT NULL",
+                    params![id],
+                    |row| {
+                        let short_id: Option<i64> = row.get(0)?;
+                        let slug: String = row.get(1)?;
+                        let name: String = row.get(2)?;
+                        Ok(format_deleted(short_id, &slug, &id, &name))
+                    },
+                )
+                .optional()
+                .map_err(Into::into),
+            boss_protocol::WorkItemSelector::ProductShortId { product_slug, n } => conn
+                .query_row(
+                    "SELECT t.id, t.short_id, p.slug, t.name
+                     FROM tasks t JOIN products p ON p.id = t.product_id
+                     WHERE (p.slug = ?1 OR p.id = ?1) AND t.short_id = ?2 AND t.deleted_at IS NOT NULL",
+                    params![product_slug, n],
+                    |row| {
+                        let id: String = row.get(0)?;
+                        let short_id: Option<i64> = row.get(1)?;
+                        let slug: String = row.get(2)?;
+                        let name: String = row.get(3)?;
+                        Ok(format_deleted(Some(short_id.unwrap_or(n)), &slug, &id, &name))
+                    },
+                )
+                .optional()
+                .map_err(Into::into),
+            boss_protocol::WorkItemSelector::ShortId(n) => {
+                let mut stmt = conn.prepare(
+                    "SELECT t.id, t.short_id, p.slug, t.name
+                     FROM tasks t JOIN products p ON p.id = t.product_id
+                     WHERE t.short_id = ?1 AND t.deleted_at IS NOT NULL
+                     ORDER BY p.slug ASC",
+                )?;
+                let matches: Vec<(String, Option<i64>, String, String)> =
+                    collect_rows(stmt.query_map(params![n], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?)?;
+                Ok(match matches.as_slice() {
+                    [] => None,
+                    [(id, short_id, slug, name)] => Some(format_deleted(Some(short_id.unwrap_or(n)), slug, id, name)),
+                    _ => Some(format!(
+                        "{} was deleted and is no longer on the board.",
+                        boss_protocol::short_id_wire_form(n)
+                    )),
+                })
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 /// Look up work-item rows with the given short_id, optionally scoped to
 /// one product. Live rows always match. When `include_deleted` is false,
 /// archived-and-tombstoned rows also match so the friendly short-id
