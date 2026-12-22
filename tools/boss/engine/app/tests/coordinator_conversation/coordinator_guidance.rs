@@ -20,8 +20,7 @@ fn server_state() -> (TestServer, tempfile::TempDir) {
             .build(),
         None,
     ));
-    let state =
-        TestServer::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
+    let state = TestServer::from_runtime_config(cfg, None, None, ServerStateOverrides::default()).unwrap();
     (state, temp)
 }
 

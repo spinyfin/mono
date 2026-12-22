@@ -80,7 +80,7 @@ async fn rotation_fixture(enrolled_arms: Option<&str>, initial_context: Option<i
             .build(),
         None,
     ));
-    let state = TestServer::new_arc_with_app_pid_and_merge_probe(
+    let state = TestServer::from_runtime_config(
         cfg,
         None,
         None,

@@ -510,8 +510,6 @@ async fn gh_pr_view_output_does_not_announce_a_head() {
     );
 }
 
-mod background_peer;
-
 pub(crate) use super::test_api::test_credentials;
 
 impl ServerState {

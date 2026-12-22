@@ -263,7 +263,7 @@ async fn fixture(timeout: Duration) -> Fixture {
             .build(),
         None,
     ));
-    let state = TestServer::new_arc_with_app_pid_and_merge_probe(
+    let state = TestServer::from_runtime_config(
         cfg,
         None,
         None,
@@ -1328,7 +1328,7 @@ fn state_bound_to(socket: Option<PathBuf>, temp: &Path) -> TestServer {
         .db_path(temp.join("state.db"))
         .build();
     work.frontend_socket_path = socket;
-    TestServer::new_arc_with_app_pid_and_merge_probe(
+    TestServer::from_runtime_config(
         Arc::new(RuntimeConfig::from_parts(work, None)),
         None,
         None,

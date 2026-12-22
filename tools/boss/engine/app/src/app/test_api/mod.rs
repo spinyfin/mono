@@ -63,7 +63,7 @@ pub use boss_engine_driver::AgentDriver;
 pub use boss_engine_runtime::config::RuntimeConfig;
 pub use boss_engine_runtime::events_socket::peer_pid;
 pub use super::coordinator_chat::CoordinatorChatSlot;
-pub use super::coordinator_handoff::PendingAuthorizationDelivery;
+pub use crate::app::coordinator_handoff::PendingAuthorizationDelivery;
 pub use boss_engine_runtime::external_tracker::github_oauth::{GitHubAuthState, KeychainTokenStore};
 pub use boss_engine_runtime::live_status_loop::TranscriptPathResolver;
 pub use boss_engine_utils::token::constant_time_eq;
@@ -109,7 +109,8 @@ pub struct TestTmux {
 }
 
 /// Coordinator handles tests already access as `state.coordinator.*`.
-#[derive(Clone)]
+#[derive(Clone, bon::Builder)]
+#[builder(on(String, into), builder_type(vis = "pub(in crate::app)"), start_fn(vis = "pub(in crate::app)"))]
 pub struct TestCoordinator {
     pub tmux_lock: Arc<tokio::sync::Mutex<()>>,
     pub history_import_lock: Arc<tokio::sync::Mutex<()>>,
@@ -118,7 +119,7 @@ pub struct TestCoordinator {
     pub reset_in_flight: Arc<std::sync::atomic::AtomicBool>,
     pub chat: Arc<std::sync::Mutex<CoordinatorChatSlot>>,
     pub authorization_delivery_pending:
-        Arc<std::sync::Mutex<Option<super::coordinator_handoff::PendingAuthorizationDelivery>>>,
+        Arc<std::sync::Mutex<Option<crate::app::coordinator_handoff::PendingAuthorizationDelivery>>>,
     pub model: String,
 }
 

@@ -41,8 +41,8 @@ impl TestServer {
         app_pid: Option<libc::pid_t>,
         control_token: Option<Arc<String>>,
         overrides: ServerStateOverrides,
-    ) -> Result<Self> {
-        Self::from_runtime_config(cfg, app_pid, control_token, overrides)
+    ) -> Result<Arc<Self>> {
+        Self::new_arc_with_credentials(cfg, app_pid, control_token, overrides, test_credentials())
     }
 
     pub fn dispatch_ctx_with_peer_pid(
@@ -359,11 +359,11 @@ pub fn live_history_archiver(
 }
 
 pub mod coordinator_chat {
-    pub use crate::app::{forward_chat_service_events, handle_coordinator_chat};
+    pub use super::{forward_chat_service_events, handle_coordinator_chat};
 }
 
 pub mod coordinator_guidance {
-    pub use crate::app::handle_list_coordinator_guidance;
+    pub use super::handle_list_coordinator_guidance;
 }
 
 pub mod coordinator_handoff {
@@ -371,7 +371,7 @@ pub mod coordinator_handoff {
         PENDING_COALESCE_WINDOW, authorization_prompt, redact_inline_handoff_text, redact_rejected_caller_argv,
         rejected_caller_details,
     };
-    pub use crate::app::{
+    pub use super::{
         deliver_authorization, handle_get_coordinator_handoff, handle_set_coordinator_handoff,
         handle_verify_coordinator_reset_request,
     };
@@ -382,7 +382,7 @@ pub mod coordinator_history {
         COORDINATOR_CHAT_MEDIA_DIR_NAME, HistoryImportReport, HistoryImportSourceOverrides, HistoryImportSources,
         LiveHistoryArchiver, archive_live_items_blocking, import_sources_blocking,
     };
-    pub use crate::app::{
+    pub use super::{
         coordinator_chat_media_root, live_history_archiver, live_session_metadata, run_startup_history_import,
         spawn_startup_history_import,
     };
@@ -392,28 +392,28 @@ pub mod coordinator_auto_upgrade {
     pub use crate::app::coordinator_auto_upgrade::{
         COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD, PendingCoordinatorUpgrade,
     };
-    pub use crate::app::{
+    pub use super::{
         evaluate_idle_auto_upgrade_at, handle_report_coordinator_draft_state, run_idle_auto_upgrade_if_due,
     };
 }
 
 pub mod coordinator_conversation {
-    pub use crate::app::handle_get_coordinator_conversation;
+    pub use super::handle_get_coordinator_conversation;
 }
 
 pub mod sessions {
-    pub use crate::app::{
+    pub use super::{
         attach_coordinator_to_registered_app, handle_recreate_coordinator, handle_register_app_session,
         maybe_rotate_coordinator_for_context_size_at, refresh_coordinator_pid,
     };
 }
 
 pub mod subscriptions {
-    pub use crate::app::handle_subscribe;
+    pub use super::handle_subscribe;
 }
 
 
 
 pub mod ci_jobs {
-    pub use crate::app::handle_read_ci_job_log;
+    pub use super::handle_read_ci_job_log;
 }

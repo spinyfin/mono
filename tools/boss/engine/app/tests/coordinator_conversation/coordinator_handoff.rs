@@ -11,8 +11,7 @@ use boss_work_db::HANDOFF_METADATA_KEY;
 
 fn server_state() -> (TestServer, tempfile::TempDir) {
     let (cfg, temp) = boss_engine_test_support::frontend::handoff_config();
-    let state =
-        TestServer::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
+    let state = TestServer::from_runtime_config(cfg, None, None, ServerStateOverrides::default()).unwrap();
     state.set_boss_pid(std::process::id() as libc::pid_t);
     boss_engine_test_support::frontend::seed_handoff(&state.work_db);
     (state, temp)
