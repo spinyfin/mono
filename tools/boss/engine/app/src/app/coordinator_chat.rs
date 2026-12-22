@@ -555,6 +555,11 @@ async fn record_thread_bindings(
     if !super::coordinator_threads::enabled(server_state) {
         return record_prompt_bindings(service, archiver).await;
     }
+    archiver.completion_gate(
+        server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_THREAD_COMPLETION_FLAG),
+    );
     match service.attribution_snapshot().await {
         Ok(snapshot) => archiver.attribution(*snapshot),
         Err(err) => tracing::warn!(?err, "could not read coordinator thread attribution"),

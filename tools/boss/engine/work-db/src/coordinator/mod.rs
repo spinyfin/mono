@@ -19,7 +19,9 @@ pub use coordinator_history::{
     PRODUCT_SOURCE_SELECTED_PRODUCT, PRODUCT_SOURCE_UNSCOPED, PRODUCT_SOURCE_WORK_ITEM,
 };
 pub use coordinator_threads::CoordinatorTurnExcerpt;
-pub use coordinator_threads::reconciliation::{CoordinatorThreadNotice, CoordinatorThreadRpc};
+pub use coordinator_threads::reconciliation::{
+    CoordinatorThreadAgentEvidence, CoordinatorThreadNotice, CoordinatorThreadRpc,
+};
 pub use coordinator_tmux::{CoordinatorDriver, CoordinatorTmuxRecord};
 pub use coordinator_usage::{
     COORDINATOR_EXECUTION_ID_PREFIX, COORDINATOR_UNREADABLE_SPAWN_PREFIX, CoordinatorSessionSnapshot,

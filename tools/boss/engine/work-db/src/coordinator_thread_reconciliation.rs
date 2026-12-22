@@ -309,3 +309,7 @@ impl WorkDb {
 
 #[path = "coordinator_thread_notices.rs"]
 mod notices;
+
+#[path = "coordinator_thread_agents.rs"]
+mod agents;
+pub use agents::CoordinatorThreadAgentEvidence;

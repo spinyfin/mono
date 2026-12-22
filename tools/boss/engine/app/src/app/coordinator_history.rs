@@ -262,6 +262,7 @@ struct ArchiveSnapshot {
 pub(super) struct LiveHistoryArchiver {
     snapshot: ArchiveSnapshot,
     sender: tokio::sync::watch::Sender<Option<ArchiveSnapshot>>,
+    completion_enabled: bool,
 }
 
 impl LiveHistoryArchiver {
@@ -276,6 +277,9 @@ impl LiveHistoryArchiver {
             attribution: Default::default(),
         };
         let (sender, mut receiver) = tokio::sync::watch::channel::<Option<ArchiveSnapshot>>(None);
+        let completion_enabled = server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_THREAD_COMPLETION_FLAG);
         let generation_id = generation_id.to_owned();
         let worker = boss_task_scope::spawn(async move {
             // Adoption and topic forwarding can proceed during startup import,
@@ -310,18 +314,38 @@ impl LiveHistoryArchiver {
                                 .iter()
                                 .flat_map(|turn| turn.items.iter().map(|item| item.item_uid.clone()))
                                 .collect::<Vec<_>>();
+                            let completion_enabled = state
+                                .feature_flags
+                                .is_enabled(boss_feature_flags::COORDINATOR_THREAD_COMPLETION_FLAG);
                             if archived
                                 && super::coordinator_threads::enabled(&state)
                                 && (progress.reconciled_attribution.as_ref() != Some(&snapshot.attribution)
-                                    || progress.reconciled_items != archived_ids)
+                                    || progress.reconciled_items != archived_ids
+                                    || progress.completion_enabled != completion_enabled)
                             {
-                                match progress.reconciler.reconcile(
-                                    &state.work_db,
-                                    snapshot.session.generation_id.as_deref().unwrap_or_default(),
-                                    &snapshot.attribution,
-                                    &progress.turns,
-                                    super::coordinator_threads::now_ms(),
-                                ) {
+                                match progress
+                                    .reconciler
+                                    .reconcile(
+                                        &state.work_db,
+                                        snapshot.session.generation_id.as_deref().unwrap_or_default(),
+                                        &snapshot.attribution,
+                                        &progress.turns,
+                                        super::coordinator_threads::now_ms(),
+                                    )
+                                    .and_then(|mut changes| {
+                                        if completion_enabled {
+                                            let completed =
+                                                boss_coordinator_thread_reconciler::reconcile_completed_agents(
+                                                    &state.work_db,
+                                                    snapshot.session.generation_id.as_deref(),
+                                                )?;
+                                            changes
+                                                .threads
+                                                .retain(|thread| !completed.iter().any(|done| done.id == thread.id));
+                                            changes.threads.extend(completed);
+                                        }
+                                        Ok(changes)
+                                    }) {
                                     Ok(changes) => {
                                         progress.pending_followups = progress.followups.collect(
                                             &state,
@@ -334,6 +358,7 @@ impl LiveHistoryArchiver {
                                         threads = changes.threads;
                                         progress.reconciled_attribution = Some(snapshot.attribution.clone());
                                         progress.reconciled_items = archived_ids;
+                                        progress.completion_enabled = completion_enabled;
                                     }
                                     Err(err) => tracing::warn!(?err, "coordinator thread reconciliation failed"),
                                 }
@@ -370,7 +395,23 @@ impl LiveHistoryArchiver {
                 .await;
             }
         });
-        (Self { snapshot, sender }, worker)
+        (
+            Self {
+                snapshot,
+                sender,
+                completion_enabled,
+            },
+            worker,
+        )
+    }
+
+    /// Retry after a runtime switch change even when a duplicate terminal
+    /// notification leaves both item content and attribution unchanged.
+    pub(super) fn completion_gate(&mut self, enabled: bool) {
+        if self.completion_enabled != enabled {
+            self.completion_enabled = enabled;
+            self.publish();
+        }
     }
 
     pub(super) fn attribution(&mut self, snapshot: boss_engine_coordinator_chat::AttributionSnapshot) {
@@ -449,6 +490,8 @@ struct RedactionState {
 #[derive(Default, bon::Builder)]
 #[builder(on(String, into))]
 struct ArchiveProgress {
+    #[builder(default)]
+    completion_enabled: bool,
     reconciled_attribution: Option<boss_engine_coordinator_chat::AttributionSnapshot>,
     reconciled_items: Vec<String>,
     reconciler: boss_coordinator_thread_reconciler::Reconciler,
@@ -763,9 +806,9 @@ pub(super) async fn run_startup_history_import(
     };
 
     let flags = server_state.feature_flags.clone();
-    tokio::task::spawn_blocking(move || {
+    let (report, completed) = tokio::task::spawn_blocking(move || {
         let tag_threads = || flags.is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG);
-        import_sources_blocking(
+        let report = import_sources_blocking(
             &work_db,
             redactor.as_ref(),
             HistoryImportSources {
@@ -777,10 +820,23 @@ pub(super) async fn run_startup_history_import(
             },
             media_root.as_deref(),
             &|| flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG),
-        )
+        )?;
+        let completed = if tag_threads()
+            && flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
+            && flags.is_enabled(boss_feature_flags::COORDINATOR_THREAD_COMPLETION_FLAG)
+        {
+            boss_coordinator_thread_reconciler::reconcile_completed_agents(&work_db, None)?
+        } else {
+            Vec::new()
+        };
+        Ok::<_, anyhow::Error>((report, completed))
     })
     .await
-    .context("joining coordinator history startup import task")?
+    .context("joining coordinator history startup import task")??;
+    if !completed.is_empty() {
+        super::coordinator_threads::publish(server_state, completed, Vec::new()).await;
+    }
+    Ok(report)
 }
 
 fn resolve_default_transcript_sources(
