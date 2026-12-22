@@ -24,6 +24,7 @@
 
 use super::*;
 use crate::work::ReviewHoldSettlement;
+use boss_github::pr_url::pr_number_from_url;
 
 impl WorkerCompletionHandler {
     /// The commit GitHub confirmed this revision run produced.
@@ -74,8 +75,9 @@ impl WorkerCompletionHandler {
     ///
     /// Prefers the commit GitHub already confirmed for this run (the Stop
     /// stamp, or the head in the mergeability answer) over a later snapshot
-    /// of the branch. A direct read of the current PR head is last resort,
-    /// bounded by [`super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET`].
+    /// of the branch. A direct read of the current PR head is next, then the
+    /// published branch's remote head via git (`ls-remote`), each bounded by
+    /// [`super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET`].
     /// `None` only when no source has a head.
     pub(super) async fn delivered_revision_head(
         &self,
@@ -87,9 +89,9 @@ impl WorkerCompletionHandler {
             return Some(head);
         }
         let budget = super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET;
-        let fresh = match tokio::time::timeout(budget, self.fetch_pr_head_after(execution, pr_url)).await {
-            Ok(Some(head)) => Some(head),
-            Ok(None) => None,
+        match tokio::time::timeout(budget, self.fetch_pr_head_after(execution, pr_url)).await {
+            Ok(Some(head)) => return Some(head),
+            Ok(None) => {}
             Err(_) => {
                 tracing::warn!(
                     execution_id = %execution.id,
@@ -97,12 +99,111 @@ impl WorkerCompletionHandler {
                     budget_secs = budget.as_secs(),
                     "revision delivery: the direct read of the pull request's head did not answer in time",
                 );
-                None
             }
-        };
+        }
         // A stored publication head may precede another push by this worker.
         // Only this delivery's observations can identify its review hold.
-        fresh
+        self.remote_published_head(execution, pr_url).await
+    }
+
+    /// GitHub PR-record reads failed; ask git for the published branch tip.
+    /// Needs the PR's head-branch name from GitHub, then `ls-remote`.
+    async fn remote_published_head(&self, execution: &crate::work::WorkExecution, pr_url: &str) -> Option<String> {
+        let repo_slug = match parse_repo_slug(&execution.repo_remote_url) {
+            Ok(slug) => slug,
+            Err(err) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    pr_url,
+                    ?err,
+                    "revision delivery: cannot parse repo slug for remote-head fallback",
+                );
+                return None;
+            }
+        };
+        let Some(pr_number) = pr_number_from_url(pr_url) else {
+            tracing::warn!(
+                execution_id = %execution.id,
+                pr_url,
+                "revision delivery: cannot parse PR number for remote-head fallback",
+            );
+            return None;
+        };
+        let budget = super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET;
+        let branch =
+            match tokio::time::timeout(budget, self.branch_verifier.fetch_pr_head_ref(&repo_slug, pr_number)).await {
+                Ok(Ok(branch)) => {
+                    let branch = branch.trim().to_owned();
+                    if branch.is_empty() {
+                        tracing::warn!(
+                            execution_id = %execution.id,
+                            pr_url,
+                            "revision delivery: PR head-ref name was empty; cannot read the remote head",
+                        );
+                        return None;
+                    }
+                    branch
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        pr_url,
+                        ?err,
+                        "revision delivery: PR head-ref name could not be read; cannot fall back to git",
+                    );
+                    return None;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        pr_url,
+                        budget_secs = budget.as_secs(),
+                        "revision delivery: PR head-ref name read timed out; cannot fall back to git",
+                    );
+                    return None;
+                }
+            };
+        match tokio::time::timeout(
+            budget,
+            self.branch_verifier
+                .fetch_remote_head(&execution.repo_remote_url, &branch),
+        )
+        .await
+        {
+            Ok(Ok(head)) => {
+                let head = nonempty_commit(Some(head));
+                if let Some(ref head) = head {
+                    tracing::info!(
+                        execution_id = %execution.id,
+                        pr_url,
+                        branch = %branch,
+                        head = %head,
+                        "revision delivery: using the published branch's remote head after GitHub PR-head reads failed",
+                    );
+                }
+                head
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    pr_url,
+                    branch = %branch,
+                    ?err,
+                    "revision delivery: published-branch remote head could not be read",
+                );
+                None
+            }
+            Err(_) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    pr_url,
+                    branch = %branch,
+                    budget_secs = budget.as_secs(),
+                    "revision delivery: published-branch remote head read timed out",
+                );
+                None
+            }
+        }
     }
 
     /// Fail a revision's delivery whose pull-request head cannot be read,
@@ -121,11 +222,12 @@ impl WorkerCompletionHandler {
     ) -> StopOutcome {
         let detail = format!(
             "Execution `{}` finished its run delivering to {pr_url}, but the pull request's head commit \
-             could not be read: GitHub's mergeability answer carried no head and the direct read of the head \
-             failed or timed out. A finished revision is held for the review of one specific head, so without \
-             it nothing could release the hold. The run has ended and its slot and lease are released. Check \
-             that the pull request can be read (`gh pr view {pr_url} --json headRefOid`), then start this \
-             revision again.",
+             could not be read: GitHub's mergeability answer carried no head, the direct read of the head \
+             failed or timed out, and the published branch's remote head could not be read either. A finished \
+             revision is held for the review of one specific head, so without it nothing could release the \
+             hold. The run has ended and its slot and lease are released. Check that the pull request can be \
+             read (`gh pr view {pr_url} --json headRefOid`) and that `git ls-remote` can see the PR branch, \
+             then start this revision again.",
             execution.id
         );
         if !self

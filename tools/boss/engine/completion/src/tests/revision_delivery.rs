@@ -1,41 +1,56 @@
-//! Ordinary review revisions obey the same mergeability gate as conflict repairs.
+//! Ordinary review revisions complete once published on the PR when
+//! `ordinary_revision_skip_mergeability_gate` is enabled; conflict repairs
+//! still require GitHub mergeability verification, and turning the flag off
+//! restores the mergeability gate for all revisions.
+use super::super::ConflictDeliveryDecision;
 use super::*;
+
+fn flags_with_skip_gate(dir: &std::path::Path, enabled: bool) -> Arc<crate::feature_flags::FeatureFlagsStore> {
+    // Keep TestHarness terminal-protocol seams off. A production-default store
+    // would require an applied pr-created report before the mergeability gate
+    // this helper is meant to isolate.
+    let store = super::harness_feature_flags(dir.join("flags.toml"));
+    store
+        .set(
+            boss_feature_flags::ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG,
+            enabled,
+        )
+        .unwrap();
+    Arc::new(store)
+}
 
 #[tokio::test]
 async fn conflict_failure_names_diagnosed_files_or_explains_missing_diagnosis() {
     for diagnosed in [false, true] {
         let workspace = tempdir().unwrap();
         let pr = "https://github.com/spinyfin/mono/pull/2070";
-        let (_dir, db, product, revision, execution) = revision_fixture(workspace.path(), pr, "old-head");
+        let (_dir, db, _product, _, _, execution, attempt) =
+            conflict_revision_fixture(workspace.path(), pr, "old-head");
         if diagnosed {
-            let root = db.get_revision_chain_root_task_id(&revision).unwrap();
-            let attempt = db
-                .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
-                    product_id: product,
-                    work_item_id: root,
-                    pr_url: pr.into(),
-                    pr_number: 2070,
-                    head_branch: "feature".into(),
-                    base_branch: "main".into(),
-                    base_sha_at_trigger: None,
-                    head_sha_before: None,
-                })
-                .unwrap()
-                .unwrap();
-            db.set_conflict_resolution_diagnosis(&attempt.id,
-                r#"{"schema_version":1,"base_sha":"base","head_sha":"head","files":[{"path":"src/review.rs","shape":"content"},{"path":"src/other.rs","shape":"content"}],"error":null}"#).unwrap();
+            db.set_conflict_resolution_diagnosis(
+                &attempt,
+                r#"{"schema_version":1,"base_sha":"base","head_sha":"head","files":[{"path":"src/review.rs","shape":"content"},{"path":"src/other.rs","shape":"content"}],"error":null}"#,
+            )
+            .unwrap();
         }
+        let verifier = StubBranchVerifier::ok("my-feature");
+        verifier.set_head_oid(Ok("pushed-head".into())).await;
         let handler = TestHarness::new(db, StubPrDetector::ok(None))
             .handler
-            .with_merge_probe(Arc::new(FixedMergeabilityProbe {
-                mergeability: OpenPrMergeability::Conflict,
-            }));
+            .with_branch_verifier(conflict_delivery::published_verifier(verifier, Ok("pushed-head")))
+            .with_merge_probe(conflict_delivery::published_probe(
+                Arc::new(FixedMergeabilityProbe {
+                    mergeability: OpenPrMergeability::Conflict,
+                }),
+                "pushed-head",
+            ));
         let outcome = handler
             .finalize_declared_run_done(&execution, boss_protocol::RunDoneOutcome::Delivered)
             .await;
-        let StopOutcome::RunDoneDeclaredWithoutDelivery { detail } = outcome else {
+        let StopOutcome::ConflictDeliveryUnverified { detail } = outcome else {
             panic!("{outcome:?}")
         };
+        assert!(!detail.contains("jj "), "must not contain jj instructions: {detail}");
         if diagnosed {
             assert!(detail.contains("Known conflicting files:"), "{detail}");
             assert!(detail.contains("src/review.rs"), "{detail}");
@@ -47,7 +62,67 @@ async fn conflict_failure_names_diagnosed_files_or_explains_missing_diagnosis() 
 }
 
 #[tokio::test]
-async fn ordinary_revision_requires_mergeability_at_every_completion_boundary() {
+async fn ordinary_revision_completes_regardless_of_mergeability_at_every_boundary() {
+    for boundary in ["declared", "stop", "no-op"] {
+        for mergeability in [
+            OpenPrMergeability::Conflict,
+            OpenPrMergeability::Unknown,
+            OpenPrMergeability::Clean,
+        ] {
+            let workspace = tempdir().unwrap();
+            let pr = "https://github.com/spinyfin/mono/pull/2070";
+            let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+            let verifier = StubBranchVerifier::ok("my-feature");
+            verifier.set_head_oid(Ok("rebased-head".into())).await;
+            let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+                .handler
+                .with_branch_verifier(verifier)
+                .with_merge_probe(conflict_delivery::published_probe(
+                    Arc::new(FixedMergeabilityProbe { mergeability }),
+                    "rebased-head",
+                ))
+                .with_conflict_unknown_backoff(std::time::Duration::ZERO);
+            let outcome = match boundary {
+                "declared" => {
+                    handler
+                        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+                        .await
+                }
+                "stop" => {
+                    handler
+                        .finalize_pr_transition(&execution_id, pr.into(), WorkerPrCompletionTarget::InReview, "test")
+                        .await
+                }
+                _ => {
+                    declare_no_changes_needed(&db, &execution_id);
+                    handler
+                        .finalize_no_op_completion(
+                            &db.get_execution(&execution_id).unwrap(),
+                            Some(ContributionEvidence::ProvenAbsent),
+                            None,
+                        )
+                        .await
+                }
+            };
+            let execution = db.get_execution(&execution_id).unwrap();
+            assert_eq!(
+                execution.status,
+                ExecutionStatus::Completed,
+                "{boundary} / {mergeability:?}: {outcome:?}"
+            );
+            if boundary != "no-op" {
+                assert_eq!(
+                    execution.pr_head_after.as_deref(),
+                    Some("rebased-head"),
+                    "{boundary} / {mergeability:?} must record pr_head_after"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordinary_revision_requires_mergeability_when_flag_is_off() {
     for boundary in ["declared", "stop", "no-op"] {
         for mergeability in [
             OpenPrMergeability::Conflict,
@@ -58,10 +133,10 @@ async fn ordinary_revision_requires_mergeability_at_every_completion_boundary() 
             let pr = "https://github.com/spinyfin/mono/pull/2070";
             let (_dir, db, _, revision, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
             let verifier = StubBranchVerifier::ok("my-feature");
-            // A pure rebase changes the published SHA without adding a commit.
             verifier.set_head_oid(Ok("rebased-head".into())).await;
             let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
                 .handler
+                .with_feature_flags(flags_with_skip_gate(workspace.path(), false))
                 .with_branch_verifier(verifier)
                 .with_merge_probe(Arc::new(FixedMergeabilityProbe { mergeability }))
                 .with_conflict_unknown_backoff(std::time::Duration::ZERO);
@@ -118,12 +193,14 @@ impl MergeProbe for SettlingProbe {
         } else {
             OpenPrMergeability::Clean
         };
-        FixedMergeabilityProbe { mergeability }.probe(url).await
+        let mut probe = FixedMergeabilityProbe { mergeability }.probe(url).await?;
+        probe.head_ref_oid = Some("pushed-head".to_owned());
+        Ok(probe)
     }
 }
 
 #[tokio::test]
-async fn ordinary_revision_rechecks_unknown_before_accepting_delivery() {
+async fn ordinary_revision_does_not_retry_unknown_when_flag_is_on_and_rechecks_when_off() {
     let workspace = tempdir().unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/2070";
     let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
@@ -136,16 +213,55 @@ async fn ordinary_revision_rechecks_unknown_before_accepting_delivery() {
         .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
         .await;
     assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().pr_head_after.as_deref(),
+        Some("pushed-head")
+    );
+
+    // Flag off restores the retry loop.
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+    let probe = Arc::new(SettlingProbe(AtomicUsize::new(0)));
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_feature_flags(flags_with_skip_gate(workspace.path(), false))
+        .with_merge_probe(probe.clone())
+        .with_conflict_unknown_backoff(std::time::Duration::ZERO);
+    let outcome = handler
+        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
     assert_eq!(probe.0.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
-async fn ordinary_revision_cannot_deliver_when_probe_fails() {
+async fn ordinary_revision_delivers_with_recorded_head_when_probe_fails() {
     let workspace = tempdir().unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/2070";
     let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+    let verifier = StubBranchVerifier::ok("my-feature");
+    verifier.set_head_oid(Ok("pushed-head".into())).await;
+    verifier.set_fresh_head_oid(Ok("pushed-head".into())).await;
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
+        .with_branch_verifier(verifier.clone())
+        .with_merge_probe(Arc::new(NoopMergeProbe));
+    let outcome = handler
+        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    let execution = db.get_execution(&execution_id).unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Completed);
+    assert_eq!(execution.pr_head_after.as_deref(), Some("pushed-head"));
+
+    // Flag off restores the failure.
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+    let handler = TestHarness::new(db, StubPrDetector::ok(None))
+        .handler
+        .with_feature_flags(flags_with_skip_gate(workspace.path(), false))
+        .with_branch_verifier(verifier)
         .with_merge_probe(Arc::new(NoopMergeProbe));
     let outcome = handler
         .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
@@ -166,12 +282,32 @@ impl MergeProbe for HangingProbe {
 }
 
 #[tokio::test(start_paused = true)]
-async fn ordinary_revision_cannot_deliver_when_mergeability_times_out() {
+async fn ordinary_revision_delivers_with_recorded_head_when_mergeability_times_out() {
     let workspace = tempdir().unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/2070";
     let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+    let verifier = StubBranchVerifier::ok("my-feature");
+    verifier.set_head_oid(Ok("pushed-head".into())).await;
+    verifier.set_fresh_head_oid(Ok("pushed-head".into())).await;
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
+        .with_branch_verifier(verifier.clone())
+        .with_merge_probe(Arc::new(HangingProbe));
+    let outcome = handler
+        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    let execution = db.get_execution(&execution_id).unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Completed);
+    assert_eq!(execution.pr_head_after.as_deref(), Some("pushed-head"));
+
+    // Flag off restores the timeout failure.
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_feature_flags(flags_with_skip_gate(workspace.path(), false))
+        .with_branch_verifier(verifier)
         .with_merge_probe(Arc::new(HangingProbe));
     let outcome = handler
         .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
@@ -181,6 +317,278 @@ async fn ordinary_revision_cannot_deliver_when_mergeability_times_out() {
         "{outcome:?}"
     );
     assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+}
+
+#[tokio::test]
+async fn ordinary_revision_stop_ci_cleared_completes_without_head_movement() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2070";
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+    let verifier = StubBranchVerifier::ok("my-feature");
+    verifier.set_head_oid(Ok("old-head".into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_merge_probe(conflict_delivery::published_probe(
+            Arc::new(FixedMergeabilityProbe {
+                mergeability: OpenPrMergeability::Conflict,
+            }),
+            "old-head",
+        ));
+    let outcome = handler
+        .finalize_pr_transition(
+            &execution_id,
+            pr.into(),
+            WorkerPrCompletionTarget::InReview,
+            "stop_ci_cleared",
+        )
+        .await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    let execution = db.get_execution(&execution_id).unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Completed);
+    assert_eq!(execution.pr_head_after.as_deref(), Some("old-head"));
+}
+
+#[tokio::test]
+async fn ordinary_revision_stop_with_nothing_published_still_fails() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2070";
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+    let verifier = StubBranchVerifier::ok("my-feature");
+    verifier.set_head_oid(Ok("old-head".into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_merge_probe(conflict_delivery::published_probe(
+            Arc::new(FixedMergeabilityProbe {
+                mergeability: OpenPrMergeability::Conflict,
+            }),
+            "old-head",
+        ));
+    let outcome = handler
+        .finalize_pr_transition(&execution_id, pr.into(), WorkerPrCompletionTarget::InReview, "test")
+        .await;
+    assert_eq!(outcome, StopOutcome::AwaitingInput);
+    assert_ne!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Completed
+    );
+
+    let execution = db.get_execution(&execution_id).unwrap();
+    let missing_pr = handler.conflict_delivery_decision(&execution, None).await;
+    assert!(
+        matches!(
+            missing_pr,
+            ConflictDeliveryDecision::Failed(StopOutcome::RunDoneDeclaredWithoutDelivery { .. })
+        ),
+        "{missing_pr:?}"
+    );
+    assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+}
+
+#[tokio::test]
+async fn ordinary_revision_declared_delivery_with_nothing_published_still_fails() {
+    for unpublished in ["conflict", "unknown", "error"] {
+        let workspace = tempdir().unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/2070";
+        let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+        let verifier = StubBranchVerifier::ok("my-feature");
+        verifier.set_head_oid(Ok("old-head".into())).await;
+        verifier.set_fresh_head_oid(Ok("old-head".into())).await;
+        let merge_probe: Arc<dyn MergeProbe> = match unpublished {
+            "conflict" => conflict_delivery::published_probe(
+                Arc::new(FixedMergeabilityProbe {
+                    mergeability: OpenPrMergeability::Conflict,
+                }),
+                "old-head",
+            ),
+            "unknown" => conflict_delivery::published_probe(
+                Arc::new(FixedMergeabilityProbe {
+                    mergeability: OpenPrMergeability::Unknown,
+                }),
+                "old-head",
+            ),
+            _ => Arc::new(NoopMergeProbe),
+        };
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_branch_verifier(verifier)
+            .with_merge_probe(merge_probe);
+        let outcome = handler
+            .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                StopOutcome::RunDoneDeclaredWithoutDelivery { ref detail }
+                    if detail.contains("without proving publication") && detail.contains("old-head")
+            ),
+            "{unpublished}: {outcome:?}"
+        );
+        assert_eq!(
+            db.get_execution(&execution_id).unwrap().status,
+            ExecutionStatus::Failed,
+            "{unpublished}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ordinary_revision_declared_delivery_allows_metadata_without_head_move() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2070";
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+    db.mark_execution_metadata_fix_confirmed(&execution_id).unwrap();
+    let verifier = StubBranchVerifier::ok("my-feature");
+    verifier.set_head_oid(Ok("old-head".into())).await;
+    verifier.set_fresh_head_oid(Ok("old-head".into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_merge_probe(conflict_delivery::published_probe(
+            Arc::new(FixedMergeabilityProbe {
+                mergeability: OpenPrMergeability::Conflict,
+            }),
+            "old-head",
+        ));
+    let outcome = handler
+        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Completed
+    );
+}
+
+struct QueuedUnmovedProbe;
+
+#[async_trait]
+impl MergeProbe for QueuedUnmovedProbe {
+    async fn probe(&self, url: &str) -> anyhow::Result<PrLifecycleProbe> {
+        let mut probe = FixedMergeabilityProbe {
+            mergeability: OpenPrMergeability::Conflict,
+        }
+        .probe(url)
+        .await?;
+        probe.head_ref_oid = Some("old-head".to_owned());
+        probe.in_merge_queue = true;
+        Ok(probe)
+    }
+}
+
+#[tokio::test]
+async fn ordinary_revision_declared_delivery_allows_queued_pr_without_head_move() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2070";
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+    let verifier = StubBranchVerifier::ok("my-feature");
+    verifier.set_head_oid(Ok("old-head".into())).await;
+    verifier.set_fresh_head_oid(Ok("old-head".into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_merge_probe(Arc::new(QueuedUnmovedProbe));
+    let outcome = handler
+        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn ordinary_revision_uses_remote_head_when_github_head_reads_fail() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2070";
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+    let verifier = StubBranchVerifier::ok("my-feature");
+    verifier.set_head_oid(Err("github oid unavailable".into())).await;
+    verifier
+        .set_fresh_head_oid(Err("github fresh oid unavailable".into()))
+        .await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_enable_revision_triggered_reviews(true)
+        .with_branch_verifier(conflict_delivery::published_verifier(verifier, Ok("pushed-head")))
+        .with_merge_probe(Arc::new(NoopMergeProbe));
+    let outcome = handler
+        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    let execution = db.get_execution(&execution_id).unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Completed);
+    assert_eq!(execution.pr_head_after.as_deref(), Some("pushed-head"));
+}
+
+#[tokio::test]
+async fn ordinary_revision_fails_review_hold_when_every_head_read_fails() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2070";
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+    let verifier = StubBranchVerifier::ok("my-feature");
+    verifier.set_head_oid(Err("github oid unavailable".into())).await;
+    verifier
+        .set_fresh_head_oid(Err("github fresh oid unavailable".into()))
+        .await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_enable_revision_triggered_reviews(true)
+        .with_branch_verifier(verifier)
+        .with_merge_probe(Arc::new(NoopMergeProbe));
+    let outcome = handler
+        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            StopOutcome::RunDoneDeclaredWithoutDelivery { ref detail }
+                if detail.contains("head commit") && detail.contains("could not be read")
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+}
+
+struct LifecycleStateProbe(PrLifecycleState);
+
+#[async_trait]
+impl MergeProbe for LifecycleStateProbe {
+    async fn probe(&self, url: &str) -> anyhow::Result<PrLifecycleProbe> {
+        Ok(PrLifecycleProbe::builder()
+            .url(url.to_owned())
+            .state(self.0.clone())
+            .labels(Vec::new())
+            .review(boss_observation_contracts::PrReviewState::Unknown)
+            .build())
+    }
+}
+
+#[tokio::test]
+async fn ordinary_revision_preserves_merged_and_closed_pr_outcomes() {
+    for (state, expect_merged) in [
+        (PrLifecycleState::Merged, true),
+        (PrLifecycleState::ClosedUnmerged, false),
+    ] {
+        let workspace = tempdir().unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/2070";
+        let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_merge_probe(Arc::new(LifecycleStateProbe(state)));
+        let execution = db.get_execution(&execution_id).unwrap();
+        let decision = handler.conflict_delivery_decision(&execution, Some(pr)).await;
+        if expect_merged {
+            assert!(matches!(decision, ConflictDeliveryDecision::Merged), "{decision:?}");
+        } else {
+            assert!(
+                matches!(decision, ConflictDeliveryDecision::ClosedUnmerged),
+                "{decision:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
