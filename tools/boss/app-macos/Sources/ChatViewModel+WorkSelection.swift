@@ -351,6 +351,7 @@ extension ChatViewModel {
     ) -> RevealCardResult {
         finishReveal(.failure(.internalFailure("reveal superseded by a newer request")))
         doneHistoryReveal = WorkDoneHistoryState()
+        revealLookup = RevealLookupState()
         revealGeneration = UUID()
         revealHighlightID = nil
         revealCompletion = completion
@@ -358,9 +359,36 @@ extension ChatViewModel {
         // Reveal owns its refresh: entering Work must not fetch the old
         // product before selection, or refetch the target a second time.
         setNavigationMode(.work, refreshWorkOnEntry: false)
+        if taskID.hasPrefix("prod_") {
+            clearWorkFiltersForReveal()
+            clearProjectFilters()
+            if currentSelectedProductID != productID {
+                selectWorkProduct(productID)
+            }
+            return prepareReveal(taskID)
+        }
+        if taskID.hasPrefix("proj_") {
+            let switching = currentSelectedProductID != productID
+            let needsProject = switching || project(withID: taskID)?.productID != productID
+            clearWorkFiltersForReveal()
+            if switching {
+                selectWorkProduct(productID)
+            } else {
+                refreshWork()
+            }
+            if needsProject {
+                pendingRevealScrollID = taskID
+                pendingRevealReconcilesProjectFilter = false
+                armRevealDeadline(taskID: taskID, waitingForTree: !boardLoad.isLoaded(productID))
+                return .deferred
+            }
+            return prepareReveal(taskID)
+        }
         let switching = currentSelectedProductID != productID
         let hadProjectFilter = !selectedProjectFilterIDs.isEmpty
-        let loadedHost = loadedRevealHost(for: taskID, productID: productID)
+        let loadedHost = usesPagedDoneHistory
+            ? loadedRevealHost(for: taskID, productID: productID)
+            : loadedBoardRevealHost(for: taskID, productID: productID)
         let target = task(withID: taskID)
         let omittedHostParent = loadedHost == nil
             && target?.parentTaskId != nil
@@ -371,7 +399,7 @@ extension ChatViewModel {
             && !navigatorSnapshot.rowIDs.contains(familyID)
         // A family retained by the navigator is readable but has no Kanban
         // card yet. Wait for the board fetch before attempting its reveal.
-        let needsBoardReveal = !usesPagedDoneHistory && target != nil && taskIndexByID?[taskID] == nil
+        let needsBoardReveal = !usesPagedDoneHistory && target != nil && boardTask(withID: taskID) == nil
         let needsHistory = switching || target == nil || target?.productID != productID
             || omittedHostParent || needsPagedReveal || needsBoardReveal
         if !needsHistory {
@@ -385,28 +413,36 @@ extension ChatViewModel {
             }
             updateDoneHistoryRequirement()
         } else if !usesPagedDoneHistory {
+            // Never request full history (`setFullHistory(true)`) to locate one
+            // card: on large products that forces a cold multi-second assembly
+            // of every historical Done bucket before the 3s reveal deadline.
+            // Resolve the target card/chain via `get_work_runtime_patch` and
+            // pin only its specific Done bucket.
             doneRevealTargets[productID] = taskID
-            revealHistoryProducts.insert(productID)
-            engine.doneRequests.setFullHistory(true, productID: productID)
+            revealHistoryProducts.remove(productID)
+            updateDoneHistoryRequirement()
         }
         clearWorkFiltersForReveal()
         if switching {
             // Selecting a product resets the project filter; the user's
             // filter intent is carried in `hadProjectFilter` instead.
             selectWorkProduct(productID)
-        } else {
+        } else if !needsHistory || usesPagedDoneHistory || !boardLoad.isLoaded(productID) {
             refreshWork()
         }
         let outcome: RevealCardResult
         if switching || needsHistory {
             pendingRevealScrollID = taskID
             pendingRevealReconcilesProjectFilter = hadProjectFilter
-            armRevealDeadline(taskID: taskID, waitingForTree: true)
+            armRevealDeadline(taskID: taskID, waitingForTree: !boardLoad.isLoaded(productID))
             if usesPagedDoneHistory, target == nil || target.map({ navigatorSection(for: $0) == .landed }) == true {
                 revealPagedDoneHistory(taskID)
+            } else if !usesPagedDoneHistory {
+                requestRevealCardLookup(taskID, productID: productID)
             }
             outcome = .deferred
         } else {
+            enableHiddenContainersForReveal(of: taskID)
             reconcileProjectFilterForReveal(taskID, hadProjectFilter: hadProjectFilter)
             outcome = prepareReveal(taskID)
         }
@@ -445,8 +481,19 @@ extension ChatViewModel {
             missingProducedTaskIDs.insert(taskID)
             workErrorMessage = "This task no longer exists."
         } else {
-            workErrorMessage = message
+            workErrorMessage = cleanRevealErrorMessage(message)
         }
+        return true
+    }
+
+    /// Settle a `reveal_work_item:` error initiated outside Coordinator Chat so
+    /// the banner displays a clean user-readable explanation without disrupting
+    /// unrelated in-flight viewer or board requests.
+    func settleRevealWorkError(message: String, requestId: String?) -> Bool {
+        let prefix = "reveal_work_item:"
+        guard message.hasPrefix(prefix) else { return false }
+        workErrorMessage = cleanRevealErrorMessage(message)
+        preserveWorkErrorAcrossUpdates = requestId != nil
         return true
     }
 

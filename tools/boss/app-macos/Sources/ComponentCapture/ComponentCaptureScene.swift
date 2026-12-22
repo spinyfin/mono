@@ -91,6 +91,7 @@ enum ComponentCaptureRegistry {
     static let scenes: [ComponentCaptureScene] = [
         PRDiffComponentScene.scene,
         WorkNoticeComponentScene.scene,
+        RevealComponentScene.scene,
         EngineMergeComponentScene.scene,
         ReviewGuideHeaderComponentScene.scene,
         PlanReviewLimitComponentScene.scene,

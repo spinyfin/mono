@@ -214,16 +214,21 @@ extension ChatViewModel {
             let reveal = doneHistoryReveal
             doneHistoryReveal = WorkDoneHistoryState()
             guard usesPagedDoneHistory, reveal.revealID == pendingRevealScrollID,
-                  page.productID == currentSelectedProductID, reveal.scope == doneHistoryScope else { return }
+                  page.productID == currentSelectedProductID else { return }
             // A target absent from the board may still be open. Only completed
             // families replace the history page; open targets wait for the board.
             guard page.tasks.contains(where: { $0.id == reveal.revealID && $0.status == "done" }) else {
-                if page.rootIDs.isEmpty || pendingRevealScrollID.flatMap({ task(withID: $0) }) != nil {
+                if page.rootIDs.isEmpty {
+                    finishReveal(.failure(.internalFailure(
+                        "Work item \(reveal.revealID ?? "") is not on the board (it may have been deleted or archived)."
+                    )))
+                } else if pendingRevealScrollID.flatMap({ task(withID: $0) }) != nil
+                    || boardReadFences[page.productID]?.trees.isEmpty != false {
                     finishPendingDoneReveal(productID: page.productID)
                 }
                 return
             }
-            doneHistory = WorkDoneHistoryState(scope: reveal.scope, revealID: reveal.revealID, requestID: requestID)
+            doneHistory = WorkDoneHistoryState(scope: doneHistoryScope, revealID: reveal.revealID, requestID: requestID)
         }
         guard let requestID, doneHistory.requestID == requestID else { return }
         doneHistory.requestID = nil

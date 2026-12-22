@@ -318,7 +318,7 @@ final class NavigatorDoneHistoryTests: XCTestCase {
         model.applyEventForTest(.disconnected)
     }
 
-    func testKanbanRevealWaitsForAPagedOnlyTask() {
+    func testKanbanRevealWaitsForAPagedOnlyTask() throws {
         let model = model()
         let root = NavigatorTestFixture.task("historical", section: "landed")
         model.doneHistory = WorkDoneHistoryState(scope: model.doneHistoryScope,
@@ -327,7 +327,32 @@ final class NavigatorDoneHistoryTests: XCTestCase {
         let result = model.revealWorkCard(root.id, productID: root.productID)
         XCTAssertEqual(result, .deferred)
         XCTAssertEqual(model.pendingRevealScrollID, root.id)
-        XCTAssertTrue(model.engine.doneRequests.selection(productID: "product", requestID: "reveal").expanded.contains("earlier"))
+        XCTAssertFalse(
+            model.engine.doneRequests.selection(productID: "product", requestID: "reveal").expanded.contains("earlier"),
+            "Kanban reveal must use a targeted runtime patch rather than full history"
+        )
+        let lookupID = try XCTUnwrap(model.revealLookup.requestID)
+        if let treeReqID = model.boardReadFences["product"]?.trees.keys.first {
+            model.applyEventForTest(.workTree(
+                product: model.products[0], projects: [], tasks: [], chores: [], taskRuntimes: [],
+                dependencies: [], ideas: [], requestId: treeReqID,
+                doneMetadata: WorkDoneMetadata(selection: model.engine.doneRequests.current(productID: "product"))
+            ))
+        }
+        model.applyEventForTest(.workRuntimePatch(
+            productId: "product",
+            cards: [WorkRuntimePatchCard(
+                item: .chore(root),
+                runtime: WorkTaskRuntime(workItemID: root.id, executionStatus: nil, runStatus: nil,
+                                         executionID: nil, dispatchWaitReason: nil, dispatchWaitSince: nil)
+            )],
+            absent: [],
+            isComplete: true,
+            requestId: lookupID,
+            revision: nil
+        ))
+        XCTAssertEqual(model.revealScrollTarget, root.id)
+        XCTAssertTrue(model.engine.doneRequests.isPinned("earlier", productID: "product"))
         model.applyEventForTest(.disconnected)
     }
 

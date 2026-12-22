@@ -370,26 +370,62 @@ extension ChatViewModel {
     /// section. The temporary expansion never overwrites the saved preference.
     func finishDoneRevealLoad(productID: String) {
         guard let target = doneRevealTargets[productID] else { return }
+        if revealLookup.productID == productID,
+           revealLookup.loading,
+           loadedBoardRevealHost(for: target, productID: productID) == nil {
+            return
+        }
+        var needsRefetch = revealHistoryProducts.contains(productID)
         defer {
             doneRevealTargets.removeValue(forKey: productID)
             revealHistoryProducts.remove(productID)
             updateDoneHistoryRequirement()
-            scheduleWorkTreeRefetch(productID: productID, flow: .itemRefetch)
+            if needsRefetch {
+                scheduleWorkTreeRefetch(productID: productID, flow: .itemRefetch)
+            }
         }
         guard let task = task(withID: target), let selection = doneMetadataByProductID[productID]?.selection else { return }
         var card = task
         if case .revealed(let id) = revealCardTarget(for: target), let host = self.task(withID: id) { card = host }
         if card.boardColumn == .done {
             let bucket = doneSectionCache.bucket(for: card, selection: selection)
+            let alreadyExpanded = doneMetadataByProductID[productID]?.summaries
+                .first(where: { $0.id == bucket })?.expanded == true
             engine.doneRequests.pin(bucket, productID: productID, expanded: true)
+            if !alreadyExpanded {
+                needsRefetch = true
+            }
         }
     }
 
     func finishPendingDoneReveal(productID: String) {
         guard let pending = pendingRevealScrollID, revealProductID == productID else { return }
+        if pending.hasPrefix("proj_") {
+            if project(withID: pending) == nil, boardReadFences[productID]?.trees.isEmpty == false { return }
+            pendingRevealScrollID = nil
+            pendingRevealReconcilesProjectFilter = false
+            prepareReveal(pending)
+            return
+        }
         if usesPagedDoneHistory && doneHistoryReveal.revealID == pending && doneHistoryReveal.loading { return }
         if usesPagedDoneHistory && doneHistory.revealID == pending && (doneHistory.loading || doneHistory.error != nil) { return }
+        if !usesPagedDoneHistory, loadedBoardRevealHost(for: pending, productID: productID) == nil {
+            if revealLookup.taskID == pending && revealLookup.productID == productID && revealLookup.loading {
+                return
+            }
+            if revealLookup.taskID == pending && revealLookup.productID == productID && revealLookup.received {
+                if !boardLoad.isLoaded(productID), boardReadFences[productID]?.trees.isEmpty == false {
+                    return
+                }
+                guard applyRevealLookupCards(productID: productID) else { return }
+            }
+        } else if revealLookup.taskID == pending {
+            revealLookup = RevealLookupState()
+        }
+        doneRevealTargets.removeValue(forKey: productID)
+        revealHistoryProducts.remove(productID)
         pendingRevealScrollID = nil
+        enableHiddenContainersForReveal(of: pending)
         reconcileProjectFilterForReveal(pending, hadProjectFilter: pendingRevealReconcilesProjectFilter)
         if usesPagedDoneHistory && doneHistory.revealID == pending { doneHistory.scope = doneHistoryScope }
         pendingRevealReconcilesProjectFilter = false
@@ -398,6 +434,10 @@ extension ChatViewModel {
 
     func acceptDoneSelection(_ metadata: WorkDoneMetadata, productID: String) -> Bool {
         guard let selection = metadata.selection else { return metadata.summaries.isEmpty }
+        // A reveal pins before its replacement tree is sent. An older tree
+        // must not erase the target during that scheduling gap.
+        if !usesPagedDoneHistory,
+           !engine.doneRequests.coversPinnedBuckets(selection, productID: productID) { return false }
         guard let current = engine.doneRequests.current(productID: productID) else { return true }
         return selection == current
     }
@@ -450,19 +490,24 @@ extension ChatViewModel {
     }
 
     func lazyDoneSections(items: [WorkTask]) -> [WorkBoardSection] {
+        let productID = currentSelectedProductID ?? ""
         let metadata = currentSelectedProductID.flatMap { doneMetadataByProductID[$0] }
         let selection = metadata?.selection ?? WorkDoneSelection()
-        let populated = doneSectionCache.sections(items: items, selection: selection)
+        let populated = doneSectionCache.sections(items: items, selection: selection).map { section -> WorkBoardSection in
+            var section = section
+            let bucket = String(section.id.dropFirst("done-".count))
+            if engine.doneRequests.isPinned(bucket, productID: productID) {
+                section.expandedOverride = true
+            }
+            return section
+        }
         guard let metadata, !metadata.summaries.isEmpty else { return populated }
         let byID = Dictionary(uniqueKeysWithValues: populated.map { ($0.id, $0) })
         let summaries = Dictionary(uniqueKeysWithValues: metadata.summaries.map { ($0.id, $0) })
         let specs = [WorkDoneSelection.Bucket(id: "merging", title: "Merging", start: nil, end: nil)] + selection.buckets
         return specs.compactMap { spec in
             let id = "done-\(spec.id)"
-            if var section = byID[id] {
-                if engine.doneRequests.isPinned(spec.id, productID: currentSelectedProductID ?? "") {
-                    section.expandedOverride = true
-                }
+            if let section = byID[id] {
                 return section
             }
             guard let summary = summaries[spec.id], !summary.expanded else { return nil }
@@ -510,7 +555,9 @@ extension ChatViewModel {
     func shouldOmitDoneTask(_ task: WorkTask) -> Bool {
         guard task.boardColumn == .done,
               let selection = doneMetadataByProductID[task.productID]?.selection else { return false }
-        return !selection.expanded.contains(doneSectionCache.bucket(for: task, selection: selection))
+        let bucket = doneSectionCache.bucket(for: task, selection: selection)
+        return !selection.expanded.contains(bucket)
+            && !engine.doneRequests.isPinned(bucket, productID: task.productID)
     }
 
     func hiddenDoneReference(withID id: String) -> WorkTask? {

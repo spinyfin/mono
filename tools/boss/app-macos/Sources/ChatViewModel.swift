@@ -94,6 +94,7 @@ final class ChatViewModel: ObservableObject {
     @Published var repositoryHistoryByProductID: [String: [String]] = [:]
     @Published var doneHistory = WorkDoneHistoryState()
     var doneHistoryReveal = WorkDoneHistoryState()
+    var revealLookup = RevealLookupState()
     var doneHistorySearchTask: Task<Void, Never>?
     var doneHistoryRuntimes: [String: WorkTaskRuntime] = [:]
     var retainedDoneHistoryFamily: [String: WorkTask] = [:]

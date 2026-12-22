@@ -109,6 +109,8 @@ extension ChatViewModel {
         case .disconnected:
             _ = receiveDoneHistoryError("Connection lost while loading completed tasks.", requestID: doneHistory.requestID)
             _ = receiveDoneHistoryError("Connection lost.", requestID: doneFamilyRefresh.requestID)
+            _ = receiveDoneHistoryError("Connection lost while revealing the item.", requestID: doneHistoryReveal.requestID)
+            _ = receiveRevealLookupError("Connection lost while revealing the item.", requestID: revealLookup.requestID)
             doneHistory.refreshPending = true
             reviewTerminalVM.fail("Engine connection lost while preparing the terminal.")
             openingReviewTerminalIDs.removeAll()
@@ -235,6 +237,9 @@ extension ChatViewModel {
                 invalidationClass: invalidationClass
             )
         case .workRuntimePatch(let productId, let cards, let absent, let isComplete, let requestID, let revision):
+            if receiveRevealRuntimePatch(productID: productId, cards: cards, absent: absent, requestID: requestID, revision: revision, isComplete: isComplete) {
+                return
+            }
             if liveWorkerStates.finishPRCheck(requestID: requestID) {
                 handleDirectRuntimePatch(productID: productId, cards: cards, absent: absent, isComplete: isComplete, revision: revision)
                 return
@@ -372,6 +377,7 @@ extension ChatViewModel {
             repositoryHistoryRequestedAt.removeValue(forKey: productID)
         case .workError(let message, let requestId):
             if receiveDoneHistoryError(message, requestID: requestId) { return }
+            if receiveRevealLookupError(message, requestID: requestId) { return }
             if let requestId, let name = flagCleanupRequests.removeValue(forKey: requestId) {
                 flagCleanupFilingRequestIDs.remove(requestId)
                 flagCleanupErrors[name] = message
@@ -393,6 +399,7 @@ extension ChatViewModel {
             }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if settleProducedTaskRevealError(message: message, requestId: requestId) { return }
+            if settleRevealWorkError(message: message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
             if receiveWorkItemHistoryError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
@@ -564,6 +571,7 @@ extension ChatViewModel {
             }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if settleProducedTaskRevealError(message: message, requestId: requestId) { return }
+            if settleRevealWorkError(message: message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
             if receiveWorkItemHistoryError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }

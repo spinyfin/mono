@@ -114,6 +114,8 @@ pub enum RevealItemError {
     #[error("no work item found for id: {0}")]
     NotFound(String),
     #[error("{0}")]
+    NotOnBoard(String),
+    #[error("{0}")]
     Resolution(String),
     #[error("{message}")]
     Ambiguous {
@@ -121,12 +123,21 @@ pub enum RevealItemError {
         message: String,
         candidates: Vec<boss_work_db::ShortIdCandidate>,
     },
-    #[error("app reported error: {0:?}")]
+    #[error("{}", format_reveal_app_error(.0))]
     App(EngineToAppError),
     #[error(transparent)]
     Send(#[from] SendToAppError),
     #[error("app returned unexpected response: {0}")]
     ResponseKindMismatch(String),
+}
+
+fn format_reveal_app_error(err: &EngineToAppError) -> String {
+    match err {
+        EngineToAppError::Internal { message } => message.clone(),
+        EngineToAppError::AppDisconnected => "Boss app disconnected while revealing the item.".to_owned(),
+        EngineToAppError::Timeout => "Boss app did not respond in time while revealing the item.".to_owned(),
+        other => other.to_string(),
+    }
 }
 
 /// Surfaced by [`ServerState::open_document`]. Separates path-validation
@@ -1132,21 +1143,67 @@ impl ServerState {
     /// fallback. Returns the canonical id on success so `bossctl reveal` can
     /// confirm what was highlighted.
     pub async fn reveal_work_item(&self, id: &str) -> Result<String, RevealItemError> {
-        let canonical_id = self.resolve_work_item_id_for_reveal(id).await?;
-        let item = self
-            .work_db
-            .get_work_item(&canonical_id)
-            .map_err(|_| RevealItemError::NotFound(id.to_owned()))?;
-        // `get_work_item` already filters `deleted_at IS NULL` for tasks
-        // (and the resolvers above are live-only too), so a tombstoned row
-        // never reaches here — it fails resolution/fetch as not-found
-        // instead of a deleted-specific message.
+        let canonical_id = match self.resolve_work_item_id_for_reveal(id).await {
+            Ok(resolved) => resolved,
+            Err(err @ (RevealItemError::NotFound(_) | RevealItemError::Resolution(_))) => {
+                if let Ok(Some(deleted_reason)) = self.work_db.describe_deleted_work_item_for_reveal(id) {
+                    return Err(RevealItemError::NotOnBoard(deleted_reason));
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        let item = match self.work_db.get_work_item(&canonical_id) {
+            Ok(item) => item,
+            Err(_) => {
+                if let Ok(Some(deleted_reason)) = self.work_db.describe_deleted_work_item_for_reveal(&canonical_id) {
+                    return Err(RevealItemError::NotOnBoard(deleted_reason));
+                }
+                return Err(RevealItemError::NotFound(id.to_owned()));
+            }
+        };
+        let validate_board = self.feature_flags.is_enabled("reveal_board_showability");
+        let product_id = item.product_id().to_string();
+        let product_slug = match self.work_db.get_work_item(&product_id) {
+            Ok(boss_work_db::WorkItem::Product(prod)) => {
+                if validate_board && prod.status == "archived" {
+                    return Err(RevealItemError::NotOnBoard(format!(
+                        "Product \"{}\" is archived and is not shown on the board.",
+                        prod.name
+                    )));
+                }
+                prod.slug
+            }
+            _ => String::new(),
+        };
         let canonical_id = match &item {
-            boss_work_db::WorkItem::Task(t) | boss_work_db::WorkItem::Chore(t) => t.id.clone(),
+            boss_work_db::WorkItem::Task(t) | boss_work_db::WorkItem::Chore(t) => {
+                let label = boss_work_db::format_reveal_task_label(t.short_id, &product_slug, &t.id, &t.name);
+                if validate_board && t.deleted_at.is_some() {
+                    return Err(RevealItemError::NotOnBoard(format!(
+                        "{label} was deleted and is no longer on the board."
+                    )));
+                }
+                if validate_board && t.status == boss_protocol::TaskStatus::Archived {
+                    return Err(RevealItemError::NotOnBoard(format!(
+                        "{label} is archived and is not shown on the board."
+                    )));
+                }
+                if validate_board && t.board_folded_revision {
+                    let issue = self.work_db.folded_reveal_parent_issue(&t.id).map_err(|err| {
+                        RevealItemError::Resolution(format!("Could not read the parent task: {err:#}"))
+                    })?;
+                    if let Some(reason) = issue {
+                        return Err(RevealItemError::NotOnBoard(format!(
+                            "{label} cannot be shown on the board because {reason}."
+                        )));
+                    }
+                }
+                t.id.clone()
+            }
             boss_work_db::WorkItem::Project(p) => p.id.clone(),
             boss_work_db::WorkItem::Product(p) => p.id.clone(),
         };
-        let product_id = item.product_id().to_string();
         let request = EngineToAppRequest::RevealWorkItem(RevealWorkItemInput {
             work_item_id: canonical_id.clone(),
             product_id,

@@ -1,5 +1,14 @@
 use super::*;
 
+/// Consistent work-item label for reveal diagnostics, including deleted rows.
+pub fn format_reveal_task_label(short_id: Option<i64>, slug: &str, id: &str, name: &str) -> String {
+    match short_id {
+        Some(n) if !slug.is_empty() => format!("{slug}/{} (\"{name}\")", boss_protocol::short_id_wire_form(n)),
+        Some(n) => format!("{} (\"{name}\")", boss_protocol::short_id_wire_form(n)),
+        None => format!("{id} (\"{name}\")"),
+    }
+}
+
 pub(crate) fn slugify(name: &str) -> String {
     let mut slug = String::new();
     let mut last_was_dash = false;
@@ -229,6 +238,104 @@ pub(crate) fn resolve_friendly_work_item_id_inner(
         0 => Ok(None),
         1 => Ok(Some(candidates.into_iter().next().unwrap().id)),
         _ => bail!("{}", format_short_id_ambiguous(id, &candidates)),
+    }
+}
+
+impl WorkDb {
+    /// Diagnose the board host of a folded revision, propagating database errors.
+    pub fn folded_reveal_parent_issue(&self, id: &str) -> Result<Option<&'static str>> {
+        let conn = self.connect()?;
+        let root_id = crate::chain_root(&conn, id)?;
+        let Some(root) = query_task(&conn, &root_id)? else {
+            return Ok(Some("its parent task was deleted"));
+        };
+        if root.deleted_at.is_some() {
+            return Ok(Some("its parent task was deleted"));
+        }
+        if root.status == TaskStatus::Archived {
+            return Ok(Some("its parent task is archived"));
+        }
+        if root.kind == boss_protocol::TaskKind::Revision {
+            if let Some(parent_id) = &root.parent_task_id
+                && query_task(&conn, parent_id)?.is_none()
+            {
+                return Ok(Some("its parent task was deleted"));
+            }
+            // chain_root returns the last existing revision for broken chains
+            // and bounds corrupt cycles rather than following them forever.
+            return Ok(Some("its parent chain has no board card"));
+        }
+        Ok(None)
+    }
+
+    /// When live work-item resolution misses for `reveal_work_item`, check
+    /// whether `selector` names a soft-deleted task row so callers can explain
+    /// that the item was deleted instead of reporting a generic not-found or
+    /// waiting for a board refresh that will never contain it.
+    pub fn describe_deleted_work_item_for_reveal(&self, selector: &str) -> Result<Option<String>> {
+        let selector = selector.trim();
+        if selector.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.connect()?;
+        let format_deleted = |short_id: Option<i64>, slug: &str, fallback_id: &str, name: &str| {
+            let label = format_reveal_task_label(short_id, slug, fallback_id, name);
+            format!("{label} was deleted and is no longer on the board.")
+        };
+        match boss_protocol::parse_work_item_selector(selector) {
+            boss_protocol::WorkItemSelector::PrimaryId(id) if id.starts_with("task_") => conn
+                .query_row(
+                    "SELECT t.short_id, p.slug, t.name
+                     FROM tasks t JOIN products p ON p.id = t.product_id
+                     WHERE t.id = ?1 AND t.deleted_at IS NOT NULL",
+                    params![id],
+                    |row| {
+                        let short_id: Option<i64> = row.get(0)?;
+                        let slug: String = row.get(1)?;
+                        let name: String = row.get(2)?;
+                        Ok(format_deleted(short_id, &slug, &id, &name))
+                    },
+                )
+                .optional()
+                .map_err(Into::into),
+            boss_protocol::WorkItemSelector::ProductShortId { product_slug, n } => conn
+                .query_row(
+                    "SELECT t.id, t.short_id, p.slug, t.name
+                     FROM tasks t JOIN products p ON p.id = t.product_id
+                     WHERE (p.slug = ?1 OR p.id = ?1) AND t.short_id = ?2 AND t.deleted_at IS NOT NULL",
+                    params![product_slug, n],
+                    |row| {
+                        let id: String = row.get(0)?;
+                        let short_id: Option<i64> = row.get(1)?;
+                        let slug: String = row.get(2)?;
+                        let name: String = row.get(3)?;
+                        Ok(format_deleted(Some(short_id.unwrap_or(n)), &slug, &id, &name))
+                    },
+                )
+                .optional()
+                .map_err(Into::into),
+            boss_protocol::WorkItemSelector::ShortId(n) => {
+                let mut stmt = conn.prepare(
+                    "SELECT t.id, t.short_id, p.slug, t.name
+                     FROM tasks t JOIN products p ON p.id = t.product_id
+                     WHERE t.short_id = ?1 AND t.deleted_at IS NOT NULL
+                     ORDER BY p.slug ASC",
+                )?;
+                let matches: Vec<(String, Option<i64>, String, String)> =
+                    collect_rows(stmt.query_map(params![n], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?)?;
+                Ok(match matches.as_slice() {
+                    [] => None,
+                    [(id, short_id, slug, name)] => Some(format_deleted(Some(short_id.unwrap_or(n)), slug, id, name)),
+                    _ => Some(format!(
+                        "{} was deleted and is no longer on the board.",
+                        boss_protocol::short_id_wire_form(n)
+                    )),
+                })
+            }
+            _ => Ok(None),
+        }
     }
 }
 
@@ -1453,6 +1560,19 @@ pub(crate) fn lookup_last_status_actor(conn: &Connection, work_item_id: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reveal_parent_lookup_distinguishes_missing_rows_from_database_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.path().join("reveal.db")).unwrap();
+        assert_eq!(
+            db.folded_reveal_parent_issue("task_missing").unwrap(),
+            Some("its parent task was deleted")
+        );
+        db.connect().unwrap().execute_batch("DROP TABLE tasks").unwrap();
+        let error = db.folded_reveal_parent_issue("task_missing").unwrap_err().to_string();
+        assert!(error.contains("no such table: tasks"), "{error}");
+    }
 
     // ── slugify ─────────────────────────────────────────────────────────────
 
