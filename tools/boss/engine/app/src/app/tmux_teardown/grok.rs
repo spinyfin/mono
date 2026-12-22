@@ -60,20 +60,20 @@ struct ResolvedGrokTeardown {
 }
 
 impl ServerState {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_grok_teardown_settle_window_for_test(&self, window: Duration) {
         *self.grok_teardown_settle_window_override.lock().unwrap() = Some(window);
     }
 
     fn grok_teardown_settle_window(&self) -> Duration {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(window) = *self.grok_teardown_settle_window_override.lock().unwrap() {
             return window;
         }
         GROK_TEARDOWN_SETTLE_WINDOW
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_grok_ingest_gate_for_test(
         &self,
         started: std::sync::mpsc::SyncSender<()>,
@@ -82,7 +82,7 @@ impl ServerState {
         *self.grok_ingest_gate.lock().unwrap() = Some((started, proceed));
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn take_grok_ingest_gate_for_test(
         &self,
     ) -> Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)> {
@@ -364,10 +364,10 @@ impl ServerState {
         let capture = Arc::clone(&self.run_cost_capture);
         let work_db = self.work_db.clone();
         let execution_id = execution_id.to_owned();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let ingest_gate = self.take_grok_ingest_gate_for_test();
         tokio::task::spawn(async move {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let Some((started, proceed)) = ingest_gate {
                 let _ = started.send(());
                 let _ = tokio::task::spawn_blocking(move || {

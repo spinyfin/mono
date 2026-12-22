@@ -99,7 +99,7 @@ pub(super) fn missing_session_identity_message(run_id: &str, slot_id: u8) -> Str
 /// means the urgent path, the Stop path and `bossctl agents send` cannot drift
 /// apart on what they consider injectable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PaneInputPosture {
+pub enum PaneInputPosture {
     /// The worker is parked at its prompt ([`WorkerActivity::Idle`] /
     /// [`WorkerActivity::WaitingForInput`]). The write becomes the next
     /// prompt immediately; this is safe under every driver.
@@ -179,7 +179,7 @@ pub(crate) struct PaneInjectRequest<'a> {
 
 /// Outcome of [`ServerState::inject_pane_text_verified`].
 #[derive(Debug)]
-pub(crate) enum PaneInjectOutcome {
+pub enum PaneInjectOutcome {
     /// The pane write succeeded and either a matching `UserPromptSubmit`
     /// hook or a transcript scan confirmed the text was consumed.
     Confirmed,

@@ -92,6 +92,8 @@ mod bg_coordinator;
 mod blocking_dialog;
 mod board_progress;
 mod broadcasts;
+#[cfg(test)]
+mod broadcasts_private_tests;
 mod broker_publisher;
 mod candidates;
 mod ci_jobs;
@@ -246,7 +248,7 @@ use process_signals::{
 
 // Re-import pane-op error types for child test modules.
 #[cfg(test)]
-use pane_ops::{FocusPaneError, InterruptPaneError, OpenDocumentError, SendInputError};
+use pane_ops::{RetirePaneError, SlotOccupancy};
 
 // Re-import worker event dispatch functions so child modules can access them via `use super::*`.
 use worker_events::{dispatch_codex_unobserved_command_on_notification, dispatch_probe_now};
@@ -886,13 +888,13 @@ struct ServerState {
     live_status_manager: Arc<LiveStatusManager>,
     /// Test-only override for Grok's pre-reap `turn_completed` settle window.
     /// Production leaves this `None` and uses `GROK_TEARDOWN_SETTLE_WINDOW`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_teardown_settle_window_override: std::sync::Mutex<Option<Duration>>,
     /// Test-only handshake so Grok ingest can be stalled after driver lookup.
     /// `started` fires when the detached ingest task begins; ingest then waits
     /// on `proceed` so the test can take an exclusive DB lock first.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_ingest_gate: std::sync::Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// One prepared/active run-correlated JSONL file source per execution.

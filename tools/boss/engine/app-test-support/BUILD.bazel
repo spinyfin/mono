@@ -5,15 +5,16 @@ load("//tools/boss/engine/core:runtime.bzl", "app_fixture_aliases")
 exports_files(["Cargo.toml"])
 
 _FIXTURE_DEPS = [
-    "//tools/boss/engine/app:app_test_support",
+    "//tools/boss/engine/completion:completion_test_support",
+    "//tools/boss/engine/effort",
+    "//tools/boss/engine/live-worker-state:live_worker_state_test_support",
+    "//tools/boss/tmux",
+    "//tools/boss/worker-processes",
     "//tools/boss/engine/core:runtime_test_support",
     "//tools/boss/engine/dispatch:dispatch_test_support",
     "//tools/boss/engine/engine-test-support",
     "//tools/boss/engine/event-bus",
-    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
-    "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support",
     "//tools/boss/engine/rpc-session-queue:test_support",
-    "//tools/boss/engine/rpc-work-catalog:rpc_work_catalog_test_support",
     "//tools/boss/engine/work-db:work_db_test_support",
     "//tools/boss/protocol",
 ]
