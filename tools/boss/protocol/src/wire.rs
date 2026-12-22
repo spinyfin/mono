@@ -38,8 +38,8 @@ pub use invalidation::{InvalidationClass, MAX_RUNTIME_PATCH_ITEMS, WorkRuntimePa
 mod snapshot_wire;
 pub use snapshot_wire::{
     CoordinatorConfigStatus, CoordinatorsConfigSnapshot, FeatureFlagSnapshot, OffsiteBackupSettings,
-    OperatorDecisionNotification, SettingSnapshot, StringSettingSnapshot, TrunkQueueCheckDto, WorkerPoolClaimEntry,
-    WorkerPoolEntry, WorkspacePoolEntry,
+    OperatorDecisionNotification, ResearchWorkspaceOperation, ResearchWorkspaceOutcome, SettingSnapshot,
+    StringSettingSnapshot, TrunkQueueCheckDto, WorkerPoolClaimEntry, WorkerPoolEntry, WorkspacePoolEntry,
 };
 
 mod topic_event_payload;

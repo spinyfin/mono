@@ -9,6 +9,10 @@ use boss_engine_driver::scoped_home::trust_path_variants;
 /// Flag-off fallback for newly provisioned coordinator generations.
 pub const SANDBOX_MODE: &str = "read-only";
 
+/// Automatic approval reviewer configured alongside `approval_policy = "on-request"`
+/// when both routine access and `coordinator_codex_auto_review` are enabled.
+pub const APPROVALS_REVIEWER_AUTO_REVIEW: &str = "auto_review";
+
 /// Well-known local credential files/directories under the user's HOME that
 /// sandboxed coordinator tools should not read once outbound network is enabled.
 /// Tooling config required for routine coordinator reads (such as `~/.config/gh`
@@ -34,17 +38,36 @@ pub enum CodexLaunchPolicy {
     #[default]
     ReadOnly,
     RoutineAccess,
+    RoutineAutoReview,
 }
 
 impl CodexLaunchPolicy {
     pub fn from_enabled(enabled: bool) -> Self {
-        if enabled { Self::RoutineAccess } else { Self::ReadOnly }
+        Self::from_flags(enabled, true)
+    }
+
+    pub fn from_flags(routine_access: bool, auto_review: bool) -> Self {
+        if !routine_access {
+            Self::ReadOnly
+        } else if auto_review {
+            Self::RoutineAutoReview
+        } else {
+            Self::RoutineAccess
+        }
+    }
+
+    pub fn uses_routine_access(self) -> bool {
+        matches!(self, Self::RoutineAccess | Self::RoutineAutoReview)
+    }
+
+    pub fn uses_auto_review(self) -> bool {
+        matches!(self, Self::RoutineAutoReview)
     }
 
     pub fn mode(self) -> &'static str {
         match self {
             Self::ReadOnly => SANDBOX_MODE,
-            Self::RoutineAccess => "permission-profile:boss-coordinator",
+            Self::RoutineAccess | Self::RoutineAutoReview => "permission-profile:boss-coordinator",
         }
     }
 
@@ -52,6 +75,10 @@ impl CodexLaunchPolicy {
         match self {
             Self::ReadOnly => format!("sandbox_mode = \"{SANDBOX_MODE}\"\n"),
             Self::RoutineAccess => "default_permissions = \"boss-coordinator\"\n".to_owned(),
+            Self::RoutineAutoReview => format!(
+                "approvals_reviewer = \"{APPROVALS_REVIEWER_AUTO_REVIEW}\"\n\
+                 default_permissions = \"boss-coordinator\"\n"
+            ),
         }
     }
 
@@ -63,7 +90,7 @@ impl CodexLaunchPolicy {
     pub fn tables_with_user_home(self, codex_home: &Path, user_home: Option<&Path>) -> String {
         match self {
             Self::ReadOnly => String::new(),
-            Self::RoutineAccess => {
+            Self::RoutineAccess | Self::RoutineAutoReview => {
                 let mut tables = String::from(
                     "[permissions.boss-coordinator]\n\
                  description = \"Coordinator workspace, temporary files and network access\"\n\
@@ -105,17 +132,18 @@ mod tests {
     fn routine_access_retains_consent_and_guard_configuration() {
         let workspace = Path::new("/tmp/coordinator-session");
         let guard = Path::new("/tmp/coordinator-home/guard.sh");
-        let render = |enabled| {
+        let render = |policy| {
             let body = super::super::codex_policy::render_coordinator_codex_config(
                 workspace,
                 Path::new("/tmp/coordinator-home"),
                 guard,
-                CodexLaunchPolicy::from_enabled(enabled),
+                policy,
             );
             toml::from_str::<toml::Value>(&body).unwrap()
         };
-        let routine = render(true);
-        let legacy = render(false);
+        let routine = render(CodexLaunchPolicy::from_flags(true, true));
+        let manual_routine = render(CodexLaunchPolicy::from_flags(true, false));
+        let legacy = render(CodexLaunchPolicy::from_flags(false, true));
         assert_eq!(
             routine["permissions"]["boss-coordinator"]["filesystem"]["/tmp/coordinator-home/auth.json"].as_str(),
             Some("deny")
@@ -126,6 +154,10 @@ mod tests {
         assert_eq!(routine["default_permissions"].as_str(), Some("boss-coordinator"));
         assert_eq!(routine["approval_policy"].as_str(), Some("on-request"));
         assert_eq!(
+            routine["approvals_reviewer"].as_str(),
+            Some(APPROVALS_REVIEWER_AUTO_REVIEW)
+        );
+        assert_eq!(
             routine["permissions"]["boss-coordinator"]["extends"].as_str(),
             Some(":workspace")
         );
@@ -133,7 +165,13 @@ mod tests {
             routine["permissions"]["boss-coordinator"]["network"]["enabled"].as_bool(),
             Some(true)
         );
+        assert!(manual_routine.get("sandbox_mode").is_none());
+        assert!(manual_routine.get("approvals_reviewer").is_none());
+        assert_eq!(manual_routine["default_permissions"].as_str(), Some("boss-coordinator"));
+        assert_eq!(manual_routine["approval_policy"].as_str(), Some("on-request"));
+        assert_eq!(manual_routine["permissions"], routine["permissions"]);
         assert_eq!(legacy["sandbox_mode"].as_str(), Some("read-only"));
+        assert!(legacy.get("approvals_reviewer").is_none());
         assert!(legacy.get("default_permissions").is_none());
         assert!(legacy.get("permissions").is_none());
         assert_eq!(routine["hooks"], legacy["hooks"]);

@@ -420,6 +420,10 @@ async fn prepare_packaged_runtime_fixture(enabled: bool) -> PackagedRuntimeFixtu
     let config: toml::Value = toml::from_str(&fs::read_to_string(prepared.home.join("config.toml")).unwrap()).unwrap();
     if enabled {
         assert_eq!(config["default_permissions"].as_str(), Some("boss-coordinator"));
+        assert_eq!(
+            config["approvals_reviewer"].as_str(),
+            Some(codex_policy::APPROVALS_REVIEWER_AUTO_REVIEW)
+        );
         assert!(config.get("sandbox_mode").is_none());
         assert_eq!(
             config["permissions"]["boss-coordinator"]["filesystem"][prepared.home.join("auth.json").to_str().unwrap()]
@@ -428,6 +432,7 @@ async fn prepare_packaged_runtime_fixture(enabled: bool) -> PackagedRuntimeFixtu
         );
     } else {
         assert_eq!(config["sandbox_mode"].as_str(), Some("read-only"));
+        assert!(config.get("approvals_reviewer").is_none());
         assert!(config.get("default_permissions").is_none());
     }
     assert_eq!(prepared.version, "0.177.3");

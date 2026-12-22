@@ -1464,6 +1464,13 @@ fn tag_cases_5() -> Vec<TagCase> {
             expected_tag: "release_project_result",
         },
         TagCase {
+            label: "ResearchWorkspaceResult",
+            event: FrontendEvent::ResearchWorkspaceResult {
+                outcome: crate::ResearchWorkspaceOutcome::Released { lease_id: "l1".into() },
+            },
+            expected_tag: "research_workspace_result",
+        },
+        TagCase {
             label: "UnpopulateProjectResult",
             event: FrontendEvent::UnpopulateProjectResult {
                 project_id: "proj_1".into(),
@@ -2719,6 +2726,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::PlannerRunsList { .. }
         | FrontendEvent::PlanProjectResult { .. }
         | FrontendEvent::ReleaseProjectResult { .. }
+        | FrontendEvent::ResearchWorkspaceResult { .. }
         | FrontendEvent::ProjectPostmortemResult { .. }
         | FrontendEvent::WorkerGatewayResult { .. }
         | FrontendEvent::ProposalSubmitted { .. }

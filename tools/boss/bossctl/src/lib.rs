@@ -53,12 +53,13 @@ mod stuck_report;
 mod traffic_split;
 mod work_executions;
 mod work_wait;
+mod workspace;
 use boss_engine::dispatch_events::DispatchEvent;
 use boss_engine::dispatch_reader;
 use boss_protocol::{
     DispatchAdmissionEntryPoint, FrontendEvent, FrontendRequest, HostedPaneState, HostedPaneStatus, LiveWorkerState,
     MetricLiveEntry, ROSTER, RequestExecutionInput, TmuxAdoptionState, TmuxWorkerStatus, WorkExecution, WorkItem,
-    WorkRun, WorkspacePoolEntry,
+    WorkRun,
 };
 use clap::{Parser, Subcommand};
 use command_types::{LogSource, TranscriptFormat};
@@ -172,10 +173,10 @@ enum Command {
         #[command(subcommand)]
         action: WorkAction,
     },
-    /// Inspect cube workspaces and their current leases.
+    /// Inspect cube workspaces or lease/release coordinator research workspaces.
     Workspace {
         #[command(subcommand)]
-        action: WorkspaceAction,
+        action: workspace::WorkspaceAction,
     },
     /// Automated-review control verbs.
     Review {
@@ -1205,14 +1206,6 @@ enum ProposalsAction {
 }
 
 #[derive(Subcommand, Debug)]
-enum WorkspaceAction {
-    /// List cube workspaces and their current leases. Workspaces are
-    /// provisioned on demand — there is no fixed pool, and a fully-leased
-    /// listing is not a capacity limit.
-    Summary,
-}
-
-#[derive(Subcommand, Debug)]
 enum MetricsAction {
     /// List all registered counters and gauges with current value and
     /// last-update time. Reads `state.db` directly — works even when
@@ -1553,9 +1546,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                         },
                 },
         } => proposals::work_proposals_show(cli.json, state_root, &proposal_id),
-        Command::Workspace {
-            action: WorkspaceAction::Summary,
-        } => workspace_summary(&cli.socket_path, cli.json).await,
+        Command::Workspace { action } => workspace::run(&cli.socket_path, cli.json, action).await,
         Command::Review {
             action: review::ReviewAction::Start { pr_number, repo },
         } => review::review_start(&cli.socket_path, cli.json, pr_number, repo).await,
@@ -2184,47 +2175,6 @@ pub(crate) async fn connect(socket_path: &Option<String>) -> Result<BossClient> 
         .context("resolving engine discovery profile")?
         .with_retry_overrides(no_retry, max_wait);
     BossClient::connect(&discovery).await.context("connecting to engine")
-}
-
-async fn workspace_summary(socket_path: &Option<String>, json: bool) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::WorkspacePoolSummary)
-        .await
-        .context("sending WorkspacePoolSummary")?;
-    match response {
-        FrontendEvent::WorkspacePoolSummaryResult { workspaces } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "workspaces": workspaces,
-                    })
-                );
-            } else if workspaces.is_empty() {
-                println!("no cube workspaces exist yet (they are created on demand)");
-            } else {
-                for ws in &workspaces {
-                    print_workspace_entry_short(ws);
-                }
-            }
-            Ok(())
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected workspace summary: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
-}
-
-fn print_workspace_entry_short(entry: &WorkspacePoolEntry) {
-    let lease = entry.lease_id.as_deref().unwrap_or("-");
-    let exec = entry.execution_id.as_deref().unwrap_or("-");
-    let task = entry.task.as_deref().unwrap_or("-");
-    println!(
-        "{}  state={}  lease={}  execution={}  task=\"{}\"  path={}",
-        entry.workspace_id, entry.state, lease, exec, task, entry.workspace_path,
-    );
 }
 
 fn print_execution(json: bool, execution: &WorkExecution) {

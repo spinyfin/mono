@@ -10,7 +10,7 @@
 //! Fresh-child and credential confidentiality instructions remain necessary.
 //! Execpolicy prefixes enumerate subcommands rather than preclearing whole tools.
 
-pub use super::codex_launch_policy::{CodexLaunchPolicy, SANDBOX_MODE};
+pub use super::codex_launch_policy::{APPROVALS_REVIEWER_AUTO_REVIEW, CodexLaunchPolicy, SANDBOX_MODE};
 
 use std::fs;
 #[cfg(test)]
@@ -309,7 +309,7 @@ fn spawn_agent_guard_script(policy: CodexLaunchPolicy) -> &'static str {
                 )
             })
         }
-        CodexLaunchPolicy::RoutineAccess => {
+        CodexLaunchPolicy::RoutineAccess | CodexLaunchPolicy::RoutineAutoReview => {
             static ROUTINE_ACCESS_SCRIPT: OnceLock<String> = OnceLock::new();
             ROUTINE_ACCESS_SCRIPT.get_or_init(|| {
                 let perms = coordinator_permissions_policy();
@@ -360,7 +360,7 @@ pub fn render_coordinator_codex_execpolicy(launch_policy: CodexLaunchPolicy) -> 
     }
     let prompt_rules: Vec<&ShellPromptRule> = match launch_policy {
         CodexLaunchPolicy::ReadOnly => policy.shell_prompt.iter().collect(),
-        CodexLaunchPolicy::RoutineAccess => policy
+        CodexLaunchPolicy::RoutineAccess | CodexLaunchPolicy::RoutineAutoReview => policy
             .shell_prompt
             .iter()
             .chain(policy.routine_access_shell_prompt.iter())
@@ -765,13 +765,160 @@ mod tests {
 
     #[test]
     fn launch_env_pins_selected_policy_and_never_auto() {
-        for policy in [CodexLaunchPolicy::ReadOnly, CodexLaunchPolicy::RoutineAccess] {
+        for policy in [
+            CodexLaunchPolicy::ReadOnly,
+            CodexLaunchPolicy::RoutineAccess,
+            CodexLaunchPolicy::RoutineAutoReview,
+        ] {
             let env = coordinator_codex_launch_env(policy);
             assert_eq!(env, vec![(INITIAL_AGENT_MODE_ENV.to_owned(), policy.mode().to_owned())]);
             assert_ne!(policy.mode(), "agent");
             assert_ne!(policy.mode(), "agent-full-access");
         }
         assert_ne!(APPROVAL_POLICY, "untrusted");
+    }
+
+    #[test]
+    fn qualified_codex_cli_strict_config_reads_auto_review_with_managed_profile() {
+        let Some(codex_bin) = qualified_codex_cli() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("session");
+        fs::create_dir_all(&workspace).unwrap();
+
+        for (label, policy, expected_reviewer, expected_profile, expected_sandbox) in [
+            (
+                "routine_auto_review",
+                CodexLaunchPolicy::RoutineAutoReview,
+                Some(APPROVALS_REVIEWER_AUTO_REVIEW),
+                Some("boss-coordinator"),
+                None,
+            ),
+            (
+                "routine_manual",
+                CodexLaunchPolicy::RoutineAccess,
+                None,
+                Some("boss-coordinator"),
+                None,
+            ),
+            ("read_only", CodexLaunchPolicy::ReadOnly, None, None, Some(SANDBOX_MODE)),
+        ] {
+            let codex_home = tmp.path().join(label);
+            let rules_dir = codex_home.join("rules");
+            fs::create_dir_all(&rules_dir).unwrap();
+            let guard = materialize_guard_wrapper(&codex_home, policy);
+            fs::write(
+                rules_dir.join(EXECPOLICY_RULES_NAME),
+                render_coordinator_codex_execpolicy(policy),
+            )
+            .unwrap();
+            fs::write(
+                codex_home.join("config.toml"),
+                render_coordinator_codex_config(&workspace, &codex_home, &guard, policy),
+            )
+            .unwrap();
+
+            let mut child = Command::new(&codex_bin)
+                .env("CODEX_HOME", &codex_home)
+                .args(["--strict-config", "--dangerously-bypass-hook-trust", "app-server"])
+                .current_dir(&workspace)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn qualified codex-cli app-server");
+            let mut stdin = child.stdin.take().expect("app-server stdin");
+            let stdout_pipe = child.stdout.take().expect("app-server stdout");
+            let mut reader = BufReader::new(stdout_pipe);
+            writeln!(
+                stdin,
+                "{}",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {"name": "policy-test", "version": "1.0.0"},
+                        "capabilities": {"experimentalApi": true}
+                    }
+                })
+            )
+            .unwrap();
+            stdin.flush().unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut saw_init = false;
+            let mut line = String::new();
+            while Instant::now() < deadline {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                if serde_json::from_str::<Value>(&line)
+                    .ok()
+                    .is_some_and(|msg| msg.get("id") == Some(&json!(1)))
+                {
+                    saw_init = true;
+                    break;
+                }
+            }
+            assert!(saw_init, "missing initialize reply for {label}");
+
+            writeln!(
+                stdin,
+                "{}",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "config/read",
+                    "params": {"cwd": workspace, "includeLayers": false}
+                })
+            )
+            .unwrap();
+            stdin.flush().unwrap();
+
+            let mut found_reply = None;
+            while Instant::now() < deadline {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                if let Ok(msg) = serde_json::from_str::<Value>(&line)
+                    && msg.get("id") == Some(&json!(2))
+                {
+                    found_reply = Some(msg);
+                    break;
+                }
+            }
+            drop(stdin);
+            let _ = child.kill();
+            let output = child.wait_with_output().expect("wait for codex-cli app-server");
+            let config_reply: Value = found_reply.unwrap_or_else(|| {
+                panic!(
+                    "missing config/read reply for {label} (status {}):\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
+            let cfg = &config_reply["result"]["config"];
+            assert_eq!(cfg["approval_policy"].as_str(), Some(APPROVAL_POLICY), "{label}: {cfg}");
+            assert_eq!(cfg["approvals_reviewer"].as_str(), expected_reviewer, "{label}: {cfg}");
+            assert_eq!(cfg["default_permissions"].as_str(), expected_profile, "{label}: {cfg}");
+            assert_eq!(cfg["sandbox_mode"].as_str(), expected_sandbox, "{label}: {cfg}");
+            if let Some(profile_id) = expected_profile {
+                assert_eq!(
+                    cfg["permissions"][profile_id]["extends"].as_str(),
+                    Some(":workspace"),
+                    "{label}: {cfg}"
+                );
+                assert_eq!(
+                    cfg["permissions"][profile_id]["network"]["enabled"].as_bool(),
+                    Some(true),
+                    "{label}: {cfg}"
+                );
+            }
+        }
     }
 
     #[test]

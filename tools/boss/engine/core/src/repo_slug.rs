@@ -92,6 +92,40 @@ pub async fn resolve_repo_slugs(cube_client: &Arc<dyn CubeClient>, fields: &mut 
     }
 }
 
+/// Match a repository selector (`<repo_id>`, `<owner>/<name>`, or git remote
+/// URL) against `cube repo list` summaries without invoking `cube repo ensure`.
+pub fn match_registered_repo<'a>(repos: &'a [CubeRepoSummary], selector: &str) -> Option<&'a CubeRepoSummary> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = repos.iter().find(|repo| repo.repo_id == trimmed) {
+        return Some(exact);
+    }
+    if git_utils::repo_slug::is_owner_name_slug(trimmed) {
+        return repos
+            .iter()
+            .find(|repo| git_utils::repo_slug::origin_path_matches_slug(&repo.origin, trimmed));
+    }
+    repos
+        .iter()
+        .find(|repo| git_utils::repo_slug::origin_urls_equivalent(&repo.origin, trimmed))
+}
+
+/// Resolve a coordinator research workspace repository selector (`<repo_id>`,
+/// `<owner>/<name>`, or git remote URL) to a registered Cube `repo_id`.
+pub async fn resolve_research_repo_id(cube_client: &Arc<dyn CubeClient>, repo: &str) -> anyhow::Result<String> {
+    let trimmed = repo.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "repository must not be empty");
+    if let Ok(repos) = cube_client.list_repos().await
+        && let Some(found) = match_registered_repo(&repos, trimmed)
+    {
+        return Ok(found.repo_id.clone());
+    }
+    let ensured = cube_client.ensure_repo(trimmed).await?;
+    Ok(ensured.repo_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,5 +328,27 @@ mod tests {
         assert_eq!(d.as_deref(), Some("git@github.com:spinyfin/mono.git"));
         // One registry fetch for the whole batch.
         assert_eq!(fake.list_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn match_registered_repo_resolves_repo_id_owner_name_and_origin_url() {
+        let repos = vec![
+            repo("bduff", "git@github.com:ls/bduff.git"),
+            repo("mono", "git@github.com:spinyfin/mono.git"),
+        ];
+        assert_eq!(
+            match_registered_repo(&repos, "mono").map(|r| r.repo_id.as_str()),
+            Some("mono")
+        );
+        assert_eq!(
+            match_registered_repo(&repos, "spinyfin/mono").map(|r| r.repo_id.as_str()),
+            Some("mono")
+        );
+        assert_eq!(
+            match_registered_repo(&repos, "https://github.com/spinyfin/mono.git").map(|r| r.repo_id.as_str()),
+            Some("mono")
+        );
+        assert!(match_registered_repo(&repos, "spinyfin/other").is_none());
+        assert!(match_registered_repo(&repos, "   ").is_none());
     }
 }

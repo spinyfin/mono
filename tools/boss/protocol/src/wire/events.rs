@@ -1644,6 +1644,9 @@ pub enum FrontendEvent {
         run_id: String,
         released: usize,
     },
+    /// Response to [`FrontendRequest::ResearchWorkspace`].
+    #[worker(passthrough)]
+    ResearchWorkspaceResult { outcome: crate::ResearchWorkspaceOutcome },
     /// Response to [`FrontendRequest::SetReviewDrivers`] and
     /// [`FrontendRequest::GetReviewDrivers`], and published on
     /// `TOPIC_REVIEW_DRIVERS` to subscribed sessions after a successful set.

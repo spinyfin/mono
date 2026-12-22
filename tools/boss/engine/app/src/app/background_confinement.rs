@@ -154,6 +154,7 @@ impl ServerState {
                             | R::RecreateCoordinator { .. }
                             | R::CoordinatorChat { .. }
                             | R::CoordinatorThreads { .. }
+                            | R::ResearchWorkspace { .. }
                             | R::SetCoordinatorHandoff { .. }
                             | R::AnswerOperatorQuestion { .. }
                             | R::RequestExecution {
