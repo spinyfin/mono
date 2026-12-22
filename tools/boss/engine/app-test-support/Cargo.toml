@@ -16,6 +16,6 @@ boss-protocol = { path = "../../protocol" }
 boss-rpc-handler-context = { path = "../rpc-handler-context", features = ["test-support"] }
 boss-rpc-session-queue = { path = "../rpc-session-queue", features = ["test-support"] }
 boss-rpc-work-catalog = { path = "../rpc-work-catalog", features = ["test-support"] }
-boss-work-db = { path = "../work-db", features = ["test-support"] }
+boss-work-db = { path = "../work-db" }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

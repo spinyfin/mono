@@ -34,7 +34,7 @@ pub(super) struct TmuxState {
     /// into the tmux reap can be exercised end-to-end against a stubbed
     /// `Tmux` (mirroring `reap_tmux_worker_with`'s injected-runner tests)
     /// without a real tmux binary on the test host.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     pub(super) test_override: std::sync::Mutex<Option<boss_tmux::Tmux>>,
 }

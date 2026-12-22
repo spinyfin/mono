@@ -24,6 +24,13 @@ use boss_work_db::WorkDb;
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 
+pub mod proposal_fixtures;
+pub mod proposal_prelude;
+pub mod proposal_probes;
+pub mod proposal_server;
+pub(in crate::app) mod socket_peer;
+pub mod tmux_stub;
+
 use super::{BrokerExecutionPublisher, Credentials, ServerState};
 
 pub use super::{AppChannelHealth, AppChannelHealthSnapshot, Dispatch, SendToAppError, ServerStateOverrides};
@@ -52,7 +59,13 @@ pub struct TestServer {
     pub completion_handler: Arc<WorkerCompletionHandler>,
     pub live_worker_states: Arc<LiveWorkerStateRegistry>,
     pub app_channel_health: Arc<AppChannelHealth>,
-    inner: Arc<ServerState>,
+    pub worker_registry: boss_engine_runtime::worker_registry::WorkerRegistry,
+    pub feature_flags: Arc<boss_feature_flags::FeatureFlagsStore>,
+    pub settings: Arc<boss_engine_runtime::settings::SettingsStore>,
+    pub wait_registry: Arc<boss_engine_completion::wait_registry::WaitRegistry>,
+    pub staged_unobserved_commands: Arc<boss_engine_completion::codex_unobserved_command::UnobservedCommandTracker>,
+    pub hold_registry: Arc<boss_engine_completion::hold_registry::HoldRegistry>,
+    pub(in crate::app) inner: Arc<ServerState>,
 }
 
 /// Every app unit test owns fresh storage; no native backend is in this crate.
@@ -111,8 +124,8 @@ pub(in crate::app) fn build_server_state(
     (state, temp)
 }
 
-fn wrap(state: Arc<ServerState>, temp: tempfile::TempDir) -> (TestServer, tempfile::TempDir) {
-    let server = TestServer {
+fn wrap(state: Arc<ServerState>) -> TestServer {
+    TestServer {
         work_db: state.work_db.clone(),
         event_bus: state.event_bus.clone(),
         topic_broker: state.topic_broker.clone(),
@@ -123,19 +136,73 @@ fn wrap(state: Arc<ServerState>, temp: tempfile::TempDir) -> (TestServer, tempfi
         completion_handler: state.completion_handler.clone(),
         live_worker_states: state.live_worker_states.clone(),
         app_channel_health: state.app_channel_health.clone(),
+        worker_registry: state.worker_registry.clone(),
+        feature_flags: state.feature_flags.clone(),
+        settings: state.settings.clone(),
+        wait_registry: state.wait_registry.clone(),
+        hold_registry: state.hold_registry.clone(),
+        staged_unobserved_commands: state.background.staged_unobserved_commands.clone(),
         inner: state,
-    };
-    (server, temp)
+    }
 }
 
 impl TestServer {
+    pub async fn refresh_decisions(&self, force: bool) {
+        use super::decision_notifications::DecisionNotifications;
+        self.topic_broker.refresh_decisions(&self.work_db, force).await;
+    }
+
+    pub fn with_credentials(overrides: ServerStateOverrides, credentials: Credentials) -> (Self, tempfile::TempDir) {
+        let (state, temp) = build_server_state(overrides, credentials);
+        (wrap(state), temp)
+    }
+
+    pub fn new_arc_with_app_pid_and_merge_probe(
+        cfg: Arc<RuntimeConfig>,
+        app_pid: Option<libc::pid_t>,
+        control_token: Option<Arc<String>>,
+        overrides: ServerStateOverrides,
+    ) -> Result<Arc<Self>> {
+        Self::new_arc_with_credentials(cfg, app_pid, control_token, overrides, test_credentials())
+    }
+
+    pub fn new_arc_with_credentials(
+        cfg: Arc<RuntimeConfig>,
+        app_pid: Option<libc::pid_t>,
+        control_token: Option<Arc<String>>,
+        overrides: ServerStateOverrides,
+        credentials: Credentials,
+    ) -> Result<Arc<Self>> {
+        let state = ServerState::new_arc_with_credentials(cfg, app_pid, control_token, overrides, credentials)?;
+        Ok(Arc::new(wrap(state)))
+    }
+
+    pub fn set_boss_pid(&self, pid: libc::pid_t) {
+        self.inner.set_boss_pid(pid);
+    }
+    pub fn set_bg_coordinator_pid(&self, pid: Option<libc::pid_t>) {
+        self.inner.set_bg_coordinator_pid(pid);
+    }
+    pub fn bind_gatekeeper_event(&self, binding: Option<boss_work_db::gatekeeper_guard::GatekeeperBinding>) {
+        self.inner.bind_gatekeeper_event(binding);
+    }
+    pub fn classify_peer(&self, pid: Option<libc::pid_t>) -> super::PeerClass {
+        self.inner.classify_peer(pid)
+    }
+    pub fn live_worker_states_snapshot(&self) -> Vec<boss_protocol::LiveWorkerState> {
+        self.inner.live_worker_states_snapshot()
+    }
+    pub fn set_app_pid(&self, pid: libc::pid_t) {
+        *self.inner.app_pid.lock().unwrap() = Some(pid);
+    }
+
     pub fn new() -> (Self, tempfile::TempDir) {
         Self::with_overrides(ServerStateOverrides::default())
     }
 
     pub fn with_overrides(overrides: ServerStateOverrides) -> (Self, tempfile::TempDir) {
         let (state, temp) = build_server_state(overrides, test_credentials());
-        wrap(state, temp)
+        (wrap(state), temp)
     }
 
     pub fn with_fakes() -> (Self, tempfile::TempDir) {
@@ -357,4 +424,38 @@ pub mod read_admission {
 
 pub mod work_items {
     pub use super::{handle_delete_work_item, handle_get_work_runtime_patch, handle_set_task_doc_pointer};
+}
+
+/// Exercise the production router with the same dispatch identity as socket ingress.
+pub async fn handle_request(ctx: Dispatch, request: FrontendRequest) {
+    dispatch_request(ctx, request, false).await;
+}
+
+pub use super::{PeerClass, ServeDependencies, ServeOverrides, serve_with_overrides};
+
+pub mod worker_events {
+    use super::*;
+    use boss_engine_runtime::events_socket::IncomingHookEvent;
+    /// Return the real fan-out future without an async adapter so stack-size
+    /// regressions measure the production future itself.
+    pub fn dispatch_worker_event_fanout<'a>(
+        server: &'a Arc<TestServer>,
+        event: &'a IncomingHookEvent,
+    ) -> impl std::future::Future<Output = ()> + 'a {
+        super::super::worker_events::dispatch_worker_event_fanout(&server.inner, event)
+    }
+    pub fn dispatch_codex_unobserved_command_on_notification(server: &Arc<TestServer>, event: &IncomingHookEvent) {
+        super::super::worker_events::dispatch_codex_unobserved_command_on_notification(&server.inner, event);
+    }
+}
+
+pub mod background_confinement {
+    pub use super::socket_peer::forbidden;
+    use super::*;
+    pub async fn child_requests(server: Arc<TestServer>, requests: &[serde_json::Value]) -> Vec<serde_json::Value> {
+        socket_peer::child_requests(server.inner.clone(), requests).await
+    }
+    pub fn snapshot(server: &TestServer) -> Vec<String> {
+        socket_peer::snapshot(&server.inner)
+    }
 }

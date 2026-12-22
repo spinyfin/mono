@@ -1600,7 +1600,7 @@ impl ServerState {
     /// `[task-update]` notice and a notice queued meanwhile cancel out:
     /// both records are [`ProbeDeliveryState::Dropped`] and the queue is
     /// left without them.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn requeue_probe_front(&self, run_id: String, probe: PendingProbe) -> ProbeRequeueOutcome {
         if !self.run_can_take_queued_probes(&run_id) {
             tracing::warn!(
@@ -1696,7 +1696,7 @@ impl ServerState {
     /// atomically. A bare pop would reintroduce the window this rule exists to
     /// close, so it stays out of the shipped build rather than sitting there
     /// as the obvious-looking wrong choice.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn pop_pending_probe(&self, run_id: &str) -> Option<PendingProbe> {
         let mut guard = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
         let queue = guard.get_mut(run_id)?;

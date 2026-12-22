@@ -91,7 +91,7 @@ APP_DEPS = [
 
 _APP_PRODUCTION_SWAPS = APP_TEST_SWAPS + ["//tools/boss/engine/core:runtime"]
 
-APP_FIXTURE_LIB_DEPS = [d for d in APP_DEPS if d not in _APP_PRODUCTION_SWAPS] + APP_TEST_DEPS
+APP_FIXTURE_LIB_DEPS = [d for d in APP_DEPS if d not in _APP_PRODUCTION_SWAPS] + APP_TEST_DEPS + ["//tools/boss/worker-processes"]
 
 rust_library(
     name = "app",
@@ -159,6 +159,91 @@ rust_test(
     shard_count = 8,
     visibility = ["//visibility:private"],
     deps = _FRONTEND_SESSION_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+_PROPOSAL_COMMON_DEPS = [
+    "//tools/boss/engine/app-test-support",
+    "//tools/boss/engine/core:runtime_test_support",
+    "//tools/boss/engine/driver",
+    "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/utils",
+    "//tools/boss/engine/work-db:work_db_test_support",
+    "//tools/boss/protocol",
+]
+
+_PROPOSAL_LIFECYCLE_DEPS = _PROPOSAL_COMMON_DEPS + [
+    "//tools/boss/engine/completion:completion_test_support",
+    "//tools/boss/engine/execution-runner:runner_test_support",
+    "//tools/boss/engine/merge-poller:merge_poller_test_support",
+    "//tools/boss/engine/observation-contracts:observation_contracts_test_support",
+    "//tools/boss/engine/proposal-validation",
+    "//tools/boss/engine/review-guide",
+    "//tools/boss/engine/storage-values",
+    "//tools/boss/tmux",
+]
+
+_PROPOSAL_QUESTIONS_DEPS = _PROPOSAL_COMMON_DEPS + [
+    "//tools/boss/engine/dispatch:dispatch_test_support",
+    "//tools/boss/engine/event-bus",
+    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/pr-diff",
+    "//tools/boss/engine/recovery",
+    "//tools/boss/github",
+]
+
+rust_test(
+    name = "proposal_lifecycle_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["tests/proposal_lifecycle/**/*.rs"]),
+    aliases = app_fixture_aliases(_PROPOSAL_LIFECYCLE_DEPS),
+    crate_root = "tests/proposal_lifecycle/main.rs",
+    data = [
+        "//tools/boss/cli:boss",
+        "@jj_test_tools//:jj",
+    ],
+    edition = "2024",
+    env = {
+        "HOME": "/tmp",
+        "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
+        "BOSS_PROTOCOL_TEST_BINARY": "$(rootpath //tools/boss/cli:boss)",
+        "BOSS_EVENT_BIN": "/opt/boss/bin/boss-event",
+    },
+    experimental_enable_sharding = True,
+    shard_count = 8,
+    visibility = ["//visibility:private"],
+    deps = _PROPOSAL_LIFECYCLE_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "proposal_questions_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["tests/proposal_questions/**/*.rs"]),
+    aliases = app_fixture_aliases(_PROPOSAL_QUESTIONS_DEPS),
+    crate_root = "tests/proposal_questions/main.rs",
+    data = [
+        ":socket_peer",
+        "@jj_test_tools//:jj",
+    ],
+    edition = "2024",
+    env = {
+        "HOME": "/tmp",
+        "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
+        "SOCKET_PEER_TEST_BINARY": "$(rootpath :socket_peer)",
+    },
+    experimental_enable_sharding = True,
+    shard_count = 8,
+    visibility = ["//visibility:private"],
+    deps = _PROPOSAL_QUESTIONS_DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,
