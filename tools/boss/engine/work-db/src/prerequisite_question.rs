@@ -452,6 +452,7 @@ fn park_behind(
             retired_question_ids,
             chain_labels,
             timestamp: &timestamp,
+            actor,
         })
     );
     super::description_guard::validate_description_update(&task.description, &description, false)?;
@@ -917,6 +918,7 @@ struct PrerequisiteNote<'a> {
     retired_question_ids: &'a [String],
     chain_labels: &'a [String],
     timestamp: &'a str,
+    actor: &'a str,
 }
 
 fn prerequisite_note_with_chain(input: PrerequisiteNote<'_>) -> String {
@@ -931,6 +933,7 @@ fn prerequisite_note_with_chain(input: PrerequisiteNote<'_>) -> String {
         retired_question_ids,
         chain_labels,
         timestamp,
+        actor,
     } = input;
     if matches!(
         question.answer_type,
@@ -985,14 +988,33 @@ fn prerequisite_note_with_chain(input: PrerequisiteNote<'_>) -> String {
         )
     };
     match origin {
-        SplitOrigin::OwnerApproved => format!(
-            "\n\n---\n\n## Prerequisite approved by the repo owner ({timestamp})\n\n\
+        SplitOrigin::OwnerApproved => {
+            let author = crate::answer_blocks::AnswerAuthor::from_actor(actor);
+            if author.is_human() {
+                format!(
+                    "\n\n---\n\n## Prerequisite approved by the repo owner ({timestamp})\n\n\
 - **Prerequisite task:** {label}\n\
 - **Why this task cannot proceed without it:** {}\n\
 - **Asked by run:** `{}`\n\n\
 The repo owner approved this. {outcome} {wait}\n",
-            question.explanation, question.execution_id
-        ),
+                    question.explanation, question.execution_id
+                )
+            } else {
+                format!(
+                    "\n\n---\n\n## Prerequisite approved by {} ({timestamp})\n\n\
+- **Prerequisite task:** {label}\n\
+- **Answered by:** {} (`{actor}`)\n\
+- **Why this task cannot proceed without it:** {}\n\
+- **Asked by run:** `{}`\n\n\
+{} approved this (not the repo owner). Do not cite repo owner approval in the PR body for this decision. {outcome} {wait}\n",
+                    author.display_actor(),
+                    author.display_actor(),
+                    question.explanation,
+                    question.execution_id,
+                    author.display_actor_capitalized(),
+                )
+            }
+        }
         SplitOrigin::OverLimitAuto => format!(
             "\n\n---\n\n## Over-limit change split automatically ({timestamp})\n\n\
 - **Prerequisite task:** {label}\n\
@@ -1940,6 +1962,7 @@ mod tests {
                     retired_question_ids,
                     chain_labels: &[],
                     timestamp: "2026-10-23T00:00:00Z",
+                    actor: boss_protocol::LAST_STATUS_ACTOR_HUMAN,
                 })
             };
             let note = render(SplitOrigin::OwnerApproved, true, &[]);
@@ -1981,6 +2004,7 @@ mod tests {
                 retired_question_ids: &retired[..1],
                 chain_labels: &chain,
                 timestamp: "2026-10-23T00:00:00Z",
+                actor: boss_protocol::LAST_STATUS_ACTOR_HUMAN,
             });
             crate::prose_vocabulary::assert_no_forbidden_prose("over-limit multi-piece chain note", &auto_chain);
             assert!(auto_chain.contains("- **Ordered prerequisite chain:** Add storage columns (`task_alpha`) → Expose protocol fields (`task_beta`)"));

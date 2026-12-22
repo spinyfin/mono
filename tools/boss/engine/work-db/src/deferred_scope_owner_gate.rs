@@ -1326,7 +1326,8 @@ pub(crate) fn answer_in_tx(
                  WHERE question_id = ?1",
                 params![input.decision.question_id, input.choice, now],
             )?;
-            let mut block = crate::proposals::choice_block(input.question, input.choice, &timestamp);
+            let mut block =
+                crate::proposals::choice_block(input.question, input.choice, &timestamp, input.attribution.actor);
             block.push_str(
                 "\nOwner instructed the worker to complete the remaining deferred scope in this PR under the same checks and limits.\n",
             );
@@ -1428,7 +1429,8 @@ pub(crate) fn answer_in_tx(
                  WHERE question_id = ?1",
                 params![input.decision.question_id, input.choice, first_followup_id, now],
             )?;
-            let block = crate::proposals::choice_block(input.question, input.choice, &timestamp);
+            let block =
+                crate::proposals::choice_block(input.question, input.choice, &timestamp, input.attribution.actor);
             unblock_origin_after_shipping_choice(
                 pending,
                 tx,
@@ -1451,7 +1453,8 @@ pub(crate) fn answer_in_tx(
                  WHERE question_id = ?1",
                 params![input.decision.question_id, input.choice, now],
             )?;
-            let mut block = crate::proposals::choice_block(input.question, input.choice, &timestamp);
+            let mut block =
+                crate::proposals::choice_block(input.question, input.choice, &timestamp, input.attribution.actor);
             block.push_str("\nReduced scope permanently accepted by the repo owner; no follow-up filed.\n");
             unblock_origin_after_shipping_choice(
                 pending,

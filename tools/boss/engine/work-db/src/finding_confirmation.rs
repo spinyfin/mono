@@ -1522,12 +1522,25 @@ pub(crate) fn apply_per_item_answer_in_tx(
         }
     }
 
+    let author = crate::answer_blocks::AnswerAuthor::from_actor(attribution.actor);
+    let answered_by_line = if author.is_human() {
+        String::new()
+    } else {
+        format!(
+            "- **Answered by:** {} (`{}`)\n",
+            author.display_actor(),
+            attribution.actor
+        )
+    };
     let mut block = format!(
-        "\n\n---\n\n## Recorded answer ({timestamp})\n\n\
+        "\n\n---\n\n## {} ({timestamp})\n\n\
          - **Question:** {}\n\
+         {answered_by_line}\
          - **Asked by run:** `{}`\n\n\
          ### Per-finding decisions\n\n",
-        question.text, question.execution_id
+        author.recorded_heading(),
+        question.text,
+        question.execution_id
     );
     for item in items {
         let choice = selected.get(&item.id).map(String::as_str).unwrap_or("");
@@ -1579,11 +1592,18 @@ pub(crate) fn apply_per_item_answer_in_tx(
             ));
         }
         block.push_str("\nAccepted rejections are confirmed as wrongly raised; do not fix them.\n");
-    } else {
+    } else if author.is_human() {
         block.push_str(
             "\nAll listed scope dispositions were accepted by the repo owner and recorded as deferred scope \
              with their evidence. Do not modify code for them or re-ask about them.\n",
         );
+    } else {
+        block.push_str(&format!(
+            "\nAll listed scope dispositions were accepted by {} (not the repo owner) and recorded as deferred scope \
+             with their evidence. Do not modify code for them or re-ask about them, and do not cite repo owner \
+             approval in the PR body.\n",
+            author.display_actor()
+        ));
     }
 
     if rejected.is_empty() && proposal_id == RECOVERED_REVIEW_PROPOSAL {

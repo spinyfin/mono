@@ -1068,6 +1068,10 @@ pub(super) fn apply_item_answer_in_tx(
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::CreatePrerequisiteTask { .. })
             if question.question.answer_type.no_coherent_split().is_some() =>
         {
+            anyhow::ensure!(
+                ctx.actor == LAST_STATUS_ACTOR_HUMAN,
+                "File-count exceptions require the repo owner."
+            );
             let spec = question.question.answer_type.no_coherent_split().expect("guarded");
             let block = file_count_bypass_authorization_block(&question.question, spec, &timestamp);
             let restart = restart_after_answer_from(
@@ -1131,10 +1135,14 @@ pub(super) fn apply_item_answer_in_tx(
             effect.prerequisite_work_item_id = Some(linked.id);
         }
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo) if forwarded_followup_card => {
+            anyhow::ensure!(
+                ctx.actor == LAST_STATUS_ACTOR_HUMAN,
+                "Accepting a forwarded follow-up proposal requires the repo owner."
+            );
             // Forwarded follow-up proposal accepted by human: keep it parked in
             // the backlog (`autostart = 0`, `status = 'todo'`) so the human
             // controls when it starts, and mark the originating proposal applied.
-            let block = authorization_block(&question.question, &timestamp);
+            let block = authorization_block(&question.question, &timestamp, ctx.actor);
             let description = format!("{}{block}", task.description);
             crate::description_guard::validate_description_update(&task.description, &description, false)?;
             let basis = attribution.basis("operator_question_followup_card_accept");
@@ -1162,6 +1170,10 @@ pub(super) fn apply_item_answer_in_tx(
             effect.touched_work_item_ids.push(task.id.clone());
         }
         (OperatorAnswer::YesNo { value: false }, OperatorAnswerType::YesNo) if forwarded_followup_card => {
+            anyhow::ensure!(
+                ctx.actor == LAST_STATUS_ACTOR_HUMAN,
+                "Declining a forwarded follow-up proposal requires the repo owner."
+            );
             if !proposal_id.is_empty() {
                 crate::proposals::mark_followup_proposal_decided_in_tx(
                     tx,
@@ -1204,7 +1216,7 @@ pub(super) fn apply_item_answer_in_tx(
                 "Closing an item requires the owner."
             );
             crate::question_completion::validate_target(tx, task)?;
-            let block = authorization_block(&question.question, &timestamp);
+            let block = authorization_block(&question.question, &timestamp, ctx.actor);
             let description = format!("{}{block}", task.description);
             crate::description_guard::validate_description_update(&task.description, &description, false)?;
             let basis = attribution.basis("operator_question_complete_on_yes");
@@ -1229,7 +1241,7 @@ pub(super) fn apply_item_answer_in_tx(
                 "Approving a CI check re-run requires the repo owner."
             );
             let spec = question.ci_rerun_on_yes.as_ref().expect("guarded");
-            let block = authorization_block(&question.question, &timestamp);
+            let block = authorization_block(&question.question, &timestamp, ctx.actor);
             let description = format!("{}{block}", task.description);
             crate::description_guard::validate_description_update(&task.description, &description, false)?;
             let mut exec_id = question.question.execution_id.clone();
@@ -1271,7 +1283,7 @@ pub(super) fn apply_item_answer_in_tx(
             }
         }
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo | OperatorAnswerType::YesNoWait { .. }) => {
-            let block = authorization_block(&question.question, &timestamp);
+            let block = authorization_block(&question.question, &timestamp, ctx.actor);
             let restart = restart_after_answer_from(
                 pending,
                 tx,
@@ -1377,7 +1389,7 @@ pub(super) fn apply_item_answer_in_tx(
             if ctx.is_canonical {
                 crate::finding_confirmation::record_answer(tx, &question.question.id, value, ctx.now)?;
             }
-            let block = choice_block(&question.question, value, &timestamp);
+            let block = choice_block(&question.question, value, &timestamp, ctx.actor);
             crate::task_status_audit::execute(
                 tx,
                 "finding_confirmation",
@@ -1396,7 +1408,7 @@ pub(super) fn apply_item_answer_in_tx(
             if ctx.is_canonical {
                 crate::finding_confirmation::record_answer(tx, &question.question.id, value, ctx.now)?;
             }
-            let mut block = choice_block(&question.question, value, &timestamp);
+            let mut block = choice_block(&question.question, value, &timestamp, ctx.actor);
             if ctx.is_canonical && crate::finding_confirmation::is_scope_confirmation_view(&question.question) {
                 let archived = crate::finding_confirmation::apply_scope_decision_answer_in_tx(
                     db,
@@ -1460,6 +1472,10 @@ pub(super) fn apply_item_answer_in_tx(
                 ..
             },
         ) if question.question.answer_type.no_authorizes_file_count_bypass() => {
+            anyhow::ensure!(
+                ctx.actor == LAST_STATUS_ACTOR_HUMAN,
+                "File-count exceptions require the repo owner."
+            );
             let block = file_count_bypass_authorization_block(&question.question, spec, &timestamp);
             let restart = restart_after_answer_from(
                 pending,
@@ -1511,7 +1527,7 @@ pub(super) fn apply_item_answer_in_tx(
             effect.prerequisite_work_item_id = Some(linked.id);
         }
         (OperatorAnswer::YesNo { value: false }, _) => {
-            let block = declined_block(&question.question, &timestamp);
+            let block = declined_block(&question.question, &timestamp, ctx.actor);
             let restart = restart_after_answer_from(
                 pending,
                 tx,

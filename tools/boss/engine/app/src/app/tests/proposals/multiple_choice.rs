@@ -591,7 +591,36 @@ async fn structured_dispositions_chosen_by_a_non_owner_resume_the_worker_instead
         let task = question_task(&state, &task_id);
         assert_eq!(task.status, boss_protocol::TaskStatus::Todo, "{actor} {choice}");
         assert!(task.parked_at.is_none(), "{actor} {choice} must not park");
-        assert!(task.description.contains(&format!("Operator chose:** {choice}")));
+        if actor == "worker" {
+            assert!(
+                task.description.contains("## Recorded answer ("),
+                "{}",
+                task.description
+            );
+            assert!(
+                task.description.contains("- **Answered by:** the engine (`engine`)"),
+                "{}",
+                task.description
+            );
+        } else {
+            assert!(
+                task.description.contains("## Interactive coordinator answer ("),
+                "{}",
+                task.description
+            );
+            assert!(
+                task.description
+                    .contains("- **Answered by:** the interactive coordinator (`boss`)"),
+                "{}",
+                task.description
+            );
+        }
+        assert!(
+            task.description.contains(&format!("- **Choice:** {choice}")),
+            "{}",
+            task.description
+        );
+        assert!(!task.description.contains("Operator chose"), "{}", task.description);
     }
 }
 
