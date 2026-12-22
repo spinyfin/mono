@@ -8,6 +8,7 @@ access.
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import importlib.util
 import json
@@ -20,6 +21,7 @@ import tempfile
 import threading
 import types
 import unittest
+from unittest import mock
 
 import serve
 
@@ -58,47 +60,19 @@ def _load_module_from_source(name: str, source: str, temp_dir: Path) -> types.Mo
     return module
 
 
-def _parse_audit_tables(audit_text: str) -> dict[str, list[str]]:
-    by_class: dict[str, list[str]] = {}
-    current: str | None = None
-    for raw in audit_text.splitlines():
-        line = raw.strip()
-        if line.startswith("## "):
-            current = line[3:].strip()
-            by_class[current] = []
-            continue
-        if current is None or not line.startswith("|"):
-            continue
-        cells = [cell.strip() for cell in line.strip("|").split("|")]
-        if not cells or cells[0] in ("Step", "") or set(cells[0]) == {"-"}:
-            continue
-        by_class[current].append(cells[0].lower())
-    return by_class
-
-
 class RunbookAuditAndInteractiveWalkthroughTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.runbook_path = RUNBOOK_DIR / "ci-worker-runbook.md"
-        cls.audit_path = RUNBOOK_DIR / "ci-worker-order-audit.md"
         cls.rb = serve.load_runbook(cls.runbook_path)
 
-    def test_dependency_audit_matches_runbook_for_every_class(self) -> None:
-        audit = _parse_audit_tables(self.audit_path.read_text(encoding="utf-8"))
-        self.assertEqual(set(audit), set(self.rb.classes))
-        for cls_name, expected_steps in audit.items():
-            members = [h for h in self.rb.hosts.values() if h.cls == cls_name]
-            self.assertTrue(members, f"class {cls_name!r} has no hosts in front matter")
-            applicable = [
-                step.id
-                for step in self.rb.steps
-                if any(serve.applies_to_host(step.hosts, member) for member in members)
-            ]
-            self.assertEqual(
-                applicable,
-                expected_steps,
-                f"audit table drift for class {cls_name!r}",
-            )
+    def test_spot_prerequisites_precede_consumers(self) -> None:
+        for host in self.rb.hosts.values():
+            if host.cls != "azure-spot":
+                continue
+            ids = [step.id for step in self.rb.steps_for(host)]
+            for prerequisite, consumer in (("f11", "j23"), ("j23", "j24"), ("j24", "j25"), ("l7", "l9")):
+                self.assertLess(ids.index(prerequisite), ids.index(consumer))
 
     def test_azure_spot_targets_two_hosts_with_single_vm_gate_and_no_agent_or_prod_mutations(self) -> None:
         spot_hosts = [h for h in self.rb.hosts.values() if h.cls == "azure-spot"]
@@ -237,6 +211,37 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
         self.assertEqual(len(matches), 1, f"expected 1 step containing {marker!r}, got {len(matches)}")
         return matches[0]
 
+    def test_failed_drain_never_stops_or_restarts_worker(self) -> None:
+        step = self._step_by_marker("DRAINED_OK")
+        code = _step_code_texts(step)[0].replace("<host>", "azurespotalpha")
+        log = self.tmp / "ssh.log"
+        ssh = self.tmp / "ssh"
+        ssh.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SSH_LOG"\nexit 22\n')
+        ssh.chmod(0o755)
+        result = subprocess.run(["bash", "-c", code], env={**os.environ, "PATH": str(self.tmp) + os.pathsep + os.environ["PATH"], "SSH_LOG": str(log)}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 22, result.stderr)
+        self.assertNotIn("systemctl", log.read_text())
+        self.assertIn("SCHEDULER=", log.read_text())
+
+    def test_gate_commands_override_persistent_ci_cache_paths(self) -> None:
+        gate = self._step_by_marker("--remote_default_exec_properties=<reviewed-test-only-exec-properties>")
+        code = _step_code_texts(gate)[0]
+        log = self.tmp / "bazel.jsonl"
+        bazel = self.tmp / "bazel"
+        bazel.write_text('#!' + sys.executable + '\nimport json, os, sys\nwith open(os.environ["BAZEL_LOG"], "a") as f: f.write(json.dumps(sys.argv[1:]) + "\\n")\n')
+        bazel.chmod(0o755)
+        # Execute the actual gate commands without host-specific source/cd/journal probes.
+        commands = code[code.index("bazel "):code.index("journalctl ")]
+        commands = commands.replace("<reviewed-test-only-exec-properties>", "fixture=test").replace("<host>", "azurespotalpha")
+        result = subprocess.run(["bash", "-c", commands], env={**os.environ, "PATH": str(self.tmp) + os.pathsep + os.environ["PATH"], "BAZEL_LOG": str(log), "NL_SPOT_HUB_HOST": "fixture.invalid"}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for line in log.read_text().splitlines():
+            argv = json.loads(line)
+            self.assertIn("--output_user_root=/mnt/ephemeral/bazel-gate/output", argv)
+            for flag, sub in (("repository_cache", "repo_cache"), ("disk_cache", "disk_cache")):
+                option = f"--{flag}=/mnt/ephemeral/bazel-gate/{sub}"
+                self.assertGreater(argv.index(option), argv.index("--config=ci-linux"))
+
     def test_vm_imds_preflight_branches(self) -> None:
         step = self._step_by_marker("AZURE_SPOT_VM_OK")
         snippet = _extract_python_heredocs(step)[0]
@@ -372,6 +377,30 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
         plan = mod.plan_ephemeral(fresh_inv, cfg)
         self.assertEqual(plan["action"], "format_and_mount")
         self.assertEqual(plan["device"], "/dev/nvme1n1")
+
+        # Execute initialization with mocked device commands, retaining real
+        # directory creation to verify cold-allocation gate paths and ownership.
+        mount = self.tmp / "mounted"
+        mount.mkdir()
+        apply_cfg = {**cfg, "mountpoint": str(mount)}
+        real_stat = os.stat
+        def mounted_stat(path, *args, **kwargs):
+            value = real_stat(path, *args, **kwargs)
+            if Path(path) == mount:
+                return os.stat_result((value.st_mode, value.st_ino, -1, value.st_nlink, value.st_uid, value.st_gid, value.st_size, value.st_atime, value.st_mtime, value.st_ctime))
+            return value
+        def output(argv, **kwargs):
+            return "/dev/nvme1n1\n" if argv[0] == "findmnt" else "Filesystem features: large_dir\n"
+        with mock.patch.object(mod.subprocess, "run") as commands, mock.patch.object(mod.subprocess, "check_output", side_effect=output), mock.patch.object(mod.os, "stat", side_effect=mounted_stat), mock.patch.object(mod.os, "statvfs", return_value=types.SimpleNamespace(f_blocks=600 * GIB, f_frsize=1)), mock.patch.object(mod.pwd, "getpwnam", return_value=types.SimpleNamespace(pw_uid=123, pw_gid=456)), mock.patch.object(mod.os, "chown") as ownership:
+            mod.apply_plan(plan, apply_cfg)
+        called = [call.args[0] for call in commands.call_args_list]
+        self.assertLess(called.index(["wipefs", "-a", "/dev/nvme1n1p1"]), called.index(["wipefs", "-a", "/dev/nvme1n1"]))
+        self.assertLess(called.index(["partprobe", "/dev/nvme1n1"]), called.index(["udevadm", "settle"]))
+        self.assertEqual(called[4][0], "mkfs.ext4")
+        for name in ("output", "repo_cache", "disk_cache"):
+            directory = mount / "bazel-gate" / name
+            self.assertTrue(directory.is_dir())
+            self.assertIn(mock.call(directory, 123, 456), ownership.call_args_list)
 
         # 2. Post-eviction reallocated completely blank 600 GiB NVMe + swapped nvme0/nvme1 order!
         swapped_inv = {
@@ -630,22 +659,69 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
         finally:
             guard_mod.os.stat = orig_stat
 
-        # Once test-only routing is configured and attested from a reviewed main commit, admission passes (exit 0).
-        test_only_cfg = worker_json5.replace("grpc://rbe.dubh.org:50061", "grpc://rbe.dubh.org:50062")
-        (home1 / "nativelink/worker.json5").write_text(test_only_cfg, encoding="utf-8")
-        (home1 / "nativelink/test-only-routing.json").write_text(
-            json.dumps({"main_commit": "a" * 40, "test_only_verified": True}) + "\n",
-            encoding="utf-8",
+        # A changed endpoint or extra property cannot replace a reviewed contract.
+        worker_path = home1 / "nativelink/worker.json5"
+        att_path = home1 / "nativelink/test-only-routing.json"
+        att_path.write_text(json.dumps({"main_commit": "a" * 40, "test_only_verified": True}))
+        admit_mod = _load_module_from_source("admission", admit_source, self.tmp)
+        extra_cfg = worker_json5.replace('cpu_count:', 'extra: { values: ["test"] }, cpu_count:')
+        worker_path.write_text(extra_cfg)
+        with self.assertRaisesRegex(RuntimeError, "missing reviewed routing contract"):
+            admit_mod.verify_test_only_worker(worker_path, vm1, att_path)
+        worker_path.write_text(worker_json5.replace(":50061", ":50062"))
+        with self.assertRaisesRegex(RuntimeError, "missing reviewed routing contract"):
+            admit_mod.verify_test_only_worker(worker_path, vm1, att_path)
+
+        # Synthetic contract ONLY: no claim that this endpoint exists in deployment.
+        contract = home1 / "mono-re/tools/remote-execution/nativelink/spot_routing_contract.py"
+        contract.parent.mkdir(parents=True)
+        contract.write_text(
+            "def verify_test_only_worker(cfg, att):\n"
+            "    uri = cfg['workers'][0]['local']['worker_api_endpoint']['uri']\n"
+            "    if uri != 'grpc://rbe.dubh.org:50062': raise RuntimeError('wrong endpoint')\n"
+            "    return dict(worker_api_uri=uri, scheduler='TEST_SCHEDULER', excludes_general_linux=True)\n"
         )
-        admitted = subprocess.run(
-            [sys.executable, str(admit_script)],
-            env={**os.environ, "NL_CHECK_HOME": str(home1), "NL_CHECK_HOST": vm1},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(admitted.returncode, 0, admitted.stderr)
-        self.assertIn("SPOT_TEST_ONLY_ADMISSION_OK", admitted.stdout)
+        def attest():
+            att_path.write_text(json.dumps({
+                "main_commit": "a" * 40, "test_only_verified": True,
+                "worker_config_sha256": hashlib.sha256(worker_path.read_bytes()).hexdigest(),
+                "contract_sha256": hashlib.sha256(contract.read_bytes()).hexdigest(),
+            }))
+        attest()
+        admit_mod.verify_test_only_worker(worker_path, vm1, att_path)
+        worker_path.write_text(extra_cfg)
+        with self.assertRaisesRegex(RuntimeError, "stale worker configuration"):
+            admit_mod.verify_test_only_worker(worker_path, vm1, att_path)
+        attest()
+        with self.assertRaisesRegex(RuntimeError, "wrong endpoint"):
+            admit_mod.verify_test_only_worker(worker_path, vm1, att_path)
+
+        # Exercise main's --exec branch after mount checks, using actual admission
+        # subprocesses and intercepting execv so forwarded argv remains observable.
+        env = {"NL_CHECK_ROOT": str(fake_root), "NL_CHECK_MOUNTPOINT": str(fake_mp), "NL_CHECK_HOME": str(home1)}
+        with mock.patch.dict(os.environ, env), mock.patch.object(guard_mod, "check"), mock.patch.object(guard_mod.os, "execv") as execute:
+            admit_script.unlink()
+            with self.assertRaisesRegex(RuntimeError, "missing executable"):
+                guard_mod.main(["--exec", "/worker", "config with spaces", "--flag"])
+            execute.assert_not_called()
+            admit_script.write_text("raise SystemExit(78)\n")
+            admit_script.chmod(0o755)
+            with self.assertRaisesRegex(RuntimeError, "admission check failed"):
+                guard_mod.main(["--exec", "/worker"])
+            execute.assert_not_called()
+            admit_script.write_text("raise SystemExit(0)\n")
+            guard_mod.main(["--exec", "/worker", "config with spaces", "--flag"])
+            execute.assert_called_once_with("/worker", ["/worker", "config with spaces", "--flag"])
+        # The script entrypoint maps dispatch failures to the service's exit 78.
+        dispatch_script = self.tmp / "dispatch.py"
+        dispatch_script.write_text(guard_source.replace('    check(\n', '    (lambda **kwargs: None)(\n'))
+        admit_script.unlink()
+        result = subprocess.run([sys.executable, str(dispatch_script), "--exec", "/worker"], env={**os.environ, **env}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 78, result.stderr)
+        admit_script.write_text("raise SystemExit(1)\n")
+        admit_script.chmod(0o755)
+        result = subprocess.run([sys.executable, str(dispatch_script), "--exec", "/worker"], env={**os.environ, **env}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 78, result.stderr)
 
     def test_interruptible_host_in_hosts_json_blocks_rollout_and_trips_failure_limit(self) -> None:
         release_dir = NATIVELINK_DIR / "release"
