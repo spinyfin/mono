@@ -4,6 +4,7 @@ use super::*;
 use crate::work::Task;
 use crate::worker_setup::{WorkerSetupInput, render_claude_md, worker_kind_for_execution};
 use boss_protocol::{ExecutionStatus, TaskStatus};
+use boss_work_db_test_support::WorkDbFixtures as _;
 
 #[tokio::test]
 async fn first_prompt_sizes_by_driver_and_kind() {
@@ -1117,7 +1118,7 @@ mod compose_worker_spawn_tests {
         )
         .unwrap();
         let revision = db
-            .create_revision(
+            .fixture_revision(
                 boss_protocol::CreateRevisionInput::builder()
                     .parent_task_id(&root.id)
                     .description("Fix the regression")
@@ -1181,7 +1182,7 @@ mod compose_worker_spawn_tests {
         insert_host_capability(&db, "local", "driver=claude", "auto");
         let product = create_test_product(&db);
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(product.id.clone())
                     .name("Run durable Astra-high guide jobs")
@@ -1201,7 +1202,7 @@ mod compose_worker_spawn_tests {
         )
         .unwrap();
         let revision = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(chore.id.clone())
                     .description("Restore the broker the first pass inlined away.")
@@ -1303,7 +1304,7 @@ mod compose_worker_spawn_tests {
         insert_host_capability(&db, "local", "driver=claude", "auto");
         let product = create_test_product(&db);
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(product.id.clone())
                     .name("Run durable Astra-high guide jobs")
@@ -1323,7 +1324,7 @@ mod compose_worker_spawn_tests {
         )
         .unwrap();
         let revision = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(chore.id.clone())
                     .description("Restore the broker the first pass inlined away.")

@@ -2,6 +2,7 @@ use super::pr_number_for_workspace_goto;
 use crate::work::test_support::{create_active_chore, create_product, open_db, seed_review_guide_series};
 use crate::work::{CreateCommentInput, WorkItemPatch};
 use boss_protocol::{CommentAnchor, ExecutionKind, ExecutionStatus, WorkExecution, WorkItem};
+use boss_work_db_test_support::WorkDbFixtures as _;
 
 #[test]
 fn answer_agent_on_open_guide_pr_positions_on_that_pr() {
@@ -151,7 +152,7 @@ fn revision_review_positions_on_chain_root_pr() {
     )
     .unwrap();
     let revision = db
-        .create_revision(
+        .fixture_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(&root)
                 .description("Fix review findings")

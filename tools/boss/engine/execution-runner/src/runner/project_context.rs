@@ -29,13 +29,14 @@ mod tests {
     use crate::runner::worker_spawn::{WorkerSpawnOpts, compose_worker_spawn};
     use crate::test_support::{create_product, create_ready_chore_execution, open_db};
     use boss_protocol::{CreateProjectInput, CreateTaskInput};
+    use boss_work_db_test_support::WorkDbFixtures as _;
 
     #[tokio::test]
     async fn launch_arm_reaches_worker_context_and_launch_record() {
         let (_dir, db) = open_db();
         let product = create_product(&db);
         let project = db
-            .create_project(
+            .fixture_project(
                 CreateProjectInput::builder()
                     .product_id(product.clone())
                     .name("Project context")
@@ -46,7 +47,7 @@ mod tests {
             )
             .unwrap();
         let task = db
-            .create_task(
+            .fixture_task(
                 CreateTaskInput::builder()
                     .product_id(product)
                     .project_id(&project.id)

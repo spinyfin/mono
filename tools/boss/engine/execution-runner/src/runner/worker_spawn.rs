@@ -2,6 +2,8 @@
 //! prompt + resolved effort/model config ([`ComposedWorkerSpawn`]), fetching
 //! PR review context and diffs for the `pr_review` path.
 
+#[cfg(test)]
+use boss_work_db_test_support::WorkDbFixtures as _;
 use std::path::Path;
 pub mod application;
 
@@ -2278,7 +2280,7 @@ mod review_guide_profile_tests {
         let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
         let product = crate::test_support::create_test_product(&db);
         let project = db
-            .create_project(
+            .fixture_project(
                 boss_protocol::CreateProjectInput::builder()
                     .product_id(product.id.clone())
                     .name("review-guides")
@@ -2295,7 +2297,7 @@ mod review_guide_profile_tests {
         })
         .unwrap();
         let task = db
-            .create_task(
+            .fixture_task(
                 boss_protocol::CreateTaskInput::builder()
                     .product_id(product.id.clone())
                     .project_id(project.id.clone())

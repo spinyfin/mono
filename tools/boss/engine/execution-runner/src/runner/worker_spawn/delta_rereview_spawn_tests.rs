@@ -14,6 +14,7 @@ use boss_protocol::{
     CreateChoreInput, CreateRevisionInput, ProposalKind, ReviewBatchMemberRole, ReviewBatchPhase, ReviewClassification,
     ReviewLanguageBucket, ReviewProfile, ReviewReportProposalPayload, ReviewVerdictProposalPayload, WorkItemPatch,
 };
+use boss_work_db_test_support::WorkDbFixtures as _;
 use tempfile::TempDir;
 
 fn open_memory_db() -> WorkDb {
@@ -41,7 +42,7 @@ async fn solo_delta_batch_renders_delta_brief_with_prior_findings_and_light_tier
     insert_host_capability(&db, "local", "driver=claude", "auto");
     let product = create_test_product(&db);
     let chore = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("Delta re-review target")
@@ -276,7 +277,7 @@ async fn standard_two_leaf_batch_still_renders_review_report_brief() {
     insert_host_capability(&db, "local", "driver=claude", "auto");
     let product = create_test_product(&db);
     let chore = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("Control batch target")
@@ -296,7 +297,7 @@ async fn standard_two_leaf_batch_still_renders_review_report_brief() {
     )
     .unwrap();
     let revision = db
-        .create_revision(
+        .fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(chore.id.clone())
                 .description("Address control review.")
@@ -386,7 +387,7 @@ fn seed_solo_round2_execution(db: &WorkDb, pr_number: i64) -> (WorkItem, WorkExe
     insert_host_capability(db, "local", "driver=claude", "auto");
     let product = create_test_product(db);
     let chore = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("Rebased delta target")
@@ -413,7 +414,7 @@ fn seed_solo_round2_execution(db: &WorkDb, pr_number: i64) -> (WorkItem, WorkExe
         )
         .unwrap();
     let revision = db
-        .create_revision(
+        .fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(chore.id.clone())
                 .description("Address round 1 findings.")

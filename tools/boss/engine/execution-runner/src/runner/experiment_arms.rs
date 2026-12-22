@@ -158,6 +158,7 @@ mod tests {
     };
     use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
     use crate::work::ExecutionLaunchRecord;
+    use boss_work_db_test_support::WorkDbFixtures as _;
     use tempfile::TempDir;
 
     const KEY: &str = CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT;
@@ -655,7 +656,7 @@ mod tests {
 
         let product = create_product(&db);
         let create_root = |name: &str, driver: &str, reasoning: ReasoningMode| {
-            db.create_chore(
+            db.fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(&product)
                     .name(name)
@@ -666,7 +667,7 @@ mod tests {
             .unwrap()
         };
         let create_revision = |parent: &str, name: &str, reasoning: ReasoningMode, created_via: Option<String>| {
-            db.create_revision(
+            db.fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(parent)
                     .description(name)

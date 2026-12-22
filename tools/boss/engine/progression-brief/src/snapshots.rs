@@ -14,6 +14,7 @@ use boss_work_db::{
     CiRemediationInsertInput, ConflictResolutionInsertInput, PrPollStateInput,
     REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS, ReviewVerdictInput, WorkDb, WorkerFailureBasis,
 };
+use boss_work_db_test_support::WorkDbFixtures as _;
 use boss_work_db_test_support::{
     create_ready_chore_execution, create_test_chore_manual, create_test_product_named, enable_autostart, open_db,
 };
@@ -1118,7 +1119,7 @@ fn brief_redispatch_allowance_tracks_ci_fix_revision_restart_and_reset() {
         .unwrap()
         .unwrap();
     let ci_fix =
-        f.db.create_revision(
+        f.db.fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(&parent)
                 .name("Fix failing CI")
