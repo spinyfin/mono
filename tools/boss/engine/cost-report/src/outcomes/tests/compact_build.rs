@@ -44,3 +44,28 @@ fn compact_build_report_includes_receipts_and_all_retry_tokens_in_primary_stage(
             .any(|note| note.contains("1 runs observed, 1 unknown"))
     );
 }
+
+#[test]
+fn compact_build_receipts_include_revisions_and_exclude_investigations() {
+    let mut treated = family(&[arm_val(TREATMENT)]);
+    let mut revision = staged_run("revision", "ci_fix_revision", Some(10));
+    revision.execution_kind = "revision_implementation".into();
+    revision.tool_calls_json = Some(
+        boss_protocol::RunToolCalls::builder()
+            .compact_build(boss_protocol::CompactBuildUsage {
+                invocations: 1,
+                summaries: 1,
+                fallbacks: 0,
+                log_reads: 1,
+            })
+            .build()
+            .encode_json(),
+    );
+    let mut investigation = staged_run("investigation", "filed_work", Some(20));
+    investigation.execution_kind = "investigation_implementation".into();
+    treated.runs = vec![revision, investigation];
+    let cohorts = std::collections::BTreeMap::from([(TREATMENT, vec![&treated])]);
+    let notes = super::super::compact_build::notes(&cohorts);
+    assert!(notes[0].contains("1 invocations, 1 summaries, 0 original-output fallbacks, 1 full-log reads"));
+    assert!(notes[0].contains("1 runs observed, 0 unknown"));
+}

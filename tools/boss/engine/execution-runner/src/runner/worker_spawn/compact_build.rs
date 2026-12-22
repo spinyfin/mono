@@ -149,10 +149,10 @@ mod tests {
                 &mut applications,
             );
             assert_eq!(prompt.contains("Compact build and test output"), expected);
-            assert_eq!(tmp.path().join(".codex").exists(), expected);
+            assert_eq!(tmp.path().join(".boss-compact-build").exists(), expected);
             if expected {
                 assert_eq!(applications[key], TreatmentApplication::applied(Some("prompt")));
-                let script = tmp.path().join(".codex/compact-build/exec_test/compact_build.py");
+                let script = tmp.path().join(".boss-compact-build/exec_test/compact_build.py");
                 assert!(script.is_file());
                 assert!(prompt.contains(script.to_str().unwrap()));
             } else {

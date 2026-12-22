@@ -8,10 +8,12 @@ mod tests {
     #[test]
     fn batched_search_is_retired_and_does_not_hold_worker_prompt() {
         assert_eq!(ExperimentLane::WorkerPrompt.as_str(), "worker_prompt");
+        let mut visited = 0;
         for spec in EXPERIMENT_REGISTRY
             .iter()
             .filter(|spec| spec.lane == Some(ExperimentLane::WorkerPrompt))
         {
+            visited += 1;
             // Stale enabled settings for the retired experiment must not hold
             // the lane when a registered experiment is enabled on its own.
             let enabled = |name: &str| {
@@ -28,6 +30,10 @@ mod tests {
                 spec.key
             );
         }
+        assert!(
+            visited > 0,
+            "at least one prompt experiment must exercise lane behavior"
+        );
         assert!(
             !EXPERIMENT_REGISTRY
                 .iter()

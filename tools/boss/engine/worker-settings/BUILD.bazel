@@ -55,7 +55,9 @@ rust_test(
     size = "small",
     timeout = "moderate",
     crate = ":worker-settings",
+    data = ["@jj_test_tools//:jj"],
     edition = "2024",
+    env = {"BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)"},
     deps = ["//tools/boss/engine/prose-vocabulary"] + all_crate_deps(
         cargo_only = True,
         normal_dev = True,

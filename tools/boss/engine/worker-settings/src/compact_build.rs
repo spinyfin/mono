@@ -9,7 +9,7 @@ pub fn prepare(workspace: &Path, execution: &str) -> io::Result<PathBuf> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid execution name"));
     }
     let mut directory = workspace.to_path_buf();
-    for part in [".codex", "compact-build", execution] {
+    for part in [".boss-compact-build", execution] {
         directory.push(part);
         match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {}
@@ -20,6 +20,16 @@ pub fn prepare(workspace: &Path, execution: &str) -> io::Result<PathBuf> {
                 }
             }
             Err(error) => return Err(error),
+        }
+        if part == ".boss-compact-build" {
+            let ignore = directory.join(".gitignore");
+            if ignore
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            {
+                return Err(io::Error::other("compact build ignore file is a symlink"));
+            }
+            std::fs::write(ignore, "*\n")?;
         }
     }
     let script = directory.join("compact_build.py");
@@ -67,6 +77,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_build_fresh_claude_workspace_keeps_scratch_out_of_jj() {
+        let workspace = tempfile::tempdir().unwrap();
+        let jj = std::fs::canonicalize(std::env::var("BOSS_JJ_BIN").unwrap()).unwrap();
+        let invoke = |args: &[&str]| {
+            let output = std::process::Command::new(&jj)
+                .current_dir(workspace.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        };
+        invoke(&["git", "init"]);
+        // Claude provisioning does not create Codex's ignore file.
+        std::fs::create_dir(workspace.path().join(".claude")).unwrap();
+        std::fs::write(workspace.path().join(".claude/.gitignore"), "*\n").unwrap();
+        let script = prepare(workspace.path(), "exec_test").unwrap();
+        let root = script.parent().unwrap();
+        std::fs::write(root.join("receipts.jsonl"), "receipt").unwrap();
+        std::fs::write(root.join(".active.lock"), "").unwrap();
+        let logs = root.join("0123456789abcdef0123456789abcdef");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::write(logs.join("stdout"), "diagnostic").unwrap();
+        std::fs::write(logs.join("stderr"), "diagnostic").unwrap();
+        assert!(invoke(&["status"]).contains("The working copy is clean"));
+        assert!(invoke(&["file", "list"]).is_empty());
+        std::fs::remove_dir_all(logs).unwrap();
+        assert!(invoke(&["status"]).contains("The working copy is clean"));
+        assert!(invoke(&["file", "list"]).is_empty());
+    }
+
+    #[test]
     fn compact_build_retries_preserve_logs_and_refuse_redirected_paths() {
         let workspace = tempfile::tempdir().unwrap();
         let script = prepare(workspace.path(), "exec_test").unwrap();
@@ -76,7 +118,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(log).unwrap(), "retained");
         assert!(prepare(workspace.path(), "../escape").is_err());
         let redirected = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(workspace.path(), redirected.path().join(".codex")).unwrap();
+        std::os::unix::fs::symlink(workspace.path(), redirected.path().join(".boss-compact-build")).unwrap();
         assert!(prepare(redirected.path(), "exec_test").is_err());
     }
 }

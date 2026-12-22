@@ -1,5 +1,6 @@
 """Child-process contract tests; run through bazel test."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 import compact_build
@@ -21,6 +23,13 @@ if mode == "contract":
     print(json.dumps({"args": sys.argv, "env": os.environ.get("COMPACT_FIXTURE"), "input": sys.stdin.read()}))
     print("INFO: Build completed successfully", file=sys.stderr)
     sys.exit(0)
+if mode == "hold_lock":
+    import fcntl
+    lock = open(sys.argv[3], "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    print("ready", flush=True)
+    while True:
+        signal.pause()
 if mode == "interrupt":
     print("ready", flush=True)
     while True:
@@ -51,6 +60,14 @@ else:
 '''
 
 
+LOAD_HELPER = (
+    "import importlib.util, pathlib, sys\n"
+    "spec = importlib.util.spec_from_file_location('compact_build', pathlib.Path(__file__).with_name('compact_build.py'))\n"
+    "compact_build = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(compact_build)\n"
+)
+
+
 class CompactBuildTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -72,6 +89,7 @@ class CompactBuildTest(unittest.TestCase):
         self.assertEqual(original.stdout, (directory / "stdout").read_bytes())
         self.assertEqual(original.stderr, (directory / "stderr").read_bytes())
         self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(list(directory.glob("*.summary")), [])
         return original, wrapped, directory, receipts
 
     def receipts(self):
@@ -101,6 +119,125 @@ class CompactBuildTest(unittest.TestCase):
         self.assertFalse(directory.exists())
         self.assertTrue(self.script.exists())
         self.assertTrue((self.root / "receipts.jsonl").exists())
+
+    def test_invalid_missing_cleaned_and_symlinked_logs_have_no_read_receipt(self):
+        _, _, directory, _ = self.invoke("success")
+        before = self.receipts()
+        missing = "0" * 32
+        linked = self.root / ("1" * 32)
+        linked.symlink_to(directory, target_is_directory=True)
+        for invocation in (missing, linked.name):
+            result = subprocess.run([sys.executable, str(self.script), "logs", invocation],
+                                    capture_output=True, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b"Cannot read compact build logs", result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+            self.assertEqual(self.receipts(), before)
+        subprocess.run([sys.executable, str(self.script), "cleanup"], check=True)
+        result = subprocess.run([sys.executable, str(self.script), "logs", directory.name],
+                                capture_output=True, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.receipts(), before)
+
+    def test_capture_read_and_cleanup_with_protected_codex_directory(self):
+        codex = self.root / ".codex"
+        codex.mkdir()
+        codex.chmod(0o500)
+        self.addCleanup(lambda: codex.chmod(0o700))
+        scratch = self.root / ".boss-compact-build" / "execution"
+        scratch.mkdir(parents=True)
+        script = scratch / "compact_build.py"
+        shutil.copyfile(self.script, script)
+        # Privileged Linux test executors can bypass Unix mode bits.
+        if os.geteuid() != 0:
+            with self.assertRaises(PermissionError):
+                (codex / ".active.lock").touch()
+        def invoke(*args):
+            return subprocess.run([sys.executable, str(script), *args],
+                                  capture_output=True, check=False)
+        build = invoke(str(self.bazel), "test", "success")
+        self.assertEqual(build.returncode, 0, build.stderr)
+        self.assertNotIn(b"Analyzing:", build.stderr)
+        records = [json.loads(line.removeprefix(compact_build.PREFIX))
+                   for line in (scratch / "receipts.jsonl").read_text().splitlines()]
+        directory = scratch / records[0]["id"]
+        read = invoke("logs", directory.name)
+        self.assertEqual(read.returncode, 0, read.stderr)
+        self.assertIn(b"Analyzing:", read.stderr)
+        cleanup = invoke("cleanup")
+        self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
+        self.assertFalse(directory.exists())
+        self.assertEqual(list(codex.iterdir()), [])
+
+    def test_read_requires_both_streams(self):
+        _, _, directory, _ = self.invoke("success")
+        before = self.receipts()
+        (directory / "stderr").unlink()
+        result = subprocess.run([sys.executable, str(self.script), "logs", directory.name],
+                                capture_output=True, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(self.receipts(), before)
+
+    def test_cancellation_during_summary_and_fallback_replay(self):
+        for phase in ("summarize", "replay"):
+            with self.subTest(phase=phase):
+                launcher = self.root / "paused.py"
+                launcher.write_text(
+                    LOAD_HELPER + "import signal\n"
+                    "def pause(_):\n"
+                    "    print('postprocessing ready', file=sys.stderr, flush=True)\n"
+                    "    while True: signal.pause()\n"
+                    f"compact_build.{phase} = pause\n"
+                    "sys.exit(compact_build.main(sys.argv[1:]))\n")
+                child = subprocess.Popen([sys.executable, str(launcher), str(self.bazel), "test", "unknown"],
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+                self.addCleanup(lambda child=child: child.poll() is None and child.kill())
+                diagnostic = b""
+                while True:
+                    readable, _, _ = select.select([child.stderr], [], [], 10)
+                    self.assertTrue(readable, diagnostic)
+                    line = child.stderr.readline()
+                    self.assertTrue(line, diagnostic)
+                    diagnostic += line
+                    if b"postprocessing ready" in line:
+                        break
+                child.send_signal(signal.SIGTERM)
+                child.communicate(timeout=10)
+                self.assertEqual(child.returncode, -signal.SIGTERM)
+
+    def test_group_signal_is_delivered_once_like_unwrapped_command(self):
+        recorder = self.root / "recorder.py"
+        recorder.write_text(
+            "import pathlib, signal, sys\n"
+            "path = pathlib.Path(sys.argv[1])\n"
+            "def record(sig, _):\n"
+            "    with path.open('a') as out: out.write(str(sig) + '\\n')\n"
+            "    signal.setitimer(signal.ITIMER_REAL, 0.2)\n"
+            "signal.signal(signal.SIGTERM, record)\n"
+            "signal.signal(signal.SIGALRM, lambda *_: sys.exit(0))\n"
+            "path.with_suffix('.ready').touch()\n"
+            "while True: signal.pause()\n")
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                recorded = self.root / ("wrapped" if wrapped else "original")
+                command = [sys.executable, str(recorder), str(recorded)]
+                launcher = self.root / "group_launcher.py"
+                launcher.write_text(LOAD_HELPER + "sys.exit(compact_build.run("
+                                    "compact_build.Path(__file__).parent, sys.argv[1:]))\n")
+                if wrapped:
+                    command = [sys.executable, str(launcher), *command]
+                child = subprocess.Popen(command, start_new_session=True,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.addCleanup(lambda child=child: child.poll() is None and child.kill())
+                deadline = time.monotonic() + 10
+                while not recorded.with_suffix('.ready').exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                os.killpg(child.pid, signal.SIGTERM)
+                child.communicate(timeout=10)
+                self.assertEqual(child.returncode, 0)
+                self.assertEqual(recorded.read_text().splitlines(), [str(signal.SIGTERM)])
 
     def test_failing_target_diagnostic_and_exact_status(self):
         _, wrapped, _, receipts = self.invoke("fail")
@@ -144,6 +281,32 @@ class CompactBuildTest(unittest.TestCase):
         child.communicate(timeout=10)
         self.assertEqual(child.returncode, -signal.SIGTERM)
         self.assertTrue((self.root / startup["id"] / "stdout").exists())
+
+    def test_forced_group_cancellation_does_not_leave_child_running(self):
+        path = self.root / "held.lock"
+        child = subprocess.Popen([sys.executable, str(self.script), str(self.bazel),
+                                  "test", "hold_lock", str(path)],
+                                 start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        readable, _, _ = select.select([child.stderr], [], [], 10)
+        self.assertTrue(readable)
+        start = json.loads(child.stderr.readline().decode().removeprefix(compact_build.PREFIX))
+        output = self.root / start["id"] / "stdout"
+        deadline = time.monotonic() + 10
+        while not output.read_bytes():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        os.killpg(child.pid, signal.SIGKILL)
+        child.communicate(timeout=10)
+        self.assertEqual(child.returncode, -signal.SIGKILL)
+        with path.open() as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
 
     def test_summarizer_exception_preserves_status_and_original(self):
         launcher = self.root / "broken_summary.py"

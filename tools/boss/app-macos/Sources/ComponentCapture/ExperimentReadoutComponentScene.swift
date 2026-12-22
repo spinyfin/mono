@@ -59,7 +59,7 @@ enum ExperimentReadoutFixtures {
         if empty { report.outcomes.arms = [] }
         report.outcomes.notes = [
             "The experiment's primary stage is `filed_work`; its tokens delta is listed first.",
-            "Compact build actual use (treatment, filed_work): \(empty ? 0 : 12) runs used the command; \(empty ? 0 : 18) invocations, \(empty ? 0 : 16) summaries, \(empty ? 0 : 2) original-output fallbacks, \(empty ? 0 : 3) full-log reads. Counts come from deduplicated tool-result receipts, not assignment; direct file reads have no receipt.",
+            "Compact build actual use (treatment, eligible implementation kinds; primary stage filed_work): \(empty ? 0 : 12) runs used the command; \(empty ? 0 : 18) invocations, \(empty ? 0 : 16) summaries, \(empty ? 0 : 2) original-output fallbacks, \(empty ? 0 : 3) full-log reads. Counts come from deduplicated tool-result receipts, not assignment; direct file reads have no receipt.",
             "Primary stage tokens include all retries, tool outputs, diagnostic reads and prompt overhead, whether or not a command was used.",
         ]
     }
