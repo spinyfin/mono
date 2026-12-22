@@ -14,12 +14,21 @@ use crate::*;
 
 mod config;
 pub mod home;
+#[cfg(test)]
+mod ingress_tests;
 mod progress;
 #[cfg(test)]
 mod tests;
 mod transcript;
 
 pub use home::{OpencodeProvisionOptions, OpencodeRuntimeState};
+
+static DURABLE_PROGRESS_ROOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Mirror the runtime kill switch; already prepared readers retain their root.
+pub fn set_durable_progress_root_enabled(enabled: bool) {
+    DURABLE_PROGRESS_ROOT.store(enabled, std::sync::atomic::Ordering::Release);
+}
 
 static DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: boss_protocol::DRIVER_SLUG_BEDROCK,
@@ -53,6 +62,7 @@ static DESCRIPTOR: DriverDescriptor = DriverDescriptor {
 #[derive(Default, Clone)]
 pub struct OpencodeBedrockDriver {
     options: Option<OpencodeProvisionOptions>,
+    durable_progress_root: Option<bool>,
 }
 
 pub(crate) fn resolve_runtime() -> Option<PathBuf> {
@@ -77,13 +87,36 @@ fn binaries() -> anyhow::Result<(PathBuf, PathBuf)> {
 
 impl OpencodeBedrockDriver {
     pub const fn new() -> Self {
-        Self { options: None }
+        Self {
+            options: None,
+            durable_progress_root: None,
+        }
     }
 
     /// Construct a driver bound to explicit provisioning paths rather than
     /// ambient process environment variables.
     pub fn with_provision_options(options: OpencodeProvisionOptions) -> Self {
-        Self { options: Some(options) }
+        Self {
+            options: Some(options),
+            durable_progress_root: None,
+        }
+    }
+
+    fn progress_directory(&self, run: &str) -> anyhow::Result<PathBuf> {
+        let enabled = self
+            .durable_progress_root
+            .unwrap_or_else(|| DURABLE_PROGRESS_ROOT.load(std::sync::atomic::Ordering::Acquire));
+        if !enabled {
+            return Ok(self.home_for_run(run)?.join("sessions"));
+        }
+        // Provisioning links home/sessions to this directory before ingress
+        // validation. Watch the trusted destination itself: resolving the
+        // worker-writable alias would mask a replaced symlink from validation.
+        let store = match &self.options {
+            Some(options) => options.transcripts_root.clone(),
+            None => crate::transcript_store::transcript_store_root()?,
+        };
+        crate::transcript_store::durable_sessions_dir(&store, "bedrock", run)
     }
 
     fn home_for_run(&self, run_id: &str) -> anyhow::Result<PathBuf> {
@@ -238,9 +271,8 @@ impl AgentDriver for OpencodeBedrockDriver {
     fn progress_observation_wiring(&self, config: &ProgressObservationConfig) -> ProgressIngress {
         ProgressIngress::AgentJsonlFile(AgentJsonlFileIngress {
             directory: self
-                .home_for_run(&config.run_id)
-                .expect("validated run id")
-                .join("sessions"),
+                .progress_directory(&config.run_id)
+                .expect("provisioned transcript store"),
             filename_prefix: "acp-journal".into(),
             filename_suffix: ".jsonl".into(),
             workspace_path: config.workspace_path.clone(),
@@ -248,7 +280,7 @@ impl AgentDriver for OpencodeBedrockDriver {
     }
     fn progress_file_binding(&self, run: &str) -> Option<Arc<dyn ProgressFileBinding>> {
         Some(Arc::new(progress::JournalBinding {
-            journal: self.home_for_run(run).ok()?.join("sessions/acp-journal.jsonl"),
+            journal: self.progress_directory(run).ok()?.join("acp-journal.jsonl"),
         }))
     }
     fn progress_session(&self, config: &ProgressSessionConfig) -> Option<Box<dyn ProgressSessionNormalizer>> {

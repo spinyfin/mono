@@ -90,6 +90,7 @@ FILES = {
     'tools/boss/engine/core/engine_binary.bzl': '',
     'tools/boss/engine/core/NOTES.md': '',
     'tools/boss/engine/core/src/main.rs': '',
+    'tools/boss/engine/core/tests/opencode_dispatch.rs': '',
     'tools/boss/engine/core/testdata/fixtures/a.json': '',
     'tools/boss/protocol/BUILD.bazel': '',
     'tools/boss/protocol/src/lib.rs': '',
@@ -103,6 +104,10 @@ FILES = {
 # What `bazel query //... --output=streamed_jsonproto` prints: every rule with
 # its direct inputs. The app bundles the engine binary, as the real one does.
 RULES = {
+    '//tools/boss/engine/core:opencode_dispatch_test': dict(inputs=[
+        '//tools/boss/engine/core:tests/opencode_dispatch.rs',
+        '//tools/boss/engine/core:engine',
+    ]),
     '//lib/swift/diff-viewer:DiffModel': dict(inputs=['//lib/swift/diff-viewer:Model.swift']),
     '//tools/capture-service/macos:capture-helper': dict(
         inputs=['//tools/capture-service/macos:Helper.swift']),
@@ -243,6 +248,10 @@ class DecisionTest(unittest.TestCase):
     def test_capture_helper_change_runs(self):
         self.assert_runs([('M', 'tools/capture-service/macos/Helper.swift')],
                          'is under tools/capture-service/macos')
+
+    def test_opencode_dispatch_regression_runs_on_macos(self):
+        self.assert_runs([('M', 'tools/boss/engine/core/tests/opencode_dispatch.rs')],
+                         'is an input')
 
     def test_installer_change_runs(self):
         self.assert_runs([('M', 'tools/boss/installer/postinstall.sh')], 'tools/boss/installer')
@@ -949,6 +958,7 @@ class AssemblySelectionTest(unittest.TestCase):
         self.assertIn('--build_tests_only', commands[1])
         self.assertIn('--build_tests_only', commands[2])
         self.assertIn('//tools/boss/app-macos/...', commands[1])
+        self.assertIn('//tools/boss/engine/core:opencode_dispatch_test', commands[1])
         self.assertIn('//tools/boss/installer/...', commands[2])
         excluded = {word[1:] for word in commands[0] if word.startswith('-//')}
         assembly = {'//tools/boss/app-macos:Boss',

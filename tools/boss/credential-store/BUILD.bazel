@@ -12,6 +12,7 @@ rust_library(
     # Only credential policy, storage, and app composition name this contract.
     visibility = [
         "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
         "//tools/boss/github_tracker:__pkg__",
         "//tools/boss/keychain:__pkg__",
         "//tools/boss/trunk_auth:__pkg__",

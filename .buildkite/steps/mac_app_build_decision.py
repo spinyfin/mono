@@ -49,7 +49,7 @@ import tempfile
 # The target patterns mac-app-build.sh builds and tests. A test compares this
 # with that script.
 ROOT_PATTERNS = ('//tools/boss/app-macos/...', '//tools/boss/installer/...', '//lib/swift/...',
-                 '//tools/capture-service/macos/...')
+                 '//tools/capture-service/macos/...', '//tools/boss/engine/core:opencode_dispatch_test')
 
 # Branches whose builds always run the step. pipeline.yml states the same rule
 # as the `if` of the static mac-app-build step, so on these branches this
@@ -195,7 +195,9 @@ def under(path, directory):
 
 
 def pattern_directory(pattern):
-    """The directory a `//dir/...` target pattern covers."""
+    """The directory containing a target or covered by a recursive pattern."""
+    if pattern.startswith('//') and ':' in pattern:
+        return label_package(pattern)
     if not pattern.endswith('/...'):
         raise CannotDecide('root pattern %s is not of the form //dir/...' % pattern)
     return pattern[2:-len('/...')]
@@ -521,6 +523,11 @@ def step_closure(workspace, module, patterns=ROOT_PATTERNS):
         '--noproto:default_values'))
     rules, files = [], []
     for pattern in patterns:
+        if not pattern.endswith('/...'):
+            more_rules, more_files = resolve_target(workspace, graph, pattern, 'mac-app-build.sh')
+            rules += more_rules
+            files += more_files
+            continue
         directory = pattern_directory(pattern)
         found = graph.in_directory(directory)
         if not found:
@@ -553,7 +560,7 @@ def step_closure(workspace, module, patterns=ROOT_PATTERNS):
 def fixed_reasons(changes, module, patterns=ROOT_PATTERNS):
     """Reasons to run that need no dependency graph."""
     reasons = []
-    directories = [pattern_directory(pattern) for pattern in patterns]
+    directories = [pattern_directory(pattern) for pattern in patterns if pattern.endswith('/...')]
     for change in changes:
         why = always_run_path(change.path)
         if why:

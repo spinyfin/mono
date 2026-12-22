@@ -1566,6 +1566,9 @@ impl ServerState {
                 .get(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG)
                 .unwrap_or(true),
         );
+        boss_engine_driver::opencode::set_durable_progress_root_enabled(
+            feature_flags.is_enabled(boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG),
+        );
         boss_engine_driver::set_agy_helium_default_enabled(
             feature_flags
                 .get(boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG)

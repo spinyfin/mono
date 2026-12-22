@@ -91,6 +91,7 @@ printf '%s\n' \
   '{"type":"RULE","rule":{"name":"//tools/boss/app-macos:Boss","ruleClass":"macos_application","ruleInput":["//tools/boss/engine/core:engine","@swiftpkg_sparkle//:Sparkle"]}}' \
   '{"type":"RULE","rule":{"name":"//tools/boss/installer:boss_pkg_payload","ruleClass":"boss_pkg_payload","ruleInput":["//tools/boss/app-macos:Boss"]}}' \
   '{"type":"RULE","rule":{"name":"//tools/boss/engine/core:engine","ruleClass":"rust_binary","ruleInput":["//tools/boss/engine/core:src/main.rs"]}}' \
+  '{"type":"RULE","rule":{"name":"//tools/boss/engine/core:opencode_dispatch_test","ruleClass":"rust_test","ruleInput":["//tools/boss/engine/core:engine"]}}' \
   > "${tmpdir}/graph.jsonl"
 printf '%s\n' \
   '//lib/swift/diff-viewer:BUILD.bazel' \
