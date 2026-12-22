@@ -798,7 +798,14 @@ final class ChatViewModel: ObservableObject {
     /// echoes after every toggle. Backs the Feature Flags window
     /// (incident 001 AI #5). Empty when the pane has never been opened
     /// in this session.
-    @Published var featureFlags: [FeatureFlag] = []
+    @Published var featureFlags: [FeatureFlag] = [] {
+        didSet {
+            let enabled = featureFlags.first { $0.name == CoordinatorChatFollowState.bottomVisibilityFlag }?.enabled ?? true
+            if coordinatorChat.reconcilesBottomVisibility != enabled {
+                coordinatorChat.reconcilesBottomVisibility = enabled
+            }
+        }
+    }
     @Published var flagCleanupResponses: [String: FlagCleanupPreview] = [:]
     @Published var flagCleanupErrors: [String: String] = [:]
     var flagCleanupRequests: [String: String] = [:]

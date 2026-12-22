@@ -58,6 +58,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         private var observers: [NSObjectProtocol] = []
         private var committed: Layout?
         private var scheduled = false
+        private var bottomVisibilityScheduled = false
         private var documentFrameChangedSinceCommit = false
         private var viewportFrameChangedSinceCommit = false
         private var isLiveScrolling = false
@@ -237,6 +238,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.scheduleBottomVisibilityUpdate()
                     guard let self, !self.isCompensatingPrepend, !self.isLiveScrolling else { return }
                     self.recordClipBounds()
                 }
@@ -311,6 +313,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         }
 
         private func documentFrameChanged() {
+            scheduleBottomVisibilityUpdate()
             if keepPinnedAtBottomDuringPrepend {
                 if !follow.shouldFollowLayout {
                     clearPrependAnchor()
@@ -340,6 +343,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         }
 
         private func scheduleIfChanged() {
+            scheduleBottomVisibilityUpdate()
             guard layout != committed || documentFrameChangedSinceCommit || viewportFrameChangedSinceCommit,
                   !scheduled else { return }
             scheduled = true
@@ -368,6 +372,21 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 }
                 self.follow.trace("layoutCapture layoutChanged prevDoc=\(previous?.document.height ?? -1) doc=\(layout.document.height) docChanged=\(documentChanged) winChanged=\(windowChanged)")
                 self.follow.layoutChanged?()
+            }
+        }
+
+        /// Read the final native bounds after this layout turn. Clip movement
+        /// alone must also reconcile the button, including a jump or scrollbar
+        /// drag that never changes the document size. Publish only edge changes;
+        /// pixel-by-pixel geometry must not invalidate the transcript owner.
+        private func scheduleBottomVisibilityUpdate() {
+            guard !bottomVisibilityScheduled else { return }
+            bottomVisibilityScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.bottomVisibilityScheduled = false
+                guard let geometry = self.currentGeometry else { return }
+                self.follow.reconcileBottomVisibility(geometry)
             }
         }
     }

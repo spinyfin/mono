@@ -88,7 +88,7 @@ struct CoordinatorChatPanel: View {
 
     private var conversationList: some View {
         let waitingAgentIds = Set(model.waitingAgents.map(\.sessionId))
-        let isFollowing = follow.isFollowing
+        let showsJumpToLatest = model.reconcilesBottomVisibility ? !follow.isBottomVisible : !follow.isFollowing
         let segments = CoordinatorChatTimelineSegment.segments(of: model.timelineEntries)
         let lazyTailID: String? = if case .lazy? = segments.last {
             segments.last?.id
@@ -162,7 +162,7 @@ struct CoordinatorChatPanel: View {
                 onNearTop: { model.loadOlderHistoryIfNeeded() }
             ))
 
-            if !isFollowing {
+            if showsJumpToLatest {
                 Button {
                     follow.pinToBottom()
                 } label: {

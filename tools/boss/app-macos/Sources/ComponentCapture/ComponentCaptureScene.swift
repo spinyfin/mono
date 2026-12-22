@@ -121,6 +121,7 @@ enum ComponentCaptureRegistry {
         OperatorQuestionKindsComponentScene.scene,
         CoordinatorChatGrowingRowsComponentScene.scene,
         CoordinatorChatHistoricalTailComponentScene.scene,
+        CoordinatorChatBottomVisibilityComponentScene.scene,
         NavigatorBriefComponentScene.scene,
         NavigatorDescriptionDatesComponentScene.scene,
         NavigatorSidebarComponentScene.scene,
