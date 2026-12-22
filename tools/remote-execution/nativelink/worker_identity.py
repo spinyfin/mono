@@ -10,6 +10,7 @@ import os
 import re
 
 HOST_NAME_RE = re.compile(r"[a-z][a-z0-9-]*")
+VALID_PLATFORMS = frozenset(("darwin-arm64", "linux-x86_64"))
 _WORKER_UUID_ID = re.compile(
     r"^([a-z][a-z0-9-]*)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
@@ -71,6 +72,34 @@ def specs_from_names(names):
     return {name: {"name": name} for name in names}
 
 
+def parse_ephemeral_specs(raw):
+    """Parse comma-separated name:platform[:slots] ephemeral worker specs.
+
+    Returns (specs_dict, ok).
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return {}, True
+    specs = {}
+    for token in raw.split(","):
+        parts = token.split(":")
+        if len(parts) not in (2, 3):
+            return {}, False
+        name, platform = parts[0], parts[1]
+        if not HOST_NAME_RE.fullmatch(name) or name in specs:
+            return {}, False
+        if platform not in VALID_PLATFORMS:
+            return {}, False
+        spec = {"name": name, "platform": platform, "tier": "spot"}
+        if len(parts) == 3:
+            slots_raw = parts[2]
+            if not slots_raw.isdigit() or int(slots_raw) <= 0:
+                return {}, False
+            spec["slots"] = int(slots_raw)
+        specs[name] = spec
+    return specs, True
+
+
 def ephemeral_workers_state(env=None):
     """Return (enabled, config_ok) for NL_HEALTH_EPHEMERAL_WORKERS_ENABLED."""
     source = os.environ if env is None else env
@@ -127,11 +156,19 @@ def fleet_worker_config(env=None):
 
     static_names, static_ok = parse_csv_hosts(source.get("NL_HEALTH_STATIC_WORKERS", ""))
     ephemeral_names, eph_ok = parse_csv_hosts(source.get("NL_HEALTH_EPHEMERAL_WORKERS", ""))
-    if not static_ok or not eph_ok:
+    parsed_eph_specs, eph_specs_ok = parse_ephemeral_specs(
+        source.get("NL_HEALTH_EPHEMERAL_SPECS", "")
+    )
+    if not static_ok or not eph_ok or not eph_specs_ok:
         return {}, {}, False
 
     static_specs = specs_from_names(static_names)
-    ephemeral_specs = specs_from_names(ephemeral_names)
+    if parsed_eph_specs:
+        if ephemeral_names and ephemeral_names != set(parsed_eph_specs):
+            return {}, {}, False
+        ephemeral_specs = parsed_eph_specs
+    else:
+        ephemeral_specs = specs_from_names(ephemeral_names)
 
     hosts_json_path = (source.get("NL_FLEET_HOSTS_JSON") or "").strip()
     if hosts_json_path:
@@ -142,6 +179,8 @@ def fleet_worker_config(env=None):
         if static_names and static_names != set(file_static):
             return {}, {}, False
         if ephemeral_names and ephemeral_names != set(file_ephemeral):
+            return {}, {}, False
+        if parsed_eph_specs and set(parsed_eph_specs) != set(file_ephemeral):
             return {}, {}, False
         static_specs = file_static
         ephemeral_specs = file_ephemeral

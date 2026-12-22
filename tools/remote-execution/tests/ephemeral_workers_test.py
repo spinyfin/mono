@@ -113,6 +113,7 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
         ).decode()
         self.assertNotIn("NL_HEALTH_STATIC_WORKERS=", rendered)
         self.assertNotIn("NL_HEALTH_EPHEMERAL_WORKERS=", rendered)
+        self.assertNotIn("NL_HEALTH_EPHEMERAL_SPECS=", rendered)
         self.assertIn(f"NL_HEALTH_EXPECTED_WORKERS={len(self.prod_fleet['hosts'])}\n", rendered)
 
     def test_inventory_and_hub_config_validate_ephemeral_hosts_and_render_env(self):
@@ -139,7 +140,22 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
         expected_static_csv = ",".join(sorted(h["name"] for h in self.prod_fleet["hosts"]))
         self.assertEqual(env_map["NL_HEALTH_STATIC_WORKERS"], expected_static_csv)
         self.assertEqual(env_map["NL_HEALTH_EPHEMERAL_WORKERS"], "az-spot-1,az-spot-2")
+        self.assertEqual(
+            env_map["NL_HEALTH_EPHEMERAL_SPECS"],
+            "az-spot-1:linux-x86_64:16,az-spot-2:linux-x86_64:16",
+        )
         self.assertEqual(int(env_map["NL_HEALTH_EXPECTED_WORKERS"]), len(self.prod_fleet["hosts"]))
+
+        # Optional slots field is omitted from NL_HEALTH_EPHEMERAL_SPECS when absent.
+        single_word_env = config.parse_hub_env(
+            config.render_hub_env(
+                self.prod_hub, hub_json5_text=self.hub_json5_text, fleet=single_word_fleet
+            ).decode()
+        )
+        self.assertEqual(
+            single_word_env["NL_HEALTH_EPHEMERAL_SPECS"],
+            "azurespotalpha:linux-x86_64:16,azurespotbravo:linux-x86_64",
+        )
 
         # Invalid ephemeral_hosts definitions fail closed.
         static_collision = self.prod_fleet["hosts"][0]["name"]
@@ -214,6 +230,7 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
         for key, val in (
             ("NL_HEALTH_STATIC_WORKERS", "anaplian"),
             ("NL_HEALTH_EPHEMERAL_WORKERS", "az-spot-1"),
+            ("NL_HEALTH_EPHEMERAL_SPECS", "az-spot-1:linux-x86_64:16"),
             ("NL_HEALTH_EPHEMERAL_WORKERS_ENABLED", "yes"),
         ):
             bad_env_hub = copy.deepcopy(self.prod_hub)
@@ -289,12 +306,19 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unapproved spot worker connected: az-spot-1"):
             controller.fleet_ready(self._scheduler(static_rows + [spot1]), hosts)
 
-        # Runtime rollback switch NL_HEALTH_EPHEMERAL_WORKERS_ENABLED=0 restores static-only check.
+        # Runtime rollback switch NL_HEALTH_EPHEMERAL_WORKERS_ENABLED=0 restores static-only check
+        # including duplicate static registration rejection.
         with patch.dict(os.environ, {"NL_HEALTH_EPHEMERAL_WORKERS_ENABLED": "0"}):
             controller.fleet_ready(self._scheduler(static_rows), hosts, ephemeral_hosts=ephemeral)
             with self.assertRaisesRegex(RuntimeError, "Fleet inventory mismatch"):
                 controller.fleet_ready(
                     self._scheduler(static_rows + [spot1]), hosts, ephemeral_hosts=ephemeral
+                )
+            with self.assertRaisesRegex(RuntimeError, "Fleet inventory mismatch"):
+                controller.fleet_ready(
+                    self._scheduler(static_rows + [self._static_row(hosts[0], idx=215)]),
+                    hosts,
+                    ephemeral_hosts=ephemeral,
                 )
 
         # Controller resolves the same switch from loaded hub.json health_env

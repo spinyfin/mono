@@ -16,6 +16,7 @@ _RENDERED_HEALTH_ENV_KEYS = frozenset((
     "NL_HEALTH_EXPECTED_WORKERS",
     "NL_HEALTH_STATIC_WORKERS",
     "NL_HEALTH_EPHEMERAL_WORKERS",
+    "NL_HEALTH_EPHEMERAL_SPECS",
 ))
 
 
@@ -477,17 +478,27 @@ def hub_config(path, hub_json5_text=None, fleet=None):
     return value
 
 
+def _format_ephemeral_spec(spec):
+    name = spec["name"]
+    platform = spec["platform"]
+    if "slots" in spec:
+        return f"{name}:{platform}:{spec['slots']}"
+    return f"{name}:{platform}"
+
+
 def render_hub_env(hub, hub_json5_text=None, fleet=None):
     """Render hub.env deterministically from validated hub.json (and optional hosts.json)."""
     expected_workers = int(hub["expected_workers"])
+    ephemeral_spec_strs = []
     if fleet is not None:
         fleet_static = sorted(
             _validate_worker_name_list([h["name"] for h in fleet["hosts"]], "fleet.hosts")
         )
-        fleet_ephemeral = sorted(
-            _validate_worker_name_list(
-                [h["name"] for h in fleet.get("ephemeral_hosts", [])], "fleet.ephemeral_hosts"
-            )
+        fleet_ephemeral_hosts = sorted(
+            fleet.get("ephemeral_hosts", []), key=lambda h: h["name"]
+        )
+        fleet_ephemeral = _validate_worker_name_list(
+            [h["name"] for h in fleet_ephemeral_hosts], "fleet.ephemeral_hosts"
         )
         if expected_workers != len(fleet_static):
             raise ValueError(
@@ -503,6 +514,7 @@ def render_hub_env(hub, hub_json5_text=None, fleet=None):
         ) != fleet_ephemeral:
             raise ValueError("hub ephemeral_workers differs from hosts.json ephemeral_hosts")
         ephemeral_names = fleet_ephemeral
+        ephemeral_spec_strs = [_format_ephemeral_spec(h) for h in fleet_ephemeral_hosts]
         static_names = fleet_static if (ephemeral_names or "static_workers" in hub) else []
     else:
         ephemeral_names = (
@@ -539,6 +551,8 @@ def render_hub_env(hub, hub_json5_text=None, fleet=None):
         entries.append(("NL_HEALTH_STATIC_WORKERS", ",".join(static_names)))
     if ephemeral_names:
         entries.append(("NL_HEALTH_EPHEMERAL_WORKERS", ",".join(ephemeral_names)))
+    if ephemeral_spec_strs:
+        entries.append(("NL_HEALTH_EPHEMERAL_SPECS", ",".join(ephemeral_spec_strs)))
     for key, val in sorted((hub.get("health_env") or {}).items()):
         if key in _RENDERED_HEALTH_ENV_KEYS:
             raise ValueError(f"Invalid hub health_env key: {key!r}")

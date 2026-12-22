@@ -702,6 +702,20 @@ expect "ephemeral list without static list fails closed" 2 "requires a non-empty
 check_ephemeral NL_HEALTH_EPHEMERAL_WORKERS_ENABLED="maybe"
 expect "invalid rollback switch fails closed" 2 "NL_HEALTH_EPHEMERAL_WORKERS_ENABLED must be 0 or 1"
 
+# Wrong OSFamily / slot drift via hub.env-rendered NL_HEALTH_EPHEMERAL_SPECS (without NL_FLEET_HOSTS_JSON).
+reset_hub
+write_fleet_fixture spot-wrong-os
+check_ephemeral NL_HEALTH_EPHEMERAL_SPECS="az-spot-1:linux-x86_64:16,az-spot-2:linux-x86_64:16"
+expect "wrong OSFamily spot worker via NL_HEALTH_EPHEMERAL_SPECS fails closed" 1 "mismatched OSFamily"
+reset_hub
+write_fleet_fixture spot-slot-drift
+check_ephemeral NL_HEALTH_EPHEMERAL_SPECS="az-spot-1:linux-x86_64:16,az-spot-2:linux-x86_64:16"
+expect "slot-drift spot worker via NL_HEALTH_EPHEMERAL_SPECS fails closed" 1 "Slot drift on ephemeral worker az-spot-1"
+reset_hub
+write_fleet_fixture legacy-static
+check_ephemeral NL_HEALTH_EPHEMERAL_SPECS="az-spot-1:bad-platform:16"
+expect "invalid NL_HEALTH_EPHEMERAL_SPECS fails closed" 1 "invalid static/ephemeral worker configuration"
+
 # Wrong OSFamily / slot drift with hosts.json specs (same fixtures as fleet_ready).
 eph_hosts="${tmp}/hosts-ephemeral.json"
 python3 -c '

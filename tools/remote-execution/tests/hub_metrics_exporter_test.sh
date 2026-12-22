@@ -604,7 +604,27 @@ try:
     assert f"nativelink_hub_connected_workers {static_count - 1}\n" in r_mis, r_mis
     assert "nativelink_hub_unexpected_workers 1\n" in r_mis, r_mis
 
-    # 6. NL_FLEET_HOSTS_JSON derives expected static & ephemeral identities without env CSVs.
+    # 6. NL_HEALTH_EPHEMERAL_SPECS (rendered into hub.env) enforces OSFamily, slot drift,
+    #    and seeded (os, spot)=0 series without requiring NL_FLEET_HOSTS_JSON.
+    os.environ["NL_HEALTH_EXPECTED_WORKERS"] = str(static_count)
+    os.environ["NL_HEALTH_STATIC_WORKERS"] = ",".join(static_names)
+    os.environ["NL_HEALTH_EPHEMERAL_WORKERS"] = "az-spot-1,az-spot-2"
+    os.environ["NL_HEALTH_EPHEMERAL_SPECS"] = "az-spot-1:linux-x86_64:16,az-spot-2:linux-x86_64:16"
+    os.environ.pop("NL_FLEET_HOSTS_JSON", None)
+    r_spec_static = mod.render_workers(static_payload)
+    assert "nativelink_pool_worker_slots_by_tier{os=\"linux\",tier=\"spot\"} 0\n" in r_spec_static, r_spec_static
+    r_spec_wrong_os = mod.render_workers(static_payload + [make_spot_worker("az-spot-1", idx=403, osf="macos")])
+    assert "nativelink_hub_unexpected_workers 1\n" in r_spec_wrong_os, r_spec_wrong_os
+    assert "nativelink_hub_ephemeral_connected_workers 0\n" in r_spec_wrong_os, r_spec_wrong_os
+    r_spec_slot_drift = mod.render_workers(static_payload + [make_spot_worker("az-spot-1", idx=404, slots=8)])
+    assert "nativelink_hub_unexpected_workers 1\n" in r_spec_slot_drift, r_spec_slot_drift
+    assert "nativelink_hub_ephemeral_connected_workers 0\n" in r_spec_slot_drift, r_spec_slot_drift
+    os.environ["NL_HEALTH_EPHEMERAL_SPECS"] = "az-spot-1:linux-x86_64:16,az-spot-3:linux-x86_64:16"
+    r_spec_mismatch = mod.render_workers(static_payload + [spot1])
+    assert "nativelink_hub_unexpected_workers 0\n" not in r_spec_mismatch, r_spec_mismatch
+    os.environ.pop("NL_HEALTH_EPHEMERAL_SPECS", None)
+
+    # 6b. NL_FLEET_HOSTS_JSON derives expected static & ephemeral identities without env CSVs.
     with tempfile.TemporaryDirectory() as ftmp:
         fhosts = Path(ftmp) / "hosts.json"
         custom_doc = dict(fleet_doc, ephemeral_hosts=[

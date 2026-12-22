@@ -39,6 +39,9 @@
 #                               identities (each must advertise worker-host and
 #                               worker_tier=spot; optional capacity never counts
 #                               toward required static workers).
+#   NL_HEALTH_EPHEMERAL_SPECS   Comma-separated name:platform[:slots] specs
+#                               rendered from hosts.json ephemeral_hosts for
+#                               OSFamily and slot validation.
 #   NL_HEALTH_EPHEMERAL_WORKERS_ENABLED
 #                               Runtime rollback switch (1 default; 0 restores
 #                               prior static-only counting and log rules).

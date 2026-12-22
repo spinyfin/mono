@@ -66,6 +66,11 @@ def partition_fleet_workers(workers, hosts, ephemeral_hosts=(), allow_ephemeral=
         if result.kind == KIND_EPHEMERAL:
             ephemeral_by_name[result.host] = worker
         elif result.kind == KIND_STATIC and result.host in expected_static:
+            if result.host in static_by_name:
+                all_actual = [(w.get("platform_properties") or {}).get("worker-host") for w in workers]
+                raise RuntimeError(
+                    f"Fleet inventory mismatch: expected={sorted(expected_static)}, connected={all_actual}"
+                )
             static_by_name[result.host] = worker
         else:
             unexpected.append(result)
