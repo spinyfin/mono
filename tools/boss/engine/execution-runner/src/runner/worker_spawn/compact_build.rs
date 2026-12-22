@@ -134,6 +134,7 @@ mod tests {
             let execution = WorkExecution::builder()
                 .id("exec_test")
                 .work_item_id("item")
+                .repo_remote_url("https://github.com/example/repo")
                 .kind(kind)
                 .status(boss_protocol::ExecutionStatus::Running)
                 .created_at("2026-12-22T00:00:00Z")
