@@ -308,6 +308,70 @@ twin_test(
     env = {"BOSS_JJ_BIN": "$(rootpath @jj_upgrade_test_tools//:jj)"},
 )
 
+# Storage behavior suites compile only the sources in their own folders.
+_STORAGE_LIFECYCLE_DEPS = [
+    ":runtime_test_support",
+    "//tools/boss/engine/engine-test-support",
+    "//tools/boss/engine/effort",
+    "//tools/boss/engine/storage-values",
+    "//tools/boss/engine/event-bus",
+    "//tools/boss/engine/execution-runner:runner_test_support",
+    "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/host-suspension",
+    "//tools/boss/engine/usage-report",
+    "//tools/boss/protocol",
+    "@mono_crates_rs//chrono",
+    "@mono_crates_rs//libc",
+    "@mono_crates_rs//rusqlite",
+    "@mono_crates_rs//serde_json",
+    "@mono_crates_rs//tokio",
+]
+
+rust_test(
+    name = "storage_lifecycle_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["tests/storage_lifecycle/**/*.rs"]),
+    aliases = engine_fixture_aliases(_STORAGE_LIFECYCLE_DEPS),
+    crate_root = "tests/storage_lifecycle/main.rs",
+    edition = "2024",
+    env = {"HOME": "/tmp"},
+    visibility = ["//visibility:private"],
+    deps = _STORAGE_LIFECYCLE_DEPS,
+)
+
+_STORAGE_REVIEW_DEPS = [
+    ":runtime_test_support",
+    "//tools/boss/engine/engine-test-support",
+    "//tools/boss/engine/ci-log-reader",
+    "//tools/boss/engine/storage-values",
+    "//tools/boss/engine/utils",
+    "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/pr-review",
+    "//tools/boss/engine/pr-review-sources",
+    "//tools/boss/engine/review-guide",
+    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/protocol",
+    "@mono_crates_rs//anyhow",
+    "@mono_crates_rs//rusqlite",
+    "@mono_crates_rs//serde_json",
+    "@mono_crates_rs//tempfile",
+    "@mono_crates_rs//tokio",
+]
+
+rust_test(
+    name = "storage_review_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["tests/storage_review/**/*.rs"]),
+    aliases = engine_fixture_aliases(_STORAGE_REVIEW_DEPS),
+    crate_root = "tests/storage_review/main.rs",
+    edition = "2024",
+    env = {"HOME": "/tmp"},
+    visibility = ["//visibility:private"],
+    deps = _STORAGE_REVIEW_DEPS,
+)
+
 # Opt-in live CLI flag-acceptance and lean-environment check against the host
 # Claude Code binary (zero extra compilation; reuses :engine_lib_test). Tagged
 # manual because Linux CI runners do not install host `claude`.

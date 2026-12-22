@@ -8,4 +8,7 @@
 
 pub mod coordinator;
 
+/// File-backed seeds shared with the runtime-private storage cases.
+pub use boss_engine_runtime::test_support::storage;
+
 pub use boss_engine_runtime::test_support::*;

@@ -294,7 +294,7 @@ fn mixed_verdict_files_ordinary_revision_and_one_scope_decision() {
             [],
         )
         .unwrap();
-    let upgraded = boss_work_db::test_support::open_with_cached_schema(db.path().to_path_buf()).unwrap();
+    let upgraded = crate::work::test_support::open_with_cached_schema(db.path().to_path_buf()).unwrap();
     assert_eq!(read_task(&upgraded, &decision_id).pr_url, None);
     assert_eq!(read_task(&upgraded, &root_id).pr_url.as_deref(), Some(super::PR_URL));
     assert!(read_task(&upgraded, &decision_id).operator_question.is_some());
