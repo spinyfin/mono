@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "tools/boss/capture-client",
+  "tools/boss/engine/capture",
   "tools/capture-service",
   "tools/capture-service/protocol",
   "tools/capture-service/runner",

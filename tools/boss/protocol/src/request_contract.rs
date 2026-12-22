@@ -393,7 +393,8 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::CaptureStatus { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny),
         R::CaptureSubmit { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
         R::CaptureUploadSourceChunk { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
-        R::CaptureWatch { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny),
+        // A bounded network wait must not retain a bulk slot/query connection.
+        R::CaptureWatch { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
         // CI classifications and marks are attempt-scoped worker declarations.
         R::ClassifyCiRemediation { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
         R::ClearPredecessor { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),

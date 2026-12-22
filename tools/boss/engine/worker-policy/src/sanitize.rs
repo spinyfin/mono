@@ -83,6 +83,12 @@ pub fn sanitize_event_for_worker(event: FrontendEvent) -> FrontendEvent {
 struct WorkerSanitizer;
 
 impl FrontendEventWorkerVisitor for WorkerSanitizer {
+    fn capture_job(&mut self, (mut job,): (boss_protocol::CaptureJobView,)) -> (boss_protocol::CaptureJobView,) {
+        job.original_failure = job.original_failure.map(|_| "capture job failed".into());
+        job.cleanup_failure = job.cleanup_failure.map(|_| "capture cleanup failed".into());
+        (job,)
+    }
+
     fn work_tree_update(&mut self, (mut update,): (WorkTreeUpdate,)) -> (WorkTreeUpdate,) {
         if let Some(changes) = update.changes.as_object_mut() {
             if update.base_sequence.is_none() {

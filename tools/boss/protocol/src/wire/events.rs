@@ -283,7 +283,7 @@ pub enum FrontendEvent {
     #[worker(passthrough)]
     CandidateUpdated { candidate: crate::CandidateDetails },
     /// Durable capture-job view. Host identity and credentials are omitted.
-    #[worker(passthrough)]
+    #[worker(transform = capture_job)]
     CaptureJob { job: crate::CaptureJobView },
     /// Local-fallback authorization. Never includes fleet secrets.
     #[worker(passthrough)]

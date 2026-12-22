@@ -153,6 +153,7 @@ jj_test_repository(
         "@@//tools/boss/engine/test-git:__pkg__",
         "@@//tools/boss/engine/review-guide-workspace:__pkg__",
         "@@//tools/boss/engine/app:__pkg__",
+        "@@//tools/boss/engine/capture:__pkg__",
         "@@//tools/boss/engine/core:__pkg__",
         "@@//tools/boss/engine/work-db:__pkg__",
         "@@//tools/boss/engine/worker-settings:__pkg__",

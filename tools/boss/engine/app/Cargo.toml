@@ -75,9 +75,7 @@ boss-engine-proposal-validation = { path = "../proposal-validation" }
 boss-engine-recovery = { path = "../recovery" }
 boss-protocol = { path = "../../protocol" }
 boss-protocol-spoke = { path = "../../protocol-spoke" }
-capture-client = { path = "../../capture-client" }
-capture-protocol = { path = "../../../capture-service/protocol" }
-base64 = { workspace = true }
+boss-engine-capture = { path = "../capture" }
 boss-ssh-transport = { path = "../ssh-transport" }
 boss-timer-wheel = { path = "../timer-wheel" }
 boss-event-bus = { path = "../event-bus" }
@@ -114,6 +112,7 @@ test-support = [
 [dev-dependencies]
 boss-engine-app-test-support = { path = "../app-test-support" }
 boss-engine-test-support = { path = "../engine-test-support" }
+boss-engine-capture = { path = "../capture", features = ["test-support"] }
 boss-rpc-handler-context = { path = "../rpc-handler-context", features = ["test-support"] }
 boss-rpc-read-admission = { path = "../rpc-read-admission", features = ["test-support"] }
 boss-rpc-reporting = { path = "../rpc-reporting", features = ["test-support"] }

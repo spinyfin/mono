@@ -82,8 +82,7 @@ APP_DEPS = [
     "//tools/boss/engine/work-db",
     "//tools/boss/engine/worker-policy",
     "//tools/boss/gh_telemetry",
-    "//tools/boss/capture-client:capture_client",
-    "//tools/capture-service/protocol",
+    "//tools/boss/engine/capture",
     "//tools/boss/github",
     "//tools/boss/credential-store",
     "//tools/boss/log-files",
@@ -446,7 +445,10 @@ rust_test(
     # crate inheritance keeps the production dependency; compile this test
     # against the fixture variant under its usual Rust name instead. App also
     # depends on the runtime crate, so swap that too.
-    aliases = APP_TEST_ALIASES,
+    aliases = APP_TEST_ALIASES | {
+        "//tools/boss/engine/capture": "boss_engine_capture_production",
+        "//tools/boss/engine/capture:test_support": "boss_engine_capture",
+    },
     compile_data = [
         "//tools/boss/engine/driver:kiro_throttle_turn_end_credits",
         "//tools/boss/engine/driver:kiro_throttle_turn_end_requests",
@@ -479,7 +481,7 @@ rust_test(
     },
     shard_count = 8,
     visibility = ["//tools/boss/engine/core:__pkg__"],
-    deps = APP_TEST_DEPS + [
+    deps = ["//tools/boss/engine/capture:test_support"] + APP_TEST_DEPS + [
         "//tools/boss/engine/app-test-support",
         "//tools/boss/engine/coordinator-chat:mock_host",
         "//tools/boss/engine/engine-test-support",

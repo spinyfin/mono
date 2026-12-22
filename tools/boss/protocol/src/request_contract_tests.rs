@@ -711,6 +711,12 @@ fn capture_submit() -> FrontendRequest {
 fn capture_requests_are_worker_only_with_documented_replay() {
     for request in [
         capture_submit(),
+        FrontendRequest::CaptureWatch {
+            run_id: "exec_1".into(),
+            request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+            cursor: 0,
+            timeout_ms: 1_000,
+        },
         FrontendRequest::CancelCapture {
             run_id: "exec_1".into(),
             request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
@@ -738,12 +744,6 @@ fn capture_requests_are_worker_only_with_documented_replay() {
         FrontendRequest::CaptureStatus {
             run_id: "exec_1".into(),
             request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
-        },
-        FrontendRequest::CaptureWatch {
-            run_id: "exec_1".into(),
-            request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
-            cursor: 0,
-            timeout_ms: 1_000,
         },
         FrontendRequest::DownloadCaptureResultChunk {
             run_id: "exec_1".into(),
@@ -827,7 +827,7 @@ R::CancelExecution { .. } => ordered_unreplayable(WorkerAccess::Runtime, Progres
 R::CaptureStatus { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny),
 R::CaptureSubmit { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
 R::CaptureUploadSourceChunk { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
-R::CaptureWatch { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::CaptureWatch { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
 R::ClassifyCiRemediation { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
 R::ClearPredecessor { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::CommentsApproveEdit { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),

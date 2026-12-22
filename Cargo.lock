@@ -986,7 +986,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.22.1",
  "bon",
  "boss-bedrock-throttle",
  "boss-ci-log-reader",
@@ -1004,6 +1003,7 @@ dependencies = [
  "boss-engine-app-test-support",
  "boss-engine-attachments",
  "boss-engine-board-gesture",
+ "boss-engine-capture",
  "boss-engine-comment-classifier",
  "boss-engine-completion",
  "boss-engine-coordinator-chat",
@@ -1066,8 +1066,6 @@ dependencies = [
  "boss-usage-report",
  "boss-work-db",
  "boss-worker-processes",
- "capture-client",
- "capture-protocol",
  "chrono",
  "fs4",
  "libc",
@@ -1178,6 +1176,31 @@ dependencies = [
  "serde_json",
  "tempfile",
  "walkdir",
+]
+
+[[package]]
+name = "boss-engine-capture"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "bon",
+ "boss-command-runner",
+ "boss-github",
+ "boss-protocol",
+ "capture-client",
+ "capture-protocol",
+ "capture-service",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tonic",
+ "tracing",
 ]
 
 [[package]]

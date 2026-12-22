@@ -139,6 +139,8 @@ impl CaptureFixture {
             r @ FrontendRequest::DownloadCaptureResultChunk { .. } => {
                 capture::handle_download_capture_result_chunk(ctx, r).await
             }
+            r @ FrontendRequest::SetFeatureFlag { .. } => engine_meta::handle_set_feature_flag(ctx, r).await,
+            r @ FrontendRequest::UnsetFeatureFlag { .. } => engine_meta::handle_unset_feature_flag(ctx, r).await,
             other => panic!("not a capture verb: {other:?}"),
         }
         sink.close();
@@ -436,11 +438,15 @@ async fn flag_off_refuses_new_submit_and_keeps_status() {
     };
 
     fixture
-        .server_state
-        .feature_flags
-        .set(boss_feature_flags::REMOTE_SCREENSHOT_CAPTURE_FLAG, false)
-        .unwrap();
-    fixture.server_state.capture.set_admissions_enabled(false);
+        .call(
+            None,
+            FrontendRequest::SetFeatureFlag {
+                name: boss_feature_flags::REMOTE_SCREENSHOT_CAPTURE_FLAG.into(),
+                enabled: false,
+                source: None,
+            },
+        )
+        .await;
 
     let (code, eligible, _) = expect_refused(fixture.submit(REQUEST_B).await);
     assert_eq!(code, CaptureRefusalCode::Disabled);
@@ -470,11 +476,15 @@ async fn flag_off_never_authorizes_local_fallback() {
     assert!(eligible);
 
     fixture
-        .server_state
-        .feature_flags
-        .set(boss_feature_flags::REMOTE_SCREENSHOT_CAPTURE_FLAG, false)
-        .unwrap();
-    fixture.server_state.capture.set_admissions_enabled(false);
+        .call(
+            None,
+            FrontendRequest::SetFeatureFlag {
+                name: boss_feature_flags::REMOTE_SCREENSHOT_CAPTURE_FLAG.into(),
+                enabled: false,
+                source: None,
+            },
+        )
+        .await;
 
     let (code, eligible, _) = expect_refused(
         fixture
@@ -512,7 +522,7 @@ async fn watch_returns_the_owned_job() {
 }
 
 #[tokio::test]
-async fn workspace_overlay_upload_then_submit() {
+async fn workspace_upload_requires_a_valid_manifest() {
     let (fixture, _) = CaptureFixture::with_fake();
     let ack = fixture
         .call(
@@ -550,15 +560,85 @@ async fn workspace_overlay_upload_then_submit() {
                 capture_timeout_ms: None,
                 output_dir: "captures".into(),
                 local_after_unavailable: None,
-                tree_digest: None,
+                tree_digest: Some("a".repeat(64)),
                 upload_id: Some("up_1".into()),
             },
         )
         .await;
     assert_no_fleet_keys(&submitted);
-    let FrontendEvent::CaptureJob { job } = submitted else {
-        panic!("expected CaptureJob, got {submitted:?}");
+    let (code, eligible, _) = expect_refused(submitted);
+    assert_eq!(code, CaptureRefusalCode::Invalid);
+    assert!(!eligible);
+}
+
+#[tokio::test]
+async fn unset_capture_flag_restores_default_admissions_through_the_real_handler() {
+    let (fixture, _) = CaptureFixture::with_fake();
+    fixture
+        .call(
+            None,
+            FrontendRequest::SetFeatureFlag {
+                name: boss_feature_flags::REMOTE_SCREENSHOT_CAPTURE_FLAG.into(),
+                enabled: false,
+                source: None,
+            },
+        )
+        .await;
+    let (code, ..) = expect_refused(fixture.submit(REQUEST_A).await);
+    assert_eq!(code, CaptureRefusalCode::Disabled);
+    fixture
+        .call(
+            None,
+            FrontendRequest::UnsetFeatureFlag {
+                name: boss_feature_flags::REMOTE_SCREENSHOT_CAPTURE_FLAG.into(),
+                source: None,
+            },
+        )
+        .await;
+    let result = fixture.submit(REQUEST_A).await;
+    assert!(matches!(result, FrontendEvent::CaptureJob { .. }), "{result:?}");
+}
+
+#[tokio::test]
+async fn capture_failure_text_is_sanitized_at_the_worker_socket_writer() {
+    use tokio::io::AsyncReadExt;
+    let (state, _dir) = test_server_state();
+    state.feature_flags.set("worker_rpc_tier", true).unwrap();
+    let sink = make_session_sink();
+    let secrets = "sentinel-host https://sentinel-endpoint /fleet/spool/private credential=sentinel-secret";
+    send_response(
+        &sink,
+        "capture-failed",
+        FrontendEvent::CaptureJob {
+            job: boss_protocol::CaptureJobView::builder()
+                .cleanup_verified(false)
+                .cursor(1)
+                .fallback_eligible(false)
+                .request_id(REQUEST_A)
+                .state(CaptureJobState::Failed)
+                .original_failure(secrets)
+                .cleanup_failure(secrets)
+                .build(),
+        },
+    );
+    sink.close();
+    let (writer, mut reader) = tokio::io::duplex(8192);
+    let writer = crate::app::session_writer::SessionWriter::builder()
+        .sink(sink)
+        .writer(writer)
+        .session_id("capture-worker".into())
+        .peer_is_worker(true)
+        .peer_is_progression(false)
+        .feature_flags(state.feature_flags.clone())
+        .build();
+    let read = async {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.unwrap();
+        bytes
     };
-    assert_eq!(job.request_id, REQUEST_A);
-    assert_eq!(job.state, CaptureJobState::Succeeded);
+    let (_, bytes) = tokio::join!(writer.run(), read);
+    let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(response["payload"]["job"]["original_failure"], "capture job failed");
+    assert_eq!(response["payload"]["job"]["cleanup_failure"], "capture cleanup failed");
+    assert!(!String::from_utf8(bytes).unwrap().contains("sentinel"));
 }

@@ -3,6 +3,7 @@
 //! resolve the applied tree beneath the workspace it owns.
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::v1::{PinnedSource, SourceEntry, source_entry::Change};
@@ -13,6 +14,111 @@ const MAX_LINK_BYTES: usize = 1024;
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("invalid source overlay: {0}")]
 pub struct SourceError(pub String);
+
+/// JSON spelling used by worker-to-engine uploads. File bytes follow regular
+/// entries in this manifest's order; links and deletions consume no bytes.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestJson {
+    base: BaseJson,
+    entries: Vec<EntryJson>,
+    content_digest: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BaseJson {
+    repository: String,
+    commit_sha: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EntryJson {
+    path: String,
+    #[serde(flatten)]
+    change: ChangeJson,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ChangeJson {
+    File(FileJson),
+    SymlinkTarget(String),
+    Deleted(bool),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileJson {
+    size: u64,
+    sha256: String,
+    executable: bool,
+}
+
+pub fn decode_manifest(json: &str) -> Result<crate::v1::SourceManifest, SourceError> {
+    let json: ManifestJson = serde_json::from_str(json).map_err(|e| SourceError(e.to_string()))?;
+    let manifest = crate::v1::SourceManifest {
+        base: Some(PinnedSource {
+            repository: json.base.repository,
+            commit_sha: json.base.commit_sha,
+            ..Default::default()
+        }),
+        entries: json
+            .entries
+            .into_iter()
+            .map(|e| crate::v1::SourceEntry {
+                path: e.path,
+                change: Some(match e.change {
+                    ChangeJson::File(f) => Change::File(crate::v1::RegularFile {
+                        size: f.size,
+                        sha256: f.sha256,
+                        executable: f.executable,
+                    }),
+                    ChangeJson::SymlinkTarget(t) => Change::SymlinkTarget(t),
+                    ChangeJson::Deleted(d) => Change::Deleted(d),
+                }),
+            })
+            .collect(),
+        content_digest: json.content_digest,
+    };
+    validate_entries(&manifest.entries)?;
+    if content_digest(manifest.base.as_ref().expect("decoded base"), &manifest.entries) != manifest.content_digest {
+        return Err(SourceError("manifest digest differs from its content".into()));
+    }
+    Ok(manifest)
+}
+
+pub fn encode_manifest(manifest: &crate::v1::SourceManifest) -> Result<String, SourceError> {
+    validate_entries(&manifest.entries)?;
+    let base = manifest
+        .base
+        .as_ref()
+        .ok_or_else(|| SourceError("manifest base is missing".into()))?;
+    let json = ManifestJson {
+        base: BaseJson {
+            repository: base.repository.clone(),
+            commit_sha: base.commit_sha.clone(),
+        },
+        entries: manifest
+            .entries
+            .iter()
+            .map(|e| EntryJson {
+                path: e.path.clone(),
+                change: match e.change.as_ref().expect("validated change") {
+                    Change::File(f) => ChangeJson::File(FileJson {
+                        size: f.size,
+                        sha256: f.sha256.clone(),
+                        executable: f.executable,
+                    }),
+                    Change::SymlinkTarget(t) => ChangeJson::SymlinkTarget(t.clone()),
+                    Change::Deleted(d) => ChangeJson::Deleted(*d),
+                },
+            })
+            .collect(),
+        content_digest: manifest.content_digest.clone(),
+    };
+    serde_json::to_string(&json).map_err(|e| SourceError(e.to_string()))
+}
 
 fn require(ok: bool, message: impl FnOnce() -> String) -> Result<(), SourceError> {
     if ok { Ok(()) } else { Err(SourceError(message())) }
