@@ -122,22 +122,30 @@ struct NavigatorSidebarValue: Equatable {
 struct WorkNavigatorSidebar: View, @MainActor Equatable {
     let model: ChatViewModel
     let focus: FocusState<NavigatorFocus?>.Binding
+    var showsSwitcherInSidebar: Bool = true
     @StateObject private var state: WorkPresentationValue<NavigatorSidebarValue>
 
-    init(model: ChatViewModel, focus: FocusState<NavigatorFocus?>.Binding) {
+    init(
+        model: ChatViewModel,
+        focus: FocusState<NavigatorFocus?>.Binding,
+        showsSwitcherInSidebar: Bool = true
+    ) {
         self.model = model
         self.focus = focus
+        self.showsSwitcherInSidebar = showsSwitcherInSidebar
         _state = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
             NavigatorSidebarValue(model: model)
         })
     }
 
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.model === rhs.model }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.showsSwitcherInSidebar == rhs.showsSwitcherInSidebar
+    }
 
     var body: some View {
         let value = state.value
         VStack(spacing: 0) {
-            if value.hasActiveProducts {
+            if value.hasActiveProducts && showsSwitcherInSidebar {
                 WorkSwitcherSidebarHeader(model: model, productsOnly: false)
             }
             switch value.presentation {

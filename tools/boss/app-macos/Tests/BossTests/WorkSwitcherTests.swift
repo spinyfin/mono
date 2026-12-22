@@ -5,7 +5,7 @@ import XCTest
 
 @MainActor
 final class WorkSwitcherTests: XCTestCase {
-    private func withDefaults(_ body: (UserDefaults) throws -> Void) rethrows {
+    private func withDefaults(_ body: @MainActor (UserDefaults) throws -> Void) rethrows {
         let name = "work-switcher-tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
@@ -278,15 +278,43 @@ final class WorkSwitcherTests: XCTestCase {
         }
     }
 
-    func testSelectProductInstructionFollowsSidebarVisibility() {
+    func testSelectProductInstructionFollowsPlacement() {
         XCTAssertEqual(
-            WorkSwitcherToolbar.selectProductInstruction(isWorkSidebarHidden: false),
+            WorkSwitcherToolbar.selectProductInstruction(placement: .sidebar),
             "Choose a product from the switcher in the sidebar."
         )
         XCTAssertEqual(
-            WorkSwitcherToolbar.selectProductInstruction(isWorkSidebarHidden: true),
+            WorkSwitcherToolbar.selectProductInstruction(placement: .toolbar),
             "Choose a product from the switcher in the toolbar."
         )
+        XCTAssertEqual(
+            WorkSwitcherToolbar.selectProductInstruction(placement: .sidebarToolbar),
+            "Choose a product from the switcher above the sidebar."
+        )
+        XCTAssertEqual(
+            WorkSwitcherToolbar.selectProductInstruction(placement: nil),
+            "Choose a product from the switcher in the sidebar."
+        )
+    }
+
+    func testResolvedPlacementKeepsSidebarUntilTitlebarMounts() {
+        XCTAssertEqual(
+            WorkSwitcherToolbar.resolvedPlacement(planned: .sidebarToolbar, titlebarMounted: false),
+            .sidebar
+        )
+        XCTAssertEqual(
+            WorkSwitcherToolbar.resolvedPlacement(planned: .sidebarToolbar, titlebarMounted: true),
+            .sidebarToolbar
+        )
+        XCTAssertEqual(
+            WorkSwitcherToolbar.resolvedPlacement(planned: .sidebar, titlebarMounted: false),
+            .sidebar
+        )
+        XCTAssertEqual(
+            WorkSwitcherToolbar.resolvedPlacement(planned: .toolbar, titlebarMounted: false),
+            .toolbar
+        )
+        XCTAssertNil(WorkSwitcherToolbar.resolvedPlacement(planned: nil, titlebarMounted: false))
     }
 
     func testNavigatorSidebarShowsSwitcherWhenUnselectedLoadingAndIncompatible() {
@@ -426,6 +454,434 @@ final class WorkSwitcherTests: XCTestCase {
         }
     }
 
+    func testPlacementMatrixMovesSwitcherOnlyInFullScreenWithVisibleSidebar() {
+        // Non-Work tabs never show the Work switcher.
+        for mode in NavigationMode.allCases where mode != .work {
+            for hidden in [false, true] {
+                for fullScreen in [false, true] {
+                    XCTAssertNil(
+                        WorkSwitcherToolbar.placement(
+                            navigationMode: mode,
+                            isWorkSidebarHidden: hidden,
+                            isWindowFullScreen: fullScreen
+                        )
+                    )
+                }
+            }
+        }
+        // Work with sidebar visible: windowed/zoomed -> sidebar, full screen -> sidebarToolbar.
+        XCTAssertEqual(
+            WorkSwitcherToolbar.placement(navigationMode: .work, isWorkSidebarHidden: false, isWindowFullScreen: false),
+            .sidebar
+        )
+        XCTAssertEqual(
+            WorkSwitcherToolbar.placement(navigationMode: .work, isWorkSidebarHidden: false, isWindowFullScreen: true),
+            .sidebarToolbar
+        )
+        // Work with sidebar hidden: always toolbar, whether windowed or full screen.
+        XCTAssertEqual(
+            WorkSwitcherToolbar.placement(navigationMode: .work, isWorkSidebarHidden: true, isWindowFullScreen: false),
+            .toolbar
+        )
+        XCTAssertEqual(
+            WorkSwitcherToolbar.placement(navigationMode: .work, isWorkSidebarHidden: true, isWindowFullScreen: true),
+            .toolbar
+        )
+    }
+
+    func testFullScreenObserverTracksNotificationsAndIgnoresZoomedWindow() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        let observer = WindowFullScreenObserver()
+        observer.attach(to: window)
+        defer { observer.detach() }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        XCTAssertFalse(observer.isFullScreen)
+
+        window.setFrame(NSRect(x: 0, y: 0, width: 1800, height: 1100), display: false)
+        XCTAssertFalse(
+            window.styleMask.contains(.fullScreen),
+            "A zoomed-size frame must not set the native full-screen style mask"
+        )
+        XCTAssertFalse(observer.isFullScreen, "Zoomed windows keep the picker in the sidebar")
+
+        NotificationCenter.default.post(name: NSWindow.didEnterFullScreenNotification, object: window)
+        XCTAssertTrue(observer.isFullScreen)
+
+        NotificationCenter.default.post(name: NSWindow.willExitFullScreenNotification, object: window)
+        XCTAssertFalse(observer.isFullScreen, "Must return to the sidebar before traffic lights animate back in")
+
+        NotificationCenter.default.post(name: NSWindow.didEnterFullScreenNotification, object: window)
+        XCTAssertTrue(observer.isFullScreen)
+
+        NotificationCenter.default.post(name: NSWindow.didExitFullScreenNotification, object: window)
+        XCTAssertFalse(observer.isFullScreen)
+
+        let fullScreenWindow = FullScreenStyleMaskWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        fullScreenWindow.isReleasedWhenClosed = false
+        defer { fullScreenWindow.close() }
+        XCTAssertTrue(fullScreenWindow.styleMask.contains(.fullScreen))
+        let fullScreenObserver = WindowFullScreenObserver()
+        fullScreenObserver.attach(to: fullScreenWindow)
+        defer { fullScreenObserver.detach() }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(
+            fullScreenObserver.isFullScreen,
+            "Attaching to a window whose style mask already contains .fullScreen must publish after the next runloop turn"
+        )
+    }
+
+    func testSidebarsOmitSwitcherRowWhenMovedToTitlebarStrip() {
+        withDefaults { defaults in
+            let alpha = product("Alpha")
+            let model = model(defaults)
+            model.products = [alpha]
+            model.selectWorkProduct(alpha.id)
+            model.setWorkViewMode(.navigator)
+            model.presentationUpdates.flush()
+
+            XCTAssertNotNil(
+                findSwitcherAccessibilityFrame(in: NavigatorSidebarTestHost(model: model, showsSwitcherInSidebar: true))
+            )
+            XCTAssertNil(
+                findSwitcherAccessibilityFrame(in: NavigatorSidebarTestHost(model: model, showsSwitcherInSidebar: false)),
+                "Navigator sidebar must omit its switcher row when the picker moves into the titlebar strip"
+            )
+
+            model.setWorkViewMode(.kanban)
+            model.presentationUpdates.flush()
+            XCTAssertNotNil(findSwitcherAccessibilityFrame(in: WorkSidebarView(model: model, showsSwitcherInSidebar: true)))
+            XCTAssertNil(
+                findSwitcherAccessibilityFrame(in: WorkSidebarView(model: model, showsSwitcherInSidebar: false)),
+                "Kanban sidebar must omit its switcher row when the picker moves into the titlebar strip"
+            )
+        }
+    }
+
+    func testTitlebarHostInstallsAlignedToSidebarAndClearsWhenHidden() throws {
+        try withDefaults { defaults in
+            let alpha = product("Alpha")
+            let model = model(defaults)
+            model.products = [alpha]
+            model.selectWorkProduct(alpha.id)
+            model.presentationUpdates.flush()
+
+            let fixture = TitlebarHostFixture(sidebarWidth: 280)
+            defer { fixture.close() }
+
+            let host = WorkSwitcherTitlebarHost()
+            defer { host.detach() }
+            XCTAssertTrue(
+                host.update(
+                    window: fixture.window,
+                    content: AnyView(WorkSwitcherSidebarToolbarContent(model: model)),
+                    isPresented: true
+                )
+            )
+            let container = try XCTUnwrap(host.installedContainerView)
+            XCTAssertFalse(container.isHidden)
+            XCTAssertEqual(container.frame.minX, 0, accuracy: 1.0)
+            XCTAssertEqual(container.frame.width, 280, accuracy: 2.0)
+
+            AccessibilityTestHelpers.withAccessibilityTree {
+                pump(container.hosting)
+                XCTAssertNotNil(
+                    AccessibilityTestHelpers.findIdentifier("work.recentSwitcher", in: container),
+                    "Presented titlebar host must expose the switcher"
+                )
+            }
+
+            // Resizing the sidebar updates the titlebar picker's width.
+            fixture.split.setPosition(320, ofDividerAt: 0)
+            fixture.split.layoutSubtreeIfNeeded()
+            NotificationCenter.default.post(name: NSSplitView.didResizeSubviewsNotification, object: fixture.split)
+            XCTAssertEqual(container.frame.width, 320, accuracy: 2.0)
+
+            // Hiding the titlebar host hides the container and clears the switcher.
+            XCTAssertFalse(
+                host.update(
+                    window: fixture.window,
+                    content: AnyView(WorkSwitcherSidebarToolbarContent(model: model)),
+                    isPresented: false
+                )
+            )
+            XCTAssertTrue(container.isHidden)
+            AccessibilityTestHelpers.withAccessibilityTree {
+                XCTAssertNil(
+                    AccessibilityTestHelpers.findIdentifier("work.recentSwitcher", in: container),
+                    "Hidden titlebar host must not leave a duplicate switcher in the accessibility tree"
+                )
+            }
+        }
+    }
+
+    func testTitlebarHostClampsToggleInsideStripAndFallsBackWhenTooNarrow() throws {
+        try withDefaults { defaults in
+            let model = model(defaults)
+            model.products = [product("Alpha")]
+            model.selectWorkProduct("Alpha")
+            model.presentationUpdates.flush()
+
+            let fixture = TitlebarHostFixture(sidebarWidth: 280)
+            defer { fixture.close() }
+            let hosting = NSHostingView(rootView: AnyView(EmptyView()))
+
+            fixture.placeToggle(atX: 400, width: 32)
+            let beyond = try XCTUnwrap(
+                WorkSwitcherTitlebarHost.computeFrame(
+                    in: fixture.titlebarView(),
+                    window: fixture.window,
+                    hosting: hosting
+                )
+            )
+            XCTAssertEqual(beyond.width, 280, accuracy: 2.0, "Toggle past the divider must not shrink the picker")
+
+            fixture.placeToggle(atX: 200, width: 32)
+            let clamped = try XCTUnwrap(
+                WorkSwitcherTitlebarHost.computeFrame(
+                    in: fixture.titlebarView(),
+                    window: fixture.window,
+                    hosting: hosting
+                )
+            )
+            XCTAssertEqual(clamped.width, 196, accuracy: 2.0, "Toggle inside the strip clamps maxX with a 4pt gap")
+            XCTAssertGreaterThanOrEqual(clamped.width, WorkSwitcherTitlebarHost.minimumSwitcherWidth)
+
+            fixture.placeToggle(atX: 40, width: 32)
+            let narrowTitlebar = try fixture.titlebarView()
+            XCTAssertNil(
+                WorkSwitcherTitlebarHost.computeFrame(
+                    in: narrowTitlebar,
+                    window: fixture.window,
+                    hosting: hosting
+                ),
+                "A strip narrower than the minimum usable width must fail so the sidebar keeps the picker"
+            )
+
+            let host = WorkSwitcherTitlebarHost()
+            defer { host.detach() }
+            XCTAssertFalse(
+                host.update(
+                    window: fixture.window,
+                    content: AnyView(WorkSwitcherSidebarToolbarContent(model: model)),
+                    isPresented: true
+                ),
+                "Install must report failure when computeFrame returns nil"
+            )
+        }
+    }
+
+    func testFindTitlebarViewSearchesChildWindowsAndConvertsAcrossWindows() throws {
+        let parent = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        parent.isReleasedWhenClosed = false
+        defer { parent.close() }
+
+        let child = NSWindow(
+            contentRect: NSRect(x: 40, y: 80, width: 400, height: 80),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        child.isReleasedWhenClosed = false
+        defer { child.close() }
+        parent.addChildWindow(child, ordered: .above)
+
+        let found = try XCTUnwrap(
+            WorkSwitcherTitlebarHost.findTitlebarView(in: parent),
+            "Native full-screen chrome can host the titlebar on a child window"
+        )
+        XCTAssertEqual(found.window, child)
+
+        let source = NSView(frame: NSRect(x: 10, y: 5, width: 20, height: 10))
+        parent.contentView?.addSubview(source)
+        let converted = WorkSwitcherTitlebarHost.convert(source.bounds, from: source, to: found)
+        let expected = {
+            let inParent = source.convert(source.bounds, to: nil)
+            let screen = parent.convertToScreen(inParent)
+            let inChild = child.convertFromScreen(screen)
+            return found.convert(inChild, from: nil)
+        }()
+        XCTAssertEqual(converted.origin.x, expected.origin.x, accuracy: 1.0)
+        XCTAssertEqual(converted.origin.y, expected.origin.y, accuracy: 1.0)
+        XCTAssertEqual(converted.size.width, expected.size.width, accuracy: 1.0)
+        XCTAssertEqual(converted.size.height, expected.size.height, accuracy: 1.0)
+    }
+
+    func testFindTitlebarViewDoesNotStealAnotherWindowsFullScreenToolbar() {
+        let owner = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        owner.isReleasedWhenClosed = false
+        defer { owner.close() }
+
+        let other = FullScreenStyleMaskWindow(
+            contentRect: NSRect(x: 200, y: 80, width: 800, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        other.isReleasedWhenClosed = false
+        defer { other.close() }
+
+        XCTAssertNotNil(
+            WorkSwitcherTitlebarHost.findTitlebarView(in: other),
+            "The unrelated full-screen-named window must still expose its own titlebar"
+        )
+        XCTAssertNil(
+            WorkSwitcherTitlebarHost.findTitlebarView(in: owner),
+            "A window must not install into another window's FullScreen-named toolbar"
+        )
+        XCTAssertNotEqual(
+            WorkSwitcherTitlebarHost.findTitlebarView(in: owner),
+            WorkSwitcherTitlebarHost.findTitlebarView(in: other)
+        )
+    }
+
+    func testTitlebarHostLabelFollowsNavigatorKanbanModeSwitch() throws {
+        try withDefaults { defaults in
+            let alpha = product("Alpha")
+            let model = model(defaults)
+            model.products = [alpha]
+            model.selectWorkProduct(alpha.id)
+            model.projectsByProductID[alpha.id] = [project("One")]
+            model.toggleProjectFilter("One")
+            model.setWorkViewMode(.kanban)
+            model.presentationUpdates.flush()
+            XCTAssertEqual(model.workProductSwitcherLabel, "Alpha")
+            XCTAssertEqual(model.workSwitcherLabel, "Alpha · One")
+
+            let fixture = TitlebarHostFixture(sidebarWidth: 280)
+            defer { fixture.close() }
+            let host = WorkSwitcherTitlebarHost()
+            defer { host.detach() }
+            XCTAssertTrue(
+                host.update(
+                    window: fixture.window,
+                    content: AnyView(WorkSwitcherSidebarToolbarContent(model: model)),
+                    isPresented: true
+                )
+            )
+            let container = try XCTUnwrap(host.installedContainerView)
+
+            XCTAssertEqual(try XCTUnwrap(switcherLabel(in: container)), "Switch product: Alpha")
+
+            model.setWorkViewMode(.navigator)
+            model.presentationUpdates.flush()
+            host.update(
+                window: fixture.window,
+                content: AnyView(WorkSwitcherSidebarToolbarContent(model: model)),
+                isPresented: true
+            )
+            XCTAssertEqual(try XCTUnwrap(switcherLabel(in: container)), "Switch product or project: Alpha · One")
+
+            model.setWorkViewMode(.kanban)
+            model.presentationUpdates.flush()
+            host.update(
+                window: fixture.window,
+                content: AnyView(WorkSwitcherSidebarToolbarContent(model: model)),
+                isPresented: true
+            )
+            XCTAssertEqual(try XCTUnwrap(switcherLabel(in: container)), "Switch product: Alpha")
+        }
+    }
+
+    func testTitlebarHostedMenuUsesInjectedOpenAttentions() {
+        withDefaults { defaults in
+            let alpha = product("Alpha")
+            let model = model(defaults)
+            model.products = [alpha]
+            model.selectWorkProduct(alpha.id)
+            model.projectsByProductID[alpha.id] = [project("One")]
+            model.toggleProjectFilter("One")
+            model.applyEventForTest(.attentionGroupsList(
+                productID: alpha.id,
+                groups: [
+                    AttentionGroup(
+                        id: "atg_one",
+                        productID: alpha.id,
+                        shortID: nil,
+                        kind: "question",
+                        associationProjectID: "One",
+                        associationTaskID: nil,
+                        sourceKind: "design_doc",
+                        sourceTaskID: nil,
+                        sourceRunID: nil,
+                        sourceDocPath: "docs/foo.md",
+                        sourceDocRepoRemoteURL: nil,
+                        sourceDocBranch: nil,
+                        groupingKey: "k_one",
+                        generation: 0,
+                        state: "open",
+                        producedArtifactKind: nil,
+                        producedArtifactRef: nil,
+                        createdAt: "2026-06-01T00:00:00Z",
+                        actionedAt: nil,
+                        dismissedAt: nil
+                    ),
+                ],
+                members: []
+            ))
+            model.presentationUpdates.flush()
+            XCTAssertGreaterThan(model.navigatorProjectAttentionCount, 0)
+            XCTAssertTrue(WorkSwitcherMenu.choices(for: model).contains(.projectNotifications))
+
+            var opened = 0
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 320, height: 420),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            let host = NSHostingView(rootView: WorkSwitcherMenu(
+                model: model,
+                openAttentions: { opened += 1 },
+                dismiss: {}
+            ))
+            window.contentView = host
+            defer { window.close() }
+            pump(host)
+
+            let choices = WorkSwitcherMenu.choices(for: model)
+            let index = choices.firstIndex(of: .projectNotifications) ?? 0
+            @MainActor func key(_ characters: String, code: UInt16) {
+                let event = NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: [],
+                    timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                    characters: characters, charactersIgnoringModifiers: characters,
+                    isARepeat: false, keyCode: code
+                )!
+                window.firstResponder?.keyDown(with: event)
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            for _ in 0..<index {
+                key("\u{F701}", code: 125)
+            }
+            key("\r", code: 36)
+            XCTAssertEqual(opened, 1, "Titlebar-hosted picker must fire the injected open-attentions action")
+        }
+    }
+
     private func findSwitcherAccessibilityFrame<V: View>(in rootView: V) -> NSRect? {
         AccessibilityTestHelpers.withAccessibilityTree {
             let window = NSWindow(
@@ -480,13 +936,149 @@ final class WorkSwitcherTests: XCTestCase {
         let getter = unsafeBitCast(node.method(for: selector), to: Getter.self)
         return getter(node, selector)
     }
+
+    private func switcherLabel(in container: WorkSwitcherTitlebarContainer) -> String? {
+        AccessibilityTestHelpers.withAccessibilityTree {
+            pump(container.hosting)
+            guard let node = AccessibilityTestHelpers.findIdentifier("work.recentSwitcher", in: container) else {
+                return nil
+            }
+            return AccessibilityTestHelpers.label(of: node)
+        }
+    }
+
+    private func pump(_ view: NSView) {
+        for _ in 0..<8 {
+            view.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+    }
+}
+
+/// Reports `.fullScreen` in its style mask without a real full-screen transition,
+/// which AppKit forbids setting directly.
+private final class FullScreenStyleMaskWindow: NSWindow {
+    override var styleMask: NSWindow.StyleMask {
+        get { super.styleMask.union(.fullScreen) }
+        set { super.styleMask = newValue }
+    }
+}
+
+/// A real `NSToolbar` reparents its item views under autolayout and aborts layout
+/// when the test moves the toggle into the titlebar, so the fixture reports a stub
+/// toolbar that only exposes the items the host inspects.
+private final class StubToolbar: NSToolbar {
+    private let stubItems: [NSToolbarItem]
+
+    init(items: [NSToolbarItem]) {
+        stubItems = items
+        super.init(identifier: NSToolbar.Identifier("work-switcher-stub-\(UUID().uuidString)"))
+    }
+
+    override var items: [NSToolbarItem] { stubItems }
+}
+
+private final class ToolbarStubWindow: NSWindow {
+    var stubToolbar: NSToolbar?
+
+    override var toolbar: NSToolbar? {
+        get { stubToolbar }
+        set { stubToolbar = newValue }
+    }
+}
+
+@MainActor
+private final class TitlebarHostFixture {
+    let window: NSWindow
+    let split: NSSplitView
+    private let toggleView: NSView
+    private let toolbarDelegate: SidebarToggleToolbarDelegate
+
+    init(sidebarWidth: CGFloat) {
+        let window = ToolbarStubWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let split = NSSplitView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
+        split.isVertical = true
+        let sidebar = NSView(frame: NSRect(x: 0, y: 0, width: sidebarWidth, height: 600))
+        let detail = NSView(frame: NSRect(x: sidebarWidth + 1, y: 0, width: 900 - sidebarWidth - 1, height: 600))
+        split.addArrangedSubview(sidebar)
+        split.addArrangedSubview(detail)
+        window.contentView = split
+        split.setPosition(sidebarWidth, ofDividerAt: 0)
+        split.layoutSubtreeIfNeeded()
+        window.contentView?.superview?.layoutSubtreeIfNeeded()
+
+        let toggleView = NSView(frame: NSRect(x: 400, y: 8, width: 32, height: 28))
+        let toolbarDelegate = SidebarToggleToolbarDelegate(view: toggleView)
+        window.stubToolbar = StubToolbar(items: [toolbarDelegate.item])
+
+        self.window = window
+        self.split = split
+        self.toggleView = toggleView
+        self.toolbarDelegate = toolbarDelegate
+        placeToggle(atX: 400, width: 32)
+    }
+
+    func titlebarView() throws -> NSView {
+        try XCTUnwrap(
+            WorkSwitcherTitlebarHost.findTitlebarView(in: window),
+            "Titled test window must expose NSTitlebarView"
+        )
+    }
+
+    func placeToggle(atX x: CGFloat, width: CGFloat) {
+        guard let titlebar = WorkSwitcherTitlebarHost.findTitlebarView(in: window) else { return }
+        if toggleView.superview !== titlebar {
+            titlebar.addSubview(toggleView)
+        }
+        toggleView.frame = NSRect(x: x, y: 8, width: width, height: 28)
+
+    }
+
+    func close() {
+        window.close()
+    }
+}
+
+@MainActor
+private final class SidebarToggleToolbarDelegate: NSObject, NSToolbarDelegate {
+    let item: NSToolbarItem
+
+    init(view: NSView) {
+        let item = NSToolbarItem(itemIdentifier: NSToolbarItem.Identifier("boss.sidebarToggle"))
+        item.view = view
+        self.item = item
+        super.init()
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [item.itemIdentifier]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [item.itemIdentifier]
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        item
+    }
 }
 
 private struct NavigatorSidebarTestHost: View {
     let model: ChatViewModel
+    var showsSwitcherInSidebar: Bool = true
     @FocusState private var focus: NavigatorFocus?
 
     var body: some View {
-        WorkNavigatorSidebar(model: model, focus: $focus)
+        WorkNavigatorSidebar(model: model, focus: $focus, showsSwitcherInSidebar: showsSwitcherInSidebar)
     }
 }

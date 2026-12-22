@@ -15,11 +15,12 @@ struct ContentView: View {
     // entire model at this root schedules AppKit layout for every task payload,
     // even when the equatable window body does not run.
     var model: ChatViewModel? = nil
+    var isWindowFullScreenOverride: Bool? = nil
     var body: some View {
         if let model {
-            WindowContentView(model: model).equatable()
+            WindowContentView(model: model, isWindowFullScreenOverride: isWindowFullScreenOverride).equatable()
         } else {
-            EnvironmentContentView()
+            EnvironmentContentView(isWindowFullScreenOverride: isWindowFullScreenOverride)
         }
     }
 }
@@ -27,9 +28,10 @@ struct ContentView: View {
 /// Compatibility entry for existing capture harnesses that supply only an
 /// environment object. The app and performance harness use explicit identity.
 private struct EnvironmentContentView: View {
+    var isWindowFullScreenOverride: Bool? = nil
     @EnvironmentObject private var model: ChatViewModel
     var body: some View {
-        ContentView(model: model)
+        ContentView(model: model, isWindowFullScreenOverride: isWindowFullScreenOverride)
     }
 }
 
@@ -59,15 +61,40 @@ struct CoordinatorModelRecreateActions: View {
 /// Board payloads belong to the board's row observers, not the window root.
 private struct WindowContentView: View, @MainActor Equatable {
     let model: ChatViewModel
+    var isWindowFullScreenOverride: Bool? = nil
     @EnvironmentObject private var updateModel: UpdateModel
     @StateObject private var windowUpdates: WindowPresentationUpdates
+    @StateObject private var fullScreenObserver = WindowFullScreenObserver()
+    @StateObject private var titlebarInstall = WorkSwitcherTitlebarInstallState()
 
-    init(model: ChatViewModel) {
+    init(model: ChatViewModel, isWindowFullScreenOverride: Bool? = nil) {
         self.model = model
+        self.isWindowFullScreenOverride = isWindowFullScreenOverride
         _windowUpdates = StateObject(wrappedValue: WindowPresentationUpdates(model: model))
     }
 
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.model === rhs.model }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.isWindowFullScreenOverride == rhs.isWindowFullScreenOverride
+    }
+
+    private var isWindowFullScreen: Bool {
+        isWindowFullScreenOverride ?? fullScreenObserver.isFullScreen
+    }
+
+    private var switcherPlacement: WorkSwitcherPlacement? {
+        WorkSwitcherToolbar.placement(
+            navigationMode: model.navigationMode,
+            isWorkSidebarHidden: model.isWorkSidebarHidden,
+            isWindowFullScreen: isWindowFullScreen
+        )
+    }
+
+    private var resolvedSwitcherPlacement: WorkSwitcherPlacement? {
+        WorkSwitcherToolbar.resolvedPlacement(
+            planned: switcherPlacement,
+            titlebarMounted: titlebarInstall.isMounted
+        )
+    }
     #if canImport(GhosttyKit)
     @StateObject private var workersWorkspace = WorkersWorkspaceModel()
     @StateObject private var bossPane = BossPaneModel()
@@ -181,6 +208,16 @@ private struct WindowContentView: View, @MainActor Equatable {
         }
         .windowTitlebarAccessory(isPresented: hasChromeBanners) {
             chromeBanners
+        }
+        .background {
+            WorkSwitcherTitlebarAnchor(
+                model: model,
+                observer: fullScreenObserver,
+                install: titlebarInstall,
+                isPresented: switcherPlacement == .sidebarToolbar,
+                openWindow: openWindow
+            )
+            .frame(width: 0, height: 0)
         }
         .confirmationDialog(
             model.coordinatorModelRecreateConfirmation?.dialogTitle ?? "Restart Picard with a new model?",
@@ -773,10 +810,11 @@ private struct WindowContentView: View, @MainActor Equatable {
     /// picker pinned at the top whenever active products exist).
     @ViewBuilder
     private var workSidebar: some View {
+        let showsInSidebar = resolvedSwitcherPlacement == .sidebar
         if model.navigator.mode == .navigator {
-            WorkNavigatorSidebar(model: model, focus: $navigatorFocus).equatable()
+            WorkNavigatorSidebar(model: model, focus: $navigatorFocus, showsSwitcherInSidebar: showsInSidebar).equatable()
         } else {
-            WorkSidebarView(model: model).equatable()
+            WorkSidebarView(model: model, showsSwitcherInSidebar: showsInSidebar).equatable()
         }
     }
 
@@ -827,7 +865,7 @@ private struct WindowContentView: View, @MainActor Equatable {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Select a product")
                         .font(.title3.weight(.semibold))
-                    Text(WorkSwitcherToolbar.selectProductInstruction(isWorkSidebarHidden: model.isWorkSidebarHidden))
+                    Text(WorkSwitcherToolbar.selectProductInstruction(placement: resolvedSwitcherPlacement))
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
