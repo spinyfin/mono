@@ -592,6 +592,17 @@ final class RevealClearsFiltersTests: XCTestCase {
         XCTAssertEqual(model.revealScrollTarget, "target")
     }
 
+    func testNavigatorTreeCanOmitKanbanPinsUntilReturningToKanban() {
+        let model = makeModel()
+        model.engine.doneRequests.pin("yesterday", productID: "prod_test", expanded: true)
+        model.navigator.mode = .navigator
+        model.engine.doneRequests.setPagedHistory(true, productID: "prod_test")
+        let paged = model.engine.doneRequests.selection(productID: "prod_test", requestID: "navigator-tree")
+        XCTAssertTrue(model.acceptDoneSelection(WorkDoneMetadata(selection: paged), productID: "prod_test"))
+        model.navigator.mode = .kanban
+        XCTAssertFalse(model.acceptDoneSelection(WorkDoneMetadata(selection: paged), productID: "prod_test"))
+    }
+
     func testBufferedRevealRereadsAfterNewerTreeOrMutation() throws {
         for newerTree in [false, true] {
             let model = makeModel()

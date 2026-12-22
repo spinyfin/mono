@@ -1569,12 +1569,9 @@ mod tests {
             db.folded_reveal_parent_issue("task_missing").unwrap(),
             Some("its parent task was deleted")
         );
-        db.connect()
-            .unwrap()
-            .execute_batch("ALTER TABLE tasks RENAME COLUMN parent_task_id TO unavailable_parent")
-            .unwrap();
+        db.connect().unwrap().execute_batch("DROP TABLE tasks").unwrap();
         let error = db.folded_reveal_parent_issue("task_missing").unwrap_err().to_string();
-        assert!(error.contains("parent_task_id"), "{error}");
+        assert!(error.contains("no such table: tasks"), "{error}");
     }
 
     // ── slugify ─────────────────────────────────────────────────────────────

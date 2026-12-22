@@ -436,7 +436,8 @@ extension ChatViewModel {
         guard let selection = metadata.selection else { return metadata.summaries.isEmpty }
         // A reveal pins before its replacement tree is sent. An older tree
         // must not erase the target during that scheduling gap.
-        guard engine.doneRequests.coversPinnedBuckets(selection, productID: productID) else { return false }
+        if !usesPagedDoneHistory,
+           !engine.doneRequests.coversPinnedBuckets(selection, productID: productID) { return false }
         guard let current = engine.doneRequests.current(productID: productID) else { return true }
         return selection == current
     }
