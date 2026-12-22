@@ -357,9 +357,11 @@ final class WorkSwitcherTitlebarHost {
         }),
            let toggleView = toggleItem.view,
            toggleView.window != nil,
-           isEffectivelyVisible(toggleView) {
+           isUnhiddenInHierarchy(toggleView) {
             // A hidden or reparenting toolbar item can retain its old frame.
             // Reserve only space occupied by a visible control in this strip.
+            // Do not sample `visibleRect` here: it can force a toolbar layout
+            // while this method already runs from a layout pass.
             let toggleRect = convert(toggleView.bounds, from: toggleView, to: titlebarView)
             if toggleRect.intersects(titlebarView.bounds), toggleRect.minX > originX && toggleRect.minX < maxX {
                 maxX = toggleRect.minX - 4
@@ -408,13 +410,17 @@ final class WorkSwitcherTitlebarHost {
         max(normal, visibleButtonFrames.map(\.maxX).max() ?? normal)
     }
 
-    static func isEffectivelyVisible(_ view: NSView) -> Bool {
+    static func isUnhiddenInHierarchy(_ view: NSView) -> Bool {
         var ancestor: NSView? = view
         while let current = ancestor {
             if current.isHidden || current.alphaValue <= 0 { return false }
             ancestor = current.superview
         }
-        return !view.visibleRect.isEmpty
+        return true
+    }
+
+    static func isEffectivelyVisible(_ view: NSView) -> Bool {
+        isUnhiddenInHierarchy(view) && !view.visibleRect.isEmpty
     }
 
     /// Native full screen can reparent the toolbar into an
