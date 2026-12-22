@@ -6,6 +6,7 @@ pub use super::worker_routes::*;
 pub use super::worker_routes::{executions, work_items, worker_events};
 pub use super::*;
 pub use boss_engine_app_test_support::prelude::*;
+pub use boss_engine_app_test_support::worker_helpers::register_idle_worker;
 pub use boss_engine_app_test_support::{tmux_stub, worker_helpers::*};
 pub use boss_engine_completion::{PaneReleaseOutcome, ProbeQueuer, WorkerPaneReleaser};
 pub use boss_engine_runtime::config::RuntimeConfig;

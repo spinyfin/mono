@@ -1,7 +1,7 @@
 //! Test-only forwarding to the production server.
 
 use super::TestServer;
-use crate::app::pane_ops::{FocusPaneError, InterruptPaneError, OpenDocumentError, RevealItemError, SendInputError};
+use crate::app::pane_ops::{FocusPaneError, InterruptPaneError, OpenDocumentError, SendInputError};
 use crate::app::readoption::IngressReadoption;
 use crate::app::tmux_teardown::TmuxTeardownOutcome;
 use crate::app::*;
@@ -114,7 +114,6 @@ impl TestServer {
     pub fn interrupt_plan_for_run(&self, run_id: &str) -> Option<boss_engine_driver::InterruptPlan> {
         self.inner.interrupt_plan_for_run(run_id)
     }
-
 
     pub async fn open_document(&self, path: &str) -> Result<(), OpenDocumentError> {
         self.inner.open_document(path).await

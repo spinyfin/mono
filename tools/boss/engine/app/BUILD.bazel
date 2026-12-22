@@ -256,6 +256,7 @@ rust_test(
 )
 
 _BOARD_DISPATCH_DEPS = [
+    ":app_test_support",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/core:runtime_test_support",
     "//tools/boss/engine/dispatch:dispatch_test_support",
