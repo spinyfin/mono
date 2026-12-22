@@ -176,6 +176,7 @@ async fn solo_delta_batch_renders_delta_brief_with_prior_findings_and_light_tier
                 freshness: Some(PreMergeTargetFreshness::Current),
                 deletions: Some(Vec::new()),
                 severity_gate_bar: Default::default(),
+                post_merge_pr_metadata_followup_completion: true,
             },
         )
         .unwrap()

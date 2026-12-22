@@ -431,6 +431,7 @@ async fn ci_state_does_not_attribute_prior_head_checks_after_head_moving_writers
             freshness: Some(boss_engine::work::PreMergeTargetFreshness::Current),
             deletions: Some(vec![]),
             severity_gate_bar: Default::default(),
+            post_merge_pr_metadata_followup_completion: true,
         },
     )?;
 

@@ -59,7 +59,7 @@ pub struct ReviewerReportDestination {
 
 impl ReviewOrigin {
     /// Public PR reference for worker-facing revision instructions.
-    fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         match self.pr_number {
             Some(pr) => format!("PR #{pr}"),
             None => "the reviewed PR".to_owned(),
@@ -143,16 +143,6 @@ pub fn render_post_merge_followup_provenance(origin_pr_url: &str) -> String {
 /// or the collapse silently stops applying — it does not affect what a
 /// worker reads either way.
 pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin) -> String {
-    let severity_rank = |s: &ReviewFindingSeverity| match s {
-        ReviewFindingSeverity::Critical => 0u8,
-        ReviewFindingSeverity::High => 1,
-        ReviewFindingSeverity::Medium => 2,
-        ReviewFindingSeverity::Low => 3,
-    };
-
-    let mut findings = result.findings.clone();
-    findings.sort_by_key(|f| severity_rank(&f.severity));
-
     let mut out = format!(
         "Automated PR review of {} found {} finding(s) requiring attention.\n\
          {REVISION_CLOSE_SENTENCE}\n\
@@ -214,8 +204,24 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
          ```\n\
          \n",
         origin.describe(),
-        findings.len()
+        result.findings.len()
     );
+    append_rendered_findings(&mut out, result);
+    out
+}
+
+/// Append each finding section and the review summary. Shared with
+/// post-merge follow-up briefs so description-only and mixed shapes list
+/// the same finding text as a pre-merge revision.
+pub(crate) fn append_rendered_findings(out: &mut String, result: &ReviewResult) {
+    let severity_rank = |s: &ReviewFindingSeverity| match s {
+        ReviewFindingSeverity::Critical => 0u8,
+        ReviewFindingSeverity::High => 1,
+        ReviewFindingSeverity::Medium => 2,
+        ReviewFindingSeverity::Low => 3,
+    };
+    let mut findings = result.findings.clone();
+    findings.sort_by_key(|f| severity_rank(&f.severity));
 
     for f in &findings {
         let loc = f.location.as_deref().map(|l| format!(" ({l})")).unwrap_or_default();
@@ -271,7 +277,6 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
     }
 
     out.push_str(&format!("**Review summary:** {}\n", result.summary));
-    out
 }
 
 /// The one PR comment that carries the findings revision bar `bar` stopped

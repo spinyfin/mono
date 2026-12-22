@@ -482,6 +482,7 @@ impl ReviewWakeupFixture {
                     freshness: Some(PreMergeTargetFreshness::Current),
                     deletions: Some(vec![]),
                     severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove,
+                    post_merge_pr_metadata_followup_completion: true,
                 },
                 false,
             )

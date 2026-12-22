@@ -614,6 +614,13 @@ impl WorkerCompletionHandler {
                 }
             }
             DeclaredPrResolution::NoneFound { detail } => {
+                if let Some(outcome) = crate::on_heap(|| {
+                    self.try_complete_description_only_followup(execution, boss_protocol::RunDoneOutcome::Delivered)
+                })
+                .await
+                {
+                    return outcome;
+                }
                 return self.finalize_declared_delivery_without_pr(execution, &detail).await;
             }
             DeclaredPrResolution::Transient { detail } => {
@@ -633,6 +640,9 @@ impl WorkerCompletionHandler {
             return self
                 .refuse_foreign_pr_binding(execution, &pr_url, &conflict, "run_done")
                 .await;
+        }
+        if let Some(outcome) = crate::on_heap(|| self.refuse_unedited_origin_on_mixed_delivery(execution)).await {
+            return outcome;
         }
 
         // Successful resolution has already verified the base, or skipped it

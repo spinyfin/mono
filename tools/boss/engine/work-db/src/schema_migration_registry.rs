@@ -1124,6 +1124,11 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: pr_metadata_followup_baseline::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: pr_metadata_followup_baseline::migrate,
+        },
+        Migration {
             id: finding_dispositions::MIGRATION_ID.into(),
             legacy_version: None,
             apply: finding_dispositions::migrate,

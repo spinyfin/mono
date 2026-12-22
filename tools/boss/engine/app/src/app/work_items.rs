@@ -259,6 +259,9 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
                     .feature_flags
                     .is_enabled("deferred_scope_classified_routing"),
                 owner_approved_ci_rerun: owner_approved_ci_rerun_enabled,
+                post_merge_pr_metadata_followup_completion: server_state
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::POST_MERGE_PR_METADATA_FOLLOWUP_COMPLETION_FLAG),
             },
         )
     };

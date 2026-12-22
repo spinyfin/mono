@@ -826,6 +826,8 @@ pub(super) struct ItemAnswerContext<'a> {
     pub classified_routing: bool,
     #[builder(default = true)]
     pub owner_approved_ci_rerun: bool,
+    #[builder(default = true)]
+    pub post_merge_pr_metadata_followup_completion: bool,
 }
 
 /// Per-item asking metadata passed to [`apply_item_answer_in_tx`].
@@ -1329,6 +1331,7 @@ pub(super) fn apply_item_answer_in_tx(
                     tx,
                     pr_checker: ctx.pr_checker,
                     attribution,
+                    post_merge_pr_metadata_followup_completion: ctx.post_merge_pr_metadata_followup_completion,
                 },
                 task,
                 &question.question,

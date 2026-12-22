@@ -43,6 +43,7 @@ mod diff_embed;
 mod parsing;
 pub use diff_embed::bounded_review_diff;
 mod post_merge_render;
+mod pr_metadata_finding;
 mod render;
 mod review_yield;
 mod scope_gate_prompt;
@@ -72,6 +73,11 @@ pub use parsing::{
     review_result_from_candidates,
 };
 pub use post_merge_render::{render_post_merge_reviewer_claude_md, render_post_merge_reviewer_initial_prompt};
+pub use pr_metadata_finding::{
+    PrMetadataEditRefusal, PrMetadataFindingClass, classify_description_findings, classify_finding_files,
+    classify_review_result_findings, is_pr_metadata_file, metadata_finding_texts_from_description,
+    metadata_finding_texts_from_result, quoted_spans, render_post_merge_followup_brief, verify_pr_metadata_edit,
+};
 pub use render::{
     ParsedRevisionFinding, REVISION_CLOSE_SENTENCE, REVISION_HARD_RULE_HEADING, ReviewOrigin,
     ReviewerReportDestination, parse_revision_findings, render_batch_reviewer_initial_prompt, render_below_bar_comment,

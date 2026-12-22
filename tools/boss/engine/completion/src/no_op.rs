@@ -128,6 +128,13 @@ impl WorkerCompletionHandler {
         contribution: Option<ContributionEvidence>,
         attention: Option<CreateAttentionItemInput>,
     ) -> StopOutcome {
+        if let Some(outcome) = on_heap(|| {
+            self.try_complete_description_only_followup(execution, boss_protocol::RunDoneOutcome::NoChangesNeeded)
+        })
+        .await
+        {
+            return outcome;
+        }
         // Both the proposal seam and the ordinary Stop path must verify a
         // primary workspace before accepting its no-changes-needed declaration.
         if should_enqueue_reviewer_for_primary(&execution.kind) {

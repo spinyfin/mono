@@ -1010,6 +1010,7 @@ async fn sweep_records_the_head_of_a_revision_deferred_for_a_full_pool() {
             freshness: Some(crate::work::PreMergeTargetFreshness::Current),
             deletions: Some(Vec::new()),
             severity_gate_bar: Default::default(),
+            post_merge_pr_metadata_followup_completion: true,
         },
     )
     .unwrap();

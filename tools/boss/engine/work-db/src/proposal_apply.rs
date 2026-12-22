@@ -1795,7 +1795,10 @@ fn apply_run_done(
         replace_file_count_allowance_marker(payload_json, None)?;
     }
 
+    let skip_review_outcomes = flags.post_merge_pr_metadata_followup_completion
+        && super::pr_metadata_followup_baseline::is_description_only_pr_metadata_followup(tx, execution_id)?;
     if payload.outcome != boss_protocol::RunDoneOutcome::Blocked
+        && !skip_review_outcomes
         && let Err(err) = super::review_outcomes::require_complete(tx, execution_id)
     {
         return Ok(ApplyDecision::Rejected(err.to_string()));

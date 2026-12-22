@@ -560,6 +560,16 @@ declare_attention_kinds! {
          replacement), so reconciliation clears it then. A binding that already existed at raise time is not \
          corrective and never clears the row.";
 
+    /// Filed when a post-merge follow-up's origin PR title/body baseline was
+    /// never pinned before the first worker run, so the engine cannot verify
+    /// the edit automatically. Keeps the follow-up visible (not parked) and
+    /// suppresses re-nudging while open.
+    PR_METADATA_BASELINE_MISSING_ATTENTION_KIND = "pr_metadata_baseline_missing",
+        ClearedBy::HumanDecision,
+        "The origin PR's reviewed title and body were not captured before the first worker run, \
+         so the engine cannot verify an edit automatically. A human must inspect the merged PR \
+         before closing or re-filing.";
+
     /// `work_attention_items.kind` filed when a pre-merge batch cannot be
     /// admitted because the review pool's weighted reservation accounting is
     /// at capacity. The deferred-admission sweep resolves it when a batch is

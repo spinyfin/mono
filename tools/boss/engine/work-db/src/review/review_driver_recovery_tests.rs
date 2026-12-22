@@ -320,6 +320,7 @@ fn completed_report_finishes_all_held_batch_and_retains_findings() {
                     freshness: Some(crate::PreMergeTargetFreshness::Current),
                     deletions: Some(vec![]),
                     severity_gate_bar: Default::default(),
+                    post_merge_pr_metadata_followup_completion: true,
                 },
             )
             .unwrap();

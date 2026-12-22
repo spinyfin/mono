@@ -273,6 +273,53 @@ pub(crate) fn accept(
     }))
 }
 
+/// Record `not_applicable` outcomes for a description-only follow-up that
+/// edited the merged origin PR. `fixed` cannot be used: there is no
+/// remediation commit SHA.
+pub(crate) fn record_description_only_resolutions(tx: &Transaction<'_>, execution_id: &str) -> Result<()> {
+    let Some(assigned) = assignment(tx, execution_id)? else {
+        return Ok(());
+    };
+    if latest_outcomes(tx, &assigned.verdict_id, Some(execution_id))?.is_some() {
+        return Ok(());
+    }
+    let outcomes: Vec<ReviewFindingOutcome> = assigned
+        .finding_ids
+        .iter()
+        .map(|finding_id| ReviewFindingOutcome {
+            finding_id: finding_id.clone(),
+            outcome: ReviewFindingDisposition::NotApplicable,
+            reason: Some("resolved by editing the merged origin PR; no remediation commit".into()),
+            commit_sha: None,
+        })
+        .collect();
+    let submission = ReviewOutcomesProposalPayload { outcomes };
+    validate_set(&assigned, &submission)?;
+    let stored = StoredOutcomes {
+        submission,
+        pr_url: assigned.pr_url.clone(),
+    };
+    let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
+    let now = now_string();
+    tx.execute(
+        "INSERT INTO worker_proposals
+             (id, execution_id, work_item_id, kind, payload_json, idempotency_key, state,
+              applied_ref, decided_by, decision_reason, decided_at, created_at)
+         VALUES (?1, ?2, ?3, 'review_outcomes', ?4, ?5, 'applied', ?6, 'policy',
+                 'description-only origin PR edit; no remediation commit', ?7, ?7)",
+        params![
+            next_id("prp"),
+            execution_id,
+            execution.work_item_id,
+            serde_json::to_string(&stored)?,
+            format!("pr-metadata-followup-outcomes:{execution_id}"),
+            assigned.verdict_id,
+            now,
+        ],
+    )?;
+    Ok(())
+}
+
 /// Both declaration and terminal writes enforce this, including legacy completion paths.
 pub(crate) fn require_complete(conn: &Connection, execution_id: &str) -> Result<()> {
     let Some(assigned) = assignment(conn, execution_id)? else {
