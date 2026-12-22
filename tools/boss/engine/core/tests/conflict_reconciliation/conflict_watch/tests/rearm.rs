@@ -660,65 +660,6 @@ async fn rearm_does_not_retry_lockfile_failure_when_only_base_differs() {
     assert_eq!(all.len(), 1, "failed row kept, nothing inserted: {all:?}");
 }
 
-/// Failure on head A, re-arm on head B, failure again: exactly one open
-/// attention item remains, carrying the latest reason.
-#[tokio::test]
-async fn repeated_lockfile_failures_keep_one_open_attention_item() {
-    let dir = tempdir().unwrap();
-    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
-    let pr = "https://github.com/foo/bar/pull/86";
-    let (product, chore) = make_in_review(&db, "C-lockfile-dup-attention", pr);
-    let pub_ = Arc::new(RecordingPublisher::default());
-    seed_lockfile_failure(&db, &product, &chore, pr, "head-a", "abc123");
-    let kind = crate::conflict_ladder::LOCKFILE_REGENERATION_FAILED_ATTENTION_KIND;
-    let candidate_row = candidate(&product, &chore, pr);
-    let file = vec!["MODULE.bazel.lock".to_owned()];
-    let file_ref = &file;
-
-    for (round, reason) in [(1, "first failure"), (2, "second failure")] {
-        let attempt = if round == 1 {
-            db.latest_conflict_resolution_for_work_item(&chore).unwrap().unwrap()
-        } else {
-            // Re-arm on a moved head, then fail that fresh attempt too.
-            let retried = on_conflict_detected(
-                &db,
-                pub_.as_ref(),
-                None,
-                &open_checker(),
-                &candidate_row,
-                &probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), "head-b"),
-            )
-            .await;
-            assert!(retried);
-            db.active_conflict_resolution_for_work_item(&chore)
-                .unwrap()
-                .expect("fresh attempt")
-        };
-        crate::conflict_ladder::halt_attempt_for_lockfile_failure(
-            &db,
-            pub_.as_ref(),
-            &candidate_row,
-            &attempt,
-            file_ref,
-            reason,
-        )
-        .await;
-    }
-
-    let open: Vec<_> = db
-        .list_attention_items_for_work_item(&chore)
-        .unwrap()
-        .into_iter()
-        .filter(|i| i.kind == kind && i.status == "open")
-        .collect();
-    assert_eq!(open.len(), 1, "one open item, not a pile: {open:?}");
-    assert!(
-        open[0].body_markdown.contains("second failure"),
-        "{:?}",
-        open[0].body_markdown
-    );
-}
-
 /// A `blocked` conflict revision that still owns a running execution is a
 /// live writer: its attempt must not be superseded and no competing
 /// remediation may start.

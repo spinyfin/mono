@@ -9,11 +9,19 @@ pub(super) use async_trait::async_trait;
 pub(super) use tempfile::tempdir;
 pub(super) use tokio::sync::Mutex;
 
-pub(super) use super::super::*;
 pub(super) use crate::coordinator::{CubeRepoHandle, CubeWorkspaceLease, RebaseOutcome};
+pub(super) use crate::feature_flags::ConflictDeferralArm;
 pub(super) use crate::merge_poller::{OpenPrStatus, PrLifecycleProbe, PrLifecycleState};
 pub(super) use crate::test_support::*;
+pub(super) use crate::work::PendingMergeCheck;
 pub(super) use crate::work::{CreateExecutionInput, ExecutionKind, ExecutionStatus, WorkDb, WorkItem, WorkItemPatch};
+pub(super) use boss_engine_runtime::conflict_watch::test_support::{
+    on_queue_conflict_eviction, retire_moot_conflict_revisions,
+};
+pub(super) use boss_engine_runtime::conflict_watch::{
+    ConflictRemediationMode, on_conflict_detected, on_conflict_detected_with, on_resolved,
+};
+pub(super) use boss_protocol::{CREATED_VIA_MERGE_CONFLICT_PREFIX, FrontendEvent, TaskKind, TaskStatus};
 
 pub(super) fn make_in_review(db: &WorkDb, name: &str, pr_url: &str) -> (String, String) {
     let product = create_test_product_with_repo(db, &format!("Product-{name}"), Some("git@github.com:foo/bar.git"));
