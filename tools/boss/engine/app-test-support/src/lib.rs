@@ -8,3 +8,5 @@ pub mod prelude;
 pub mod server;
 
 pub use server::*;
+
+pub use boss_engine_app::app::test_api::proposal_prelude;

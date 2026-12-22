@@ -116,7 +116,7 @@ impl ServerState {
                 return TmuxTeardownOutcome::Refused;
             }
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             let override_tmux = self.tmux.test_override.lock().unwrap().clone();
             if let Some(tmux) = override_tmux {
@@ -159,7 +159,7 @@ impl ServerState {
     /// `detach_untracked_worker_viewer`) end-to-end against a scripted
     /// `CommandRunner`, the same way [`Self::reap_tmux_worker_with`]'s own
     /// direct-call tests do.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_tmux_override_for_test(&self, tmux: Tmux) {
         *self.tmux.test_override.lock().unwrap() = Some(tmux);
     }

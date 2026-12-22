@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+boss-worker-processes = { path = "../../worker-processes", optional = true }
 tempfile = { workspace = true, optional = true }
 boss-rpc-handler-context = { path = "../rpc-handler-context" }
 boss-rpc-read-admission = { path = "../rpc-read-admission" }
@@ -93,8 +94,10 @@ sha2 = { workspace = true }
 [features]
 test-support = [
   "dep:tempfile",
+  "dep:boss-worker-processes",
+  "boss-engine-completion/test-support",
+  "boss-engine-live-worker-state/test-support",
   "boss-engine-runtime/test-support",
-  "boss-work-db/test-support",
   "boss-rpc-session-queue/test-support",
 ]
 

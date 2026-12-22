@@ -4,7 +4,6 @@ mod blocking_dialog;
 mod credentials;
 mod frontend_metrics;
 mod guardrail_events;
-mod mismatch_answer_dispatch;
 mod work_tree_delta;
 pub(super) use super::test_api::{engine_request_envelope, make_session_sink, response_envelope, topic_envelope};
 
@@ -12,30 +11,31 @@ pub(super) use super::test_api::{engine_request_envelope, make_session_sink, res
 /// `TempDir` must be kept alive for as long as the `ServerState` is used —
 /// dropping it deletes the backing `state.db`.
 pub(super) fn test_server_state() -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_overrides(ServerStateOverrides::default())
+    let (state, dir) = super::test_api::proposal_server::test_server_state();
+    (state.inner.clone(), dir)
 }
 
 pub(super) fn test_server_state_with_flag_registries(
     flags: Vec<boss_feature_flags::FeatureFlagSpec>,
     experiments: Vec<boss_feature_flags::ExperimentSpec>,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_overrides(ServerStateOverrides {
-        feature_flag_registries: Some((flags, experiments)),
-        ..Default::default()
-    })
+    let (state, dir) = super::test_api::proposal_server::test_server_state_with_flag_registries(flags, experiments);
+    (state.inner.clone(), dir)
 }
 
 pub(super) fn test_server_state_with_overrides(
     overrides: ServerStateOverrides,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_credentials(overrides, test_credentials())
+    let (state, dir) = super::test_api::proposal_server::test_server_state_with_overrides(overrides);
+    (state.inner.clone(), dir)
 }
 
 fn test_server_state_with_credentials(
     overrides: ServerStateOverrides,
     credentials: Credentials,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
-    super::test_api::build_server_state(overrides, credentials)
+    let (state, dir) = super::test_api::proposal_server::test_server_state_with_credentials(overrides, credentials);
+    (state.inner.clone(), dir)
 }
 
 /// Like [`test_server_state`], but wires
@@ -48,23 +48,16 @@ fn test_server_state_with_credentials(
 /// both side-effecting and dependent on host state (pool/capability/
 /// scheduling) rather than deterministic.
 pub(super) fn test_server_state_with_fakes() -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_overrides(ServerStateOverrides {
-        cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
-        execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
-        ..Default::default()
-    })
+    let (state, dir) = super::test_api::proposal_server::test_server_state_with_fakes();
+    (state.inner.clone(), dir)
 }
 
 /// Build a server with deterministic PR state for comment submission.
 pub(super) fn test_server_state_with_pr_state_checker(
     checker: Arc<dyn boss_work_db::PrStateChecker>,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_overrides(ServerStateOverrides {
-        cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
-        execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
-        pr_state_checker: Some(checker),
-        ..Default::default()
-    })
+    let (state, dir) = super::test_api::proposal_server::test_server_state_with_pr_state_checker(checker);
+    (state.inner.clone(), dir)
 }
 
 /// Like [`test_server_state_with_fakes`], but also swaps in a fake
@@ -78,13 +71,9 @@ pub(super) fn test_server_state_with_source_collector(
     collector: boss_engine_completion::review_guide_capture::SourcePacketCollector,
     branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_overrides(ServerStateOverrides {
-        cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
-        execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
-        source_packet_collector: Some(collector),
-        branch_verifier: Some(branch_verifier),
-        ..Default::default()
-    })
+    let (state, dir) =
+        super::test_api::proposal_server::test_server_state_with_source_collector(collector, branch_verifier);
+    (state.inner.clone(), dir)
 }
 
 /// Like [`test_server_state_with_fakes`], but also swaps in a fake
@@ -98,7 +87,11 @@ pub(super) fn test_server_state_with_fakes_and_pr_detector(
     pr_detector: Arc<dyn boss_engine_completion::PrDetector>,
     workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_fakes_pr_detector_and_verifier(pr_detector, workspace_diff_verifier, None)
+    let (state, dir) = super::test_api::proposal_server::test_server_state_with_fakes_and_pr_detector(
+        pr_detector,
+        workspace_diff_verifier,
+    );
+    (state.inner.clone(), dir)
 }
 
 pub(super) fn test_server_state_with_fakes_pr_detector_and_verifier(
@@ -106,110 +99,25 @@ pub(super) fn test_server_state_with_fakes_pr_detector_and_verifier(
     workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
     branch_verifier: Option<Arc<dyn boss_engine_completion::BranchVerifier>>,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_overrides(ServerStateOverrides {
-        cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
-        execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
-        pr_detector: Some(pr_detector),
-        branch_verifier,
-        pr_state_checker: Some(Arc::new(
-            boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open)
-                .with_base(boss_work_db::PrBaseVerdict::DefaultBranch),
-        )),
+    let (state, dir) = super::test_api::proposal_server::test_server_state_with_fakes_pr_detector_and_verifier(
+        pr_detector,
         workspace_diff_verifier,
-        ..Default::default()
-    })
+        branch_verifier,
+    );
+    (state.inner.clone(), dir)
 }
 
-/// [`boss_engine_completion::PrDetector`] stub returning one canned status for
-/// every branch.
-pub(super) struct FixedPrDetector(pub(super) boss_engine_completion::PrStatus);
-
-#[async_trait::async_trait]
-impl boss_engine_completion::PrDetector for FixedPrDetector {
-    async fn detect_pr(
-        &self,
-        _repo_remote_url: &str,
-        _expected_branch: &str,
-    ) -> anyhow::Result<boss_engine_completion::PrStatus> {
-        Ok(self.0.clone())
-    }
-}
-
-/// [`boss_engine_completion::BranchVerifier`] stub whose `fetch_pr_head_ref`
-/// answers a branch the test sets after it knows the execution id (the
-/// server state — and so the verifier — exists before the execution does).
-#[derive(Default)]
-pub(super) struct SettableHeadRefVerifier {
-    head_ref: std::sync::Mutex<Option<String>>,
-}
-
-impl SettableHeadRefVerifier {
-    pub(super) fn set_head_ref(&self, branch: &str) {
-        *self.head_ref.lock().unwrap() = Some(branch.to_owned());
-    }
-}
-
-#[async_trait::async_trait]
-impl boss_engine_completion::BranchVerifier for SettableHeadRefVerifier {
-    async fn fetch_pr_head_ref(&self, _repo_slug: &str, _pr_number: u64) -> anyhow::Result<String> {
-        self.head_ref
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("head ref not configured"))
-    }
-    async fn fetch_pr_head_oid(&self, _: &str, _: u64) -> anyhow::Result<String> {
-        Ok("oid".into())
-    }
-    async fn fetch_pr_head_oid_fresh(&self, _: &str, _: u64) -> anyhow::Result<String> {
-        Ok("oid".into())
-    }
-    async fn fetch_diff_line_count(&self, _: &str, _: &str, _: &str) -> anyhow::Result<u64> {
-        Ok(999)
-    }
-    async fn fetch_pr_base_ref(&self, _: &str, _: u64) -> anyhow::Result<String> {
-        Ok("main".into())
-    }
-    async fn fetch_diff_signature(&self, _: &str, _: &str, _: &str) -> anyhow::Result<String> {
-        Ok("sig".into())
-    }
-    async fn fetch_pr_title_and_body(&self, _: &str, _: u64) -> anyhow::Result<(String, String)> {
-        Ok((String::new(), String::new()))
-    }
-}
-
-pub(super) fn test_server_state_with_fakes_and_branch_verifier(
-    branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
-) -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_fakes_branch_verifier_and_pr_state(branch_verifier, None)
-}
+pub(super) use super::test_api::proposal_server::{FixedPrDetector, SettableHeadRefVerifier};
 
 pub(super) fn test_server_state_with_fakes_branch_verifier_and_pr_state(
     branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
     pr_state_checker: Option<Arc<dyn boss_work_db::PrStateChecker>>,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
-    let temp = tempfile::tempdir().unwrap();
-    let cfg = Arc::new(RuntimeConfig::from_parts(
-        boss_engine_runtime::config::WorkConfig::builder()
-            .cwd(temp.path().to_path_buf())
-            .db_path(temp.path().join("state.db"))
-            .build(),
-        None,
-    ));
-    let state = ServerState::new_arc_with_app_pid_and_merge_probe(
-        cfg,
-        None,
-        None,
-        ServerStateOverrides {
-            cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
-            execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
-            branch_verifier: Some(branch_verifier),
-            pr_state_checker,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    (state, temp)
+    let (state, dir) = super::test_api::proposal_server::test_server_state_with_fakes_branch_verifier_and_pr_state(
+        branch_verifier,
+        pr_state_checker,
+    );
+    (state.inner.clone(), dir)
 }
 
 /// Register `run_id` → `slot_id` and seed live state at
@@ -298,24 +206,7 @@ pub(super) fn install_live_tmux_delivery(
 /// balancing Stop). Used to assert the typed-input guard refuses
 /// mid-turn injection.
 pub(super) fn register_working_worker(server_state: &ServerState, run_id: &str, slot_id: u8) {
-    use boss_protocol::{WorkerActivity, WorkerEvent};
-    server_state.worker_registry.register_run_slot(run_id, slot_id);
-    server_state
-        .live_worker_states
-        .register_spawn(slot_id, run_id.to_owned(), "claude-opus-4-7", 0, None);
-    server_state.live_worker_states.apply_event(
-        slot_id,
-        &WorkerEvent::PreToolUse {
-            session_id: "test-sess".into(),
-            tool_name: "Bash".into(),
-            tool_input: serde_json::json!({}),
-        },
-    );
-    assert_eq!(
-        server_state.live_worker_states.get(slot_id).unwrap().activity,
-        WorkerActivity::Working,
-        "register_working_worker precondition: slot must be Working",
-    );
+    super::test_api::proposal_server::register_working_worker_inner(server_state, run_id, slot_id);
 }
 
 /// Seed a product → chore → execution chain so
@@ -418,7 +309,6 @@ mod coordinator_history;
 mod coordinator_reset;
 mod coordinator_thread_followup;
 mod coordinator_threads;
-mod create_revision_actor;
 mod dispatch_focus;
 mod dispatch_pause;
 mod driver_start_signal;
@@ -597,7 +487,6 @@ mod reveal_deadline;
 mod review_drivers;
 mod review_guide;
 mod review_guide_viewer;
-mod revision_no_op_live_seam_reproduction;
 mod selected_product;
 mod semantic_progress_ingress;
 mod shutdown_workers;
@@ -705,52 +594,7 @@ async fn finalization_armed_observation_captures_on_the_canonical_root() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-/// Head ref per PR number, so one test can tell the origin PR from the new PR.
-struct PerPrHeadRefVerifier(Arc<std::sync::Mutex<std::collections::HashMap<u64, String>>>);
-
-#[async_trait::async_trait]
-impl boss_engine_completion::BranchVerifier for PerPrHeadRefVerifier {
-    async fn fetch_pr_head_ref(&self, _repo_slug: &str, pr_number: u64) -> anyhow::Result<String> {
-        self.0
-            .lock()
-            .unwrap()
-            .get(&pr_number)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("no head ref for PR {pr_number}"))
-    }
-    async fn fetch_pr_head_oid(&self, _: &str, _: u64) -> anyhow::Result<String> {
-        Ok("oid".into())
-    }
-    async fn fetch_pr_head_oid_fresh(&self, _: &str, _: u64) -> anyhow::Result<String> {
-        Ok("oid".into())
-    }
-    async fn fetch_diff_line_count(&self, _: &str, _: &str, _: &str) -> anyhow::Result<u64> {
-        Ok(999)
-    }
-    async fn fetch_pr_base_ref(&self, _: &str, _: u64) -> anyhow::Result<String> {
-        Ok("main".into())
-    }
-    async fn fetch_diff_signature(&self, _: &str, _: &str, _: &str) -> anyhow::Result<String> {
-        Ok("sig".into())
-    }
-    async fn fetch_pr_title_and_body(&self, _: &str, _: u64) -> anyhow::Result<(String, String)> {
-        Ok((String::new(), String::new()))
-    }
-}
-
-impl boss_work_db::PrStateChecker for PerPrHeadRefVerifier {
-    fn check(&self, _: &str) -> anyhow::Result<boss_work_db::PrOpenState> {
-        Ok(boss_work_db::PrOpenState::Open)
-    }
-    fn inspect(&self, url: &str) -> anyhow::Result<boss_work_db::PrInspect> {
-        let number = boss_github::pr_url::pr_number_from_url(url).unwrap();
-        Ok(boss_work_db::PrInspect {
-            open_state: boss_work_db::PrOpenState::Open,
-            head_sha: None,
-            head_ref_name: self.0.lock().unwrap().get(&number).cloned(),
-        })
-    }
-}
+use super::test_api::proposal_server::PerPrHeadRefVerifier;
 
 /// The incident path end to end through the hook dispatcher: a publish
 /// command whose output cites the origin PR BEFORE the new PR's URL must
@@ -935,7 +779,6 @@ async fn gh_pr_view_output_does_not_announce_a_head() {
 mod background_confinement;
 mod bg_ci_verbs;
 mod bg_coordinator_handoff_sync;
-mod gatekeeper_adversarial;
 
 pub(crate) use super::test_api::test_credentials;
 
