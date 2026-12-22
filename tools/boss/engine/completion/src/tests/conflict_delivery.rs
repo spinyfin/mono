@@ -439,6 +439,183 @@ async fn a_conflict_revision_retired_on_stop_releases_the_queue_slot_for_resubmi
     );
 }
 
+/// `finalize_pr_transition` returns `ReviewerEnqueued` for a conflict or
+/// CI revision when `enable_revision_triggered_reviews` is on. Retirement
+/// must still succeed the attempt, unblock the parent, and (for a conflict)
+/// hand the queue slot back — the same ledger work as `PrDetected`.
+#[tokio::test]
+async fn signal_cleared_retires_when_finalize_enqueues_a_reviewer() {
+    use crate::work::{
+        TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT, TrunkMergeIntentInsertInput,
+    };
+
+    for path in ["conflict", "ci"] {
+        let workspace = tempdir().unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/2094";
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let (_dir, db, parent, execution_id, attempt, conflict) = if path == "conflict" {
+            let (dir, db, _, parent, _, execution_id, attempt) = conflict_revision_fixture(workspace.path(), pr, head);
+            db.insert_trunk_merge_intent(
+                TrunkMergeIntentInsertInput::builder()
+                    .work_item_id(parent.as_str())
+                    .pr_url(pr)
+                    .pr_number(2094)
+                    .repo("spinyfin/mono")
+                    .target_branch("main")
+                    .initial_trunk_state(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+                    .build(),
+            )
+            .unwrap()
+            .expect("the parent has no other queue intent");
+            (dir, db, parent, execution_id, attempt, true)
+        } else {
+            let (dir, db, _, parent, _, execution_id, attempt) = ci_revision_fixture(
+                workspace.path(),
+                pr,
+                head,
+                r#"[{"name":"build","conclusion":"FAILURE","target_url":"","provider":"other","provider_job_id":null}]"#,
+            );
+            (dir, db, parent, execution_id, attempt, false)
+        };
+        let verifier = StubBranchVerifier::ok("boss/exec_parent");
+        verifier.set_head_oid(Ok(head.into())).await;
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_branch_verifier(published_verifier(verifier, Ok(head)))
+            .with_merge_probe(Arc::new(HeadProbe {
+                head,
+                mergeability: OpenPrMergeability::Clean,
+            }))
+            .with_enable_revision_triggered_reviews(true);
+
+        let outcome = handler.on_stop(&execution_id).await;
+
+        assert!(
+            matches!(outcome, StopOutcome::ReviewerEnqueued { ref pr_url } if pr_url == pr),
+            "{path}: expected ReviewerEnqueued; got {outcome:?}",
+        );
+        if conflict {
+            assert_eq!(
+                db.get_conflict_resolution(&attempt).unwrap().unwrap().status,
+                "succeeded",
+                "{path}: attempt must be retired as succeeded",
+            );
+            assert_eq!(
+                db.get_active_trunk_merge_intent(&parent)
+                    .unwrap()
+                    .expect("the intent stays active so the poller resubmits it")
+                    .last_trunk_state
+                    .as_deref(),
+                Some(TRUNK_INTENT_AWAITING_RESUBMIT),
+                "{path}: queue intent must be handed back for resubmission",
+            );
+        } else {
+            assert_eq!(
+                db.get_ci_remediation(&attempt).unwrap().unwrap().status,
+                "succeeded",
+                "{path}: attempt must be retired as succeeded",
+            );
+        }
+        match db.get_work_item(&parent).unwrap() {
+            WorkItem::Chore(task) | WorkItem::Task(task) => {
+                assert_ne!(
+                    task.status,
+                    TaskStatus::Blocked,
+                    "{path}: parent chore must leave blocked",
+                );
+                assert!(
+                    task.blocked_reason.is_none(),
+                    "{path}: parent blocked_reason must clear; got {:?}",
+                    task.blocked_reason,
+                );
+            }
+            other => panic!("{path}: expected parent chore, got {other:?}"),
+        }
+        assert_eq!(
+            db.get_execution(&execution_id).unwrap().status,
+            ExecutionStatus::Completed,
+            "{path}: execution must be finalised",
+        );
+    }
+}
+
+/// `finalize_pr_transition` returns `AlreadyTerminal` when the execution
+/// is already complete. The cleared conflict attempt still has to retire,
+/// or the parent stays blocked with the queue slot held.
+#[tokio::test]
+async fn signal_cleared_retires_when_finalize_finds_the_execution_already_terminal() {
+    use crate::work::{
+        TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT, TrunkMergeIntentInsertInput,
+    };
+
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2095";
+    let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let (_dir, db, _, parent, _, execution_id, attempt) = conflict_revision_fixture(workspace.path(), pr, head);
+    db.insert_trunk_merge_intent(
+        TrunkMergeIntentInsertInput::builder()
+            .work_item_id(parent.as_str())
+            .pr_url(pr)
+            .pr_number(2095)
+            .repo("spinyfin/mono")
+            .target_branch("main")
+            .initial_trunk_state(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+            .build(),
+    )
+    .unwrap()
+    .expect("the parent has no other queue intent");
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            rusqlite::params![execution_id],
+        )
+        .unwrap();
+    }
+    let verifier = StubBranchVerifier::ok("boss/exec_parent");
+    verifier.set_head_oid(Ok(head.into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(published_verifier(verifier, Ok(head)))
+        .with_merge_probe(Arc::new(HeadProbe {
+            head,
+            mergeability: OpenPrMergeability::Clean,
+        }))
+        .with_enable_revision_triggered_reviews(true);
+    let execution = db.get_execution(&execution_id).unwrap();
+
+    let BlockingSignalOutcome::Retired(outcome) = handler
+        .try_retire_cleared_blocking_signal(&execution_id, &execution, pr)
+        .await
+    else {
+        panic!("expected Retired");
+    };
+
+    assert!(
+        matches!(outcome, StopOutcome::AlreadyTerminal),
+        "expected AlreadyTerminal; got {outcome:?}",
+    );
+    assert_eq!(
+        db.get_conflict_resolution(&attempt).unwrap().unwrap().status,
+        "succeeded",
+    );
+    match db.get_work_item(&parent).unwrap() {
+        WorkItem::Chore(task) | WorkItem::Task(task) => {
+            assert_ne!(task.status, TaskStatus::Blocked);
+            assert!(task.blocked_reason.is_none());
+        }
+        other => panic!("expected parent chore, got {other:?}"),
+    }
+    assert_eq!(
+        db.get_active_trunk_merge_intent(&parent)
+            .unwrap()
+            .expect("the intent stays active so the poller resubmits it")
+            .last_trunk_state
+            .as_deref(),
+        Some(TRUNK_INTENT_AWAITING_RESUBMIT),
+    );
+}
+
 struct ShaMergeabilityProbe {
     mergeability: OpenPrMergeability,
     head_ref_oid: String,

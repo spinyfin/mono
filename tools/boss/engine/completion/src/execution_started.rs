@@ -198,8 +198,11 @@ impl WorkerCompletionHandler {
     /// safe fallback.
     ///
     /// Attempt, parent-chore, queue and lease retirement run only after
-    /// [`Self::finalize_pr_transition`] returns a terminal PR outcome.
-    /// An undeclared live run is deferred without those side effects, so a
+    /// [`Self::finalize_pr_transition`] returns a completed PR outcome
+    /// ([`StopOutcome::PrDetected`], [`StopOutcome::PrMerged`],
+    /// [`StopOutcome::ReviewerEnqueued`], or [`StopOutcome::AlreadyTerminal`]).
+    /// Deferrals and failures (`AwaitingRunDoneDeclaration`, `DbError`,
+    /// `DetectorFailed`, and so on) leave the ledger untouched so a
     /// concurrent sweep still sees the blocking signal.
     pub(super) async fn try_retire_cleared_blocking_signal(
         &self,
@@ -343,8 +346,8 @@ impl WorkerCompletionHandler {
                     "stop_conflict_cleared",
                 )
                 .await;
-            return BlockingSignalOutcome::Retired(match outcome {
-                StopOutcome::PrDetected { pr_url } | StopOutcome::PrMerged { pr_url } => {
+            return BlockingSignalOutcome::Retired(
+                Self::retire_cleared_signal_if_transition_completed(outcome, async {
                     self.retire_cleared_conflict_attempt(
                         execution_id,
                         attempt,
@@ -353,10 +356,9 @@ impl WorkerCompletionHandler {
                         bound_pr_url,
                     )
                     .await;
-                    StopOutcome::SignalAlreadyCleared { pr_url }
-                }
-                other => other,
-            });
+                })
+                .await,
+            );
         }
 
         // --- CI signal check ---
@@ -378,14 +380,13 @@ impl WorkerCompletionHandler {
                     "stop_ci_cleared",
                 )
                 .await;
-            return BlockingSignalOutcome::Retired(match outcome {
-                StopOutcome::PrDetected { pr_url } | StopOutcome::PrMerged { pr_url } => {
+            return BlockingSignalOutcome::Retired(
+                Self::retire_cleared_signal_if_transition_completed(outcome, async {
                     self.retire_cleared_ci_attempt(attempt, &parent_chore_id, &product_id, bound_pr_url)
                         .await;
-                    StopOutcome::SignalAlreadyCleared { pr_url }
-                }
-                other => other,
-            });
+                })
+                .await,
+            );
         }
 
         // Neither signal cleared this pass — hand the caller whatever probe
@@ -394,6 +395,39 @@ impl WorkerCompletionHandler {
         // re-deriving the parent attempt and re-probing GitHub for state
         // this method just observed.
         Self::blocking_signal_not_retired(Some(Box::new(ConflictSignalPrefetch { probe })))
+    }
+
+    /// Completed PR-transition outcomes from [`Self::finalize_pr_transition`].
+    /// Retirement of the blocking-signal ledger runs only for these so
+    /// deferrals stay side-effect free.
+    fn cleared_signal_transition_completed(outcome: &StopOutcome) -> bool {
+        matches!(
+            outcome,
+            StopOutcome::PrDetected { .. }
+                | StopOutcome::PrMerged { .. }
+                | StopOutcome::ReviewerEnqueued { .. }
+                | StopOutcome::AlreadyTerminal
+        )
+    }
+
+    /// Retire the cleared conflict/CI ledger when finalize completed, then
+    /// map `PrDetected`/`PrMerged` onto [`StopOutcome::SignalAlreadyCleared`].
+    /// [`StopOutcome::ReviewerEnqueued`] and [`StopOutcome::AlreadyTerminal`]
+    /// stay as the caller-visible outcome.
+    async fn retire_cleared_signal_if_transition_completed(
+        outcome: StopOutcome,
+        retire: impl std::future::Future<Output = ()>,
+    ) -> StopOutcome {
+        if !Self::cleared_signal_transition_completed(&outcome) {
+            return outcome;
+        }
+        retire.await;
+        match outcome {
+            StopOutcome::PrDetected { pr_url } | StopOutcome::PrMerged { pr_url } => {
+                StopOutcome::SignalAlreadyCleared { pr_url }
+            }
+            other => other,
+        }
     }
 
     async fn retire_cleared_conflict_attempt(
