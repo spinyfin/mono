@@ -9,6 +9,8 @@ use serde::Deserialize;
 pub struct CiEnvironment {
     // -- Buildkite --
     pub buildkite: bool,
+    pub buildkite_github_event: Option<String>,
+    pub buildkite_merge_queue_base_commit: Option<String>,
     /// `"false"` when not a PR, or the PR number as a string when it is.
     pub buildkite_pull_request: Option<String>,
     pub buildkite_pull_request_base_branch: Option<String>,
@@ -47,6 +49,8 @@ impl CiEnvironment {
 
         Self {
             buildkite: flag("BUILDKITE"),
+            buildkite_github_event: get("BUILDKITE_GITHUB_EVENT"),
+            buildkite_merge_queue_base_commit: get("BUILDKITE_MERGE_QUEUE_BASE_COMMIT"),
             buildkite_pull_request: get("BUILDKITE_PULL_REQUEST"),
             buildkite_pull_request_base_branch: get("BUILDKITE_PULL_REQUEST_BASE_BRANCH"),
             buildkite_branch: get("BUILDKITE_BRANCH"),

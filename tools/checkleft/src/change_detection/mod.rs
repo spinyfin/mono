@@ -128,6 +128,43 @@ pub fn resolve_change_plan(env: &CiEnvironment, vcs: &Vcs, overrides: &ChangeOve
     let scenario = classify(env, &default_branch);
     info!(?scenario, "classified CI scenario");
 
+    // Native Buildkite groups can batch several PRs. Their immutable base
+    // precedes the entire group, whereas HEAD^1 may include an earlier PR.
+    if env.buildkite_github_event.as_deref() == Some("merge_group") {
+        let base = env
+            .buildkite_merge_queue_base_commit
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ChangesetUndetermined {
+                reason: EmptyReason::NoMergeBase,
+                detail: Some("native Buildkite merge_group requires BUILDKITE_MERGE_QUEUE_BASE_COMMIT".to_owned()),
+            })?;
+        anyhow::ensure!(
+            matches!(base.len(), 40 | 64) && base.bytes().all(|b| b.is_ascii_hexdigit()),
+            "BUILDKITE_MERGE_QUEUE_BASE_COMMIT must be a full commit SHA"
+        );
+        let prober = head_prober_for(kind, root);
+        if prober.resolve(base).is_none() {
+            let status = std::process::Command::new("git")
+                .args(["fetch", "--no-tags", "origin", base])
+                .current_dir(root)
+                .status()?;
+            anyhow::ensure!(
+                status.success(),
+                "cannot fetch BUILDKITE_MERGE_QUEUE_BASE_COMMIT {base}"
+            );
+        }
+        anyhow::ensure!(
+            ensure_history(root, kind, base, &Scenario::Local)?,
+            "BUILDKITE_MERGE_QUEUE_BASE_COMMIT {base} is unreachable after deepening history"
+        );
+        let base_sha = prober.resolve(base).ok_or_else(|| ChangesetUndetermined {
+            reason: EmptyReason::NoMergeBase,
+            detail: Some(format!("BUILDKITE_MERGE_QUEUE_BASE_COMMIT {base} is unreachable")),
+        })?;
+        return Ok(ChangePlan::Scoped { base_sha, scenario });
+    }
+
     // The ref whose reachability we need to ensure before computing the base.
     // For PullRequest and PushToBranch we use origin/<branch> so that
     // shallow-clone deepening fetches from the remote and select_base gets a

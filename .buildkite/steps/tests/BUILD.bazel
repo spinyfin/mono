@@ -385,6 +385,8 @@ sh_test(
         "//.buildkite/steps:checkleft_scope.py",
         "//.buildkite/steps:checks.sh",
         "//.buildkite/steps:integrity-checkleft.sh",
+        "//.buildkite/steps:mac_app_build_decision.py",
+        "//tools/checkleft",
     ],
 )
 
@@ -395,6 +397,7 @@ sh_test(
     data = [
         "//.buildkite/steps:checkleft-run.sh",
         "//.buildkite/steps:checkleft_scope.py",
+        "//.buildkite/steps:mac_app_build_decision.py",
         "//tools/checkleft",
     ],
 )

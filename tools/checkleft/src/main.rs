@@ -203,9 +203,7 @@ enum Commands {
         #[arg(long)]
         default_branch: Option<String>,
     },
-    // TEMPORARY: bake-period parity check (P844 migration step 2).
-    // Resolves the change plan and prints base_sha + changed_files without running checks.
-    // Remove once checks.sh scoping is retired.
+    // Expose the authoritative base and scenario to CI scope probes without running checks.
     ShowPlan {
         #[arg(long)]
         base_ref: Option<String>,
@@ -394,7 +392,7 @@ async fn run_cli(started: Instant) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        // TEMPORARY: bake-period parity check (P844 migration step 2). Remove once checks.sh is retired.
+        // Keep CI scope probes on the same resolver as normal checks.
         Some(Commands::ShowPlan {
             base_ref,
             default_branch,

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # checks.sh — CHECKS.yaml runner (checkleft, no-generated-artifacts, etc.).
 # Scoped to what changed — checkleft classifies the environment automatically.
-# --all is manual-only, for catching/fixing pre-existing violations.
+# Ordinary changes stay diff-scoped; CHECKS config changes follow up with
+# --all through checkleft-run.sh.
 #
 # checkleft is invoked via repobin (bin/checkleft) rather than `bazel run` so
 # that the binary runs with the repository root as its working directory.

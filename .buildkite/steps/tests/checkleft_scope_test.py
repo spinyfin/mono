@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 RUNFILES = os.path.join(os.environ['TEST_SRCDIR'], os.environ['TEST_WORKSPACE'])
 STEPS_DIR = os.path.join(RUNFILES, '.buildkite', 'steps')
@@ -34,6 +35,8 @@ def git(cwd, *args):
 
 
 def init_repo(path):
+    os.makedirs(os.path.join(path, 'bin'), exist_ok=True)
+    os.symlink(os.path.join(RUNFILES, 'tools/checkleft/checkleft'), os.path.join(path, 'bin/checkleft'))
     git(path, 'init', '-q')
     git(path, 'symbolic-ref', 'HEAD', 'refs/heads/main')
     git(path, 'config', 'user.email', 'test@example.com')
@@ -54,6 +57,10 @@ def write_and_commit(path, files, message):
 
 
 def run_scope_cli(cwd, env):
+    stub = os.path.join(cwd, "bin/checkleft")
+    if not os.path.islink(stub):
+        os.unlink(stub)
+        os.symlink(os.path.join(RUNFILES, "tools/checkleft/checkleft"), stub)
     clean_env = {
         'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
         'HOME': cwd,
@@ -78,16 +85,18 @@ def run_guard_with_stub(cwd, env, normal_rc=0, all_rc=0):
     if os.path.exists(log_path):
         os.unlink(log_path)
     stub_path = os.path.join(bin_dir, 'checkleft')
+    os.unlink(stub_path)
     with open(stub_path, 'w', encoding='utf-8') as handle:
         handle.write(
             '#!/usr/bin/env bash\n'
             'echo "$*" >> "%s"\n'
+            'if [[ "$1" == "show-plan" ]]; then exec "%s" show-plan; fi\n'
             'for arg in "$@"; do\n'
             '  if [[ "$arg" == "--all" ]]; then\n'
             '    exit %d\n'
             '  fi\n'
             'done\n'
-            'exit %d\n' % (log_path, all_rc, normal_rc)
+            'exit %d\n' % (log_path, os.path.join(RUNFILES, 'tools/checkleft/checkleft'), all_rc, normal_rc)
         )
     os.chmod(stub_path, os.stat(stub_path).st_mode | stat.S_IXUSR)
 
@@ -130,55 +139,17 @@ class HelperTests(unittest.TestCase):
         self.assertFalse(scope.is_checks_config_path('.CHECKS.yaml'))
         self.assertFalse(scope.is_checks_config_path('src/main.rs'))
 
-    def test_target_from_queue_branch(self):
-        self.assertEqual(scope.target_from_queue_branch('gh-readonly-queue/main/pr-42-abc'), 'main')
-        self.assertEqual(
-            scope.target_from_queue_branch('gh-readonly-queue/release/2026-01/pr-123-pr-124-abc'),
-            'release/2026-01',
-        )
-        self.assertIsNone(scope.target_from_queue_branch('gh-readonly-queue/main'))
-        self.assertIsNone(scope.target_from_queue_branch('feature/branch'))
-
-    def test_classify_precedence(self):
-        self.assertEqual(
-            scope.classify(
-                {'GITHUB_EVENT_NAME': 'merge_group', 'BUILDKITE_BRANCH': 'gh-readonly-queue/main/pr-1'},
-                'main',
-            ),
-            ('merge_group', None),
-        )
-        self.assertEqual(
-            scope.classify({'BUILDKITE': 'true', 'BUILDKITE_PULL_REQUEST': 'false',
-                            'BUILDKITE_BRANCH': 'gh-readonly-queue/main/pr-5-abc'}, 'main'),
-            ('merge_queue_bk', None),
-        )
-        self.assertEqual(
-            scope.classify({'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_BASE_REF': 'develop'}, 'main'),
-            ('pull_request', 'develop'),
-        )
-        self.assertEqual(
-            scope.classify(
-                {'BUILDKITE': 'true', 'BUILDKITE_PULL_REQUEST': '42',
-                 'BUILDKITE_PULL_REQUEST_BASE_BRANCH': 'main'},
-                'main',
-            ),
-            ('pull_request', 'main'),
-        )
-        self.assertEqual(
-            scope.classify(
-                {'GITHUB_EVENT_NAME': 'push', 'GITHUB_REF': 'refs/heads/main'},
-                'main',
-            ),
-            ('push_to_default', None),
-        )
-        self.assertEqual(
-            scope.classify(
-                {'BUILDKITE': 'true', 'BUILDKITE_PULL_REQUEST': 'false', 'BUILDKITE_BRANCH': 'topic'},
-                'main',
-            ),
-            ('push_to_branch', 'main'),
-        )
-        self.assertEqual(scope.classify({}, 'main'), ('local', 'main'))
+    def test_plan_failures_are_visible(self):
+        for output in ('', 'plan=empty reason=NoMergeBase', 'base_sha=oops',
+                       'base_sha=' + 'a' * 40 + '\nscenario=local\nchanged_files=0\nbase_sha=duplicate'):
+            with self.subTest(output=output), mock.patch.object(scope.subprocess, 'run') as run:
+                run.return_value = subprocess.CompletedProcess([], 0, output, '')
+                with self.assertRaisesRegex(scope.ScopeError, 'malformed'):
+                    scope.read_plan('.')
+        with mock.patch.object(scope.subprocess, 'run') as run:
+            run.return_value = subprocess.CompletedProcess([], 3, '', 'unreachable base')
+            with self.assertRaisesRegex(scope.ScopeError, 'exit 3.*unreachable base'):
+                scope.read_plan('.')
 
     def test_parse_name_status(self):
         raw = b'A\0CHECKS.yaml\0M\0sub dir/CHECKS.yaml\0D\0old/CHECKS.toml\0R100\0a/CHECKS.yaml\0b/CHECKS.yaml\0'
@@ -194,6 +165,8 @@ class HelperTests(unittest.TestCase):
         )
 
     def test_parse_name_status_rejects_malformed(self):
+        with self.assertRaises(scope.ScopeError):
+            scope.parse_name_status(b'M\0\0')
         with self.assertRaises(scope.ScopeError):
             scope.parse_name_status(b'M\0')
         with self.assertRaises(scope.ScopeError):
@@ -239,14 +212,14 @@ class RepoIntegrationTests(unittest.TestCase):
 
         guard_result, invocations = run_guard_with_stub(self.tmpdir, self._pr_env())
         self.assertEqual(guard_result.returncode, 0, guard_result.stderr)
-        self.assertEqual(invocations, ['run'])
+        self.assertEqual(invocations, ['run', 'show-plan'])
 
     def test_ordinary_failure_skips_all_and_returns_normal_exit(self):
         git(self.tmpdir, 'checkout', '-q', '-b', 'feature/test')
         write_and_commit(self.tmpdir, {'src/app.txt': 'world\n'}, 'edit src')
         guard_result, invocations = run_guard_with_stub(self.tmpdir, self._pr_env(), normal_rc=1, all_rc=0)
         self.assertEqual(guard_result.returncode, 1)
-        self.assertEqual(invocations, ['run'])
+        self.assertEqual(invocations, ['run', 'show-plan'])
 
     def test_exit_3_from_checkleft_stops_immediately(self):
         git(self.tmpdir, 'checkout', '-q', '-b', 'feature/test')
@@ -337,28 +310,43 @@ class RepoIntegrationTests(unittest.TestCase):
         self.assertEqual(gha_res.returncode, 0, gha_res.stderr)
         self.assertEqual(gha_res.stdout.strip(), 'M tools/boss/CHECKS.yaml')
 
-    def test_unresolvable_scope_fails_visibly(self):
-        # Broken merge_group event payload JSON.
-        event_path = os.path.join(self.tmpdir, 'bad-event.json')
-        with open(event_path, 'w', encoding='utf-8') as handle:
-            handle.write('{not json')
-        env = {
-            'GITHUB_ACTIONS': 'true',
-            'GITHUB_EVENT_NAME': 'merge_group',
-            'GITHUB_EVENT_PATH': event_path,
-        }
-        result, invocations = run_guard_with_stub(self.tmpdir, env, normal_rc=0, all_rc=0)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('failed to resolve CHECKS config change scope', result.stderr)
-        self.assertEqual(invocations, ['run'])
-
-        # Unreachable merge_group.base_sha.
-        with open(event_path, 'w', encoding='utf-8') as handle:
-            json.dump({'merge_group': {'base_sha': '0' * 40}}, handle)
+    def test_native_buildkite_group_uses_entire_batch(self):
+        git(self.tmpdir, 'checkout', '-q', '-b', 'batch')
+        write_and_commit(self.tmpdir, {'CHECKS.yaml': '# first PR\n'}, 'first PR')
+        write_and_commit(self.tmpdir, {'src/app.txt': 'second PR\n'}, 'second PR')
+        env = {'BUILDKITE': 'true', 'BUILDKITE_GITHUB_EVENT': 'merge_group',
+               'BUILDKITE_BRANCH': 'batch', 'BUILDKITE_PULL_REQUEST': 'false',
+               'BUILDKITE_MERGE_QUEUE_BASE_COMMIT': self.base_sha}
+        result = run_scope_cli(self.tmpdir, env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'M CHECKS.yaml')
+        self.assertIn('scenario=merge-queue', result.stderr)
+        del env['BUILDKITE_MERGE_QUEUE_BASE_COMMIT']
         result = run_scope_cli(self.tmpdir, env)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('not reachable', result.stderr)
+        self.assertIn('requires BUILDKITE_MERGE_QUEUE_BASE_COMMIT', result.stderr)
+        env['BUILDKITE_MERGE_QUEUE_BASE_COMMIT'] = 'f' * 40
+        result = run_scope_cli(self.tmpdir, env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('cannot fetch BUILDKITE_MERGE_QUEUE_BASE_COMMIT', result.stderr)
 
+    def test_native_buildkite_fetches_missing_base_in_shallow_checkout(self):
+        git(self.tmpdir, 'checkout', '-q', '-b', 'batch')
+        write_and_commit(self.tmpdir, {'CHECKS.yaml': '# first PR\n'}, 'first PR')
+        write_and_commit(self.tmpdir, {'src/app.txt': 'second PR\n'}, 'second PR')
+        clone = os.path.join(self.tmpdir, 'shallow')
+        git(self.tmpdir, 'clone', '-q', '--depth=1', 'file://' + self.tmpdir, clone)
+        os.makedirs(os.path.join(clone, 'bin'))
+        os.symlink(os.path.join(RUNFILES, 'tools/checkleft/checkleft'), os.path.join(clone, 'bin/checkleft'))
+        result = run_scope_cli(clone, {
+            'BUILDKITE': 'true', 'BUILDKITE_GITHUB_EVENT': 'merge_group',
+            'BUILDKITE_BRANCH': 'batch', 'BUILDKITE_PULL_REQUEST': 'false',
+            'BUILDKITE_MERGE_QUEUE_BASE_COMMIT': self.base_sha,
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'M CHECKS.yaml')
+
+    def test_unresolvable_scope_fails_visibly(self):
         # Unresolvable merge-base for PR (branch name does not exist).
         pr_res = run_scope_cli(
             self.tmpdir,
@@ -369,7 +357,7 @@ class RepoIntegrationTests(unittest.TestCase):
             },
         )
         self.assertNotEqual(pr_res.returncode, 0)
-        self.assertIn('merge-base', pr_res.stderr)
+        self.assertIn('NoMergeBase', pr_res.stderr)
 
         # Root commit has no HEAD^1 for push_to_default / merge_queue_bk.
         root_repo = tempfile.mkdtemp(prefix='checkleft-scope-root-')
@@ -381,7 +369,7 @@ class RepoIntegrationTests(unittest.TestCase):
                 {'BUILDKITE': 'true', 'BUILDKITE_PULL_REQUEST': 'false', 'BUILDKITE_BRANCH': 'main'},
             )
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn('HEAD^1', res.stderr)
+            self.assertIn('empty', res.stderr)
         finally:
             shutil.rmtree(root_repo, ignore_errors=True)
 
@@ -391,15 +379,15 @@ class RepoIntegrationTests(unittest.TestCase):
 
         res_ok, inv_ok = run_guard_with_stub(self.tmpdir, self._pr_env(), normal_rc=0, all_rc=0)
         self.assertEqual(res_ok.returncode, 0)
-        self.assertEqual(inv_ok, ['run', 'run --all'])
+        self.assertEqual(inv_ok, ['run', 'show-plan', 'run --all'])
 
         res_full_fail, inv_full_fail = run_guard_with_stub(self.tmpdir, self._pr_env(), normal_rc=0, all_rc=1)
         self.assertEqual(res_full_fail.returncode, 1)
-        self.assertEqual(inv_full_fail, ['run', 'run --all'])
+        self.assertEqual(inv_full_fail, ['run', 'show-plan', 'run --all'])
 
         res_both_fail, inv_both_fail = run_guard_with_stub(self.tmpdir, self._pr_env(), normal_rc=1, all_rc=1)
         self.assertEqual(res_both_fail.returncode, 1)
-        self.assertEqual(inv_both_fail, ['run', 'run --all'])
+        self.assertEqual(inv_both_fail, ['run', 'show-plan', 'run --all'])
 
     def test_local_uncommitted_and_untracked_config_changes_detected(self):
         # Uncommitted edit to existing CHECKS.yaml.
