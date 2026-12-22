@@ -42,13 +42,13 @@ const KINDS: [&str; 8] = [
 /// over `failed`, `orphaned` and `abandoned`. Between chunks one driver is
 /// reset the way the old zero-share reset did it, leaving islands with no
 /// recorded boundary for the upgrade to recover.
-fn seed_history(fx: &Fx) {
-    let items: Vec<String> = (0..20).map(|n| fx.stuck_chore(&format!("Scale {n}"))).collect();
-    let items_json = serde_json::to_string(&items).unwrap();
+fn seed_history(conn: &Connection, items: &[String]) {
+    let items_json = serde_json::to_string(items).unwrap();
     let kinds_json = serde_json::to_string(&KINDS).unwrap();
     let other_json = serde_json::to_string(&OTHER_STATUSES).unwrap();
     let pairs = DRIVERS * KINDS.len() as i64;
     let per_chunk = EXECUTIONS / CHUNKS;
+    conn.execute_batch("BEGIN").unwrap();
     for chunk in 0..CHUNKS {
         let first = chunk * per_chunk + 1;
         let last = if chunk + 1 == CHUNKS {
@@ -56,7 +56,7 @@ fn seed_history(fx: &Fx) {
         } else {
             (chunk + 1) * per_chunk
         };
-        fx.sql(&format!(
+        conn.execute_batch(&format!(
             "WITH RECURSIVE n(v) AS (SELECT {first} UNION ALL SELECT v + 1 FROM n WHERE v < {last}),
              h AS (SELECT v, ((v * 2654435761) % 4294967296 >> 8) % {pairs} AS pair,
                           ((v * 2246822519 + 374761393) % 4294967296 >> 11) % 100 AS roll FROM n)
@@ -76,28 +76,32 @@ fn seed_history(fx: &Fx) {
              FROM h ORDER BY v;
              DELETE FROM post_start_pairs WHERE driver = 'driver_{}';",
             chunk % DRIVERS
-        ));
+        ))
+        .unwrap();
     }
     // Cancelled and in-flight executions never become terminals, but they
     // spread `work_executions` over production's range of status values.
-    fx.sql(&format!(
+    conn.execute_batch(&format!(
         "WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < {OTHER_EXECUTIONS})
          INSERT INTO work_executions(id, work_item_id, kind, status, driver, created_at, repo_remote_url)
          SELECT 'other_' || v, json_extract('{items_json}', '$[' || (v % 20) || ']'), 'progression',
                 json_extract('{other_json}', '$[' || (v % {}) || ']'), 'driver_0',
                 CAST(1800000000 + v AS TEXT), 'https://github.com/test/repo'
-         FROM n",
+         FROM n;",
         OTHER_STATUSES.len()
-    ));
+    ))
+    .unwrap();
+    conn.execute_batch("COMMIT").unwrap();
     // Production statistics cover `work_executions` but not the streak tables.
     // They come from `PRAGMA optimize`, which samples and so records no
     // `sqlite_stat4` histograms; a full `ANALYZE` does, hence the delete.
-    fx.sql(
+    conn.execute_batch(
         "ANALYZE;
          DELETE FROM sqlite_stat1 WHERE tbl LIKE 'post_start_%';
          DELETE FROM sqlite_stat4;
          ANALYZE sqlite_schema;",
-    );
+    )
+    .unwrap();
 }
 
 fn query_plan(conn: &Connection, sql: &str) -> String {
@@ -128,9 +132,21 @@ fn reset_boundary_upgrade_scale_measurement() {
     let (_dir, db) = crate::test_support::open_db();
     let path = db.path().to_path_buf();
     let product = create_test_product(&db).id;
-    let fx = Fx { db, product };
+    let fx = Fx {
+        db,
+        product: product.clone(),
+    };
     let seeding = Instant::now();
-    seed_history(&fx);
+    let items: Vec<String> = (0..20).map(|n| fx.stuck_chore(&format!("Scale {n}"))).collect();
+    // Detach `WorkDb` while bulk-seeding 54k executions so memory-journal mode
+    // and raw SQLite execution avoid WAL fsyncs and per-row observer hooks;
+    // WAL mode is restored before reattaching `WorkDb` for the measured phases.
+    drop(fx);
+    crate::test_support::seed_existing_raw(&path, true, |conn| seed_history(conn, &items));
+    let fx = Fx {
+        db: WorkDb::open_existing(path.clone()).unwrap(),
+        product,
+    };
     let conn = fx.db.connect().unwrap();
     let shape: (i64, i64, i64, i64) = conn
         .query_row(

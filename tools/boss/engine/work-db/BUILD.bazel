@@ -213,12 +213,16 @@ rust_test(
 # plain `args` filter that stopped matching would pass with zero tests run. An
 # explicit `--test_filter` replaces it, for running one measurement.
 #
-# size/timeout: the tests run side by side for about half a minute on a
-# remote-execution worker, and together peak near 1.25 GB of live heap, 1.6
-# to 1.8 GB resident (the work-tree measurement alone keeps four probes'
-# boards live). That is `enormous` in Bazel's memory classes; the time fits
-# `moderate`. `cpu:4` reserves cores for the tests that fan out to dozens of
-# threads when the target runs locally.
+# size/timeout/sharding: `:work_db_test` enables sharding, so `shard_count = 8`
+# partitions the 26 ignored `scale` tests across 8 isolated shard processes.
+# Heavy tail cases (`usage_overview_refresh_at_scale` and
+# `work_tree_production_scale_measurement`) start immediately without waiting
+# behind two dozen earlier cases, and the 61- and 64-thread contention tests no
+# longer share a process with single-threaded latency measurements. The
+# work-tree measurement still keeps four probes' boards live in one shard, so
+# the target retains `enormous` in Bazel's memory classes and `moderate`
+# timeout. `cpu:4` reserves cores for the multi-threaded shards when run
+# locally.
 #
 # RUST_TEST_NOCAPTURE puts the measured numbers in the log of every run. It
 # is set through the environment, not `args`, because libtest rejects an
@@ -235,6 +239,7 @@ twin_test(
         "RUST_TEST_NOCAPTURE": "1",
         "TESTBRIDGE_TEST_ONLY": "scale",
     },
+    shard_count = 8,
     tags = ["cpu:4"],
 )
 

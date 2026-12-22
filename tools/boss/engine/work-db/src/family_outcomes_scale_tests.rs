@@ -17,23 +17,24 @@ fn families_in_window(since: Option<i64>) -> usize {
 #[test]
 #[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn fallback_comparison_preserves_both_execution_paths_and_missing_detail() {
-    let (_dir, db) = crate::test_support::open_db();
+    let (_dir, db) = crate::test_support::open_seeded_wal_db(|conn| {
+        conn.execute_batch(include_str!(env!("BOSS_USAGE_SEED_SQL"))).unwrap();
+        conn.execute_batch(
+            r#"
+            INSERT INTO ci_remediations(id, product_id, work_item_id, pr_url, pr_number, head_branch,
+                head_sha_at_trigger, attempt_kind, consumes_budget, failed_checks, status, created_at,
+                revision_task_id, failure_detail)
+            SELECT 'fallback-'||n, 'prod_seed_boss', 'task_seed_b_chain_root', 'https://github.com/example/boss/pull/102',
+                102, 'branch', 'head-'||n, 'fix', 1, '[]', 'completed', '1', 'task_seed_b_rev1', detail
+            FROM (SELECT 1 n, NULL detail UNION ALL SELECT 2, 'invalid' UNION ALL SELECT 3, '{"ok":false}'
+                  UNION ALL SELECT 4, '{"ok":true}');
+            UPDATE work_executions SET experiment_arms='{"ci_fix_detailed_brief":"treatment"}'
+                WHERE work_item_id='task_seed_b_rev1';
+        "#,
+        )
+        .unwrap();
+    });
     let conn = db.connect().unwrap();
-    conn.execute_batch(include_str!(env!("BOSS_USAGE_SEED_SQL"))).unwrap();
-    conn.execute_batch(
-        r#"
-        INSERT INTO ci_remediations(id, product_id, work_item_id, pr_url, pr_number, head_branch,
-            head_sha_at_trigger, attempt_kind, consumes_budget, failed_checks, status, created_at,
-            revision_task_id, failure_detail)
-        SELECT 'fallback-'||n, 'prod_seed_boss', 'task_seed_b_chain_root', 'https://github.com/example/boss/pull/102',
-            102, 'branch', 'head-'||n, 'fix', 1, '[]', 'completed', '1', 'task_seed_b_rev1', detail
-        FROM (SELECT 1 n, NULL detail UNION ALL SELECT 2, 'invalid' UNION ALL SELECT 3, '{"ok":false}'
-              UNION ALL SELECT 4, '{"ok":true}');
-        UPDATE work_executions SET experiment_arms='{"ci_fix_detailed_brief":"treatment"}'
-            WHERE work_item_id='task_seed_b_rev1';
-    "#,
-    )
-    .unwrap();
     let ids = r#"["task_seed_b_chain_root"]"#;
     let count = || {
         count_by_family(&conn, &fallback_counts_sql(), ids)
@@ -73,11 +74,12 @@ fn fallback_comparison_preserves_both_execution_paths_and_missing_detail() {
 #[test]
 #[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn comparison_at_scale() {
-    let (_dir, db) = crate::test_support::open_db();
+    let (_dir, db) = crate::test_support::open_seeded_wal_db(|conn| {
+        conn.execute_batch(include_str!(env!("BOSS_USAGE_SEED_SQL"))).unwrap();
+        conn.execute_batch(include_str!("../fixtures/experiment-comparison-scale.sql"))
+            .unwrap();
+    });
     let conn = db.connect().unwrap();
-    conn.execute_batch(include_str!(env!("BOSS_USAGE_SEED_SQL"))).unwrap();
-    conn.execute_batch(include_str!("../fixtures/experiment-comparison-scale.sql"))
-        .unwrap();
     let ids = serde_json::to_string(
         &(1..=SCALE_FAMILIES)
             .map(|i| format!("scale-root-{i}"))
