@@ -23,7 +23,7 @@ use boss_work_db::{
 use tempfile::tempdir;
 
 use super::*;
-use crate::merge_flow_test_stubs::{RecordingQueue, StubDeltaReviewDispatcher};
+use boss_engine_runtime::merge_flow_test_stubs::{RecordingQueue, StubDeltaReviewDispatcher};
 
 const APPROVED: &str = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111";
 const RESOLVED: &str = "b9f275e9b9f275e9b9f275e9b9f275e9b9f275e9";

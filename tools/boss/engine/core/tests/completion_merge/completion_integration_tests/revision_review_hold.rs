@@ -20,7 +20,7 @@ use std::time::Duration;
 use boss_protocol::{CreateRevisionInput, ReviewBatch};
 
 use super::*;
-use crate::work::{PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND, ReviewBatchDispatch, WorkExecution};
+use boss_engine_runtime::work::{PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND, ReviewBatchDispatch, WorkExecution};
 
 const PR: &str = "https://github.com/spinyfin/mono/pull/2070";
 const OTHER_PR: &str = "https://github.com/spinyfin/mono/pull/2071";
@@ -149,7 +149,7 @@ impl Scene {
     /// production does. `review_pool_size` bounds how many batches admission
     /// lets run at once.
     fn handler(&self, review_pool_size: usize) -> WorkerCompletionHandler {
-        let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+        let flags = Arc::new(boss_engine_runtime::feature_flags::FeatureFlagsStore::new(
             self.dirs.0.path().join("flags.toml"),
         ));
         flags.load().unwrap();
@@ -289,7 +289,7 @@ impl Scene {
             .unwrap()
             .unwrap();
         assert_eq!(submitted.proposal.state, boss_protocol::ProposalState::Proposed);
-        let created = crate::test_support::apply_review_verdict(
+        let created = boss_engine_test_support::apply_review_verdict(
             &self.db,
             &submitted.proposal.id,
             &FakePrStateChecker::always(PrOpenState::Open).with_head_sha(head.clone()),
@@ -318,7 +318,10 @@ impl Scene {
         .unwrap();
         conn.execute(
             "UPDATE pr_review_batches SET status = 'failed', generation = ?2 WHERE id = ?1",
-            rusqlite::params![batch.id, crate::work::MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS],
+            rusqlite::params![
+                batch.id,
+                boss_engine_runtime::work::MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS
+            ],
         )
         .unwrap();
     }
@@ -445,7 +448,7 @@ async fn a_review_admitted_only_after_the_run_ended_releases_the_revision_at_its
             rusqlite::params![other.id, OTHER_PR],
         )
         .unwrap();
-    let pool = crate::work::PRE_MERGE_BATCH_RESERVATION_UNITS as usize;
+    let pool = boss_engine_runtime::work::PRE_MERGE_BATCH_RESERVATION_UNITS as usize;
     let other_input = review_batch_input_from_metadata(&scene.db, &other.id, OTHER_PR, pr_metadata("other")).unwrap();
     assert!(matches!(
         scene

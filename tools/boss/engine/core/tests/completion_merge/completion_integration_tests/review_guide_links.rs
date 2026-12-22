@@ -1,7 +1,7 @@
 #[test]
 fn updated_guide_links_validate_at_the_new_head_and_reject_stale_head_links() {
-    use crate::review_guide_workspace::{validate, verify_previous_head};
     use boss_engine_test_git::jj::JjRepo;
+    use boss_review_guide_workspace::{validate, verify_previous_head};
     let dir = tempfile::tempdir().unwrap();
     let repo = JjRepo::new(dir.path());
     let old = JjRepo::run(&repo.repo, &["log", "--no-graph", "-r", "@", "-T", "commit_id"]);
@@ -9,7 +9,7 @@ fn updated_guide_links_validate_at_the_new_head_and_reject_stale_head_links() {
     std::fs::write(repo.repo.join("new.rs"), "fn fixed() {}\n").unwrap();
     JjRepo::run(&repo.repo, &["describe", "-m", "Fix caller"]);
     let head = JjRepo::run(&repo.repo, &["log", "--no-graph", "-r", "@", "-T", "commit_id"]);
-    let mut packet = crate::test_support::review_guide_source_packet(&old, &head);
+    let mut packet = boss_engine_test_support::review_guide_source_packet(&old, &head);
     // The previous head is an inspection endpoint, not a valid current-guide link.
     packet.merge_base_sha = "a".repeat(40);
     let markdown = format!(

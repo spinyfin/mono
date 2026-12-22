@@ -24,11 +24,11 @@ async fn another_work_item_cannot_start_conflict_resolution_while_revision_is_li
     .probe(pr)
     .await
     .unwrap();
-    let spawned = crate::conflict_watch::on_conflict_detected(
+    let spawned = boss_engine_runtime::conflict_watch::on_conflict_detected(
         &db,
         harness.publisher.as_ref(),
         None,
-        &crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open),
+        &boss_engine_runtime::work::FakePrStateChecker::always(boss_engine_runtime::work::PrOpenState::Open),
         &PendingMergeCheck {
             product_id: product,
             work_item_id: other.id.clone(),

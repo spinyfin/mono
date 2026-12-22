@@ -2,7 +2,7 @@ use super::*;
 
 fn source_capture_handler(
     db: Arc<WorkDb>,
-    collector: crate::review_guide_capture::SourcePacketCollector,
+    collector: boss_engine_runtime::review_guide_capture::SourcePacketCollector,
 ) -> WorkerCompletionHandler {
     WorkerCompletionHandler::new(
         db,
@@ -11,7 +11,7 @@ fn source_capture_handler(
         Arc::new(RecordingPublisher::default()),
         Arc::new(NoopPaneReleaser),
         Arc::new(NoopProbeQueuer),
-        crate::completion_adapters::completion_collaborators(),
+        boss_engine_runtime::completion_adapters::completion_collaborators(),
     )
     .with_source_packet_collector(collector)
 }

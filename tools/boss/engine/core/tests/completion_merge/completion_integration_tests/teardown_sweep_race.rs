@@ -5,7 +5,7 @@
 //! teardown is still in flight.** The completion path terminalizes the
 //! execution row and only afterwards tears the pane down, so between
 //! those two points the execution is observably "terminal with a live
-//! pane" — precisely [`crate::terminal_work_sweep`]'s reap precondition.
+//! pane" — precisely [`boss_engine_runtime::terminal_work_sweep`]'s reap precondition.
 //! When the teardown sat behind an unbounded `cube workspace release`
 //! subprocess (observed at 388 s), the sweep pre-empted it and SIGKILLed
 //! a worker that was still running.
@@ -16,10 +16,10 @@ use async_trait::async_trait;
 use tempfile::tempdir;
 
 use super::*;
-use crate::dispatch_events::RecordingDispatchEventSink;
-use crate::live_worker_state::LiveWorkerStateRegistry;
-use crate::teardown_registry::TeardownRegistry;
-use crate::terminal_work_sweep::{self, WorkerReaper};
+use boss_engine_runtime::dispatch_events::RecordingDispatchEventSink;
+use boss_engine_runtime::live_worker_state::LiveWorkerStateRegistry;
+use boss_engine_runtime::teardown_registry::TeardownRegistry;
+use boss_engine_runtime::terminal_work_sweep::{self, WorkerReaper};
 
 /// Ordered log of the teardown side effects a completion path performs,
 /// shared by the pane releaser, the cube client and the sweep's reaper so
@@ -32,8 +32,8 @@ fn teardown_collaborators() -> CompletionCollaborators {
         // These fixtures have no worker processes. A host-wide scan can be
         // inconclusive under concurrent tests and retain the lease before the
         // cube stub reaches its gate, obscuring the teardown race under test.
-        workspace_occupancy: Arc::new(crate::workspace_lease_release::EmptyOccupancy),
-        ..crate::completion_adapters::completion_collaborators()
+        workspace_occupancy: Arc::new(boss_engine_runtime::workspace_lease_release::EmptyOccupancy),
+        ..boss_engine_runtime::completion_adapters::completion_collaborators()
     }
 }
 
@@ -82,7 +82,7 @@ struct BlockingCubeClient {
     gate: Arc<Gate>,
 }
 
-crate::stub_cube_client! { BlockingCubeClient {
+boss_execution_contracts::stub_cube_client! { BlockingCubeClient {
     async fn release_workspace(&self, lease_id: &str) -> Result<()> {
         log_step(&self.log, &format!("cube_release_enter:{lease_id}"));
         self.gate.wait().await;
@@ -182,7 +182,7 @@ impl WorkerReaper for RecordingSweepReaper {
 #[derive(Default)]
 struct SweepCubeClient;
 
-crate::stub_cube_client! { SweepCubeClient {
+boss_execution_contracts::stub_cube_client! { SweepCubeClient {
     async fn force_release_lease(&self, _: &str, _: Option<&str>) -> Result<()> {
         Ok(())
     }
@@ -271,7 +271,7 @@ async fn assert_sweep_reaps_nothing(
 /// mark rather than the reordering.
 #[tokio::test]
 async fn sweep_does_not_reap_a_worker_whose_pane_teardown_is_in_flight() {
-    let logs = crate::test_support::log_capture::install();
+    let logs = boss_engine_test_support::log_capture::install();
     let log_offset = logs.lock().len();
 
     let workspace = tempdir().unwrap();
@@ -307,8 +307,8 @@ async fn sweep_does_not_reap_a_worker_whose_pane_teardown_is_in_flight() {
             teardown_collaborators(),
         )
         .with_pr_state_checker(Arc::new(
-            crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Merged)
-                .with_base(crate::work::PrBaseVerdict::DefaultBranch),
+            boss_engine_runtime::work::FakePrStateChecker::always(boss_engine_runtime::work::PrOpenState::Merged)
+                .with_base(boss_engine_runtime::work::PrBaseVerdict::DefaultBranch),
         ))
         .with_branch_verifier(StubBranchVerifier::ok("boss/test"))
         .with_teardown_registry(teardown_registry.clone()),
@@ -378,7 +378,7 @@ async fn sweep_does_not_reap_a_worker_whose_pane_teardown_is_in_flight() {
     );
     assert_eq!(
         teardown_registry.state(&execution_id, std::time::Instant::now()),
-        crate::teardown_registry::TeardownState::Idle,
+        boss_engine_runtime::teardown_registry::TeardownState::Idle,
         "the mark must clear once teardown finishes, so a later strand is still reclaimable",
     );
 }
@@ -418,8 +418,8 @@ async fn sweep_does_not_reap_a_worker_behind_a_slow_cube_release() {
             teardown_collaborators(),
         )
         .with_pr_state_checker(Arc::new(
-            crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Merged)
-                .with_base(crate::work::PrBaseVerdict::DefaultBranch),
+            boss_engine_runtime::work::FakePrStateChecker::always(boss_engine_runtime::work::PrOpenState::Merged)
+                .with_base(boss_engine_runtime::work::PrBaseVerdict::DefaultBranch),
         ))
         .with_branch_verifier(StubBranchVerifier::ok("boss/test"))
         .with_teardown_registry(teardown_registry.clone()),
@@ -508,12 +508,12 @@ async fn pr_completion_teardown_runs_pane_then_driver_then_cube() {
         teardown_collaborators(),
     )
     .with_pr_state_checker(Arc::new(
-        crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Merged)
-            .with_base(crate::work::PrBaseVerdict::DefaultBranch),
+        boss_engine_runtime::work::FakePrStateChecker::always(boss_engine_runtime::work::PrOpenState::Merged)
+            .with_base(boss_engine_runtime::work::PrBaseVerdict::DefaultBranch),
     ))
     .with_branch_verifier(StubBranchVerifier::ok("boss/test"));
 
-    crate::driver_teardown::test_hooks::reset();
+    boss_engine_runtime::driver_teardown::test_hooks::reset();
     handler
         .finalize_pr_transition_for_test(
             &execution_id,
@@ -524,7 +524,7 @@ async fn pr_completion_teardown_runs_pane_then_driver_then_cube() {
         .await;
 
     assert_eq!(
-        crate::driver_teardown::test_hooks::count(),
+        boss_engine_runtime::driver_teardown::test_hooks::count(),
         1,
         "driver teardown must run exactly once on this termination path",
     );

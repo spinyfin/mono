@@ -83,7 +83,7 @@ fn review_verdict_apply_records_cycle_root_advance() {
             [&root.id],
         )
         .unwrap();
-    crate::test_support::apply_review_verdict(
+    boss_engine_test_support::apply_review_verdict(
         &db,
         &outcome.proposal.id,
         &FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head-sha"),
@@ -212,7 +212,7 @@ fn review_verdict_apply_records_deletion_signoff_hold() {
         fn check(&self, pr_url: &str) -> anyhow::Result<PrOpenState> {
             self.inner.check(pr_url)
         }
-        fn inspect(&self, pr_url: &str) -> anyhow::Result<crate::work::PrInspect> {
+        fn inspect(&self, pr_url: &str) -> anyhow::Result<boss_engine_runtime::work::PrInspect> {
             self.inner.inspect(pr_url)
         }
         fn merged_parent_deletions(
@@ -225,7 +225,7 @@ fn review_verdict_apply_records_deletion_signoff_hold() {
             self.deletions.clone()
         }
     }
-    crate::test_support::apply_review_verdict(
+    boss_engine_test_support::apply_review_verdict(
         &db,
         &outcome.proposal.id,
         &DeletingPrChecker {

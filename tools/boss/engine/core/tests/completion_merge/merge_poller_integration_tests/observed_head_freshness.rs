@@ -21,7 +21,7 @@ impl boss_observation_contracts::MergeProbe for OverlappingHeadBAdmissionProbe {
         // and an independent admission starts a review batch + pending verdict for HEAD_B.
         let mut guard = self.admitted.lock().unwrap();
         if guard.is_none() {
-            let input = crate::work::ReviewBatchCreateInput::builder()
+            let input = boss_engine_runtime::work::ReviewBatchCreateInput::builder()
                 .cycle_root_id(&self.root)
                 .base_sha("base")
                 .target_sha(HEAD_B)
@@ -44,7 +44,7 @@ impl boss_observation_contracts::MergeProbe for OverlappingHeadBAdmissionProbe {
                 )
                 .build();
             let before_admission = self.db.pr_head_observation_generation(&self.root).unwrap();
-            let crate::work::ReviewBatchDispatch::Created { batch, executions } = self
+            let boss_engine_runtime::work::ReviewBatchDispatch::Created { batch, executions } = self
                 .db
                 .create_pre_merge_review_batch(input, "https://github.com/spinyfin/mono")
                 .unwrap()
@@ -87,7 +87,7 @@ impl boss_observation_contracts::MergeProbe for OverlappingHeadBAdmissionProbe {
             .to_string();
             let submitted = self
                 .db
-                .submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+                .submit_worker_proposal(boss_engine_runtime::work::SubmitWorkerProposalInput {
                     execution_id: &exec_id,
                     work_item_id: &self.root,
                     kind: boss_protocol::ProposalKind::ReviewVerdict,
@@ -148,7 +148,7 @@ async fn overlapping_admission_poll(flag_off: bool) {
         publisher.clone(),
         Arc::new(NoopPaneReleaser),
         Arc::new(NoopProbeQueuer),
-        crate::completion_adapters::completion_collaborators(),
+        boss_engine_runtime::completion_adapters::completion_collaborators(),
     );
     let probe = OverlappingHeadBAdmissionProbe {
         db: db.clone(),

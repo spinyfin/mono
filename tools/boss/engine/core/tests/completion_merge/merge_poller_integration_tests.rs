@@ -3,7 +3,7 @@
 //! bounded remediator, the design detector and the Populator.
 //!
 //! These use the poller crate's fixture harness and run the sweep against the
-//! engine's concrete [`CoreSweepHost`](crate::merge_poller_adapters::CoreSweepHost).
+//! engine's concrete [`CoreSweepHost`](boss_engine_runtime::merge_poller_adapters::CoreSweepHost).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,15 +17,15 @@ use boss_execution_contracts::CubeClient;
 use boss_protocol::{ExecutionKind, TaskKind};
 use tempfile::tempdir;
 
-use crate::completion::{
+use boss_engine_runtime::completion::{
     PaneReleaseOutcome, PrDetector, PrStatus, ProbeQueuer, WorkerCompletionHandler, WorkerPaneReleaser,
 };
-use crate::merge_poller_adapters::CoreSweepHost;
-use crate::test_support::*;
-use crate::work::{
+use boss_engine_runtime::merge_poller_adapters::CoreSweepHost;
+use boss_engine_runtime::work::{
     AddDependencyInput, ConflictResolutionInsertInput, ExecutionStatus, PendingMergeCheck, TaskStatus, WorkDb,
     WorkItem, WorkItemPatch,
 };
+use boss_engine_test_support::*;
 
 /// The sweep host a production loop runs against, without a background
 /// remediator: a conflict observed with the ladder enabled runs it inline.

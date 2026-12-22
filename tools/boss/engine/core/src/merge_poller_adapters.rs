@@ -448,8 +448,8 @@ impl CoreSweepHost {
     }
 
     /// Supply a delta AI review dispatcher for merge-intent settlement tests.
-    #[cfg(test)]
-    pub(crate) fn with_delta_review_dispatcher(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_delta_review_dispatcher(
         mut self,
         dispatcher: Arc<dyn crate::merge_intent::DeltaReviewDispatcher>,
     ) -> Self {

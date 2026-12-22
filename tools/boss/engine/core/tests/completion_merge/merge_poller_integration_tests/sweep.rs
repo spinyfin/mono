@@ -12,7 +12,7 @@ async fn merged_pr_redispatches_live_review_revision_as_followup_and_records_can
     let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let pr = "https://github.com/foo/bar/pull/1501";
     let (product_id, parent_id) = make_chore_in_review(&db, "merged-review-followup", pr);
-    let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open);
+    let checker = boss_engine_runtime::work::FakePrStateChecker::always(boss_engine_runtime::work::PrOpenState::Open);
     let revision = db
         .create_revision(
             boss_protocol::CreateRevisionInput::builder()
@@ -55,7 +55,7 @@ async fn merged_pr_redispatches_live_review_revision_as_followup_and_records_can
         publisher.clone(),
         Arc::new(NoopPaneReleaser),
         Arc::new(NoopProbeQueuer),
-        crate::completion_adapters::completion_collaborators(),
+        boss_engine_runtime::completion_adapters::completion_collaborators(),
     )
     .with_dispatch_events(events.clone());
     let probe = StubProbe::new();
@@ -118,7 +118,7 @@ async fn merged_pr_redispatches_live_review_revision_as_followup_and_records_can
     assert_eq!(cancellation.details["prior_status"], "running");
     assert_eq!(cancellation.details["chain_root_id"], parent_id);
     assert!(
-        crate::dispatch_reader::is_terminal_event(&cancellation),
+        boss_engine_runtime::dispatch_reader::is_terminal_event(&cancellation),
         "merge cancellation must close the original dispatch timeline",
     );
 }
@@ -139,11 +139,11 @@ async fn run_one_pass_recovers_late_pr_for_abandoned_execution() {
         publisher.clone(),
         Arc::new(NoopPaneReleaser),
         Arc::new(NoopProbeQueuer),
-        crate::completion_adapters::completion_collaborators(),
+        boss_engine_runtime::completion_adapters::completion_collaborators(),
     )
     // The late-PR recheck applies the base policy before binding; keep it hermetic.
-    .with_pr_state_checker(Arc::new(crate::work::FakePrStateChecker::always(
-        crate::work::PrOpenState::Open,
+    .with_pr_state_checker(Arc::new(boss_engine_runtime::work::FakePrStateChecker::always(
+        boss_engine_runtime::work::PrOpenState::Open,
     )));
 
     let outcome = run_one_pass(
@@ -193,10 +193,10 @@ async fn ci_resolved_stops_live_worker_and_keeps_task_in_review() {
         publisher.clone(),
         Arc::new(NoopPaneReleaser),
         Arc::new(NoopProbeQueuer),
-        crate::completion_adapters::completion_collaborators(),
+        boss_engine_runtime::completion_adapters::completion_collaborators(),
     )
-    .with_pr_state_checker(Arc::new(crate::work::FakePrStateChecker::always(
-        crate::work::PrOpenState::Open,
+    .with_pr_state_checker(Arc::new(boss_engine_runtime::work::FakePrStateChecker::always(
+        boss_engine_runtime::work::PrOpenState::Open,
     )));
 
     let outcome = run_one_pass(
@@ -374,7 +374,7 @@ async fn drift_guard_clears_blocked_task_when_signals_empty_but_pr_clean() {
     // Sanity: signal is now empty but blocked_reason is still set.
     assert!(db.active_blocked_signals(&chore).unwrap().is_empty());
     let task = match db.get_work_item(&chore).unwrap() {
-        crate::work::WorkItem::Chore(t) => t,
+        boss_engine_runtime::work::WorkItem::Chore(t) => t,
         _ => panic!(),
     };
     assert_eq!(task.blocked_reason.as_deref(), Some("merge_conflict"));
@@ -394,7 +394,7 @@ async fn drift_guard_clears_blocked_task_when_signals_empty_but_pr_clean() {
 
     // Task must be back in_review.
     let task_after = match db.get_work_item(&chore).unwrap() {
-        crate::work::WorkItem::Chore(t) => t,
+        boss_engine_runtime::work::WorkItem::Chore(t) => t,
         _ => panic!(),
     };
     assert_eq!(task_after.status, TaskStatus::InReview);
@@ -558,7 +558,7 @@ async fn rebounce_settles_then_conflicting_base_rebuckets_via_sweep() {
     // this comes from `check_merge_queue_rebounce`'s `gh` timeline probe;
     // called directly here, as ci_watch's own tests do, to seed the DB
     // state without a `gh` round-trip).
-    let rebounce_candidate = crate::work::PendingMergeCheck {
+    let rebounce_candidate = boss_engine_runtime::work::PendingMergeCheck {
         work_item_id: chore.clone(),
         product_id: product_id.clone(),
         pr_url: pr.to_owned(),
@@ -691,7 +691,7 @@ async fn stale_base_succeeded_crz_rearmed_on_conflicting_pr() {
         .unwrap();
     // Ensure task is still blocked (the primary path's WHERE guard missed).
     let task = match db.get_work_item(&chore).unwrap() {
-        crate::work::WorkItem::Chore(t) => t,
+        boss_engine_runtime::work::WorkItem::Chore(t) => t,
         other => panic!("expected Chore, got {other:?}"),
     };
     assert_eq!(task.status, TaskStatus::Blocked);
@@ -732,7 +732,7 @@ async fn stale_base_succeeded_crz_rearmed_on_conflicting_pr() {
         .as_deref()
         .expect("fresh crz must carry a revision_task_id after the re-arm cutover");
     let revision = match db.get_work_item(revision_task_id).unwrap() {
-        crate::work::WorkItem::Task(t) => t,
+        boss_engine_runtime::work::WorkItem::Task(t) => t,
         other => panic!("expected revision task, got {other:?}"),
     };
     assert_eq!(revision.kind, TaskKind::Revision);
@@ -765,7 +765,7 @@ async fn stale_base_succeeded_crz_rearmed_on_conflicting_pr() {
 
     // New-model: parent is reconciled back to in_review (revision in flight).
     let task_after = match db.get_work_item(&chore).unwrap() {
-        crate::work::WorkItem::Chore(t) => t,
+        boss_engine_runtime::work::WorkItem::Chore(t) => t,
         other => panic!("expected Chore, got {other:?}"),
     };
     assert_eq!(
@@ -1203,7 +1203,7 @@ async fn sweep_with_attempt_runs_retire_path_end_to_end() {
     )
     .await;
     let attempt = db
-        .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
+        .insert_conflict_resolution(boss_engine_runtime::work::ConflictResolutionInsertInput {
             product_id: product.clone(),
             work_item_id: chore.clone(),
             pr_url: pr.into(),

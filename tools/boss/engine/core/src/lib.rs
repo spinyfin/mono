@@ -36,11 +36,7 @@ pub mod cli;
 pub use boss_comment_anchor as comments_anchor;
 pub use boss_engine_comment_classifier as comment_classifier;
 pub mod completion_adapters;
-#[cfg(test)]
-mod completion_integration_tests;
 pub mod merge_poller_adapters;
-#[cfg(test)]
-mod merge_poller_integration_tests;
 pub use boss_engine_completion as completion;
 // The merge-polling service and the CI / merge-queue collaborators only its loop
 // drives live in their own crate; each is re-exported under its historical path.
@@ -146,8 +142,8 @@ pub use boss_engine_live_worker_state::semantic_progress;
 pub mod lost_workspace_sweep;
 pub mod materializer;
 pub use boss_work_db::merge_conflict_handoff;
-#[cfg(test)]
-pub(crate) mod merge_flow_test_stubs;
+#[cfg(any(test, feature = "test-support"))]
+pub mod merge_flow_test_stubs;
 pub mod merge_intent;
 pub use boss_engine_merge_intent_review as merge_intent_review;
 pub mod merge_mechanism;

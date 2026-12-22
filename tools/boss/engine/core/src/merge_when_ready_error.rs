@@ -43,8 +43,8 @@ macro_rules! merge_failures {
             }
 
             /// One of every refusal, for tests that must cover them all.
-            #[cfg(test)]
-            pub(crate) fn one_of_each() -> Vec<Self> {
+            #[cfg(any(test, feature = "test-support"))]
+            pub fn one_of_each() -> Vec<Self> {
                 vec![$(Self::$variant $(($example))? $({ $field: $field_example })?,)+]
             }
         }

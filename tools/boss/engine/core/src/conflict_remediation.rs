@@ -478,12 +478,10 @@ impl ConflictRemediationQueue {
     /// Queue with explicit limits — tests use this to make the bound and the
     /// cooldown observable in a few milliseconds instead of minutes.
     pub fn with_limits(job: Arc<dyn ConflictRemediationJob>, max_concurrent: usize, cooldown: Duration) -> Self {
-        Self::with_clock(job, max_concurrent, cooldown, Arc::new(Instant::now))
+        Self::new_with_clock(job, max_concurrent, cooldown, Arc::new(Instant::now))
     }
 
-    /// [`with_limits`] with an explicit clock so cooldown tests can advance
-    /// time without sleeping. Production uses [`Instant::now`].
-    pub(crate) fn with_clock(
+    fn new_with_clock(
         job: Arc<dyn ConflictRemediationJob>,
         max_concurrent: usize,
         cooldown: Duration,
@@ -496,6 +494,18 @@ impl ConflictRemediationQueue {
             cooldown,
             clock,
         }
+    }
+
+    /// [`with_limits`] with an explicit clock so cooldown tests can advance
+    /// time without sleeping. Production uses [`Instant::now`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_clock(
+        job: Arc<dyn ConflictRemediationJob>,
+        max_concurrent: usize,
+        cooldown: Duration,
+        clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+    ) -> Self {
+        Self::new_with_clock(job, max_concurrent, cooldown, clock)
     }
 
     /// Hand one freshly-detected conflict to the background remediator.

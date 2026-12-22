@@ -19,12 +19,12 @@ impl ReviewBatchEnqueuer for DeferredEnqueuer {
         repo: &str,
         pr: &str,
         pool: usize,
-    ) -> Result<crate::work::ReviewBatchDispatch> {
+    ) -> Result<boss_engine_runtime::work::ReviewBatchDispatch> {
         self.calls
             .lock()
             .await
             .push((work_item_id.into(), repo.into(), pr.into(), pool));
-        Ok(crate::work::ReviewBatchDispatch::AdmissionDeferred)
+        Ok(boss_engine_runtime::work::ReviewBatchDispatch::AdmissionDeferred)
     }
 }
 
@@ -82,13 +82,13 @@ async fn merge_poller_recovers_missed_pr_open_for_waiting_human_execution() {
     }
     let probe = NoOpProbe;
 
-    let outcome = crate::merge_poller::run_one_pass(
+    let outcome = boss_engine_runtime::merge_poller::run_one_pass(
         db.as_ref(),
         &probe,
         publisher.as_ref(),
         None,
         Some(handler.as_ref()),
-        Some(&crate::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
+        Some(&boss_engine_runtime::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
     )
     .await;
 
@@ -151,7 +151,7 @@ async fn merge_poller_recheck_binds_three_stuck_workers_when_detector_recovers()
     // pass sees all three executions.
     let chore2 = db
         .create_chore(
-            crate::work::CreateChoreInput::builder()
+            boss_engine_runtime::work::CreateChoreInput::builder()
                 .product_id({
                     let item = db.get_work_item(&c1).unwrap();
                     item.product_id().to_string()
@@ -174,7 +174,7 @@ async fn merge_poller_recheck_binds_three_stuck_workers_when_detector_recovers()
     finish_run_worker_pane_alive(&db, &exec2.id, &run2.id, None);
     let chore3 = db
         .create_chore(
-            crate::work::CreateChoreInput::builder()
+            boss_engine_runtime::work::CreateChoreInput::builder()
                 .product_id({
                     let item = db.get_work_item(&c1).unwrap();
                     item.product_id().to_string()
@@ -227,13 +227,13 @@ async fn merge_poller_recheck_binds_three_stuck_workers_when_detector_recovers()
     }
     let probe = NoOpProbe;
 
-    let outcome = crate::merge_poller::run_one_pass(
+    let outcome = boss_engine_runtime::merge_poller::run_one_pass(
         db.as_ref(),
         &probe,
         publisher.as_ref(),
         None,
         Some(&handler),
-        Some(&crate::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
+        Some(&boss_engine_runtime::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
     )
     .await;
 
@@ -304,13 +304,13 @@ async fn merge_poller_recheck_binds_three_stuck_workers_when_detector_recovers()
         (chore_id, execution_id, url)
     })
     .collect();
-    let outcome2 = crate::merge_poller::run_one_pass(
+    let outcome2 = boss_engine_runtime::merge_poller::run_one_pass(
         db.as_ref(),
         &probe,
         publisher.as_ref(),
         None,
         Some(&handler),
-        Some(&crate::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
+        Some(&boss_engine_runtime::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
     )
     .await;
     assert_eq!(
@@ -384,13 +384,13 @@ async fn background_children_horizon_is_rechecked_without_another_stop() {
     // No second `on_stop` call: change only the horizon and drive the same
     // recurring pass production uses. The saved Stop intent must be replayed.
     let handler = handler.with_background_children_horizon_secs(0);
-    crate::merge_poller::run_one_pass(
+    boss_engine_runtime::merge_poller::run_one_pass(
         db.as_ref(),
         &NoopMergeProbe,
         publisher.as_ref(),
         None,
         Some(&handler),
-        Some(&crate::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
+        Some(&boss_engine_runtime::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
     )
     .await;
 
@@ -412,7 +412,7 @@ async fn run_one_pass_uses_injected_enqueuer_for_pending_review() {
         .unwrap();
     file_admission_deferred_attention(&db, &chore.id, PR);
     assert_eq!(db.list_tasks_awaiting_pre_merge_review_admission().unwrap().len(), 1);
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+    let flags = Arc::new(boss_engine_runtime::feature_flags::FeatureFlagsStore::new(
         dir.path().join("flags.toml"),
     ));
     flags.load().unwrap();
@@ -425,13 +425,13 @@ async fn run_one_pass_uses_injected_enqueuer_for_pending_review() {
             .with_review_batch_enqueuer(enqueuer.clone()),
     );
     let publisher = RecordingPublisher::default();
-    let outcome = crate::merge_poller::run_one_pass(
+    let outcome = boss_engine_runtime::merge_poller::run_one_pass(
         &db,
         &NoopMergeProbe,
         &publisher,
         None,
         Some(&handler),
-        Some(&crate::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
+        Some(&boss_engine_runtime::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
     )
     .await;
     assert_eq!(
@@ -452,7 +452,7 @@ async fn poll_state_adapter_persists_and_publishes_like_direct_update() {
         pr_url: PR.into(),
     };
     let publisher = Arc::new(RecordingPublisher::default());
-    let adapter = crate::merge_poller::MergePollerPrPollStateWriter::new(publisher.clone());
+    let adapter = boss_engine_runtime::merge_poller::MergePollerPrPollStateWriter::new(publisher.clone());
     let probe = lifecycle_probe();
     adapter
         .update_pr_poll_state(&db, &candidate, &probe, "completion")
@@ -475,7 +475,15 @@ async fn poll_state_adapter_persists_and_publishes_like_direct_update() {
             "UPDATE tasks SET ci_required_state = NULL, review_required_state = NULL, pr_mergeable_state = NULL, ci_required_detail = NULL, review_required_detail = NULL WHERE id = ?1", [&chore.id],
         ).unwrap();
     publisher.events.lock().await.clear();
-    crate::merge_poller::update_pr_poll_state(&db, publisher.as_ref(), &candidate, &probe, None, "completion").await;
+    boss_engine_runtime::merge_poller::update_pr_poll_state(
+        &db,
+        publisher.as_ref(),
+        &candidate,
+        &probe,
+        None,
+        "completion",
+    )
+    .await;
     let direct = serde_json::to_value(db.get_work_item(&chore.id).unwrap()).unwrap();
     for field in [
         "ci_required_state",
@@ -496,10 +504,10 @@ async fn poll_state_adapter_persists_and_publishes_like_direct_update() {
 
 #[tokio::test]
 async fn rearm_restores_the_parent_signal_not_the_revisions() {
-    let (_dir, db) = crate::test_support::open_db();
-    let product = crate::test_support::create_test_product(&db);
-    let parent = crate::test_support::create_test_chore(&db, product.id.clone(), "Parent");
-    let revision = crate::test_support::create_test_chore(&db, product.id.clone(), "CI fix");
+    let (_dir, db) = boss_engine_test_support::open_db();
+    let product = boss_engine_test_support::create_test_product(&db);
+    let parent = boss_engine_test_support::create_test_chore(&db, product.id.clone(), "Parent");
+    let revision = boss_engine_test_support::create_test_chore(&db, product.id.clone(), "CI fix");
     {
         let conn = db.connect().unwrap();
         conn.execute(
@@ -510,7 +518,7 @@ async fn rearm_restores_the_parent_signal_not_the_revisions() {
     }
     let mut audit = input(&parent.id, true);
     audit.attempt = db
-        .insert_ci_remediation(crate::work::CiRemediationInsertInput {
+        .insert_ci_remediation(boss_engine_runtime::work::CiRemediationInsertInput {
             product_id: product.id.clone(),
             work_item_id: parent.id.clone(),
             pr_url: "https://github.com/foo/bar/pull/1".into(),
@@ -528,7 +536,7 @@ async fn rearm_restores_the_parent_signal_not_the_revisions() {
     db.connect().unwrap().execute("UPDATE ci_remediations SET status = 'abandoned', failure_reason = 'verified_requeue', requeue_enqueued_at = 1 WHERE id = ?1", [&audit.attempt.id]).unwrap();
     // The revision itself is not blocked: re-arming it would be a no-op.
     assert!(!db.rearm_blocked_ci_failure_signal(&revision.id).unwrap());
-    let publisher = crate::test_support::RecordingPublisher::default();
+    let publisher = boss_engine_test_support::RecordingPublisher::default();
     assert!(rearm_and_notify(&db, &publisher, "exec", &audit).await);
     assert_eq!(
         *publisher.events.lock().await,
@@ -558,7 +566,7 @@ async fn rearm_restores_the_parent_signal_not_the_revisions() {
         .unwrap();
     assert!(boundary.is_none());
     assert!(restored.failure_reason.is_none());
-    let candidate = crate::work::PendingMergeCheck {
+    let candidate = boss_engine_runtime::work::PendingMergeCheck {
         work_item_id: parent.id.clone(),
         product_id: product.id,
         pr_url: restored.pr_url,
@@ -574,14 +582,14 @@ async fn rearm_restores_the_parent_signal_not_the_revisions() {
             },
         ))
         .build();
-    let mut outcome = crate::merge_poller::SweepOutcome::default();
-    crate::merge_poller::maybe_clear_blocked(
+    let mut outcome = boss_engine_runtime::merge_poller::SweepOutcome::default();
+    boss_engine_runtime::merge_poller::maybe_clear_blocked(
         &db,
         &boss_execution_contracts::NoopExecutionPublisher,
-        crate::merge_poller::SweepHandlers {
+        boss_engine_runtime::merge_poller::SweepHandlers {
             cube_client: None,
             completion_handler: None,
-            host: Some(&crate::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
+            host: Some(&boss_engine_runtime::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
             parked_ids: None,
         },
         &candidate,

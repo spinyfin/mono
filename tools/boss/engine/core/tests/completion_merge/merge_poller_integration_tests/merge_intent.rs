@@ -4,9 +4,13 @@
 //! engine produces is the engine's to resolve.
 
 use super::*;
-use crate::merge_conflict_handoff::{ConflictReport, ConflictReportOutcome, ConflictSource, report_conflict};
-use crate::merge_when_ready::{DirectMergeExecutor, DirectMergeSuccess, MergeFailure, MergeFailureKind};
-use crate::work::{CreateExecutionInput, GithubMergeIntentInsertInput, ReviewVerdictInput, WorkerPrCompletionTarget};
+use boss_engine_runtime::merge_conflict_handoff::{
+    ConflictReport, ConflictReportOutcome, ConflictSource, report_conflict,
+};
+use boss_engine_runtime::merge_when_ready::{DirectMergeExecutor, DirectMergeSuccess, MergeFailure, MergeFailureKind};
+use boss_engine_runtime::work::{
+    CreateExecutionInput, GithubMergeIntentInsertInput, ReviewVerdictInput, WorkerPrCompletionTarget,
+};
 use boss_work_db::WorkDbTestCreators;
 use std::sync::Mutex;
 
@@ -80,7 +84,7 @@ fn reviewed(db: &WorkDb, id: &str, head: &str) {
         id,
         &ReviewVerdictInput {
             head_sha: Some(head.to_owned()),
-            gate_outcome: crate::work::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+            gate_outcome: boss_engine_runtime::work::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
             findings_count: 0,
             revision_warranted: false,
         },
@@ -218,7 +222,9 @@ async fn run_repair_sequence(number: i64, ci_fix: bool, ai_review: bool) {
                         .description("Resolve the merge conflicts")
                         .created_via(format!("merge-conflict:{}", attempt.id))
                         .build(),
-                    &crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open),
+                    &boss_engine_runtime::work::FakePrStateChecker::always(
+                        boss_engine_runtime::work::PrOpenState::Open,
+                    ),
                 )
                 .unwrap();
             db.set_conflict_resolution_revision_task_id(&attempt.id, &revision.id)
@@ -228,7 +234,8 @@ async fn run_repair_sequence(number: i64, ci_fix: bool, ai_review: bool) {
         assert_eq!(db.active_merge_intent(&id, pr).unwrap().unwrap().id, request.id);
         if ci_fix && round == 0 {
             assert!(db.merge_disarm_pending(&id, pr).unwrap());
-            crate::merge_when_ready::disarm_stopped_merge(&db, &publisher, &candidate, queue.as_ref()).await;
+            boss_engine_runtime::merge_when_ready::disarm_stopped_merge(&db, &publisher, &candidate, queue.as_ref())
+                .await;
             assert_eq!(*queue.disarmed.lock().unwrap(), 1);
             assert_eq!(db.active_merge_intent(&id, pr).unwrap().unwrap().id, request.id);
         }
@@ -283,7 +290,7 @@ async fn run_repair_sequence(number: i64, ci_fix: bool, ai_review: bool) {
         if ci_fix && round == 1 {
             let ci = db
                 .insert_ci_remediation(
-                    crate::work::CiRemediationInsertInput::builder()
+                    boss_engine_runtime::work::CiRemediationInsertInput::builder()
                         .product_id(&candidate.product_id)
                         .work_item_id(&id)
                         .pr_url(pr)
