@@ -26,7 +26,7 @@ fn default_activity_profile() -> Vec<u32> {
 pub const PRIOR_FIVE_HOUR_BURN_BPS: u32 = 815;
 
 /// Qualification roster, deliberately narrower than the driver registry.
-pub const DRIVERS: &[&str] = &["claude", "codex", "grok", "agy", "agy-3p", "kiro"];
+pub const DRIVERS: &[&str] = &["claude", "codex", "grok", "agy", "agy-3p", "kiro", "bedrock"];
 const REVIEW_DRIVERS: &[&str] = &["claude", "codex", "agy"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -318,13 +318,14 @@ fn capability_refusal_is_distinct_from_role_and_tier_qualification() {
     let mut request = request();
     request.work.execution_kind = ExecutionKind::CiRemediation;
     let decision = route(&request, &fleet(), &Policy::default());
-    assert_eq!(chosen(&decision).driver, "claude");
-    assert_eq!(decision.basis, Basis::OnlyCandidate);
+    // Both claude and bedrock provide CommandOutcomeObservation.
+    assert!(matches!(chosen(&decision).driver.as_str(), "claude" | "bedrock"));
+    assert_eq!(decision.basis, Basis::Weighted);
     assert!(
         decision
             .candidates
             .iter()
-            .filter(|c| c.driver != "claude")
+            .filter(|c| !matches!(c.driver.as_str(), "claude" | "bedrock"))
             .all(|c| c.rejection == Some(Rejection::MissingCapability))
     );
     request.work.execution_kind = ExecutionKind::RevisionImplementation;

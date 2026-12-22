@@ -1,6 +1,22 @@
 //! Burn from worker-hours. Whole-percent steps, downward readings, and
 //! period crossings are handled conservatively so a quantized, reset, or
 //! auxiliary-heavy interval cannot look like unlimited capacity.
+//!
+//! # Relationship to `engine/driver-pacing` and `engine/quota-calibration`
+//!
+//! - **`engine/driver-pacing`** runs live short-window (`<= 1440` min) adaptive
+//!   pacing with an EWMA estimator (`40%` previous / `60%` sample) in the same
+//!   integer basis-points-per-worker-hour unit, sharing the same `815` bps/wh
+//!   cold-start prior and `360` worker-second minimum interval. When the router
+//!   is wired to live callers, do **not** run two independent burn estimators
+//!   for the same window: either pass `driver-pacing`'s calibrated rate into
+//!   `QuotaWindow::burn_bps_per_worker_hour` (which `capacity::percentage_burn`
+//!   already prefers over [`estimate_burn`]), or retire `driver-pacing`'s EWMA
+//!   estimator once router pacing is enforced.
+//! - **`engine/quota-calibration`** solves a separate problem: attributing
+//!   quota movement to per-token-class NNLS weights (`quota movement = sum(w_i * tokens_i) + background * hours`)
+//!   for budget-share cost accounting. This module does not replace or
+//!   duplicate token-class regression.
 
 use crate::{AllowanceId, BurnInterval, CapacityParams, FULL_WINDOW_BPS};
 

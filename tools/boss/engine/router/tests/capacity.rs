@@ -380,6 +380,7 @@ fn sustainable_below_one_is_paced_and_zero_total_weights_use_defined_fallback() 
     let mut policy = Policy::default();
     let mut fleet = fleet_with(now, &[]);
     fleet.drivers.get_mut("kiro").unwrap().enabled = false;
+    fleet.drivers.get_mut("bedrock").unwrap().enabled = false;
     for name in DRIVERS {
         let allowance = match *name {
             "agy" => AllowanceId::Gemini,
@@ -474,7 +475,7 @@ fn metered_use_admits_only_finish_work_without_an_included_candidate() {
     assert_eq!(candidate(&start, "claude").rejection, Some(Rejection::Metered));
     assert_eq!(chosen(&start).driver, "codex");
     let mut only_claude = fleet_with(now, &[("claude", driver(vec![dead]))]);
-    for name in ["codex", "grok", "agy", "agy-3p", "kiro"] {
+    for name in ["codex", "grok", "agy", "agy-3p", "kiro", "bedrock"] {
         only_claude.drivers.get_mut(name).unwrap().enabled = false;
     }
     let finish = route(&finish_request(), &only_claude, &policy);
@@ -867,6 +868,7 @@ fn budget_stop_with_metered_off_admits_nothing_with_or_without_pacing() {
     let now = 1_000;
     let reset = now + 86_400;
     let mut fleet = fleet_with(now, &[]);
+    fleet.drivers.get_mut("bedrock").unwrap().enabled = false;
     for (name, allowance) in [
         ("claude", AllowanceId::Claude),
         ("codex", AllowanceId::Codex),
@@ -895,6 +897,9 @@ fn budget_stop_with_metered_off_admits_nothing_with_or_without_pacing() {
                 req.work.band()
             );
             for name in DRIVERS {
+                if *name == "bedrock" {
+                    continue;
+                }
                 assert_eq!(candidate(&decision, name).rejection, Some(Rejection::BudgetStop));
             }
         }
@@ -920,7 +925,7 @@ fn metered_use_and_finish_hold_behavior() {
             ("codex", driver(vec![live])),
         ],
     );
-    for name in ["grok", "agy", "agy-3p", "kiro"] {
+    for name in ["grok", "agy", "agy-3p", "kiro", "bedrock"] {
         both_fleet.drivers.get_mut(name).unwrap().enabled = false;
     }
     let finish_both = route(&finish_request(), &both_fleet, &policy);
@@ -929,7 +934,7 @@ fn metered_use_and_finish_hold_behavior() {
 
     // Start work with ONLY a metered candidate waits.
     let mut only_claude_far = fleet_with(now, &[("claude", driver(vec![dead_far]))]);
-    for name in ["codex", "grok", "agy", "agy-3p", "kiro"] {
+    for name in ["codex", "grok", "agy", "agy-3p", "kiro", "bedrock"] {
         only_claude_far.drivers.get_mut(name).unwrap().enabled = false;
     }
     let start_metered = route(&request(), &only_claude_far, &policy);
@@ -938,7 +943,7 @@ fn metered_use_and_finish_hold_behavior() {
 
     // Finish work with reset WITHIN finish_hold_secs waits for reset instead of metered.
     let mut only_claude_soon = fleet_with(now, &[("claude", driver(vec![dead_soon]))]);
-    for name in ["codex", "grok", "agy", "agy-3p", "kiro"] {
+    for name in ["codex", "grok", "agy", "agy-3p", "kiro", "bedrock"] {
         only_claude_soon.drivers.get_mut(name).unwrap().enabled = false;
     }
     let held_for_reset = route(&finish_request(), &only_claude_soon, &policy);
@@ -978,7 +983,7 @@ fn next_eligible_at_uses_latest_blocking_window_and_ignores_open_windows() {
     let weekly_dead = percent_window("claude-weekly", AllowanceId::Claude, FULL_WINDOW_BPS, 100, far);
     let five_h_open = percent_window("claude-5h", AllowanceId::Claude, 1_000, 100, soon);
     let mut only_claude = fleet_with(now, &[("claude", driver(vec![weekly_dead.clone(), five_h_open]))]);
-    for name in ["codex", "grok", "agy", "agy-3p", "kiro"] {
+    for name in ["codex", "grok", "agy", "agy-3p", "kiro", "bedrock"] {
         only_claude.drivers.get_mut(name).unwrap().enabled = false;
     }
     let stopped = route(&request(), &only_claude, &Policy::default());
@@ -1017,7 +1022,7 @@ fn next_eligible_at_uses_latest_blocking_window_and_ignores_open_windows() {
         now,
         &[("claude", driver(vec![claude_3h])), ("codex", driver(vec![codex_1h]))],
     );
-    for name in ["grok", "agy", "agy-3p", "kiro"] {
+    for name in ["grok", "agy", "agy-3p", "kiro", "bedrock"] {
         two_dead.drivers.get_mut(name).unwrap().enabled = false;
     }
     let wait = route(&request(), &two_dead, &Policy::default());
@@ -1274,4 +1279,199 @@ fn extra_auxiliary_hours_without_native_cannot_raise_gemini_capacity() {
     let nine = route(&request(), &nine_hours, &Policy::default());
     assert!(candidate(&nine, "agy").weight <= candidate(&one, "agy").weight);
     assert!(candidate(&nine, "agy-3p").weight <= candidate(&one, "agy-3p").weight);
+}
+
+#[test]
+fn bedrock_is_pay_per_token_admitted_up_to_cap_and_held_at_cap() {
+    assert!(DRIVERS.contains(&"bedrock"));
+    assert_eq!(AllowanceId::bindings("bedrock"), &[AllowanceId::BedrockPayPerToken]);
+    assert!(AllowanceId::BedrockPayPerToken.is_pay_per_token());
+    assert_eq!(AllowanceId::BedrockPayPerToken.consumers(), &["bedrock"]);
+
+    let now = 10_000;
+    let policy = Policy::default();
+    let req = request();
+
+    // Admitted up to its concurrency cap (0/3, 1/3, 2/3) and never capacity-unknown.
+    for occupancy in 0..3 {
+        let mut bedrock_state = enabled();
+        bedrock_state.concurrency = Some(ConcurrencyCap {
+            limit: 3,
+            occupancy,
+            next_eligible_at: Some(now + 60),
+            reason: Some("Bedrock concurrency cap reached (3/3)".into()),
+        });
+        let fleet = fleet_with(now, &[("bedrock", bedrock_state)]);
+        let decision = route(&req, &fleet, &policy);
+        let bedrock = candidate(&decision, "bedrock");
+        assert_eq!(bedrock.band, CapacityBand::Open, "occupancy={occupancy}");
+        assert_eq!(bedrock.rejection, None, "occupancy={occupancy}");
+        assert!(!bedrock.capacity_unknown, "occupancy={occupancy}");
+        assert!(!bedrock.bounded_admission, "occupancy={occupancy}");
+        assert_eq!(bedrock.weight, (3 - occupancy) * 1_000, "occupancy={occupancy}");
+        assert!(
+            !decision
+                .admission
+                .entries
+                .contains_key(&AllowanceId::BedrockPayPerToken),
+            "pay-per-token must not consume bounded admission ledger"
+        );
+    }
+
+    // Held at the cap (3/3).
+    let mut at_cap = enabled();
+    at_cap.concurrency = Some(ConcurrencyCap {
+        limit: 3,
+        occupancy: 3,
+        next_eligible_at: Some(now + 60),
+        reason: Some("Bedrock concurrency cap reached (3/3)".into()),
+    });
+    let held_decision = route(&req, &fleet_with(now, &[("bedrock", at_cap)]), &policy);
+    let bedrock_held = candidate(&held_decision, "bedrock");
+    assert_eq!(bedrock_held.band, CapacityBand::Held);
+    assert_eq!(bedrock_held.rejection, Some(Rejection::Held));
+    assert!(!bedrock_held.capacity_unknown);
+    assert_eq!(bedrock_held.next_eligible_at, Some(now + 60));
+
+    // Uncapped Bedrock (cap flag disabled) is still admitted and never unknown.
+    let uncapped_decision = route(&req, &fleet_with(now, &[("bedrock", enabled())]), &policy);
+    let bedrock_uncapped = candidate(&uncapped_decision, "bedrock");
+    assert_eq!(bedrock_uncapped.band, CapacityBand::Open);
+    assert_eq!(bedrock_uncapped.rejection, None);
+    assert!(!bedrock_uncapped.capacity_unknown);
+    assert!(!bedrock_uncapped.bounded_admission);
+    assert_eq!(bedrock_uncapped.spendable_bps, FULL_WINDOW_BPS);
+
+    // Throttle hold (429 escalation) holds Bedrock even when concurrency headroom exists.
+    let mut throttled = enabled();
+    throttled.concurrency = Some(ConcurrencyCap {
+        limit: 3,
+        occupancy: 0,
+        next_eligible_at: None,
+        reason: None,
+    });
+    throttled.holds.push(Hold {
+        reason: "bedrock 429 throttling backoff".into(),
+        next_eligible_at: Some(now + 120),
+    });
+    let throttled_decision = route(&req, &fleet_with(now, &[("bedrock", throttled)]), &policy);
+    let bedrock_throttled = candidate(&throttled_decision, "bedrock");
+    assert_eq!(bedrock_throttled.band, CapacityBand::Held);
+    assert_eq!(bedrock_throttled.rejection, Some(Rejection::Held));
+    assert_eq!(bedrock_throttled.next_eligible_at, Some(now + 120));
+    assert!(
+        bedrock_throttled
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("429 throttling backoff")
+    );
+}
+
+#[test]
+fn credit_funded_plan_windows_are_not_holds() {
+    let now = 10_000;
+    let reset = now + 7_200;
+    let policy = Policy::default();
+    let req = request();
+
+    for (name, windows) in [
+        (
+            "claude",
+            vec![percent_window(
+                "claude-weekly",
+                AllowanceId::Claude,
+                FULL_WINDOW_BPS,
+                100,
+                reset,
+            )],
+        ),
+        (
+            "codex",
+            vec![percent_window(
+                "codex-weekly",
+                AllowanceId::Codex,
+                FULL_WINDOW_BPS,
+                100,
+                reset,
+            )],
+        ),
+        (
+            "agy",
+            vec![percent_window(
+                "gemini-weekly",
+                AllowanceId::Gemini,
+                FULL_WINDOW_BPS,
+                100,
+                reset,
+            )],
+        ),
+        (
+            "agy-3p",
+            vec![
+                percent_window("3p-weekly", AllowanceId::ThirdParty, FULL_WINDOW_BPS, 100, reset),
+                percent_window("gemini-weekly", AllowanceId::Gemini, FULL_WINDOW_BPS, 100, reset),
+            ],
+        ),
+    ] {
+        // Funded credits covering the depleted plan window: not a hold.
+        let mut covered = driver(windows.clone());
+        covered.credit_coverage = Some(DriverCreditCoverage {
+            enabled: true,
+            available: true,
+        });
+        let decision = route(&req, &fleet_with(now, &[(name, covered.clone())]), &policy);
+        let cand = candidate(&decision, name);
+        assert_eq!(
+            cand.band,
+            CapacityBand::Open,
+            "{name} should be Open when credit-covered"
+        );
+        assert_eq!(
+            cand.rejection, None,
+            "{name} should not be rejected when credit-covered"
+        );
+        assert!(
+            cand.weight > 0,
+            "{name} should have positive weight when credit-covered"
+        );
+        assert_eq!(cand.next_eligible_at, None, "{name} should not wait on reset");
+        assert!(
+            cand.reason.as_deref().is_some_and(|r| r.contains("funded credits")),
+            "{name} reason: {:?}",
+            cand.reason
+        );
+
+        // Disabled switch or unavailable/stale credits: depleted plan window is still a BudgetStop.
+        for (enabled_flag, available_flag) in [(false, true), (true, false), (false, false)] {
+            let mut uncovered = driver(windows.clone());
+            uncovered.credit_coverage = Some(DriverCreditCoverage {
+                enabled: enabled_flag,
+                available: available_flag,
+            });
+            let decision = route(&req, &fleet_with(now, &[(name, uncovered)]), &policy);
+            let cand = candidate(&decision, name);
+            assert_eq!(
+                cand.band,
+                CapacityBand::Held,
+                "{name} ({enabled_flag}/{available_flag})"
+            );
+            assert_eq!(
+                cand.rejection,
+                Some(Rejection::BudgetStop),
+                "{name} ({enabled_flag}/{available_flag})"
+            );
+        }
+
+        // Actual provider hold still wins even when credits are enabled and available.
+        let mut held = covered;
+        held.holds.push(Hold {
+            reason: "provider refusal".into(),
+            next_eligible_at: Some(reset),
+        });
+        let decision = route(&req, &fleet_with(now, &[(name, held)]), &policy);
+        let cand = candidate(&decision, name);
+        assert_eq!(cand.band, CapacityBand::Held, "{name} real hold must win");
+        assert_eq!(cand.rejection, Some(Rejection::Held), "{name} real hold must win");
+    }
 }
