@@ -119,7 +119,7 @@ final class CoordinatorChatModel: ObservableObject {
             cachedTranscriptItems = nil
             cachedKnownAgentsByIdentity = nil
             cachedTimelineEntries = nil
-            syncLiveAgentBoxes()
+            if !updatingUnownedItem { syncLiveAgentBoxes() }
             if hasUncheckedResolvedExternalBoundary() {
                 logUnrecognizedSources(in: transcriptItems)
             }
@@ -162,7 +162,12 @@ final class CoordinatorChatModel: ObservableObject {
 
     private var cachedTranscriptItems: [CoordinatorChatItem]?
     private var cachedKnownAgentsByIdentity: [String: CoordinatorChatAgentItem]?
-    private var cachedTimelineEntries: [CoordinatorChatTimelineEntry]?
+    private var cachedTimelineEntries: [CoordinatorChatTimelineEntry]? {
+        didSet { cachedTimelineSegments = nil }
+    }
+    private var cachedTimelineSegments: [CoordinatorChatTimelineSegment]?
+    private let messageSizeCache = CoordinatorChatMessageSizeCache()
+    private var updatingUnownedItem = false
     private var cachedHistoricalSessionItems: [String: [CoordinatorChatItem]]?
     private var cachedHistoricalKnownAgentsBySession: [String: [String: CoordinatorChatAgentItem]]?
     private var liveAgentBoxesByItemId: [String: CoordinatorChatLiveAgentBox] = [:]
@@ -191,6 +196,13 @@ final class CoordinatorChatModel: ObservableObject {
         let entries = buildTimelineEntries()
         cachedTimelineEntries = entries
         return entries
+    }
+
+    var timelineSegments: [CoordinatorChatTimelineSegment] {
+        if let cachedTimelineSegments { return cachedTimelineSegments }
+        let segments = messageSizeCache.segments(of: timelineEntries)
+        cachedTimelineSegments = segments
+        return segments
     }
 
     /// Resolves nested agent tool/child items for either a live or historical row.
@@ -2239,9 +2251,11 @@ final class CoordinatorChatModel: ObservableObject {
     private func applyItem(_ item: CoordinatorChatItem) {
         let previousTailID = transcriptTailID
         var updated = items
+        var affectsAgents = item.agent != nil || item.owningAgentId != nil
         if let existingIndex = updated.firstIndex(where: { $0.id == item.id }) {
             let existing = updated[existingIndex]
             guard item.updatedSeq >= existing.updatedSeq else { return }
+            affectsAgents = affectsAgents || existing.agent != nil || existing.owningAgentId != nil
             updated[existingIndex] = item
         } else {
             let appendsInOrder = updated.last.map { Self.itemOrder($0, item) } ?? true
@@ -2250,7 +2264,13 @@ final class CoordinatorChatModel: ObservableObject {
                 updated.sort(by: Self.itemOrder)
             }
         }
-        if items != updated { items = updated }
+        if items != updated {
+            // Bulk replacements still synchronize; a single unrelated update
+            // cannot change any cached agent or its ownership descendants.
+            updatingUnownedItem = !affectsAgents
+            items = updated
+            updatingUnownedItem = false
+        }
         if item.updatedSeq > lastSeq { lastSeq = item.updatedSeq }
         reconcileDeliveredSends()
         reconcilePermissionAnswers()

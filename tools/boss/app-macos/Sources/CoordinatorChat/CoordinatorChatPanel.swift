@@ -89,7 +89,7 @@ struct CoordinatorChatPanel: View {
     private var conversationList: some View {
         let waitingAgentIds = Set(model.waitingAgents.map(\.sessionId))
         let showsJumpToLatest = model.reconcilesBottomVisibility ? !follow.isBottomVisible : !follow.isFollowing
-        let segments = CoordinatorChatTimelineSegment.segments(of: model.timelineEntries)
+        let segments = model.timelineSegments
         let lazyTailID: String? = if case .lazy? = segments.last {
             segments.last?.id
         } else {

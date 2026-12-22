@@ -34,7 +34,12 @@ enum CoordinatorChatTimelineSegment: Identifiable {
         }
     }
 
-    static func segments(of entries: [CoordinatorChatTimelineEntry]) -> [Self] {
+    static func segments(
+        of entries: [CoordinatorChatTimelineEntry],
+        classify: (CoordinatorChatTimelineItem, CoordinatorChatMessageItem) -> Bool = { _, message in
+            isOversizedMessage(message)
+        }
+    ) -> [Self] {
         var segments: [Self] = []
         var run: [CoordinatorChatTimelineEntry] = []
 
@@ -56,7 +61,7 @@ enum CoordinatorChatTimelineSegment: Identifiable {
                 segments.append(.mounted(entry))
             case let .item(timelineItem):
                 if case let .message(message) = timelineItem.item.kind,
-                   isOversizedMessage(message)
+                   classify(timelineItem, message)
                 {
                     flushRun(beforeOversizedMessage: true)
                     segments.append(.mounted(entry))
@@ -83,5 +88,37 @@ enum CoordinatorChatTimelineSegment: Identifiable {
             }
         }
         return false
+    }
+}
+
+/// Retains only messages in the current timeline. Session-qualified entry IDs
+/// isolate history/live generations; text equality also handles same-seq replays.
+final class CoordinatorChatMessageSizeCache {
+    private struct Classification {
+        let updatedSeq: UInt64
+        let text: String
+        let oversized: Bool
+    }
+
+    private var classifications: [String: Classification] = [:]
+
+    func segments(of entries: [CoordinatorChatTimelineEntry]) -> [CoordinatorChatTimelineSegment] {
+        var retained: [String: Classification] = [:]
+        let result = CoordinatorChatTimelineSegment.segments(of: entries) { entry, message in
+            let classification: Classification
+            if let cached = self.classifications[entry.id],
+               cached.updatedSeq == entry.item.updatedSeq, cached.text == message.text {
+                classification = cached
+            } else {
+                classification = Classification(
+                    updatedSeq: entry.item.updatedSeq, text: message.text,
+                    oversized: CoordinatorChatTimelineSegment.isOversizedMessage(message)
+                )
+            }
+            retained[entry.id] = classification
+            return classification.oversized
+        }
+        classifications = retained
+        return result
     }
 }

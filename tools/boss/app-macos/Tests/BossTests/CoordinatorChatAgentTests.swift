@@ -121,6 +121,39 @@ final class CoordinatorChatAgentTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveBoxesTrackOwnershipRemovalAndBulkReplacement() throws {
+        let client = EngineClient(socketPath: "/tmp/unused-chat-box.sock")
+        func item(_ id: String, _ seq: Int, _ kind: [String: Any]) throws -> CoordinatorChatItem {
+            try XCTUnwrap(client.parseCoordinatorChatItem([
+                "id": id, "seq": 1, "updated_seq": seq, "ts_ms": 1000, "kind": kind,
+            ]))
+        }
+        let agent = try item("agent", 1, ["type": "agent", "session_id": "owner", "name": "Inspect", "status": "running"])
+        let child = try item("child", 2, ["type": "tool_call", "tool_call_id": "child", "title": "Read",
+                                          "status": "completed", "agent_session_id": "owner"])
+        let model = CoordinatorChatModel()
+        model.loadFixture(generation: "boxes", items: [agent, child])
+        let box = try XCTUnwrap(model.liveAgentBox(for: agent))
+        func apply(_ value: CoordinatorChatItem) {
+            model.apply(CoordinatorChatTopicEvent(generation: "boxes", update: .item(value)))
+        }
+        let unrelated = try item("message", 3, ["type": "message", "role": "coordinator", "text": "Hello"])
+        apply(unrelated)
+        XCTAssertTrue(model.liveAgentBox(for: agent) === box)
+        XCTAssertEqual(box.descendants, [child])
+        let detached = try item("child", 4, ["type": "tool_call", "tool_call_id": "child", "title": "Read", "status": "completed"])
+        apply(detached)
+        XCTAssertEqual(box.descendants, [])
+        model.loadFixture(generation: "boxes", items: [agent, child])
+        XCTAssertEqual(box.descendants, [child])
+        let replacement = try item("agent", 5, ["type": "message", "role": "coordinator", "text": "Finished"])
+        apply(replacement)
+        let restarted = try item("agent", 6, ["type": "agent", "session_id": "owner", "name": "Inspect", "status": "running"])
+        apply(restarted)
+        XCTAssertFalse(model.liveAgentBox(for: agent) === box, "Removing an agent must evict its cached box")
+    }
+
+    @MainActor
     func testUnresolvedOwnersFallBackToTranscriptRows() {
         let client = EngineClient(socketPath: "/tmp/unused-chat-owner.sock")
         let kinds: [[String: Any]] = [
