@@ -1,5 +1,5 @@
-use boss_engine_runtime::work::WorkDbTestCreators;
 use boss_protocol::{CreateProjectInput, CreateTaskInput, Project, Task};
+use boss_work_db_fixtures::WorkDbFixtures;
 
 use super::{now_string, raw};
 use crate::test_support::{create_test_product_named, open_db};
@@ -8,7 +8,7 @@ use crate::work::{ClaimPlannerRunInput, SetProjectDesignDocInput, WorkDb, WorkIt
 fn empty_project(db: &WorkDb) -> Project {
     let product = create_test_product_named(db, "Postmortems");
     let project = db
-        .create_project(
+        .fixture_project(
             CreateProjectInput::builder()
                 .product_id(product.id)
                 .name("Completed work")
@@ -30,7 +30,7 @@ fn empty_project(db: &WorkDb) -> Project {
 fn project(db: &WorkDb) -> Project {
     let p = empty_project(db);
     let done = db
-        .create_task(
+        .fixture_task(
             CreateTaskInput::builder()
                 .product_id(&p.product_id)
                 .project_id(&p.id)
@@ -53,7 +53,7 @@ fn project(db: &WorkDb) -> Project {
 }
 
 fn task(db: &WorkDb, project: &Project) -> Task {
-    db.create_task(
+    db.fixture_task(
         CreateTaskInput::builder()
             .product_id(&project.product_id)
             .project_id(&project.id)
@@ -261,7 +261,7 @@ async fn moving_directly_to_another_project_preserves_old_completion_signal() {
     let (_dir, db) = open_db();
     let p = project(&db);
     let destination = db
-        .create_project(
+        .fixture_project(
             CreateProjectInput::builder()
                 .product_id(&p.product_id)
                 .name("Next project")

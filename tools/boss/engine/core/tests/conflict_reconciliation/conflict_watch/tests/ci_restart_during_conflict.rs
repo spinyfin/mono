@@ -11,7 +11,7 @@
 
 use super::helpers::*;
 use crate::conflict_remediation::{ConflictRemediationJob, ConflictRemediationQueue, RemediationDisposition};
-use boss_work_db::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 /// Stands in for a mechanical ladder that has not concluded: the conflict
 /// attempt stays `pending` with no revision, the state from which every
@@ -65,7 +65,7 @@ fn ci_fix_revision(db: &WorkDb, product: &str, chore: &str, pr: &str) -> (String
         .unwrap()
         .expect("fresh insert");
     let revision = db
-        .create_revision(
+        .fixture_revision(
             crate::work::CreateRevisionInput::builder()
                 .parent_task_id(chore.to_owned())
                 .description("Fix failing CI")

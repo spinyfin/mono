@@ -5,7 +5,7 @@
 //! Shared fixtures live in [`super::helpers`].
 
 use super::helpers::*;
-use boss_engine_runtime::work::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 /// When a `revision_implementation` execution has a non-empty `pr_url`,
 /// `schedule_execution` must call `cube workspace goto` after the lease to
@@ -1725,7 +1725,7 @@ async fn merge_conflict_already_resolved_guard_short_circuits_dispatch() {
         .unwrap();
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let revision = db
-        .create_revision(
+        .fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(parent.id.clone())
                 .description("Resolve merge conflict against main")
@@ -2300,7 +2300,7 @@ async fn two_revision_writers_never_run_concurrently_on_one_pr_then_second_dispa
 
     let checker = boss_engine_runtime::work::FakePrStateChecker::always(boss_engine_runtime::work::PrOpenState::Open);
     let r1 = db
-        .create_revision(
+        .fixture_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(root_id.clone())
                 .description("First revision on PR")
@@ -2309,7 +2309,7 @@ async fn two_revision_writers_never_run_concurrently_on_one_pr_then_second_dispa
         )
         .unwrap();
     let r2 = db
-        .create_revision(
+        .fixture_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(root_id.clone())
                 .description("Second revision on PR")
@@ -2328,7 +2328,7 @@ async fn two_revision_writers_never_run_concurrently_on_one_pr_then_second_dispa
     // first verify r2 stays WaitingDependency while r1 starts, then force a
     // third revision Ready while r1 is Running and confirm only 1 writer runs.
     let r3 = db
-        .create_revision(
+        .fixture_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(root_id.clone())
                 .description("Concurrent ready candidate")

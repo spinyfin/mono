@@ -269,6 +269,7 @@ twin_test(
 # the shared fixture rlibs (`runtime_test_support` + `engine-test-support`).
 # No runtime production sources enter this crate.
 _COORDINATOR_ADMISSION_DEPS = [
+    "//tools/boss/engine/work-db-fixtures",
     ":runtime_test_support",
     "//tools/boss/engine/engine-test-support",
     "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
@@ -310,6 +311,7 @@ twin_test(
 
 # Storage behavior suites compile only the sources in their own folders.
 _STORAGE_LIFECYCLE_DEPS = [
+    "//tools/boss/engine/work-db-fixtures",
     ":runtime_test_support",
     "//tools/boss/engine/engine-test-support",
     "//tools/boss/engine/effort",
@@ -341,6 +343,7 @@ rust_test(
 )
 
 _STORAGE_REVIEW_DEPS = [
+    "//tools/boss/engine/work-db-fixtures",
     ":runtime_test_support",
     "//tools/boss/engine/engine-test-support",
     "//tools/boss/engine/ci-log-reader",
@@ -374,6 +377,7 @@ rust_test(
 
 # Independent behavior tests link the fixture runtime; no production sources are compiled here.
 _CONFLICT_RECONCILIATION_DEPS = [
+    "//tools/boss/engine/work-db-fixtures",
     ":runtime_test_support",
     "//tools/boss/engine/engine-test-support",
     "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
@@ -406,6 +410,7 @@ rust_test(
 # the shared fixture rlibs (`runtime_test_support` + `engine-test-support`).
 # No runtime production sources enter this crate.
 _COORDINATOR_RECOVERY_DEPS = [
+    "//tools/boss/engine/work-db-fixtures",
     ":runtime_test_support",
     "//tools/boss/engine/completion:completion_test_support",
     "//tools/boss/engine/engine-test-support",
@@ -459,6 +464,7 @@ twin_test(
 # the shared fixture rlibs (`runtime_test_support` + `engine-test-support`).
 # No runtime production sources enter this crate.
 _COORDINATOR_LAUNCH_DEPS = [
+    "//tools/boss/engine/work-db-fixtures",
     ":runtime_test_support",
     "//tools/boss/engine/engine-test-support",
     "//tools/boss/engine/execution-contracts:execution_contracts_test_support",

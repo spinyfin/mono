@@ -5,7 +5,7 @@
 //! Shared fixtures live in [`super::helpers`].
 
 use super::helpers::*;
-use boss_engine_runtime::work::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 #[tokio::test]
 async fn read_remote_transcript_tail_local_returns_none_and_unknown_host_errors() {
@@ -1647,7 +1647,7 @@ async fn critical_item_is_picked_before_older_high_priority_items() {
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let older = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("Older high")

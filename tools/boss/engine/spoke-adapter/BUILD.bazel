@@ -53,6 +53,7 @@ rust_test(
         "//tools/boss/engine/spoke-stream",
         "//tools/boss/engine/structured-output",
         "//tools/boss/engine/work-db:work_db_test_support",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
         "//tools/boss/protocol-spoke",
         "//tools/boss/tmux",

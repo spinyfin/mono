@@ -1,5 +1,5 @@
 use super::*;
-use boss_engine_runtime::work::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 fn apply_findings(db: &WorkDb, root: &str, sha: &str) -> String {
     let supervisor = db
@@ -224,7 +224,7 @@ fn merge_gate_reports_all_open_revisions_and_ignores_terminal_or_deleted_items()
         .unwrap();
     assert!(db.open_merge_revisions(&root.id).unwrap().is_empty());
     let child = db
-        .create_revision(
+        .fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(&root.id)
                 .description("test revision ask")

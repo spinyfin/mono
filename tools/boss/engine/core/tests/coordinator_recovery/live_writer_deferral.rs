@@ -4,6 +4,7 @@
 //! live worker's, the ladder's leased scratch workspace and the main one. A
 //! rebase from one workspace while another has the same branch checked out is
 //! how bookmarks end up conflicted or changes end up divergent.
+use boss_work_db_fixtures::WorkDbFixtures;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -11,7 +12,7 @@ use super::helpers::*;
 use boss_engine_runtime::conflict_ladder::{LadderOutcome, try_mechanical_rungs};
 use boss_engine_runtime::work::{
     ConflictResolution, ConflictResolutionInsertInput, CreateRevisionInput, FakePrStateChecker, PendingMergeCheck,
-    PrOpenState, WorkDbTestCreators,
+    PrOpenState,
 };
 use boss_engine_test_git::jj::JjRepo;
 use boss_execution_contracts::RebaseOutcome;
@@ -112,7 +113,7 @@ async fn fixture() -> Fixture {
     .unwrap();
     // A revision of the PR with a worker running on it right now.
     let revision = db
-        .create_revision(
+        .fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(chore.id.clone())
                 .description("Live revision of the PR")

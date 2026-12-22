@@ -8,6 +8,7 @@ use boss_protocol::{
     TaskKind,
 };
 use boss_rpc_handler_context::test_support::{RecordingSink, make_session_sink};
+use boss_work_db_fixtures::WorkDbFixtures;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
@@ -148,7 +149,7 @@ impl Fixture {
             )
             .unwrap();
         let project = db
-            .create_project(
+            .fixture_project(
                 CreateProjectInput::builder()
                     .product_id(&product.id)
                     .name("Networked engine")

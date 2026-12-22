@@ -16,6 +16,7 @@ tracing = { workspace = true }
 boss-http-retry = { path = "../../http_retry" }
 
 [dev-dependencies]
+boss-work-db-fixtures = { path = "../work-db-fixtures" }
 async-trait = { workspace = true }
 bon = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

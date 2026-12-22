@@ -1,5 +1,5 @@
 use super::helpers::*;
-use boss_work_db::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 // ----- Phase 3 cutover: engine-triggered revision as the fix vehicle -----
 
@@ -251,7 +251,7 @@ async fn detection_mints_runnable_revision_when_in_review_siblings_exist() {
     let (product, chore) = make_in_review(&db, "C-open-revs", pr);
     let checker = open_checker();
     let prior = db
-        .create_revision(
+        .fixture_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(chore.clone())
                 .description("PR review: 8 finding(s)")

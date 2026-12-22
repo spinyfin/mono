@@ -1,6 +1,6 @@
 //! The real dispatch coordinator against the authenticated scripted spoke.
 use super::{short, support::*, workspace_slack};
-use boss_work_db::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 pub(crate) use super::support::{
     drive_poll_deadline_passes, elapse, expire_after_stored, until, until_async, until_elapsed,
@@ -1627,7 +1627,7 @@ async fn rejected_dialog_spawn_parks_task_without_bouncing_to_todo() {
         let env = env(&fx, 1).await;
         let task = fx
             .db
-            .create_chore(
+            .fixture_chore(
                 boss_protocol::CreateChoreInput::builder()
                     .product_id(&env.product_id)
                     .name("Dialog refused spawn")

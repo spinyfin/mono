@@ -4,11 +4,11 @@
 //! with a bound PR keeps it in review and files the admission-deferred
 //! attention atomically.
 
-use boss_engine_runtime::work::WorkDbTestCreators;
 use boss_protocol::{
     CREATED_VIA_PR_REVIEW_PREFIX, CreateRevisionInput, ExecutionStatus, FinishExecutionRunInput, TaskKind, TaskStatus,
     WorkItem,
 };
+use boss_work_db_fixtures::WorkDbFixtures;
 use rusqlite::params;
 
 use super::{in_review_chore, raw};
@@ -39,7 +39,7 @@ fn pr_review_revision_creates_followup_with_correct_kind_and_provenance() {
 
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let revision = db
-        .create_revision(
+        .fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(parent_id.clone())
                 .description("Address ALL findings before finalising this revision.")

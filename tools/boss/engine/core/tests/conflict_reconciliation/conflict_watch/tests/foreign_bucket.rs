@@ -1,5 +1,5 @@
 use super::helpers::*;
-use boss_work_db::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 /// T2381/PR#1861 regression: a row that another watcher flipped to
 /// `blocked: ci_failure` and never returned to `in_review` (the exact
@@ -125,7 +125,7 @@ async fn conflict_detection_preempting_ci_closes_the_ci_fix_revision() {
     // The stale attempt already spawned a CI-fix revision (the normal
     // in-flight shape once ci_watch has run past the pre-flight gates).
     let ci_fix_revision = db
-        .create_revision(
+        .fixture_revision(
             crate::work::CreateRevisionInput::builder()
                 .parent_task_id(chore.clone())
                 .description("Fix failing CI")
