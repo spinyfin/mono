@@ -5,7 +5,7 @@ use boss_engine_live_worker_state::WaitResumeToken;
 use boss_work_db::DurableWaitState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct WaitResumeRequest {
+pub struct WaitResumeRequest {
     pub wait_id: String,
     pub probe_id: String,
     pub idle: WaitResumeToken,

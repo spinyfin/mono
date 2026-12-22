@@ -181,7 +181,7 @@ impl boss_engine_runtime::terminal_work_sweep::WorkerReaper for ServerState {
 #[async_trait::async_trait]
 impl boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource for ServerState {
     async fn list_husk_candidates(&self) -> Option<Vec<boss_engine_runtime::tmux_adoption::UntrackedTmuxSession>> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let resolved = self
             .tmux
             .test_override
@@ -190,7 +190,7 @@ impl boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource for ServerState {
             .clone()
             .map(Ok)
             .unwrap_or_else(|| self.resolve_tmux());
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         let resolved = self.resolve_tmux();
         let tmux = match resolved {
             Ok(tmux) => tmux,

@@ -87,10 +87,7 @@ fn stabilize_near_limit_evidence(evidence: &str) -> String {
     format!("{head}% used, {reset_kind}; source: {source_suffix}")
 }
 
-pub(super) fn traffic_split_event(
-    availability: &DriverAvailability,
-    levels: DriverTrafficLevelsStatus,
-) -> FrontendEvent {
+pub fn traffic_split_event(availability: &DriverAvailability, levels: DriverTrafficLevelsStatus) -> FrontendEvent {
     FrontendEvent::DriverTrafficSplitResult {
         split: availability.configured,
         routing: availability.routing(),
@@ -98,7 +95,7 @@ pub(super) fn traffic_split_event(
     }
 }
 
-pub(super) fn quota_health_issues(availability: &DriverAvailability, now_epoch_s: i64) -> Vec<EngineHealthIssue> {
+pub fn quota_health_issues(availability: &DriverAvailability, now_epoch_s: i64) -> Vec<EngineHealthIssue> {
     availability
         .blocked
         .iter()

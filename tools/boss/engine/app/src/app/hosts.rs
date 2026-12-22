@@ -241,7 +241,7 @@ pub(super) async fn handle_remove_host_tag(ctx: Dispatch, req: FrontendRequest) 
 /// registration policy — "a host we could not provision must not be left
 /// enabled" — is exercisable without an actual remote.
 #[derive(Clone)]
-pub(super) enum ProvisionOutcome {
+pub enum ProvisionOutcome {
     /// Wrapper installed, `cube` confirmed invocable, and the host's
     /// capabilities discovered. The vec is what the host reported; an
     /// `Ok` never carries a fabricated or defaulted set.
@@ -258,7 +258,7 @@ pub(super) enum ProvisionOutcome {
 /// row, asks this to make the host actually usable, then records the
 /// outcome.
 #[async_trait::async_trait]
-pub(super) trait HostProvisioner: Send + Sync {
+pub trait HostProvisioner: Send + Sync {
     async fn provision(&self, host_id: &str, ssh_target: &str) -> ProvisionOutcome;
 }
 

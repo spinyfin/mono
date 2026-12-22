@@ -224,7 +224,7 @@ pub enum RetirePaneError {
 /// absence (safe to treat as a husk) from an inconclusive probe (must
 /// refuse retirement and must not list as a husk).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum SlotOccupancy {
+pub enum SlotOccupancy {
     Occupied(String),
     Absent,
     Inconclusive { run_id: Option<String>, reason: String },
@@ -1866,7 +1866,7 @@ impl ServerState {
 /// Slot id encoded in a worker tmux session name (`boss-{slot_id}-{short_execution_id}`,
 /// see `PaneSpawnRunner::tmux_worker_host`). `None` when the name does not
 /// follow that shape.
-pub(super) fn slot_from_tmux_session_name(session_name: &str) -> Option<u8> {
+pub fn slot_from_tmux_session_name(session_name: &str) -> Option<u8> {
     let rest = session_name.strip_prefix("boss-")?;
     let (slot, _) = rest.split_once('-')?;
     slot.parse().ok()

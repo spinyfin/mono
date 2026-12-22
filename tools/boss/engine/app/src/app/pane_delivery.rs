@@ -231,7 +231,7 @@ pub(crate) enum PaneInjectOutcome {
 
 /// Failure detail for [`PaneInjectOutcome::SendFailed`].
 #[derive(Debug)]
-pub(crate) enum PaneSendFailure {
+pub enum PaneSendFailure {
     Tmux(anyhow::Error),
     /// The process that owned the pane immediately before delivery was not
     /// the run's driver. The text was never written; the run has been

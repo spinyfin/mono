@@ -644,7 +644,7 @@ pub(super) fn persist_applied_semantic_progress(
     finish_semantic_progress(run_id, pending);
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) async fn dispatch_live_worker_state(
     server_state: &Arc<ServerState>,
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
@@ -2291,7 +2291,7 @@ pub(super) async fn dispatch_probe_now(server_state: &Arc<ServerState>, run_id: 
 /// delivered, answered, and still never produce a `ProbeReplied`. Reaching a
 /// folding driver's reply at the right boundary is worth nothing if the
 /// reader cannot read the dialect it is written in.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) async fn dispatch_probe_reply_on_stop(
     server_state: &Arc<ServerState>,
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,

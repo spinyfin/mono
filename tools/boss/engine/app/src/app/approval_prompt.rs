@@ -82,27 +82,27 @@ use super::*;
 /// `blocking_dialog_on_screen`; a progression run on its own row only), its
 /// pane is released and a `stale_worker_reconcile` dispatch event carries
 /// `unanswered_approval_prompt`.
-pub(super) const UNANSWERED_APPROVAL_PROMPT_GRACE: Duration = Duration::from_secs(120);
+pub const UNANSWERED_APPROVAL_PROMPT_GRACE: Duration = Duration::from_secs(120);
 
 /// How long to wait before the first retry when failing a run did not
 /// complete (the durable write or the verified pane teardown failed). Each
 /// later retry waits twice as long as the one before, up to
 /// [`MAX_INCOMPLETE_FAILURE_RETRY_DELAY`].
-pub(super) const INCOMPLETE_FAILURE_RETRY_DELAY: Duration = Duration::from_secs(30);
+pub const INCOMPLETE_FAILURE_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// The longest wait between retries of an incomplete failure. A failure that
 /// stays incomplete (tmux evidence unavailable, say) is still retried, but no
 /// more often than this.
-pub(super) const MAX_INCOMPLETE_FAILURE_RETRY_DELAY: Duration = Duration::from_secs(600);
+pub const MAX_INCOMPLETE_FAILURE_RETRY_DELAY: Duration = Duration::from_secs(600);
 
 /// The wait before the retry that follows one that waited `previous`.
-pub(super) fn next_incomplete_failure_retry_delay(previous: Duration) -> Duration {
+pub fn next_incomplete_failure_retry_delay(previous: Duration) -> Duration {
     previous.saturating_mul(2).min(MAX_INCOMPLETE_FAILURE_RETRY_DELAY)
 }
 
 /// A deny-by-default run's last reported approval prompt, still open.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct OutstandingApprovalPrompt {
+pub struct OutstandingApprovalPrompt {
     prompt_ingress_seq: Option<u64>,
 }
 
@@ -131,7 +131,7 @@ impl RunApprovalWatch {
 /// What earlier attempts at failing one run have already done. Carried from
 /// one retry to the next by the watch's own task.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct UnansweredPromptProgress {
+pub struct UnansweredPromptProgress {
     /// The durable failure is recorded, so the pane teardown is owed whatever
     /// the outstanding prompt now reads.
     failure_recorded: bool,
@@ -142,7 +142,7 @@ pub(super) struct UnansweredPromptProgress {
 
 /// Result of [`ServerState::fail_if_approval_prompt_unanswered`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum UnansweredPromptOutcome {
+pub enum UnansweredPromptOutcome {
     /// The prompt was answered, superseded or already handled; nothing done.
     NotApplicable,
     /// The run is recorded failed and its pane and slot are released.
@@ -281,7 +281,7 @@ impl ServerState {
         self.lock_approval_watches().remove(run_id);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn has_approval_watch(&self, run_id: &str) -> bool {
         self.lock_approval_watches().contains_key(run_id)
     }

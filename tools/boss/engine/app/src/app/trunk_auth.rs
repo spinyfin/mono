@@ -21,7 +21,7 @@ use boss_trunk_client::GetQueueRequest;
 /// `boss-trunk-auth`'s keychain-backend error internals.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub(crate) struct TrunkTokenSourceError(String);
+pub struct TrunkTokenSourceError(String);
 
 impl From<boss_trunk_auth::TokenStoreError> for TrunkTokenSourceError {
     fn from(e: boss_trunk_auth::TokenStoreError) -> Self {
@@ -33,7 +33,7 @@ impl From<boss_trunk_auth::TokenStoreError> for TrunkTokenSourceError {
 /// production impl is [`boss_trunk_auth::TrunkTokenStore`]; tests inject a
 /// fake so `handle_trunk_set_token`/`handle_trunk_status` can be exercised
 /// without touching the real OS keychain.
-pub(crate) trait TrunkTokenSource: Send + Sync {
+pub trait TrunkTokenSource: Send + Sync {
     fn set(&self, token: &str) -> Result<(), TrunkTokenSourceError>;
     fn source(&self) -> Result<Option<boss_trunk_auth::TokenSource>, TrunkTokenSourceError>;
 }
