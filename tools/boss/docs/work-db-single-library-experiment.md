@@ -4,12 +4,12 @@
 
 Merge the single-library alias change now that prerequisite [PR #5353](https://github.com/spinyfin/mono/pull/5353) (`22cffb6ab1d7d5d856556d65da67323ff418ff7b`) has made cached fixture database setup explicit across existing test callers.
 
-- **Compile time (`work-db` library actions — directly attributable):** **Fell.** Replacing the duplicate `work_db_test_support` `rust_library` with a `testonly` alias of `work-db` removes 2 compilation actions (`work_db_test_support` `RustcMetadata` and `Rustc`) on every `work-db` edit (`221 → 219` executed Rust/Clippy actions, `-0.90%`). Across three interleaved edit-and-rebuild pairs on a common baseline, `work-db` library compilation (`Rustc` + `RustcMetadata` execution time) fell in every pair (`58.453s → 25.801s`, `57.682s → 47.510s`, `59.009s → 29.465s`), with median execution falling **`28.988s` (`-49.59%`, `58.453s → 29.465s`)**. Whole-graph median `Rustc + RustcMetadata + Clippy` execution fell **`37.728s` (`-3.79%`, `995.443s → 957.715s`)**, of which `-28.988s` comes directly from eliminating the duplicate `work-db` library build and the remainder reflects shared-worker variance on untouched downstream targets.
-- **Wall time and critical path (shared-pool noise vs. parallel graph structure):** **No repeatable whole-build wall-time change established beyond shared-pool noise.** Observed median critical path fell **`5.550s` (`-3.38%`, `164.053s → 158.503s`)** and median wall time fell **`5.006s` (`-3.03%`, `165.063s → 160.057s`)**, with per-pair wall deltas of `-5.006s`, `+3.624s`, and `-37.440s`. Because `work-db` and `work_db_test_support` previously compiled in parallel on separate remote workers, eliminating `work_db_test_support` reliably saves ~29s of worker compile time and removes the `work_db_test_support → *_test_support → app_test` critical-path branch (seen in `baseline/3`), while the remaining `work-db → runtime → app → coordinator_inbox_live_test` critical path still dominates elapsed build time and varies with remote-worker load.
-- **Test runtime:** **Unchanged within shared-pool noise; fixture setup cost is back at baseline.** Giving `test_support::open_with_cached_schema` its unconditional cached-template implementation eliminates the earlier `+17.09s` (`+223.11%`) migration-replay regression:
-  - Repeated 60-test sample (`work_db_test --test_filter=tests::t01:: --runs_per_test=3`, 24 remote shard runs): per-repeat summed Rust harness runtime is `7.79s / 6.60s / 7.81s` (median `7.79s`) on baseline vs. `10.19s / 10.27s / 9.25s` (median `10.19s`, `+2.40s` across 8 shards or ~0.30s/shard) on head, down from `26.59s / 24.75s / 23.82s` (median `24.75s`) before cached callers used `open_with_cached_schema`.
-  - Full 30-target fixture-using engine test suite (`17,454` tests across `74` remote shards, 0 cached test results): summed Rust harness runtime was `1817.34s` on baseline vs. `1660.97s` on head (`-156.37s`, `-8.60%`), summed `TestRunner` execution was `1900.568s` vs. `1729.999s` (`-170.569s`, `-8.97%`), and full `work_db_test` (`5,058` vs. `5,059` unit tests across 8 shards) ran in `354.38s` vs. `274.53s` summed harness (`-79.85s`, `-22.53%`). Differences of ~9% in total test execution and `+30.661s` in suite wall time (`71.248s → 101.909s`, governed by the slowest single shard) reflect remote-worker speed variance, not fixture setup overhead.
-- **Release binary size:** **Unchanged (`+1,264` bytes, `+0.0011%`).** The optimized Darwin arm64 `//tools/boss/engine/core:engine` binary is `120,028,496` bytes on baseline and `120,029,760` bytes on head.
+- **Compile time (`work-db` library actions — directly attributable):** **Fell.** Replacing the duplicate `work_db_test_support` `rust_library` with a `testonly` alias of `work-db` removes 2 compilation actions (`work_db_test_support` `RustcMetadata` and `Rustc`) on every `work-db` edit (`223 → 221` executed Rust/Clippy actions, `-0.90%`). Across three interleaved edit-and-rebuild pairs on a common baseline (`e8dbac14` vs. `f390e77b`), `work-db` library compilation (`Rustc` + `RustcMetadata` execution time) fell in every pair (`51.587s → 25.417s`, `54.346s → 22.939s`, `50.787s → 28.469s`), with median execution falling **`26.170s` (`-50.73%`, `51.587s → 25.417s`)**. Whole-graph median `Rustc + RustcMetadata + Clippy` execution fell **`38.955s` (`-4.28%`, `911.076s → 872.121s`)**, of which `-26.170s` comes directly from eliminating the duplicate `work-db` library build and the remainder reflects shared-worker variance on untouched downstream targets.
+- **Wall time and critical path (shared-pool noise vs. parallel graph structure):** **No repeatable whole-build wall-time change established beyond shared-pool noise.** Observed median critical path fell **`5.700s` (`-4.23%`, `134.910s → 129.210s`)** and median wall time fell **`5.677s` (`-4.16%`, `136.312s → 130.636s`)**, with per-pair wall deltas of `+8.039s`, `-5.676s`, and `-0.733s`. Because `work-db` and `work_db_test_support` previously compiled in parallel on separate remote workers, eliminating `work_db_test_support` reliably saves ~26s of worker compile time per `work-db` edit, while the remaining `work-db → live-worker-state/observation-contracts → completion/merge-poller → runtime → app → coordinator_inbox_live_test` critical path still dominates elapsed build time and varies with remote-worker load.
+- **Test runtime:** **Unchanged within shared-pool noise; fixture setup cost is at baseline.** Giving `test_support::open_with_cached_schema` its unconditional cached-template implementation keeps fixture setup fast:
+  - Repeated 60-test sample (`work_db_test --test_filter=tests::t01:: --runs_per_test=3`, 24 remote test shard spawns): per-repeat summed `TestRunner` execution is `11.41s / 11.97s / 11.16s` (median `11.41s`, total `34.540s`) on baseline vs. `11.66s / 11.39s / 12.06s` (median `11.66s`, total `35.108s`, `+0.568s` / `+1.64%`) on head.
+  - Full 30-target fixture-using engine test suite (`74` uncached remote shard test spawns, excluding `test.xml` wrapper spawns): summed `TestRunner` execution was `1751.514s` on baseline vs. `1701.713s` on head (`-49.801s`, `-2.84%`), full `work_db_test` (8 shards) ran in `292.590s` vs. `246.732s` (`-45.858s`, `-15.67%`), critical path was `100.17s` vs. `96.21s`, and wall time was `101.184s` vs. `97.212s`.
+- **Release binary size:** **Unchanged / slightly smaller (`-96,848` bytes, `-0.0803%`).** The optimized Darwin arm64 `//tools/boss/engine/core:engine` binary is `120,610,720` bytes on baseline and `120,513,872` bytes on head.
 
 Retain the small `work-db-test-support` crate ([PR #5315](https://github.com/spinyfin/mono/pull/5315)) as the test-only fixture facade for its existing consumers; both fixture APIs now operate on the single production `WorkDb` type. Private storage helpers stay inside `work-db` behind `#[doc(hidden)]`, without making internal modules broadly public.
 
@@ -26,8 +26,8 @@ All `WorkDb::open(` call sites across `tools/boss/**/*.rs` and `Cargo.toml` feat
 
 ## Method
 
-- **Common baseline:** `main` at `a67f04cc374e05232ec25fd82e40467e24c1f78a` (includes [PR #5353](https://github.com/spinyfin/mono/pull/5353) at `22cffb6ab1d7d5d856556d65da67323ff418ff7b`).
-- **Measured head:** `56815d080447bce8ed3c1928fd8a55aeb4dc92f1` (this PR rebased onto `a67f04cc374e05232ec25fd82e40467e24c1f78a`, identical to the published tree outside this markdown report).
+- **Common baseline:** `main` at `e8dbac14cfbd2aa21b21fd9fe3ddf675ca23e5a7` (includes [PR #5353](https://github.com/spinyfin/mono/pull/5353), [PR #5346](https://github.com/spinyfin/mono/pull/5346), and [PR #5336](https://github.com/spinyfin/mono/pull/5336)).
+- **Measured head:** `f390e77b5a5f021078e41936b76c7f852bf3d34e` (PR #5350 head `4b91817b` plus the comment fix on `force_updated_at_for_test` in `tools/boss/engine/work-db/src/run_rows.rs`, identical to the published tree outside this markdown report).
 - **Environment:** Darwin arm64 host, Bazel 9.3.3, same remote-execution pool and `--config=agent` settings (CI stripping and pipelined compilation), all caches enabled and untouched throughout.
 
 The dependent engine test target set was resolved on both trees with:
@@ -37,7 +37,7 @@ bazel query 'tests(//tools/boss/engine/...) intersect rdeps(//tools/boss/engine/
 bazel build --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=+clippy_checks --profile=<sample>.profile.gz --execution_log_json_file=<sample>.execution.json -- <the 72 labels>
 ```
 
-Both trees resolved the identical 72 engine test targets (up from 68 on an earlier pre-#5353 baseline due to upstream test additions). Runs were interleaved in pairs (`baseline/1`, `head/1`, `baseline/2`, `head/2`, `baseline/3`, `head/3`). Before each measured build, the clean tree received an unmeasured warm-up build so analysis state and upstream dependencies were warm on both sides of every pair. Pairs 1, 2, and 3 renamed the local `stmt` binding in `query_ensure.rs::row_exists` to `rebased_probe_statement`, `rebased_existence_statement`, and `rebased_prepared_probe`, respectively, restoring the file after each sample. Every measured `Rustc`, `RustcMetadata`, and `Clippy` action was a cache miss (`0` cache hits in all six samples), with distinct `work-db` action digests per sample.
+Both trees resolved the identical 72 engine test targets. Runs were interleaved in pairs (`baseline/1`, `head/1`, `baseline/2`, `head/2`, `baseline/3`, `head/3`). Before each measured build, the clean tree received an unmeasured warm-up build so analysis state and upstream dependencies were warm on both sides of every pair. Pairs 1, 2, and 3 renamed the local `stmt` binding in `query_ensure.rs::row_exists` to `rev_probe_stmt_1`, `rev_probe_stmt_2`, and `rev_probe_stmt_3`, respectively, restoring the file after each sample. Every measured `Rustc`, `RustcMetadata`, and `Clippy` action was a cache miss (`0` cache hits in all six samples).
 
 `executionWallTime` and `queueTime` from `--execution_log_json_file` are summed across parallel remote actions (total worker action-seconds, not elapsed build time). Critical path comes from the Bazel profile/summary, and wall time is monotonic process elapsed time including Bazel client overhead. All six compile commands exited 0.
 
@@ -47,25 +47,25 @@ All durations are seconds. `R` = `Rustc`, `M` = `RustcMetadata`, `C` = `Clippy`.
 
 | Tree/run   | Executed R/M/C | R execution | M execution | C execution | R queue | M queue | C queue | Critical path |    Wall |
 | ---------- | -------------: | ----------: | ----------: | ----------: | ------: | ------: | ------: | ------------: | ------: |
-| baseline/1 |      114/52/55 |     624.793 |     195.412 |     175.238 |   1.291 |   0.631 |   0.575 |       164.053 | 165.063 |
-| baseline/2 |      114/52/55 |     591.089 |     183.749 |     161.778 |   1.290 |   0.547 |   0.482 |       159.233 | 160.696 |
-| baseline/3 |      114/52/55 |    1050.818 |     341.464 |     364.674 |  10.399 |   5.080 |   4.377 |       179.855 | 181.777 |
-| head/1     |      113/51/55 |     620.143 |     179.787 |     157.785 |   1.123 |   0.503 |   0.556 |       158.503 | 160.057 |
-| head/2     |      113/51/55 |     682.002 |     222.721 |     231.096 |   1.224 |   0.565 |   0.630 |       162.891 | 164.320 |
-| head/3     |      113/51/55 |     568.390 |     184.403 |     176.653 |   1.377 |   0.630 |   0.539 |       142.834 | 144.337 |
+| baseline/1 |      115/53/55 |     552.912 |     183.075 |     153.304 |   0.404 |   0.222 |   0.132 |       145.310 | 146.824 |
+| baseline/2 |      115/53/55 |     559.008 |     183.928 |     173.975 |   0.342 |   0.197 |   0.158 |       134.910 | 136.312 |
+| baseline/3 |      115/53/55 |     575.693 |     178.386 |     156.997 |   0.251 |   0.140 |   0.031 |       127.690 | 129.082 |
+| head/1     |      114/52/55 |     532.182 |     183.957 |     155.982 |   0.321 |   0.159 |   0.105 |       153.420 | 154.863 |
+| head/2     |      114/52/55 |     579.848 |     171.952 |     166.787 |   0.320 |   0.127 |   0.080 |       129.210 | 130.636 |
+| head/3     |      114/52/55 |     535.907 |     165.755 |     159.975 |   0.105 |   0.049 |   0.036 |       126.910 | 128.349 |
 
 Medians (median of each run's total, not a sum of column medians):
 
 | Quantity                                      | Baseline |     Head |             Change |
 | --------------------------------------------- | -------: | -------: | -----------------: |
-| Rustc + metadata + Clippy execution           | 995.443s | 957.715s |  -37.728s (-3.79%) |
-| Rustc + metadata + Clippy queue               |   2.497s |   2.419s |   -0.078s (-3.12%) |
-| Work-db libraries: Rustc + metadata execution |  58.453s |  29.465s | -28.988s (-49.59%) |
-| All `//tools/boss/engine/work-db:*` execution | 116.248s |  91.423s | -24.825s (-21.36%) |
-| Critical path                                 | 164.053s | 158.503s |   -5.550s (-3.38%) |
-| Wall                                          | 165.063s | 160.057s |   -5.006s (-3.03%) |
+| Rustc + metadata + Clippy execution           | 911.076s | 872.121s |  -38.955s (-4.28%) |
+| Rustc + metadata + Clippy queue               |   0.697s |   0.527s |  -0.170s (-24.39%) |
+| Work-db libraries: Rustc + metadata execution |  51.587s |  25.417s | -26.170s (-50.73%) |
+| All `//tools/boss/engine/work-db:*` execution | 109.603s |  85.950s | -23.653s (-21.58%) |
+| Critical path                                 | 134.910s | 129.210s |   -5.700s (-4.23%) |
+| Wall                                          | 136.312s | 130.636s |   -5.677s (-4.16%) |
 
-The graph executes 221 Rustc/metadata/Clippy actions on baseline and 219 on head (`114/52/55 → 113/51/55`, two fewer actions, `-0.90%`).
+The graph executes 223 Rustc/metadata/Clippy actions on baseline and 221 on head (`115/53/55 → 114/52/55`, two fewer actions, `-0.90%`).
 
 ## Work-db actions separately
 
@@ -73,62 +73,61 @@ Every cell is `execution seconds / queue seconds`. A dash means no action exists
 
 | Action                                   |     Baseline 1 |     Baseline 2 |     Baseline 3 |         Head 1 |         Head 2 |         Head 3 |
 | ---------------------------------------- | -------------: | -------------: | -------------: | -------------: | -------------: | -------------: |
-| `work-db` RustcMetadata                  | 14.031 / 0.016 | 16.954 / 0.008 | 14.513 / 0.007 | 12.094 / 0.008 | 22.729 / 0.010 | 10.576 / 0.010 |
-| `work_db_test_support` RustcMetadata     | 13.954 / 0.019 | 12.332 / 0.008 | 13.270 / 0.007 |              — |              — |              — |
-| `storage_behavior_fixture` RustcMetadata |  1.042 / 0.013 |  0.856 / 0.006 |  3.522 / 0.005 |  1.051 / 0.015 |  1.622 / 0.007 |  1.629 / 0.015 |
-| `work-db` Rustc                          | 14.878 / 0.013 | 14.455 / 0.006 | 16.552 / 0.005 | 13.707 / 0.007 | 24.781 / 0.007 | 18.889 / 0.011 |
-| `work_db_test_support` Rustc             | 15.590 / 0.018 | 13.941 / 0.010 | 14.674 / 0.007 |              — |              — |              — |
-| `storage_behavior_fixture` Rustc         |  2.391 / 0.015 |  2.176 / 0.010 |  3.650 / 0.005 |  0.909 / 0.008 |  2.094 / 0.014 |  2.250 / 0.015 |
-| `storage_behavior_test` Rustc            |  3.270 / 0.006 |  2.497 / 0.010 |  4.098 / 0.013 |  4.732 / 0.010 |  3.326 / 0.014 |  1.780 / 0.006 |
-| `storage_behavior_test` Clippy           |  0.826 / 0.006 |  0.910 / 0.007 |  1.317 / 0.006 |  1.455 / 0.010 |  2.114 / 0.008 |  0.787 / 0.009 |
-| `work_db_test` Rustc                     | 29.930 / 0.011 | 30.164 / 0.009 | 89.792 / 0.010 | 31.716 / 0.010 | 39.331 / 0.006 | 31.536 / 0.009 |
-| `work_db_test` Clippy                    | 20.336 / 0.017 | 19.916 / 0.007 | 63.151 / 0.007 | 25.232 / 0.007 | 33.969 / 0.008 | 23.976 / 0.010 |
+| `work-db` RustcMetadata                  | 10.182 / 0.001 | 11.529 / 0.004 | 10.267 / 0.001 | 11.578 / 0.003 | 10.359 / 0.000 | 10.359 / 0.000 |
+| `work_db_test_support` RustcMetadata     | 11.606 / 0.002 | 12.966 / 0.000 | 13.698 / 0.000 |              — |              — |              — |
+| `storage_behavior_fixture` RustcMetadata |  1.064 / 0.000 |  0.977 / 0.001 | 0.937 / -0.001 |  2.304 / 0.011 |  2.404 / 0.001 | 1.365 / -0.001 |
+| `work-db` Rustc                          | 17.407 / 0.002 | 12.332 / 0.000 | 12.824 / 0.000 | 13.839 / 0.001 | 12.580 / 0.002 | 18.110 / 0.000 |
+| `work_db_test_support` Rustc             | 12.392 / 0.004 | 17.519 / 0.000 | 13.998 / 0.000 |              — |              — |              — |
+| `storage_behavior_fixture` Rustc         |  1.958 / 0.004 |  1.700 / 0.005 |  1.110 / 0.000 |  2.012 / 0.016 |  2.076 / 0.012 | 2.087 / -0.001 |
+| `storage_behavior_test` Rustc            |  2.510 / 0.002 |  1.985 / 0.015 | 1.777 / -0.001 |  4.102 / 0.002 | 1.714 / -0.001 |  2.826 / 0.012 |
+| `storage_behavior_test` Clippy           |  1.361 / 0.002 |  1.328 / 0.000 |  0.823 / 0.000 |  1.022 / 0.000 |  1.823 / 0.000 |  0.672 / 0.000 |
+| `work_db_test` Rustc                     | 30.786 / 0.001 | 29.232 / 0.002 | 35.828 / 0.000 | 28.419 / 0.001 | 30.325 / 0.003 | 30.911 / 0.000 |
+| `work_db_test` Clippy                    | 20.337 / 0.002 | 17.592 / 0.003 | 18.624 / 0.002 | 18.394 / 0.001 | 24.669 / 0.000 | 22.708 / 0.000 |
 
-Critical-path chains from the profiles (zero-duration symlink/runfiles steps omitted):
+Critical-path chains from the profiles (steps `>= 0.5s`):
 
-- Baseline 1: `work-db:work-db` RustcMetadata (16.362s) → `live-worker-state:live-worker-state` RustcMetadata (4.600s) → `completion:completion` RustcMetadata (9.780s) → `core:runtime` RustcMetadata (11.589s) → `app:app` RustcMetadata (28.930s) → `core:engine_lib` Rustc (3.077s) → `core:coordinator_inbox_live_test` Rustc (89.715s).
-- Baseline 2: `work-db:work-db` RustcMetadata (23.105s) → `observation-contracts:observation-contracts` RustcMetadata (4.891s) → `merge-poller:merge-poller` RustcMetadata (7.065s) → `core:runtime` Rustc (13.515s) → `app:app_test` Rustc (110.656s).
-- Baseline 3: `work-db:work_db_test_support` RustcMetadata (30.810s) → `observation-contracts:observation_contracts_test_support` RustcMetadata (10.213s) → `completion:completion_test_support` Rustc (46.143s) → `app:app_test` Rustc (92.687s).
-- Head 1: `work-db:work-db` RustcMetadata (14.257s) → `live-worker-state:live-worker-state` RustcMetadata (3.812s) → `completion:completion` RustcMetadata (9.533s) → `core:runtime` RustcMetadata (12.838s) → `app:app` RustcMetadata (33.013s) → `core:engine_lib` Rustc (2.829s) → `core:coordinator_inbox_live_test` Rustc (82.220s).
-- Head 2: `work-db:work-db` RustcMetadata (35.149s) → `observation-contracts:observation-contracts` RustcMetadata (5.407s) → `merge-poller:merge-poller` RustcMetadata (8.752s) → `core:runtime` RustcMetadata (14.872s) → `app:app` Rustc (41.920s) → `core:coordinator_inbox_live_test` Rustc (56.790s).
-- Head 3: `work-db:work-db` RustcMetadata (12.455s) → `live-worker-state:live-worker-state` RustcMetadata (4.350s) → `completion:completion` RustcMetadata (7.797s) → `core:runtime` RustcMetadata (11.295s) → `app:app` RustcMetadata (40.024s) → `core:engine_lib` Rustc (2.542s) → `core:coordinator_inbox_live_test` Rustc (64.371s).
+- Baseline 1: `work-db:work-db` RustcMetadata (12.105s) → `live-worker-state:live-worker-state` RustcMetadata (3.711s) → `completion:completion` RustcMetadata (8.889s) → `core:runtime` RustcMetadata (11.728s) → `app:app` RustcMetadata (33.440s) → `core:engine_lib` RustcMetadata (2.501s) → `core:coordinator_inbox_live_test` Clippy (72.940s).
+- Baseline 2: `work-db:work-db` RustcMetadata (13.471s) → `observation-contracts:observation-contracts` RustcMetadata (3.293s) → `merge-poller:merge-poller` RustcMetadata (8.769s) → `core:runtime` RustcMetadata (12.430s) → `app:app` RustcMetadata (31.607s) → `core:engine_lib` Rustc (2.644s) → `core:coordinator_inbox_live_test` Rustc (62.603s).
+- Baseline 3: `work-db:work-db` RustcMetadata (12.137s) → `observation-contracts:observation-contracts` RustcMetadata (3.975s) → `completion:completion` RustcMetadata (7.896s) → `core:runtime` RustcMetadata (11.101s) → `app:app` Rustc (38.338s) → `core:coordinator_inbox_live_test` Rustc (54.243s).
+- Head 1: `work-db:work-db` RustcMetadata (13.478s) → `live-worker-state:live-worker-state` RustcMetadata (4.498s) → `completion:completion` RustcMetadata (9.288s) → `core:runtime` RustcMetadata (10.858s) → `app:app` Rustc (36.982s) → `core:coordinator_inbox_live_test` Rustc (78.317s).
+- Head 2: `work-db:work-db` RustcMetadata (12.171s) → `observation-contracts:observation-contracts` RustcMetadata (4.952s) → `merge-poller:merge-poller` RustcMetadata (7.312s) → `core:runtime` RustcMetadata (12.950s) → `app:app` Rustc (36.165s) → `core:coordinator_inbox_live_test` Rustc (55.638s).
+- Head 3: `work-db:work-db` RustcMetadata (12.331s) → `observation-contracts:observation-contracts` RustcMetadata (3.988s) → `merge-poller:merge-poller` RustcMetadata (7.481s) → `core:runtime` RustcMetadata (11.009s) → `app:app` Rustc (31.283s) → `core:coordinator_inbox_live_test` Rustc (60.820s).
 
 ## Test runtime measurements
 
 ### 1. Repeated 60-test `t01` sample
 
-Both clean trees first built `//tools/boss/engine/work-db:work_db_test` and then ran:
+Both clean trees first built the 72 compile targets and then ran:
 
 ```sh
-bazel test //tools/boss/engine/work-db:work_db_test --test_filter=tests::t01:: --runs_per_test=3
+bazel test //tools/boss/engine/work-db:work_db_test --test_filter=tests::t01:: --runs_per_test=3 --execution_log_json_file=<sample>.execution.json
 ```
 
-All 24 shard test spawns executed remotely on both trees with zero cache hits (`60` passed tests per repeat across 8 shards):
+All 24 shard test spawns executed remotely on both trees with zero cache hits (`test.xml` wrapper spawns excluded from `TestRunner` totals):
 
-| Tree                                                 | Repeat 1 | Repeat 2 | Repeat 3 | Median | Summed `TestRunner` exec / queue | Critical path |   Wall |
-| ---------------------------------------------------- | -------: | -------: | -------: | -----: | -------------------------------: | ------------: | -----: |
-| Baseline (`main` `a67f04cc`)                         |    7.79s |    6.60s |    7.81s |  7.79s |                 34.554s / 0.177s |         4.76s | 5.550s |
-| Head (`56815d08`, cached `open_with_cached_schema`)  |   10.19s |   10.27s |    9.25s | 10.19s |                 44.781s / 0.122s |         6.29s | 6.946s |
-| Pre-#5353 single-library reference (`8d98742d`, old) |   26.59s |   24.75s |   23.82s | 24.75s |                                — |             — |      — |
+| Tree                         | Repeat 1 | Repeat 2 | Repeat 3 | Median | Summed `TestRunner` exec / queue | Critical path |   Wall |
+| ---------------------------- | -------: | -------: | -------: | -----: | -------------------------------: | ------------: | -----: |
+| Baseline (`main` `e8dbac14`) |   11.41s |   11.97s |   11.16s | 11.41s |                 34.540s / 0.054s |         5.02s | 6.021s |
+| Head (`f390e77b`)            |   11.66s |   11.39s |   12.06s | 11.66s |                 35.108s / 0.092s |         5.93s | 6.829s |
 
 ### 2. Full 30-target fixture-using engine test suite
 
-To measure full-suite fixture execution without disabling or busting Bazel caches, all 30 non-manual Rust test targets in `//tools/boss/engine/...` that depend on `work_db_test_support`, `work-db-test-support`, `work-db-fixtures`, or `work_db_test` were queried identically on both trees:
+All 30 non-manual Rust test targets in `//tools/boss/engine/...` that depend on `work_db_test_support`, `work-db-test-support`, `work-db-fixtures`, or `work_db_test` were queried identically on both trees:
 
 ```sh
 bazel query '(tests(//tools/boss/engine/...) intersect rdeps(//tools/boss/engine/..., set(//tools/boss/engine/work-db:work_db_test_support //tools/boss/engine/work-db-test-support:work-db-test-support //tools/boss/engine/work-db-fixtures:work-db-fixtures //tools/boss/engine/work-db:work_db_test))) except attr("tags", "\bmanual\b", tests(//tools/boss/engine/...)) except kind("sh_test", tests(//tools/boss/engine/...))' --output=label
 ```
 
-Each tree ran `bazel test` across those 30 targets immediately after its `pair 3` compile sample had already built all test binaries (`0` `Rustc`/`RustcMetadata` actions ran during `bazel test`, and all `74` remote shard `TestRunner` spawns were cache misses executing `17,454` tests):
+Each tree ran `bazel test` across those 30 targets on its clean warm tree (`74` uncached remote shard test spawns, excluding `test.xml` wrapper spawns):
 
-| Tree              | Executed shard spawns | Passed / total tests | Summed Rust harness | Summed `TestRunner` exec | Summed `TestRunner` queue | `work_db_test` (8 shards) harness / `TestRunner` | Critical path |     Wall |
-| ----------------- | --------------------: | -------------------: | ------------------: | -----------------------: | ------------------------: | -----------------------------------------------: | ------------: | -------: |
-| Baseline (pair 3) |                    74 |      17,454 / 17,454 |            1817.34s |                1900.568s |                    1.303s |                               354.38s / 359.504s |        70.16s |  71.248s |
-| Head (pair 3)     |                    74 |      17,454 / 17,455 |            1660.97s |                1729.999s |                    1.347s |                               274.53s / 280.231s |       101.07s | 101.909s |
+| Tree                  | Executed shard spawns | Targets passed | Summed `TestRunner` exec | Summed `TestRunner` queue | `work_db_test` (8 shards) `TestRunner` exec | Critical path |     Wall |
+| --------------------- | --------------------: | -------------: | -----------------------: | ------------------------: | ------------------------------------------: | ------------: | -------: |
+| Baseline (`e8dbac14`) |                    74 |        30 / 30 |                1751.514s |                    0.269s |                                    292.590s |       100.17s | 101.184s |
+| Head (`f390e77b`)     |                    74 |        29 / 30 |                1701.713s |                    0.504s |                                    246.732s |        96.21s |  97.212s |
 
-Note: head has one additional unit test (`5,059` vs. `5,058` in `work_db_test`: `production_open_and_cached_fixtures_share_schema_and_reopen_data`). Across the 30 targets, summed Rust harness time was `8.60%` lower on head (`-156.37s`) and full `work_db_test` was `22.53%` lower (`-79.85s`), while `app_test` (`263.03s → 301.04s`) and `engine_lib_test` (`287.29s → 312.59s`) fluctuated in the opposite direction within normal shared-worker variance. Fixture setup cost is back at baseline.
+Across the 30 targets, summed `TestRunner` execution was `2.84%` lower on head (`-49.801s`) and full `work_db_test` was `15.67%` lower (`-45.858s`), within normal shared-worker variance.
 
-During the 74-shard head run, shard 6 of 12 in `//tools/boss/engine/core:engine_lib_jj_046_test` failed `merge_poller_integration_tests::merge_flow_event_bus::measure_observe_to_act_latency_before_and_after` (`after_event_bus_ms=479.91` vs. `before_sweep_only_ms=377.91`, exit 101), while `engine_lib_test` passed the same test in the same invocation. That test measures wall-clock `Instant::now()` latency across external `jj` subprocesses after `EventBusMergeFixture::new` has already completed database setup. On clean head, both the filtered rerun (`308a8e06-fd56-4f55-aaf1-11b707e0a1e5`) and a full 12-shard uncached rerun of `//tools/boss/engine/core:engine_lib_jj_046_test` (`67d7c1ee-75cd-4461-85a0-9752e00130db`, `21.542s` wall) exited 0 and passed.
+During the 74-shard head run, shard 8 of 12 in `//tools/boss/engine/core:engine_lib_jj_046_test` failed `merge_poller_integration_tests::merge_flow_event_bus::measure_observe_to_act_latency_before_and_after` (`after_event_bus_ms=680.45` vs. `before_sweep_only_ms=515.62`, exit 101). That test measures real wall-clock latency across external `jj` subprocesses under parallel load. On clean head (`f390e77b`), a full 12-shard rerun of `//tools/boss/engine/core:engine_lib_jj_046_test` (invocation `37c47309-5aa7-465a-85a8-f3e5577cd5e3`, `11.031s` wall) exited 0 and passed.
 
 ## Release binary size
 
@@ -138,9 +137,9 @@ Both clean trees built:
 bazel build --config=release --compilation_mode=opt --remote_download_outputs=toplevel //tools/boss/engine/core:engine
 ```
 
-- Baseline (`a67f04cc`): `120,028,496` bytes (invocation `21d025cf-28bf-48d5-88d0-21bb0a33df2b`)
-- Head (`56815d08`): `120,029,760` bytes (invocation `88c459a3-443b-4685-ab7a-9e71cff86b21`)
-- Change: **`+1,264` bytes (`+0.0011%`)** — optimized Darwin arm64 binary size is effectively unchanged. Linux binary size was not measured locally.
+- Baseline (`e8dbac14`): `120,610,720` bytes (invocation `56a5902f-dc8c-4d0f-8ba9-338df11f1e11`)
+- Head (`f390e77b`): `120,513,872` bytes (invocation `1a035a49-c613-4f55-a9fb-f3e65ede6ded`)
+- Change: **`-96,848` bytes (`-0.0803%`)** — optimized Darwin arm64 binary size is slightly smaller. Linux binary size was not measured locally.
 
 ## Feature behavior audit
 
@@ -156,11 +155,11 @@ bazel build --config=release --compilation_mode=opt --remote_download_outputs=to
 
 ## Measurement invocation IDs
 
-| Measurement                   | Baseline invocation                    | Head invocation                        |
+| Measurement                   | Baseline (`e8dbac14`) invocation       | Head (`f390e77b`) invocation           |
 | ----------------------------- | -------------------------------------- | -------------------------------------- |
-| Compile pair 1                | `189cdb39-7915-463e-a460-64f587f06be5` | `10254b0b-6e4f-41b8-9b75-8d2b07edcf1e` |
-| Compile pair 2                | `921ff52c-78fa-4360-af9c-b027178fdb0e` | `b33b82ab-441c-42df-94a8-80c057ced2f3` |
-| Compile pair 3                | `bfc15511-59f6-446f-ac03-7016dd602fc6` | `53657e8b-607b-4fa9-8ea6-263c94fd914d` |
-| Repeated 60-test `t01` sample | `4a9c3552-c8e3-449a-a9a3-1f63f346b377` | `746bffb0-1efb-4256-b3f0-c3d949502f1b` |
-| Full 30-target fixture suite  | `dda7bad7-94cb-4863-a851-c1001ba6cebe` | `1ec2762b-97ef-42dc-901f-c634cd542647` |
-| Release `engine` binary build | `21d025cf-28bf-48d5-88d0-21bb0a33df2b` | `88c459a3-443b-4685-ab7a-9e71cff86b21` |
+| Compile pair 1                | `2679d2f4-844f-4dfd-8474-868d4824cc5a` | `61360c01-6f99-471c-843b-dcfac53e82c4` |
+| Compile pair 2                | `60137f4c-4493-4537-9662-000f67b50b8f` | `9c77d0ef-7161-426b-9c62-da8dd84b5fe2` |
+| Compile pair 3                | `ccd45301-0dd2-4d7d-9617-43a0e5c8bfac` | `e38f049d-cc02-4a7d-8ea5-4753f96c335e` |
+| Repeated 60-test `t01` sample | `d1e1c424-9a35-4a7f-a578-1f9e241c9514` | `69f703fa-0ef7-4a20-9c78-e02c9f58cf1c` |
+| Full 30-target fixture suite  | `93983486-3c32-43e7-bc8f-4ad053c873b3` | `c85220f5-7ee5-4229-bed7-fd3207293ca4` |
+| Release `engine` binary build | `56a5902f-dc8c-4d0f-8ba9-338df11f1e11` | `1a035a49-c613-4f55-a9fb-f3e65ede6ded` |
