@@ -25,6 +25,7 @@ import urllib.request
 from bundle import digest, verify
 import data_fs
 from config import (
+    ephemeral_workers_enabled,
     hub_config,
     hub_store_layout,
     inventory,
@@ -32,7 +33,7 @@ from config import (
     render_hub_env,
     validate_retirement_path,
 )
-from health import Scheduler
+from health import Scheduler, parse_worker_id_host
 from install import RESTORED_EXIT_CODE, RestoredAfterFailure, atomic, run, save
 
 # The hub deploy committed and is healthy, but post-commit Grafana alert sync
@@ -50,7 +51,11 @@ HUB_CORE_FILES = ("nativelink", "hub.json5", "hub.env")
 HUB_EXECUTABLE_FILES = frozenset(("nativelink", "worker-slots-exporter.py"))
 _UNIT_OWNED_NL_ENV_VARS = frozenset(("NL_LOG",))
 # Keys intentionally superseded by rendered hub.env that may be dropped on upgrade.
-_RETIRED_HUB_ENV_KEYS = frozenset(("NL_HUB_CAS_MAX_BYTES",))
+_RETIRED_HUB_ENV_KEYS = frozenset((
+    "NL_HUB_CAS_MAX_BYTES",
+    "NL_HEALTH_STATIC_WORKERS",
+    "NL_HEALTH_EPHEMERAL_WORKERS",
+))
 
 # How long to wait for a started hub to answer /status with HTTP 200 (deploy and the
 # automatic/explicit rollback restart alike). The hub spends its start-up between
@@ -889,8 +894,10 @@ class HubInstallation:
             if not path.is_file() or path.is_symlink():
                 raise RuntimeError(f"Missing hub release artifact: hub/{name}")
         hub_json5_text = (cand_dir / "hub.json5").read_text()
-        hub_config(self.hub, hub_json5_text=hub_json5_text)
-        expected_env = render_hub_env(self.hub, hub_json5_text=hub_json5_text)
+        hub_config(self.hub, hub_json5_text=hub_json5_text, fleet=self.fleet)
+        expected_env = render_hub_env(
+            self.hub, hub_json5_text=hub_json5_text, fleet=self.fleet
+        )
         actual_env = (cand_dir / "hub.env").read_bytes()
         if actual_env != expected_env:
             raise RuntimeError("Bundle hub/hub.env does not match hub.json rendering")
@@ -1067,11 +1074,55 @@ class HubInstallation:
                 removed.append(str(target))
         return removed
 
+    def _approved_ephemeral_specs(self):
+        if not ephemeral_workers_enabled(hub=self.hub):
+            return {}
+        return {h["name"]: h for h in (self.fleet or {}).get("ephemeral_hosts", [])}
+
+    def _is_valid_ephemeral_worker(self, worker, ephemeral_specs, seen_ephemeral=None):
+        if not ephemeral_specs:
+            return False
+        props = worker.get("platform_properties") or {}
+        host = props.get("worker-host")
+        if not isinstance(host, str) or host not in ephemeral_specs:
+            return False
+        spec = ephemeral_specs[host]
+        wid = worker.get("id")
+        id_host, _ = parse_worker_id_host(wid)
+        if not isinstance(wid, str) or id_host != host:
+            raise RuntimeError(f"Ephemeral worker {host} has mismatched worker id {wid!r}")
+        if props.get("worker_tier") != "spot":
+            raise RuntimeError(
+                f"Ephemeral worker {host} has invalid worker_tier {props.get('worker_tier')!r}; "
+                "expected 'spot'"
+            )
+        want_os = "macos" if spec["platform"].startswith("darwin") else "linux"
+        if props.get("OSFamily") != want_os:
+            raise RuntimeError(
+                f"Ephemeral worker {host} has mismatched OSFamily {props.get('OSFamily')!r}; "
+                f"expected {want_os!r}"
+            )
+        if seen_ephemeral is not None:
+            if host in seen_ephemeral:
+                raise RuntimeError(f"Duplicate ephemeral worker registration: {host}")
+            seen_ephemeral.add(host)
+        return True
+
     def _connected_host_names(self):
         workers = self.scheduler.workers()
+        enabled = ephemeral_workers_enabled(hub=self.hub)
+        ephemeral_specs = self._approved_ephemeral_specs()
+        seen_ephemeral = set()
         names = set()
         for worker in workers:
-            host = (worker.get("platform_properties") or {}).get("worker-host")
+            if self._is_valid_ephemeral_worker(worker, ephemeral_specs, seen_ephemeral):
+                continue
+            props = worker.get("platform_properties") or {}
+            host = props.get("worker-host")
+            if enabled and "worker_tier" in props and props.get("worker_tier") != "local":
+                raise RuntimeError(
+                    f"Worker {host!r} has unexpected worker_tier {props.get('worker_tier')!r}"
+                )
             if host:
                 names.add(host)
         return names
@@ -1154,9 +1205,20 @@ class HubInstallation:
                 w for w in workers
                 if not w.get("is_paused") and not w.get("is_draining")
             ]
+            ephemeral_enabled = ephemeral_workers_enabled(hub=self.hub)
+            ephemeral_specs = self._approved_ephemeral_specs()
+            seen_ephemeral = set()
+            static_active = []
+            for w in active_workers:
+                if self._is_valid_ephemeral_worker(w, ephemeral_specs, seen_ephemeral):
+                    continue
+                props = w.get("platform_properties") or {}
+                if ephemeral_enabled and "worker_tier" in props and props.get("worker_tier") != "local":
+                    continue
+                static_active.append(w)
             connected = {
                 (w.get("platform_properties") or {}).get("worker-host")
-                for w in active_workers
+                for w in static_active
             }
             connected.discard(None)
             last_connected = connected
@@ -1165,7 +1227,7 @@ class HubInstallation:
                     f"Verified hub /status 200 and {len(connected)} re-registered worker(s)",
                     flush=True,
                 )
-                return active_workers
+                return static_active
             if self._monotonic() >= workers_deadline:
                 missing = sorted(expected_hosts - last_connected)
                 raise RuntimeError(
@@ -1644,8 +1706,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     release = args.release.resolve()
-    hub_cfg = hub_config(release / "hub.json", hub_json5_text=(release / "hub/hub.json5").read_text())
     fleet = inventory(release / "hosts.json")
+    hub_cfg = hub_config(
+        release / "hub.json",
+        hub_json5_text=(release / "hub/hub.json5").read_text(),
+        fleet=fleet,
+    )
     if (
         socket.gethostname().split(".")[0] != hub_cfg["host"]
         or platform.system() != "Linux"

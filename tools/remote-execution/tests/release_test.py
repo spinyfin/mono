@@ -34,6 +34,7 @@ from local_network_test import IdentityTests, LocalNetworkTests
 from local_network_scan_test import LocalNetworkScanTests
 from developer_tools_test import CheckTests, DecisionTests, InstallerTests, ParsingTests, RolloutTests
 from hub_release_test import HubReleaseTests
+from ephemeral_workers_test import EphemeralWorkerFleetTests
 from worker_policy_test import WorkerPolicyTests
 from log_rotation_test import LogReleaseMixin, LogWriterTests
 

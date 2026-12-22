@@ -1,11 +1,40 @@
 """Render reviewed host settings; never size a worker from hardware guesses."""
 
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
 
 import log_service
+
+
+_HOST_NAME = re.compile(r"[a-z][a-z0-9-]*")
+VALID_WORKER_TIERS = ("local", "spot")
+EPHEMERAL_ROLLBACK_ENV = "NL_HEALTH_EPHEMERAL_WORKERS_ENABLED"
+_RENDERED_HEALTH_ENV_KEYS = frozenset((
+    "NL_HEALTH_EXPECTED_WORKERS",
+    "NL_HEALTH_STATIC_WORKERS",
+    "NL_HEALTH_EPHEMERAL_WORKERS",
+))
+
+
+def ephemeral_workers_enabled(env=None, hub=None):
+    """Return True unless the runtime rollback switch disables ephemeral worker handling."""
+    source = os.environ if env is None else env
+    raw = source.get(EPHEMERAL_ROLLBACK_ENV)
+    if raw is None and isinstance(hub, dict):
+        hub_val = (hub.get("health_env") or {}).get(EPHEMERAL_ROLLBACK_ENV)
+        if hub_val is not None:
+            raw = str(hub_val)
+    if raw is None:
+        return True
+    val = str(raw).strip()
+    if val == "1":
+        return True
+    if val == "0":
+        return False
+    raise ValueError(f"Invalid {EPHEMERAL_ROLLBACK_ENV}: {raw!r} (expected '0' or '1')")
 
 
 # Linux worker.json5 is the shared template for every Linux host. Slot counts
@@ -24,15 +53,18 @@ def _replace_linux_slots(text, slots):
 
 
 def inventory(path):
-    value = json.loads(Path(path).read_text())
+    value = json.loads(Path(path).read_text()) if not isinstance(path, dict) else copy_json_dict(path)
     if not re.fullmatch(r"[a-z][a-z0-9_-]*", value.get("controller_user", "")):
         raise ValueError("Invalid or missing controller_user")
+    hub_name = value.get("hub", "")
     names = set()
     for host in value["hosts"]:
         name = host["name"]
-        if not re.fullmatch(r"[a-z][a-z0-9-]*", name) or name in names:
+        if not _HOST_NAME.fullmatch(name) or name in names:
             raise ValueError(f"Invalid or duplicate host: {name}")
         names.add(name)
+        if "tier" in host and host["tier"] != "local":
+            raise ValueError(f"Static host {name} must have tier 'local', got {host['tier']!r}")
         if not re.fullmatch(r"[a-z][a-z0-9_-]*", host["user"]):
             raise ValueError(f"Invalid login user for {name}")
         if host["platform"] not in ("darwin-arm64", "linux-x86_64"):
@@ -53,10 +85,51 @@ def inventory(path):
             if isinstance(prev, bool) or not isinstance(prev, int) or prev <= 0:
                 raise ValueError(f"Invalid previous_slots: {name}")
         for key in ("home", "data"):
-            path = Path(host[key])
-            if not path.is_absolute() or ".." in path.parts:
-                raise ValueError(f"Invalid {key}: {path}")
+            path_obj = Path(host[key])
+            if not path_obj.is_absolute() or ".." in path_obj.parts:
+                raise ValueError(f"Invalid {key}: {path_obj}")
+    if "ephemeral_hosts" in value:
+        ephemeral_hosts = value["ephemeral_hosts"]
+        if not isinstance(ephemeral_hosts, list):
+            raise ValueError("ephemeral_hosts must be a list")
+        allowed_keys = {"name", "platform", "tier", "slots"}
+        for ephemeral in ephemeral_hosts:
+            if not isinstance(ephemeral, dict):
+                raise ValueError("Each ephemeral_hosts entry must be a JSON object")
+            extra_keys = set(ephemeral) - allowed_keys
+            if extra_keys:
+                raise ValueError(
+                    f"Unsupported ephemeral_hosts key(s) on {ephemeral.get('name')!r}: "
+                    f"{sorted(extra_keys)}"
+                )
+            name = ephemeral.get("name", "")
+            if (
+                not isinstance(name, str)
+                or not _HOST_NAME.fullmatch(name)
+                or name in names
+                or name == hub_name
+            ):
+                raise ValueError(f"Invalid or colliding ephemeral host: {name!r}")
+            names.add(name)
+            if ephemeral.get("platform") not in ("darwin-arm64", "linux-x86_64"):
+                raise ValueError(
+                    f"Unsupported ephemeral platform for {name}: {ephemeral.get('platform')!r}"
+                )
+            if ephemeral.get("tier") != "spot":
+                raise ValueError(
+                    f"Ephemeral host {name} must declare tier 'spot', got {ephemeral.get('tier')!r}"
+                )
+            if "slots" in ephemeral:
+                slots = ephemeral["slots"]
+                if isinstance(slots, bool) or not isinstance(slots, int) or slots <= 0:
+                    raise ValueError(f"Invalid ephemeral slots for {name}: {slots!r}")
     return value
+
+
+def copy_json_dict(mapping):
+    if not isinstance(mapping, dict):
+        raise ValueError("Expected a JSON object")
+    return json.loads(json.dumps(mapping))
 
 
 def macos_config_env_refs(text):
@@ -249,12 +322,25 @@ def _require_pos_int(mapping, key, allow_zero=False):
     return val
 
 
-def hub_config(path, hub_json5_text=None):
+def _validate_worker_name_list(raw, label):
+    if not isinstance(raw, list):
+        raise ValueError(f"hub {label} must be a list")
+    seen = set()
+    names = []
+    for item in raw:
+        if not isinstance(item, str) or not _HOST_NAME.fullmatch(item) or item in seen:
+            raise ValueError(f"Invalid or duplicate entry in hub {label}: {item!r}")
+        seen.add(item)
+        names.append(item)
+    return names
+
+
+def hub_config(path, hub_json5_text=None, fleet=None):
     """Load and validate the declared hub rollout configuration (hub.json)."""
     value = json.loads(Path(path).read_text()) if not isinstance(path, dict) else path
     if not isinstance(value, dict):
         raise ValueError("Hub config must be a JSON object")
-    if not re.fullmatch(r"[a-z][a-z0-9-]*", str(value.get("host", ""))):
+    if not _HOST_NAME.fullmatch(str(value.get("host", ""))):
         raise ValueError(f"Invalid hub host: {value.get('host')!r}")
     if not re.fullmatch(r"[a-z][a-z0-9_-]*", str(value.get("user", ""))):
         raise ValueError(f"Invalid hub user: {value.get('user')!r}")
@@ -272,7 +358,7 @@ def hub_config(path, hub_json5_text=None):
     _validate_listen(value.get("client_listen"), "client_listen")
     _validate_listen(value.get("worker_listen"), "worker_listen")
     _validate_listen(value.get("admin_listen"), "admin_listen", loopback_only=True)
-    _require_pos_int(value, "expected_workers")
+    expected_workers = _require_pos_int(value, "expected_workers")
     _require_pos_int(value, "cas_small_max_bytes")
     _require_pos_int(value, "cas_large_max_bytes")
     _require_pos_int(value, "ac_max_bytes")
@@ -287,6 +373,38 @@ def hub_config(path, hub_json5_text=None):
             f"Invalid hub require_ext4_large_dir: {value.get('require_ext4_large_dir')!r}"
         )
 
+    static_workers = None
+    if "static_workers" in value:
+        static_workers = _validate_worker_name_list(value["static_workers"], "static_workers")
+        if len(static_workers) != expected_workers:
+            raise ValueError(
+                f"hub static_workers count ({len(static_workers)}) differs from "
+                f"expected_workers ({expected_workers})"
+            )
+
+    ephemeral_workers = None
+    if "ephemeral_workers" in value:
+        ephemeral_workers = _validate_worker_name_list(
+            value["ephemeral_workers"], "ephemeral_workers"
+        )
+        if value["host"] in ephemeral_workers:
+            raise ValueError(f"Hub host {value['host']!r} cannot be an ephemeral worker")
+        if static_workers is not None and (set(static_workers) & set(ephemeral_workers)):
+            raise ValueError("hub static_workers and ephemeral_workers must be disjoint")
+
+    if fleet is not None:
+        fleet_static = [h["name"] for h in fleet["hosts"]]
+        fleet_ephemeral = [h["name"] for h in fleet.get("ephemeral_hosts", [])]
+        if expected_workers != len(fleet_static):
+            raise ValueError(
+                f"hub expected_workers ({expected_workers}) differs from "
+                f"hosts.json static host count ({len(fleet_static)})"
+            )
+        if static_workers is not None and set(static_workers) != set(fleet_static):
+            raise ValueError("hub static_workers differs from hosts.json hosts")
+        if ephemeral_workers is not None and set(ephemeral_workers) != set(fleet_ephemeral):
+            raise ValueError("hub ephemeral_workers differs from hosts.json ephemeral_hosts")
+
     alerts_dest = value.get("alerts_dest")
     if alerts_dest is not None:
         if not isinstance(alerts_dest, str) or not Path(alerts_dest).is_absolute() or ".." in Path(alerts_dest).parts:
@@ -299,7 +417,7 @@ def hub_config(path, hub_json5_text=None):
         if (
             not isinstance(env_key, str)
             or not re.fullmatch(r"NL_HEALTH_[A-Z0-9_]+", env_key)
-            or env_key == "NL_HEALTH_EXPECTED_WORKERS"
+            or env_key in _RENDERED_HEALTH_ENV_KEYS
         ):
             raise ValueError(f"Invalid hub health_env key: {env_key!r}")
         if isinstance(env_val, bool) or not isinstance(env_val, (str, int)):
@@ -307,6 +425,10 @@ def hub_config(path, hub_json5_text=None):
         val_str = str(env_val)
         if not val_str or any(ch in val_str for ch in ("\n", "\r", "\0")):
             raise ValueError(f"Invalid hub health_env value for {env_key}: {env_val!r}")
+        if env_key == EPHEMERAL_ROLLBACK_ENV and val_str not in ("0", "1"):
+            raise ValueError(
+                f"Invalid hub health_env value for {EPHEMERAL_ROLLBACK_ENV}: {env_val!r}"
+            )
 
     retirements = value.get("data_retirements", [])
     if not isinstance(retirements, list):
@@ -351,17 +473,73 @@ def hub_config(path, hub_json5_text=None):
     return value
 
 
-def render_hub_env(hub, hub_json5_text=None):
-    """Render hub.env deterministically from validated hub.json settings."""
+def render_hub_env(hub, hub_json5_text=None, fleet=None):
+    """Render hub.env deterministically from validated hub.json (and optional hosts.json)."""
+    expected_workers = int(hub["expected_workers"])
+    if fleet is not None:
+        fleet_static = sorted(
+            _validate_worker_name_list([h["name"] for h in fleet["hosts"]], "fleet.hosts")
+        )
+        fleet_ephemeral = sorted(
+            _validate_worker_name_list(
+                [h["name"] for h in fleet.get("ephemeral_hosts", [])], "fleet.ephemeral_hosts"
+            )
+        )
+        if expected_workers != len(fleet_static):
+            raise ValueError(
+                f"hub expected_workers ({expected_workers}) differs from "
+                f"hosts.json static host count ({len(fleet_static)})"
+            )
+        if "static_workers" in hub and sorted(
+            _validate_worker_name_list(hub["static_workers"], "static_workers")
+        ) != fleet_static:
+            raise ValueError("hub static_workers differs from hosts.json hosts")
+        if "ephemeral_workers" in hub and sorted(
+            _validate_worker_name_list(hub["ephemeral_workers"], "ephemeral_workers")
+        ) != fleet_ephemeral:
+            raise ValueError("hub ephemeral_workers differs from hosts.json ephemeral_hosts")
+        ephemeral_names = fleet_ephemeral
+        static_names = fleet_static if (ephemeral_names or "static_workers" in hub) else []
+    else:
+        ephemeral_names = (
+            sorted(_validate_worker_name_list(hub["ephemeral_workers"], "ephemeral_workers"))
+            if "ephemeral_workers" in hub
+            else []
+        )
+        static_names = (
+            sorted(_validate_worker_name_list(hub["static_workers"], "static_workers"))
+            if "static_workers" in hub
+            else []
+        )
+        if static_names and len(static_names) != expected_workers:
+            raise ValueError(
+                f"hub static_workers count ({len(static_names)}) differs from "
+                f"expected_workers ({expected_workers})"
+            )
+    if set(static_names) & set(ephemeral_names):
+        raise ValueError("Static and ephemeral worker names must be disjoint")
+    if hub.get("host") in ephemeral_names:
+        raise ValueError(f"Hub host {hub.get('host')!r} cannot be an ephemeral worker")
+
     entries = [
         ("NL_HUB_DATA", str(hub["data_dir"])),
         ("NL_HUB_CAS_LARGE_MAX_BYTES", str(hub["cas_large_max_bytes"])),
         ("NL_HUB_CLIENT_LISTEN", str(hub["client_listen"])),
         ("NL_HUB_WORKER_LISTEN", str(hub["worker_listen"])),
         ("NL_HUB_ADMIN_LISTEN", str(hub["admin_listen"])),
-        ("NL_HEALTH_EXPECTED_WORKERS", str(hub["expected_workers"])),
+        ("NL_HEALTH_EXPECTED_WORKERS", str(expected_workers)),
     ]
+    if static_names:
+        entries.append(("NL_HEALTH_STATIC_WORKERS", ",".join(static_names)))
+    if ephemeral_names:
+        entries.append(("NL_HEALTH_EPHEMERAL_WORKERS", ",".join(ephemeral_names)))
     for key, val in sorted((hub.get("health_env") or {}).items()):
+        if key in _RENDERED_HEALTH_ENV_KEYS:
+            raise ValueError(f"Invalid hub health_env key: {key!r}")
+        if key == EPHEMERAL_ROLLBACK_ENV and str(val) not in ("0", "1"):
+            raise ValueError(
+                f"Invalid hub health_env value for {EPHEMERAL_ROLLBACK_ENV}: {val!r}"
+            )
         entries.append((key, str(val)))
     env_keys = set()
     lines = []

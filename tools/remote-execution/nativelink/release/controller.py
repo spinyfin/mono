@@ -17,7 +17,7 @@ import uuid
 
 from bundle import digest, unpack, verify
 from config import capacity, hub_config, inventory
-from health import Scheduler, registration_slots
+from health import Scheduler, partition_fleet_workers, registration_slots
 from hub_install import ALERTS_SYNC_EXIT_CODE
 from developer_tools import FIX as DEVELOPER_TOOLS_FIX
 from install import DEVELOPER_TOOLS_EXIT_CODE, RESTORED_EXIT_CODE, save
@@ -234,22 +234,21 @@ def annotate_installed_slots(hosts, transport):
             host["installed_slots"] = transport.installed_slots(host)
 
 
-def fleet_ready(scheduler, hosts):
+def fleet_ready(scheduler, hosts, ephemeral_hosts=(), allow_ephemeral=None):
     workers = scheduler.workers()
-    expected = {h["name"] for h in hosts}
-    actual = [w["platform_properties"].get("worker-host") for w in workers]
-    if set(actual) != expected or len(actual) != len(expected):
-        raise RuntimeError(f"Fleet inventory mismatch: expected={sorted(expected)}, connected={actual}")
+    partition_fleet_workers(
+        workers, hosts, ephemeral_hosts=ephemeral_hosts, allow_ephemeral=allow_ephemeral
+    )
     for host in hosts:
         worker = scheduler.worker(host, expected_slots=registration_slots(host))
         if worker["is_paused"] or worker["is_draining"]:
             raise RuntimeError(f"Fleet already missing capacity: {host['name']}")
 
 
-def rollout(hosts, releases, transport, scheduler, team, state_path):
+def rollout(hosts, releases, transport, scheduler, team, state_path, ephemeral_hosts=()):
     if state_path.exists():
         raise RuntimeError(f"Interrupted rollout recorded in {state_path}; roll back that host first")
-    fleet_ready(scheduler, hosts)
+    fleet_ready(scheduler, hosts, ephemeral_hosts=ephemeral_hosts)
     failures = []
     for host in hosts:
         release = releases[host["name"]]
@@ -269,7 +268,7 @@ def rollout(hosts, releases, transport, scheduler, team, state_path):
         # with this rollout to remove two hosts' capacity. A host that still
         # runs the last deployed slot count is not drift; one that matches
         # neither that count nor the newly declared count is.
-        fleet_ready(scheduler, hosts)
+        fleet_ready(scheduler, hosts, ephemeral_hosts=ephemeral_hosts)
         release = releases[host["name"]]
         save(state_path, {"host": host["name"], "release": str(release)})
         print(f"--- Deploying {host['name']} from {release}", flush=True)
@@ -458,10 +457,10 @@ def _record_latest_best_effort(transport, version, bootstrap, binary_version="",
         )
 
 
-def _load_hub_cfg():
+def _load_hub_cfg(fleet=None):
     here = Path(__file__).resolve().parent
     hub_json5 = (here.parent / "hub.json5").read_text()
-    return hub_config(here / "hub.json", hub_json5_text=hub_json5)
+    return hub_config(here / "hub.json", hub_json5_text=hub_json5, fleet=fleet)
 
 
 def _verify_linux_artifact(artifacts_dir, temp_dir, fleet, expected_hub_cfg=None):
@@ -476,7 +475,9 @@ def _verify_linux_artifact(artifacts_dir, temp_dir, fleet, expected_hub_cfg=None
         raise RuntimeError("Release platform is not linux-x86_64")
     if inventory(root / "hosts.json") != fleet:
         raise RuntimeError("Artifact inventory differs from controller checkout")
-    artifact_hub = hub_config(root / "hub.json", hub_json5_text=(root / "hub/hub.json5").read_text())
+    artifact_hub = hub_config(
+        root / "hub.json", hub_json5_text=(root / "hub/hub.json5").read_text(), fleet=fleet
+    )
     if expected_hub_cfg is not None and artifact_hub != expected_hub_cfg:
         raise RuntimeError("Artifact hub config differs from controller checkout")
     return archive, root, manifest, artifact_hub
@@ -543,7 +544,7 @@ def main(argv=None):
         if not args.artifacts:
             raise ValueError("--artifacts is required")
         transport = Transport(args.identity, args.known_hosts)
-        hub_cfg = _load_hub_cfg()
+        hub_cfg = _load_hub_cfg(fleet=fleet)
         with tempfile.TemporaryDirectory(dir=state_dir) as temp:
             archive, root, manifest, _ = _verify_linux_artifact(args.artifacts, temp, fleet, hub_cfg)
             transport.sync_worker_alerts(hub_cfg, archive, manifest["version"], bootstrap)
@@ -563,14 +564,14 @@ def main(argv=None):
         fcntl.flock(lock, lock_mode)
         transport = Transport(args.identity, args.known_hosts)
         if args.command == "rollback-hub":
-            rollback_hub(_load_hub_cfg(), args, transport, hub_state_path)
+            rollback_hub(_load_hub_cfg(fleet=fleet), args, transport, hub_state_path)
             return
         if args.command == "deploy-hub":
             if not args.artifacts:
                 raise ValueError("--artifacts is required")
             if state_path.exists():
                 raise RuntimeError("Recover pending worker host before deploying hub")
-            hub_cfg = _load_hub_cfg()
+            hub_cfg = _load_hub_cfg(fleet=fleet)
             with tempfile.TemporaryDirectory(dir=state_dir) as temp:
                 archive, root, manifest, _ = _verify_linux_artifact(
                     args.artifacts, temp, fleet, hub_cfg
@@ -645,8 +646,9 @@ def main(argv=None):
                     hub_bin_ver = _binary_version_best_effort(root / "hub/nativelink")
                     hub_bin_sha = digest(root / "hub/nativelink")
             hosts = copy.deepcopy(fleet["hosts"])
+            ephemeral_hosts = copy.deepcopy(fleet.get("ephemeral_hosts", []))
             annotate_installed_slots(hosts, transport)
-            fleet_ready(scheduler, hosts)
+            fleet_ready(scheduler, hosts, ephemeral_hosts=ephemeral_hosts)
             _record_latest_best_effort(
                 transport,
                 version,
@@ -659,7 +661,15 @@ def main(argv=None):
                 archive = args.artifacts / f"{host['platform']}.tar.gz"
                 releases[host["name"]] = transport.stage(
                     host, archive, version, bootstrap)
-            rollout(hosts, releases, transport, scheduler, args.team, state_path)
+            rollout(
+                hosts,
+                releases,
+                transport,
+                scheduler,
+                args.team,
+                state_path,
+                ephemeral_hosts=ephemeral_hosts,
+            )
 
 
 if __name__ == "__main__":

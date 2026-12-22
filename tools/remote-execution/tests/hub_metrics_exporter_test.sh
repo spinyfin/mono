@@ -27,6 +27,7 @@ import time
 import tempfile
 
 path = sys.argv[1]
+hosts_json_path = sys.argv[2]
 sys.path.insert(0, os.path.dirname(path))
 spec = importlib.util.spec_from_file_location("worker_slots_exporter", path)
 mod = importlib.util.module_from_spec(spec)
@@ -469,8 +470,188 @@ with tempfile.TemporaryDirectory() as vtmp:
     ):
         assert expected in utext, f"missing {expected!r} in:\n{utext}"
 
+# --- Ephemeral Spot worker fleet partitioning, naming reconciliation, journal evictions, and rollback ---
+fleet_doc = json.loads(Path(hosts_json_path).read_text())
+fleet_hosts = fleet_doc["hosts"]
+static_names = sorted(h["name"] for h in fleet_hosts)
+static_count = len(fleet_hosts)
+macos_slots = sum(h["slots"] for h in fleet_hosts if h["platform"].startswith("darwin"))
+linux_slots = sum(h["slots"] for h in fleet_hosts if not h["platform"].startswith("darwin"))
+
+def make_static_worker(h, idx, tier=None):
+    osf = "macos" if h["platform"].startswith("darwin") else "linux"
+    hname = h["name"]
+    props = {"OSFamily": osf, "cpu_count": str(h["slots"]), "worker-host": hname}
+    if tier is not None:
+        props["worker_tier"] = tier
+    return {
+        "id": f"{hname}-{idx:08x}-5c8d-6b6c-929e-f6eb2520d280",
+        "platform_properties": props,
+        "max_inflight_tasks": h["slots"],
+        "running_actions": 1,
+        "is_paused": False,
+        "is_draining": False,
+    }
+
+def make_spot_worker(name, idx=101, slots=16, running=3, tier="spot", osf="linux", wid=None, include_host=True):
+    props = {"OSFamily": osf, "cpu_count": str(slots)}
+    if include_host:
+        props["worker-host"] = name
+    if tier is not None:
+        props["worker_tier"] = tier
+    return {
+        "id": wid if wid is not None else f"{name}-{idx:08x}-5c8d-6b6c-929e-f6eb2520d280",
+        "platform_properties": props,
+        "max_inflight_tasks": slots,
+        "running_actions": running,
+        "is_paused": False,
+        "is_draining": False,
+    }
+
+env_backup = dict(os.environ)
+try:
+    os.environ["NL_HEALTH_EXPECTED_WORKERS"] = str(static_count)
+    os.environ["NL_HEALTH_STATIC_WORKERS"] = ",".join(static_names)
+    os.environ["NL_HEALTH_EPHEMERAL_WORKERS"] = "az-spot-1,az-spot-2"
+    os.environ.pop("NL_HEALTH_EPHEMERAL_WORKERS_ENABLED", None)
+
+    # 1. Full static fleet alone (mixed legacy & local tier payloads).
+    static_payload = [
+        make_static_worker(h, i + 1, tier=("local" if i % 2 == 0 else None))
+        for i, h in enumerate(fleet_hosts)
+    ]
+    r_static = mod.render_workers(static_payload)
+    assert f"nativelink_hub_connected_workers {static_count}\n" in r_static, r_static
+    assert f"nativelink_hub_total_connected_workers {static_count}\n" in r_static, r_static
+    assert "nativelink_hub_ephemeral_connected_workers 0\n" in r_static, r_static
+    assert "nativelink_hub_unexpected_workers 0\n" in r_static, r_static
+    assert f"nativelink_hub_expected_workers {static_count}\n" in r_static, r_static
+    assert f"nativelink_pool_worker_slots_by_tier{{os=\"macos\",tier=\"local\"}} {macos_slots}\n" in r_static, r_static
+    assert f"nativelink_pool_worker_slots_by_tier{{os=\"linux\",tier=\"local\"}} {linux_slots}\n" in r_static, r_static
+    assert "nativelink_pool_worker_slots_by_tier{os=\"linux\",tier=\"spot\"} 0\n" in r_static, r_static
+
+    # 2. Full static fleet + az-spot-1 and az-spot-2: distinct host labels, Spot slots visible,
+    #    static connected count stays at static_count (never inflated).
+    spot1 = make_spot_worker("az-spot-1", idx=101, slots=16, running=4)
+    spot2 = make_spot_worker("az-spot-2", idx=102, slots=16, running=2)
+    r_both = mod.render_workers(static_payload + [spot1, spot2])
+    assert f"nativelink_hub_connected_workers {static_count}\n" in r_both, r_both
+    assert f"nativelink_hub_total_connected_workers {static_count + 2}\n" in r_both, r_both
+    assert "nativelink_hub_ephemeral_connected_workers 2\n" in r_both, r_both
+    assert "nativelink_hub_unexpected_workers 0\n" in r_both, r_both
+    assert f"nativelink_hub_connected_workers_by_tier{{tier=\"local\"}} {static_count}\n" in r_both, r_both
+    assert "nativelink_hub_connected_workers_by_tier{tier=\"spot\"} 2\n" in r_both, r_both
+    assert "nativelink_pool_worker_slots{host=\"az-spot-1\",os=\"linux\"} 16\n" in r_both, r_both
+    assert "nativelink_pool_worker_slots{host=\"az-spot-2\",os=\"linux\"} 16\n" in r_both, r_both
+    assert "host=\"az\"" not in r_both and "host=\"unknown\"" not in r_both, r_both
+    assert "nativelink_pool_worker_slots_by_tier{os=\"linux\",tier=\"spot\"} 32\n" in r_both, r_both
+    assert "nativelink_pool_worker_running_actions_by_tier{os=\"linux\",tier=\"spot\"} 6\n" in r_both, r_both
+
+    # Single-word onboarding names (azurespotalpha, azurespotbravo) and ID-fallback payloads
+    # without worker-host also resolve distinct host names cleanly.
+    r_names = mod.render_workers([
+        {"id": "az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280", "max_inflight_tasks": 16,
+         "running_actions": 1, "is_paused": False, "is_draining": False,
+         "platform_properties": {"OSFamily": "linux"}},
+        {"id": "azurespotalpha-1111", "max_inflight_tasks": 16,
+         "running_actions": 0, "is_paused": False, "is_draining": False,
+         "platform_properties": {"OSFamily": "linux"}},
+    ])
+    assert "nativelink_pool_worker_slots{host=\"az-spot-1\",os=\"linux\"} 16\n" in r_names, r_names
+    assert "nativelink_pool_worker_slots{host=\"azurespotalpha\",os=\"linux\"} 16\n" in r_names, r_names
+
+    # 3. Scale-in back to 1 then 0 Spot workers drops Spot metrics cleanly to 0.
+    r_one = mod.render_workers(static_payload + [spot1])
+    assert "nativelink_hub_ephemeral_connected_workers 1\n" in r_one, r_one
+    assert "nativelink_pool_worker_slots_by_tier{os=\"linux\",tier=\"spot\"} 16\n" in r_one, r_one
+    r_zero = mod.render_workers(static_payload)
+    assert "nativelink_hub_ephemeral_connected_workers 0\n" in r_zero, r_zero
+    assert "nativelink_pool_worker_slots_by_tier{os=\"linux\",tier=\"spot\"} 0\n" in r_zero, r_zero
+
+    # 4. Loss of 1 static worker while 1 or 2 Spot workers keep total connected count
+    #    at static_count or static_count + 1: static connected count drops by 1.
+    without_empiricist = [
+        w for w in static_payload if w["platform_properties"]["worker-host"] != "empiricist"
+    ]
+    for extra in ([spot1], [spot1, spot2]):
+        r_masked = mod.render_workers(without_empiricist + extra)
+        assert f"nativelink_hub_connected_workers {static_count - 1}\n" in r_masked, r_masked
+        assert f"nativelink_hub_total_connected_workers {static_count - 1 + len(extra)}\n" in r_masked, r_masked
+        assert f"nativelink_hub_ephemeral_connected_workers {len(extra)}\n" in r_masked, r_masked
+
+    # 5. Unknown, unapproved-prefix, tier-mismatched, ID-mismatched, and duplicate workers
+    #    increment nativelink_hub_unexpected_workers and never inflate static count.
+    for bad_extra in (
+        [make_spot_worker("az-spot-3", idx=201, tier="spot")],
+        [make_spot_worker("az-spot-1", idx=202, tier=None)],
+        [make_spot_worker("az-spot-1", idx=203, tier="local")],
+        [make_spot_worker("rogue-box", idx=204, tier=None)],
+        [make_spot_worker("az-spot-1", idx=205, wid="rogue-00000001-5c8d-6b6c-929e-f6eb2520d280")],
+        [spot1, make_spot_worker("az-spot-1", idx=206)],
+        [make_static_worker(fleet_hosts[0], 207)],
+    ):
+        r_bad = mod.render_workers(without_empiricist + bad_extra)
+        assert f"nativelink_hub_connected_workers {static_count - 1}\n" in r_bad, r_bad
+        assert "nativelink_hub_unexpected_workers 1\n" in r_bad, r_bad
+
+    # Static host misconfigured with worker_tier=spot is rejected from static_connected.
+    mislabelled_static = without_empiricist + [
+        make_static_worker(next(h for h in fleet_hosts if h["name"] == "empiricist"), 208, tier="spot")
+    ]
+    r_mis = mod.render_workers(mislabelled_static)
+    assert f"nativelink_hub_connected_workers {static_count - 1}\n" in r_mis, r_mis
+    assert "nativelink_hub_unexpected_workers 1\n" in r_mis, r_mis
+
+    # 6. NL_FLEET_HOSTS_JSON derives expected static & ephemeral identities without env CSVs.
+    with tempfile.TemporaryDirectory() as ftmp:
+        fhosts = Path(ftmp) / "hosts.json"
+        custom_doc = dict(fleet_doc, ephemeral_hosts=[
+            {"name": "az-spot-1", "platform": "linux-x86_64", "tier": "spot", "slots": 16}
+        ])
+        fhosts.write_text(json.dumps(custom_doc))
+        os.environ.pop("NL_HEALTH_EXPECTED_WORKERS", None)
+        os.environ.pop("NL_HEALTH_STATIC_WORKERS", None)
+        os.environ.pop("NL_HEALTH_EPHEMERAL_WORKERS", None)
+        os.environ["NL_FLEET_HOSTS_JSON"] = str(fhosts)
+        r_file = mod.render_workers(static_payload + [spot1])
+        assert f"nativelink_hub_expected_workers {static_count}\n" in r_file, r_file
+        assert f"nativelink_hub_connected_workers {static_count}\n" in r_file, r_file
+        assert "nativelink_hub_ephemeral_connected_workers 1\n" in r_file, r_file
+        os.environ.pop("NL_FLEET_HOSTS_JSON", None)
+
+    # 7. Journal silence eviction partitioning: approved Spot silence eviction goes to
+    #    nativelink_hub_ephemeral_worker_silence_evictions_total; static/unapproved silence
+    #    evictions and Spot kill-ack evictions remain on primary fault counters.
+    os.environ["NL_HEALTH_EXPECTED_WORKERS"] = str(static_count)
+    os.environ["NL_HEALTH_STATIC_WORKERS"] = ",".join(static_names)
+    os.environ["NL_HEALTH_EPHEMERAL_WORKERS"] = "az-spot-1,az-spot-2"
+    assert mod.classify_journal_line(
+        jline({"message": "Worker timed out, removing from pool",
+               "worker_id": "az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"})
+    ) == ["nativelink_hub_ephemeral_worker_silence_evictions_total"]
+    assert mod.classify_journal_line(
+        jline({"message": "Worker timed out, removing from pool",
+               "worker_id": "az-spot-9-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"})
+    ) == ["nativelink_hub_worker_silence_evictions_total"]
+    assert mod.classify_journal_line(
+        jline({"message": "Worker did not acknowledge a kill in time, removing from pool",
+               "worker_id": "az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"})
+    ) == ["nativelink_hub_worker_kill_ack_evictions_total"]
+
+    # 8. Runtime rollback switch NL_HEALTH_EPHEMERAL_WORKERS_ENABLED=0 restores prior behavior.
+    os.environ["NL_HEALTH_EPHEMERAL_WORKERS_ENABLED"] = "0"
+    r_rb = mod.render_workers(without_empiricist + [spot1])
+    assert f"nativelink_hub_connected_workers {static_count}\n" in r_rb, r_rb
+    assert mod.classify_journal_line(
+        jline({"message": "Worker timed out, removing from pool",
+               "worker_id": "az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"})
+    ) == ["nativelink_hub_worker_silence_evictions_total"]
+finally:
+    os.environ.clear()
+    os.environ.update(env_backup)
+
 print("worker-slots-exporter unit tests ok")
-' "$slots_exporter"
+' "$slots_exporter" "$dir/nativelink/release/hosts.json"
 
 # ---------------------------------------------------------------------------
 # 2. hub-textfile-metrics.sh: restart state + cgroup memory metrics

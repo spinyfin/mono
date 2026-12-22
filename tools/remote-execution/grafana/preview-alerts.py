@@ -23,6 +23,7 @@ values = {
     "nativelink_hub_start_time_seconds_changes": 3,
     "nativelink_hub_expected_workers": 10,
     "nativelink_hub_connected_workers": 8,
+    "nativelink_hub_unexpected_workers": 0,
     "nativelink_pool_admin_up": 1,
     "nativelink_hub_command_timeouts_total": 18,
     "nativelink_hub_action_kills_total": 24,
@@ -81,6 +82,47 @@ def preview(rule, inputs, scrape_up=0, expected=1, omit=()):
 
 for rule in rules:
     preview(rule, values)
+    if rule["uid"] == "nl-hub-workers-below-normal":
+        preview(
+            rule,
+            dict(
+                values,
+                nativelink_hub_expected_workers=13,
+                nativelink_hub_connected_workers=13,
+                nativelink_hub_unexpected_workers=0,
+            ),
+            expected=0,
+        )
+        preview(
+            rule,
+            dict(
+                values,
+                nativelink_hub_expected_workers=13,
+                nativelink_hub_connected_workers=13,
+                nativelink_hub_unexpected_workers=1,
+            ),
+            expected=1,
+        )
+        preview(
+            rule,
+            dict(
+                values,
+                nativelink_hub_expected_workers=13,
+                nativelink_hub_connected_workers=13,
+            ),
+            omit=("nativelink_hub_unexpected_workers",),
+            expected=0,
+        )
+        preview(
+            rule,
+            dict(
+                values,
+                nativelink_hub_expected_workers=13,
+                nativelink_hub_connected_workers=12,
+            ),
+            omit=("nativelink_hub_unexpected_workers",),
+            expected=1,
+        )
     if rule["uid"] == "nl-hub-kills-timeouts-burst":
         preview(rule, dict(values, nativelink_hub_command_timeouts_total=0))
         preview(rule, dict(values, nativelink_hub_action_kills_total=0))

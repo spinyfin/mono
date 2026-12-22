@@ -28,8 +28,20 @@
 # under health_env so hub.env renders them deterministically.
 #
 #   NL_HUB_ADMIN_LISTEN         127.0.0.1:<port>, as in hub.json5.
-#   NL_HEALTH_EXPECTED_WORKERS  How many workers the pool has. Fewer connected
-#                               is unhealthy. Unset: only none at all is.
+#   NL_HEALTH_EXPECTED_WORKERS  How many static workers the pool requires. Fewer
+#                               connected is unhealthy. Unset: derived from
+#                               NL_HEALTH_STATIC_WORKERS when set; otherwise
+#                               only none at all is unhealthy.
+#   NL_HEALTH_STATIC_WORKERS    Comma-separated required static worker-host
+#                               identities (rendered from hosts.json when
+#                               elastic workers are configured).
+#   NL_HEALTH_EPHEMERAL_WORKERS Comma-separated approved elastic worker-host
+#                               identities (each must advertise worker-host and
+#                               worker_tier=spot; optional capacity never counts
+#                               toward required static workers).
+#   NL_HEALTH_EPHEMERAL_WORKERS_ENABLED
+#                               Runtime rollback switch (1 default; 0 restores
+#                               prior static-only counting and log rules).
 #   NL_HEALTH_ALERT_CMD         Run with `sh -c` when the hub becomes unhealthy,
 #                               when it recovers, and when the check cannot run.
 #                               It gets the line this script prints in
@@ -108,9 +120,53 @@ max_operation_timeouts="${NL_HEALTH_MAX_OPERATION_TIMEOUTS:-4}"
 max_lost_results="${NL_HEALTH_MAX_LOST_RESULTS:-4}"
 max_queue_age_s="${NL_HEALTH_MAX_QUEUE_AGE_S:-300}"
 expected_workers="${NL_HEALTH_EXPECTED_WORKERS:-}"
+static_workers_csv="${NL_HEALTH_STATIC_WORKERS:-}"
+ephemeral_workers_csv="${NL_HEALTH_EPHEMERAL_WORKERS:-}"
+ephemeral_enabled="${NL_HEALTH_EPHEMERAL_WORKERS_ENABLED:-1}"
+[[ "$ephemeral_enabled" == "0" || "$ephemeral_enabled" == "1" ]] ||
+  die "NL_HEALTH_EPHEMERAL_WORKERS_ENABLED must be 0 or 1: '${ephemeral_enabled}'"
 for value in "$window_s" "$max_forced_evictions" "$max_operation_timeouts" "$max_lost_results" "$max_queue_age_s" "${expected_workers:-0}"; do
   [[ "$value" =~ ^[0-9]+$ ]] || die "a limit is not a whole number: '$value'"
 done
+if [[ "$ephemeral_enabled" == "1" && ( -n "$static_workers_csv" || -n "$ephemeral_workers_csv" ) ]]; then
+  derived_expected="$(
+    python3 -c '
+import re, sys
+
+exp_raw, static_raw, eph_raw = sys.argv[1], sys.argv[2], sys.argv[3]
+pat = re.compile(r"[a-z][a-z0-9-]*")
+
+def parse_csv(raw, label):
+    if not raw:
+        return []
+    items = raw.split(",")
+    seen = set()
+    for item in items:
+        if not pat.fullmatch(item) or item in seen:
+            sys.stderr.write(f"invalid or duplicate {label} entry: {item!r}\n")
+            sys.exit(1)
+        seen.add(item)
+    return items
+
+static_list = parse_csv(static_raw, "NL_HEALTH_STATIC_WORKERS")
+eph_list = parse_csv(eph_raw, "NL_HEALTH_EPHEMERAL_WORKERS")
+overlap = sorted(set(static_list) & set(eph_list))
+if overlap:
+    sys.stderr.write(f"NL_HEALTH_STATIC_WORKERS and NL_HEALTH_EPHEMERAL_WORKERS overlap: {overlap}\n")
+    sys.exit(1)
+if static_list:
+    if exp_raw and int(exp_raw) != len(static_list):
+        sys.stderr.write(
+            f"NL_HEALTH_EXPECTED_WORKERS ({exp_raw}) differs from NL_HEALTH_STATIC_WORKERS count ({len(static_list)})\n"
+        )
+        sys.exit(1)
+    print(len(static_list))
+else:
+    print(exp_raw)
+' "$expected_workers" "$static_workers_csv" "$ephemeral_workers_csv" 2>&1
+  )" || die "$derived_expected"
+  expected_workers="$derived_expected"
+fi
 
 admin="http://${NL_HUB_ADMIN_LISTEN}"
 now_s="$(date +%s)"
@@ -150,6 +206,10 @@ workers="?"
 busy_slots="?"
 total_slots="?"
 free_slots=0
+schedulable_free_slots=0
+spot_workers=0
+spot_busy_slots=0
+spot_total_slots=0
 queued="?"
 oldest_queued_s=0
 oldest_need=1
@@ -166,7 +226,7 @@ if [[ "$answers" == 1 ]]; then
     # next to a 4-CPU wait are "waiting for CPUs", not a stuck scheduler.
     # python3 -c, not a here-document: macOS bash writes those outside TMPDIR.
     if ! python3 -c '
-import json, sys
+import json, re, sys
 
 def as_int(value, default):
     try:
@@ -174,50 +234,218 @@ def as_int(value, default):
     except (TypeError, ValueError):
         return default
 
+HOST_RE = re.compile(r"[a-z][a-z0-9-]*")
+UUID_ID_RE = re.compile(
+    r"^([a-z][a-z0-9-]*)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+NAMED_ID_RE = re.compile(r"^([a-z][a-z0-9-]*)-worker-[A-Za-z0-9_]+$")
+TOKEN_ID_RE = re.compile(r"^([a-z][a-z0-9-]*)-[0-9a-f]+$")
+
+def parse_id_host(wid):
+    if not isinstance(wid, str) or not wid:
+        return None, False
+    for pat in (UUID_ID_RE, NAMED_ID_RE):
+        m = pat.match(wid)
+        if m:
+            return m.group(1), True
+    m = TOKEN_ID_RE.match(wid)
+    if m:
+        return m.group(1), False
+    return None, False
+
 workers = json.load(open(sys.argv[1]))
 demand = json.load(open(sys.argv[2]))
-n = busy = total = free = 0
-caps = []
-for worker in workers:
-    running = as_int(worker.get("running_actions"), 0)
-    max_tasks = as_int(worker.get("max_inflight_tasks"), 0)
-    n += 1
-    busy += running
-    total += max_tasks
-    slot_free = max(0, max_tasks - running)
-    available = as_int((worker.get("available_platform_properties") or {}).get("cpu_count"), slot_free)
-    cap = min(slot_free, max(0, available))
-    if worker.get("is_paused") is False and worker.get("is_draining") is False:
-        free += cap
-        caps.append(cap)
+ephemeral_enabled = sys.argv[3] == "1"
+expected_static = {x for x in sys.argv[4].split(",") if x} if ephemeral_enabled else set()
+approved_ephemeral = {x for x in sys.argv[5].split(",") if x} if ephemeral_enabled else set()
+expected_count = as_int(sys.argv[6], 0) if sys.argv[6] else None
+problems_out = open(sys.argv[7], "w")
 
 queued = len(demand)
 oldest_ms = 0
 oldest_need = 1
-schedulable = 0
+oldest_props = {}
 if demand:
     oldest = min(demand, key=lambda action: as_int(action.get("queued_since_ms"), 0))
     oldest_ms = as_int(oldest.get("queued_since_ms"), 0)
-    oldest_need = max(1, as_int((oldest.get("platform_properties") or {}).get("cpu_count"), 1))
-    schedulable = sum(1 for cap in caps if cap >= oldest_need)
-print(n, busy, total, free, queued, oldest_ms, oldest_need, schedulable)
-' "$scratch/workers" "$scratch/demand" > "$scratch/capacity"
+    oldest_props = oldest.get("platform_properties") or {}
+    oldest_need = max(1, as_int(oldest_props.get("cpu_count"), 1))
+
+if not ephemeral_enabled:
+    n = busy = total = free = 0
+    caps = []
+    for worker in workers:
+        running = as_int(worker.get("running_actions"), 0)
+        max_tasks = as_int(worker.get("max_inflight_tasks"), 0)
+        n += 1
+        busy += running
+        total += max_tasks
+        slot_free = max(0, max_tasks - running)
+        available = as_int((worker.get("available_platform_properties") or {}).get("cpu_count"), slot_free)
+        cap = min(slot_free, max(0, available))
+        if worker.get("is_paused") is False and worker.get("is_draining") is False:
+            free += cap
+            caps.append(cap)
+    schedulable = sum(1 for cap in caps if cap >= oldest_need) if demand else 0
+    if n == 0:
+        problems_out.write("no worker is connected\n")
+    elif expected_count is not None and n < expected_count:
+        problems_out.write(f"{n} of {expected_count} workers are connected\n")
+    print(n, busy, total, free, queued, oldest_ms, oldest_need, schedulable, free, 0, 0, 0)
+    sys.exit(0)
+
+oldest_os = oldest_props.get("OSFamily") if isinstance(oldest_props.get("OSFamily"), str) else ""
+oldest_local_only = (
+    oldest_props.get("local_only") if isinstance(oldest_props.get("local_only"), str) else ""
+)
+oldest_pin = (
+    oldest_props.get("worker-host") if isinstance(oldest_props.get("worker-host"), str) else ""
+)
+
+def can_schedule_oldest(props, host, is_spot):
+    if not demand:
+        return False
+    w_os = props.get("OSFamily") if isinstance(props.get("OSFamily"), str) else ""
+    if oldest_os and w_os and oldest_os != w_os:
+        return False
+    if oldest_local_only:
+        if is_spot:
+            return False
+        if "local_only" in props and props.get("local_only") != oldest_local_only:
+            return False
+    if oldest_pin and host and oldest_pin != host:
+        return False
+    return True
+
+known_hosts = expected_static | approved_ephemeral
+n = busy = total = free = schedulable = schedulable_free = 0
+spot_n = spot_busy = spot_total = 0
+seen_static = set()
+seen_ephemeral = set()
+worker_problems = []
+
+for worker in workers:
+    running = as_int(worker.get("running_actions"), 0)
+    max_tasks = as_int(worker.get("max_inflight_tasks"), 0)
+    slot_free = max(0, max_tasks - running)
+    available = as_int((worker.get("available_platform_properties") or {}).get("cpu_count"), slot_free)
+    cap = min(slot_free, max(0, available))
+    active = worker.get("is_paused") is False and worker.get("is_draining") is False
+
+    props = worker.get("platform_properties") or {}
+    wid = worker.get("id") if isinstance(worker.get("id"), str) else ""
+    id_host, id_structured = parse_id_host(wid)
+    has_prop_host = "worker-host" in props
+    raw_prop_host = props.get("worker-host")
+    if has_prop_host:
+        if not isinstance(raw_prop_host, str) or not HOST_RE.fullmatch(raw_prop_host):
+            worker_problems.append(
+                f"worker {wid or '\''unknown'\''} has invalid worker-host {raw_prop_host!r}"
+            )
+            continue
+        prop_host = raw_prop_host
+        host = prop_host
+    else:
+        prop_host = ""
+        host = id_host or ""
+
+    if (
+        prop_host
+        and id_host
+        and (id_structured or id_host in known_hosts)
+        and id_host != prop_host
+    ):
+        worker_problems.append(f"worker {prop_host} has mismatched worker id {wid}")
+        continue
+
+    has_tier = "worker_tier" in props
+    raw_tier = props.get("worker_tier")
+
+    if host and host in approved_ephemeral:
+        if prop_host != host or id_host != host:
+            worker_problems.append(
+                f"ephemeral worker {host} must declare matching worker-host and worker id ({wid or '\''missing'\''})"
+            )
+            continue
+        if raw_tier != "spot":
+            worker_problems.append(
+                f"ephemeral worker {host} reported worker_tier={raw_tier!r} (expected '\''spot'\'')"
+            )
+            continue
+        if host in seen_ephemeral:
+            worker_problems.append(f"duplicate ephemeral worker registration for {host}")
+            continue
+        seen_ephemeral.add(host)
+        spot_n += 1
+        spot_busy += running
+        spot_total += max_tasks
+        if active and can_schedule_oldest(props, host, is_spot=True):
+            schedulable_free += cap
+            if cap >= oldest_need:
+                schedulable += 1
+        continue
+
+    if has_tier and raw_tier != "local":
+        label = host or wid or "unknown"
+        if raw_tier == "spot":
+            if host in expected_static:
+                worker_problems.append(f"static worker {host} reported worker_tier='\''spot'\''")
+            else:
+                worker_problems.append(f"unapproved spot worker connected: {label}")
+        else:
+            worker_problems.append(f"worker {label} reported invalid worker_tier={raw_tier!r}")
+        continue
+
+    if expected_static and (not host or host not in expected_static):
+        worker_problems.append(f"unexpected worker connected: {host or wid or '\''unknown'\''}")
+        continue
+
+    if host and host in seen_static:
+        worker_problems.append(f"duplicate worker registration for {host}")
+        continue
+    if host:
+        seen_static.add(host)
+
+    n += 1
+    busy += running
+    total += max_tasks
+    if active:
+        free += cap
+        if can_schedule_oldest(props, host, is_spot=False):
+            schedulable_free += cap
+            if cap >= oldest_need:
+                schedulable += 1
+
+if n == 0:
+    if spot_n > 0:
+        problems_out.write("no static worker is connected\n")
+    else:
+        problems_out.write("no worker is connected\n")
+elif expected_static and seen_static != expected_static:
+    missing = ", ".join(sorted(expected_static - seen_static))
+    problems_out.write(f"{n} of {len(expected_static)} workers are connected (missing: {missing})\n")
+elif expected_count is not None and n < expected_count:
+    problems_out.write(f"{n} of {expected_count} workers are connected\n")
+
+for item in worker_problems:
+    problems_out.write(item + "\n")
+
+print(n, busy, total, free, queued, oldest_ms, oldest_need, schedulable, schedulable_free, spot_n, spot_busy, spot_total)
+' "$scratch/workers" "$scratch/demand" "$ephemeral_enabled" "$static_workers_csv" "$ephemeral_workers_csv" "$expected_workers" "$scratch/worker-problems" > "$scratch/capacity"
     then
       die "could not parse the hub's worker and queue listings"
     fi
-    read -r workers busy_slots total_slots free_slots queued oldest_queued_ms oldest_need schedulable < "$scratch/capacity"
+    read -r workers busy_slots total_slots free_slots queued oldest_queued_ms oldest_need schedulable schedulable_free_slots spot_workers spot_busy_slots spot_total_slots < "$scratch/capacity"
+    while IFS= read -r wprob; do
+      [[ -n "$wprob" ]] && problems+=("$wprob")
+    done < "$scratch/worker-problems"
     if ((queued > 0)); then
       oldest_queued_s=$((now_s - oldest_queued_ms / 1000))
       ((oldest_queued_s >= 0)) || oldest_queued_s=0
     fi
 
-    if ((workers == 0)); then
-      problems+=("no worker is connected")
-    elif [[ -n "$expected_workers" ]] && ((workers < expected_workers)); then
-      problems+=("${workers} of ${expected_workers} workers are connected")
-    fi
     if ((queued > 0 && schedulable > 0 && oldest_queued_s > max_queue_age_s)); then
-      problems+=("${queued} actions are queued, the oldest for ${oldest_queued_s}s, while ${free_slots} slots are free (limit ${max_queue_age_s}s)")
+      problems+=("${queued} actions are queued, the oldest for ${oldest_queued_s}s, while ${schedulable_free_slots} slots are free (limit ${max_queue_age_s}s)")
     fi
   fi
 fi
@@ -243,8 +471,30 @@ since="$(date -u -d "@${since_s}" '+%Y-%m-%dT%H:%M:%S' 2> /dev/null || date -u -
 # Read through a process substitution, as the listings above are: a here-string
 # needs a temporary file outside TMPDIR on the bash macOS ships, which the
 # sandbox the tests run in does not allow.
-read -r raw_lines log_events log_lines forced_evictions operation_timeouts lost_results < <(
-  read_log 2> "$scratch/log-error" | awk -v since="$since" '
+read -r raw_lines log_events log_lines forced_evictions spot_evictions operation_timeouts lost_results < <(
+  read_log 2> "$scratch/log-error" | awk -v since="$since" -v eph_enabled="$ephemeral_enabled" -v eph_csv="$ephemeral_workers_csv" '
+    BEGIN {
+      if (eph_enabled == "1" && eph_csv != "") {
+        n_eph = split(eph_csv, eph_items, ",")
+        for (i = 1; i <= n_eph; i++) {
+          if (eph_items[i] != "") approved_eph[eph_items[i]] = 1
+        }
+      }
+    }
+    function worker_id_host(line,    wid, segs, n_seg, tail) {
+      if (!match(line, /"worker_id":"[a-z][a-z0-9-]*-[^"]+"/)) return ""
+      wid = substr(line, RSTART + 13, RLENGTH - 14)
+      if (match(wid, /-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+$/) && RLENGTH == 37) {
+        tail = substr(wid, RSTART + 1)
+        n_seg = split(tail, segs, "-")
+        if (n_seg == 5 && length(segs[1]) == 8 && length(segs[2]) == 4 && length(segs[3]) == 4 && length(segs[4]) == 4 && length(segs[5]) == 12) {
+          return substr(wid, 1, RSTART - 1)
+        }
+      }
+      if (match(wid, /-worker-[A-Za-z0-9_]+$/)) return substr(wid, 1, RSTART - 1)
+      if (match(wid, /-[0-9a-f]+$/)) return substr(wid, 1, RSTART - 1)
+      return ""
+    }
     # {"timestamp":"2026-11-18T22:27:36.123456Z","level":"WARN","fields":{"message":"..."
     # journalctl without --quiet prints "-- No entries --" for an empty
     # window; skip that banner so an idle hub is not reported as "no JSON".
@@ -257,12 +507,16 @@ read -r raw_lines log_events log_lines forced_evictions operation_timeouts lost_
       seen++
     }
     # These three message strings are pinned to worker-slots-exporter.py by config_test.sh.
-    /"message":"Worker timed out, removing from pool"/ { evicted++ }
+    /"message":"Worker timed out, removing from pool"/ {
+      wh = (eph_enabled == "1") ? worker_id_host($0) : ""
+      if (wh != "" && (wh in approved_eph)) spot_evicted++
+      else evicted++
+    }
     /"message":"Worker did not acknowledge a kill in time, removing from pool"/ { evicted++ }
     /"message":"Timing out operation"/ { timed_out++ }
     /"message":"Executing operation is not running on its worker; its result was lost, requeuing"/ { lost++ }
     /"message":"Worker no longer reports an operation it acknowledged and sent no result for; requeuing"/ { lost++ }
-    END { printf "%d %d %d %d %d %d\n", lines, events, seen, evicted, timed_out, lost }'
+    END { printf "%d %d %d %d %d %d %d\n", lines, events, seen, evicted, spot_evicted, timed_out, lost }'
 )
 if [[ -s "$scratch/log-error" ]]; then
   die "could not read the hub's log: $(head -1 "$scratch/log-error")"
@@ -286,7 +540,11 @@ fi
 # Report.
 # ---------------------------------------------------------------------------
 
-facts="${workers}${expected_workers:+/${expected_workers}} workers, ${busy_slots} of ${total_slots} slots busy, ${queued} queued"
+facts="${workers}${expected_workers:+/${expected_workers}} workers, ${busy_slots} of ${total_slots} slots busy"
+if ((spot_workers > 0)); then
+  facts+=" (+${spot_workers} spot: ${spot_busy_slots} of ${spot_total_slots} slots busy)"
+fi
+facts+=", ${queued} queued"
 if [[ "$queued" != "?" ]] && ((queued > 0)); then
   facts+=" (oldest ${oldest_queued_s}s"
   if ((schedulable == 0 && oldest_need > 1 && free_slots > 0)); then
@@ -294,7 +552,11 @@ if [[ "$queued" != "?" ]] && ((queued > 0)); then
   fi
   facts+=")"
 fi
-facts+="; last ${window_s}s: ${forced_evictions} forced evictions, ${operation_timeouts} operation timeouts, ${lost_results} lost results, ${log_lines} log lines"
+facts+="; last ${window_s}s: ${forced_evictions} forced evictions"
+if ((spot_evictions > 0)); then
+  facts+=" (${spot_evictions} spot silence evictions)"
+fi
+facts+=", ${operation_timeouts} operation timeouts, ${lost_results} lost results, ${log_lines} log lines"
 
 if ((${#problems[@]} == 0)); then
   state=healthy

@@ -34,9 +34,129 @@ HUB_HOME = os.environ.get("NL_HUB_HOME") or os.path.dirname(os.path.abspath(__fi
 STATUS_PROBE_INTERVAL_S = max(1, int(os.environ.get("NL_STATUS_PROBE_INTERVAL_S", "15") or 15))
 STATUS_PROBE_TIMEOUT_S = max(1, int(os.environ.get("NL_STATUS_PROBE_TIMEOUT_S", "10") or 10))
 
+_HOST_NAME_RE = re.compile(r"[a-z][a-z0-9-]*")
+_WORKER_UUID_ID = re.compile(
+    r"^([a-z][a-z0-9-]*)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+_WORKER_NAMED_ID = re.compile(r"^([a-z][a-z0-9-]*)-worker-[A-Za-z0-9_]+$")
+_WORKER_TOKEN_ID = re.compile(r"^([a-z][a-z0-9-]*)-[0-9a-f]+$")
+_WORKER_FALLBACK_ID = re.compile(r"^([a-z][a-z0-9-]*)-[^-]+$")
+_JOURNAL_WORKER_ID_RE = re.compile(r'"worker_id"\s*:\s*"([^"]+)"')
+
+
+def parse_worker_id_host(worker_id):
+    if not isinstance(worker_id, str) or not worker_id:
+        return None, False
+    for pat in (_WORKER_UUID_ID, _WORKER_NAMED_ID):
+        m = pat.match(worker_id)
+        if m:
+            return m.group(1), True
+    m = _WORKER_TOKEN_ID.match(worker_id)
+    if m:
+        return m.group(1), False
+    return None, False
+
+
+def _parse_csv_hosts(raw):
+    raw = (raw or "").strip()
+    if not raw:
+        return frozenset(), True
+    seen = set()
+    for token in raw.split(","):
+        if not _HOST_NAME_RE.fullmatch(token) or token in seen:
+            return frozenset(), False
+        seen.add(token)
+    return frozenset(seen), True
+
+
+def ephemeral_workers_state():
+    """Return (enabled, config_ok) for NL_HEALTH_EPHEMERAL_WORKERS_ENABLED."""
+    raw = os.environ.get("NL_HEALTH_EPHEMERAL_WORKERS_ENABLED", "1").strip()
+    if raw == "0":
+        return False, True
+    if raw in ("", "1"):
+        return True, True
+    return True, False
+
+
+def fleet_worker_config():
+    """Load configured static and approved ephemeral worker identities without hardcoding counts."""
+    enabled, switch_ok = ephemeral_workers_state()
+    if not enabled:
+        return frozenset(), frozenset(), True
+    if not switch_ok:
+        return frozenset(), frozenset(), False
+
+    static_set, static_ok = _parse_csv_hosts(os.environ.get("NL_HEALTH_STATIC_WORKERS", ""))
+    ephemeral_set, eph_ok = _parse_csv_hosts(os.environ.get("NL_HEALTH_EPHEMERAL_WORKERS", ""))
+    if not static_ok or not eph_ok:
+        return frozenset(), frozenset(), False
+
+    hosts_json_path = os.environ.get("NL_FLEET_HOSTS_JSON", "").strip()
+    if hosts_json_path:
+        try:
+            with open(hosts_json_path, encoding="utf-8") as stream:
+                fleet = json.load(stream)
+            file_static = set()
+            for host in fleet["hosts"]:
+                name = host["name"]
+                if not isinstance(name, str) or not _HOST_NAME_RE.fullmatch(name) or name in file_static:
+                    return frozenset(), frozenset(), False
+                file_static.add(name)
+            file_ephemeral = set()
+            for host in fleet.get("ephemeral_hosts", []):
+                name = host.get("name")
+                if (
+                    not isinstance(name, str)
+                    or not _HOST_NAME_RE.fullmatch(name)
+                    or name in file_static
+                    or name in file_ephemeral
+                    or host.get("tier") != "spot"
+                ):
+                    return frozenset(), frozenset(), False
+                file_ephemeral.add(name)
+            if static_set and static_set != file_static:
+                return frozenset(), frozenset(), False
+            if ephemeral_set and ephemeral_set != file_ephemeral:
+                return frozenset(), frozenset(), False
+            static_set = frozenset(file_static)
+            ephemeral_set = frozenset(file_ephemeral)
+        except (OSError, ValueError, KeyError, TypeError):
+            return frozenset(), frozenset(), False
+
+    if static_set & ephemeral_set:
+        return frozenset(), frozenset(), False
+    raw_exp = os.environ.get("NL_HEALTH_EXPECTED_WORKERS", "").strip()
+    if raw_exp and static_set:
+        if not raw_exp.isdigit() or int(raw_exp) != len(static_set):
+            return static_set, frozenset(), False
+    return static_set, ephemeral_set, True
+
+
 def expected_workers():
     raw = os.environ.get("NL_HEALTH_EXPECTED_WORKERS", "").strip()
-    return int(raw) if raw.isdigit() and int(raw) > 0 else None
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    enabled, _ = ephemeral_workers_state()
+    if enabled:
+        static_set, _, ok = fleet_worker_config()
+        if ok and static_set:
+            return len(static_set)
+    return None
+
+
+def _extract_host_label(props, wid):
+    if "worker-host" in props:
+        raw_host = props.get("worker-host")
+        if isinstance(raw_host, str) and _HOST_NAME_RE.fullmatch(raw_host):
+            return raw_host, raw_host, True
+        return "unknown", None, False
+    id_host, _ = parse_worker_id_host(wid)
+    if id_host:
+        return id_host, None, True
+    m = _WORKER_FALLBACK_ID.match(wid)
+    return (m.group(1) if m else "unknown"), None, True
+
 
 def render_workers(workers):
     out = [
@@ -44,34 +164,117 @@ def render_workers(workers):
         "# TYPE nativelink_pool_admin_up gauge",
         "nativelink_pool_admin_up 1",
     ]
+    enabled, _ = ephemeral_workers_state()
+    static_set, ephemeral_set, config_ok = fleet_worker_config()
+    known_hosts = static_set | ephemeral_set
+
     rows = {"slots": [], "running": [], "paused": [], "draining": []}
     by_os = {}
+    by_tier = {"local": 0, "spot": 0}
+    tier_slots = {}
+    tier_running = {}
+    static_connected = 0
+    ephemeral_connected = 0
+    unexpected_workers = 0 if config_ok else 1
+    seen_static = set()
+    seen_ephemeral = set()
+
     for w in workers:
-        m = re.match(r"^([a-z]+)-", w.get("id", ""))
-        host = m.group(1) if m else "unknown"
+        props = w.get("platform_properties") or {}
+        wid = w.get("id") if isinstance(w.get("id"), str) else ""
+        host, prop_host, prop_host_ok = _extract_host_label(props, wid)
         # The operating system the worker declares (OSFamily). The one hub
         # serves macOS and Linux workers and routes on it, so the two are
         # separate pools as far as capacity goes.
-        osf = (w.get("platform_properties") or {}).get("OSFamily") or "unknown"
+        osf = props.get("OSFamily") or "unknown"
         osf = osf if re.fullmatch(r"[a-z0-9_-]+", osf) else "unknown"
         by_os[osf] = by_os.get(osf, 0) + 1
+        slots_val = w.get("max_inflight_tasks", 0)
+        running_val = w.get("running_actions", 0)
         key = (host, osf)
-        rows["slots"].append((key, w.get("max_inflight_tasks", 0)))
-        rows["running"].append((key, w.get("running_actions", 0)))
+        rows["slots"].append((key, slots_val))
+        rows["running"].append((key, running_val))
         rows["paused"].append((key, 1 if w.get("is_paused") else 0))
         rows["draining"].append((key, 1 if w.get("is_draining") else 0))
+
+        if not enabled:
+            static_connected += 1
+            continue
+
+        id_host, id_structured = parse_worker_id_host(wid)
+        id_mismatch = bool(
+            prop_host
+            and id_host
+            and (id_structured or id_host in known_hosts)
+            and id_host != prop_host
+        )
+        has_tier = "worker_tier" in props
+        raw_tier = props.get("worker_tier")
+
+        if not config_ok or not prop_host_ok or id_mismatch:
+            unexpected_workers += 1
+            continue
+
+        if host in ephemeral_set:
+            if (
+                prop_host != host
+                or id_host != host
+                or raw_tier != "spot"
+                or host in seen_ephemeral
+            ):
+                unexpected_workers += 1
+                continue
+            seen_ephemeral.add(host)
+            ephemeral_connected += 1
+            by_tier["spot"] += 1
+            tier_slots[(osf, "spot")] = tier_slots.get((osf, "spot"), 0) + slots_val
+            tier_running[(osf, "spot")] = tier_running.get((osf, "spot"), 0) + running_val
+            continue
+
+        if has_tier and raw_tier != "local":
+            unexpected_workers += 1
+            continue
+        if static_set and (host == "unknown" or host not in static_set):
+            unexpected_workers += 1
+            continue
+        if host != "unknown" and host in seen_static:
+            unexpected_workers += 1
+            continue
+        if host != "unknown":
+            seen_static.add(host)
+        static_connected += 1
+        by_tier["local"] += 1
+        tier_slots[(osf, "local")] = tier_slots.get((osf, "local"), 0) + slots_val
+        tier_running[(osf, "local")] = tier_running.get((osf, "local"), 0) + running_val
+
     out += [
-        "# HELP nativelink_hub_connected_workers Total workers connected to the hub scheduler.",
+        "# HELP nativelink_hub_connected_workers Required static workers connected to the hub scheduler.",
         "# TYPE nativelink_hub_connected_workers gauge",
-        f"nativelink_hub_connected_workers {len(workers)}",
+        f"nativelink_hub_connected_workers {static_connected}",
+        "# HELP nativelink_hub_total_connected_workers Total workers connected to the hub scheduler across all tiers.",
+        "# TYPE nativelink_hub_total_connected_workers gauge",
+        f"nativelink_hub_total_connected_workers {len(workers)}",
+        "# HELP nativelink_hub_ephemeral_connected_workers Approved ephemeral Spot workers connected to the hub scheduler.",
+        "# TYPE nativelink_hub_ephemeral_connected_workers gauge",
+        f"nativelink_hub_ephemeral_connected_workers {ephemeral_connected}",
+        "# HELP nativelink_hub_unexpected_workers Unknown, tier-mismatched, or duplicate workers connected to the hub scheduler.",
+        "# TYPE nativelink_hub_unexpected_workers gauge",
+        f"nativelink_hub_unexpected_workers {unexpected_workers}",
         "# HELP nativelink_hub_connected_workers_by_os Workers connected to the hub scheduler, by OSFamily.",
         "# TYPE nativelink_hub_connected_workers_by_os gauge",
     ]
     out += [f'nativelink_hub_connected_workers_by_os{{os="{o}"}} {v}' for o, v in sorted(by_os.items())]
+    if enabled:
+        out += [
+            "# HELP nativelink_hub_connected_workers_by_tier Validated workers connected to the hub scheduler, by worker_tier.",
+            "# TYPE nativelink_hub_connected_workers_by_tier gauge",
+            f'nativelink_hub_connected_workers_by_tier{{tier="local"}} {by_tier["local"]}',
+            f'nativelink_hub_connected_workers_by_tier{{tier="spot"}} {by_tier["spot"]}',
+        ]
     exp = expected_workers()
     if exp is not None:
         out += [
-            "# HELP nativelink_hub_expected_workers Expected total workers (NL_HEALTH_EXPECTED_WORKERS from hub.env).",
+            "# HELP nativelink_hub_expected_workers Expected required static workers (NL_HEALTH_EXPECTED_WORKERS from hub.env).",
             "# TYPE nativelink_hub_expected_workers gauge",
             f"nativelink_hub_expected_workers {exp}",
         ]
@@ -86,6 +289,26 @@ def render_workers(workers):
         for key, v in rows[name]:
             totals[key] = totals.get(key, 0) + v
         out += [f'{metric}{{host="{h}",os="{o}"}} {v}' for (h, o), v in sorted(totals.items())]
+    if enabled and (tier_slots or ephemeral_set):
+        if ephemeral_set and ("linux", "spot") not in tier_slots:
+            tier_slots[("linux", "spot")] = 0
+            tier_running[("linux", "spot")] = 0
+        out += [
+            "# HELP nativelink_pool_worker_slots_by_tier Validated slots offered, by OSFamily and worker_tier.",
+            "# TYPE nativelink_pool_worker_slots_by_tier gauge",
+        ]
+        out += [
+            f'nativelink_pool_worker_slots_by_tier{{os="{o}",tier="{t}"}} {v}'
+            for (o, t), v in sorted(tier_slots.items())
+        ]
+        out += [
+            "# HELP nativelink_pool_worker_running_actions_by_tier Validated running actions, by OSFamily and worker_tier.",
+            "# TYPE nativelink_pool_worker_running_actions_by_tier gauge",
+        ]
+        out += [
+            f'nativelink_pool_worker_running_actions_by_tier{{os="{o}",tier="{t}"}} {v}'
+            for (o, t), v in sorted(tier_running.items())
+        ]
     return "\n".join(out) + "\n"
 
 def render():
@@ -243,8 +466,13 @@ JOURNAL_METRICS = (
     ),
     (
         "nativelink_hub_worker_silence_evictions_total",
-        "Workers evicted by the hub for timing out (silence).",
+        "Static or unapproved workers evicted by the hub for timing out (silence).",
         re.compile(r'"message":"Worker timed out, removing from pool"'),
+    ),
+    (
+        "nativelink_hub_ephemeral_worker_silence_evictions_total",
+        "Approved ephemeral Spot workers evicted by the hub for timing out (silence).",
+        None,
     ),
     (
         "nativelink_hub_scheduler_action_timeouts_total",
@@ -288,9 +516,41 @@ _journal_lock = threading.Lock()
 _journal_counts = {name: 0 for name, _, _ in JOURNAL_METRICS}
 _journal_watch_up = 0
 
+def _is_approved_ephemeral_eviction(line):
+    enabled, switch_ok = ephemeral_workers_state()
+    if not enabled or not switch_ok:
+        return False
+    _, ephemeral_set, config_ok = fleet_worker_config()
+    if not config_ok or not ephemeral_set:
+        return False
+    wid = None
+    try:
+        parsed = json.loads(line)
+        if isinstance(parsed, dict):
+            fields = parsed.get("fields")
+            if isinstance(fields, dict) and isinstance(fields.get("worker_id"), str):
+                wid = fields["worker_id"]
+    except (ValueError, TypeError):
+        pass
+    if wid is None:
+        m = _JOURNAL_WORKER_ID_RE.search(line)
+        if m:
+            wid = m.group(1)
+    id_host, _ = parse_worker_id_host(wid)
+    return bool(id_host and id_host in ephemeral_set)
+
+
 def classify_journal_line(line):
     """Return the list of journal counter metric names matched by one log line."""
-    return [name for name, _, pat in JOURNAL_METRICS if pat.search(line)]
+    matched = []
+    for name, _, pat in JOURNAL_METRICS:
+        if pat is None or not pat.search(line):
+            continue
+        if name == "nativelink_hub_worker_silence_evictions_total" and _is_approved_ephemeral_eviction(line):
+            matched.append("nativelink_hub_ephemeral_worker_silence_evictions_total")
+        else:
+            matched.append(name)
+    return matched
 
 def normalize_journal_message(value):
     """Turn a journalctl JSON MESSAGE into text for classify_journal_line.

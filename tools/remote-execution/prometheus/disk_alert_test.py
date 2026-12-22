@@ -17,13 +17,23 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
-def rule(uid):
-    text = (GRAFANA / "alerting/nativelink-volumes.yaml").read_text()
+def rule(uid, filename="nativelink-volumes.yaml"):
+    text = (GRAFANA / "alerting" / filename).read_text()
     block = text.split(f"      - uid: {uid}\n", 1)[1].split("      - uid:", 1)[0]
-    # These provisioned rules use a single folded PromQL line. Read the
-    # committed expression rather than a parallel test-only copy of it.
-    expr = re.search(r"              expr: >-\n                ([^\n]+)\n", block)[1]
-    return dict(uid=uid, data=[dict(model=dict(expr=expr))])
+    # Read the committed folded PromQL block rather than a parallel copy of it.
+    match = re.search(
+        r"              expr: >-\n((?:                [^\n]+\n)+)",
+        block,
+    )
+    assert match is not None, f"missing folded expr in {uid}"
+    expr = " ".join(line.strip() for line in match[1].splitlines())
+    threshold = re.search(r"evaluator:\n\s+params:\n\s+- ([0-9.]+)\n\s+type: (\w+)", block)
+    return dict(
+        uid=uid,
+        threshold=float(threshold[1]) if threshold else None,
+        threshold_type=threshold[2] if threshold else None,
+        data=[dict(model=dict(expr=expr))],
+    )
 
 
 def labels(**values):
@@ -251,6 +261,174 @@ class DiskAlertTests(unittest.TestCase):
                    for host, value in (("healthy", 0), ("missing", 1))]
         self.run_promtool([query_test(
             rule("nl-mac-disk-monitor-missing")["data"][0]["model"]["expr"], samples, series)])
+
+    def test_hub_workers_alert_and_overview_ratio_isolate_spot_churn_via_promtool(self):
+        remote_exec = Path(__file__).resolve().parents[1]
+        exporter_path = remote_exec / "nativelink/worker-slots-exporter.py"
+        exp_spec = importlib.util.spec_from_file_location("worker_slots_exporter", exporter_path)
+        exporter = importlib.util.module_from_spec(exp_spec)
+        exp_spec.loader.exec_module(exporter)
+
+        fleet = json.loads((remote_exec / "nativelink/release/hosts.json").read_text())["hosts"]
+        static_names = sorted(h["name"] for h in fleet)
+        static_count = len(fleet)
+
+        hub_rule = rule("nl-hub-workers-below-normal", filename="nativelink-hub.yaml")
+        self.assertEqual(hub_rule["threshold"], 0.5)
+        self.assertEqual(hub_rule["threshold_type"], "gt")
+        alert_expr = hub_rule["data"][0]["model"]["expr"]
+        ratio_expr = self.workload_expression("nativelink-overview.json", 142, "A")
+
+        def static_row(h, idx, tier=None):
+            osf = "macos" if h["platform"].startswith("darwin") else "linux"
+            props = {"OSFamily": osf, "cpu_count": str(h["slots"]), "worker-host": h["name"]}
+            if tier is not None:
+                props["worker_tier"] = tier
+            return {
+                "id": f"{h['name']}-{idx:08x}-5c8d-6b6c-929e-f6eb2520d280",
+                "platform_properties": props,
+                "max_inflight_tasks": h["slots"],
+                "running_actions": 0,
+                "is_paused": False,
+                "is_draining": False,
+            }
+
+        def spot_row(name, idx, tier="spot"):
+            props = {"OSFamily": "linux", "cpu_count": "16", "worker-host": name}
+            if tier is not None:
+                props["worker_tier"] = tier
+            return {
+                "id": f"{name}-{idx:08x}-5c8d-6b6c-929e-f6eb2520d280",
+                "platform_properties": props,
+                "max_inflight_tasks": 16,
+                "running_actions": 4,
+                "is_paused": False,
+                "is_draining": False,
+            }
+
+        def parse_scrape_to_series(rendered, start_time_val="0", drop_unexpected=False):
+            series = [dict(series="nativelink_hub_start_time_seconds", values=start_time_val)]
+            for raw in rendered.splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                metric_part, value_part = line.rsplit(" ", 1)
+                if drop_unexpected and metric_part.startswith("nativelink_hub_unexpected_workers"):
+                    continue
+                series.append(dict(series=metric_part, values=value_part))
+            return series
+
+        full_static = [
+            static_row(h, i + 1, tier=("local" if i % 2 == 0 else None))
+            for i, h in enumerate(fleet)
+        ]
+        missing_one_static = [
+            w for w in full_static if w["platform_properties"]["worker-host"] != "empiricist"
+        ]
+        spot1 = spot_row("az-spot-1", 101)
+        spot2 = spot_row("az-spot-2", 102)
+
+        saved_env = dict(os.environ)
+        try:
+            os.environ["NL_HEALTH_EXPECTED_WORKERS"] = str(static_count)
+            os.environ["NL_HEALTH_STATIC_WORKERS"] = ",".join(static_names)
+            os.environ["NL_HEALTH_EPHEMERAL_WORKERS"] = "az-spot-1,az-spot-2"
+            os.environ.pop("NL_HEALTH_EPHEMERAL_WORKERS_ENABLED", None)
+
+            scenarios = [
+                # (name, workers, start_time, drop_unexpected, want_alert_val, want_ratio)
+                ("static_fleet_alone", full_static, "0", False, 0, 1.0),
+                ("static_plus_two_spot", full_static + [spot1, spot2], "0", False, 0, 1.0),
+                ("scale_in_to_one_spot", full_static + [spot1], "0", False, 0, 1.0),
+                ("scale_in_to_zero_spot", full_static, "0", False, 0, 1.0),
+                (
+                    "missing_static_masked_by_one_spot",
+                    missing_one_static + [spot1],
+                    "0",
+                    False,
+                    1,
+                    (static_count - 1) / static_count,
+                ),
+                (
+                    "missing_static_masked_by_two_spot",
+                    missing_one_static + [spot1, spot2],
+                    "0",
+                    False,
+                    1,
+                    (static_count - 1) / static_count,
+                ),
+                (
+                    "unapproved_spot_prefix",
+                    full_static + [spot_row("az-spot-3", 201, tier="spot")],
+                    "0",
+                    False,
+                    1,
+                    1.0,
+                ),
+                (
+                    "approved_spot_missing_tier",
+                    full_static + [spot_row("az-spot-1", 202, tier=None)],
+                    "0",
+                    False,
+                    1,
+                    1.0,
+                ),
+                (
+                    "pre_upgrade_exporter_without_unexpected_metric_ok",
+                    full_static,
+                    "0",
+                    True,
+                    0,
+                    1.0,
+                ),
+                (
+                    "pre_upgrade_exporter_without_unexpected_metric_missing_one",
+                    missing_one_static,
+                    "0",
+                    True,
+                    1,
+                    (static_count - 1) / static_count,
+                ),
+                (
+                    "suppressed_during_hub_startup_grace",
+                    missing_one_static,
+                    "500",
+                    False,
+                    None,
+                    (static_count - 1) / static_count,
+                ),
+            ]
+            prom_tests = []
+            for _name, rows, start_val, drop_unexp, want_alert, want_ratio in scenarios:
+                rendered = exporter.render_workers(rows)
+                series = parse_scrape_to_series(
+                    rendered, start_time_val=start_val, drop_unexpected=drop_unexp
+                )
+                # Evaluate at 10m (time() == 600s > 180s when start_time == 0;
+                # time() - 500 == 100s <= 180s during startup grace).
+                for s in series:
+                    s["values"] = f"{s['values']}x21"
+                alert_samples = (
+                    [] if want_alert is None else [dict(labels="{}", value=want_alert)]
+                )
+                prom_tests.append(
+                    dict(
+                        interval="30s",
+                        input_series=series,
+                        promql_expr_test=[
+                            dict(expr=alert_expr, eval_time="10m", exp_samples=alert_samples),
+                            dict(
+                                expr=f"round({ratio_expr}, 0.0001)",
+                                eval_time="10m",
+                                exp_samples=[dict(labels="{}", value=round(want_ratio, 4))],
+                            ),
+                        ],
+                    )
+                )
+            self.run_promtool(prom_tests)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
 
     def run_promtool(self, tests):
         with tempfile.TemporaryDirectory() as temp:

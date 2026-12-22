@@ -12,9 +12,12 @@
 #   - Hub /status probe failure: guard with uptime > 120s and `for: 1m` so a
 #     normal hub restart (10-20s) never pages.
 #   - Connected workers below normal: p50/p95/p99 = 10 (NL_HEALTH_EXPECTED_WORKERS
-#     = 13). Worker reconnect backoff caps at 30s; uptime > 180s and `for: 5m`
-#     keep normal hub restarts and worker reconnects silent while catching a
-#     dropped/evicted worker.
+#     = 13 required static workers; approved elastic workers with worker_tier=spot
+#     are tracked in nativelink_hub_ephemeral_connected_workers and never count
+#     toward static fleet health, while nativelink_hub_unexpected_workers flags
+#     unknown, tier-mismatched, or duplicate registrations). Worker reconnect
+#     backoff caps at 30s; uptime > 180s and `for: 5m` keep normal hub restarts
+#     and worker reconnects silent while catching a dropped/evicted static worker.
 #   - Hub restart loop: a planned restart is one change of
 #     nativelink_hub_start_time_seconds, after which uptime grows past the
 #     120s/180s gates. nativelink-macos-hub.service has Restart=always
@@ -193,7 +196,10 @@ groups:
             datasourceUid: PBFA97CFB590B2093
             model:
               expr: >-
-                (nativelink_hub_expected_workers - nativelink_hub_connected_workers)
+                (
+                  clamp_min(nativelink_hub_expected_workers - nativelink_hub_connected_workers, 0)
+                  + (nativelink_hub_unexpected_workers or vector(0))
+                )
                 and on() (nativelink_hub_expected_workers > 0)
                 and on() (nativelink_pool_admin_up == 1)
                 and on() ((time() - nativelink_hub_start_time_seconds) > 180)
@@ -235,12 +241,16 @@ groups:
         execErrState: Alerting
         for: 5m
         annotations:
-          summary: Fewer NativeLink workers connected than expected for >5m
+          summary: Fewer NativeLink static workers connected than expected, or unexpected worker registered, for >5m
           description: >-
-            Connected worker count has been below NL_HEALTH_EXPECTED_WORKERS
-            (13) for 5m while the hub has been up >3m (normal hub restarts and
-            worker reconnects settle within ~30s). Check which worker dropped
-            in NativeLink Workers or via the hub admin API.
+            Required static connected worker count
+            (nativelink_hub_connected_workers, excluding approved elastic Spot
+            workers) has been below NL_HEALTH_EXPECTED_WORKERS (13) or
+            nativelink_hub_unexpected_workers reported an unknown,
+            tier-mismatched, or duplicate registration for 5m while the hub has
+            been up >3m (normal hub restarts and worker reconnects settle
+            within ~30s). Check which worker dropped or misregistered in
+            NativeLink Workers or via the hub admin API.
         labels:
           severity: warning
           service: nativelink-hub
