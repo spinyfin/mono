@@ -97,6 +97,7 @@ enum ComponentCaptureRegistry {
         EngineMergeComponentScene.scene,
         ReviewGuideHeaderComponentScene.scene,
         PlanReviewLimitComponentScene.scene,
+        DesignReaderComponentScene.scene,
         WorkHistoryComponentScene.scene,
         DoneHistoryComponentScene.scene,
         FriendlyDatesComponentScene.scene,

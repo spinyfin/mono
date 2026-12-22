@@ -91,4 +91,40 @@ final class DesignDocOnClickTests: XCTestCase {
         XCTAssertNil(model.workErrorMessage)
         XCTAssertNil(model.pendingProjectDesignDocOpen)
     }
+
+    func testBlockedCardClickReadsReviewedRevisionInViewerWithoutWorkspaceOrBrowser() {
+        let model = DesignReaderComponentScene.makeModel()
+        var requests: [[String: Any]] = []
+        var opens = 0
+        model.engine.outboundRecorder = { requests.append($0) }
+        model.asyncMarkdownViewerOpener = { opens += 1 }
+        model.urlOpener = { _ in XCTFail("The card must use the built-in viewer") }
+        model.designRendererOpener = { _ in XCTFail("A leased workspace must not supply the document") }
+        let task = DesignReaderComponentScene.task()
+        XCTAssertEqual(task.status, "blocked")
+        XCTAssertNil(task.docLinkState)
+        XCTAssertNotNil(model.workItemDocPresentation(for: task))
+        model.openWorkItemDoc(task)
+        XCTAssertEqual(requests.last?["type"] as? String, "resolve_project_design_doc")
+        model.applyResolvedProjectDesignDoc(DesignReaderComponentScene.reply(ref: DesignReaderComponentScene.reviewed))
+        XCTAssertEqual(opens, 1)
+        XCTAssertEqual(requests.last?["type"] as? String, "get_product_design_doc")
+        XCTAssertEqual(requests.last?["repo_remote_url"] as? String, DesignReaderComponentScene.repo)
+        XCTAssertEqual(requests.last?["path"] as? String, DesignReaderComponentScene.path)
+        XCTAssertEqual(requests.last?["git_ref"] as? String, DesignReaderComponentScene.reviewed)
+        let reviewedRef = model.pendingAsyncViewerRef!
+        model.applyProductDesignDocContent(ref: reviewedRef, content: .loaded(markdown: "# Reviewed", staleReason: nil, retryable: false))
+        guard case .loaded(_, let markdown, _) = model.asyncMarkdownViewerVM.state else { return XCTFail("Expected loaded viewer") }
+        XCTAssertEqual(markdown, "# Reviewed")
+
+        model.openWorkItemDoc(task)
+        model.applyResolvedProjectDesignDoc(DesignReaderComponentScene.reply(ref: DesignReaderComponentScene.revised))
+        let revisedRef = model.pendingAsyncViewerRef!
+        XCTAssertNotEqual(revisedRef, reviewedRef)
+        model.applyProductDesignDocContent(ref: reviewedRef, content: .loaded(markdown: "# Late old reply", staleReason: nil, retryable: false))
+        guard case .loading = model.asyncMarkdownViewerVM.state else { return XCTFail("Old revision must not replace the new one") }
+        model.applyProductDesignDocContent(ref: revisedRef, content: .failed(reason: "GitHub could not read this revision", retryable: false))
+        guard case .failed(_, let message) = model.asyncMarkdownViewerVM.state else { return XCTFail("Fetch errors must stay visible") }
+        XCTAssertEqual(message, "GitHub could not read this revision")
+    }
 }

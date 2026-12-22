@@ -315,6 +315,57 @@ impl WorkDb {
         })
     }
 
+    /// Resolve a click against the submitted plan's immutable review revision.
+    /// A blocked design has not necessarily reached the detector's `in_review`
+    /// transition yet. Its persisted project pointer can therefore still name
+    /// main, or a previous PR branch. Do not mutate that pointer or read a lease.
+    pub fn resolve_project_design_doc_for_reader(&self, project_id: &str) -> Result<ResolveProjectDesignDocOutput> {
+        let mut output = self.resolve_project_design_doc(project_id, |_| None)?;
+        let ProjectDesignDocState::Resolved {
+            resolved,
+            web_url,
+            raw_content_url,
+            ..
+        } = &mut output.state
+        else {
+            return Ok(output);
+        };
+        let Some(plan) = self.project_plan_for_project(project_id)? else {
+            return Ok(output);
+        };
+        let Some(pr_url) = plan.pr_url.as_deref() else {
+            return Ok(output);
+        };
+        let conn = self.connect()?;
+        let task = query_task(&conn, &plan.design_task_id).require("design task", &plan.design_task_id)?;
+        // A re-bound task and an explicit pointer into another repository must
+        // never inherit a revision belonging to the old plan's repository.
+        if !task
+            .pr_url
+            .as_deref()
+            .is_some_and(|url| boss_github::pr_url::same_pr(url, pr_url))
+            || !boss_github::pr_url::repo_from_pr_url_lenient(pr_url)
+                .is_some_and(|repo| repo_component_matches(&repo, &resolved.repo_remote_url))
+        {
+            return Ok(output);
+        }
+        resolved.branch = if merge_evidence::read_current(&conn, &task.id)?.is_some() {
+            // GitHub resolves HEAD to the repository's current default branch,
+            // even before the asynchronous detector repairs an old PR pointer.
+            "HEAD".to_owned()
+        } else {
+            plan.pr_head_sha.filter(|sha| !sha.trim().is_empty()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "The submitted plan has no reviewed GitHub revision. Resubmit the plan before opening its design."
+                )
+            })?
+        };
+        *web_url = render_design_doc_web_url(&resolved.repo_remote_url, &resolved.branch, &resolved.path);
+        *raw_content_url =
+            render_design_doc_raw_content_url(&resolved.repo_remote_url, &resolved.branch, &resolved.path);
+        Ok(output)
+    }
+
     /// Sync a `(repo, branch, path)` triple discovered by
     /// `DesignDetector` into the parent project's pointer columns,
     /// **iff** the project's `design_doc_path` is currently `NULL`.

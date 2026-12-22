@@ -8,6 +8,9 @@
 use super::*;
 use boss_protocol::BoardRefusalCode;
 
+#[cfg(test)]
+mod design_reader_tests;
+
 pub async fn handle_list_projects(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         services,
@@ -185,6 +188,7 @@ pub async fn handle_set_project_design_doc(ctx: Dispatch, req: FrontendRequest) 
 
 pub async fn handle_resolve_project_design_doc(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
+        services,
         work_db,
         sink,
         request_id,
@@ -193,6 +197,28 @@ pub async fn handle_resolve_project_design_doc(ctx: Dispatch, req: FrontendReque
     let FrontendRequest::ResolveProjectDesignDoc { project_id } = req else {
         unreachable!()
     };
+    if services.design_doc_review_revision_enabled() {
+        match work_db.resolve_project_design_doc_for_reader(&project_id) {
+            // Non-GitHub pointers still use the existing optional workspace
+            // fast path. GitHub documents never need a leased workspace.
+            Ok(output)
+                if matches!(
+                    &output.state,
+                    boss_protocol::ProjectDesignDocState::Resolved {
+                        raw_content_url: None,
+                        ..
+                    }
+                ) => {}
+            Ok(output) => {
+                send_response(&sink, &request_id, FrontendEvent::ProjectDesignDocResolved { output });
+                return;
+            }
+            Err(err) => {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+        }
+    }
     {
         // Build a (repo_remote_url -> workspace_path) lookup so the
         // resolver can hand the open dispatcher an absolute

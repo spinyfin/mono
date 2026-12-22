@@ -13,6 +13,7 @@ pub type Dispatch = RequestContext<dyn CatalogServices>;
 type SessionSink = dyn ResponseSink;
 
 pub trait CatalogServices: WorkItemResolver + WorkPublisher {
+    fn design_doc_review_revision_enabled(&self) -> bool;
     fn design_docs(&self) -> &Arc<boss_engine_design_docs::DesignDocsService>;
     fn design_doc_revalidation(&self) -> &Arc<design_docs::RevalidationRegistry>;
     fn release_execution(&self, execution_id: String, active_runs: Vec<String>);
@@ -106,6 +107,9 @@ mod tests {
     }
 
     impl CatalogServices for Services {
+        fn design_doc_review_revision_enabled(&self) -> bool {
+            true
+        }
         fn design_docs(&self) -> &Arc<boss_engine_design_docs::DesignDocsService> {
             panic!("not a document request")
         }
