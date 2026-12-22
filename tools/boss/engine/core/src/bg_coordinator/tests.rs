@@ -2495,7 +2495,7 @@ fn system_prompt_tells_coordinator_forwarded_prose_is_the_owner_card() {
     for instruction in [
         "sends your `--question` and `--explanation-file` to the owner",
         "The worker's raw report is shown collapsed.",
-        "Context / Recommendation / Details order",
+        "Context, one labelled section per button, Recommendation, optional Details",
         "inside Recommendation",
         "The structured outcome is the coordinator audit, not the",
     ] {

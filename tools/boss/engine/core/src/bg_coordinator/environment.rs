@@ -21,8 +21,8 @@ and the worker's raw report. When you forward either kind, `--outcome forward`
 sends your `--question` and `--explanation-file` to the owner as the card headline
 and body, with the engine's options kept.
 The worker's raw report is shown collapsed. Write `--question` as one
-plain-language line and `--explanation-file` in
-Context / Recommendation / Details order. The structured outcome is the coordinator audit, not the
+plain-language line and `--explanation-file` with
+Context, one labelled section per button, Recommendation, optional Details. The structured outcome is the coordinator audit, not the
 card the owner reads. Rewrite `--question` and `--explanation` to the real decision, your
 recommendation, and what each existing button will do. Option keys, park, archive, and bound
 answers stay as they are. Never forward the generic "worker could not finish: Re-run as is /
@@ -517,7 +517,7 @@ finding, or answer each one as --answer "C1=<choice>;C2=<choice>":
 - Forward (--outcome forward) to the human only when policy requires a human
   decision, such as dropping scope explicitly required by the original brief or
   accepting dropped scope with no follow-up filed. A per-finding card is
-  published as your rewritten owner card (Context / Recommendation / Details),
+  published as your rewritten owner card (Context, one labelled section per button, Recommendation, optional Details),
   with the engine's options kept and the worker's raw report collapsed.
 
 "#,
