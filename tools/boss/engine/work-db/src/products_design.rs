@@ -305,6 +305,7 @@ impl WorkDb {
                 resolved: ResolvedDesignDoc {
                     repo_remote_url: repo,
                     branch,
+                    fetch_ref: None,
                     path,
                     kind,
                 },
@@ -313,6 +314,85 @@ impl WorkDb {
                 raw_content_url,
             },
         })
+    }
+
+    /// Resolve a click against the submitted plan's immutable review revision
+    /// while approval is pending, and against GitHub `HEAD` after merge.
+    ///
+    /// A blocked design has not necessarily reached the detector's `in_review`
+    /// transition yet. Its persisted project pointer can therefore still name
+    /// main, or a previous PR branch. Do not mutate that pointer. Pin the
+    /// reviewed SHA only while the plan awaits approval, the task is blocked
+    /// on the operator, or the stored pointer has not moved off the default
+    /// branch. After approval the stored PR-branch pointer stays in force so
+    /// later pushes are visible. `resolved.branch` remains the stored logical
+    /// branch (comment identity); `fetch_ref` carries the GitHub ref.
+    pub fn resolve_project_design_doc_for_reader<F>(
+        &self,
+        project_id: &str,
+        lookup_repo_workspace_path: F,
+    ) -> Result<ResolveProjectDesignDocOutput>
+    where
+        F: FnOnce(&str) -> Option<String>,
+    {
+        let mut output = self.resolve_project_design_doc(project_id, lookup_repo_workspace_path)?;
+        let ProjectDesignDocState::Resolved {
+            resolved,
+            workspace_path,
+            web_url,
+            raw_content_url,
+        } = &mut output.state
+        else {
+            return Ok(output);
+        };
+        let Some(plan) = self.project_plan_for_project(project_id)? else {
+            return Ok(output);
+        };
+        let Some(pr_url) = plan.pr_url.as_deref() else {
+            return Ok(output);
+        };
+        let conn = self.connect()?;
+        let task = query_task(&conn, &plan.design_task_id).require("design task", &plan.design_task_id)?;
+        // A re-bound task and an explicit pointer into another repository must
+        // never inherit a revision belonging to the old plan's repository.
+        if !task
+            .pr_url
+            .as_deref()
+            .is_some_and(|url| boss_github::pr_url::same_pr(url, pr_url))
+            || !boss_github::pr_url::repo_from_pr_url_lenient(pr_url)
+                .is_some_and(|repo| repo_component_matches(repo, &resolved.repo_remote_url))
+        {
+            return Ok(output);
+        }
+        let merged = task.status == TaskStatus::Done || merge_evidence::read_current(&conn, &task.id)?.is_some();
+        if merged {
+            // GitHub resolves HEAD to the repository's current default branch,
+            // even before the asynchronous detector repairs an old PR pointer.
+            apply_review_fetch(resolved, workspace_path, web_url, raw_content_url, "HEAD".to_owned());
+            return Ok(output);
+        }
+        let awaiting_plan_approval = matches!(
+            plan.review.status,
+            boss_protocol::ProjectPlanReviewStatus::Pending
+                | boss_protocol::ProjectPlanReviewStatus::Escalated
+                | boss_protocol::ProjectPlanReviewStatus::ChangesRequested
+        );
+        let awaiting_operator =
+            task.status == TaskStatus::Blocked && task.blocked_reason.as_deref() == Some("awaiting_operator_answer");
+        let stored_on_default = is_default_design_doc_branch(&resolved.branch);
+        if !(awaiting_plan_approval || awaiting_operator || stored_on_default) {
+            return Ok(output);
+        }
+        match plan.pr_head_sha.filter(|sha| !sha.trim().is_empty()) {
+            Some(sha) => {
+                apply_review_fetch(resolved, workspace_path, web_url, raw_content_url, sha);
+                Ok(output)
+            }
+            None if awaiting_plan_approval || awaiting_operator => Err(anyhow::anyhow!(
+                "The submitted plan has no reviewed GitHub revision. Resubmit the plan before opening its design."
+            )),
+            None => Ok(output),
+        }
     }
 
     /// Sync a `(repo, branch, path)` triple discovered by
@@ -1050,6 +1130,7 @@ pub fn resolve_task_doc_pointer(
         resolved: ResolvedDesignDoc {
             repo_remote_url: repo,
             branch,
+            fetch_ref: None,
             path,
             kind,
         },
@@ -1057,6 +1138,23 @@ pub fn resolve_task_doc_pointer(
         web_url,
         raw_content_url,
     }))
+}
+
+fn is_default_design_doc_branch(branch: &str) -> bool {
+    matches!(branch.trim(), "main" | "master" | "HEAD")
+}
+
+fn apply_review_fetch(
+    resolved: &mut ResolvedDesignDoc,
+    workspace_path: &mut Option<String>,
+    web_url: &mut String,
+    raw_content_url: &mut Option<String>,
+    fetch_ref: String,
+) {
+    *web_url = render_design_doc_web_url(&resolved.repo_remote_url, &fetch_ref, &resolved.path);
+    *raw_content_url = render_design_doc_raw_content_url(&resolved.repo_remote_url, &fetch_ref, &resolved.path);
+    resolved.fetch_ref = Some(fetch_ref);
+    *workspace_path = None;
 }
 
 /// Split a `pr_doc:<repo_remote_url>:<branch>:<path>` artifact id (see

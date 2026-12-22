@@ -382,14 +382,23 @@ extension ResolvedDesignDocKind: Codable {
 struct ResolvedDesignDoc: Codable, Hashable {
     var repoRemoteURL: String
     var branch: String
+    var fetchRef: String? = nil
     var path: String
     var kind: ResolvedDesignDocKind
 
     enum CodingKeys: String, CodingKey {
         case repoRemoteURL = "repo_remote_url"
         case branch
+        case fetchRef = "fetch_ref"
         case path
         case kind
+    }
+
+    /// Git ref used to fetch content. Falls back to the logical `branch`
+    /// when the engine did not pin a review revision or merge `HEAD`.
+    var contentRef: String {
+        if let fetchRef, !fetchRef.isEmpty { return fetchRef }
+        return branch
     }
 
     /// The engine-keyed comment artifact (`pr_doc:<repo_remote_url>:<branch>:<path>`)
