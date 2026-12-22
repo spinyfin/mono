@@ -9,7 +9,7 @@ use boss_protocol::{ExecutionStatus, TaskStatus};
 async fn first_prompt_sizes_by_driver_and_kind() {
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("MODULE.bazel"), "").unwrap();
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     for driver_name in ["claude", "codex"] {
         for kind in [
             ExecutionKind::ChoreImplementation,
@@ -97,7 +97,7 @@ async fn first_prompt_sizes_by_driver_and_kind() {
 async fn compose_worker_spawn_honours_explicit_waiting_flags_without_feature_flags() {
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("MODULE.bazel"), "").unwrap();
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let execution = WorkExecution::builder()
         .id("exec_wait_flags")
         .work_item_id("task-wait-flags")
@@ -164,7 +164,7 @@ async fn compose_worker_spawn_honours_explicit_waiting_flags_without_feature_fla
 #[tokio::test]
 async fn review_guide_prompt_falls_back_when_comparison_is_missing() {
     let workspace = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let execution = WorkExecution::builder()
         .id("exec_rg_missing")
         .work_item_id("missing-comparison")
@@ -556,7 +556,7 @@ mod compose_worker_spawn_tests {
     async fn live_batch_still_refuses_a_memberless_reviewer_at_spawn() {
         use boss_protocol::{ReviewBatchPhase, ReviewClassification, ReviewProfile};
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let product = crate::test_support::create_test_product(&db);
         let task = crate::test_support::create_test_chore_manual(&db, product.id, "Review target");
         db.create_review_batch(
@@ -620,7 +620,7 @@ mod compose_worker_spawn_tests {
     async fn revision_spawn_places_advisory_notice_after_opening_and_recovery_instructions() {
         use crate::test_support::{create_test_chore_manual, create_test_product_named};
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let product = create_test_product_named(&db, "revision notice");
         let task = create_test_chore_manual(&db, product.id, "Revision notice");
         db.connect().unwrap().execute(
@@ -724,14 +724,14 @@ mod compose_worker_spawn_tests {
         prompt.starts_with(MEDIUM_ADDENDUM) || prompt.starts_with(LARGE_ADDENDUM_PREFIX)
     }
 
-    fn open_memory_db() -> WorkDb {
-        WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap()
+    fn open_memory_db() -> (TempDir, WorkDb) {
+        crate::test_support::open_db()
     }
 
     #[tokio::test]
     async fn derived_worker_receives_origin_backlink_and_body_composition_instruction() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let execution = chore_execution();
         for origin in [None, Some(2685)] {
             let WorkItem::Chore(mut task) = task_without_pr("task-chore-1") else {
@@ -776,7 +776,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn post_merge_followup_gets_a_post_merge_specific_origin_backlink() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let execution = chore_execution();
         let WorkItem::Chore(mut task) = task_without_pr("task-chore-1") else {
             unreachable!();
@@ -813,7 +813,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn restricted_kind_execution_never_receives_origin_backlink() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let mut execution = pr_review_execution();
         execution.repo_remote_url = "git@github.com:org/repo.git".into();
         let WorkItem::Chore(mut task) = task_with_pr("task-pr-1", "https://github.com/org/repo/pull/99") else {
@@ -846,7 +846,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn derived_worker_still_refuses_missing_or_invalid_origin_provenance() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         for (origin, remote, expected) in [
             (None, "git@github.com:org/repo.git", "has no origin PR number"),
             (Some(0), "git@github.com:org/repo.git", "invalid origin PR number"),
@@ -891,7 +891,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn restricted_kind_execution_still_refuses_missing_or_invalid_origin_provenance() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         for (origin, remote, expected) in [
             (None, "git@github.com:org/repo.git", "has no origin PR number"),
             (Some(0), "git@github.com:org/repo.git", "invalid origin PR number"),
@@ -930,7 +930,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn pr_review_no_pr_url_falls_back_to_generic_prompt() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let execution = pr_review_execution();
         let work_item = task_without_pr("task-pr-1");
 
@@ -992,7 +992,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn automation_triage_without_automation_row_omits_embedded_output_path() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let execution = WorkExecution::builder()
             .id("exec_triage123_01")
             .work_item_id("automation-missing")
@@ -1051,7 +1051,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn pr_review_with_pr_url_renders_reviewer_prompt() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let execution = pr_review_execution();
         let pr_url = "https://github.com/org/repo/pull/42";
         let work_item = task_with_pr("task-pr-1", pr_url);
@@ -1103,7 +1103,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn revision_review_prompt_uses_chain_root_pr() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let product = crate::test_support::create_test_product(&db);
         let root = crate::test_support::create_test_chore_manual(&db, product.id, "Root brief");
         let pr_url = "https://github.com/org/repo/pull/42";
@@ -1177,7 +1177,7 @@ mod compose_worker_spawn_tests {
         use boss_protocol::{CreateChoreInput, CreateRevisionInput, ReviewBatchPhase, WorkItemPatch};
 
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         insert_host_capability(&db, "local", "driver=claude", "auto");
         let product = create_test_product(&db);
         let chore = db
@@ -1299,7 +1299,7 @@ mod compose_worker_spawn_tests {
         use boss_protocol::{CreateChoreInput, CreateRevisionInput, ReviewBatchPhase, WorkItemPatch};
 
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         insert_host_capability(&db, "local", "driver=claude", "auto");
         let product = create_test_product(&db);
         let chore = db
@@ -1410,7 +1410,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn non_pr_review_execution_routes_to_generic_prompt() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let execution = chore_execution();
         let work_item = task_without_pr("task-chore-1");
 
@@ -1449,7 +1449,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn pr_review_prompt_omits_branch_push_directives() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let execution = pr_review_execution();
         let pr_url = "https://github.com/org/repo/pull/99";
         let work_item = task_with_pr("task-pr-1", pr_url);
@@ -1514,7 +1514,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn pr_review_spawn_omits_effort_addendum_at_every_level() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let execution = pr_review_execution();
         let pr_url = "https://github.com/org/repo/pull/42";
 
@@ -1574,7 +1574,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn implementation_spawn_still_prepends_effort_addendum() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let execution = chore_execution();
 
         for (level, expected_prefix) in [
@@ -1615,7 +1615,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn triage_and_answer_agent_spawns_omit_effort_addendum() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let work_item = chore_with_effort("task-restricted-1", EffortLevel::Large);
 
         for (kind, worker_id, exec_id, work_item_id) in [
@@ -1689,7 +1689,7 @@ mod compose_worker_spawn_tests {
     async fn progression_spawn_uses_diagnosis_packet_and_skips_bookmark_instructions() {
         use crate::test_support::{create_test_chore_manual, create_test_product_named};
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let product = create_test_product_named(&db, "Progression prompt");
         let chore = create_test_chore_manual(&db, &product.id, "Lease failed");
         db.connect()
@@ -1753,7 +1753,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn product_scoped_execution_gets_preamble_but_not_default_model_or_driver() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let product = db
             .create_product(
                 crate::work::CreateProductInput::builder()
@@ -1857,7 +1857,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn design_with_grok_product_default_spawns_on_engine_default() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let product = db
             .create_product(
                 crate::work::CreateProductInput::builder()
@@ -1902,7 +1902,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn conflict_resolution_with_codex_task_pin_spawns_on_claude() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let execution = conflict_resolution_execution("task-conflict-1");
         let work_item = chore_with_driver("task-conflict-1", Some("codex"), "prod-1");
 
@@ -1929,7 +1929,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn conflict_resolution_with_codex_product_pin_spawns_on_claude() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let product = db
             .create_product(
                 crate::work::CreateProductInput::builder()
@@ -1971,7 +1971,7 @@ mod compose_worker_spawn_tests {
     #[tokio::test]
     async fn ci_remediation_with_codex_task_pin_spawns_on_claude() {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let execution = WorkExecution::builder()
             .id("exec_ci_01")
             .work_item_id("task-ci-1")
@@ -2162,7 +2162,7 @@ mod compose_worker_spawn_tests {
     async fn restore_report_reaches_the_initial_prompt_only_when_recorded() {
         use boss_engine_recovery::execution_bookmark::RestoreReport;
         let workspace = TempDir::new().unwrap();
-        let db = WorkDb::open(workspace.path().join("boss.db")).unwrap();
+        let (_db_dir, db) = crate::test_support::open_db();
         let product = crate::test_support::create_test_product(&db);
         let chore = crate::test_support::create_test_chore_manual(&db, product.id, "Resume me");
         let execution = db
@@ -2339,7 +2339,7 @@ mod repo_guidance_prompt_tests {
 
     #[tokio::test]
     async fn the_block_sits_between_the_dispatch_preamble_and_the_task_prompt() {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let (_db_dir, db) = crate::test_support::open_db();
         let (_product, item) = chore_setup(&db, Some("house style: terse commits"));
         let execution = execution(ExecutionKind::ChoreImplementation, item.primary_id());
         let source = FixedSource::loaded("- attach screenshots with `boss attach`\n");
@@ -2363,7 +2363,7 @@ mod repo_guidance_prompt_tests {
 
     #[tokio::test]
     async fn without_a_preamble_the_block_leads_the_prompt() {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let (_db_dir, db) = crate::test_support::open_db();
         let (_product, item) = chore_setup(&db, None);
         let execution = execution(ExecutionKind::ChoreImplementation, item.primary_id());
         let prompt = compose(&db, &execution, &item, Some(FixedSource::loaded("- a rule\n"))).await;
@@ -2373,7 +2373,7 @@ mod repo_guidance_prompt_tests {
 
     #[tokio::test]
     async fn every_coding_kind_gets_the_block_and_the_others_never_read_the_file() {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let (_db_dir, db) = crate::test_support::open_db();
         let (_product, item) = chore_setup(&db, None);
         for kind in ExecutionKind::ALL {
             let expected = match kind {
@@ -2411,7 +2411,7 @@ mod repo_guidance_prompt_tests {
 
     #[tokio::test]
     async fn switching_omission_off_puts_the_block_back_into_review_prompts() {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let (_db_dir, db) = crate::test_support::open_db();
         let (_product, item) = chore_setup(&db, None);
         for kind in [ExecutionKind::PrReview, ExecutionKind::PrReviewGuide] {
             let prompt = compose_worker_spawn(
@@ -2436,7 +2436,7 @@ mod repo_guidance_prompt_tests {
 
     #[tokio::test]
     async fn a_design_execution_does_not_get_the_block() {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let (_db_dir, db) = crate::test_support::open_db();
         let product = create_test_product_named(&db, "Widget");
         let item = WorkItem::Product(product.clone());
         let source = FixedSource::loaded("- a rule\n");
@@ -2453,7 +2453,7 @@ mod repo_guidance_prompt_tests {
 
     #[tokio::test]
     async fn no_source_composes_exactly_the_prompt_it_always_did() {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let (_db_dir, db) = crate::test_support::open_db();
         let (_product, item) = chore_setup(&db, Some("house style: terse commits"));
         let execution = execution(ExecutionKind::ChoreImplementation, item.primary_id());
         let with_none = compose(&db, &execution, &item, None).await;
@@ -2475,7 +2475,7 @@ mod repo_guidance_prompt_tests {
 
     #[tokio::test]
     async fn a_failed_read_with_no_cache_still_composes_with_a_visible_note() {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let (_db_dir, db) = crate::test_support::open_db();
         let (_product, item) = chore_setup(&db, None);
         let execution = execution(ExecutionKind::ChoreImplementation, item.primary_id());
         let source = FixedSource::new(CoordinatorGuidanceState::Failed {

@@ -518,14 +518,14 @@ fn retired_instruction_treatment_is_absent_from_launch_lines_and_persisted_paylo
     use crate::runner::prompt::{ExecutionPromptParams, compose_execution_prompt};
     use crate::work::{
         CreateChoreInput, CreateExecutionInput, LaunchEvidenceInput, LaunchPrompt, StoredLaunchEvidence,
-        TreatmentApplication, TreatmentApplications, WorkDb, WorkItem, test_support::create_product,
+        TreatmentApplication, TreatmentApplications, WorkItem, test_support::create_product,
     };
     use boss_protocol::ExecutionKind;
     use std::sync::Arc;
 
     const ALL_CHANNELS: [&str; 3] = ["--append-system-prompt", "developer_instructions", "--rules"];
 
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let product_id = create_product(&db);
     let registry = DriverRegistry::default()
         .with_driver("agy-3p", Arc::new(AgyDriver::new(AgyQuotaGroup::ThirdParty)))

@@ -16,8 +16,8 @@ use boss_protocol::{
 };
 use tempfile::TempDir;
 
-fn open_memory_db() -> WorkDb {
-    WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap()
+fn open_memory_db() -> (TempDir, WorkDb) {
+    crate::test_support::open_db()
 }
 
 fn batch_classification() -> ReviewClassification {
@@ -37,7 +37,7 @@ fn batch_classification() -> ReviewClassification {
 #[tokio::test]
 async fn solo_delta_batch_renders_delta_brief_with_prior_findings_and_light_tier_config() {
     let workspace = TempDir::new().unwrap();
-    let db = open_memory_db();
+    let (_db_dir, db) = open_memory_db();
     insert_host_capability(&db, "local", "driver=claude", "auto");
     let product = create_test_product(&db);
     let chore = db
@@ -272,7 +272,7 @@ async fn solo_delta_batch_renders_delta_brief_with_prior_findings_and_light_tier
 #[tokio::test]
 async fn standard_two_leaf_batch_still_renders_review_report_brief() {
     let workspace = TempDir::new().unwrap();
-    let db = open_memory_db();
+    let (_db_dir, db) = open_memory_db();
     insert_host_capability(&db, "local", "driver=claude", "auto");
     let product = create_test_product(&db);
     let chore = db
@@ -446,7 +446,7 @@ fn seed_solo_round2_execution(db: &WorkDb, pr_number: i64) -> (WorkItem, WorkExe
 async fn solo_delta_spawn_for_rebased_and_amended_heads_embeds_full_pr_diff_and_full_scope() {
     for (label, projection, pr_number) in [("rebased", "diverged\t0", 3101), ("amended", "behind\t0", 3102)] {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let (root_work_item, exec) = seed_solo_round2_execution(&db, pr_number);
         let source = ScriptedDeltaDiffSource::new(
             projection,
@@ -521,7 +521,7 @@ async fn solo_delta_spawn_for_rebased_and_amended_heads_embeds_full_pr_diff_and_
 #[tokio::test]
 async fn solo_delta_spawn_for_linear_head_embeds_compare_diff_and_delta_scope() {
     let workspace = TempDir::new().unwrap();
-    let db = open_memory_db();
+    let (_db_dir, db) = open_memory_db();
     let (root_work_item, exec) = seed_solo_round2_execution(&db, 3103);
     let source = ScriptedDeltaDiffSource::new(
         "ahead\t0",
@@ -560,7 +560,7 @@ async fn solo_delta_spawn_for_rewritten_head_handles_oversized_and_unfetchable_d
         ("unfetchable", None, 500u64, 3105),
     ] {
         let workspace = TempDir::new().unwrap();
-        let db = open_memory_db();
+        let (_db_dir, db) = open_memory_db();
         let (root_work_item, exec) = seed_solo_round2_execution(&db, pr_number);
         let source = ScriptedDeltaDiffSource::new("diverged\t0", diff, Some("+never_used();\n"));
         let composed = compose_worker_spawn(

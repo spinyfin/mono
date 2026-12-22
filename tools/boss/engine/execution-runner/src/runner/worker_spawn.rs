@@ -2275,7 +2275,7 @@ mod review_guide_profile_tests {
     #[tokio::test]
     async fn paused_design_doc_read_defers_review_without_false_context() {
         let workspace = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let (_db_dir, db) = crate::test_support::open_db();
         let product = crate::test_support::create_test_product(&db);
         let project = db
             .create_project(
