@@ -96,7 +96,7 @@ pub const INCOMPLETE_FAILURE_RETRY_DELAY: Duration = Duration::from_secs(30);
 pub const MAX_INCOMPLETE_FAILURE_RETRY_DELAY: Duration = Duration::from_secs(600);
 
 /// The wait before the retry that follows one that waited `previous`.
-pub fn next_incomplete_failure_retry_delay(previous: Duration) -> Duration {
+pub(super) fn next_incomplete_failure_retry_delay(previous: Duration) -> Duration {
     previous.saturating_mul(2).min(MAX_INCOMPLETE_FAILURE_RETRY_DELAY)
 }
 
