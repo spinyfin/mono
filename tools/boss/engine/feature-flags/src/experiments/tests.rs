@@ -958,7 +958,7 @@ fn the_routing_experiments_run_together_and_stop_independently() {
 fn the_store_ships_every_experiment_inert() {
     let (_tmp, store) = store();
     assert_eq!(
-        store.experiment_state(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+        store.experiment_state(INVESTIGATION_ROUTING_EXPERIMENT),
         ExperimentState::Off
     );
     assert_eq!(
@@ -978,8 +978,8 @@ fn the_store_resolves_coordinator_arms_from_the_live_flags() {
         store.resolve_coordinator_experiment_arms().is_empty(),
         "coordinator-lane experiments ship inert"
     );
-    store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
-    store.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+    store.set(INVESTIGATION_ROUTING_EXPERIMENT, true).unwrap();
+    store.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
     assert!(
         store.resolve_coordinator_experiment_arms().is_empty(),
         "laneless experiments do not appear on the coordinator arm set"

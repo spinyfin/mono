@@ -105,13 +105,6 @@ pub(crate) fn decision(
 
 /// Remote launchers currently use the default launch options, regardless of arms.
 pub fn remote_launch_options(applications: &mut TreatmentApplications) {
-    decision(
-        applications,
-        crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
-        false,
-        None,
-        "remote_launch_options_unsupported",
-    );
     // Claude's prompt directive is applied during composition; Codex's option
     // cannot be applied by the remote launcher.
     if !applications
@@ -215,7 +208,7 @@ mod tests {
         remote_launch_options(&mut outcomes);
         assert_eq!(
             outcomes[CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT],
-            TreatmentApplication::not_applied("remote_launch_options_unsupported")
+            TreatmentApplication::not_applied("retired_dropped")
         );
         assert_eq!(
             outcomes[BLOCKING_WAITS_EXPERIMENT],

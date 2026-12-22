@@ -48,43 +48,26 @@ fn launch_options_keep_the_resolved_harness_when_active_entry_changes() {
 }
 
 #[test]
-fn launch_options_do_not_read_the_retired_autocompact_flag() {
+fn launch_options_do_not_read_retired_lean_or_autocompact_arms() {
     let empty = worker_launch_options("claude", true, &ExperimentArmSet::new());
-    assert!(!empty.lean_environment);
-    let with_stale_key = worker_launch_options("claude", true, &{
+    let with_stale_keys = worker_launch_options("claude", true, &{
         let mut set = ExperimentArmSet::new();
         set.insert("worker_autocompact", ExperimentArm::Control);
+        set.insert(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm::Treatment);
         set
     });
-    assert!(!with_stale_key.lean_environment);
-}
-
-#[test]
-fn only_a_treated_claude_worker_gets_the_lean_environment() {
-    let treated = worker_launch_options(
-        "claude",
-        true,
-        &arms_for(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm::Treatment),
-    );
-    assert!(treated.lean_environment);
-    for driver in ["grok", "codex", "agy"] {
-        assert!(
-            !worker_launch_options(
+    assert_eq!(with_stale_keys, empty);
+    for driver in ["claude", "grok", "codex", "agy"] {
+        assert_eq!(
+            worker_launch_options(
                 driver,
                 true,
                 &arms_for(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm::Treatment)
-            )
-            .lean_environment,
+            ),
+            worker_launch_options(driver, true, &ExperimentArmSet::new()),
             "{driver}"
         );
     }
-    for arm in [ExperimentArm::Control, ExperimentArm::Stopped] {
-        assert!(
-            !worker_launch_options("claude", true, &arms_for(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, arm)).lean_environment,
-            "{arm:?}"
-        );
-    }
-    assert!(!worker_launch_options("claude", true, &ExperimentArmSet::new()).lean_environment);
 }
 
 #[test]

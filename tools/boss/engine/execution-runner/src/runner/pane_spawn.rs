@@ -576,10 +576,8 @@ fn worker_launch_options_in(
     standard_worker: bool,
     arms: &crate::feature_flags::ExperimentArmSet,
 ) -> crate::driver::LaunchOptions {
-    let is_claude = driver.descriptor().name == "claude";
     let uses_codex_harness = driver.descriptor().uses_harness(crate::driver::HARNESS_CODEX);
     crate::driver::LaunchOptions {
-        lean_environment: is_claude && arms.is_treated(crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
         codex_background_terminal_timeout_ms: (uses_codex_harness
             && standard_worker
             && arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT))
@@ -1556,13 +1554,6 @@ impl ExecutionRunner for PaneSpawnRunner {
             &experiment_arms,
             is_standard_worker,
         );
-        super::worker_spawn::application::decision(
-            &mut applications,
-            crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
-            launch_options.lean_environment,
-            Some("launch_option"),
-            "driver",
-        );
         record_tool_guard_application(
             &mut applications,
             &spawn_config.driver,
@@ -1758,7 +1749,7 @@ impl ExecutionRunner for PaneSpawnRunner {
             .context("local dispatch requires a tmux worker host")?;
 
         let recorded_launch_options = boss_protocol::LaunchOptionsSummary {
-            lean_environment: launch_options.lean_environment,
+            lean_environment: false,
             codex_background_terminal_timeout_ms: launch_options.codex_background_terminal_timeout_ms,
             skip_prepush_checkleft_gate: launch_options.skip_prepush_checkleft_gate,
         };

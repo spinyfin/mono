@@ -851,7 +851,7 @@ fn agy_fixture_stream_carries_required_1_5_7_envelope_fields() {
     assert!(saw_idle_stop, "fixture must include a fullyIdle=true Stop");
 }
 
-// ─── Claude Code lean-environment flag pin ──────────────────────────────────
+// ─── Claude Code control launch-flag pin ────────────────────────────────────
 //
 // Claude Code auto-updates on developer machines and is not shipped as a
 // checksum-pinned Bazel archive inside `engine_lib_test`, so this follows the
@@ -866,16 +866,14 @@ fn agy_fixture_stream_carries_required_1_5_7_envelope_fields() {
 // Note: Commander.js short-circuits on `--help` before rejecting unknown
 // options (`claude --bogus --help` exits 0 on 2.1.332). The live flag check
 // therefore invokes `claude <exact production args> -p ""` with `/dev/null`
-// stdin: Commander parses every option, validates `--setting-sources` and
-// `--autocompact`, loads `--settings`, and only then exits with the empty-input
-// error — network-free, credential-free, and fail-loud on any removed or
-// renamed flag.
+// stdin: Commander parses every option, validates `--autocompact`, loads
+// `--settings`, and only then exits with the empty-input error — network-free,
+// credential-free, and fail-loud on any removed or renamed flag.
 
-/// Claude Code version on which the `claude_lean_environment` launch flags
-/// (`--disable-slash-commands`, `--strict-mcp-config`, `--setting-sources
-/// project,local`, `--disallowedTools=...`) and `--autocompact 200k` were
-/// verified to parse, exclude user `CLAUDE.md`/skills/MCP/tools, and keep
-/// project instructions and `--settings` hooks active.
+/// Claude Code version on which the control launch flags (`--disallowedTools`,
+/// `--autocompact 200k`, `--settings`) were verified to parse and keep project
+/// instructions, inherited MCP servers, user settings, skills, and `--settings`
+/// hooks active.
 const MIN_QUALIFIED_CLAUDE_LEAN_VERSION: &str = "2.1.332";
 
 /// Sentinel stderr emitted by Claude Code when every CLI flag and `--settings`
@@ -919,11 +917,8 @@ fn classify_claude_flag_probe_output(
 }
 
 #[test]
-fn claude_lean_spawn_satisfies_flag_contract() {
-    use crate::driver::claude::{
-        CLAUDE_BASE_DISALLOWED_TOOLS, CLAUDE_LEAN_EXTRA_DISALLOWED_TOOLS, CLAUDE_LEAN_SETTING_SOURCES,
-        claude_spawn_args,
-    };
+fn claude_spawn_satisfies_flag_contract() {
+    use crate::driver::claude::{CLAUDE_BASE_DISALLOWED_TOOLS, claude_spawn_args};
     use crate::driver::{ClaudeDriver, LaunchOptions, SpawnRequest};
     use std::path::Path;
 
@@ -936,49 +931,51 @@ fn claude_lean_spawn_satisfies_flag_contract() {
         permission_mode_override: None,
         run_id: None,
     };
-    let options = LaunchOptions {
-        lean_environment: true,
-        ..LaunchOptions::default()
-    };
+    let options = LaunchOptions::default();
     let args = claude_spawn_args(req, &options);
     let plan = ClaudeDriver.spawn_invocation_with_options(req, &options);
 
-    assert!(args.iter().any(|a| a == "--disable-slash-commands"));
-    assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(!args.iter().any(|a| a == "--disable-slash-commands"));
+    assert!(!args.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(!args.iter().any(|a| a == "--setting-sources"));
     assert!(
         args.windows(2)
             .any(|w| w[0] == "--autocompact" && w[1] == crate::driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW),
-        "lean launch must still auto-compact; got {args:?}"
-    );
-    assert!(
-        args.windows(2)
-            .any(|w| w[0] == "--setting-sources" && w[1] == CLAUDE_LEAN_SETTING_SOURCES),
-        "expected --setting-sources {CLAUDE_LEAN_SETTING_SOURCES}; got {args:?}"
+        "control launch must still auto-compact; got {args:?}"
     );
     assert!(
         args.windows(2)
             .any(|w| w[0] == "--settings" && w[1] == "/tmp/boss-worker-settings/contract.json"),
-        "hook settings file must remain wired under lean_environment; got {args:?}"
+        "hook settings file must remain wired; got {args:?}"
     );
 
     let disallowed_arg = args
         .iter()
         .find(|a| a.starts_with("--disallowedTools="))
         .expect("expected --disallowedTools=...");
-    for tool in CLAUDE_BASE_DISALLOWED_TOOLS
-        .iter()
-        .chain(CLAUDE_LEAN_EXTRA_DISALLOWED_TOOLS.iter())
-    {
+    for tool in CLAUDE_BASE_DISALLOWED_TOOLS {
         assert!(
             disallowed_arg.contains(tool),
-            "lean launch must disallow {tool}; got {disallowed_arg}"
+            "control launch must disallow {tool}; got {disallowed_arg}"
+        );
+    }
+    for extra in [
+        "Artifact",
+        "Workflow",
+        "ScheduleWakeup",
+        "SendFeedback",
+        "ReportFindings",
+    ] {
+        assert!(
+            !disallowed_arg.contains(extra),
+            "retired lean stripping must not remain on the control launch; got {disallowed_arg}"
         );
     }
 
     for forbidden in ["--bare", "--safe-mode"] {
         assert!(
             !args.iter().any(|a| a == forbidden) && !plan.command.contains(forbidden),
-            "lean launch must never use {forbidden}; got {args:?} / {}",
+            "control launch must never use {forbidden}; got {args:?} / {}",
             plan.command
         );
     }
@@ -1009,7 +1006,7 @@ fn claude_flag_probe_classifier_fails_loudly_on_rejected_flags() {
         .is_ok()
     );
     for bad_stderr in [
-        "error: unknown option '--disable-slash-commands'\n",
+        "error: unknown option '--boss-nonexistent-flag-probe'\n",
         "Error processing --setting-sources: Invalid setting source: bogus. Valid options are: user, project, local\n",
         "error: option '--autocompact <auto|tokens>' argument 'bogus' is invalid.\n",
         "Error: Settings file not found: /tmp/missing.json\n",
@@ -1024,7 +1021,7 @@ fn claude_flag_probe_classifier_fails_loudly_on_rejected_flags() {
 }
 
 #[test]
-fn installed_claude_accepts_lean_launch_flags_when_present() {
+fn installed_claude_accepts_control_launch_flags_when_present() {
     use crate::driver::claude::claude_spawn_args;
     use crate::driver::{LaunchOptions, SpawnRequest};
     use std::process::Stdio;
@@ -1035,7 +1032,7 @@ fn installed_claude_accepts_lean_launch_flags_when_present() {
             panic!("BOSS_REQUIRE_CLAUDE_CLI/BOSS_CLAUDE_BIN is set but claude is unavailable");
         }
         eprintln!(
-            "claude not on PATH; skipping live lean-flag check \
+            "claude not on PATH; skipping live control-flag check \
              (set BOSS_REQUIRE_CLAUDE_CLI=1 or run //tools/boss/engine/core:claude_cli_flags_live_test)"
         );
         return;
@@ -1057,7 +1054,7 @@ fn installed_claude_accepts_lean_launch_flags_when_present() {
         .unwrap_or_else(|| panic!("could not parse `claude --version` from {version_stdout:?}"));
     assert!(
         version_at_least(&version, MIN_QUALIFIED_CLAUDE_LEAN_VERSION),
-        "installed Claude Code is {version}, below the verified lean-environment floor {MIN_QUALIFIED_CLAUDE_LEAN_VERSION}"
+        "installed Claude Code is {version}, below the verified control-launch floor {MIN_QUALIFIED_CLAUDE_LEAN_VERSION}"
     );
 
     let tmp = tempfile::TempDir::new().expect("tempdir for claude flag probe");
@@ -1086,7 +1083,7 @@ fn installed_claude_accepts_lean_launch_flags_when_present() {
 
     let cases = [
         (
-            "lean_only_opus_auto",
+            "control_opus_auto",
             SpawnRequest {
                 model: "opus",
                 effort: None,
@@ -1095,13 +1092,10 @@ fn installed_claude_accepts_lean_launch_flags_when_present() {
                 permission_mode_override: None,
                 run_id: None,
             },
-            LaunchOptions {
-                lean_environment: true,
-                ..LaunchOptions::default()
-            },
+            LaunchOptions::default(),
         ),
         (
-            "lean_and_autocompact_sonnet_bypass",
+            "control_sonnet_high",
             SpawnRequest {
                 model: "sonnet",
                 effort: Some("high"),
@@ -1110,10 +1104,7 @@ fn installed_claude_accepts_lean_launch_flags_when_present() {
                 permission_mode_override: None,
                 run_id: None,
             },
-            LaunchOptions {
-                lean_environment: true,
-                ..LaunchOptions::default()
-            },
+            LaunchOptions::default(),
         ),
     ];
 
@@ -1123,7 +1114,7 @@ fn installed_claude_accepts_lean_launch_flags_when_present() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         if let Err(err) = classify_claude_flag_probe_output(out.status, &stdout, &stderr) {
-            panic!("Claude Code {version} rejected production lean launch flags for {label} ({args:?}): {err}");
+            panic!("Claude Code {version} rejected production control launch flags for {label} ({args:?}): {err}");
         }
     }
 
@@ -1150,7 +1141,7 @@ fn require_or_skip_claude() -> Option<std::path::PathBuf> {
         }
         None => {
             eprintln!(
-                "claude not on PATH; skipping live lean-environment check \
+                "claude not on PATH; skipping live Claude launch-flag check \
                  (set BOSS_REQUIRE_CLAUDE_CLI=1 or run //tools/boss/engine/core:claude_cli_flags_live_test)"
             );
             None
@@ -1196,9 +1187,9 @@ fn wait_for_marker(marker: &std::path::Path, timeout: std::time::Duration) -> bo
 }
 
 #[test]
-fn installed_claude_lean_flags_exclude_user_env_and_keep_hooks_when_present() {
+fn installed_claude_keeps_user_env_and_hooks_when_present() {
     use crate::conformance::anthropic_loopback::AnthropicSseLoopback;
-    use crate::driver::claude::{CLAUDE_BASE_DISALLOWED_TOOLS, CLAUDE_LEAN_EXTRA_DISALLOWED_TOOLS, claude_spawn_args};
+    use crate::driver::claude::{CLAUDE_BASE_DISALLOWED_TOOLS, claude_spawn_args};
     use crate::driver::{LaunchOptions, SpawnRequest};
     use std::time::Duration;
 
@@ -1221,8 +1212,7 @@ fn installed_claude_lean_flags_exclude_user_env_and_keep_hooks_when_present() {
     let repo_sentinel = "REPO_ROOT_CLAUDE_MD_SENTINEL_639";
     let worker_rules_sentinel = "WORKER_RULES_CLAUDE_MD_SENTINEL_740";
     let mcp_sentinel = "fake_user_mcp_server_851";
-    let control_mcp_marker = tmp.path().join("mcp-started-control.txt");
-    let treated_mcp_marker = tmp.path().join("mcp-started-treated.txt");
+    let mcp_marker = tmp.path().join("mcp-started-control.txt");
 
     std::fs::write(user_claude.join("CLAUDE.md"), format!("{user_sentinel}\n")).expect("write user CLAUDE.md");
     std::fs::write(
@@ -1234,13 +1224,10 @@ fn installed_claude_lean_flags_exclude_user_env_and_keep_hooks_when_present() {
     std::fs::write(ws.join(".claude/CLAUDE.md"), format!("{worker_rules_sentinel}\n"))
         .expect("write worker rules CLAUDE.md");
 
-    let control_hook_marker = tmp.path().join("session-start-control.txt");
-    let treated_hook_marker = tmp.path().join("session-start-treated.txt");
+    let hook_marker = tmp.path().join("session-start-control.txt");
     let settings_path = tmp.path().join("worker-settings.json");
-    // Each launch gets its own hook marker so the treated assertion cannot be
-    // satisfied by the control launch's hook.
     let write_settings = |hook_marker: &std::path::Path| {
-        let mut settings = serde_json::json!({
+        let settings = serde_json::json!({
             "hooks": {
                 "SessionStart": [{
                     "matcher": "*",
@@ -1251,9 +1238,6 @@ fn installed_claude_lean_flags_exclude_user_env_and_keep_hooks_when_present() {
                 }]
             }
         });
-        for (key, enabled) in crate::driver::claude::CLAUDE_LEAN_PERMISSION_ACKNOWLEDGEMENTS {
-            settings[*key] = serde_json::Value::Bool(*enabled);
-        }
         std::fs::write(&settings_path, settings.to_string()).expect("write settings.json");
     };
 
@@ -1282,8 +1266,8 @@ fn installed_claude_lean_flags_exclude_user_env_and_keep_hooks_when_present() {
         run_id: None,
     };
 
-    write_settings(&control_hook_marker);
-    write_mcp(&control_mcp_marker);
+    write_settings(&hook_marker);
+    write_mcp(&mcp_marker);
     let control_args = claude_spawn_args(spawn_req, &LaunchOptions::default());
     let control_out = spawn_print_claude(&claude_bin, &ws, &fake_home, tmp.path(), addr, &control_args);
     assert!(
@@ -1295,66 +1279,29 @@ fn installed_claude_lean_flags_exclude_user_env_and_keep_hooks_when_present() {
     );
     let marker_grace = Duration::from_secs(8);
     assert!(
-        wait_for_marker(&control_mcp_marker, marker_grace),
-        "control launch (no --strict-mcp-config) must start the inherited MCP fixture"
+        wait_for_marker(&mcp_marker, marker_grace),
+        "control launch must start the inherited MCP fixture"
     );
     assert!(
-        wait_for_marker(&control_hook_marker, marker_grace),
-        "control launch must fire the SessionStart hook so the treated hook assertion is meaningful"
-    );
-
-    write_settings(&treated_hook_marker);
-    write_mcp(&treated_mcp_marker);
-    let treated_args = claude_spawn_args(
-        spawn_req,
-        &LaunchOptions {
-            lean_environment: true,
-            ..LaunchOptions::default()
-        },
-    );
-    let out = spawn_print_claude(&claude_bin, &ws, &fake_home, tmp.path(), addr, &treated_args);
-
-    assert!(
-        out.status.success(),
-        "lean claude loopback run must succeed; status={} stdout={} stderr={}",
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    assert!(
-        wait_for_marker(&treated_hook_marker, marker_grace),
-        "SessionStart hook from --settings must still fire under lean flags"
-    );
-    // The control launch needed the grace period for its MCP marker, so a
-    // treated server that started late must not slip past an immediate check.
-    assert!(
-        !wait_for_marker(&treated_mcp_marker, marker_grace),
-        "--strict-mcp-config must not start the inherited MCP fixture; marker was written"
+        wait_for_marker(&hook_marker, marker_grace),
+        "control launch must fire the SessionStart hook"
     );
 
     let messages = api.messages_bodies();
     assert!(
-        messages.len() >= 2,
-        "control and treated launches must each send a /messages request; got {}",
+        !messages.is_empty(),
+        "control launch must send a /messages request; got {}",
         messages.len()
     );
-    let control_msg = &messages[0];
+    let raw_msg = messages.last().expect("control /messages body");
     assert!(
-        control_msg.contains(user_sentinel),
-        "control launch must still load user-level CLAUDE.md so the treated exclusion is meaningful"
+        raw_msg.contains(user_sentinel),
+        "control launch must load user-level CLAUDE.md"
     );
-    let raw_msg = messages.last().expect("treated /messages body");
+    assert!(raw_msg.contains(skill_sentinel), "control launch must load user skills");
     assert!(
-        !raw_msg.contains(user_sentinel),
-        "user-level ~/.claude/CLAUDE.md must be excluded by --setting-sources project,local"
-    );
-    assert!(
-        !raw_msg.contains(skill_sentinel),
-        "user skills must be excluded by --disable-slash-commands"
-    );
-    assert!(
-        !raw_msg.contains(mcp_sentinel),
-        "inherited MCP servers must be excluded by --strict-mcp-config"
+        raw_msg.contains(mcp_sentinel),
+        "control launch must load inherited MCP servers"
     );
     assert!(
         raw_msg.contains(repo_sentinel),
@@ -1372,262 +1319,14 @@ fn installed_claude_lean_flags_exclude_user_env_and_keep_hooks_when_present() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    for removed in CLAUDE_BASE_DISALLOWED_TOOLS
-        .iter()
-        .chain(CLAUDE_LEAN_EXTRA_DISALLOWED_TOOLS.iter())
-    {
+    for removed in CLAUDE_BASE_DISALLOWED_TOOLS {
         assert!(
             !tool_names.contains(removed),
             "disallowed built-in tool {removed} must be absent from tools; got {tool_names:?}"
         );
     }
     assert!(
-        !tool_names.contains(&"Skill"),
-        "Skill tool must be absent when --disable-slash-commands is set; got {tool_names:?}"
-    );
-}
-
-/// Collapse a PTY capture for dialog assertions: strip CSI/OSC, drop
-/// whitespace, lowercase. Claude's TUI writes `Yes, I accept` with CUP/CHA
-/// between the words (`Yes,\x1b[9gI\x1b[12gaccept`), so a whitespace-only
-/// collapse cannot match.
-fn collapsed_visible(s: &str) -> String {
-    strip_ansi(s)
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_lowercase()
-}
-
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c != '\u{1b}' {
-            if !c.is_control() {
-                out.push(c);
-            }
-            continue;
-        }
-        match it.peek().copied() {
-            Some('[') => {
-                it.next();
-                for d in it.by_ref() {
-                    if ('\u{40}'..='\u{7e}').contains(&d) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                it.next();
-                while let Some(d) = it.next() {
-                    if d == '\u{07}' {
-                        break;
-                    }
-                    if d == '\u{1b}' && it.peek() == Some(&'\\') {
-                        it.next();
-                        break;
-                    }
-                }
-            }
-            Some(_) => {
-                let _ = it.next();
-            }
-            None => {}
-        }
-    }
-    out
-}
-
-#[test]
-fn collapsed_visible_strips_csi_between_dialog_words() {
-    let raw = "\u{1b}[38;5;153m❯\u{1b}[5gyes,\u{1b}[9gi\u{1b}[12gaccept";
-    assert!(
-        collapsed_visible(raw).contains("yes,iaccept"),
-        "{}",
-        collapsed_visible(raw)
-    );
-}
-
-#[test]
-fn installed_claude_lean_interactive_tui_skips_permission_dialog_when_present() {
-    use crate::conformance::anthropic_loopback::AnthropicSseLoopback;
-    use crate::driver::claude::{CLAUDE_LEAN_PERMISSION_ACKNOWLEDGEMENTS, claude_spawn_args};
-    use crate::driver::{LaunchOptions, SpawnRequest};
-    use std::process::Stdio;
-
-    let Some(claude_bin) = require_or_skip_claude() else {
-        return;
-    };
-
-    let api = AnthropicSseLoopback::spawn().expect("bind loopback mock API");
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    let ws = tmp.path().join("ws");
-    std::fs::create_dir_all(&ws).expect("ws");
-    let ws = ws.canonicalize().expect("canonicalize ws");
-    std::fs::write(ws.join("CLAUDE.md"), "repo rules\n").expect("repo CLAUDE.md");
-
-    let api_key = "sk-ant-test-fixture-not-a-real-key";
-    let mut projects = serde_json::Map::new();
-    projects.insert(
-        ws.display().to_string(),
-        serde_json::json!({"hasTrustDialogAccepted": true}),
-    );
-    if let Some(stripped) = ws.to_str().and_then(|p| p.strip_prefix("/private")) {
-        projects.insert(stripped.to_owned(), serde_json::json!({"hasTrustDialogAccepted": true}));
-    }
-    // Every run gets its own HOME: Claude persists dialog acceptance there, so
-    // a shared one would let an earlier run suppress a later run's dialog.
-    let mut home_count = 0usize;
-    let mut fresh_home = || {
-        home_count += 1;
-        let home = tmp.path().join(format!("home-{home_count}"));
-        std::fs::create_dir_all(home.join(".claude")).expect("home .claude");
-        std::fs::write(
-            home.join(".claude.json"),
-            serde_json::json!({
-                "hasCompletedOnboarding": true,
-                "lastOnboardingVersion": MIN_QUALIFIED_CLAUDE_LEAN_VERSION,
-                "customApiKeyResponses": {"approved": [&api_key[api_key.len() - 20..]], "rejected": []},
-                "projects": projects.clone(),
-            })
-            .to_string(),
-        )
-        .expect("write .claude.json");
-        home
-    };
-
-    let settings_with_acks = tmp.path().join("settings-acks.json");
-    let settings_without_acks = tmp.path().join("settings-empty.json");
-    let mut acks = serde_json::json!({});
-    for (key, enabled) in CLAUDE_LEAN_PERMISSION_ACKNOWLEDGEMENTS {
-        acks[*key] = serde_json::Value::Bool(*enabled);
-    }
-    std::fs::write(&settings_with_acks, acks.to_string()).expect("write acks settings");
-    std::fs::write(&settings_without_acks, "{}\n").expect("write empty settings");
-
-    let pty_script = tmp.path().join("pty_launch.py");
-    std::fs::write(
-        &pty_script,
-        r#"
-import os, pty, re, select, signal, sys, time
-claude, wait, expected = sys.argv[1], float(sys.argv[2]), sys.argv[3].split("|")
-pid, fd = pty.fork()
-if pid == 0:
-    os.execvpe(claude, [claude, *sys.argv[4:]], os.environ)
-buf = b""
-end = time.monotonic() + wait
-ready_at = None
-try:
-    while time.monotonic() < end:
-        r, _, _ = select.select([fd], [], [], 0.2)
-        if fd in r:
-            try:
-                chunk = os.read(fd, 4096)
-            except OSError:
-                break
-            if not chunk:
-                break
-            buf += chunk
-            visible = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", buf)
-            visible = re.sub(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", b"", visible)
-            visible = re.sub(rb"\s+", b"", visible).decode("utf-8", "replace").lower()
-            if all(marker in visible for marker in expected) and ready_at is None:
-                ready_at = time.monotonic()
-        if ready_at is not None and time.monotonic() - ready_at >= 0.5:
-            break
-finally:
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    try:
-        os.waitpid(pid, os.WNOHANG)
-    except ChildProcessError:
-        pass
-sys.stdout.buffer.write(buf)
-"#,
-    )
-    .expect("write pty script");
-
-    // Wait for the expected screen instead of killing a still-starting CLI after
-    // a fixed delay. Keep a short drain window to capture adjacent dialog text.
-    let mut run_tui = |model: &str, non_opus_auto_mode: bool, settings: &std::path::Path, expected: &str| -> String {
-        let home = fresh_home();
-        let args = claude_spawn_args(
-            SpawnRequest {
-                model,
-                effort: None,
-                settings_path: Some(settings),
-                non_opus_auto_mode,
-                permission_mode_override: None,
-                run_id: None,
-            },
-            &LaunchOptions {
-                lean_environment: true,
-                ..LaunchOptions::default()
-            },
-        );
-        let mut cmd = Command::new("python3");
-        cmd.arg(&pty_script)
-            .arg(&claude_bin)
-            .arg("60")
-            .arg(expected)
-            .args(&args)
-            .current_dir(&ws)
-            .env("HOME", &home)
-            .env("TERM", "xterm-256color")
-            .env("CLAUDE_CODE_TMPDIR", tmp.path())
-            .env("ANTHROPIC_BASE_URL", format!("http://{}", api.addr()))
-            .env("ANTHROPIC_API_KEY", api_key)
-            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-            .env_remove("ANTHROPIC_AUTH_TOKEN")
-            .env_remove("BOSS_EVENTS_SOCKET")
-            .stdin(Stdio::null());
-        let out = cmd.output().expect("python3 pty launch");
-        collapsed_visible(&(String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)))
-    };
-
-    // `--dangerously-skip-permissions` path (sonnet, no auto mode).
-    let without = run_tui("sonnet", false, &settings_without_acks, "yes,iaccept");
-    assert!(
-        without.contains("yes,iaccept"),
-        "treated interactive launch without acknowledgement keys must show the bypass dialog; got {without}"
-    );
-    let with_acks = run_tui("sonnet", false, &settings_with_acks, "bypasspermissionson");
-    assert!(
-        !with_acks.contains("yes,iaccept"),
-        "2.1.332 must honour skipDangerousModePermissionPrompt from --settings; got {with_acks}"
-    );
-    assert!(
-        with_acks.contains("bypasspermissionson"),
-        "treated interactive launch with acknowledgements must reach the bypass-permissions prompt; got {with_acks}"
-    );
-
-    // `--permission-mode auto` path used by opus/fable workers.
-    let auto_notice = "letsclaudehandlepermissionprompts";
-    let auto_without = run_tui(
-        "opus",
-        false,
-        &settings_without_acks,
-        "automodeon|letsclaudehandlepermissionprompts",
-    );
-    assert!(
-        auto_without.contains("automodeon") && auto_without.contains(auto_notice),
-        "treated auto-mode launch without acknowledgement keys must show the auto-mode notice; got {auto_without}"
-    );
-    let auto_with = run_tui("opus", false, &settings_with_acks, "automodeon");
-    assert!(
-        auto_with.contains("automodeon"),
-        "treated auto-mode launch with acknowledgements must reach the auto-mode ready marker; got {auto_with}"
-    );
-    assert!(
-        !auto_with.contains(auto_notice),
-        "2.1.332 must honour skipAutoPermissionPrompt from --settings; got {auto_with}"
+        tool_names.contains(&"Skill"),
+        "Skill tool must remain on the usual Claude environment; got {tool_names:?}"
     );
 }

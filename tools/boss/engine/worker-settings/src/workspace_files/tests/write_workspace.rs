@@ -120,7 +120,7 @@ fn write_workspace_files_for_claude_adds_compact_instructions_with_no_flag() {
 }
 
 #[test]
-fn write_workspace_files_with_lean_environment_writes_permission_acknowledgements() {
+fn write_workspace_files_do_not_write_retired_lean_permission_acknowledgements() {
     let _shared = lock_shared_settings_dir();
     let _home = ClaudeConfigGuard::new();
     let dir = TempDir::new().unwrap();
@@ -132,35 +132,16 @@ fn write_workspace_files_with_lean_environment_writes_permission_acknowledgement
         boss_event_path: PathBuf::from("/tmp/boss-event"),
         ..sample_input()
     };
-    let untreated = write_workspace_files(&input, &ClaudeDriver).unwrap();
-    let untreated_settings: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&untreated.settings_path).unwrap()).unwrap();
-    assert!(untreated_settings.get("skipDangerousModePermissionPrompt").is_none());
-    assert!(untreated_settings.get("skipAutoPermissionPrompt").is_none());
-
-    let treated = write_workspace_files_with_options(
-        &input,
-        &ClaudeDriver,
-        &crate::driver::LaunchOptions {
-            lean_environment: true,
-            ..crate::driver::LaunchOptions::default()
-        },
-    )
-    .unwrap();
-    let treated_settings: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&treated.settings_path).unwrap()).unwrap();
-    for (key, enabled) in crate::driver::claude::CLAUDE_LEAN_PERMISSION_ACKNOWLEDGEMENTS {
-        assert_eq!(
-            treated_settings[*key],
-            serde_json::Value::Bool(*enabled),
-            "lean --settings must carry {key}"
-        );
-    }
+    let written = write_workspace_files(&input, &ClaudeDriver).unwrap();
+    let settings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&written.settings_path).unwrap()).unwrap();
+    assert!(settings.get("skipDangerousModePermissionPrompt").is_none());
+    assert!(settings.get("skipAutoPermissionPrompt").is_none());
     assert!(
-        treated_settings["hooks"]
+        settings["hooks"]
             .as_object()
             .is_some_and(|h| h.contains_key("SessionStart")),
-        "lean --settings must still carry hooks"
+        "control --settings must still carry hooks"
     );
 }
 

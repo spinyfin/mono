@@ -23,13 +23,6 @@ pub struct LaunchOptions {
     pub disable_claude_noninteractive: bool,
     /// Runtime native admission switches used when spawning or resuming a worker.
     pub boundary_control: Option<crate::BoundaryControlOptions>,
-    /// Launch Claude without the personal environment: disable skills and slash commands, ignore inherited MCP
-    /// servers, exclude the user-level `CLAUDE.md` and `~/.claude/settings.json` via `--setting-sources project,local`
-    /// (user `permissions` / `autoMode` settings are dropped; the worker `--settings` file supplies the bypass/auto
-    /// acknowledgement keys so treated interactive launches do not stop on "Yes, I accept"), and remove unused
-    /// built-in tools by name. `false` keeps today's launch line.
-    #[builder(default)]
-    pub lean_environment: bool,
     /// Codex `background_terminal_max_timeout` in milliseconds: the longest
     /// an empty `write_stdin` poll may wait for a running command. `None`
     /// keeps Codex's own default (300000). Legacy polling guidance uses the

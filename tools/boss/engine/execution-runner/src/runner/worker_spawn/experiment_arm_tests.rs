@@ -1112,7 +1112,7 @@ async fn retired_terse_instructions_stop_old_arms_on_subsequent_launches() {
 #[tokio::test]
 async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experiment_on_other_driver() {
     use crate::feature_flags::{
-        CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, FeatureFlagsStore,
+        FeatureFlagsStore, INVESTIGATION_ROUTING_AB_SPLIT_FLAG, INVESTIGATION_ROUTING_EXPERIMENT,
     };
     use boss_protocol::{CreateChoreInput, CreateExecutionInput, ExecutionKind};
 
@@ -1121,8 +1121,8 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
     let flags_dir = tempfile::tempdir().unwrap();
     let flags = std::sync::Arc::new(FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml")));
     flags.load().unwrap();
-    flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
-    flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+    flags.set(INVESTIGATION_ROUTING_EXPERIMENT, true).unwrap();
+    flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
 
     let product = crate::test_support::create_test_product(&db);
 
@@ -1161,7 +1161,7 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
     assert_eq!(grok_composed.spawn_config.driver, "grok");
     assert_eq!(
         grok_composed.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"claude_lean_environment_v2":"not_applicable"}"#)
+        Some(r#"{"investigation_routing":"not_applicable"}"#)
     );
 
     let claude_task = db
@@ -1199,15 +1199,14 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
     assert_eq!(claude_composed.spawn_config.driver, "claude");
     assert_eq!(
         claude_composed.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"claude_lean_environment_v2":"treatment"}"#)
+        Some(r#"{"investigation_routing":"treatment"}"#)
     );
 }
 
 #[tokio::test]
 async fn ci_fix_standard_tier_v2_applicability_driver_matches_launched_driver() {
     use crate::feature_flags::{
-        CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_V2_EXPERIMENT,
-        CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, FeatureFlagsStore,
+        CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_V2_EXPERIMENT, FeatureFlagsStore,
     };
     use boss_protocol::{
         CREATED_VIA_CI_FIX_PREFIX, CreateExecutionInput, CreateProjectInput, CreateTaskInput, EffortLevel,
@@ -1238,8 +1237,6 @@ async fn ci_fix_standard_tier_v2_applicability_driver_matches_launched_driver() 
     let flags_dir = tempfile::tempdir().unwrap();
     let flags = std::sync::Arc::new(FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml")));
     flags.load().unwrap();
-    flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
-    flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
     flags.set(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, true).unwrap();
     flags.set(CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG, false).unwrap();
 
@@ -1283,11 +1280,11 @@ async fn ci_fix_standard_tier_v2_applicability_driver_matches_launched_driver() 
     assert_eq!(composed_yielded.spawn_config.matched_experiments, Some(vec![]));
     assert_eq!(
         composed_yielded.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"ci_fix_standard_tier_v2":"treatment","claude_lean_environment_v2":"treatment"}"#)
+        Some(r#"{"ci_fix_standard_tier_v2":"treatment"}"#)
     );
 
-    // Case 2: Standard CI-fix revision keeps the `grok` driver, steps effort down
-    // from `Medium` to `Small`, and records `claude_lean_environment_v2` as `not_applicable`.
+    // Case 2: Standard CI-fix revision keeps the `grok` driver and steps effort
+    // down from `Medium` to `Small`.
     let task_standard = db
         .fixture_task(
             CreateTaskInput::builder()
@@ -1332,13 +1329,13 @@ async fn ci_fix_standard_tier_v2_applicability_driver_matches_launched_driver() 
     );
     assert_eq!(
         composed_standard.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"ci_fix_standard_tier_v2":"treatment","claude_lean_environment_v2":"not_applicable"}"#)
+        Some(r#"{"ci_fix_standard_tier_v2":"treatment"}"#)
     );
 }
 
 #[tokio::test]
 async fn compose_worker_spawn_with_feature_flags_fails_closed_on_unknown_driver() {
-    use crate::feature_flags::{CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, FeatureFlagsStore};
+    use crate::feature_flags::{FeatureFlagsStore, INVESTIGATION_ROUTING_EXPERIMENT};
     use boss_protocol::{CreateChoreInput, CreateExecutionInput, ExecutionKind};
 
     let workspace = tempfile::tempdir().unwrap();
@@ -1346,7 +1343,7 @@ async fn compose_worker_spawn_with_feature_flags_fails_closed_on_unknown_driver(
     let flags_dir = tempfile::tempdir().unwrap();
     let flags = std::sync::Arc::new(FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml")));
     flags.load().unwrap();
-    flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+    flags.set(INVESTIGATION_ROUTING_EXPERIMENT, true).unwrap();
 
     let product = crate::test_support::create_test_product(&db);
     let task = db
