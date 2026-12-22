@@ -159,12 +159,21 @@ mod scale {
         let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let product = create_test_product(&db);
         let project = project(&db, &product.id);
-        let index_sql: String = {
-            let conn = db.connect().unwrap();
-            conn.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
-            INSERT INTO work_executions(id,work_item_id,kind,status,repo_remote_url,created_at,last_error)
-            SELECT 'history-'||i,'fixture','chore_implementation','completed','repo',CAST(i AS TEXT),printf('%02048d',0) FROM n").unwrap();
-            let sql = conn
+        // Detach `WorkDb` while seeding the 50,000-row / 100 MB history on a
+        // raw connection, then restore WAL before reattaching `WorkDb` and the
+        // 61 concurrent readers.
+        drop(db);
+        let mut index_sql = String::new();
+        crate::test_support::seed_existing_raw(&path, true, |conn| {
+            conn.execute_batch(
+                "BEGIN;
+                 WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
+                 INSERT INTO work_executions(id,work_item_id,kind,status,repo_remote_url,created_at,last_error)
+                 SELECT 'history-'||i,'fixture','chore_implementation','completed','repo',CAST(i AS TEXT),printf('%02048d',0) FROM n;
+                 COMMIT;",
+            )
+            .unwrap();
+            index_sql = conn
                 .query_row(
                     "SELECT sql FROM sqlite_master WHERE name='work_executions_in_flight_idx'",
                     [],
@@ -172,8 +181,8 @@ mod scale {
                 )
                 .unwrap();
             conn.execute_batch("DROP INDEX work_executions_in_flight_idx").unwrap();
-            sql
-        };
+        });
+        let db = WorkDb::open_existing(path.clone()).unwrap();
         // Reproduce the original 61-way full-row scan on a synthetic history.
         // Report timing rather than asserting a machine-dependent wall-clock bound.
         let old_barrier = Arc::new(Barrier::new(61));

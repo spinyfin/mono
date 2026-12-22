@@ -208,19 +208,19 @@ DROP TABLE seed_n;
 /// copy from [`open_seeded`] and never write to this file.
 static SEEDED: LazyLock<(tempfile::TempDir, PathBuf)> = LazyLock::new(|| {
     let (dir, path) = disk_db_path("wait-scale-fixture");
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    {
-        let conn = db.connect().unwrap();
-        conn.execute_batch(FIXTURE_PRAGMAS).unwrap();
+    crate::test_support::seed_from_template(&path, false, |conn| {
         conn.execute_batch(&format!("BEGIN; {SEED_SQL} COMMIT;")).unwrap();
         assert!(
             !conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap(),
             "the seed must satisfy every foreign key"
         );
-    }
-    drop(db);
+    });
     (dir, path)
 });
+
+pub(super) fn seeded_path() -> &'static Path {
+    &SEEDED.1
+}
 
 /// A writable copy of the seeded fixture, attached without `init` so the
 /// schema is exactly the one the seeded file was built with.

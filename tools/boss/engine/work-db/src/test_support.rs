@@ -7,6 +7,8 @@ pub use resources::{install_peak_memory_report, rusage_cpu_seconds, rusage_max_r
 
 mod db_template;
 pub use db_template::open_with_cached_schema;
+#[cfg(test)]
+pub(crate) use db_template::{open_seeded_wal_db, seed_existing_raw, seed_from_template};
 
 /// Counts SQLite VM work independently of host load. Install after seeding;
 /// this replaces the fixture connection's progress callback until it closes.

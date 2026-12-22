@@ -49,11 +49,10 @@ ANALYZE;
 #[test]
 #[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn usage_overview_refresh_at_scale() {
-    let (_dir, db) = crate::test_support::open_db();
-    let conn = db.connect().unwrap();
-    conn.execute_batch(include_str!(env!("BOSS_USAGE_SEED_SQL"))).unwrap();
-    conn.execute_batch(SEED).unwrap();
-    drop(conn);
+    let (_dir, db) = crate::test_support::open_seeded_wal_db(|conn| {
+        conn.execute_batch(include_str!(env!("BOSS_USAGE_SEED_SQL"))).unwrap();
+        conn.execute_batch(SEED).unwrap();
+    });
 
     let query = UsageRowsQuery::builder()
         .since_epoch_s(SINCE)

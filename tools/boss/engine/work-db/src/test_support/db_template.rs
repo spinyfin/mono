@@ -43,6 +43,49 @@ pub(super) fn copy_to(path: &Path) {
     std::fs::copy(TEMPLATE.path().join("schema.db"), path).unwrap();
 }
 
+#[cfg(test)]
+const FAST_SEED_PRAGMAS: &str =
+    "PRAGMA foreign_keys = ON; PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; PRAGMA temp_store = MEMORY;";
+
+/// Copy the migrated schema template to `path` and run `seed` on a raw
+/// connection without `WorkDb`'s per-row diagnostic observers or WAL commits.
+/// When `restore_wal` is true, switches `path` back to `WAL` before closing
+/// so `WorkDb::open_existing` attaches to a clean WAL database identical to
+/// `open_db()`.
+#[cfg(test)]
+pub(crate) fn seed_from_template(path: &Path, restore_wal: bool, seed: impl FnOnce(&Connection)) {
+    copy_to(path);
+    seed_existing_raw(path, restore_wal, seed);
+}
+
+/// Run bulk fixture setup on an unattached database file in memory-journal
+/// mode, optionally restoring `WAL` before closing. No other connection may be
+/// attached to `path` while this runs.
+#[cfg(test)]
+pub(crate) fn seed_existing_raw(path: &Path, restore_wal: bool, seed: impl FnOnce(&Connection)) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(FAST_SEED_PRAGMAS).unwrap();
+    seed(&conn);
+    if restore_wal {
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal", "restoring WAL journal mode after raw fixture seed");
+    }
+}
+
+/// Open an isolated WAL `WorkDb` seeded on a raw connection from the cached
+/// schema template. The returned `WorkDb` has a cold page cache, normal WAL
+/// and `synchronous = NORMAL` settings, and full diagnostic observers enabled
+/// for the measured interval.
+#[cfg(test)]
+pub(crate) fn open_seeded_wal_db(seed: impl FnOnce(&Connection)) -> (TempDir, WorkDb) {
+    crate::test_support::install_peak_memory_report();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("state.db");
+    seed_from_template(&path, true, seed);
+    let db = WorkDb::open_existing(path).unwrap();
+    (dir, db)
+}
+
 /// Give a database file that does not exist yet the migrated schema, so
 /// opening it replays no migrations. Returns false, leaving the path alone,
 /// whenever startup has to see what is there instead: a database, a leftover
@@ -275,5 +318,24 @@ mod tests {
         drop(reader);
         first.init().unwrap();
         assert_eq!(first.get_metadata("fixture-only").unwrap().as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn raw_seeded_wal_fixtures_preserve_wal_foreign_keys_and_isolation() {
+        let (_first_dir, first) = open_seeded_wal_db(|conn| {
+            conn.execute("INSERT INTO metadata(key, value) VALUES ('seeded', 'first')", [])
+                .unwrap();
+        });
+        let (_second_dir, second) = open_seeded_wal_db(|conn| {
+            conn.execute("INSERT INTO metadata(key, value) VALUES ('seeded', 'second')", [])
+                .unwrap();
+        });
+        assert_eq!(first.get_metadata("seeded").unwrap().as_deref(), Some("first"));
+        assert_eq!(second.get_metadata("seeded").unwrap().as_deref(), Some("second"));
+        let conn = first.connect().unwrap();
+        let journal: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let fk: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert_eq!(journal, "wal");
+        assert!(fk);
     }
 }

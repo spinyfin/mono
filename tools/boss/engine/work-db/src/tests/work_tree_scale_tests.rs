@@ -14,11 +14,10 @@ const FIXTURE_PRAGMAS: &str = "PRAGMA synchronous = OFF; PRAGMA journal_mode = M
 /// to this file.
 static SEEDED: LazyLock<(tempfile::TempDir, PathBuf)> = LazyLock::new(|| {
     let (dir, path) = disk_db_path("scale-fixture");
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    seed(&db.connect().unwrap());
-    // The in-memory journal leaves nothing beside the database file, and
-    // closing the only connection means no page is still unwritten.
-    drop(db);
+    // Seed on a raw connection so ~63k inserted rows do not pay per-statement
+    // Rust FFI loops or WorkDb diagnostic hook callbacks. The in-memory journal
+    // leaves nothing beside the database file when closed.
+    crate::test_support::seed_from_template(&path, false, seed);
     (dir, path)
 });
 
@@ -33,174 +32,114 @@ pub(super) fn open_seeded(label: &str) -> (tempfile::TempDir, WorkDb) {
     (dir, db)
 }
 
+const SEED_SQL: &str = r#"
+BEGIN;
+
+WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 4)
+INSERT INTO products(id, name, slug, status, created_at, updated_at)
+SELECT 'scale-product-' || i, 'scale-product-' || i, 'scale-product-' || i, 'active', '1', '1'
+FROM s;
+
+WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 130)
+INSERT INTO projects(id, product_id, name, slug, status, priority, created_at, updated_at)
+SELECT 'scale-project-' || i, 'scale-product-0', 'scale-project-' || i, 'scale-project-' || i,
+       'active', 'medium', '1', '1'
+FROM s;
+
+-- Put the large board in one product; reserve four small empty products.
+-- Fixed 3 KiB briefs approximate the observed multi-megabyte tree without
+-- claiming to reproduce unknown production text or revision topology.
+WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 8029)
+INSERT INTO tasks(id, product_id, project_id, kind, name, description, status, created_at, updated_at,
+                  pr_url, pr_head_sha, parent_task_id, completed_at)
+SELECT 'scale-task-' || i,
+       'scale-product-0',
+       'scale-project-' || ((i / 4) % 131),
+       CASE WHEN i % 4 = 3 THEN 'revision' ELSE 'project_task' END,
+       'scale-task-' || i,
+       replace(printf('%.96c', 'x'), 'x', 'Synthetic work item description. '),
+       CASE WHEN i < 6640 THEN 'done'
+            WHEN i < 7085 THEN 'archived'
+            WHEN i < 7435 THEN 'in_review'
+            WHEN i < 7756 THEN 'todo'
+            WHEN i < 7953 THEN 'blocked'
+            ELSE 'active' END,
+       '1', '1',
+       'https://github.com/example/fixture/pull/' || (i + 1),
+       'synthetic-head',
+       CASE WHEN i % 4 = 3 THEN 'scale-task-' || (i - 1) END,
+       CASE WHEN i < 6640 THEN '1' END
+FROM s;
+
+WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 21126)
+INSERT INTO work_executions(id, work_item_id, kind, status, repo_remote_url, created_at, finished_at)
+SELECT 'scale-exec-' || i,
+       'scale-task-' || CASE WHEN i < 1818 THEN i * 4 ELSE i % 8030 END,
+       'pr_review', 'completed', 'https://github.com/example/fixture', '1', '2'
+FROM s;
+
+WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 19702)
+INSERT INTO work_runs(id, execution_id, agent_id, status, created_at, finished_at)
+SELECT 'scale-run-' || i, 'scale-exec-' || i, 'synthetic', 'completed', '1', '2'
+FROM s;
+
+WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 4130)
+INSERT INTO worker_proposals(id, execution_id, work_item_id, kind, payload_json, idempotency_key, state, created_at)
+SELECT 'scale-proposal-' || i,
+       'scale-exec-' || i,
+       'scale-task-' || CASE WHEN i < 1818 THEN i * 4 ELSE i % 8030 END,
+       'done', '{}', 'scale-proposal-' || i, 'applied', '1'
+FROM s;
+
+WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 785)
+INSERT INTO pr_review_batches(id, cycle_root_id, base_sha, classification_json, created_at, phase,
+                              pr_number, pr_url, status, target_sha, updated_at)
+SELECT 'scale-batch-' || i, 'scale-task-' || (i * 4), 'base', '{}', '1', 'pre_merge',
+       i + 1, 'https://github.com/example/fixture/pull/1', 'completed', 'synthetic-head', '2'
+FROM s;
+
+WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 1817)
+INSERT INTO pr_review_verdicts(id, execution_id, work_item_id, head_sha, gate_outcome, created_at)
+SELECT 'scale-verdict-' || i, 'scale-exec-' || i, 'scale-task-' || (i * 4),
+       'synthetic-head', 'completed_clean', '2'
+FROM s;
+
+-- Guide history and epochs in another product must not enlarge a board
+-- or single-card lookup's result set.
+CREATE TEMP TABLE unrelated_n(i INTEGER PRIMARY KEY);
+WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 1999)
+INSERT INTO unrelated_n SELECT i FROM s;
+
+INSERT INTO tasks(id, product_id, kind, name, status, created_at, updated_at)
+SELECT 'unrelated-task-' || i, 'scale-product-1', 'chore', 'unrelated-task-' || i, 'done', '1', '1'
+FROM unrelated_n;
+
+INSERT INTO pr_review_guide_source_series(id, root_task_id, canonical_pr_url, selected_comparison_id,
+                                          guide_lifecycle, created_at, updated_at)
+SELECT 'unrelated-series-' || i, 'unrelated-task-' || i,
+       'https://github.com/example/unrelated/pull/' || i,
+       'unrelated-comparison-' || i, 'failed', '1', '1'
+FROM unrelated_n;
+
+INSERT INTO pr_review_guide_source_comparisons(id, series_id, observation_sequence, observed_base_sha,
+                                               merge_base_sha, head_sha, trigger, packet_hash, complete, captured_at)
+SELECT 'unrelated-comparison-' || i, 'unrelated-series-' || i, 1, 'base', 'base', 'head',
+       'manual', 'hash', 1, '1'
+FROM unrelated_n;
+
+INSERT INTO pr_review_guide_attempts(id, series_id, comparison_id, request_epoch, ordinal, status,
+                                     prompt_version, error, created_at, finished_at)
+SELECT 'unrelated-attempt-' || i, 'unrelated-series-' || i, 'unrelated-comparison-' || i,
+       0, 1, 'failed', 'v1', 'unrelated failure', '1', '2'
+FROM unrelated_n;
+
+DROP TABLE unrelated_n;
+COMMIT;
+"#;
+
 fn seed(conn: &Connection) {
     conn.execute_batch(FIXTURE_PRAGMAS).unwrap();
-    conn.execute_batch("BEGIN").unwrap();
-    {
-        let mut insert_product = conn
-            .prepare(
-                "INSERT INTO products(id,name,slug,status,created_at,updated_at) VALUES (?1,?1,?1,'active','1','1')",
-            )
-            .unwrap();
-        for i in 0..5 {
-            insert_product.execute([format!("scale-product-{i}")]).unwrap();
-        }
-    }
-    {
-        let mut insert_project = conn
-            .prepare("INSERT INTO projects(id,product_id,name,slug,status,priority,created_at,updated_at) VALUES (?1,'scale-product-0',?1,?1,'active','medium','1','1')")
-            .unwrap();
-        for i in 0..131 {
-            insert_project.execute([format!("scale-project-{i}")]).unwrap();
-        }
-    }
-    // Put the large board in one product; reserve four small empty products.
-    // Fixed 3 KiB briefs approximate the observed multi-megabyte tree without
-    // claiming to reproduce unknown production text or revision topology.
-    let description = "Synthetic work item description. ".repeat(96);
-    {
-        let mut insert_task = conn
-            .prepare("INSERT INTO tasks(id,product_id,project_id,kind,name,description,status,created_at,updated_at,pr_url,pr_head_sha,parent_task_id,completed_at) VALUES (?1,'scale-product-0',?2,?3,?1,?4,?5,'1','1',?6,'synthetic-head',?7,?8)")
-            .unwrap();
-        for i in 0..8030 {
-            let status = match i {
-                0..6640 => "done",
-                6640..7085 => "archived",
-                7085..7435 => "in_review",
-                7435..7756 => "todo",
-                7756..7953 => "blocked",
-                _ => "active",
-            };
-            let parent = (i % 4 == 3).then(|| format!("scale-task-{}", i - 1));
-            let kind = if parent.is_some() { "revision" } else { "project_task" };
-            insert_task
-                .execute(params![
-                    format!("scale-task-{i}"),
-                    format!("scale-project-{}", (i / 4) % 131),
-                    kind,
-                    description,
-                    status,
-                    format!("https://github.com/example/fixture/pull/{}", i + 1),
-                    parent,
-                    (status == "done").then_some("1")
-                ])
-                .unwrap();
-        }
-    }
-    {
-        let mut insert_execution = conn
-            .prepare("INSERT INTO work_executions(id,work_item_id,kind,status,repo_remote_url,created_at,finished_at) VALUES (?1,?2,'pr_review','completed','https://github.com/example/fixture','1','2')")
-            .unwrap();
-        for i in 0..21127 {
-            insert_execution
-                .execute(params![
-                    format!("scale-exec-{i}"),
-                    format!("scale-task-{}", if i < 1818 { i * 4 } else { i % 8030 })
-                ])
-                .unwrap();
-        }
-    }
-    {
-        let mut insert_run = conn
-            .prepare(
-                "INSERT INTO work_runs(id,execution_id,agent_id,status,created_at,finished_at) VALUES (?1,?2,'synthetic','completed','1','2')",
-            )
-            .unwrap();
-        for i in 0..19703 {
-            insert_run
-                .execute(params![format!("scale-run-{i}"), format!("scale-exec-{i}")])
-                .unwrap();
-        }
-    }
-    {
-        let mut insert_proposal = conn
-            .prepare("INSERT INTO worker_proposals(id,execution_id,work_item_id,kind,payload_json,idempotency_key,state,created_at) VALUES (?1,?2,?3,'done','{}',?1,'applied','1')")
-            .unwrap();
-        for i in 0..4131 {
-            insert_proposal
-                .execute(params![
-                    format!("scale-proposal-{i}"),
-                    format!("scale-exec-{i}"),
-                    format!("scale-task-{}", if i < 1818 { i * 4 } else { i % 8030 })
-                ])
-                .unwrap();
-        }
-    }
-    {
-        let mut insert_batch = conn
-            .prepare("INSERT INTO pr_review_batches(id,cycle_root_id,base_sha,classification_json,created_at,phase,pr_number,pr_url,status,target_sha,updated_at) VALUES (?1,?2,'base','{}','1','pre_merge',?3,'https://github.com/example/fixture/pull/1','completed','synthetic-head','2')")
-            .unwrap();
-        for i in 0..786 {
-            insert_batch
-                .execute(params![
-                    format!("scale-batch-{i}"),
-                    format!("scale-task-{}", i * 4),
-                    i + 1
-                ])
-                .unwrap();
-        }
-    }
-    {
-        let mut insert_verdict = conn
-            .prepare("INSERT INTO pr_review_verdicts(id,execution_id,work_item_id,head_sha,gate_outcome,created_at) VALUES (?1,?2,?3,'synthetic-head','completed_clean','2')")
-            .unwrap();
-        for i in 0..1818 {
-            insert_verdict
-                .execute(params![
-                    format!("scale-verdict-{i}"),
-                    format!("scale-exec-{i}"),
-                    format!("scale-task-{}", i * 4)
-                ])
-                .unwrap();
-        }
-    }
-    // Guide history and epochs in another product must not enlarge a board
-    // or single-card lookup's result set.
-    {
-        let mut insert_unrelated = conn
-            .prepare(
-                "INSERT INTO tasks(id, product_id, kind, name, status, created_at, updated_at)
-             VALUES (?1, 'scale-product-1', 'chore', ?1, 'done', '1', '1')",
-            )
-            .unwrap();
-        let mut insert_series = conn
-            .prepare(
-                "INSERT INTO pr_review_guide_source_series(id, root_task_id, canonical_pr_url, selected_comparison_id, guide_lifecycle, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'failed', '1', '1')",
-            )
-            .unwrap();
-        let mut insert_comparison = conn
-            .prepare(
-                "INSERT INTO pr_review_guide_source_comparisons(id, series_id, observation_sequence, observed_base_sha, merge_base_sha, head_sha, trigger, packet_hash, complete, captured_at)
-             VALUES (?1, ?2, 1, 'base', 'base', 'head', 'manual', 'hash', 1, '1')",
-            )
-            .unwrap();
-        let mut insert_attempt = conn
-            .prepare(
-                "INSERT INTO pr_review_guide_attempts(id, series_id, comparison_id, request_epoch, ordinal, status, prompt_version, error, created_at, finished_at)
-             VALUES (?1, ?2, ?3, 0, 1, 'failed', 'v1', 'unrelated failure', '1', '2')",
-            )
-            .unwrap();
-        for i in 0..2000 {
-            let root = format!("unrelated-task-{i}");
-            let series = format!("unrelated-series-{i}");
-            let comparison = format!("unrelated-comparison-{i}");
-            insert_unrelated.execute([&root]).unwrap();
-            insert_series
-                .execute(params![
-                    &series,
-                    &root,
-                    format!("https://github.com/example/unrelated/pull/{i}"),
-                    &comparison
-                ])
-                .unwrap();
-            insert_comparison.execute(params![&comparison, &series]).unwrap();
-            insert_attempt
-                .execute(params![format!("unrelated-attempt-{i}"), &series, &comparison])
-                .unwrap();
-        }
-    }
-    conn.execute_batch("COMMIT").unwrap();
+    conn.execute_batch(SEED_SQL).unwrap();
 }
 
 #[test]
