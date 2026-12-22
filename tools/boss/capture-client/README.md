@@ -47,9 +47,13 @@ can connect `admission_switch()` to their runtime kill switch. Turning it off
 stops new admissions and probes while preserving recovery operations.
 
 SQLite with full synchronous commits records a request's canonical content hash
-and destination before `SubmitJob`. A process lock prevents competing owners of
-one journal. A lost reply is reconciled by UUID on that same host. An unreachable
-host or missing record returns the typed `OutcomeUnknown` error containing the
+and destination before `SubmitJob`. A process lock prevents competing writers of
+one journal. Status, watch, cancel and download open the journal read-only
+without that lock, so the operator binary can inspect a live consumer's journal.
+A lost reply is reconciled by UUID on that same host. If that host answers
+`GetJob` with `NotFound`, the same request (and upload, if any) is submitted
+again to that same host: the server treats identical resubmissions as idempotent.
+An unreachable host returns the typed `OutcomeUnknown` error containing the
 request ID. Neither a transport error nor a missing lookup allows another host
 to run that request: an earlier RPC can still be committing. Replays after client
 restart query the original host even if inventory has removed it. Keep the same
@@ -88,12 +92,14 @@ The `capture-client` operator binary accepts `--inventory`, `--certificate`,
 `--private-key`, `--ca`, `--journal`, and `--timeout-seconds`. Its commands are
 `submit --repository mono --commit <sha> --plan <plan.json>`, `status <request>`,
 `watch <request> --cursor <cursor>`, `cancel <request>`,
-`download <request> <artifact> <partial-file>`, and `archive`. Use a dedicated
-partial output file for diagnostics. Submission prints `request_id=` and
-`deadline_unix_ms=` before contacting hosts. Replaying the same request passes
-`--request-id` and `--deadline-unix-ms` from that output so the content hash
-matches. `archive --older-than-seconds 0` drops every completed mapping;
-unresolved rows stay.
+`download <request> <artifact> <partial-file>`, and `archive`. `submit` and
+`archive` take exclusive ownership of the journal. `status`, `watch`, `cancel`
+and `download` open it read-only and can run against a live consumer's journal.
+Use a dedicated partial output file for diagnostics. Submission prints
+`request_id=` and `deadline_unix_ms=` before contacting hosts. Replaying the
+same request passes `--request-id` and `--deadline-unix-ms` from that output so
+the content hash matches. `archive --older-than-seconds 0` drops every completed
+mapping; unresolved rows stay.
 
 Run `bazel test //tools/boss/capture-client:router_test`. Tests use the real mTLS
 service and its durable spool, with controlled runner effects. They provide no

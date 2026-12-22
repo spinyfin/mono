@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use capture_protocol::plan::CapturePlan;
+use capture_protocol::rejection::{PUSHBACK_MS_KEY, SLOT_KEY, SLOT_QUARANTINED};
 use capture_protocol::request::request_hash;
 use capture_protocol::v1::job_reference::Key;
 use capture_protocol::v1::*;
@@ -230,7 +231,7 @@ pub(crate) fn exhausted(reason: &str) -> Refusal {
     let mut status = Status::resource_exhausted(format!("{reason}; retry after {RETRY_AFTER_MS} ms"));
     status
         .metadata_mut()
-        .insert("grpc-retry-pushback-ms", MetadataValue::from(RETRY_AFTER_MS));
+        .insert(PUSHBACK_MS_KEY, MetadataValue::from(RETRY_AFTER_MS));
     status.into()
 }
 
@@ -239,10 +240,10 @@ fn host_quarantined() -> Refusal {
     let mut status = Status::failed_precondition("host is quarantined");
     status
         .metadata_mut()
-        .insert("capture-slot", MetadataValue::from_static("quarantined"));
+        .insert(SLOT_KEY, MetadataValue::from_static(SLOT_QUARANTINED));
     status
         .metadata_mut()
-        .insert("grpc-retry-pushback-ms", MetadataValue::from(RETRY_AFTER_MS));
+        .insert(PUSHBACK_MS_KEY, MetadataValue::from(RETRY_AFTER_MS));
     status.into()
 }
 

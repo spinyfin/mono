@@ -5,6 +5,7 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use capture_protocol::rejection::{PUSHBACK_MS_KEY, SLOT_KEY, SLOT_QUARANTINED};
 use capture_protocol::sha256_hex;
 use capture_protocol::source::content_digest;
 use capture_protocol::v1::job_reference::Key;
@@ -128,7 +129,7 @@ fn one_job_holds_the_slot_and_nothing_queues() {
     let second = request(2);
     let busy = jobs.submit(CLIENT, second.clone()).unwrap_err();
     assert_eq!(busy.code(), Code::ResourceExhausted);
-    let delay = busy.metadata().get("grpc-retry-pushback-ms").unwrap();
+    let delay = busy.metadata().get(PUSHBACK_MS_KEY).unwrap();
     assert_eq!(delay.to_str().unwrap(), RETRY_AFTER_MS.to_string());
     assert_eq!(jobs.health().0, SlotState::Busy);
     // An identical resubmission of the running job is not "busy".
@@ -178,10 +179,10 @@ fn unverified_cleanup_quarantines_the_host_across_restarts() {
     let refused = jobs.submit(CLIENT, request(2)).unwrap_err();
     assert_eq!(refused.code(), Code::FailedPrecondition);
     assert_eq!(
-        refused.metadata().get("capture-slot").unwrap().to_str().unwrap(),
-        "quarantined"
+        refused.metadata().get(SLOT_KEY).unwrap().to_str().unwrap(),
+        SLOT_QUARANTINED
     );
-    let delay = refused.metadata().get("grpc-retry-pushback-ms").unwrap();
+    let delay = refused.metadata().get(PUSHBACK_MS_KEY).unwrap();
     assert_eq!(delay.to_str().unwrap(), RETRY_AFTER_MS.to_string());
 }
 

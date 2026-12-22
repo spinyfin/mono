@@ -1,5 +1,6 @@
 //! Independent capture wire contract; no engine or spoke dependencies.
 pub mod plan;
+pub mod rejection;
 pub mod request;
 pub mod source;
 

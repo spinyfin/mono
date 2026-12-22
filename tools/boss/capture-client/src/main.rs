@@ -29,6 +29,7 @@ struct Args {
 #[derive(Subcommand)]
 enum Action {
     /// Submit a pinned remote revision and print its durable request ID.
+    /// Takes exclusive ownership of the journal.
     Submit {
         #[arg(long)]
         repository: String,
@@ -45,25 +46,29 @@ enum Action {
         #[arg(long)]
         deadline_unix_ms: Option<u64>,
     },
-    Status {
-        request_id: String,
-    },
-    Cancel {
-        request_id: String,
-    },
+    /// Query the pinned host. Opens the journal read-only, so it can inspect a
+    /// live consumer's journal.
+    Status { request_id: String },
+    /// Cancel the pinned job. Opens the journal read-only, so it can inspect a
+    /// live consumer's journal.
+    Cancel { request_id: String },
+    /// Stream events from the pinned host. Opens the journal read-only, so it
+    /// can inspect a live consumer's journal.
     Watch {
         request_id: String,
         #[arg(long, default_value_t = 0)]
         cursor: u64,
     },
     /// Resume into a caller-selected partial file, verifying size and digest.
+    /// Opens the journal read-only, so it can inspect a live consumer's journal.
     Download {
         request_id: String,
         artifact: String,
         output: PathBuf,
     },
     /// Drop completed journal mappings older than the given age. Unresolved
-    /// requests are kept so a replay can still find its host.
+    /// requests are kept so a replay can still find its host. Takes exclusive
+    /// ownership of the journal.
     Archive {
         #[arg(long, default_value_t = COMPLETED_RETENTION_MS / 1000)]
         older_than_seconds: u64,
@@ -74,15 +79,16 @@ enum Action {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_writer(std::io::stderr).init();
     let args = Args::parse();
-    let router = Router::open(
-        ConfigFiles {
-            inventory: args.inventory,
-            certificate: args.certificate,
-            private_key: args.private_key,
-            ca: args.ca,
-        },
-        &args.journal,
-    )?;
+    let config = ConfigFiles {
+        inventory: args.inventory,
+        certificate: args.certificate,
+        private_key: args.private_key,
+        ca: args.ca,
+    };
+    let router = match &args.action {
+        Action::Submit { .. } | Action::Archive { .. } => Router::open(config, &args.journal)?,
+        _ => Router::open_read_only(config, &args.journal)?,
+    };
     let deadline = Instant::now() + Duration::from_secs(args.timeout_seconds);
     match args.action {
         Action::Submit {

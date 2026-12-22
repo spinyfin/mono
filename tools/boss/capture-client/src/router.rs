@@ -7,10 +7,13 @@ use std::sync::{
 
 use anyhow::{Result, ensure};
 use capture_protocol::plan::{CapturePlan, required_modes};
+use capture_protocol::rejection::{PUSHBACK_MS_KEY, SLOT_KEY, SLOT_QUARANTINED};
 use capture_protocol::request::request_hash;
 use capture_protocol::v1::*;
 use tokio::time::Instant;
 use tonic::Code;
+
+const DEFAULT_BUSY_PUSHBACK: std::time::Duration = std::time::Duration::from_secs(1);
 
 use crate::{
     ConfigFiles, Host, Upload, backoff, bounded,
@@ -86,6 +89,17 @@ impl Router {
         })
     }
 
+    /// Status, watch, cancel and download against a journal a live consumer owns.
+    pub fn open_read_only(config: ConfigFiles, journal_directory: &Path) -> Result<Self> {
+        Ok(Self {
+            config,
+            journal: Journal::open_read_only(journal_directory)?,
+            enabled: Arc::new(AtomicBool::new(true)),
+            rotation: AtomicUsize::new(0),
+            telemetry: Mutex::default(),
+        })
+    }
+
     /// The consumer's runtime kill switch: off stops new admissions and probes.
     /// Status, cancellation, watch and downloads remain available.
     pub fn admission_switch(&self) -> Arc<AtomicBool> {
@@ -130,21 +144,14 @@ impl Router {
 
     pub async fn status(&self, id: &str, deadline: Instant) -> Result<Job> {
         let (id, host) = self.pinned(id)?;
-        let result = async {
-            let mut client = self.config.connect(&host, deadline).await?;
-            bounded(deadline, async {
-                Ok(client.get_job(reference(&id)).await?.into_inner())
-            })
-            .await
+        match self.lookup_job(&id, &host, deadline).await {
+            Ok(job) => {
+                self.note_terminal(&id, &job)?;
+                Ok(job)
+            }
+            Err(cause) if not_found(&cause) => Err(cause),
+            Err(cause) => Err(unknown(&id, &host, cause)),
         }
-        .await;
-        let job = result.map_err(|cause| OutcomeUnknown {
-            request_id: id.clone(),
-            host: host.name,
-            cause,
-        })?;
-        self.note_terminal(&id, &job)?;
-        Ok(job)
     }
 
     pub async fn cancel(&self, id: &str, deadline: Instant) -> Result<Job> {
@@ -204,11 +211,18 @@ impl Router {
                 mapping.hash == hash,
                 "request UUID was already used for different content"
             );
-            let result = self.status(&request.request_uuid, deadline).await;
-            if result.is_ok() {
-                self.count(|t| t.routing.reconciled = t.routing.reconciled.saturating_add(1));
+            match self.status(&request.request_uuid, deadline).await {
+                Ok(job) => {
+                    self.count(|t| t.routing.reconciled = t.routing.reconciled.saturating_add(1));
+                    return Ok(job);
+                }
+                Err(error) if not_found(&error) => {
+                    return self
+                        .submit_journaled(&request, upload, &mapping.host, deadline, queued_at)
+                        .await;
+                }
+                Err(error) => return Err(error),
             }
-            return result;
         }
         let required: Vec<String> = required_modes(&plan)
             .into_iter()
@@ -360,46 +374,195 @@ impl Router {
                             Instant::now() + try_another_host(&error).expect("matched host-level rejection"),
                         );
                     }
-                    Err(error)
-                        if error.downcast_ref::<tonic::Status>().is_some_and(|s| {
-                            matches!(
-                                s.code(),
-                                Code::InvalidArgument
-                                    | Code::AlreadyExists
-                                    | Code::PermissionDenied
-                                    | Code::Unauthenticated
-                                    | Code::FailedPrecondition
-                                    | Code::NotFound
-                            )
-                        }) =>
-                    {
-                        self.journal.refuse(
-                            &request.request_uuid,
-                            error.downcast_ref::<tonic::Status>().expect("matched status").code(),
-                        )?;
+                    Err(error) if refused_code(&error).is_some() => {
+                        self.journal
+                            .refuse(&request.request_uuid, refused_code(&error).expect("matched status"))?;
                         return Err(error);
                     }
-                    Err(_) => {
-                        let result = self.status(&request.request_uuid, deadline).await;
-                        if result.is_ok() {
+                    Err(_) => match self.lookup_job(&request.request_uuid, &host, deadline).await {
+                        Ok(job) => {
                             self.count(|t| t.routing.reconciled = t.routing.reconciled.saturating_add(1));
-                        } else {
-                            self.count(|t| t.routing.unknown = t.routing.unknown.saturating_add(1));
+                            self.note_terminal(&request.request_uuid, &job)?;
+                            return Ok(job);
                         }
-                        return result;
-                    }
+                        Err(error) if not_found(&error) => {
+                            return self
+                                .submit_journaled(&request, upload, &host, deadline, queued_at)
+                                .await;
+                        }
+                        Err(cause) => {
+                            self.count(|t| t.routing.unknown = t.routing.unknown.saturating_add(1));
+                            return Err(unknown(&request.request_uuid, &host, cause));
+                        }
+                    },
                 }
             }
             backoff(attempt, deadline).await?;
             attempt += 1;
         }
     }
+
+    async fn lookup_job(&self, id: &str, host: &Host, deadline: Instant) -> Result<Job> {
+        let mut client = self.config.connect(host, deadline).await?;
+        bounded(deadline, async {
+            Ok(client.get_job(reference(id)).await?.into_inner())
+        })
+        .await
+    }
+
+    /// Resubmit a request that is already pinned to `host`. Busy and quarantine
+    /// wait on that host; they must not clear the journal row.
+    async fn submit_journaled(
+        &self,
+        request: &SubmitJobRequest,
+        upload: Option<&Upload>,
+        host: &Host,
+        deadline: Instant,
+        queued_at: Instant,
+    ) -> Result<Job> {
+        let mut attempt = 0;
+        loop {
+            ensure!(self.enabled.load(Ordering::Acquire), "remote capture is disabled");
+            ensure!(Instant::now() < deadline, "capture queue deadline exceeded");
+            let tls = self.config.load_tls().await?;
+            let mut client = match self.config.connect_with(&tls, host, deadline).await {
+                Ok(client) => client,
+                Err(cause) if retryable(&cause) => {
+                    backoff(attempt, deadline).await?;
+                    attempt += 1;
+                    continue;
+                }
+                Err(cause) => {
+                    self.count(|t| t.routing.unknown = t.routing.unknown.saturating_add(1));
+                    return Err(unknown(&request.request_uuid, host, cause));
+                }
+            };
+            let mut submission = request.clone();
+            if let Some(upload) = upload {
+                let health = bounded(deadline, async {
+                    Ok(client
+                        .health(HealthRequest {
+                            plan_versions: Vec::new(),
+                            required_capabilities: Vec::new(),
+                        })
+                        .await?
+                        .into_inner())
+                })
+                .await;
+                let limits = match health {
+                    Ok(health) => health
+                        .limits
+                        .ok_or_else(|| anyhow::anyhow!("host omitted transfer limits"))?,
+                    Err(error) if retryable(&error) => {
+                        backoff(attempt, deadline).await?;
+                        attempt += 1;
+                        continue;
+                    }
+                    Err(cause) => {
+                        self.count(|t| t.routing.unknown = t.routing.unknown.saturating_add(1));
+                        return Err(unknown(&request.request_uuid, host, cause));
+                    }
+                };
+                match self.upload(host, upload, &limits, &tls, deadline).await {
+                    Ok(handle) => {
+                        submission.source.as_mut().expect("validated source").upload_handle = handle.handle;
+                    }
+                    Err(error)
+                        if error
+                            .downcast_ref::<tonic::Status>()
+                            .is_some_and(|s| s.code() == Code::ResourceExhausted)
+                            || retryable(&error) =>
+                    {
+                        backoff(attempt, deadline).await?;
+                        attempt += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            ensure!(self.enabled.load(Ordering::Acquire), "remote capture is disabled");
+            ensure!(Instant::now() < deadline, "capture queue deadline exceeded");
+            submission.canonical_request_hash = request_hash(&submission);
+            let result = bounded(deadline, async {
+                Ok(client.submit_job(submission).await?.into_inner())
+            })
+            .await;
+            match result {
+                Ok(job) => {
+                    self.rotation.fetch_add(1, Ordering::Relaxed);
+                    self.count(|t| {
+                        t.routing.accepted = t.routing.accepted.saturating_add(1);
+                        t.queue_ms_total = t
+                            .queue_ms_total
+                            .saturating_add(queued_at.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                    });
+                    self.note_terminal(&request.request_uuid, &job)?;
+                    return Ok(job);
+                }
+                Err(error) if try_another_host(&error).is_some() => {
+                    self.count(|t| t.routing.busy_rejections = t.routing.busy_rejections.saturating_add(1));
+                    let delay = try_another_host(&error).expect("matched host-level rejection");
+                    tokio::time::sleep_until(deadline.min(Instant::now() + delay)).await;
+                    attempt += 1;
+                }
+                Err(error) if refused_code(&error).is_some() => {
+                    self.journal
+                        .refuse(&request.request_uuid, refused_code(&error).expect("matched status"))?;
+                    return Err(error);
+                }
+                Err(_) => match self.lookup_job(&request.request_uuid, host, deadline).await {
+                    Ok(job) => {
+                        self.count(|t| t.routing.reconciled = t.routing.reconciled.saturating_add(1));
+                        self.note_terminal(&request.request_uuid, &job)?;
+                        return Ok(job);
+                    }
+                    Err(error) if not_found(&error) => {
+                        backoff(attempt, deadline).await?;
+                        attempt += 1;
+                    }
+                    Err(cause) => {
+                        self.count(|t| t.routing.unknown = t.routing.unknown.saturating_add(1));
+                        return Err(unknown(&request.request_uuid, host, cause));
+                    }
+                },
+            }
+        }
+    }
+}
+
+fn unknown(id: &str, host: &Host, cause: anyhow::Error) -> anyhow::Error {
+    OutcomeUnknown {
+        request_id: id.into(),
+        host: host.name.clone(),
+        cause,
+    }
+    .into()
+}
+
+fn not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<tonic::Status>()
+        .is_some_and(|status| status.code() == Code::NotFound)
+}
+
+fn refused_code(error: &anyhow::Error) -> Option<Code> {
+    let status = error.downcast_ref::<tonic::Status>()?;
+    matches!(
+        status.code(),
+        Code::InvalidArgument
+            | Code::AlreadyExists
+            | Code::PermissionDenied
+            | Code::Unauthenticated
+            | Code::FailedPrecondition
+            | Code::NotFound
+    )
+    .then_some(status.code())
 }
 
 fn pushback_ms(status: &tonic::Status) -> Option<std::time::Duration> {
     let delay = status
         .metadata()
-        .get("grpc-retry-pushback-ms")?
+        .get(PUSHBACK_MS_KEY)?
         .to_str()
         .ok()?
         .parse::<u64>()
@@ -411,12 +574,12 @@ fn pushback_ms(status: &tonic::Status) -> Option<std::time::Duration> {
 fn try_another_host(error: &anyhow::Error) -> Option<std::time::Duration> {
     let status = error.downcast_ref::<tonic::Status>()?;
     match status.code() {
-        Code::ResourceExhausted => pushback_ms(status),
+        Code::ResourceExhausted => Some(pushback_ms(status).unwrap_or(DEFAULT_BUSY_PUSHBACK)),
         Code::FailedPrecondition
             if status
                 .metadata()
-                .get("capture-slot")
-                .is_some_and(|v| v.to_str().is_ok_and(|s| s == "quarantined")) =>
+                .get(SLOT_KEY)
+                .is_some_and(|v| v.to_str().is_ok_and(|s| s == SLOT_QUARANTINED)) =>
         {
             Some(pushback_ms(status).unwrap_or(std::time::Duration::from_secs(15)))
         }
@@ -443,14 +606,10 @@ mod tests {
     fn status_error(code: Code, message: &str, slot: Option<&'static str>, pushback_ms: Option<u64>) -> anyhow::Error {
         let mut status = tonic::Status::new(code, message);
         if let Some(slot) = slot {
-            status
-                .metadata_mut()
-                .insert("capture-slot", MetadataValue::from_static(slot));
+            status.metadata_mut().insert(SLOT_KEY, MetadataValue::from_static(slot));
         }
         if let Some(ms) = pushback_ms {
-            status
-                .metadata_mut()
-                .insert("grpc-retry-pushback-ms", MetadataValue::from(ms));
+            status.metadata_mut().insert(PUSHBACK_MS_KEY, MetadataValue::from(ms));
         }
         status.into()
     }
@@ -460,7 +619,7 @@ mod tests {
         let quarantined = status_error(
             Code::FailedPrecondition,
             "host is quarantined",
-            Some("quarantined"),
+            Some(SLOT_QUARANTINED),
             Some(15_000),
         );
         assert_eq!(
@@ -476,5 +635,7 @@ mod tests {
             Some(15_000),
         );
         assert_eq!(try_another_host(&busy), Some(std::time::Duration::from_millis(15_000)));
+        let busy_without_header = status_error(Code::ResourceExhausted, "one job holds the host slot", None, None);
+        assert_eq!(try_another_host(&busy_without_header), Some(DEFAULT_BUSY_PUSHBACK));
     }
 }
