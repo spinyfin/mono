@@ -193,7 +193,11 @@ pub(super) fn finish_if_all_held(
                 params![id, now, summary],
             )?;
             if let Some(exec) = query_execution(tx, id)? {
-                crate::stage_execution_status_changed(pending, &exec);
+                if crate::terminal_run_closure::enabled(tx)? {
+                    crate::stage_execution_terminal(pending, tx, id, &exec.work_item_id)?;
+                } else {
+                    crate::stage_execution_status_changed(pending, &exec);
+                }
             }
         }
     }

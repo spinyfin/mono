@@ -630,12 +630,6 @@ impl WorkDb {
     pub(crate) fn commit_pending(&self, tx: rusqlite::Transaction<'_>, pending: PendingEvents) -> rusqlite::Result<()> {
         crate::event_publish::commit_and_publish_with_sink(tx, pending, &self.event_bus, self.dispatch_events.as_ref())
     }
-
-    /// Flush staged bus events and decision provenance after a write that
-    /// already auto-committed (no enclosing `Transaction`).
-    pub(crate) fn flush_pending(&self, pending: PendingEvents) {
-        pending.flush(&self.event_bus, self.dispatch_events.as_ref());
-    }
 }
 
 /// Argument bundle for [`crate::WorkDb::update_task_pr_poll_state`] — grouped to
@@ -978,6 +972,7 @@ mod task_status_audit;
 mod task_status_backfill;
 mod task_targets;
 mod teardown_preservation_attention;
+mod terminal_run_closure;
 mod trunk_merge_intents;
 mod turn_timing;
 mod unscheduled_wait;

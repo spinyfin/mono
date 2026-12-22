@@ -2323,7 +2323,9 @@ impl WorkDb {
         execution_id: &str,
         provenance: Option<&boss_protocol::CancelProvenance>,
     ) -> Result<()> {
-        let conn = self.connect()?;
+        let mut connection = self.connect()?;
+        let conn = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut pending = PendingEvents::new();
         let existing = query_execution(&conn, execution_id)?;
         let now = now_string();
         let updated = match &existing {
@@ -2360,7 +2362,6 @@ impl WorkDb {
                 "execution terminalized: mark redundant",
             );
             if let Some(provenance) = provenance {
-                let mut pending = PendingEvents::new();
                 stage_doomed_audit_only(
                     &mut pending,
                     &[DoomedExecution::new(
@@ -2371,13 +2372,10 @@ impl WorkDb {
                     &ExecutionStatus::Abandoned,
                     provenance,
                 );
-                self.flush_pending(pending);
             }
-            // No open `Transaction` here — `conn` auto-commits each
-            // statement, so the UPDATE above is already durable and this
-            // publish carries no rollback risk.
-            publish_execution_terminal(&self.event_bus, &conn, execution_id, &existing.work_item_id)?;
+            stage_execution_terminal(&mut pending, &conn, execution_id, &existing.work_item_id)?;
         }
+        self.commit_pending(conn, pending)?;
         Ok(())
     }
 
@@ -2864,9 +2862,7 @@ mod event_bus_tests {
 
     #[tokio::test]
     async fn mark_execution_redundant_publishes_execution_terminal() {
-        // `mark_execution_redundant` writes through a plain auto-committing
-        // `Connection`, not a `Transaction` — the non-tx `publish_execution_terminal`
-        // path this test exercises.
+        // The terminal event is published only after the transaction commits.
         let (_dir, db) = open_db();
         let product = create_test_product(&db);
         let chore = db
