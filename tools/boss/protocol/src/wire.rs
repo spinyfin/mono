@@ -18,8 +18,9 @@ pub use requests::FrontendRequest;
 mod coordinator_chat;
 pub use coordinator_chat::{
     CoordinatorChatAttachmentRejection, CoordinatorChatAttachmentRejectionReason, CoordinatorChatFetchOutcome,
-    CoordinatorChatHistoryPage, CoordinatorChatOperation, CoordinatorChatOutcome, CoordinatorChatReturnedDraft,
-    CoordinatorChatSendAttachment, CoordinatorChatTopicUpdate,
+    CoordinatorChatHistoryPage, CoordinatorChatMessageQueue, CoordinatorChatOperation, CoordinatorChatOutcome,
+    CoordinatorChatReturnedDraft, CoordinatorChatSendAttachment, CoordinatorChatTopicUpdate,
+    CoordinatorChatWithdrawalStatus,
 };
 #[cfg(test)]
 mod coordinator_chat_tests;

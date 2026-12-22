@@ -96,6 +96,7 @@ rust_test(
         "tests/service/attribution.rs",
         "tests/service/steering.rs",
         "tests/service/turn_boundary.rs",
+        "tests/service/withdrawal.rs",
     ],
     crate_root = "tests/service.rs",
     data = [

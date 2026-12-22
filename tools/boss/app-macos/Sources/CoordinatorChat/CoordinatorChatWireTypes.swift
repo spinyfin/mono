@@ -391,12 +391,19 @@ struct CoordinatorChatReturnedDraft: Equatable, Sendable {
 }
 
 /// Snapshot returned by `CoordinatorChatOperation::Fetch`.
+struct CoordinatorChatMessageQueue: Equatable, Sendable {
+    let withdrawalEnabled: Bool
+    let queuedClientMessageIds: [String]
+    let withdrawnClientMessageIds: [String]
+}
+
 struct CoordinatorChatFetchOutcome: Equatable, Sendable {
     let generation: String
     let items: [CoordinatorChatItem]
     let lastSeq: UInt64
     let state: CoordinatorChatConnectionState
     let inProgress: CoordinatorChatInProgressMessage?
+    var messageQueue: CoordinatorChatMessageQueue? = nil
     /// Threads for the product the engine had selected, open and closed.
     var threads: [CoordinatorThreadSummary] = []
     var itemThreads: [CoordinatorChatItemThreadTags] = []
@@ -406,6 +413,7 @@ struct CoordinatorChatFetchOutcome: Equatable, Sendable {
 enum CoordinatorChatOutcome: Equatable, Sendable {
     case backendNotRunning(reason: String)
     case sent(clientMessageId: String)
+    case messageWithdrawal(generation: String, clientMessageId: String, status: CoordinatorChatWithdrawalStatus)
     /// No part of the send was queued; indices identify rejected composer chips.
     case attachmentsRejected(clientMessageId: String, rejections: [CoordinatorChatAttachmentRejection])
     case cancelled(returnedToComposer: [CoordinatorChatReturnedDraft])

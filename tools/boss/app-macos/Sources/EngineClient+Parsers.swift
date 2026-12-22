@@ -1059,6 +1059,12 @@ extension EngineClient {
         case "sent":
             guard let clientMessageId = payload["client_message_id"] as? String else { return nil }
             return .sent(clientMessageId: clientMessageId)
+        case "message_withdrawal":
+            guard let generation = payload["generation"] as? String,
+                  let id = payload["client_message_id"] as? String,
+                  let rawStatus = payload["status"] as? String,
+                  let status = CoordinatorChatWithdrawalStatus(rawValue: rawStatus) else { return nil }
+            return .messageWithdrawal(generation: generation, clientMessageId: id, status: status)
         case "attachments_rejected":
             guard let clientMessageId = payload["client_message_id"] as? String else { return nil }
             let rawRejections = payload["rejections"] as? [[String: Any]] ?? []
@@ -1093,6 +1099,13 @@ extension EngineClient {
                 lastSeq: lastSeq,
                 state: state,
                 inProgress: inProgress,
+                messageQueue: (payload["message_queue"] as? [String: Any]).map { queue in
+                    CoordinatorChatMessageQueue(
+                        withdrawalEnabled: queue["withdrawal_enabled"] as? Bool ?? false,
+                        queuedClientMessageIds: queue["queued_client_message_ids"] as? [String] ?? [],
+                        withdrawnClientMessageIds: queue["withdrawn_client_message_ids"] as? [String] ?? []
+                    )
+                },
                 threads: parseCoordinatorThreadSummaries(payload["threads"]),
                 itemThreads: parseCoordinatorChatItemThreadTags(payload["item_threads"])
             ))

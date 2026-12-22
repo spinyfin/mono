@@ -36,6 +36,11 @@ pub enum CoordinatorChatOperation {
     },
     /// Cancel the in-flight coordinator turn (`session/cancel`).
     Cancel,
+    /// Withdraw only this generation's still-queued operator message. Safe to retry.
+    WithdrawMessage {
+        generation: String,
+        client_message_id: String,
+    },
     /// Choose one option on a pending permission request.
     AnswerPermission {
         request_id: String,
@@ -111,6 +116,8 @@ pub struct CoordinatorChatReturnedDraft {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CoordinatorChatFetchOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_queue: Option<CoordinatorChatMessageQueue>,
     pub generation: String,
     pub items: Vec<CoordinatorChatItem>,
     pub last_seq: u64,
@@ -123,6 +130,14 @@ pub struct CoordinatorChatFetchOutcome {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub item_threads: Vec<CoordinatorChatItemThreadTags>,
+}
+
+/// Authoritative queue reconciliation, including durable cancellation tombstones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorChatMessageQueue {
+    pub withdrawal_enabled: bool,
+    pub queued_client_message_ids: Vec<String>,
+    pub withdrawn_client_message_ids: Vec<String>,
 }
 
 /// One page of durable cross-session conversation history returned by
@@ -152,6 +167,11 @@ pub enum CoordinatorChatOutcome {
     BackendNotRunning { reason: String },
     /// The send was accepted into the intent log under `client_message_id`.
     Sent { client_message_id: String },
+    MessageWithdrawal {
+        generation: String,
+        client_message_id: String,
+        status: CoordinatorChatWithdrawalStatus,
+    },
     /// No part of the send was queued; the indices identify rejected composer chips.
     AttachmentsRejected {
         client_message_id: String,
@@ -176,6 +196,15 @@ pub enum CoordinatorChatOutcome {
         threads: Vec<CoordinatorThreadSummary>,
         threads_enabled: bool,
     },
+}
+
+/// A withdrawal never interrupts a dispatched prompt or reports it as cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinatorChatWithdrawalStatus {
+    Withdrawn,
+    AlreadyDispatched,
+    NotFound,
 }
 
 impl CoordinatorChatOutcome {

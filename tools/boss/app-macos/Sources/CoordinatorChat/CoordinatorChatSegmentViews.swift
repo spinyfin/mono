@@ -82,6 +82,7 @@ struct CoordinatorChatLiveTailState: Equatable {
 
 struct CoordinatorChatSegmentActions {
     var onAnswerPermission: (String, String) -> Void
+    var onCancelQueuedMessage: (String) -> Void = { _ in }
     var onRetrySend: (String) -> Void
     var onEditFailedSend: (String) -> Void
     var onDismissFailedSend: (String) -> Void
@@ -232,7 +233,8 @@ struct CoordinatorChatLiveTailView: View {
                 queuedLabel: state.queuedMessageLabel,
                 onRetry: { actions.onRetrySend(message.clientMessageId) },
                 onEdit: { actions.onEditFailedSend(message.clientMessageId) },
-                onDismiss: { actions.onDismissFailedSend(message.clientMessageId) }
+                onDismiss: { actions.onDismissFailedSend(message.clientMessageId) },
+                onCancel: { actions.onCancelQueuedMessage(message.clientMessageId) }
             )
             .modifier(CoordinatorChatRowFrameProbe(id: "outgoing-\(message.clientMessageId)"))
             .id("outgoing-\(message.clientMessageId)")

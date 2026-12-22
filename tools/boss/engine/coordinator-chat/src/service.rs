@@ -78,6 +78,9 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// shorten them.
 #[derive(Debug, Clone, bon::Builder)]
 pub struct ServiceTuning {
+    /// Runtime emergency off switch for individual operator withdrawal.
+    #[builder(default)]
+    pub withdrawal_gate: crate::turns::RuntimeGate,
     /// Show supported native Codex child launch modes; evaluated at publication time.
     #[builder(default)]
     pub codex_launch_mode_gate: CodexLaunchModeGate,
@@ -464,6 +467,7 @@ impl ChatService {
             reducer,
             intent,
             client_message_ids,
+            cancelled_client_message_ids,
         } = load.await.map_err(io::Error::other)??;
 
         let (commands_tx, commands_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
@@ -479,6 +483,7 @@ impl ChatService {
                 .reducer(reducer)
                 .intent(intent)
                 .client_message_ids(client_message_ids)
+                .cancelled_client_message_ids(cancelled_client_message_ids)
                 .commands(commands_rx)
                 .pushes(pushes.clone())
                 .status(status_tx)
@@ -604,6 +609,20 @@ impl ChatService {
     /// Inspects why a queued engine prompt has not yet been confirmed sent.
     pub async fn queue_wait_reason(&self, intent_id: u64) -> Result<EnginePromptWaitReason, ChatError> {
         self.ask(|reply| Command::QueueWaitReason { intent_id, reply }).await
+    }
+
+    /// Atomically withdraw a queued operator message, serialized with dispatch.
+    pub async fn withdraw_message(
+        &self,
+        generation: String,
+        client_message_id: String,
+    ) -> Result<boss_protocol::CoordinatorChatWithdrawalStatus, ChatError> {
+        self.ask(|reply| Command::WithdrawMessage {
+            generation,
+            client_message_id,
+            reply,
+        })
+        .await?
     }
 
     /// Stop: see [`CancelOutcome`].
@@ -795,6 +814,19 @@ impl ChatBackend for ChatService {
             CoordinatorChatOperation::Send { .. } => {
                 self.handle_with_acceptance(operation, None, Box::new(|| {})).await
             }
+            CoordinatorChatOperation::WithdrawMessage {
+                generation,
+                client_message_id,
+            } => {
+                let status = self
+                    .withdraw_message(generation.clone(), client_message_id.clone())
+                    .await?;
+                Ok(CoordinatorChatOutcome::MessageWithdrawal {
+                    generation,
+                    client_message_id,
+                    status,
+                })
+            }
             CoordinatorChatOperation::Cancel => {
                 let outcome = self.cancel().await?;
                 Ok(CoordinatorChatOutcome::Cancelled {
@@ -832,6 +864,7 @@ struct Loaded {
     reducer: crate::reducer::ConversationReducer,
     intent: crate::intent::IntentLog,
     client_message_ids: HashSet<String>,
+    cancelled_client_message_ids: HashSet<String>,
 }
 
 fn load_generation(generation: &Generation, redactor: CredentialRedactor) -> io::Result<Loaded> {
@@ -862,7 +895,8 @@ fn load_generation(generation: &Generation, redactor: CredentialRedactor) -> io:
         intent_records = recovery.intent_records_replayed,
         "recovered the coordinator chat generation"
     );
-    let mut client_message_ids = accepted_client_message_ids(&generation.intent_path())?;
+    let (mut client_message_ids, cancelled_client_message_ids) =
+        accepted_client_message_ids(&generation.intent_path())?;
     client_message_ids.extend(recovery.reducer.queue().steering_client_ids().cloned());
     client_message_ids.extend(recovery.reducer.items().iter().filter_map(|item| match &item.kind {
         boss_protocol::CoordinatorChatItemKind::Message(message) => message.client_message_id.clone(),
@@ -872,12 +906,14 @@ fn load_generation(generation: &Generation, redactor: CredentialRedactor) -> io:
         reducer: recovery.reducer,
         intent,
         client_message_ids,
+        cancelled_client_message_ids,
     })
 }
 
-/// The client message ids of the operator messages the intent log accepted and
-/// has not withdrawn.
-fn accepted_client_message_ids(intent_path: &std::path::Path) -> io::Result<HashSet<String>> {
+/// Accepted ids and cancellation tombstones. Stop still releases returned ids;
+/// individual cancellation consumes its id permanently within the generation.
+fn accepted_client_message_ids(intent_path: &std::path::Path) -> io::Result<(HashSet<String>, HashSet<String>)> {
+    let mut cancelled = HashSet::new();
     let mut by_intent: HashMap<u64, String> = HashMap::new();
     for record in read_intent_file_if_exists(intent_path)? {
         match record.kind {
@@ -888,11 +924,17 @@ fn accepted_client_message_ids(intent_path: &std::path::Path) -> io::Result<Hash
             } => {
                 by_intent.insert(intent_id, client_message_id);
             }
-            IntentRecordKind::Withdrawn { intent_id, .. } => {
-                by_intent.remove(&intent_id);
+            IntentRecordKind::Withdrawn { intent_id, reason } => {
+                if reason == WithdrawReason::OperatorCancelled {
+                    if let Some(id) = by_intent.get(&intent_id) {
+                        cancelled.insert(id.clone());
+                    }
+                } else {
+                    by_intent.remove(&intent_id);
+                }
             }
             _ => {}
         }
     }
-    Ok(by_intent.into_values().collect())
+    Ok((by_intent.into_values().collect(), cancelled))
 }

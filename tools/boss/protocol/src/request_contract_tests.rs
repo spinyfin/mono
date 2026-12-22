@@ -692,6 +692,7 @@ R::CoordinatorChat { operation } => match operation {
             }
             CoordinatorChatOperation::Send { .. }
             | CoordinatorChatOperation::Cancel
+            | CoordinatorChatOperation::WithdrawMessage { .. }
             | CoordinatorChatOperation::AnswerPermission { .. }
             | CoordinatorChatOperation::CloseThread { .. }
             | CoordinatorChatOperation::ReopenThread { .. }

@@ -563,6 +563,8 @@ final class CoordinatorChatModel: ObservableObject {
     private var pendingStopRecovery: PendingStopRecovery?
     private var awaitingPostReconnectFetch = false
     private var sendLedger = CoordinatorChatSendLedger()
+    private var messageWithdrawals = CoordinatorChatMessageWithdrawals()
+    var withdrawMessage: (String, String) -> String? = { _, _ in nil }
     /// Backend of the latest `AttachCoordinatorPane`, if any.
     private var attachedBackend: CoordinatorBackend?
     /// True while a user-confirmed reset or driver switch is in flight so
@@ -572,6 +574,7 @@ final class CoordinatorChatModel: ObservableObject {
     /// Set when a state push is applied while a fetch is in flight, so the
     /// older fetch snapshot does not overwrite the newer pushed state.
     private var statePushedSinceFetchRequest = false
+    private var sendsAcceptedSinceFetchRequest: Set<String> = []
 
     /// Authoritative unthrottled streaming buffer used for exact UTF-8 byte
     /// offset checks even while `streamingDisplay` waits for the next publish tick.
@@ -683,6 +686,8 @@ final class CoordinatorChatModel: ObservableObject {
         // Messages still waiting for an answer are reconciled against the fresh
         // post-reconnect fetch before resending in the matching generation.
         sendLedger.forgetRequests()
+        messageWithdrawals.connectionLost()
+        publishOutgoing()
         forgetInFlightPermissionAnswers()
         if isStopPending {
             let queuedIds = sendLedger.queuedMessages.map(\.clientMessageId)
@@ -1032,6 +1037,29 @@ final class CoordinatorChatModel: ObservableObject {
         returnUnsentToComposer(message, attachments: message.attachments)
     }
 
+    /// A missing reply triggers authoritative reconciliation without assuming success.
+    private func transmitWithdrawal(generation: String, clientMessageId: String) -> String? {
+        guard let requestId = withdrawMessage(generation, clientMessageId) else { return nil }
+        let clock = self.clock
+        Task { [weak self] in
+            try? await clock.sleep(.seconds(10))
+            guard !Task.isCancelled, let self,
+                  messageWithdrawals.fail(requestId: requestId, reason: "Cancellation was not confirmed. Checking the queue; retry if still waiting.") else { return }
+            publishOutgoing()
+            requestFetch(afterSeq: 0)
+        }
+        return requestId
+    }
+
+    func cancelQueuedMessage(clientMessageId: String) {
+        guard isAppRegistered, !awaitingPostReconnectFetch,
+              let message = sendLedger.message(clientMessageId: clientMessageId),
+              message.status == .queued,
+              let targetGeneration = message.generation ?? generation else { return }
+        messageWithdrawals.begin(message: message, generation: targetGeneration, send: transmitWithdrawal)
+        publishOutgoing()
+    }
+
     /// Sends a failed message again under the same client message id.
     func retrySend(clientMessageId: String) {
         // A retry must not overtake the message being prepared.
@@ -1228,7 +1256,9 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     private func publishOutgoing() {
-        outgoing = sendLedger.messages + [preparingMessage].compactMap { $0 }
+        let messages = messageWithdrawals.decorate(sendLedger.messages) + [preparingMessage].compactMap { $0 }
+        guard messages != outgoing else { return }
+        outgoing = messages
         bumpScrollVersion()
     }
 
@@ -1396,6 +1426,11 @@ final class CoordinatorChatModel: ObservableObject {
     /// Claims errors belonging to this model's own reveal or chat fetch requests.
     @discardableResult
     func handleRequestError(_ message: String, requestId: String?) -> Bool {
+        if messageWithdrawals.fail(requestId: requestId, reason: Self.cleanSendError(message)) {
+            publishOutgoing()
+            requestFetch(afterSeq: 0)
+            return true
+        }
         if threads.handleRequestError(message, requestId: requestId) {
             return true
         }
@@ -1524,8 +1559,18 @@ final class CoordinatorChatModel: ObservableObject {
         // Send and Stop answers are never fetch answers; settle them before the
         // fetch bookkeeping below can mistake them for a superseded fetch.
         switch outcome {
+        case let .messageWithdrawal(answerGeneration, id, status):
+            if messageWithdrawals.apply(generation: answerGeneration, id: id, status: status, requestId: requestId),
+               let removed = sendLedger.remove(clientMessageId: id) {
+                CoordinatorChatImageStaging.removeIfStaged(removed.attachments)
+            }
+            publishOutgoing()
+            if status != .withdrawn { requestFetch(afterSeq: 0) }
+            return
         case let .sent(clientMessageId):
             sendLedger.markAccepted(clientMessageId: clientMessageId)
+            messageWithdrawals.markAccepted(clientMessageId: clientMessageId)
+            if pendingFetchRequestId != nil { sendsAcceptedSinceFetchRequest.insert(clientMessageId) }
             publishOutgoing()
             return
         case let .attachmentsRejected(clientMessageId, rejections):
@@ -1545,6 +1590,10 @@ final class CoordinatorChatModel: ObservableObject {
             threads.applyList(threads: listed, threadsEnabled: threadsEnabled, requestId: requestId)
             return
         case let .backendNotRunning(reason):
+            if messageWithdrawals.fail(requestId: requestId, reason: Self.cleanSendError(reason)) {
+                publishOutgoing()
+                return
+            }
             if let requestId, failPermissionAnswer(engineRequestId: requestId, reason: reason) {
                 noteBackendNotRunning(reason: reason)
                 return
@@ -1588,7 +1637,7 @@ final class CoordinatorChatModel: ObservableObject {
             needsFollowUpFetch = false
             awaitingPostReconnectFetch = false
             noteBackendNotRunning(reason: reason)
-        case .sent, .attachmentsRejected, .cancelled, .permissionAnswered, .history, .threads:
+        case .messageWithdrawal, .sent, .attachmentsRejected, .cancelled, .permissionAnswered, .history, .threads:
             break
         }
     }
@@ -1630,6 +1679,7 @@ final class CoordinatorChatModel: ObservableObject {
         failureReason: String? = nil
     ) {
         self.generation = generation
+        messageWithdrawals.enabled = true
         self.items = Self.sortedDeduplicated(items)
         self.historyItems = []
         self.sessionDividersById = [:]
@@ -1761,6 +1811,7 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     private func supersedePendingFetch() {
+        sendsAcceptedSinceFetchRequest.removeAll()
         if let pending = pendingFetchRequestId {
             supersededFetchRequestIds.insert(pending)
             pendingFetchRequestId = nil
@@ -2092,6 +2143,7 @@ final class CoordinatorChatModel: ObservableObject {
             return
         }
         pendingFetchAfterSeq = afterSeq
+        sendsAcceptedSinceFetchRequest.removeAll()
         statePushedSinceFetchRequest = false
         if afterSeq == 0 && items.isEmpty {
             isLoadingBacklog = true
@@ -2325,6 +2377,8 @@ final class CoordinatorChatModel: ObservableObject {
         // snapshot's; keep it.
         let keepPushedState = statePushedSinceFetchRequest && !generationChanged
         statePushedSinceFetchRequest = false
+        let newerAcceptedIds = generationChanged ? [] : sendsAcceptedSinceFetchRequest
+        sendsAcceptedSinceFetchRequest.removeAll()
         if !keepPushedState {
             connectionState = snapshot.state
             failureReason = snapshot.state.phase.failedReason
@@ -2353,7 +2407,26 @@ final class CoordinatorChatModel: ObservableObject {
         }
         reconcileDeliveredSends()
         reconcilePermissionAnswers()
+        if let queue = snapshot.messageQueue {
+            messageWithdrawals.applyQueue(queue, generation: snapshot.generation, preservingAccepted: newerAcceptedIds)
+            for id in queue.withdrawnClientMessageIds {
+                if let message = sendLedger.message(clientMessageId: id),
+                   message.generation == nil || message.generation == snapshot.generation,
+                   let removed = sendLedger.remove(clientMessageId: id) {
+                    CoordinatorChatImageStaging.removeIfStaged(removed.attachments)
+                }
+            }
+            publishOutgoing()
+        } else {
+            messageWithdrawals.enabled = false
+            publishOutgoing()
+        }
+        let reconnecting = awaitingPostReconnectFetch
         awaitingPostReconnectFetch = false
+        if reconnecting && !generationChanged {
+            messageWithdrawals.reconcile(messages: sendLedger.messages, generation: snapshot.generation, send: transmitWithdrawal)
+            publishOutgoing()
+        }
         if generationChanged {
             pendingStopRecovery = nil
             reconcileOutgoingAcrossGenerationChange(newGeneration: snapshot.generation)
