@@ -355,9 +355,13 @@ final class WorkSwitcherTitlebarHost {
         if let toggleItem = window.toolbar?.items.first(where: {
             $0.itemIdentifier.rawValue.contains("boss.sidebarToggle")
         }),
-           let toggleView = toggleItem.view {
+           let toggleView = toggleItem.view,
+           toggleView.window != nil,
+           isEffectivelyVisible(toggleView) {
+            // A hidden or reparenting toolbar item can retain its old frame.
+            // Reserve only space occupied by a visible control in this strip.
             let toggleRect = convert(toggleView.bounds, from: toggleView, to: titlebarView)
-            if toggleRect.minX > originX && toggleRect.minX < maxX {
+            if toggleRect.intersects(titlebarView.bounds), toggleRect.minX > originX && toggleRect.minX < maxX {
                 maxX = toggleRect.minX - 4
             }
         }

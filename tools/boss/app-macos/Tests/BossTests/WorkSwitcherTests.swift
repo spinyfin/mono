@@ -683,6 +683,40 @@ final class WorkSwitcherTests: XCTestCase {
         }
     }
 
+    func testTitlebarIgnoresHiddenOrDetachedToggleGeometry() throws {
+        let fixture = TitlebarHostFixture(sidebarWidth: 560)
+        defer { fixture.close() }
+        let titlebar = try fixture.titlebarView()
+        let hosting = NSHostingView(rootView: AnyView(Text("Boss")))
+        let toggle = try XCTUnwrap(fixture.window.toolbar?.items.first?.view)
+        for width: CGFloat in [220, 560] {
+            fixture.split.setPosition(width, ofDividerAt: 0)
+            fixture.placeToggle(atX: 92, width: 32)
+            toggle.isHidden = true
+            let hidden = try XCTUnwrap(WorkSwitcherTitlebarHost.computeFrame(
+                in: titlebar, window: fixture.window, hosting: hosting
+            ))
+            XCTAssertEqual(hidden.width, width, accuracy: 2,
+                           "A hidden toolbar item must not leave the product picker collapsed")
+            toggle.isHidden = false
+            toggle.alphaValue = 0
+            XCTAssertEqual(try XCTUnwrap(WorkSwitcherTitlebarHost.computeFrame(
+                in: titlebar, window: fixture.window, hosting: hosting
+            )).width, width, accuracy: 2)
+            toggle.alphaValue = 1
+            toggle.setFrameOrigin(NSPoint(x: 92, y: titlebar.bounds.maxY + 10))
+            XCTAssertEqual(try XCTUnwrap(WorkSwitcherTitlebarHost.computeFrame(
+                in: titlebar, window: fixture.window, hosting: hosting
+            )).width, width, accuracy: 2)
+            toggle.removeFromSuperview()
+            let detached = try XCTUnwrap(WorkSwitcherTitlebarHost.computeFrame(
+                in: titlebar, window: fixture.window, hosting: hosting
+            ))
+            XCTAssertEqual(detached.width, width, accuracy: 2,
+                           "Detached toolbar item coordinates are not titlebar coordinates")
+        }
+    }
+
     func testFindTitlebarViewSearchesChildWindowsAndConvertsAcrossWindows() throws {
         let parent = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
