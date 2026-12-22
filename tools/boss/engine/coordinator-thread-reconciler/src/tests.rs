@@ -6,6 +6,7 @@ use boss_protocol::*;
 use boss_work_db::{
     CoordinatorHistoryItemInput, CoordinatorHistorySessionInput, CoordinatorHistoryTurnInput, CoordinatorThreadRpc,
 };
+use boss_work_db_fixtures::WorkDbFixtures;
 
 /// One pass with no memory of earlier ones, as after an engine restart.
 fn reconcile(
@@ -34,7 +35,7 @@ fn product(db: &WorkDb, name: &str) -> Product {
     .unwrap()
 }
 fn chore(db: &WorkDb, product: &Product, name: &str) -> Task {
-    db.create_chore(
+    db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(&product.id)
             .name(name)
@@ -593,7 +594,7 @@ fn a_notice_arriving_mid_turn_does_not_pull_the_turn_into_its_thread() {
 fn work_finished_before_its_project_thread_existed_is_quiet() {
     let (_dir, db, p) = fixture();
     let project = db
-        .create_project(
+        .fixture_project(
             CreateProjectInput::builder()
                 .product_id(&p.id)
                 .name("Rollout")
@@ -603,7 +604,7 @@ fn work_finished_before_its_project_thread_existed_is_quiet() {
         )
         .unwrap();
     let task = db
-        .create_task(
+        .fixture_task(
             CreateTaskInput::builder()
                 .product_id(&p.id)
                 .project_id(&project.id)
@@ -644,7 +645,7 @@ fn kickoff_in_a_project_never_copies_links_between_threads() {
     for attached_closed_in_project in [false, true] {
         let (_dir, db, p) = fixture();
         let project = db
-            .create_project(
+            .fixture_project(
                 CreateProjectInput::builder()
                     .product_id(&p.id)
                     .name("Rollout")
@@ -655,7 +656,7 @@ fn kickoff_in_a_project_never_copies_links_between_threads() {
             .unwrap();
         let unrelated = chore(&db, &p, "Unrelated chore");
         let task = db
-            .create_task(
+            .fixture_task(
                 CreateTaskInput::builder()
                     .product_id(&p.id)
                     .project_id(&project.id)
@@ -726,7 +727,7 @@ fn kickoff_in_a_project_never_copies_links_between_threads() {
 fn many_filings_in_one_project_share_one_thread_in_one_turn() {
     let (_dir, db, p) = fixture();
     let project = db
-        .create_project(
+        .fixture_project(
             CreateProjectInput::builder()
                 .product_id(&p.id)
                 .name("Rollout")
@@ -740,7 +741,7 @@ fn many_filings_in_one_project_share_one_thread_in_one_turn() {
     let tasks = (0..32)
         .map(|index| {
             let task = db
-                .create_task(
+                .fixture_task(
                     CreateTaskInput::builder()
                         .product_id(&p.id)
                         .project_id(&project.id)

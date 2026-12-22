@@ -702,6 +702,7 @@ dependencies = [
  "boss-engine-coordinator-chat",
  "boss-protocol",
  "boss-work-db",
+ "boss-work-db-fixtures",
  "serde_json",
  "tempfile",
 ]
@@ -1928,6 +1929,7 @@ dependencies = [
  "boss-feature-flags",
  "boss-protocol",
  "boss-work-db",
+ "boss-work-db-fixtures",
  "serde_json",
  "tempfile",
  "tokio",

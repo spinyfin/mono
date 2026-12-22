@@ -32,6 +32,7 @@ use boss_protocol::{
     FrontendEvent, FrontendRequest, Task, WorkItem,
 };
 use boss_usage_report::{PricedTokens, UsdEstimator};
+use boss_work_db_fixtures::WorkDbFixtures;
 
 mod common;
 use common::{TestEngine, TestEngineOptions};
@@ -54,7 +55,7 @@ fn enroll_trial_chore(db: &WorkDb, product_id: &str, prefix: &str, treatment: bo
     let buckets = trial_treatment_buckets();
     for i in 0..400 {
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(product_id)
                     .name(format!("{prefix} {i}"))
@@ -236,7 +237,7 @@ async fn isolated_engine_ordinary_split_overflows_capped_bedrock() -> Result<()>
 
     let mut live = None;
     for i in 0..40 {
-        let chore = db.create_chore(
+        let chore = db.fixture_chore(
             CreateChoreInput::builder()
                 .product_id(&product_id)
                 .name(format!("ordinary live {i}"))
@@ -260,7 +261,7 @@ async fn isolated_engine_ordinary_split_overflows_capped_bedrock() -> Result<()>
 
     let mut overflowed = None;
     for i in 0..40 {
-        let chore = db.create_chore(
+        let chore = db.fixture_chore(
             CreateChoreInput::builder()
                 .product_id(&product_id)
                 .name(format!("ordinary overflow {i}"))
@@ -353,7 +354,7 @@ async fn unhosted_or_cli_refused_local_probe_reproduces_routing_exclusions() -> 
     })?;
     db.record_driver_cli_admission("bedrock", Some("packaged opencode 1.19.6 is unavailable"))?;
     for i in 0..40 {
-        let chore = db.create_chore(
+        let chore = db.fixture_chore(
             CreateChoreInput::builder()
                 .product_id(&product_id)
                 .name(format!("refused bedrock {i}"))
@@ -369,7 +370,7 @@ async fn unhosted_or_cli_refused_local_probe_reproduces_routing_exclusions() -> 
     db.record_driver_cli_admission("bedrock", None)?;
     let mut placed_on_bedrock = false;
     for i in 0..40 {
-        let chore = db.create_chore(
+        let chore = db.fixture_chore(
             CreateChoreInput::builder()
                 .product_id(&product_id)
                 .name(format!("admitted bedrock {i}"))

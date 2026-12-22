@@ -8,6 +8,7 @@ use boss_engine_utility_model::{AnthropicUtilityModel, UtilityAttribution, Utili
 use boss_feature_flags::{FeatureFlagsStore, UTILITY_CALL_USAGE_RECORDING_FLAG};
 use boss_protocol::{CreateChoreInput, CreateProductInput};
 use boss_work_db::WorkDb;
+use boss_work_db_fixtures::WorkDbFixtures;
 use tempfile::TempDir;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -91,7 +92,7 @@ impl Fixture {
             .unwrap();
         let chore = self
             .db
-            .create_chore(CreateChoreInput::builder().product_id(product.id).name("chore").build())
+            .fixture_chore(CreateChoreInput::builder().product_id(product.id).name("chore").build())
             .unwrap();
         if let Some(pr_url) = pr_url {
             assert!(self.db.reconciler_attach_pr_url(&chore.id, pr_url).unwrap());

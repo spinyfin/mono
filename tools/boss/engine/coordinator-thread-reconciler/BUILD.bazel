@@ -43,7 +43,7 @@ rust_test(
     name = "coordinator-thread-reconciler_test",
     size = "small",
     crate = ":coordinator-thread-reconciler",
-    deps = all_crate_deps(
+    deps = ["//tools/boss/engine/work-db-fixtures"] + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,

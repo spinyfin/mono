@@ -1620,6 +1620,7 @@ rust_test(
         "//tools/boss/engine/driver",
         "//tools/boss/engine/feature-flags",
         "//tools/boss/engine/usage-report",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
         "@mono_crates_rs//bon",
         "@mono_crates_rs//libc",
