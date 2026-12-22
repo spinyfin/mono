@@ -68,10 +68,16 @@ enum PRDiffComponentScene {
                                    forKey: PRDiffLayout.preferenceKey)
             BossDefaults.store.set(!context.arguments.contains("--no-wrap"),
                                    forKey: PRDiffLayout.wrapMarkdownPreferenceKey)
-            let snapshot = snapshot(
-                state: context.state ?? "files",
-                longPath: context.arguments.contains("--long-path")
-            )
+            let snapshot: PRDiffSnapshot
+            if let fixture = context.fixtureFile {
+                let data = try Data(contentsOf: URL(fileURLWithPath: fixture))
+                snapshot = try PRDiffSnapshot.decode(JSONSerialization.jsonObject(with: data))
+            } else {
+                snapshot = PRDiffComponentScene.snapshot(
+                    state: context.state ?? "files",
+                    longPath: context.arguments.contains("--long-path")
+                )
+            }
             let state: PRDiffReader.State
             switch context.state {
             case "error":

@@ -26,7 +26,9 @@ package struct DiffLayout {
     private struct WrapCacheKey: Hashable {
         let byteStart: Int
         let byteEnd: Int
-        let widthTenths: Int
+        // Initial layout uses greatestFiniteMagnitude until the view has a
+        // viewport. Keep that valid width representable without an Int conversion.
+        let width: CGFloat
     }
 
     /// Overlay computed off the main thread. Applying it does not change heights
@@ -39,7 +41,7 @@ package struct DiffLayout {
     /// During live resize, wrapping files keep columns and heights at the applied width.
     package var holdsViewportWidth = false
     /// Cached wrap counts (text lines only) per file, keyed by byte range and
-    /// quantized wrap width.
+    /// wrap width.
     private var wrapCache: [Int: [WrapCacheKey: Int]] = [:]
     /// Wrapping Markdown files whose heights were deferred during a resize.
     package private(set) var staleWrappingFiles: Set<Int> = []
@@ -312,7 +314,7 @@ package struct DiffLayout {
                 return 1
             }
             let key = WrapCacheKey(byteStart: line.byteRange.lowerBound, byteEnd: line.byteRange.upperBound,
-                                   widthTenths: Int((width * 10).rounded()))
+                                   width: width)
             if let cached = wrapCache[index]?[key] { return cached }
             let text = LineText(raw)
             let count = LineText.wrapCount(text.string, font: metrics.font,

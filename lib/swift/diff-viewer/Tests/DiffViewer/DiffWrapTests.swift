@@ -48,6 +48,36 @@ final class DiffWrapTests: XCTestCase {
         XCTAssertEqual(layout.height(of: DiffRowPosition(file: 0, row: 2)), metrics.lineHeight)
     }
 
+    func testUnicodeMarkdownBeforeViewportSizingThenNarrowing() {
+        let text = "Résumé → 日本語 😀 " + long
+        let document = diffDocument(addedFile("README.md", lines: [text]), addedFile("main.swift", lines: ["let value = 1"]))
+        for mode in [DiffMode.unified, .sideBySide] {
+            var layout = DiffLayout(document: document, metrics: metrics, mode: mode)
+            let row = DiffRowPosition(file: 0, row: 2)
+            XCTAssertEqual(layout.height(of: row), metrics.lineHeight)
+            XCTAssertTrue(layout.setViewportWidth(400))
+            XCTAssertGreaterThan(layout.height(of: row), metrics.lineHeight)
+            // Return to the unmeasured state, exercising the cached width too.
+            XCTAssertTrue(layout.setViewportWidth(0))
+            XCTAssertEqual(layout.height(of: row), metrics.lineHeight)
+            XCTAssertTrue(layout.setViewportWidth(CGFloat(Int.max)))
+            XCTAssertEqual(layout.height(of: row), metrics.lineHeight)
+            XCTAssertTrue(layout.setViewportWidth(400))
+            XCTAssertGreaterThan(layout.height(of: row), metrics.lineHeight)
+        }
+    }
+
+    func testUnicodeInUnchangedContextWithASCIIAdditionBeforeSizing() {
+        let patch = "@@ -1 +1,2 @@\n Context — unchanged\n+ASCII addition\n"
+        let document = DiffDocument(files: [DiffFileInput(oldPath: "README.md", newPath: "README.md",
+                                                          status: .modified, source: .patch(patch))])
+        for mode in [DiffMode.unified, .sideBySide] {
+            let layout = DiffLayout(document: document, metrics: metrics, mode: mode)
+            XCTAssertEqual(layout.height(of: DiffRowPosition(file: 0, row: 2)), metrics.lineHeight)
+            XCTAssertEqual(layout.height(of: DiffRowPosition(file: 0, row: 3)), metrics.lineHeight)
+        }
+    }
+
     func testWrappingCanBeTurnedOffForMarkdown() {
         var layout = DiffLayout(document: diffDocument(addedFile("README.md", lines: [long])),
                                 metrics: metrics, viewportWidth: 400)

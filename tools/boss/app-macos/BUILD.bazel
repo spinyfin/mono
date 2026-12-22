@@ -822,10 +822,40 @@ genrule(
     tools = ["Tests/BossTests/scan_for_report_only_alerts.sh"],
 )
 
+swift_library(
+    name = "pr_diff_reopen_tests_lib",
+    testonly = True,
+    srcs = ["Tests/BossTests/PRDiffReopenTests.swift"] + _BOSS_TESTS_PRINCIPAL_SRCS,
+    copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
+    linkopts = _COVERAGE_LINKOPTS,
+    module_name = "PRDiffReopenTests",
+    visibility = ["//visibility:private"],
+    deps = [
+        ":boss_mac_app_lib",
+        "//lib/swift/diff-viewer/Sources/DiffModel",
+        "//lib/swift/diff-viewer/Sources/DiffViewer",
+    ],
+)
+
+macos_unit_test(
+    name = "PRDiffReopenTests",
+    size = "small",
+    data = [
+        "Tests/Fixtures/pr5377.json",
+        "Tests/Fixtures/pr5399.json",
+    ],
+    env = XCODE_TEST_ENV,
+    infoplists = _BOSS_TESTS_INFOPLISTS,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    visibility = ["//visibility:private"],
+    deps = [":pr_diff_reopen_tests_lib"],
+)
+
 app_test_shards(
     srcs = glob(
         ["Tests/BossTests/**/*.swift"],
-        exclude = _CHROME_SHARD_SRCS + _LARGE_MESSAGE_RENDER_SHARD_SRCS + _RENDER_SHARD_SRCS + _SECONDARY_WINDOW_CONTROLS_SHARD_SRCS + _COORDINATOR_CHAT_CODE_BLOCK_COPY_SHARD_SRCS + _NAVIGATOR_SHARD_SRCS + _NAVIGATOR_ATTENTION_SHARD_SRCS + _NAVIGATOR_PERFORMANCE_SHARD_SRCS + _NAVIGATOR_SUPPORT_SRCS + _COMMENTS_TRANSCRIPT_SHARD_SRCS + _COORDINATOR_CHAT_FOLLOW_SHARD_SRCS + _COORDINATOR_CHAT_HISTORY_SCROLL_SRCS + _COORDINATOR_CHAT_HISTORY_SCROLLBACK_SRCS + _COORDINATOR_CHAT_ROW_LAYOUT_SRCS + _SHARD1_SRCS + _SHARD2_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
+        exclude = ["Tests/BossTests/PRDiffReopenTests.swift"] + _CHROME_SHARD_SRCS + _LARGE_MESSAGE_RENDER_SHARD_SRCS + _RENDER_SHARD_SRCS + _SECONDARY_WINDOW_CONTROLS_SHARD_SRCS + _COORDINATOR_CHAT_CODE_BLOCK_COPY_SHARD_SRCS + _NAVIGATOR_SHARD_SRCS + _NAVIGATOR_ATTENTION_SHARD_SRCS + _NAVIGATOR_PERFORMANCE_SHARD_SRCS + _NAVIGATOR_SUPPORT_SRCS + _COMMENTS_TRANSCRIPT_SHARD_SRCS + _COORDINATOR_CHAT_FOLLOW_SHARD_SRCS + _COORDINATOR_CHAT_HISTORY_SCROLL_SRCS + _COORDINATOR_CHAT_HISTORY_SCROLLBACK_SRCS + _COORDINATOR_CHAT_ROW_LAYOUT_SRCS + _SHARD1_SRCS + _SHARD2_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
     ),
     linkopts = _COVERAGE_LINKOPTS,
     principal_srcs = _BOSS_TESTS_PRINCIPAL_SRCS,
