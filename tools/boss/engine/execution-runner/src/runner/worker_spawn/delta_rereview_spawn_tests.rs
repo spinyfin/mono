@@ -14,7 +14,6 @@ use boss_protocol::{
     CreateChoreInput, CreateRevisionInput, ProposalKind, ReviewBatchMemberRole, ReviewBatchPhase, ReviewClassification,
     ReviewLanguageBucket, ReviewProfile, ReviewReportProposalPayload, ReviewVerdictProposalPayload, WorkItemPatch,
 };
-use boss_work_db_test_support::WorkDbFixtures as _;
 use tempfile::TempDir;
 
 fn open_memory_db() -> WorkDb {
