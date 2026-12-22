@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Band, DecisionMode, OverlayRecord, Pin, Signals, WorkClass};
+use crate::{Band, BoundedAdmissionLedger, DecisionMode, OverlayRecord, Pin, Signals, WorkClass};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,12 +36,21 @@ pub enum Rejection {
     Held,
     MissingFit,
     MissingReviewProfile,
+    BudgetStop,
+    Paced,
+    Reserved,
+    Metered,
+    AdmissionConsumed,
+    StaleCap,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapacityBand {
     Open,
+    Paced,
+    Reserved,
+    Metered,
     Held,
 }
 
@@ -57,6 +66,15 @@ pub struct Candidate {
     pub group: Option<usize>,
     pub band: CapacityBand,
     pub weight: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub spendable_bps: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub capacity_unknown: bool,
+    #[serde(default)]
+    #[builder(default)]
+    pub bounded_admission: bool,
     pub verdict: Verdict,
     pub rejection: Option<Rejection>,
     pub reason: Option<String>,
@@ -131,6 +149,10 @@ pub struct RouteDecision {
     pub pick: Option<Pick>,
     pub basis: Basis,
     pub legacy_driver: Option<String>,
+    /// Ledger after observing this fleet and consuming a bounded admission
+    /// if this decision chose one. Persistence belongs to the engine adapter.
+    #[serde(default)]
+    pub admission: BoundedAdmissionLedger,
     #[serde(flatten)]
     pub outcome: RouteOutcome,
 }

@@ -34,7 +34,8 @@ pub(crate) fn enumerate(
                 .weight(1)
                 .verdict(Verdict::Admissible)
                 .build();
-            if let Err((rejection, reason)) = evaluate(&mut candidate, request, fleet, fit, &registry, overlays) {
+            if let Err((rejection, reason)) = evaluate(&mut candidate, request, fleet, fit, &registry, overlays, policy)
+            {
                 candidate.reject(rejection, reason);
             }
             candidate
@@ -49,6 +50,7 @@ fn evaluate(
     fit: Option<&Fit>,
     registry: &DriverRegistry,
     overlays: &mut [OverlayRecord],
+    policy: &Policy,
 ) -> Result<(), (Rejection, String)> {
     let driver = &candidate.driver;
     let registered = registry
@@ -61,7 +63,7 @@ fn evaluate(
     // A switched-off driver is never automatically routed. An owner pin
     // that names it still reaches it, subject to capability, qualification,
     // resolution, and hold checks.
-    if !state.enabled && !driver_pin_names(request, driver) {
+    if !state.enabled && !request.pins_driver(driver) {
         return Err((Rejection::SwitchedOff, "routing switch is off".into()));
     }
     // Check both row and execution requirements. Document executions still need
@@ -122,12 +124,20 @@ fn evaluate(
             .and_then(|times| times.into_iter().max());
         return Err((Rejection::Held, reasons.join("; ")));
     }
+    let cap = crate::capacity::driver_capacity(driver, request, fleet, policy);
+    candidate.band = cap.band;
+    candidate.weight = cap.weight;
+    candidate.spendable_bps = cap.spendable_bps;
+    candidate.capacity_unknown = cap.unknown;
+    candidate.bounded_admission = cap.bounded_admission;
+    if candidate.next_eligible_at.is_none() {
+        candidate.next_eligible_at = cap.next_eligible_at;
+    }
+    if let Some((rejection, reason)) = cap.refusal {
+        return Err((rejection, reason));
+    }
+    if cap.reason.is_some() {
+        candidate.reason = cap.reason;
+    }
     Ok(())
-}
-
-fn driver_pin_names(request: &RouteRequest, driver: &str) -> bool {
-    request
-        .pins
-        .iter()
-        .any(|pin| matches!(&pin.target, PinTarget::Driver(pinned) if pinned == driver))
 }

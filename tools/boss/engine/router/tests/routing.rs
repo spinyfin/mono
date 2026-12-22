@@ -32,10 +32,12 @@ fn fleet() -> FleetSnapshot {
                         enabled: true,
                         holds: vec![],
                         concurrency: None,
+                        ..DriverState::default()
                     },
                 )
             })
             .collect(),
+        ..FleetSnapshot::default()
     }
 }
 
@@ -140,7 +142,13 @@ fn decisions_are_repeatable_serializable_and_independent_of_observational_signal
             .iter()
             .any(|c| c["verdict"] == "chosen")
     );
-    assert!(json["candidates"].as_array().unwrap().iter().all(|c| c["weight"] == 1));
+    assert!(
+        json["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["weight"] == BOUNDED_ADMISSION_WEIGHT_MILLI)
+    );
     request.signals.family_ci_fix_loops = 100;
     request.signals.family_revisions = 200;
     request.signals.family_first_driver = Some("grok".into());
@@ -645,6 +653,7 @@ fn fleet_concurrency_cap_overflows_unpinned_work_and_holds_explicit_pins() {
                 next_eligible_at: Some(600),
                 reason: Some("Waiting for Bedrock concurrency headroom".into()),
             }),
+            ..DriverState::default()
         },
     );
     let mut policy = Policy::default();
