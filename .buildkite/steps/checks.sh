@@ -26,14 +26,10 @@ set -euo pipefail
 # Do not set CI_BAZEL_VERIFY_ONLY: ci-strip is not used here.
 CI_BAZEL_CHECKLEFT=1
 CI_REMOTE_EXECUTION_ALLOWED=1
-source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
-source "$(dirname "${BASH_SOURCE[0]}")/checkleft-analysis-log.sh"
+steps_dir="$(dirname "${BASH_SOURCE[0]}")"
+source "${steps_dir}/ci-env.sh"
+source "${steps_dir}/checkleft-analysis-log.sh"
+source "${steps_dir}/checkleft-run.sh"
 ci_checkleft_analysis_start
 
-echo "--- [checks] running checks"
-# checkleft already defaults --show-progress off outside an interactive
-# terminal (see should_show_progress in tools/checkleft/src/main.rs), which
-# covers CI. Leave it on auto rather than forcing it, so the log stays
-# readable and the automated log-excerpt collector can find the failure.
-# Retain per-check elapsed_ms in real CI logs for configuration/cache regressions.
-RUST_LOG="${RUST_LOG:-checkleft::runner=info}" CLICOLOR_FORCE=1 bin/checkleft run
+ci_run_checks_with_scope_guard "$steps_dir"

@@ -157,6 +157,8 @@ sh_test(
         "//.buildkite/steps:boss-release-warm.sh",
         "//.buildkite/steps:changelog-release.sh",
         "//.buildkite/steps:checkleft-release.sh",
+        "//.buildkite/steps:checkleft-run.sh",
+        "//.buildkite/steps:checkleft_scope.py",
         "//.buildkite/steps:checks.sh",
         "//.buildkite/steps:ci-env.sh",
         "//.buildkite/steps:integrity-bazel.sh",
@@ -371,6 +373,30 @@ sh_test(
     size = "small",
     srcs = ["checkleft_analysis_log_test.sh"],
     data = ["//.buildkite/steps:checkleft-analysis-log.sh"],
+)
+
+sh_test(
+    name = "checkleft_scope_test",
+    size = "small",
+    srcs = ["checkleft_scope_test.sh"],
+    data = [
+        "checkleft_scope_test.py",
+        "//.buildkite/steps:checkleft-run.sh",
+        "//.buildkite/steps:checkleft_scope.py",
+        "//.buildkite/steps:checks.sh",
+        "//.buildkite/steps:integrity-checkleft.sh",
+    ],
+)
+
+sh_test(
+    name = "checks_scope_e2e_test",
+    size = "medium",
+    srcs = ["checks_scope_e2e_test.sh"],
+    data = [
+        "//.buildkite/steps:checkleft-run.sh",
+        "//.buildkite/steps:checkleft_scope.py",
+        "//tools/checkleft",
+    ],
 )
 
 sh_test(

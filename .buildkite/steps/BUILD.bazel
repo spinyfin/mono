@@ -46,6 +46,8 @@ exports_files(
         "changelog-release.sh",
         "checkleft-release.sh",
         "checkleft-analysis-log.sh",
+        "checkleft-run.sh",
+        "checkleft_scope.py",
         "checks.sh",
         "ci-execlog.sh",
         "ci-env.sh",

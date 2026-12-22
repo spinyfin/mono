@@ -20,9 +20,11 @@ set -euo pipefail
 # transition). Clippy runs in integrity-bazel. Do not set CI_BAZEL_VERIFY_ONLY.
 CI_BAZEL_CHECKLEFT=1
 CI_REMOTE_EXECUTION_ALLOWED=1
-source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
-source "$(dirname "${BASH_SOURCE[0]}")/checkleft-analysis-log.sh"
+steps_dir="$(dirname "${BASH_SOURCE[0]}")"
+source "${steps_dir}/ci-env.sh"
+source "${steps_dir}/checkleft-analysis-log.sh"
+source "${steps_dir}/checkleft-run.sh"
 ci_checkleft_analysis_start
 
 echo "--- [integrity-checkleft] running checkleft --all"
-RUST_LOG="${RUST_LOG:-checkleft::runner=info}" CLICOLOR_FORCE=1 bin/checkleft run --all
+ci_run_checkleft_full_scope

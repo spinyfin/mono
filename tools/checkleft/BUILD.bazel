@@ -145,7 +145,10 @@ rust_binary(
     # CARGO_PKG_VERSION is sourced from Cargo.toml via :cargo_toml_env_vars — see
     # the comment on checkleft_lib's rustc_env_files for why.
     rustc_env_files = [":cargo_toml_env_vars"],
-    visibility = ["//tools/checkleft/bazel:__pkg__"],
+    visibility = [
+        "//.buildkite/steps/tests:__pkg__",
+        "//tools/checkleft/bazel:__pkg__",
+    ],
     deps = [
         ":checkleft_lib",
     ] + all_crate_deps(
