@@ -152,6 +152,13 @@ def run(root, command):
             status = child.wait()
             for sig, previous in handlers.items():
                 signal.signal(sig, previous)
+            # The process-group id is no longer ours once the child is reaped.
+            # Stop watching before potentially lengthy output processing.
+            os.write(lifeline, b"done")
+            os.close(lifeline)
+            lifeline = None
+            watchdog.wait()
+            watchdog = None
         mode = "summary"
         try:
             summarize(directory)
