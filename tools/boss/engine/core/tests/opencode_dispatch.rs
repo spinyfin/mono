@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use boss_client::BossClient;
 use boss_engine::{
     config::{RuntimeConfig, WorkConfig},
-    work::WorkDb,
+    work::{WorkDb, WorkDbTestCreators},
 };
 use boss_engine_app::app::{Credentials, ServeDependencies, ServeOverrides, serve_with_overrides};
 use boss_engine_driver::test_support::*;
