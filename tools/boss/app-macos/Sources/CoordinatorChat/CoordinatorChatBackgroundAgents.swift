@@ -139,6 +139,7 @@ extension CoordinatorChatModel {
 /// Live popover content for the status row's "N background agents running"
 /// control. Reads the model on every tick so rows update while it is open.
 struct CoordinatorChatBackgroundAgentsPopover: View {
+    @Environment(\.coordinatorChatTailFollowControl) private var tailFollowControl
     @ObservedObject var model: CoordinatorChatModel
 
     var body: some View {
@@ -147,7 +148,16 @@ struct CoordinatorChatBackgroundAgentsPopover: View {
                 snapshot: model.backgroundAgentsSnapshot(now: context.date),
                 now: context.date,
                 badgesFor: { uid in model.threadBadges(forItemUid: uid) },
-                onSelectThread: { model.selectThreadFilter($0) }
+                onSelectThread: { threadId in
+                    if let tailFollowControl {
+                        model.selectThreadFilter(
+                            threadId,
+                            unfilteredSnapshot: tailFollowControl.captureScrollSnapshot()
+                        )
+                    } else {
+                        model.selectThreadFilter(threadId)
+                    }
+                }
             )
         }
     }

@@ -97,8 +97,8 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
             recorder.counter += 1
             return "hist-\(recorder.counter)"
         }
-        model.sendMessage = { text, clientId, _ in
-            recorder.sends.append((text, clientId, model.activeFilterThreadID))
+        model.sendMessage = { text, clientId, _, activeThreadId in
+            recorder.sends.append((text, clientId, activeThreadId))
             recorder.counter += 1
             return "send-\(recorder.counter)"
         }
@@ -287,8 +287,8 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         XCTAssertEqual(model.visibleOutgoing.count, 1)
     }
 
-    func testSelectingAReportedThreadMarksItSeen() {
-        let (model, _) = connectedModel()
+    func testSelectingAReportedThreadMarksItSeenOnlyWhenVisibleContentIsSettled() {
+        let (model, recorder) = connectedModel()
         var seen: [(String?, UInt64)] = []
         model.threads.markThreadSeen = { id, ts in
             seen.append((id, ts))
@@ -302,9 +302,253 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         )
         model.loadFixture(items: [])
         model.selectThreadFilter("thr_done")
+        XCTAssertTrue(seen.isEmpty, "empty/loading filtered view must not mark seen")
+
+        let reqId = "hist-\(recorder.counter)"
+        model.apply(
+            .history(CoordinatorChatHistoryPage(
+                items: [historical(sessionId: "gen:gen-1", item: message(id: "r1", seq: 1, role: .coordinator, text: "Done", tsMs: 8_000))],
+                sessionDividers: [divider(sessionId: "gen:gen-1", startedAtMs: 7_000, generationId: "gen-1")],
+                nextCursor: nil
+            )),
+            requestId: reqId
+        )
         XCTAssertEqual(seen.count, 1)
         XCTAssertEqual(seen.first?.0, "thr_done")
         XCTAssertFalse(model.threads.thread(id: "thr_done")?.hasUnreadReport ?? true)
+    }
+
+    func testThreadsPushFlippingToReportedWhileViewingMarksSeen() {
+        let (model, _) = connectedModel()
+        var seen: [(String?, UInt64)] = []
+        model.threads.markThreadSeen = { id, ts in
+            seen.append((id, ts))
+            return "seen-push"
+        }
+        model.threads.nowMs = { 12_000 }
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+        model.noteViewportFollowing(true)
+
+        let reported = thread("thr_cache", title: "Cache migration", status: .reported, reportedAt: 11_000, lastSeenAt: nil)
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-2",
+            update: .threads(upserted: [reported], removedIds: [], itemThreads: [], threadsEnabled: true)
+        ))
+        XCTAssertEqual(seen.map(\.0), ["thr_cache"])
+    }
+
+    // MARK: - C1: Explicit jump while paused
+
+    func testExplicitJumpExecutesWhileFollowingIsPaused() {
+        let follow = CoordinatorChatFollowState()
+        follow.pauseFollowing()
+        XCTAssertFalse(follow.isFollowing)
+
+        var order: [String] = []
+        let expectation = expectation(description: "explicit jump applied")
+        follow.scheduleExplicitJump(
+            scroll: { order.append("scroll") },
+            onApplied: {
+                order.append("consumed")
+                expectation.fulfill()
+            }
+        )
+        wait(for: [expectation], timeout: 1.0)
+        XCTAssertFalse(follow.isFollowing)
+        XCTAssertEqual(order, ["scroll", "consumed"])
+    }
+
+    // MARK: - C2: Optimistic tagging isolation
+
+    func testQueuedAndFailedFilteredSendsDoNotLeakOffFilterItemsOrPermissions() {
+        let (model, _) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+        XCTAssertTrue(model.send(text: "Cache question"))
+        let clientId = model.outgoing.first!.clientMessageId
+        model.apply(.sent(clientMessageId: clientId), requestId: "send-2")
+        XCTAssertEqual(model.outgoing.first?.status, .queued)
+
+        let versionBefore = model.scrollVersion
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-2",
+            update: .item(message(id: "unrelated-live", seq: 20, role: .coordinator, text: "Other thread reply"))
+        ))
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-2",
+            update: .item(permissionItem(id: "perm-off", seq: 21))
+        ))
+
+        XCTAssertEqual(model.scrollVersion, versionBefore)
+        XCTAssertFalse(model.itemPassesFilter("gen:gen-2:unrelated-live"))
+        XCTAssertEqual(model.offFilterPendingPermissionEntryID, "gen:gen-2:perm-off")
+    }
+
+    func testOptimisticEchoIsKeyedByOriginatingThreadAndRetiredByAuthoritativeTags() {
+        let (model, _) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+        XCTAssertTrue(model.send(text: "Hello cache"))
+        let clientId = model.outgoing.first!.clientMessageId
+
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-2",
+            update: .item(message(id: "echo-1", seq: 15, role: .operator, text: "Hello cache", clientMessageId: clientId))
+        ))
+        XCTAssertTrue(model.itemPassesFilter("gen:gen-2:echo-1"))
+
+        model.selectThreadFilter("thr_flags")
+        XCTAssertFalse(model.itemPassesFilter("gen:gen-2:echo-1"), "optimistic tag must not leak to another thread")
+
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-2",
+            update: .threads(
+                upserted: [],
+                removedIds: [],
+                itemThreads: [CoordinatorChatItemThreadTags(itemUid: "gen:gen-2:echo-1", threadIds: ["thr_cache"])],
+                threadsEnabled: true
+            )
+        ))
+        XCTAssertTrue(model.optimisticFilterItemUidsByThread.isEmpty)
+    }
+
+    // MARK: - C3: Viewport anchor snapshot
+
+    func testCaptureScrollSnapshotUsesVisibleDurableEntry() {
+        let (model, _) = connectedModel()
+        loadTaggedChat(model)
+        let follow = CoordinatorChatFollowState()
+        follow.pauseFollowing()
+        follow.visibleAnchorResolver = { model.firstVisibleDurableEntryID(in: $0) }
+        follow.noteVisibleTargets(["gen:gen-1:mid", "gen:gen-2:ask"])
+
+        let snapshot = follow.captureScrollSnapshot()
+        XCTAssertFalse(snapshot.wasFollowing)
+        XCTAssertEqual(snapshot.anchorEntryID, "gen:gen-1:mid")
+    }
+
+    // MARK: - C4: Show in full chat seeks historical target
+
+    func testShowInFullChatSeeksTargetLoadedOnlyInFilteredHistory() {
+        let (model, recorder) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+        let targetItem = message(id: "deep-old", seq: 1, role: .coordinator, text: "Deep archive", tsMs: 50)
+        let filteredReq = "hist-\(recorder.counter)"
+        model.apply(
+            .history(CoordinatorChatHistoryPage(
+                items: [historical(sessionId: "gen:gen-0", item: targetItem)],
+                sessionDividers: [divider(sessionId: "gen:gen-0", startedAtMs: 40, generationId: "gen-0")],
+                nextCursor: nil
+            )),
+            requestId: filteredReq
+        )
+
+        let beforeCount = recorder.history.count
+        model.showInFullChat(itemUid: "gen:gen-0:deep-old")
+        XCTAssertNil(model.activeFilterThreadID)
+        XCTAssertEqual(model.pendingScrollJump, .entry(id: "gen:gen-0:deep-old"))
+        XCTAssertEqual(recorder.history.count, beforeCount + 1)
+        XCTAssertNil(recorder.history.last?.threadId)
+        XCTAssertEqual(model.seekingFullChatEntryID, "gen:gen-0:deep-old")
+
+        let seekReq = "hist-\(recorder.counter)"
+        model.apply(
+            .history(CoordinatorChatHistoryPage(
+                items: [historical(sessionId: "gen:gen-0", item: targetItem)],
+                sessionDividers: [divider(sessionId: "gen:gen-0", startedAtMs: 40, generationId: "gen-0")],
+                nextCursor: nil
+            )),
+            requestId: seekReq
+        )
+        XCTAssertNil(model.seekingFullChatEntryID)
+        XCTAssertTrue(model.canJumpToTimelineEntry("gen:gen-0:deep-old"))
+    }
+
+    // MARK: - C5: Clear resets shared fetch state
+
+    func testClearThreadFilterResetsSharedHistoryFetchState() {
+        let (model, _) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+        model.emptyHistoryPageHops = 3
+        model.clearThreadFilter()
+        XCTAssertFalse(model.isLoadingOlderHistory)
+        XCTAssertNil(model.historyLoadError)
+        XCTAssertEqual(model.emptyHistoryPageHops, 0)
+    }
+
+    // MARK: - C6: Rollover preserves filtered history items
+
+    func testGenerationRolloverArchivesMatchingLiveItemsIntoFilteredHistory() {
+        let (model, _) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+        XCTAssertTrue(model.filteredHistoryItems.isEmpty)
+
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-3",
+            update: .item(message(id: "new-gen", seq: 1, role: .coordinator, text: "New generation"))
+        ))
+        let archivedIds = Set(model.filteredHistoryItems.map(\.itemUid))
+        XCTAssertTrue(archivedIds.contains("gen:gen-2:ask"))
+        XCTAssertTrue(archivedIds.contains("gen:gen-2:reply"))
+    }
+
+    // MARK: - C7: Send captures thread at submission time
+
+    func testRetrySendUsesCapturedThreadIdEvenAfterFilterChanges() {
+        let (model, recorder) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+        XCTAssertTrue(model.send(text: "Pinned to cache"))
+        let clientId = model.outgoing.first!.clientMessageId
+        model.apply(.backendNotRunning(reason: "boom"), requestId: "send-\(recorder.counter)")
+
+        model.selectThreadFilter("thr_flags")
+        model.retrySend(clientMessageId: clientId)
+        XCTAssertEqual(recorder.sends.last?.threadId, "thr_cache")
+    }
+
+    func testRetryOfUnfilteredSendKeepsNilThreadIdWhenFilterIsActive() {
+        let (model, recorder) = connectedModel()
+        loadTaggedChat(model)
+        XCTAssertTrue(model.send(text: "Unfiltered message"))
+        let clientId = model.outgoing.first!.clientMessageId
+        model.apply(.backendNotRunning(reason: "boom"), requestId: "send-\(recorder.counter)")
+
+        model.selectThreadFilter("thr_cache")
+        model.retrySend(clientMessageId: clientId)
+        XCTAssertNil(recorder.sends.last?.threadId)
+    }
+
+    // MARK: - C9: No dangling live divider when filter has no live content
+
+    func testFilteredTimelineOmitsLiveDividerWithoutFilteredLiveContent() {
+        let (model, recorder) = connectedModel()
+        loadTaggedChat(model)
+        model.threads.applyItemThreads([
+            CoordinatorChatItemThreadTags(itemUid: "gen:gen-2:ask", threadIds: ["thr_flags"]),
+            CoordinatorChatItemThreadTags(itemUid: "gen:gen-2:reply", threadIds: ["thr_flags"]),
+        ])
+        model.invalidateThreadFilterCaches()
+        model.selectThreadFilter("thr_cache")
+        let reqId = "hist-\(recorder.counter)"
+        model.apply(
+            .history(CoordinatorChatHistoryPage(
+                items: [historical(sessionId: "gen:gen-1", item: message(id: "old", seq: 1, role: .operator, text: "Earlier cache question", tsMs: 100))],
+                sessionDividers: [divider(sessionId: "gen:gen-1", startedAtMs: 90, generationId: "gen-1")],
+                nextCursor: nil
+            )),
+            requestId: reqId
+        )
+
+        let hasLiveDivider = model.timelineEntries.contains { entry in
+            if case let .sessionDivider(div) = entry { return div.sessionId == "gen:gen-2" }
+            return false
+        }
+        XCTAssertFalse(hasLiveDivider)
     }
 
     // MARK: - Scroll isolation and permission banner

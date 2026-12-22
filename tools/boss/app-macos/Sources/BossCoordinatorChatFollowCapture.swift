@@ -55,7 +55,7 @@ final class CoordinatorChatFollowFixture {
         seq = UInt64(historyCount) + 100
         model.appSessionRegistered()
         model.loadFixture(items: history)
-        model.sendMessage = { _, _, _ in "fixture-send" }
+        model.sendMessage = { _, _, _, _ in "fixture-send" }
         var sendCount = 0
         model.makeClientMessageId = {
             sendCount += 1

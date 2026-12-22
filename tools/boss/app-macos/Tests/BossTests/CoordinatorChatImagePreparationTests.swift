@@ -184,7 +184,7 @@ final class CoordinatorChatImagePreparationTests: XCTestCase {
     private func makeLiveModel() -> (CoordinatorChatModel, Sends) {
         let model = CoordinatorChatModel()
         let sends = Sends()
-        model.sendMessage = { text, _, attachments in
+        model.sendMessage = { text, _, attachments, _ in
             sends.all.append((text, attachments.map(\.path)))
             return "send-\(sends.all.count)"
         }

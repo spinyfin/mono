@@ -32,7 +32,7 @@ final class CoordinatorChatTurnReplayTests: XCTestCase {
             }
             model.loadFixture(generation: "gen-1", items: [])
             model.loadSendFixture(draft: "", outgoing: [])
-            model.sendMessage = { _, _, _ in "send-1" }
+            model.sendMessage = { _, _, _, _ in "send-1" }
             model.makeClientMessageId = { "client-1" }
             XCTAssertTrue(model.send(text: "ok, hello new coordinator!"))
             model.apply(.sent(clientMessageId: "client-1"), requestId: "send-1")

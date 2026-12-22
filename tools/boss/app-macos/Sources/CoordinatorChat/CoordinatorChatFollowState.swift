@@ -37,6 +37,13 @@ final class CoordinatorChatFollowState {
 
     @ObservationIgnored private var catchUpScheduled = false
     @ObservationIgnored private var pendingScroll: (@MainActor () -> Void)?
+    @ObservationIgnored private var explicitJumpScheduled = false
+    @ObservationIgnored private var pendingExplicitJump: (@MainActor () -> Void)?
+    @ObservationIgnored private(set) var visibleEntryIDs: Set<String> = []
+    @ObservationIgnored private(set) var lastVisibleAnchorEntryID: String?
+    @ObservationIgnored var visibleAnchorResolver: (@MainActor (Set<String>) -> String?)?
+
+    var currentOffsetY: CGFloat? { geometry?.offsetY }
 
     var shouldFollowLayout: Bool {
         isFollowing && !isUserScrolling && !isNativeLiveScrolling
@@ -69,6 +76,7 @@ final class CoordinatorChatFollowState {
     func pinToBottom() {
         trace("pinToBottom")
         clearPrependAnchor?()
+        pendingExplicitJump = nil
         repinnedFromUnpinned = !isFollowing
         pinVersion &+= 1
         setFollowing(true)
@@ -78,6 +86,27 @@ final class CoordinatorChatFollowState {
         geometry = nil
         nonUserBaseline = nil
         liveScrollGeometry = nil
+    }
+
+    func noteVisibleTargets(_ ids: [String]) {
+        let next = Set(ids)
+        visibleEntryIDs = next
+        if let resolved = visibleAnchorResolver?(next) {
+            lastVisibleAnchorEntryID = resolved
+        } else if let first = ids.first {
+            lastVisibleAnchorEntryID = first
+        }
+    }
+
+    func captureScrollSnapshot(fallbackEntryID: String? = nil) -> CoordinatorChatUnfilteredScrollSnapshot {
+        let resolved = visibleAnchorResolver?(visibleEntryIDs)
+            ?? lastVisibleAnchorEntryID
+            ?? fallbackEntryID
+        return CoordinatorChatUnfilteredScrollSnapshot(
+            wasFollowing: isFollowing,
+            anchorEntryID: resolved,
+            anchorOffsetY: geometry?.offsetY
+        )
     }
 
     /// Updates internal geometry baselines after programmatic scroll-offset
@@ -270,6 +299,32 @@ final class CoordinatorChatFollowState {
         isUserScrolling = value
     }
 
+    /// Executes an explicit navigation jump (such as "Show in full chat",
+    /// off-filter permission reveal, or restoring an unpinned anchor) without
+    /// going through the tail-follow scheduler. Keeps `isFollowing` paused and
+    /// calls `onApplied` only after `scroll` runs.
+    func scheduleExplicitJump(
+        scroll: @escaping @MainActor () -> Void,
+        onApplied: @escaping @MainActor () -> Void = {}
+    ) {
+        pendingExplicitJump = {
+            scroll()
+            onApplied()
+        }
+        guard !explicitJumpScheduled else { return }
+        explicitJumpScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            self?.flushExplicitJump()
+        }
+    }
+
+    private func flushExplicitJump() {
+        explicitJumpScheduled = false
+        guard let jump = pendingExplicitJump else { return }
+        pendingExplicitJump = nil
+        jump()
+    }
+
     // Commit only the latest requested follow outside the view update, and
     // recheck user intent before applying it. Queue bookkeeping is unobserved.
     func scheduleCatchUpIfNeeded(scrollToBottom: @escaping @MainActor () -> Void) {
@@ -357,6 +412,7 @@ struct CoordinatorChatScrollGeometry: Equatable {
 struct CoordinatorChatTailFollowControl: Equatable, Sendable {
     private let id: ObjectIdentifier
     private let pause: @MainActor @Sendable () -> Void
+    private let snapshot: @MainActor @Sendable () -> CoordinatorChatUnfilteredScrollSnapshot
 
     @MainActor
     init(state: CoordinatorChatFollowState) {
@@ -364,11 +420,19 @@ struct CoordinatorChatTailFollowControl: Equatable, Sendable {
         self.pause = { [weak state] in
             state?.pauseFollowing()
         }
+        self.snapshot = { [weak state] in
+            state?.captureScrollSnapshot() ?? CoordinatorChatUnfilteredScrollSnapshot(wasFollowing: true, anchorEntryID: nil)
+        }
     }
 
     @MainActor
     func pauseFollowing() {
         pause()
+    }
+
+    @MainActor
+    func captureScrollSnapshot() -> CoordinatorChatUnfilteredScrollSnapshot {
+        snapshot()
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {

@@ -10,6 +10,7 @@ enum CoordinatorChatScrollJump: Equatable, Sendable {
 struct CoordinatorChatUnfilteredScrollSnapshot: Equatable, Sendable {
     var wasFollowing: Bool
     var anchorEntryID: String?
+    var anchorOffsetY: CGFloat? = nil
 }
 
 /// Thread-filter projection over perpetual history and the live generation.
@@ -62,19 +63,32 @@ extension CoordinatorChatModel {
     }
 
     /// Whether `itemUid` belongs to the active filter (or there is no filter).
-    func itemPassesFilter(_ itemUid: String) -> Bool {
+    /// Permission requests are never matched optimistically so an off-filter
+    /// approval prompt cannot hide the safety banner.
+    func itemPassesFilter(_ itemUid: String, isPermissionRequest: Bool = false) -> Bool {
         guard let filter = activeFilterThreadID else { return true }
         if threads.threadIds(forItemUid: itemUid).contains(filter) { return true }
-        if optimisticFilterItemUids.contains(itemUid) { return true }
+        if isPermissionRequest { return false }
+        if optimisticFilterItemUidsByThread[filter]?.contains(itemUid) == true { return true }
         return false
     }
 
     /// Live streaming row hidden when it is not tagged to the active filter.
     var visibleStreamingDisplay: CoordinatorChatStreamingDisplay? {
         guard let streamingDisplay else { return nil }
-        guard activeFilterThreadID != nil else { return streamingDisplay }
+        guard let filter = activeFilterThreadID else { return streamingDisplay }
         let uid = liveItemUid(forItemId: streamingDisplay.itemId)
-        if itemPassesFilter(uid) || hasInFlightFilteredSend { return streamingDisplay }
+        let authoritativeTags = threads.threadIds(forItemUid: uid)
+        if !authoritativeTags.isEmpty {
+            return authoritativeTags.contains(filter) ? streamingDisplay : nil
+        }
+        if itemPassesFilter(uid) { return streamingDisplay }
+        if let turn = optimisticStreamingTurn,
+           turn.threadId == filter,
+           streamingDisplay.updatedSeq >= turn.afterSeq
+        {
+            return streamingDisplay
+        }
         return nil
     }
 
@@ -93,7 +107,7 @@ extension CoordinatorChatModel {
                   request.resolution == .pending
             else { continue }
             let uid = liveSessionId.isEmpty ? item.id : "\(liveSessionId):\(item.id)"
-            if !itemPassesFilter(uid) { return uid }
+            if !itemPassesFilter(uid, isPermissionRequest: true) { return uid }
         }
         return nil
     }
@@ -103,7 +117,8 @@ extension CoordinatorChatModel {
     func selectThreadFilter(
         _ threadId: String,
         unfilteredFollowing: Bool = true,
-        unfilteredAnchorEntryID: String? = nil
+        unfilteredAnchorEntryID: String? = nil,
+        unfilteredSnapshot: CoordinatorChatUnfilteredScrollSnapshot? = nil
     ) {
         guard threads.threadsEnabled else { return }
         let trimmed = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -113,17 +128,17 @@ extension CoordinatorChatModel {
             return
         }
         if activeFilterThreadID == nil {
-            unfilteredScrollSnapshot = CoordinatorChatUnfilteredScrollSnapshot(
+            self.unfilteredScrollSnapshot = unfilteredSnapshot ?? CoordinatorChatUnfilteredScrollSnapshot(
                 wasFollowing: unfilteredFollowing,
-                anchorEntryID: unfilteredAnchorEntryID ?? lastUnfilteredItemEntryID
+                anchorEntryID: unfilteredAnchorEntryID
             )
         }
+        seekingFullChatEntryID = nil
+        fullChatSeekPagesRemaining = 0
         activeFilterThreadID = trimmed
-        if let thread = threads.thread(id: trimmed) {
-            threads.markSeen(thread)
-        }
         resetFilteredHistoryStore()
         supersedePendingHistoryFetch()
+        resetHistoryFetchUiState()
         invalidateThreadFilterCaches()
         pendingScrollJump = .pinToBottom
         bumpScrollVersion()
@@ -140,7 +155,9 @@ extension CoordinatorChatModel {
             return
         }
         activeFilterThreadID = nil
-        optimisticFilterItemUids.removeAll()
+        optimisticStreamingTurn = nil
+        supersedePendingHistoryFetch()
+        resetHistoryFetchUiState(resetEmptyHops: true)
         invalidateThreadFilterCaches()
         if let jumpToEntryID {
             pendingScrollJump = .entry(id: jumpToEntryID)
@@ -151,11 +168,68 @@ extension CoordinatorChatModel {
         }
         unfilteredScrollSnapshot = nil
         bumpScrollVersion()
+        if !hasCompletedInitialHistoryFetch {
+            _ = requestInitialHistoryIfNeeded()
+        }
     }
 
-    /// Clear the filter and land on `itemUid` in the full timeline.
+    /// Clear the filter and land on `itemUid` in the full timeline. If the
+    /// target exists only in filtered history, keep paging unfiltered history
+    /// until the target and its surrounding context are present.
     func showInFullChat(itemUid: String) {
         clearThreadFilter(jumpToEntryID: itemUid)
+        if timelineEntries.contains(where: { $0.id == itemUid }) {
+            seekingFullChatEntryID = nil
+            fullChatSeekPagesRemaining = 0
+            return
+        }
+        seekingFullChatEntryID = itemUid
+        fullChatSeekPagesRemaining = Self.maxFullChatSeekPages
+        continueSeekingFullChatEntryIfNeeded()
+    }
+
+    func continueSeekingFullChatEntryIfNeeded() {
+        guard let target = seekingFullChatEntryID else { return }
+        if timelineEntries.contains(where: { $0.id == target }) {
+            seekingFullChatEntryID = nil
+            fullChatSeekPagesRemaining = 0
+            bumpScrollVersion()
+            return
+        }
+        guard activeFilterThreadID == nil,
+              fullChatSeekPagesRemaining > 0,
+              pendingHistoryFetch == nil,
+              let cursor = historyNextCursor
+        else {
+            if pendingHistoryFetch == nil {
+                seekingFullChatEntryID = nil
+                fullChatSeekPagesRemaining = 0
+            }
+            return
+        }
+        fullChatSeekPagesRemaining -= 1
+        _ = sendHistoryFetch(kind: .olderPage, beforeCursor: cursor, limit: historyPageSize)
+    }
+
+    func canJumpToTimelineEntry(_ entryID: String) -> Bool {
+        timelineEntries.contains { $0.id == entryID }
+    }
+
+    func noteViewportFollowing(_ following: Bool) {
+        isViewportFollowing = following
+        if following {
+            markSeenIfViewingFilteredThread()
+        }
+    }
+
+    /// Resolve the first durable item entry visible in the viewport.
+    func firstVisibleDurableEntryID(in visibleIDs: Set<String>) -> String? {
+        guard !visibleIDs.isEmpty else { return nil }
+        for entry in timelineEntries {
+            guard case .item = entry else { continue }
+            if visibleIDs.contains(entry.id) { return entry.id }
+        }
+        return nil
     }
 
     /// Jump to the pending permission card that the filter is hiding.
@@ -188,25 +262,54 @@ extension CoordinatorChatModel {
         }
     }
 
-    /// Locally tag an echoed operator message so it cannot vanish from the
-    /// filter before `item_threads` arrives.
+    /// Locally tag an echoed operator message under its originating send's
+    /// thread so it cannot vanish from the filter before `item_threads` arrives.
+    /// Never tags unrelated live items, queued/failed sends, or permissions.
     func noteOptimisticFilterTag(for item: CoordinatorChatItem) {
-        guard let filter = activeFilterThreadID else { return }
-        let uid = liveItemUid(forItemId: item.id)
-        if case let .message(message) = item.kind,
-           message.role == .operator,
-           let clientId = message.clientMessageId,
-           outgoing.contains(where: { $0.clientMessageId == clientId && $0.threadId == filter })
+        if case .turnBoundary = item.kind,
+           let turn = optimisticStreamingTurn,
+           item.seq >= turn.afterSeq
         {
-            optimisticFilterItemUids.insert(uid)
+            optimisticStreamingTurn = nil
         }
-        if hasInFlightFilteredSend {
-            optimisticFilterItemUids.insert(uid)
+        guard case let .message(message) = item.kind,
+              message.role == .operator,
+              let clientId = message.clientMessageId,
+              let matched = outgoing.first(where: { $0.clientMessageId == clientId }),
+              let threadId = matched.threadId
+        else { return }
+        let uid = liveItemUid(forItemId: item.id)
+        optimisticFilterItemUidsByThread[threadId, default: []].insert(uid)
+        optimisticStreamingTurn = (threadId: threadId, afterSeq: item.seq)
+    }
+
+    /// Remove optimistic tags once authoritative `item_threads` arrive for them.
+    func retireOptimisticFilterTags(for tags: [CoordinatorChatItemThreadTags]) {
+        guard !tags.isEmpty else { return }
+        let streamingUid = streamingDisplay.map { liveItemUid(forItemId: $0.itemId) }
+        for tag in tags {
+            for threadId in Array(optimisticFilterItemUidsByThread.keys) {
+                if optimisticFilterItemUidsByThread[threadId]?.remove(tag.itemUid) != nil,
+                   optimisticFilterItemUidsByThread[threadId]?.isEmpty == true
+                {
+                    optimisticFilterItemUidsByThread.removeValue(forKey: threadId)
+                }
+            }
+            if tag.itemUid == streamingUid {
+                optimisticStreamingTurn = nil
+            }
         }
     }
 
+    /// Mark the filtered thread's latest report seen only when the user is
+    /// actually viewing non-empty, settled content at the bottom.
     func markSeenIfViewingFilteredThread() {
         guard let thread = activeThreadFilter, thread.hasUnreadReport else { return }
+        guard isViewportFollowing,
+              !isLoadingOlderHistory,
+              historyLoadError == nil,
+              !timelineEntries.isEmpty
+        else { return }
         threads.markSeen(thread)
     }
 
@@ -216,27 +319,18 @@ extension CoordinatorChatModel {
     }
 
     /// Off-filter live rows must not move the viewport.
-    func shouldBumpScrollVersion(forItemUid itemUid: String) -> Bool {
-        itemPassesFilter(itemUid)
-    }
-
-    var hasInFlightFilteredSend: Bool {
-        guard let filter = activeFilterThreadID else { return false }
-        return outgoing.contains { $0.threadId == filter }
+    func shouldBumpScrollVersion(forItemUid itemUid: String, isPermissionRequest: Bool = false) -> Bool {
+        itemPassesFilter(itemUid, isPermissionRequest: isPermissionRequest)
     }
 }
 
 extension CoordinatorChatModel {
-    private var lastUnfilteredItemEntryID: String? {
-        timelineEntries.last { entry in
-            if case .item = entry { return true }
-            return false
-        }?.id
-    }
+    static let maxFullChatSeekPages = 20
 
     func resetFilteredHistoryStore() {
         filteredHistoryItems = []
         filteredHistoryNextCursor = nil
         hasCompletedInitialFilteredHistoryFetch = false
+        emptyHistoryPageHops = 0
     }
 }

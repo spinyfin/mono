@@ -6,12 +6,31 @@ import SwiftUI
 enum CoordinatorChatThreadFilterComponentScene {
     static let scene = ComponentCaptureScene(
         name: "coordinator-chat-thread-filter",
-        summary: "Thread badges, filtered multi-session timeline, and off-filter permission banner",
+        summary: "Thread badges, filtered multi-session timeline, off-filter permission banner, peer card, and background-agents popover",
         defaultSize: CGSize(width: 560, height: 640),
-        states: ["unfiltered-badged", "filtered-multi-session", "off-filter-permission"]
+        states: [
+            "unfiltered-badged",
+            "filtered-multi-session",
+            "off-filter-permission",
+            "peer-turn-source",
+            "background-agents",
+        ]
     ) { context in
         let state = context.state ?? "unfiltered-badged"
         let model = makeModel(state: state)
+        if state == "background-agents" {
+            let now = Date()
+            return AnyView(
+                CoordinatorChatBackgroundAgentsList(
+                    snapshot: model.backgroundAgentsSnapshot(now: now),
+                    now: now,
+                    badgesFor: { uid in model.threadBadges(forItemUid: uid) }
+                )
+                .padding(16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(Color(nsColor: .windowBackgroundColor))
+            )
+        }
         return AnyView(HostedCoordinatorChatPanel(model: model))
     }
 
@@ -59,10 +78,53 @@ enum CoordinatorChatThreadFilterComponentScene {
 
         let liveItems: [CoordinatorChatItem]
         let phase: CoordinatorChatConnectionPhase
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1_000)
         switch state {
         case "off-filter-permission":
             liveItems = [liveAsk, liveReply, notice, permission]
             phase = .waitingForPermission
+        case "peer-turn-source":
+            let peerItem = CoordinatorChatItem(
+                id: "peer-1", seq: 4, updatedSeq: 4, tsMs: 1_700_000_450_000,
+                kind: .message(CoordinatorChatMessageItem(
+                    role: .peer,
+                    text: "Compare run finished cleanly on both shards.",
+                    clientMessageId: nil,
+                    messageId: nil,
+                    sender: "CAS compare worker"
+                ))
+            )
+            liveItems = [liveAsk, peerItem, liveReply]
+            phase = .idle
+        case "background-agents":
+            let runningAgent = CoordinatorChatItem(
+                id: "agent-run", seq: 4, updatedSeq: 4, tsMs: nowMs - 185_000,
+                kind: .agent(CoordinatorChatAgentItem(
+                    sessionId: "sess-run",
+                    name: "Verify CAS shard parity",
+                    status: .running,
+                    parentSessionId: nil,
+                    endedTsMs: nil,
+                    latestActivity: "Running compare job",
+                    launchMode: .background,
+                    durationMs: nil
+                ))
+            )
+            let doneAgent = CoordinatorChatItem(
+                id: "agent-done", seq: 5, updatedSeq: 5, tsMs: nowMs - 600_000,
+                kind: .agent(CoordinatorChatAgentItem(
+                    sessionId: "sess-done",
+                    name: "Audit rollout flags",
+                    status: .completed,
+                    parentSessionId: nil,
+                    endedTsMs: nowMs - 120_000,
+                    latestActivity: "No stale flags remaining",
+                    launchMode: .background,
+                    durationMs: 480_000
+                ))
+            )
+            liveItems = [liveAsk, liveReply, runningAgent, doneAgent]
+            phase = .idle
         default:
             liveItems = [liveAsk, liveReply, notice]
             phase = .idle
@@ -102,6 +164,9 @@ enum CoordinatorChatThreadFilterComponentScene {
             CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:ask", threadIds: ["thr_a", "thr_b"]),
             CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:reply", threadIds: ["thr_a"]),
             CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:done", threadIds: ["thr_a"]),
+            CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:peer-1", threadIds: ["thr_a", "thr_b"]),
+            CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:agent-run", threadIds: ["thr_a"]),
+            CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:agent-done", threadIds: ["thr_b"]),
         ])
         model.invalidateThreadFilterCaches()
 

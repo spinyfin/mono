@@ -34,7 +34,7 @@ struct CoordinatorChatPanel: View {
                 onSelectThread: { thread in
                     model.selectThreadFilter(
                         thread.id,
-                        unfilteredFollowing: follow.isFollowing
+                        unfilteredSnapshot: follow.captureScrollSnapshot()
                     )
                 },
                 onReveal: { model.requestRevealWorkItem($0) }
@@ -182,9 +182,16 @@ struct CoordinatorChatPanel: View {
                 contentVersion: model.scrollVersion,
                 sendVersion: model.sendScrollVersion,
                 pendingJump: model.pendingScrollJump,
+                canJumpToEntry: { model.canJumpToTimelineEntry($0) },
                 onJumpConsumed: { model.consumeScrollJump() },
-                onNearTop: { model.loadOlderHistoryIfNeeded() }
+                onNearTop: { model.loadOlderHistoryIfNeeded() },
+                onFollowStateChanged: { model.noteViewportFollowing($0) }
             ))
+            .onAppear {
+                follow.visibleAnchorResolver = { ids in
+                    model.firstVisibleDurableEntryID(in: ids)
+                }
+            }
 
             if showsJumpToLatest {
                 Button {
@@ -265,8 +272,7 @@ struct CoordinatorChatPanel: View {
             onSelectThread: { threadId, entryId in
                 model.selectThreadFilter(
                     threadId,
-                    unfilteredFollowing: follow.isFollowing,
-                    unfilteredAnchorEntryID: entryId
+                    unfilteredSnapshot: follow.captureScrollSnapshot(fallbackEntryID: entryId)
                 )
             },
             onShowInFullChat: { entryId in

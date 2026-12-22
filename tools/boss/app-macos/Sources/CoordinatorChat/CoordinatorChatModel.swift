@@ -171,8 +171,12 @@ final class CoordinatorChatModel: ObservableObject {
     /// One-shot instruction for `CoordinatorChatScrollFollowing`.
     @Published var pendingScrollJump: CoordinatorChatScrollJump?
     var hasCompletedInitialFilteredHistoryFetch = false
-    var optimisticFilterItemUids: Set<String> = []
+    var optimisticFilterItemUidsByThread: [String: Set<String>] = [:]
+    var optimisticStreamingTurn: (threadId: String, afterSeq: UInt64)?
     var unfilteredScrollSnapshot: CoordinatorChatUnfilteredScrollSnapshot?
+    var seekingFullChatEntryID: String?
+    var fullChatSeekPagesRemaining = 0
+    var isViewportFollowing = true
 
     var hasMoreHistory: Bool { displayedHistoryNextCursor != nil }
     var canLoadOlderHistory: Bool {
@@ -470,7 +474,7 @@ final class CoordinatorChatModel: ObservableObject {
     var returnToClaudeCoordinator: () -> Void = {}
     /// Sends `(text, clientMessageId, attachments)` to the coordinator;
     /// returns the request id, or nil when the request could not be written.
-    var sendMessage: (String, String, [CoordinatorChatSendAttachment]) -> String? = { _, _, _ in nil }
+    var sendMessage: (String, String, [CoordinatorChatSendAttachment], String?) -> String? = { _, _, _, _ in nil }
     /// Asks the engine to cancel the in-flight turn; returns the request id.
     var cancelTurn: () -> String? = { nil }
     /// Sends `(permissionRequestId, optionId)` to the coordinator; returns the
@@ -535,13 +539,13 @@ final class CoordinatorChatModel: ObservableObject {
         let queuedClientMessageIds: [String]
     }
 
-    private enum HistoryFetchKind {
+    enum HistoryFetchKind {
         case initial
         case olderPage
         case refreshLatest
     }
 
-    private struct PendingHistoryFetch {
+    struct PendingHistoryFetch {
         let requestId: String
         let kind: HistoryFetchKind
         let beforeCursor: String?
@@ -553,7 +557,7 @@ final class CoordinatorChatModel: ObservableObject {
     private var pendingFetchAfterSeq: UInt64 = 0
     private var needsFollowUpFetch = false
     private var supersededFetchRequestIds: Set<String> = []
-    private var pendingHistoryFetch: PendingHistoryFetch?
+    var pendingHistoryFetch: PendingHistoryFetch?
     private var supersededHistoryFetchRequestIds: Set<String> = []
     /// Synthetic session dividers created client-side on live rollover before
     /// `WorkDb` returns authoritative provenance.
@@ -575,7 +579,7 @@ final class CoordinatorChatModel: ObservableObject {
     private static let maxDividerRefreshAttempts = 5
     /// Consecutive pages that added no visible timeline entry (for example an
     /// older page made entirely of already-rendered live rows).
-    private var emptyHistoryPageHops = 0
+    var emptyHistoryPageHops = 0
     private static let maxEmptyHistoryPageHops = 10
     /// Latest rollover waiting for an active history fetch to settle.
     private var deferredHistoryRefreshGeneration: String?
@@ -976,15 +980,16 @@ final class CoordinatorChatModel: ObservableObject {
             return true
         }
         let sendGeneration = awaitingPostReconnectFetch ? nil : generation
+        let capturedThreadId = activeFilterThreadID
         sendLedger.beginSend(
             clientMessageId: clientMessageId,
             text: text,
             attachments: attachments,
             generation: sendGeneration,
-            threadId: activeFilterThreadID
+            threadId: capturedThreadId
         )
         let payload = attachments.map(\.sendAttachment)
-        guard let requestId = sendMessage(text, clientMessageId, payload) else {
+        guard let requestId = sendMessage(text, clientMessageId, payload, capturedThreadId) else {
             sendLedger.remove(clientMessageId: clientMessageId)
             return false
         }
@@ -1044,7 +1049,8 @@ final class CoordinatorChatModel: ObservableObject {
             sendLedger.beginSend(
                 clientMessageId: prepared.clientMessageId,
                 text: prepared.text,
-                attachments: prepared.attachments
+                attachments: prepared.attachments,
+                threadId: prepared.threadId
             )
             sendLedger.markFailed(
                 clientMessageId: prepared.clientMessageId,
@@ -1249,10 +1255,10 @@ final class CoordinatorChatModel: ObservableObject {
             text: message.text,
             attachments: message.attachments,
             generation: sendGeneration,
-            threadId: message.threadId ?? activeFilterThreadID
+            threadId: message.threadId
         )
         let payload = message.attachments.map(\.sendAttachment)
-        if let requestId = sendMessage(message.text, message.clientMessageId, payload) {
+        if let requestId = sendMessage(message.text, message.clientMessageId, payload, message.threadId) {
             sendLedger.bind(requestId: requestId, to: message.clientMessageId)
         } else {
             sendLedger.markFailed(
@@ -1550,8 +1556,10 @@ final class CoordinatorChatModel: ObservableObject {
                 itemThreads: itemThreads,
                 threadsEnabled: threadsEnabled
             )
+            retireOptimisticFilterTags(for: itemThreads)
             invalidateThreadFilterCaches()
             clearThreadFilterIfDisabled()
+            markSeenIfViewingFilteredThread()
             return
         }
         if CoordinatorChatFollowState.traceEnabled {
@@ -1631,6 +1639,7 @@ final class CoordinatorChatModel: ObservableObject {
         case let .history(page):
             threads.applyItemThreads(page.itemThreads)
             if !page.itemThreads.isEmpty {
+                retireOptimisticFilterTags(for: page.itemThreads)
                 invalidateThreadFilterCaches()
             }
             applyHistoryPage(page, requestId: requestId)
@@ -1639,6 +1648,7 @@ final class CoordinatorChatModel: ObservableObject {
             threads.applyList(threads: listed, threadsEnabled: threadsEnabled, requestId: requestId)
             invalidateThreadFilterCaches()
             clearThreadFilterIfDisabled()
+            markSeenIfViewingFilteredThread()
             return
         case let .backendNotRunning(reason):
             if messageWithdrawals.fail(requestId: requestId, reason: Self.cleanSendError(reason)) {
@@ -1683,6 +1693,7 @@ final class CoordinatorChatModel: ObservableObject {
             isLoadingBacklog = false
             threads.applyFetch(threads: snapshot.threads, itemThreads: snapshot.itemThreads)
             if !snapshot.itemThreads.isEmpty {
+                retireOptimisticFilterTags(for: snapshot.itemThreads)
                 invalidateThreadFilterCaches()
             }
             applyFetchSnapshot(snapshot, requestedAfterSeq: requestedAfterSeq)
@@ -1753,8 +1764,11 @@ final class CoordinatorChatModel: ObservableObject {
         self.supersededHistoryFetchRequestIds = []
         self.activeFilterThreadID = nil
         self.resetFilteredHistoryStore()
-        self.optimisticFilterItemUids = []
+        self.optimisticFilterItemUidsByThread = [:]
+        self.optimisticStreamingTurn = nil
         self.unfilteredScrollSnapshot = nil
+        self.seekingFullChatEntryID = nil
+        self.fullChatSeekPagesRemaining = 0
         self.pendingScrollJump = nil
         self.threadTagRevision = 0
         self.permissionAnswers = [:]
@@ -1879,6 +1893,14 @@ final class CoordinatorChatModel: ObservableObject {
         }
     }
 
+    func resetHistoryFetchUiState(resetEmptyHops: Bool = false) {
+        isLoadingOlderHistory = false
+        historyLoadError = nil
+        if resetEmptyHops {
+            emptyHistoryPageHops = 0
+        }
+    }
+
     func supersedePendingHistoryFetch() {
         if let pending = pendingHistoryFetch {
             preserveInterruptedHistoryGap(pending)
@@ -1891,7 +1913,11 @@ final class CoordinatorChatModel: ObservableObject {
         if pending.kind == .refreshLatest, let cursor = pending.beforeCursor {
             // Keep the missing middle reachable through scroll-back even if a
             // subsequent newest-page refresh overlaps rows we already loaded.
-            historyNextCursor = cursor
+            if pending.threadId != nil {
+                filteredHistoryNextCursor = cursor
+            } else {
+                historyNextCursor = cursor
+            }
             refreshGapHops = 0
         }
     }
@@ -1937,7 +1963,7 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     @discardableResult
-    private func sendHistoryFetch(kind: HistoryFetchKind, beforeCursor: String?, limit: UInt32) -> Bool {
+    func sendHistoryFetch(kind: HistoryFetchKind, beforeCursor: String?, limit: UInt32) -> Bool {
         guard isConnected, isAppRegistered else { return false }
         guard let reqId = fetchHistory(beforeCursor, historyProductId, limit) else { return false }
         pendingHistoryFetch = PendingHistoryFetch(
@@ -2042,6 +2068,13 @@ final class CoordinatorChatModel: ObservableObject {
             }
         }
 
+        if applyingToFilter {
+            markSeenIfViewingFilteredThread()
+        } else if seekingFullChatEntryID != nil {
+            continueSeekingFullChatEntryIfNeeded()
+            if seekingFullChatEntryID != nil { return }
+        }
+
         // An older page can consist solely of rows the live transcript already
         // renders. Keep paging so the user is not left clicking a control that
         // appears to do nothing.
@@ -2107,6 +2140,9 @@ final class CoordinatorChatModel: ObservableObject {
         page: CoordinatorChatHistoryPage,
         matchedPending: PendingHistoryFetch?
     ) {
+        let knownKeys = Set(filteredHistoryItems.map(Self.historyKey))
+        let overlapsKnownHistory = page.items.contains { knownKeys.contains(Self.historyKey($0)) }
+        let hadCompletedInitialHistory = hasCompletedInitialFilteredHistoryFetch
         if !page.items.isEmpty {
             filteredHistoryItems = Self.mergeHistoricalItems(
                 existing: filteredHistoryItems, incoming: page.items
@@ -2124,9 +2160,22 @@ final class CoordinatorChatModel: ObservableObject {
                 filteredHistoryNextCursor = nil
             }
         case .refreshLatest:
-            hasCompletedInitialFilteredHistoryFetch = true
-            if filteredHistoryNextCursor == nil {
+            if !hadCompletedInitialHistory {
+                hasCompletedInitialFilteredHistoryFetch = true
                 filteredHistoryNextCursor = page.nextCursor
+                refreshGapHops = 0
+            } else if !overlapsKnownHistory, !page.items.isEmpty, let cursor = page.nextCursor {
+                var chained = false
+                if refreshGapHops < Self.maxRefreshGapHops {
+                    refreshGapHops += 1
+                    chained = sendHistoryFetch(kind: .refreshLatest, beforeCursor: cursor, limit: historyPageSize)
+                }
+                if !chained {
+                    refreshGapHops = 0
+                    filteredHistoryNextCursor = cursor
+                }
+            } else {
+                refreshGapHops = 0
             }
         }
     }
@@ -2171,6 +2220,22 @@ final class CoordinatorChatModel: ObservableObject {
                 )
             }
             historyItems = Self.mergeHistoricalItems(existing: historyItems, incoming: archived)
+            if activeFilterThreadID != nil {
+                let matchingArchived = archived.filter { entry in
+                    let isPermission: Bool
+                    if case .permissionRequest = entry.item.kind {
+                        isPermission = true
+                    } else {
+                        isPermission = false
+                    }
+                    return itemPassesFilter(entry.itemUid, isPermissionRequest: isPermission)
+                }
+                if !matchingArchived.isEmpty {
+                    filteredHistoryItems = Self.mergeHistoricalItems(
+                        existing: filteredHistoryItems, incoming: matchingArchived
+                    )
+                }
+            }
         }
 
         let newSessionId = "gen:\(newGeneration)"
@@ -2384,8 +2449,14 @@ final class CoordinatorChatModel: ObservableObject {
         // Agent progress, nested tools, and replayed items update existing
         // rows. Only a new visible tail requests a transcript scroll.
         let uid = liveItemUid(forItemId: item.id)
+        let isPermission: Bool
+        if case .permissionRequest = item.kind {
+            isPermission = true
+        } else {
+            isPermission = false
+        }
         if activeFilterThreadID != nil {
-            if isNew, shouldBumpScrollVersion(forItemUid: uid) {
+            if isNew, shouldBumpScrollVersion(forItemUid: uid, isPermissionRequest: isPermission) {
                 bumpScrollVersion()
                 markSeenIfViewingFilteredThread()
             }
@@ -2660,7 +2731,7 @@ final class CoordinatorChatModel: ObservableObject {
         if streamingDisplay != next {
             streamingDisplay = next
             let uid = liveItemUid(forItemId: next.itemId)
-            if shouldBumpScrollVersion(forItemUid: uid) || hasInFlightFilteredSend {
+            if shouldBumpScrollVersion(forItemUid: uid) || visibleStreamingDisplay != nil {
                 bumpScrollVersion()
             }
         }
@@ -2670,11 +2741,12 @@ final class CoordinatorChatModel: ObservableObject {
         streamingFlushTask?.cancel()
         streamingFlushTask = nil
         let clearedUid = streamingDisplay.map { liveItemUid(forItemId: $0.itemId) }
+        let wasVisible = visibleStreamingDisplay != nil
         rawStreaming = nil
         lastStreamingPublishAt = nil
         if streamingDisplay != nil {
             streamingDisplay = nil
-            if let clearedUid, shouldBumpScrollVersion(forItemUid: clearedUid) || hasInFlightFilteredSend {
+            if wasVisible || (clearedUid.map { shouldBumpScrollVersion(forItemUid: $0) } ?? false) {
                 bumpScrollVersion()
             }
         }
@@ -2863,9 +2935,23 @@ final class CoordinatorChatModel: ObservableObject {
         }
 
         if let liveSessionId {
+            let hasLiveContent: Bool
+            if activeFilterThreadID != nil {
+                hasLiveContent = liveTranscript.contains { item in
+                    let isPermission: Bool
+                    if case .permissionRequest = item.kind {
+                        isPermission = true
+                    } else {
+                        isPermission = false
+                    }
+                    return itemPassesFilter("\(liveSessionId):\(item.id)", isPermissionRequest: isPermission)
+                } || visibleStreamingDisplay != nil || !visibleOutgoing.isEmpty
+            } else {
+                hasLiveContent = !liveTranscript.isEmpty || streamingDisplay != nil || !outgoing.isEmpty || isBackendActive
+            }
             let shouldShowLiveDivider = previousRenderedSessionId != nil
                 && previousRenderedSessionId != liveSessionId
-                && (!liveTranscript.isEmpty || streamingDisplay != nil || !outgoing.isEmpty || isBackendActive)
+                && hasLiveContent
 
             var didEmitLiveDivider = false
             if shouldShowLiveDivider {

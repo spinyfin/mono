@@ -22,12 +22,12 @@ extension ChatViewModel {
             )
         }
         bindCoordinatorThreads()
-        coordinatorChat.sendMessage = { [weak self] text, clientMessageId, attachments in
+        coordinatorChat.sendMessage = { [weak self] text, clientMessageId, attachments, activeThreadId in
             self?.engine.sendCoordinatorChatSend(
                 text: text,
                 clientMessageId: clientMessageId,
                 attachments: attachments,
-                activeThreadId: self?.coordinatorChat.activeFilterThreadID
+                activeThreadId: activeThreadId
             )
         }
         coordinatorChat.withdrawMessage = { [weak self] generation, id in
