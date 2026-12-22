@@ -54,53 +54,77 @@ async fn refused_text_after_error_allows_failed_turn_retry_without_pane_evidence
     control.authorize_input("retry").unwrap();
 }
 
-#[tokio::test]
-async fn refused_prompt_recovery_preserves_unsettled_or_unproven_input() {
-    for case in [
-        "active",
-        "success",
-        "admitted",
-        "passed",
-        "older-input",
-        "stale-refusal",
-        "disabled",
-    ] {
-        let fx = NativeFixture::new(case).await;
-        ended(&fx, if case == "success" { "end_turn" } else { "error" });
-        if case == "older-input" {
-            user(&fx, "older");
-        }
-        hook(&fx, "refusal", 2);
-        if case == "passed" {
-            hook(&fx, "pass", 0);
-        }
-        if case == "stale-refusal" {
-            fx.append(&json!({"id":"blank", "payload":{"type":"user", "content":[]}}));
-        }
-        user(&fx, "pending");
-        if case == "active" {
-            fx.append(&json!({"id":"next", "payload":{"type":"turn_start", "turnId":"next"}}));
-        }
-        if case == "admitted" {
-            pending_input::update(&fx.control, |state| {
-                state.admitted = 2;
-                Ok(())
-            })
-            .unwrap();
-        }
-        let control = KiroControl::with_options(
-            &fx.run,
-            BoundaryControlOptions {
-                kiro_probe_delivery: case != "disabled",
-                ..Default::default()
-            },
-        );
-        assert!(control.prepare_failed_turn_retry("").is_err(), "{case}");
-        control.begin_interrupt().unwrap();
-        assert!(!control.interrupt_settled().unwrap(), "{case}");
-        assert!(
-            native_records::orphaned_prompt_acks(&fx.run).unwrap().is_empty(),
-            "{case}"
-        );
+async fn refused_prompt_recovery_preserves(case: &str) {
+    let fx = NativeFixture::new(case).await;
+    ended(&fx, if case == "success" { "end_turn" } else { "error" });
+    if case == "older-input" {
+        user(&fx, "older");
     }
+    hook(&fx, "refusal", 2);
+    if case == "passed" {
+        hook(&fx, "pass", 0);
+    }
+    if case == "stale-refusal" {
+        fx.append(&json!({"id":"blank", "payload":{"type":"user", "content":[]}}));
+    }
+    user(&fx, "pending");
+    if case == "active" {
+        fx.append(&json!({"id":"next", "payload":{"type":"turn_start", "turnId":"next"}}));
+    }
+    if case == "admitted" {
+        pending_input::update(&fx.control, |state| {
+            state.admitted = 2;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let control = KiroControl::with_options(
+        &fx.run,
+        BoundaryControlOptions {
+            kiro_probe_delivery: case != "disabled",
+            ..Default::default()
+        },
+    );
+    assert!(control.prepare_failed_turn_retry("").is_err(), "{case}");
+    control.begin_interrupt().unwrap();
+    assert!(!control.interrupt_settled().unwrap(), "{case}");
+    assert!(
+        native_records::orphaned_prompt_acks(&fx.run).unwrap().is_empty(),
+        "{case}"
+    );
+}
+
+#[tokio::test]
+async fn refused_prompt_recovery_preserves_active_turn() {
+    refused_prompt_recovery_preserves("active").await;
+}
+
+#[tokio::test]
+async fn refused_prompt_recovery_preserves_successful_turn() {
+    refused_prompt_recovery_preserves("success").await;
+}
+
+#[tokio::test]
+async fn refused_prompt_recovery_preserves_admitted_input() {
+    refused_prompt_recovery_preserves("admitted").await;
+}
+
+#[tokio::test]
+async fn refused_prompt_recovery_preserves_passed_hook() {
+    refused_prompt_recovery_preserves("passed").await;
+}
+
+#[tokio::test]
+async fn refused_prompt_recovery_preserves_older_input() {
+    refused_prompt_recovery_preserves("older-input").await;
+}
+
+#[tokio::test]
+async fn refused_prompt_recovery_preserves_stale_refusal() {
+    refused_prompt_recovery_preserves("stale-refusal").await;
+}
+
+#[tokio::test]
+async fn refused_prompt_recovery_preserves_disabled_probe() {
+    refused_prompt_recovery_preserves("disabled").await;
 }

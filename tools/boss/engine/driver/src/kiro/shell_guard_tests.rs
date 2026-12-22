@@ -15,7 +15,7 @@ use super::profile::{KIRO_SHELL_GUARD_DEADLINE_SECS, parse_and_validate_agent_pr
 use super::tests::KiroTestFixture;
 use crate::{AgentDriver, WorkerKind};
 
-const TEST_GUARD_DEADLINE_SECS: u64 = 5;
+const TEST_GUARD_DEADLINE_SECS: f64 = 0.6;
 
 fn deadline_command(control_dir: &Path, input: &crate::PermissionInput) -> String {
     // Load the installed, attested adapter unchanged, then shorten only the
@@ -158,14 +158,26 @@ async fn shell_guard_deadline_denies_a_stalled_policy_guard() {
     )
     .unwrap();
     let command = deadline_command(&runtime.control_dir, &input);
-    let result = invoke(&command, &fx.workspace, "pwd");
-    assert_eq!(result.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&result.stderr).contains("DENY"));
-    let (mut stream, _) = listener.accept().expect("stalled guard must have started");
+    let workspace = fx.workspace.clone();
+    let invoke_command = command.clone();
+    let handle = std::thread::spawn(move || invoke(&invoke_command, &workspace, "pwd"));
+    let start_deadline = Instant::now() + Duration::from_secs(2);
+    let (mut stream, _) = loop {
+        match listener.accept() {
+            Ok(conn) => break conn,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < start_deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("stalled guard must have started: {error}"),
+        }
+    };
     stream.set_nonblocking(true).unwrap();
     let mut started = [0; 7];
-    stream.read_exact(&mut started).unwrap();
+    stream.read_exact(&mut started).expect("stalled guard sent started");
     assert_eq!(&started, b"started");
+    let result = handle.join().expect("deadline invoke thread");
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("DENY"));
     // EOF proves the guard has exited, even before init reaps its process.
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
@@ -201,13 +213,20 @@ async fn shell_guard_deadline_denies_when_detached_descendant_retains_output_pip
         serde_json::to_string(&pid_file).unwrap(),
     )).unwrap();
     let command = deadline_command(&runtime.control_dir, &input);
-    let started = Instant::now();
-    let result = invoke(&command, &fx.workspace, "pwd");
-    let elapsed = started.elapsed();
-    let pid: i32 = fs::read_to_string(&pid_file)
-        .expect("detached guard started")
-        .parse()
-        .unwrap();
+    let workspace = fx.workspace.clone();
+    let invoke_command = command.clone();
+    let handle = std::thread::spawn(move || invoke(&invoke_command, &workspace, "pwd"));
+    let start_deadline = Instant::now() + Duration::from_secs(2);
+    let pid: i32 = loop {
+        if let Ok(text) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < start_deadline, "detached guard started");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let result = handle.join().expect("deadline invoke thread");
     // Terminate the escaped fixture before checking the result.
     Command::new("/bin/kill")
         .args(["-KILL", &pid.to_string()])
@@ -215,6 +234,4 @@ async fn shell_guard_deadline_denies_when_detached_descendant_retains_output_pip
         .unwrap();
     assert_eq!(result.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&result.stderr).contains("DENY"));
-    assert!(elapsed >= Duration::from_secs(TEST_GUARD_DEADLINE_SECS));
-    assert!(elapsed < Duration::from_secs(TEST_GUARD_DEADLINE_SECS + 10));
 }

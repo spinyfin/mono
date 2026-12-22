@@ -1,6 +1,7 @@
 //! Unit and real-launcher PTY relay tests for `KiroDriver`.
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -427,7 +428,7 @@ def main():
                 if MODE == "slow_first_response":
                     # Delay the assistant record past the short test readiness_timeout
                     # while SessionStart has already fired promptly.
-                    time.sleep(3.5)
+                    time.sleep(1.6)
                 append_msg({"type": "assistant", "content": "ACK"})
                 run_hook("Stop", {"session_id": session_id, "hook_event_name": "Stop", "cwd": str(workspace)})
                 append_msg({"type": "turn_end", "turnId": turn_id, "stopReason": "end_turn"})
@@ -1128,6 +1129,87 @@ pub(super) fn assert_python_gate_rejects(
     assert!(err.contains(expected), "expected {expected:?}, got {err}");
 }
 
+/// One Python process applies each dump overwrite and re-executes the integrity
+/// gate, so a matrix of rejected steering items does not restart the interpreter.
+pub(super) fn python_gate_rejects_dump_items(
+    control_dir: &Path,
+    manifest: &super::integrity::KiroIntegrityManifest,
+    dump_path: &Path,
+    cases: &[(&str, Value)],
+    expected: &str,
+) {
+    let path = control_dir.join("parity-manifest.json");
+    initial_prompt::write_private(&path, &serde_json::to_vec(manifest).unwrap()).unwrap();
+    const RUNNER: &str = r#"
+import contextlib, io, json, sys
+script_path, dump_path, manifest_path = sys.argv[1], sys.argv[2], sys.argv[3]
+script = compile(open(script_path).read(), script_path, "exec")
+cases = json.load(sys.stdin)
+results = []
+for case in cases:
+    doc = json.load(open(dump_path))
+    groups = doc["resolution"]["resources"]
+    steering = next(g for g in groups if g["type"] == "steering")
+    steering["items"] = case["items"]
+    open(dump_path, "w").write(json.dumps(doc, indent=2))
+    stdout, stderr = io.StringIO(), io.StringIO()
+    status = 0
+    old_argv = sys.argv
+    sys.argv = [script_path, "--phase", "pre-handshake", manifest_path]
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        try:
+            exec(script, {"__name__": "__main__", "__file__": script_path})
+        except SystemExit as exit:
+            status = 0 if exit.code is None else exit.code
+        finally:
+            sys.argv = old_argv
+    results.append([status, stdout.getvalue(), stderr.getvalue()])
+print(json.dumps(results))
+"#;
+    let payloads: Vec<Value> = cases
+        .iter()
+        .map(|(label, item)| json!({"label": label, "items": [item]}))
+        .collect();
+    let mut cmd = Command::new("python3");
+    cmd.arg("-I")
+        .arg("-c")
+        .arg(RUNNER)
+        .arg(control_dir.join("kiro-integrity-check.py"))
+        .arg(dump_path)
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(jj_bin) = std::env::var_os("BOSS_JJ_BIN").filter(|v| !v.is_empty())
+        && let Ok(canon) = fs::canonicalize(PathBuf::from(jj_bin))
+    {
+        cmd.env("BOSS_JJ_BIN", canon);
+    }
+    let mut child = cmd.spawn().expect("spawn python integrity matrix");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&payloads).unwrap())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "integrity batch runner failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let results: Vec<(i32, String, String)> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(results.len(), cases.len(), "every dump item must execute");
+    for ((label, _), (status, _, stderr)) in cases.iter().zip(results) {
+        assert_eq!(status, 1, "{label}: {stderr}");
+        assert!(
+            stderr.contains(expected),
+            "{label}: expected {expected:?}, got {stderr}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn launcher_log_confirmation_is_required_by_both_verifiers() {
     let fx = KiroTestFixture::new(None, true);
@@ -1805,9 +1887,10 @@ async fn slow_first_response_with_prompt_session_start_is_not_killed() {
     );
     let delivery_home = driver.delivery_home(&fx.workspace, run_id);
 
-    // Invoke the rendered `initial-prompt.py` `run()` with a 2s stage timeout while
+    // Invoke the rendered `initial-prompt.py` `run()` with a 1.2s stage timeout while
     // `slow_first_response` writes `turn_start` + `SessionStart` immediately and
-    // delays the `assistant` record by 3.5s (past the 2s deadline).
+    // delays the `assistant` record by 1.6s (past the 1.2s deadline). The timeout
+    // stays above the integrity handshake; the delay stays above the timeout.
     let runner = r#"
 import importlib.util, json, shlex, sys
 from pathlib import Path
@@ -1828,7 +1911,7 @@ rc = mod.run(
     prompt,
     [s.encode() for s in config["agent_markers"]],
     [s.encode() for s in config["starting_markers"]],
-    readiness_timeout=2,
+    readiness_timeout=1.2,
     landed_markers=[s.encode() for s in config.get("paste_landed_markers", [])],
     log=mod.log_delivery,
     blocking_dialog_markers=[s.encode() for s in config.get("blocking_dialog_markers", [])],

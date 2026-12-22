@@ -208,7 +208,7 @@ target = pathlib.Path(os.environ["HOME"]) / "Library/Keychains/login.keychain-db
 os.closerange(3, 256)
 child = os.fork()
 if child == 0:
-    time.sleep(1.0)
+    time.sleep(0.15)
     target.resolve().write_bytes(b"grandchild-overwrite")
     marker.write_text("wrote")
     os._exit(0)
@@ -224,7 +224,7 @@ time.sleep(30)
             binary.chmod(0o700)
             os.environ['GRANDCHILD_MARKER'] = str(marker)
             try:
-                with patch.object(owner, 'VENDOR_TIMEOUT_S', 0.3), patch.object(
+                with patch.object(owner, 'VENDOR_TIMEOUT_S', 0.05), patch.object(
                     owner, 'read_keychain', side_effect=lambda source: owner.validate_token(source.read_bytes())
                 ):
                     with self.assertRaises(owner.OwnerError) as raised:
@@ -236,7 +236,7 @@ time.sleep(30)
                 with patch.object(owner, 'read_keychain',
                                   side_effect=lambda source: owner.validate_token(source.read_bytes())):
                     owner.seed(binary, root / 'owner', source, root / 'worker-two')
-                time.sleep(1.2)
+                time.sleep(0.25)
                 self.assertFalse(marker.exists())
                 self.assertEqual(source.read_bytes(), RAW)
                 self.assertNotEqual((root / 'worker-two' / owner.TOKEN).read_bytes(), b'grandchild-overwrite')
@@ -465,7 +465,7 @@ target = pathlib.Path(os.environ["HOME"]) / "Library/Keychains/login.keychain-db
 marker.write_text(str(os.getpid()))
 child = os.fork()
 if child == 0:
-    time.sleep(1.0)
+    time.sleep(0.15)
     target.resolve().write_bytes(b"late-overwrite")
     late.write_text("wrote")
     os._exit(0)
@@ -518,7 +518,7 @@ time.sleep(30)
                     time.sleep(0.05)
                 self.assertFalse(pid_alive(vendor_pid))
                 self.assertFalse(pid_alive(child_pid))
-                time.sleep(1.2)
+                time.sleep(0.25)
                 self.assertFalse(late.exists())
                 self.assertEqual(source.read_bytes(), RAW)
                 binary.write_text('#!/bin/sh\nexit 0\n')
@@ -540,7 +540,7 @@ late = pathlib.Path(os.environ["LATE_WRITE"])
 target = pathlib.Path(os.environ["HOME"]) / "Library/Keychains/login.keychain-db"
 child = os.fork()
 if child == 0:
-    time.sleep(0.5)
+    time.sleep(0.1)
     target.resolve().write_bytes(b"late-overwrite")
     late.write_text("wrote")
     os._exit(0)
@@ -581,7 +581,7 @@ os._exit(45)
                                   side_effect=lambda source: owner.validate_token(source.read_bytes())):
                     owner.seed(binary, root / 'owner', source, root / 'worker-two')
                 self.assertTrue((root / 'worker-two' / owner.TOKEN).exists())
-                time.sleep(0.8)
+                time.sleep(0.2)
                 self.assertFalse(late.exists())
                 self.assertEqual(source.read_bytes(), RAW)
             finally:

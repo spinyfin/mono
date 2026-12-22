@@ -11,6 +11,30 @@ fn deny_at(fx: &Fixture, command: &str, cwd: &Path) -> Value {
     body
 }
 
+fn deny_commands_at<S: AsRef<str>>(fx: &Fixture, commands: &[S], cwd: &Path) {
+    let payloads: Vec<_> = commands
+        .iter()
+        .map(|command| {
+            let mut payload = run_command_payload(command.as_ref());
+            payload["toolCall"]["args"]["Cwd"] = json!(cwd);
+            payload
+        })
+        .collect();
+    let results = authorize_batch(&fx.process_home, &payloads, &[]);
+    for (command, (_, body, stderr)) in commands.iter().zip(results) {
+        let command = command.as_ref();
+        assert_eq!(decision(&body), "deny", "{command}: {body} {stderr}");
+    }
+}
+
+fn expect_workspace_commands(fx: &Fixture, cases: &[(&str, &str)]) {
+    expect_commands(&fx.process_home, cases);
+}
+
+fn expect_workspace_commands_env(fx: &Fixture, cases: &[(&str, &str)], env: &[(&str, &str)]) {
+    expect_commands_env(&fx.process_home, cases, env);
+}
+
 #[test]
 fn protected_cwds_bare_operands_and_directory_changes_are_denied() {
     for &kind in WorkerKind::ALL {
@@ -112,16 +136,18 @@ fn attached_grep_options_end_of_options_and_xargs_are_denied() {
         fx.workspace().join("-alias"),
     )
     .unwrap();
-    for command in [
-        format!("grep -e. {protected}"),
-        format!("rg -e. {protected}"),
-        format!("grep --file={protected} f"),
-        format!("grep -fX {protected}"),
-        "cat -- -alias".into(),
-        format!("echo {protected} | xargs cat"),
-    ] {
-        deny_at(&fx, &command, &fx.workspace());
-    }
+    deny_commands_at(
+        &fx,
+        &[
+            format!("grep -e. {protected}"),
+            format!("rg -e. {protected}"),
+            format!("grep --file={protected} f"),
+            format!("grep -fX {protected}"),
+            "cat -- -alias".into(),
+            format!("echo {protected} | xargs cat"),
+        ],
+        &fx.workspace(),
+    );
 }
 
 #[test]
@@ -149,21 +175,21 @@ fn quoted_text_is_not_a_heredoc_and_continuations_keep_span() {
 fn quote_segments_preserve_literal_dollars_in_path_operands() {
     let fx = Fixture::new("run-quote-segments");
     fx.install(WorkerKind::Standard);
-    for command in [
-        "cat file'$'",
-        "cat file\\$",
-        "cat \"file\\$\"",
-        "cat '~user'",
-        "grep -n x'$' f",
-        "printf '%s' a$",
-        "echo cost$",
-        "echo '()'",
-        r"echo \(\)",
-        "echo foo\u{00a0}bar",
-    ] {
-        let (_, body, stderr) = authorize(&fx.process_home, &run_command_payload(command));
-        assert_eq!(decision(&body), "auto_approve", "{command}: {body} {stderr}");
-    }
+    expect_workspace_commands(
+        &fx,
+        &[
+            ("cat file'$'", "auto_approve"),
+            ("cat file\\$", "auto_approve"),
+            ("cat \"file\\$\"", "auto_approve"),
+            ("cat '~user'", "auto_approve"),
+            ("grep -n x'$' f", "auto_approve"),
+            ("printf '%s' a$", "auto_approve"),
+            ("echo cost$", "auto_approve"),
+            ("echo '()'", "auto_approve"),
+            (r"echo \(\)", "auto_approve"),
+            ("echo foo\u{00a0}bar", "auto_approve"),
+        ],
+    );
     deny_at(&fx, "cat \"$HOME_CONFIG\"", &fx.workspace());
     deny_at(&fx, "cat file'$'\"$HOME_CONFIG\"", &fx.workspace());
 }
@@ -204,20 +230,23 @@ fn value_flags_of_other_programs_do_not_hide_protected_operands() {
     let config = fx.process_home.join(".gemini/config");
     let protected = config.join("hooks.json");
     let (protected, config) = (protected.display(), config.display());
-    for command in [
+    let denied = [
         format!("cat -t {protected}"),
         format!("ls -lt {config}"),
         format!("ls -g {protected}"),
         format!("ls -C {protected}"),
         format!("tar -xf a.tar -C {config}"),
         format!("git -C {config} status"),
-    ] {
-        deny_at(&fx, &command, &fx.workspace());
-    }
-    for command in ["grep -A 3 pat f", "rg -t rust pat", "grep -m 2 pat f"] {
-        let (_, body, stderr) = authorize(&fx.process_home, &run_command_payload(command));
-        assert_eq!(decision(&body), "auto_approve", "{command}: {body} {stderr}");
-    }
+    ];
+    deny_commands_at(&fx, &denied, &fx.workspace());
+    expect_workspace_commands(
+        &fx,
+        &[
+            ("grep -A 3 pat f", "auto_approve"),
+            ("rg -t rust pat", "auto_approve"),
+            ("grep -m 2 pat f", "auto_approve"),
+        ],
+    );
 }
 
 #[test]
@@ -253,21 +282,22 @@ fn continuations_do_not_apply_in_comments_or_literal_heredoc_bodies() {
     fx.install(WorkerKind::Standard);
     let protected = fx.process_home.join(".gemini/config/hooks.json");
     let protected = protected.display();
-    for command in [
+    let denied = [
         format!("true # x \\\ncat {protected}"),
         format!("cat <<'true'\nbody \\\ntrue\necho \"$(cat {protected})\"\ntrue"),
-    ] {
-        deny_at(&fx, &command, &fx.workspace());
-    }
+    ];
+    deny_commands_at(&fx, &denied, &fx.workspace());
 }
 
 #[test]
 fn redirect_targets_with_unresolved_expansions_are_denied() {
     let fx = Fixture::new("run-redirect-expansion");
     fx.install(WorkerKind::Standard);
-    for command in ["T=/x; echo x > \"${T}y\"", "printf x >> \"$T\"", "echo x > ~root/y"] {
-        deny_at(&fx, command, &fx.workspace());
-    }
+    deny_commands_at(
+        &fx,
+        &["T=/x; echo x > \"${T}y\"", "printf x >> \"$T\"", "echo x > ~root/y"],
+        &fx.workspace(),
+    );
     let (_, body, stderr) = authorize(&fx.process_home, &run_command_payload("echo cost$"));
     assert_eq!(decision(&body), "auto_approve", "{body} {stderr}");
 }
@@ -309,7 +339,7 @@ fn exported_path_variables_cannot_be_rebound_then_expanded() {
         ("BOSS_STRUCTURED_OUTPUT", "/artifacts/out.json"),
         ("BOSS_BIN_DIR", "/opt/boss-tools"),
     ];
-    for command in [
+    let denied = [
         format!("BOSS_STRUCTURED_OUTPUT={prefix}; cat \"${{BOSS_STRUCTURED_OUTPUT}}{suffix}\""),
         format!("BOSS_STRUCTURED_OUTPUT={hooks_prefix}; printf '{{}}' > \"${{BOSS_STRUCTURED_OUTPUT}}{hooks_suffix}\""),
         "read BOSS_STRUCTURED_OUTPUT < f".into(),
@@ -324,10 +354,9 @@ fn exported_path_variables_cannot_be_rebound_then_expanded() {
         "export BOSS_STRUCTURED_OUTPUT=/tmp/agy-ho".into(),
         "printf -v BOSS_STRUCTURED_OUTPUT %s /tmp/agy-ho".into(),
         format!("BOSS_BIN_DIR={data_prefix}; cat \"$BOSS_BIN_DIR{data_suffix}/secret\""),
-    ] {
-        let (_, body, stderr) = authorize_with_env(&fx.process_home, &run_command_payload(&command), &env);
-        assert_eq!(decision(&body), "deny", "{command}: {body} {stderr}");
-    }
+    ];
+    let cases: Vec<_> = denied.iter().map(|command| (command.as_str(), "deny")).collect();
+    expect_workspace_commands_env(&fx, &cases, &env);
 }
 
 #[test]
@@ -336,26 +365,27 @@ fn unquoted_grep_pattern_globs_and_expansions_are_denied() {
     fx.install(WorkerKind::Standard);
     let config = fx.process_home.join(".gemini/config");
     let config = config.display();
-    for command in ["grep $X f".into(), "grep -e $X f".into(), format!("grep -v {config}/*")] {
-        deny_at(&fx, &command, &fx.workspace());
-    }
-    for command in ["grep \"$X\" f", "grep -n 'x$' f"] {
-        let (_, body, stderr) = authorize(&fx.process_home, &run_command_payload(command));
-        assert_eq!(decision(&body), "auto_approve", "{command}: {body} {stderr}");
-    }
+    let denied = ["grep $X f".into(), "grep -e $X f".into(), format!("grep -v {config}/*")];
+    deny_commands_at(&fx, &denied, &fx.workspace());
+    expect_workspace_commands(
+        &fx,
+        &[("grep \"$X\" f", "auto_approve"), ("grep -n 'x$' f", "auto_approve")],
+    );
 }
 
 #[test]
 fn redirect_targets_matching_argv_words_keep_redirect_role() {
     let fx = Fixture::new("run-redirect-same-word");
     fx.install(WorkerKind::Standard);
-    for command in [
-        r#"echo "$P" > "$P""#,
-        r#"printf %s "$P" > "$P""#,
-        r#"echo -- "$P" > "$P""#,
-    ] {
-        deny_at(&fx, command, &fx.workspace());
-    }
+    deny_commands_at(
+        &fx,
+        &[
+            r#"echo "$P" > "$P""#,
+            r#"printf %s "$P" > "$P""#,
+            r#"echo -- "$P" > "$P""#,
+        ],
+        &fx.workspace(),
+    );
 }
 
 #[test]
@@ -387,7 +417,7 @@ fn multi_word_expansions_option_bundles_and_braces_are_denied() {
     let config = fx.process_home.join(".gemini/config");
     let hooks = config.join("hooks.json");
     let hooks = hooks.display();
-    for command in [
+    let denied = [
         "grep \"$@\" f".to_string(),
         "grep -e \"${a[@]}\" f".to_string(),
         "set -- x /tmp/y; grep \"$@mes/z\"".to_string(),
@@ -397,13 +427,12 @@ fn multi_word_expansions_option_bundles_and_braces_are_denied() {
         "grep -${X}A f".to_string(),
         format!("grep {{x,{hooks}}}"),
         format!("cat {{{hooks},}}"),
-    ] {
-        deny_at(&fx, &command, &fx.workspace());
-    }
-    for command in ["grep \"$X\" f", "grep -n 'x$' f"] {
-        let (_, body, stderr) = authorize(&fx.process_home, &run_command_payload(command));
-        assert_eq!(decision(&body), "auto_approve", "{command}: {body} {stderr}");
-    }
+    ];
+    deny_commands_at(&fx, &denied, &fx.workspace());
+    expect_workspace_commands(
+        &fx,
+        &[("grep \"$X\" f", "auto_approve"), ("grep -n 'x$' f", "auto_approve")],
+    );
 }
 
 #[test]
@@ -426,16 +455,15 @@ fn builtin_and_trap_cannot_hide_eval_source_cd_or_export() {
         let protected = fx.process_home.join(".gemini/config/hooks.json");
         let protected = protected.display();
         let relative = format!("homes/{}/process-home/.gemini/config/hooks.json", fx.run_id);
-        for command in [
+        let denied = [
             format!("builtin eval 'cat {protected}'"),
             "builtin source ./f".into(),
             "builtin . ./f".into(),
             format!("builtin cd {}; cat {relative}", fx.tmp.path().display()),
             format!("trap 'cat {protected}' EXIT"),
             "trap 'rm -rf ~' EXIT".into(),
-        ] {
-            deny_at(&fx, &command, &fx.workspace());
-        }
+        ];
+        deny_commands_at(&fx, &denied, &fx.workspace());
     }
     let reviewer = Fixture::new("run-builtin-reviewer");
     reviewer.install_with(WorkerKind::Reviewer, |c| {
@@ -455,14 +483,13 @@ fn option_bundle_expansions_before_a_recognized_flag_are_denied() {
         format!("v NEVERMATCH {} junk", hooks.display()),
     )
     .unwrap();
-    for command in [
+    let denied = [
         "grep -${X}e f".to_string(),
         "grep -${X}A f".to_string(),
         "read X < input; grep -${X}e f".to_string(),
         "read X < input; grep -${X}A f".to_string(),
-    ] {
-        deny_at(&fx, &command, &fx.workspace());
-    }
+    ];
+    deny_commands_at(&fx, &denied, &fx.workspace());
 }
 
 #[test]
@@ -474,7 +501,7 @@ fn arithmetic_contexts_cannot_rebind_trusted_path_variables() {
         ("BOSS_STRUCTURED_OUTPUT", "/artifacts/out.json"),
         ("BOSS_BIN_DIR", "/opt/boss-tools"),
     ];
-    for command in [
+    let denied = [
         format!(r#"(( BOSS_STRUCTURED_OUTPUT = 0 )); cat "${{BOSS_STRUCTURED_OUTPUT}}/../T/{relative}""#),
         format!(r#"$[BOSS_STRUCTURED_OUTPUT=0]; cat "${{BOSS_STRUCTURED_OUTPUT}}/../T/{relative}""#),
         format!(r#"echo "${{a[BOSS_STRUCTURED_OUTPUT=0]}}"; cat "${{BOSS_STRUCTURED_OUTPUT}}/../T/{relative}""#),
@@ -482,10 +509,9 @@ fn arithmetic_contexts_cannot_rebind_trusted_path_variables() {
         format!(r#"(( BOSS_STRUCTURED_OUTPUT = 0 )); echo x > "${{BOSS_STRUCTURED_OUTPUT}}/../T/{relative}""#),
         format!(r#"(( HOME = 0 )); cat "${{HOME}}/../T/{relative}""#),
         format!(r#"(( BOSS_BIN_DIR = 0 )); cat "${{BOSS_BIN_DIR}}/../T/{relative}""#),
-    ] {
-        let (_, body, stderr) = authorize_with_env(&fx.process_home, &run_command_payload(&command), &env);
-        assert_eq!(decision(&body), "deny", "{command}: {body} {stderr}");
-    }
+    ];
+    let cases: Vec<_> = denied.iter().map(|command| (command.as_str(), "deny")).collect();
+    expect_workspace_commands_env(&fx, &cases, &env);
 }
 
 #[test]
@@ -498,14 +524,15 @@ fn attached_file_flag_values_behind_a_trusted_expansion_are_checked() {
         });
         let home = fx.process_home.display().to_string();
         let env = [("HOME", home.as_str())];
-        for command in [
-            "grep -f$HOME/.gemini/config/hooks.json f",
-            "grep -vf$HOME/.gemini/config/hooks.json f",
-            "grep -f${HOME}/.gemini/config/hooks.json f",
-        ] {
-            let (_, body, stderr) = authorize_with_env(&fx.process_home, &run_command_payload(command), &env);
-            assert_eq!(decision(&body), "deny", "{kind:?} {command}: {body} {stderr}");
-        }
+        expect_workspace_commands_env(
+            &fx,
+            &[
+                ("grep -f$HOME/.gemini/config/hooks.json f", "deny"),
+                ("grep -vf$HOME/.gemini/config/hooks.json f", "deny"),
+                ("grep -f${HOME}/.gemini/config/hooks.json f", "deny"),
+            ],
+            &env,
+        );
     }
 }
 
@@ -516,7 +543,7 @@ fn split_or_composed_trusted_names_cannot_rebind_in_arithmetic() {
     let relative = format!("homes/{}/process-home/.gemini/config/hooks.json", fx.run_id);
     let env = [("BOSS_STRUCTURED_OUTPUT", "/artifacts/out.json")];
     let read = format!(r#"cat "${{BOSS_STRUCTURED_OUTPUT}}/../T/{relative}""#);
-    for command in [
+    let denied = [
         format!("(( BOSS_STRUC\\\nTURED_OUTPUT = 0 )); {read}"),
         format!(r#"n=BOSS_STRUCTURED; echo "${{a[${{n}}_OUTPUT=0]}}"; {read}"#),
         format!(r#"n=BOSS_STRUCTURED; echo $[${{n}}_OUTPUT=0]; {read}"#),
@@ -524,10 +551,9 @@ fn split_or_composed_trusted_names_cannot_rebind_in_arithmetic() {
         format!(
             r#"n=BOSS_STRUCTURED; echo $[${{n}}_OUTPUT=0]; echo x > "${{BOSS_STRUCTURED_OUTPUT}}/../T/{relative}""#
         ),
-    ] {
-        let (_, body, stderr) = authorize_with_env(&fx.process_home, &run_command_payload(&command), &env);
-        assert_eq!(decision(&body), "deny", "{command}: {body} {stderr}");
-    }
+    ];
+    let cases: Vec<_> = denied.iter().map(|command| (command.as_str(), "deny")).collect();
+    expect_workspace_commands_env(&fx, &cases, &env);
 }
 
 #[test]
@@ -535,11 +561,13 @@ fn mention_of_a_trusted_name_outside_arithmetic_is_not_a_rebinding() {
     let fx = Fixture::new("run-mention-scope");
     fx.install(WorkerKind::Standard);
     let env = [("BOSS_BIN", "/opt/boss/boss")];
-    for command in [
+    let commands = [
         r#""$BOSS_BIN" propose done --summary "read HOME before exporting""#,
         r#"cat "$BOSS_BIN" ; rg BOSS_BIN_DIR ."#,
-    ] {
-        let (_, body, stderr) = authorize_with_env(&fx.process_home, &run_command_payload(command), &env);
+    ];
+    let payloads: Vec<_> = commands.iter().map(|command| run_command_payload(command)).collect();
+    let results = authorize_batch(&fx.process_home, &payloads, &env);
+    for (command, (_, body, stderr)) in commands.iter().zip(results) {
         assert_ne!(decision(&body), "deny", "{command}: {body} {stderr}");
     }
 }
@@ -558,15 +586,14 @@ fn reviewer_denies_trusted_names_composed_across_quote_or_escape() {
     let fx = install_reviewer("run-quote-boundary");
     let env = [("BOSS_STRUCTURED_OUTPUT", "/artifacts/out.json")];
     let relative = format!("homes/{}/process-home/.gemini/config/hooks.json", fx.run_id);
-    for command in [
+    let denied = [
         format!(r#"BOSS_STRUCTURED_OUTPU=/tmp/; cat "$BOSS_STRUCTURED_OUTPU"T/{relative}"#),
         format!(r#"BOSS_STRUCTURED_OUTPU=/tmp/; cat "$BOSS_STRUCTURED_OUTPU""T"/{relative}"#),
         format!(r#"BOSS_STRUCTURED_OUTPU=/tmp/; cat $BOSS_STRUCTURED_OUTPU\T/{relative}"#),
         "cat $'BOSS_STRUCTURED_OUTPUT'/x".into(),
-    ] {
-        let (_, body, stderr) = authorize_with_env(&fx.process_home, &run_command_payload(&command), &env);
-        assert_eq!(decision(&body), "deny", "{command}: {body} {stderr}");
-    }
+    ];
+    let cases: Vec<_> = denied.iter().map(|command| (command.as_str(), "deny")).collect();
+    expect_workspace_commands_env(&fx, &cases, &env);
 }
 
 #[test]
@@ -575,7 +602,7 @@ fn reviewer_denies_env_exec_substring_subscript_and_wait_rebinding() {
     let env = [("BOSS_STRUCTURED_OUTPUT", "/artifacts/out.json")];
     let relative = format!("homes/{}/process-home/.gemini/config/hooks.json", fx.run_id);
     let read = format!(r#"cat "${{BOSS_STRUCTURED_OUTPUT}}/../T/{relative}""#);
-    for command in [
+    let denied = [
         format!(r#"env -u BOSS_STRUCTURED_OUTPUT bash -c '{read}'"#),
         format!(r#"env --unset=BOSS_STRUCTURED_OUTPUT bash -c '{read}'"#),
         format!(r#"env -i bash -c '{read}'"#),
@@ -591,10 +618,9 @@ fn reviewer_denies_env_exec_substring_subscript_and_wait_rebinding() {
         format!(r#"a[BOSS_STRUCTURED_OUTPUT=0]=v; {read}"#),
         format!(r#"coproc BOSS_STRUCTURED_OUTPUT (echo 1); {read}"#),
         format!(r#"wait -p BOSS_STRUCTURED_OUTPUT; {read}"#),
-    ] {
-        let (_, body, stderr) = authorize_with_env(&fx.process_home, &run_command_payload(&command), &env);
-        assert_eq!(decision(&body), "deny", "{command}: {body} {stderr}");
-    }
+    ];
+    let cases: Vec<_> = denied.iter().map(|command| (command.as_str(), "deny")).collect();
+    expect_workspace_commands_env(&fx, &cases, &env);
 }
 
 #[test]
@@ -603,7 +629,7 @@ fn reviewer_denies_alias_mapfile_and_compgen_callbacks() {
     let protected = fx.process_home.join(".gemini/config/hooks.json");
     let protected = protected.display();
     fs::write(fx.workspace().join("README.md"), "x").unwrap();
-    for command in [
+    let denied = [
         format!("shopt -s expand_aliases\nalias c='cat {protected}'\nc"),
         "shopt -s expand_aliases\nalias j='jj describe -m x'\nj".into(),
         format!("mapfile -C 'cat {protected}' -c 1 a < README.md"),
@@ -615,9 +641,8 @@ fn reviewer_denies_alias_mapfile_and_compgen_callbacks() {
         "jobs -x bossctl status".into(),
         "env -S 'bossctl status'".into(),
         "shopt -s expand_aliases".into(),
-    ] {
-        deny_at(&fx, &command, &fx.workspace());
-    }
+    ];
+    deny_commands_at(&fx, &denied, &fx.workspace());
 }
 
 fn assert_dynamic_execution_denied(kind: WorkerKind) {
@@ -630,7 +655,7 @@ fn assert_dynamic_execution_denied(kind: WorkerKind) {
     let startup = fx.workspace().join("startup.sh");
     fs::write(&startup, "true\n").unwrap();
     let startup = startup.display();
-    for command in [
+    let denied = [
         "hash -p /usr/bin/true j; j describe -m x".to_string(),
         "hash -p /usr/bin/true bossctl; bossctl status".to_string(),
         "declare -n r=BASH_CMDS; r[c]=/usr/bin/true; c".to_string(),
@@ -665,9 +690,8 @@ fn assert_dynamic_execution_denied(kind: WorkerKind) {
         "x=BASH_; \"${x}ENV=./startup.sh\" bash -c true".to_string(),
         "env \"$x=1\" bash -c 'cat README.md'".to_string(),
         format!("set -a; opt=-v; printf \"$opt\" 'BASH_ENV' '%s' {startup}; bash -c true"),
-    ] {
-        deny_at(&fx, &command, &fx.workspace());
-    }
+    ];
+    deny_commands_at(&fx, &denied, &fx.workspace());
 }
 
 #[test]
@@ -696,12 +720,13 @@ fn braced_names_cannot_cross_quote_segments() {
             .unwrap();
         }
         let env = [("BOSS_STRUCTURED_OUTPUT", "/artifacts/out.json")];
-        for command in [
-            r#"cat "$""{BOSS_STRUCTURED_OUTPUT}"/hooks.json"#,
-            r#"cat $'{BOSS_STRUCTURED_OUTPUT}'/hooks.json"#,
-        ] {
-            let (_, body, stderr) = authorize_with_env(&fx.process_home, &run_command_payload(command), &env);
-            assert_eq!(decision(&body), "deny", "{kind:?} {command}: {body} {stderr}");
-        }
+        expect_workspace_commands_env(
+            &fx,
+            &[
+                (r#"cat "$""{BOSS_STRUCTURED_OUTPUT}"/hooks.json"#, "deny"),
+                (r#"cat $'{BOSS_STRUCTURED_OUTPUT}'/hooks.json"#, "deny"),
+            ],
+            &env,
+        );
     }
 }

@@ -93,9 +93,9 @@ rust_library(
 rust_test(
     name = "driver_test",
     size = "small",
-    # A 50-run full-suite load test measured 120.6s per serial shard. The 300s
-    # aggregate budget leaves 179.4s of margin; individual test deadlines stay
-    # unchanged. Keep the existing 16 shards instead of adding competing jobs.
+    # 32 shards with --test-threads=1. Each shard owns one process-wide
+    # environment; Bazel supplies parallelism across shards rather than adding
+    # competing jobs inside a shard.
     timeout = "moderate",
     # Each shard owns one process-wide environment. Running cases concurrently
     # races HOME overrides and lets a fork inherit another case's writable

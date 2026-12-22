@@ -12,7 +12,7 @@ use super::integrity::{
 };
 use super::tests::{
     KiroTestFixture, assert_python_gate_rejects, execute_spawn_plan, git_track_all_and_commit, path_to_file_uri,
-    populate_ready_session_artifacts, python_gate_output,
+    populate_ready_session_artifacts, python_gate_output, python_gate_rejects_dump_items,
 };
 use super::{KIRO_SONNET_MODEL, KiroDriver};
 use crate::{AgentDriver, SettingsLogCheck, SpawnRequest, WorkerKind, initial_prompt};
@@ -429,11 +429,45 @@ async fn untracked_out_of_workspace_foreign_layer_and_unexpected_kind_steering_a
         assert!(diag.contains("unexpected steering resource"), "{diag}");
         assert!(diag.contains("tracked-escape/AGENTS.md"), "{diag}");
     }
+}
 
-    // Re-create the untracked regular file & untracked symlink for unit parity checks across all cases:
+#[tokio::test]
+async fn steering_dump_rejects_untracked_foreign_layer_and_unexpected_kind() {
+    let fx = KiroTestFixture::new(Some("newer_version"), true);
+    let nested_tracked = fx.workspace.join("tools/sub/AGENTS.md");
+    let tracked_claude = fx.workspace.join("CLAUDE.md");
+    let tracked_nested_claude = fx.workspace.join("tools/sub/CLAUDE.md");
+    let tracked_doc = fx.workspace.join("docs/guide.md");
+    let tracked_lowercase = fx.workspace.join("lower/agents.md");
+    fs::create_dir_all(nested_tracked.parent().unwrap()).unwrap();
+    fs::create_dir_all(tracked_doc.parent().unwrap()).unwrap();
+    fs::create_dir_all(tracked_lowercase.parent().unwrap()).unwrap();
+    fs::write(&nested_tracked, "# Tracked nested instructions\n").unwrap();
+    fs::write(&tracked_claude, "# Root Claude doc\n").unwrap();
+    fs::write(&tracked_nested_claude, "# Nested Claude doc\n").unwrap();
+    fs::write(&tracked_doc, "# Regular markdown doc\n").unwrap();
+    fs::write(&tracked_lowercase, "# Lowercase agents.md\n").unwrap();
+    git_track_all_and_commit(&fx.workspace, "add tracked repo files");
+
+    let outside_agents = fx._temp.path().join("outside-repo/AGENTS.md");
+    fs::create_dir_all(outside_agents.parent().unwrap()).unwrap();
+    fs::write(&outside_agents, "# Outside workspace steering\n").unwrap();
+
+    let tracked_escape_dir = fx.workspace.join("tracked-escape");
+    fs::create_dir_all(&tracked_escape_dir).unwrap();
+    std::os::unix::fs::symlink(&outside_agents, tracked_escape_dir.join("AGENTS.md")).unwrap();
+    git_track_all_and_commit(&fx.workspace, "track escaping symlink");
+
+    // Untracked after the last commit so the dump matrix still sees them as untracked.
+    let untracked_nested = fx.workspace.join("untracked/AGENTS.md");
+    fs::create_dir_all(untracked_nested.parent().unwrap()).unwrap();
     fs::write(&untracked_nested, "# Untracked steering\n").unwrap();
+    let untracked_alias_dir = fx.workspace.join("untracked-alias");
+    fs::create_dir_all(&untracked_alias_dir).unwrap();
+    let untracked_alias = untracked_alias_dir.join("AGENTS.md");
     std::os::unix::fs::symlink(fx.workspace.join("AGENTS.md"), &untracked_alias).unwrap();
 
+    let driver = KiroDriver::default();
     let run_id = "run-steering-reject-matrix";
     driver
         .provision_workspace(&fx.workspace, "brief", run_id)
@@ -616,8 +650,12 @@ async fn untracked_out_of_workspace_foreign_layer_and_unexpected_kind_steering_a
         ));
     }
 
-    for (case_label, item) in rejected_items {
-        overwrite_dump_steering_items(run_id, &session_id, vec![item]);
+    let dump_path = dump_dir_for_run(run_id)
+        .unwrap()
+        .join(&session_id)
+        .join("0001-1796325728490.json");
+    for (case_label, item) in &rejected_items {
+        overwrite_dump_steering_items(run_id, &session_id, vec![item.clone()]);
         let rust_err = verify_merged_configuration_dump(&manifest, &session_id)
             .expect_err(&format!("Rust verifier must reject {case_label}"));
         let msg = format!("{rust_err:#}");
@@ -625,8 +663,14 @@ async fn untracked_out_of_workspace_foreign_layer_and_unexpected_kind_steering_a
             msg.contains("unexpected steering resource"),
             "case {case_label} missing expected error wording: {msg}"
         );
-        assert_python_gate_rejects(&control, &manifest, "unexpected steering resource");
     }
+    python_gate_rejects_dump_items(
+        &control,
+        &manifest,
+        &dump_path,
+        &rejected_items,
+        "unexpected steering resource",
+    );
 
     // Confirm baseline with ONLY the legitimate tracked root + nested AGENTS.md passes both verifiers.
     overwrite_dump_steering_items(
