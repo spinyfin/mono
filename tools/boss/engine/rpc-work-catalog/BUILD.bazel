@@ -71,6 +71,7 @@ rust_test(
     edition = "2024",
     deps = _PROD_TEST_DEPS + [
         "//tools/boss/github",
+        "@mono_crates_rs//tempfile",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
