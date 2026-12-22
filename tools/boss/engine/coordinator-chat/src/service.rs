@@ -27,6 +27,7 @@
 //! learn something.
 
 mod actor;
+mod cancellation;
 mod launch_mode;
 mod lines;
 pub use launch_mode::CodexLaunchModeGate;
@@ -87,6 +88,9 @@ pub struct ServiceTuning {
     /// Default-on runtime gate for acknowledged input into an active Codex turn.
     #[builder(default)]
     pub steering_gate: crate::turns::RuntimeGate,
+    /// Scope replayed Stop to its original turn and emit content-free provenance.
+    #[builder(default)]
+    pub cancellation_gate: crate::turns::RuntimeGate,
     /// Whether queued thread filters are shown to the agent at dispatch.
     #[builder(default)]
     pub thread_filter_gate: ThreadFilterGate,

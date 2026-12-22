@@ -1,9 +1,18 @@
 # Bundled Codex ACP adapter
 
-Boss ships `2.14.1-boss.2`, a maintained patch of upstream
+Boss ships `2.14.1-boss.3`, a maintained patch of upstream
 `agentclientprotocol/codex-acp` v2.14.1, together with the matching native
 Codex CLI `0.177.3`. Claude remains the default coordinator driver; this
 package is the optional Codex runtime.
+
+Cancelled prompt responses include `_meta.bossCancellation`: the native
+turn ID and observed client-cancel, request-abort and session-close flags.
+Root completion updates also carry `completedTurnStatus`. These facts
+contain no prompt, transcript, error text or credentials; a native
+interruption without a client-cancel signal is not labelled a user Stop.
+The engine's default-on `coordinator_turn_cancellation` flag controls
+structured lifecycle logging and scopes failed Stop replay to the
+original unfinished turn.
 
 `MODULE.bazel` pins the source archive, Bun 1.4.5, and the Darwin CLI /
 code-mode-host assets with SHA-256 digests. `repositories.bzl` applies

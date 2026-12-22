@@ -94,6 +94,7 @@ rust_test(
     srcs = [
         "tests/service.rs",
         "tests/service/attribution.rs",
+        "tests/service/cancellation.rs",
         "tests/service/steering.rs",
         "tests/service/turn_boundary.rs",
         "tests/service/withdrawal.rs",
@@ -112,6 +113,7 @@ rust_test(
     },
     deps = [
         ":coordinator-chat",
+        ":mock_host",
         "//tools/boss/acp_client",
         "//tools/boss/agent-host:agent_host",
         "//tools/boss/protocol",

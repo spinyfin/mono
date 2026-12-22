@@ -130,6 +130,11 @@ impl ServerState {
             .expect("background slot mutex poisoned")
             .paths = Some(paths.clone());
         let overrides = overrides.unwrap_or_default();
+        let mut chat = overrides.chat.unwrap_or_default();
+        let flags = self.feature_flags.clone();
+        chat.service_tuning.cancellation_gate = boss_engine_coordinator_chat::turns::RuntimeGate::new(move || {
+            flags.is_enabled(boss_feature_flags::COORDINATOR_TURN_CANCELLATION_FLAG)
+        });
         let wake = Arc::new(tokio::sync::Notify::new());
         let host = Host::builder()
             .db(self.work_db.clone())
@@ -148,7 +153,7 @@ impl ServerState {
                     .get_string(boss_engine_runtime::settings::BG_COORDINATOR_EFFORT_SETTING)
                     .expect("registered effort setting"),
             )
-            .maybe_chat(overrides.chat)
+            .chat(chat)
             .build();
         if let Err(error) = host.register_survivor().await {
             tracing::warn!(?error, "background session registration needs supervisor recovery");

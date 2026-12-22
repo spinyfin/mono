@@ -29,6 +29,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant as TokioInstant, sleep_until};
 
+use super::cancellation::{self, Initiator, PendingCancel as WireCancel, Target};
 use super::lines::{self, PermissionAnswer};
 use super::push::{ChatPush, PushQueue};
 use super::{
@@ -268,9 +269,8 @@ struct LinkState {
     connection_epoch: u64,
     catch_up: CatchUp,
     failures: u32,
-    /// Stop wrote `session/cancel` (and cancelled permission answers) but
-    /// they did not reach the host. `finish_catch_up` writes them again.
-    cancel_pending: bool,
+    /// A failed Stop write, retaining its original target through reconnect.
+    cancel_pending: Option<WireCancel>,
 }
 
 /// Everything the task starts from.
@@ -321,7 +321,7 @@ impl Actor {
                 connection_epoch: 0,
                 catch_up: CatchUp::idle(),
                 failures: 0,
-                cancel_pending: false,
+                cancel_pending: None,
             },
             upkeep: Upkeep {
                 records_since_snapshot: 0,
@@ -367,6 +367,7 @@ impl Actor {
             self.flush_if_due();
         }
         // Reached with no reason on record only when every handle was dropped.
+        self.trace_lifecycle("service_detached", None);
         self.set_status(ConnectionStatus::Stopped {
             reason: "the chat service was dropped".to_owned(),
         });
@@ -380,6 +381,18 @@ impl Actor {
         match &*self.publish.status.borrow() {
             ConnectionStatus::Stopped { reason } => Some(reason.clone()),
             _ => None,
+        }
+    }
+
+    fn trace_lifecycle(&self, event: &'static str, initiator: Option<Initiator>) {
+        if self.wiring.tuning.cancellation_gate.enabled() {
+            Target::capture(&self.convo.reducer).log(
+                self.wiring.generation.id(),
+                &self.wiring.redactor,
+                self.convo.reducer.last_wire_seq(),
+                event,
+                initiator,
+            );
         }
     }
 
@@ -403,7 +416,7 @@ impl Actor {
                         .any(|p| p.prompt.intent_id == intent_id);
                 let result = self.withdraw_engine(intent_id, WithdrawReason::Timeout);
                 let result = if result.is_ok() && active {
-                    self.cancel().await.map(|_| true)
+                    self.cancel(Initiator::EnginePrompt).await.map(|_| true)
                 } else {
                     result.map(|_| false)
                 };
@@ -471,7 +484,7 @@ impl Actor {
                 let _ = reply.send(self.queue_wait_reason(intent_id));
             }
             Command::Cancel { reply } => {
-                let result = self.cancel().await;
+                let result = self.cancel(Initiator::ClientStop).await;
                 match result {
                     Ok(outcome) if self.convo.reducer.queue().has_pending_steering() => {
                         self.convo.pending_cancels.push(PendingCancel { reply, outcome });
@@ -522,6 +535,7 @@ impl Actor {
                 let _ = reply.send(self.append_notice_once(key, notice_kind, text));
             }
             Command::Shutdown { reply } => {
+                self.trace_lifecycle("service_shutdown_detach", None);
                 self.set_status(ConnectionStatus::Stopped {
                     reason: "the chat service was shut down".to_owned(),
                 });
@@ -726,7 +740,8 @@ impl Actor {
     /// pending permission request as cancelled (the protocol requires it
     /// before the cancel itself), then cancels the turn. Queued engine
     /// prompts stay queued and run when the turn ends.
-    async fn cancel(&mut self) -> Result<CancelOutcome, ChatError> {
+    async fn cancel(&mut self, initiator: Initiator) -> Result<CancelOutcome, ChatError> {
+        self.trace_lifecycle("cancel_requested", Some(initiator));
         let plan = self.convo.reducer.queue().plan_stop();
         if !self.is_live_for_writes() && (plan.send_cancel || matches!(self.link_state.link, Link::Up(_))) {
             // Nothing has been changed yet, so the caller can simply try again
@@ -740,8 +755,14 @@ impl Actor {
         } else {
             self.withdraw_operator_prompts_for_stop(&plan.returned_operator_prompts)?
         };
-        if plan.send_cancel && self.convo.pending_cancels.is_empty() && self.write_cancel_on_wire().await.is_err() {
-            self.link_state.cancel_pending = true;
+        if plan.send_cancel && self.convo.pending_cancels.is_empty() {
+            let pending = WireCancel::new(&self.convo.reducer, initiator);
+            if self.write_cancel_on_wire().await.is_err() {
+                self.link_state.cancel_pending = Some(pending);
+                self.trace_lifecycle("cancel_write_uncertain", Some(initiator));
+            } else {
+                self.trace_lifecycle("cancel_written", Some(initiator));
+            }
         }
         Ok(CancelOutcome {
             cancelled_turn: plan.send_cancel,
@@ -1181,6 +1202,18 @@ impl Actor {
             if record.seq <= self.convo.reducer.last_wire_seq() {
                 continue;
             }
+            if self.wiring.tuning.cancellation_gate.enabled() {
+                cancellation::observe_terminal(
+                    &self.convo.reducer,
+                    &record,
+                    self.wiring.generation.id(),
+                    &self.wiring.redactor,
+                    !self.link_state.catch_up.caught_up && !self.link_state.catch_up.saw_takeover,
+                );
+            }
+            if let Some(pending) = &mut self.link_state.cancel_pending {
+                pending.observe(&record);
+            }
             let delta = self.convo.reducer.apply_record(&record);
             if let Some(usage) = self.convo.reducer.state().usage.as_ref() {
                 self.convo.peak_context_tokens = self.convo.peak_context_tokens.max(usage.used);
@@ -1283,8 +1316,20 @@ impl Actor {
         self.convo
             .answered_permissions
             .retain(|_, epoch| *epoch >= current_epoch);
-        if self.link_state.cancel_pending && self.write_cancel_on_wire().await.is_ok() {
-            self.link_state.cancel_pending = false;
+        if let Some(pending) = self.link_state.cancel_pending.take() {
+            if self.wiring.tuning.cancellation_gate.enabled() && !pending.may_retry(&self.convo.reducer) {
+                pending.target.log(
+                    self.wiring.generation.id(),
+                    &self.wiring.redactor,
+                    pending.requested_after_seq,
+                    "cancel_replay_retired",
+                    Some(pending.initiator),
+                );
+            } else if self.write_cancel_on_wire().await.is_err() {
+                self.link_state.cancel_pending = Some(pending);
+            } else {
+                self.trace_lifecycle("cancel_replayed", Some(pending.initiator));
+            }
         }
         for prompt in self.convo.reducer.reconcile_unsent_dispatches() {
             match self.convo.intent.append_requeued(prompt.intent_id) {
@@ -1460,7 +1505,7 @@ impl Actor {
                     replay_from,
                     "attached to the agent host"
                 );
-                let cancel_pending = self.link_state.cancel_pending;
+                let cancel_pending = self.link_state.cancel_pending.take();
                 let connection_epoch = self.link_state.connection_epoch.saturating_add(1);
                 self.link_state = LinkState {
                     link: Link::Up(connection),
@@ -1484,6 +1529,7 @@ impl Actor {
     }
 
     fn link_lost(&mut self, error: &LinkError) {
+        self.trace_lifecycle("host_link_lost", None);
         tracing::warn!(generation = self.wiring.generation.id(), %error, "lost the agent host");
         self.go_down(&error.to_string());
     }
@@ -1511,7 +1557,7 @@ impl Actor {
 
     fn go_down(&mut self, reason: &str) {
         let failures = self.link_state.failures;
-        let cancel_pending = self.link_state.cancel_pending;
+        let cancel_pending = self.link_state.cancel_pending.take();
         // Capped doubling from the engine's shared backoff, with the usual
         // jitter. Not a measured limit: only a way not to spin on a host that
         // is not there.

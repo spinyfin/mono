@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::sync::Arc;
 
 fn initialize_result() -> Value {
-    json!({"protocolVersion":1,"agentInfo":{"name":"@agentclientprotocol/codex-acp","version":"2.14.1-boss.1"},
+    json!({"protocolVersion":1,"agentInfo":{"name":"@agentclientprotocol/codex-acp","version":"2.14.1-boss.3"},
         "agentCapabilities":{"sessionCapabilities":{"close":{}},"promptCapabilities":{"image":true}},
         "_meta":{"jetbrains":{"air":{"version":1,"capabilities":["nativeSubagentSessions","asyncTasks","codexHooks"]}}}})
 }

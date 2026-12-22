@@ -6,7 +6,7 @@ diff --git a/package.json b/package.json
      "access": "public"
    },
 -  "version": "2.14.1",
-+  "version": "2.14.1-boss.2",
++  "version": "2.14.1-boss.3",
    "description": "",
    "main": "dist/index.js",
    "bin": {
@@ -389,7 +389,7 @@ diff --git a/src/CodexEventHandler.ts b/src/CodexEventHandler.ts
                  }
                  this.sessionState.toolCallReports.releaseOpen(this.subagents.notificationSessionId(notification));
 -                return null;
-+                return this.createCodexSessionInfoUpdate({completedTurnId: notification.params.turn.id});
++                return this.createCodexSessionInfoUpdate({completedTurnId: notification.params.turn.id, completedTurnStatus: notification.params.turn.status});
              case "thread/tokenUsage/updated":
                  return this.createUsageUpdate(notification.params);
              case "thread/name/updated": {
@@ -439,3 +439,38 @@ diff --git a/src/AcpExtensions.ts b/src/AcpExtensions.ts
      | {outcome: "promptRequired", reason: "noRunningTurn"}
  
  export type SessionSteeringExtRequest = {
+diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
+--- a/src/CodexAcpServer.ts
++++ b/src/CodexAcpServer.ts
+@@ -6148,7 +6148,7 @@
+             promptWasCancelled = true;
+             agentFileChangeReportTurnId = null;
+             agentFileChangeReportUnavailableReason = "cancelled";
+-            return this.cancelledPromptResponse(sessionState);
++            return this.cancelledPromptResponse(sessionState, activePrompt);
+         };
+ 
+         try {
+@@ -6803,11 +6803,20 @@
+         }
+     }
+ 
+-    private cancelledPromptResponse(sessionState: SessionState): acp.PromptResponse {
++    private cancelledPromptResponse(sessionState: SessionState, activePrompt: ActivePrompt): acp.PromptResponse {
+         return {
+             stopReason: "cancelled",
+             usage: this.buildPromptUsage(sessionState),
+-            _meta: this.buildQuotaMeta(sessionState),
++            _meta: {
++                ...this.buildQuotaMeta(sessionState),
++                bossCancellation: {
++                    // Report observed signals, never infer that a person pressed Stop.
++                    clientCancelRequested: activePrompt.cancelRequested,
++                    requestAborted: activePrompt.signal.aborted,
++                    sessionClosing: this.sessionIsClosing(sessionState.sessionId),
++                    turnId: activePrompt.currentTurn?.turnId ?? null,
++                },
++            },
+         };
+     }
+ 
