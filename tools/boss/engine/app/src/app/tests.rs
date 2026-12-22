@@ -1,6 +1,6 @@
 use super::*;
 use boss_engine_runtime::test_support::request_manual_execution;
-pub(super) use super::test_api::{engine_request_envelope, make_session_sink, response_envelope, topic_envelope};
+pub(super) use super::test_api::{engine_request_envelope, make_session_sink, topic_envelope};
 
 /// Build a `ServerState` backed by a throwaway on-disk DB. The returned
 /// `TempDir` must be kept alive for as long as the `ServerState` is used —

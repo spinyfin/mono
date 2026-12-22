@@ -154,7 +154,7 @@ pub struct TestServer {
     pub cube_client: Arc<dyn boss_execution_contracts::CubeClient>,
     pub teardown_registry: Arc<boss_engine_completion::teardown_registry::TeardownRegistry>,
     pub utility_model: Arc<dyn boss_engine_utility_model::UtilityModel>,
-    inner: Arc<ServerState>,
+    pub(in crate::app) inner: Arc<ServerState>,
 }
 
 /// Every app unit test owns fresh storage; no native backend is in this crate.
@@ -932,3 +932,21 @@ pub mod read_admission {
 pub use handlers::worker_events::{
     dispatch_live_worker_state, dispatch_probe_on_stop, dispatch_probe_reply_on_stop, dispatch_worker_event_fanout,
 };
+
+/// Exercise the production router with the same dispatch identity as socket ingress.
+pub async fn handle_request(ctx: Dispatch, request: FrontendRequest) {
+    dispatch_request(ctx, request, false).await;
+}
+
+pub use super::{PeerClass, ServeDependencies, ServeOverrides, serve_with_overrides};
+
+pub mod background_confinement {
+    pub use super::socket_peer::forbidden;
+    use super::*;
+    pub async fn child_requests(server: Arc<TestServer>, requests: &[serde_json::Value]) -> Vec<serde_json::Value> {
+        socket_peer::child_requests(server.inner.clone(), requests).await
+    }
+    pub fn snapshot(server: &TestServer) -> Vec<String> {
+        socket_peer::snapshot(&server.inner)
+    }
+}

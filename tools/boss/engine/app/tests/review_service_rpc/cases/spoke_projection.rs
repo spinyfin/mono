@@ -14,7 +14,7 @@ use boss_protocol_spoke::{
     v1::{self, Command, CommandResult, ResultCode, command, record, spoke_frame},
     worker_event,
 };
-use boss_work_db::{HostTransport, SpokeAssignment, SpokeIngressCommit, SpokeRunKey};
+use boss_work_db::{HostTransport, SpokeAssignment, SpokeIngressCommit, SpokeRunKey, WorkDbTestCreators};
 use prost::Message;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::Ordering;

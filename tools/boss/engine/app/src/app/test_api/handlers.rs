@@ -443,19 +443,3 @@ pub mod server {
         }
     }
 }
-
-pub mod tmux_stub {
-    pub use crate::app::tmux_stub::{
-        ProbePause, RecordingPaneRunner, StubRunner, TEST_SPAWN_TOKEN, failure, fake_tmux, ok, tmux_with_runner,
-    };
-
-    use super::super::TestServer;
-
-    pub fn install_teardown(server: &TestServer, execution_id: &str, pane_pid: i64) {
-        crate::app::tmux_stub::install_teardown(&server.inner, execution_id, pane_pid)
-    }
-
-    pub fn seed_teardown(server: &TestServer) -> String {
-        crate::app::tmux_stub::seed_teardown(&server.inner)
-    }
-}

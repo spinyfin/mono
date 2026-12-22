@@ -213,8 +213,6 @@ pub mod test_api;
 mod tests;
 mod tmux_health;
 mod tmux_state;
-#[cfg(any(test, feature = "test-support"))]
-pub mod tmux_stub;
 mod tmux_teardown;
 mod token_usage_push;
 mod transcript_persist;

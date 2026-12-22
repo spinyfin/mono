@@ -194,10 +194,8 @@ pub fn test_server_state_with_fakes_branch_verifier_and_pr_state(
             .build(),
         None,
     ));
-    let state = ServerState::new_arc_with_app_pid_and_merge_probe(
+    let state = ServerState::from_config(
         cfg,
-        None,
-        None,
         ServerStateOverrides {
             cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
             execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
@@ -205,9 +203,8 @@ pub fn test_server_state_with_fakes_branch_verifier_and_pr_state(
             pr_state_checker,
             ..Default::default()
         },
-    )
-    .unwrap();
-    (state, temp)
+    );
+    (Arc::new(state), temp)
 }
 
 /// Register a worker with activity at

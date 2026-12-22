@@ -7,6 +7,8 @@ async fn hook_accept_overflow_is_counted_once_and_does_not_rearm_after_staging()
     let (state, _dir, execution_id, _) = live_chore_execution();
     for id in 0..MAX_COMMANDS_PER_EXECUTION {
         state
+            .inner
+            .background
             .staged_unobserved_commands
             .record(&execution_id, &format!("command-{id}"));
     }
@@ -29,10 +31,22 @@ async fn hook_accept_overflow_is_counted_once_and_does_not_rearm_after_staging()
         state.metrics.counter_value("codex.unobserved_command_overflow"),
         Some(1)
     );
-    assert!(state.staged_unobserved_commands.consume_unresolved(&execution_id));
+    assert!(
+        state
+            .inner
+            .background
+            .staged_unobserved_commands
+            .consume_unresolved(&execution_id)
+    );
     // Model a Stop consuming Codex's flag between staging and native fanout.
     crate::app::worker_events::dispatch_staged_worker_event_fanout(&state.inner, &incoming).await;
-    assert!(!state.staged_unobserved_commands.consume_unresolved(&execution_id));
+    assert!(
+        !state
+            .inner
+            .background
+            .staged_unobserved_commands
+            .consume_unresolved(&execution_id)
+    );
     assert_eq!(
         state.metrics.counter_value("codex.unobserved_command_overflow"),
         Some(1)

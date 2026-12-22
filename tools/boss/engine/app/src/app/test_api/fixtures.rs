@@ -6,7 +6,7 @@
 
 use super::super::ServerState;
 use super::TestServer;
-use super::handlers::tmux_stub;
+use super::tmux_stub;
 use boss_engine_runtime::test_support::request_manual_execution;
 use boss_protocol::{EngineToAppRequest, EngineToAppResponse, FrontendEvent, WorkerActivity, WorkerEvent};
 use boss_rpc_session_queue::session_queue::SessionSink;
