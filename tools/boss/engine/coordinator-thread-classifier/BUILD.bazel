@@ -1,0 +1,37 @@
+load("@mono_crates_rs//boss-engine-coordinator-thread-classifier:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "coordinator-thread-classifier",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_engine_coordinator_thread_classifier",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = [
+        "//tools/boss/claude_client",
+        "//tools/boss/engine/utility-model",
+        "//tools/boss/engine/utils",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "coordinator-thread-classifier_test",
+    size = "small",
+    crate = ":coordinator-thread-classifier",
+    edition = "2024",
+    deps = [
+        "//tools/boss/claude_client",
+        "//tools/boss/engine/utility-model",
+        "//tools/boss/engine/utils",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

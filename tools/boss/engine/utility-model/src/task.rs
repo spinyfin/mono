@@ -40,11 +40,15 @@ pub enum UtilityTask {
     ReviewGuide,
     /// Plain-language review finding decisions and recommendations.
     FindingDecision,
+    /// Coordinator thread follow-up classification and one-time seed title
+    /// polish (`boss_engine_coordinator_thread_classifier`). Detached, cheap,
+    /// and run once per unthreaded owner turn.
+    CoordinatorThread,
 }
 
 /// Every task, in declaration order. Used by providers that resolve their
 /// whole table up front and by the crate's own coverage tests.
-pub const ALL_TASKS: [UtilityTask; 8] = [
+pub const ALL_TASKS: [UtilityTask; 9] = [
     UtilityTask::LiveStatus,
     UtilityTask::PaneSummary,
     UtilityTask::AttentionsBackstop,
@@ -53,6 +57,7 @@ pub const ALL_TASKS: [UtilityTask; 8] = [
     UtilityTask::Planner,
     UtilityTask::ReviewGuide,
     UtilityTask::FindingDecision,
+    UtilityTask::CoordinatorThread,
 ];
 
 impl UtilityTask {
@@ -69,6 +74,7 @@ impl UtilityTask {
             Self::Planner => "planner",
             Self::ReviewGuide => "review_guide",
             Self::FindingDecision => "finding_decision",
+            Self::CoordinatorThread => "coordinator_thread",
         }
     }
 
@@ -85,7 +91,8 @@ impl UtilityTask {
             | Self::Planner
             | Self::MergeIntentReview
             | Self::ReviewGuide
-            | Self::FindingDecision => None,
+            | Self::FindingDecision
+            | Self::CoordinatorThread => None,
         }
     }
 
@@ -103,6 +110,7 @@ impl UtilityTask {
             Self::Planner => "BOSS_UTILITY_MODEL_PLANNER",
             Self::ReviewGuide => "BOSS_UTILITY_MODEL_REVIEW_GUIDE",
             Self::FindingDecision => "BOSS_UTILITY_MODEL_FINDING_DECISION",
+            Self::CoordinatorThread => "BOSS_UTILITY_MODEL_COORDINATOR_THREAD",
         }
     }
 
@@ -124,6 +132,9 @@ impl UtilityTask {
             // matters, but the call is one bounded completion, not a session.
             Self::ReviewGuide => "claude-sonnet-4-6",
             Self::FindingDecision => "claude-sonnet-4-6",
+            // A small classification over a few short excerpts, like the
+            // comment-intent classifier.
+            Self::CoordinatorThread => "claude-haiku-4-5-20251001",
         }
     }
 }
@@ -170,6 +181,10 @@ mod tests {
         assert_eq!(UtilityTask::MergeIntentReview.default_model(), "claude-sonnet-4-6");
         assert_eq!(UtilityTask::Planner.default_model(), "claude-opus-4-8");
         assert_eq!(UtilityTask::ReviewGuide.default_model(), "claude-sonnet-4-6");
+        assert_eq!(
+            UtilityTask::CoordinatorThread.default_model(),
+            "claude-haiku-4-5-20251001"
+        );
     }
 
     /// The per-feature billing buckets predate the seam; carrying them over
@@ -186,5 +201,6 @@ mod tests {
         assert_eq!(UtilityTask::Planner.key_env(), None);
         assert_eq!(UtilityTask::MergeIntentReview.key_env(), None);
         assert_eq!(UtilityTask::ReviewGuide.key_env(), None);
+        assert_eq!(UtilityTask::CoordinatorThread.key_env(), None);
     }
 }

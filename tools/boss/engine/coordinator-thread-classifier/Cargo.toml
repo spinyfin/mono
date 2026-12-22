@@ -1,0 +1,18 @@
+[package]
+name = "boss-engine-coordinator-thread-classifier"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+boss-claude-client = { path = "../../claude_client" }
+boss-engine-utility-model = { path = "../utility-model" }
+boss-engine-utils = { path = "../utils" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+wiremock = { workspace = true }

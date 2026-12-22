@@ -323,6 +323,13 @@ impl LiveHistoryArchiver {
                                     super::coordinator_threads::now_ms(),
                                 ) {
                                     Ok(changes) => {
+                                        progress.pending_followups = progress.followups.collect(
+                                            &state,
+                                            &snapshot.attribution,
+                                            &progress.turns,
+                                            &changes.threads,
+                                            super::coordinator_threads::now_ms(),
+                                        );
                                         tags.extend(changes.tags);
                                         threads = changes.threads;
                                         progress.reconciled_attribution = Some(snapshot.attribution.clone());
@@ -342,6 +349,10 @@ impl LiveHistoryArchiver {
                     if !tags.is_empty() || !threads.is_empty() {
                         super::coordinator_threads::publish(&server_state, threads, tags).await;
                     }
+                    super::coordinator_thread_followup::spawn(
+                        &server_state,
+                        std::mem::take(&mut progress.pending_followups),
+                    );
                     super::coordinator_thread_reconciliation::deliver_notices(&server_state).await;
                 }
                 if changed.is_err() {
@@ -441,6 +452,10 @@ struct ArchiveProgress {
     reconciled_attribution: Option<boss_engine_coordinator_chat::AttributionSnapshot>,
     reconciled_items: Vec<String>,
     reconciler: boss_coordinator_thread_reconciler::Reconciler,
+    /// Remembers which turns and titles the follow-up classifier already saw.
+    followups: super::coordinator_thread_followup::Tracker,
+    /// Follow-up work from the latest reconciliation, taken by the worker.
+    pending_followups: super::coordinator_thread_followup::Work,
     turns: Vec<ImportedHistoryTurn>,
     thread_bindings: BTreeMap<String, String>,
     redaction: RedactionState,

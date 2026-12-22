@@ -110,6 +110,7 @@ mod coordinator_guidance;
 mod coordinator_handoff;
 mod coordinator_history;
 mod coordinator_state;
+mod coordinator_thread_followup;
 mod coordinator_thread_reconciliation;
 mod coordinator_threads;
 mod cost_runtime;
