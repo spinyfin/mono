@@ -210,6 +210,7 @@ sh_test(
     data = [
         "mac_app_build_decision_test.py",
         "//.buildkite:pipeline_ymls",
+        "//.buildkite/steps:bazel-build-test.sh",
         "//.buildkite/steps:boss-release-decide.sh",
         "//.buildkite/steps:clippy-manual-targets.sh",
         "//.buildkite/steps:integrity-bazel.sh",

@@ -91,6 +91,8 @@ FILES = {
     'tools/boss/engine/core/NOTES.md': '',
     'tools/boss/engine/core/src/main.rs': '',
     'tools/boss/engine/core/testdata/fixtures/a.json': '',
+    'tools/boss/engine/core/tests/coordinator_acceptance_scenarios.rs': '',
+    'tools/boss/engine/core/tests/coordinator_codex_live.rs': '',
     'tools/boss/protocol/BUILD.bazel': '',
     'tools/boss/protocol/src/lib.rs': '',
     'tools/boss/docs/BUILD.bazel': '',
@@ -136,6 +138,18 @@ RULES = {
         inputs=['//tools/test-sandbox:hermetic_test_wrapper.sh']),
     '//third_party/prost:prost_toolchain': dict(inputs=['@protobuf//:protoc']),
     '//tools/wasm:wasm_toolchain': dict(inputs=[]),
+}
+
+# `//...` omits `manual` rules. The decision script queries these separately
+# with MANUAL_RUST_QUERY (the same expression integrity uses) and walks them
+# as extra roots, so a protocol-only edit still selects mac-app-build even
+# when the live test itself is unchanged.
+MANUAL_RULES = {
+    '//tools/boss/engine/core:coordinator_codex_live_test': dict(inputs=[
+        '//tools/boss/engine/core:tests/coordinator_acceptance_scenarios.rs',
+        '//tools/boss/engine/core:tests/coordinator_codex_live.rs',
+        '//tools/boss/protocol:protocol',
+    ]),
 }
 
 # The .bzl files each package's BUILD file loads, for `buildfiles(...)`.
@@ -184,6 +198,9 @@ class FakeTools:
         query_file = next(arg.split('=', 1)[1] for arg in argv if arg.startswith('--query_file='))
         expression = Path(query_file).read_text()
         if '--output=streamed_jsonproto' in argv:
+            if expression == decision.MANUAL_RUST_QUERY:
+                return subprocess.CompletedProcess(
+                    argv, 0, graph_lines(MANUAL_RULES).encode(), b'')
             assert expression == '//...', expression
             return subprocess.CompletedProcess(argv, 0, self.graph.encode(), b'')
         assert '--output=label' in argv and expression.startswith('buildfiles(set('), argv
@@ -258,7 +275,32 @@ class DecisionTest(unittest.TestCase):
                          'runs in full: 1 of 1 changed files can affect the macOS app or installer')
 
     def test_transitive_dependency_change_runs(self):
+        # Protocol is an input of the app-bundled engine and of the macOS-only
+        # manual live test. Either root is enough; the test file is not edited.
         self.assert_runs([('M', 'tools/boss/protocol/src/lib.rs')], 'is an input')
+
+    def test_macos_only_manual_live_test_source_runs(self):
+        self.assert_runs(
+            [('M', 'tools/boss/engine/core/tests/coordinator_acceptance_scenarios.rs')],
+            'is an input of the step\'s targets')
+
+    def test_manual_rust_query_matches_integrity_helper(self):
+        script = (BUILDKITE / 'steps' / 'clippy-manual-targets.sh').read_text()
+        # Shell source keeps extra backslashes inside the double-quoted cquery;
+        # after expansion it is the same expression MANUAL_RUST_QUERY passes to
+        # `bazel query`.
+        self.assertIn(
+            r"attr(tags, '\\bmanual\\b', kind('rust_.* rule', ${scope}))", script)
+        self.assertEqual(
+            decision.MANUAL_RUST_QUERY,
+            r"attr(tags, '\bmanual\b', kind('rust_.* rule', //...))")
+        integrity = (BUILDKITE / 'steps' / 'integrity-bazel.sh').read_text()
+        mac = (BUILDKITE / 'steps' / 'mac-app-build.sh').read_text()
+        for text in (integrity, mac):
+            self.assertIn('source "$(dirname "${BASH_SOURCE[0]}")/clippy-manual-targets.sh"', text)
+            self.assertRegex(text, r'if ! clippy_manual_targets; then')
+        linux = (BUILDKITE / 'steps' / 'bazel-build-test.sh').read_text()
+        self.assertIn('clippy_manual_targets -//tools/boss/app-macos/...', linux)
 
     def test_docs_only_change_skips(self):
         result = self.assert_skips([('M', 'docs/guide.md'), ('A', 'docs/new.md'),
@@ -475,11 +517,13 @@ class DecisionTest(unittest.TestCase):
             ['diff', '--name-status', '-z', '--no-renames', BASE, 'HEAD'],
         ])
         queries = [argv for argv in self.tools.commands if argv[0] == 'bazel']
-        self.assertEqual(len(queries), 2)
+        self.assertEqual(len(queries), 3)
         for argv in queries:
             # CI's startup options come before the command, so the query uses
             # the server the other steps use.
             self.assertEqual(argv[:3], ['bazel', '--max_idle_secs=300', 'query'])
+        jsonproto = [argv for argv in queries if '--output=streamed_jsonproto' in argv]
+        self.assertEqual(len(jsonproto), 2)
 
     def test_main_writes_the_verdict_and_never_skips_on_an_error(self):
         output = self.root / 'decision.txt'

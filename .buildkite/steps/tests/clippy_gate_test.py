@@ -90,7 +90,10 @@ class ClippyGateTest(unittest.TestCase):
 }
 ''')
                     query = root / 'query'
-                    query.write_text('#!/bin/bash\necho //fixture:manual_rust_test\n')
+                    query.write_text(
+                        '#!/bin/bash\n'
+                        'echo //tools/boss/engine/core:coordinator_codex_live_test\n'
+                        'echo //fixture:manual_rust_test\n')
                     query.chmod(0o755)
                     stub = root / 'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh'
                     stub.parent.mkdir(parents=True)
@@ -113,16 +116,14 @@ class ClippyGateTest(unittest.TestCase):
                                             env=env, capture_output=True, text=True)
                     queue = event == 'merge_group'
                     rust = name == 'bazel-build-test.sh'
-                    failed = (failure == 'build' or (failure == 'manual' and rust)
-                              or failure == 'test')
+                    failed = failure in ('build', 'manual', 'test')
                     self.assertEqual(result.returncode != 0, failed,
                                      result.stdout + result.stderr)
                     commands = [line.split() for line in calls.read_text().splitlines()]
                     expected = ['build']
                     if failure != 'build':
-                        if rust:
-                            expected.append('build')  # Manual-target Clippy.
-                        if not (rust and failure == 'manual'):
+                        expected.append('build')  # Manual-target Clippy on Linux and macOS.
+                        if failure != 'manual':
                             expected += ['test'] if rust or failure == 'test' else ['test', 'test']
                     self.assertEqual([cmd[0] for cmd in commands], expected)
                     build = commands[0]
@@ -133,8 +134,6 @@ class ClippyGateTest(unittest.TestCase):
                                                    '-//tools/boss/installer/...', '-//lib/swift/...',
                                                    '-//tools/capture-service/macos/...'])
                         self.assertIn('--output_groups=+clippy_checks', build)
-                        if len(commands) > 1:
-                            self.assertIn('--output_groups=clippy_checks', commands[1])
                     elif queue:
                         self.assertEqual(targets, [
                             '//tools/boss/app-macos/...', '//tools/boss/installer/...', '//lib/swift/...',
@@ -145,6 +144,14 @@ class ClippyGateTest(unittest.TestCase):
                             '-//tools/boss/installer:release',
                             '-//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test',
                             '-//tools/boss/installer:sign_boss_app_plan_test'])
+                    if failure != 'build':
+                        manual = commands[1]
+                        self.assertIn('--output_groups=clippy_checks', manual)
+                        self.assertNotIn('--output_groups=+clippy_checks', manual)
+                        self.assertIn('--skip_incompatible_explicit_targets', manual)
+                        self.assertIn('//tools/boss/engine/core:coordinator_codex_live_test',
+                                      manual)
+                        self.assertEqual(manual[0], 'build')
                     self.assertEqual(report.exists(), rust and 'test' in expected)
 
     def test_build_and_test_targets_and_failure_propagation(self):
@@ -278,6 +285,127 @@ bazel_verify_only() {
                             # Diagnostic settings belong in the shared rc, not in a step override.
                             self.assertFalse(any(arg.startswith('--@rules_rust//rust/settings:')
                                                  for arg in invocation))
+
+    def test_macos_clippy_failure_is_not_satisfied_by_linux_incompatible_skip(self):
+        """A Linux skip of a macOS-only target must not green the required check.
+
+        bazel-build-test uses --skip_incompatible_explicit_targets, so
+        coordinator_codex_live_test is a no-op on Linux. mac-app-build still
+        has to Clippy it: on macOS the target is compatible, and a missing
+        struct field (the protocol-only regression) fails the step for both
+        pull_request and merge_group. The live test is not executed.
+        """
+        workspace = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
+        steps = workspace / '.buildkite/steps'
+        live = '//tools/boss/engine/core:coordinator_codex_live_test'
+        for event, branch, pr in (
+                ('merge_group', 'gh-readonly-queue/main/pr-5279', 'false'),
+                ('pull_request', 'feature', '5279')):
+            with self.subTest(event=event):
+                with tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    shutil.copyfile(steps / 'mac-app-build.sh', root / 'mac-app-build.sh')
+                    shutil.copyfile(steps / 'clippy-manual-targets.sh',
+                                    root / 'clippy-manual-targets.sh')
+                    real_bazel = root / 'real-bazel'
+                    real_bazel.write_text(
+                        '#!/bin/bash\n'
+                        'printf \'%s\\n\' "$*" >> "$QUERIES"\n'
+                        'echo ' + live + '\n')
+                    real_bazel.chmod(real_bazel.stat().st_mode | stat.S_IEXEC)
+                    (root / 'ci-env.sh').write_text(
+                        'bazel_verify_only() {\n'
+                        '  printf \'%s\\n\' "$*" >> "$CALLS"\n'
+                        '  if [[ "$*" == *--output_groups=clippy_checks* ]]; then\n'
+                        '    if [[ "$*" == *"' + live + '"* ]]; then\n'
+                        '      echo \'error[E0063]: missing field `queue_only`'
+                        ' in initializer of `CoordinatorChatRequest`\' >&2\n'
+                        '      echo \'' + live + ':36:5: missing field `queue_only`\' >&2\n'
+                        '      return 1\n'
+                        '    fi\n'
+                        '  fi\n'
+                        '  return 0\n'
+                        '}\n')
+                    stub = root / 'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh'
+                    stub.parent.mkdir(parents=True)
+                    stub.write_text('#!/bin/bash\nexit 0\n')
+                    stub.chmod(0o755)
+                    (root / 'report-flaky-tests.py').write_text('')
+                    (root / 'upload-failed-test-logs.py').write_text('')
+                    calls = root / 'calls'
+                    queries = root / 'queries'
+                    env = {key: value for key, value in os.environ.items()
+                           if not key.startswith('BUILDKITE_')}
+                    env.update(
+                        BUILDKITE_GITHUB_EVENT=event, BUILDKITE_BRANCH=branch,
+                        BUILDKITE_PULL_REQUEST=pr, BUILDKITE_SOURCE='webhook',
+                        CALLS=str(calls), QUERIES=str(queries),
+                        CI_REAL_BAZEL=str(real_bazel))
+                    result = subprocess.run(['bash', str(root / 'mac-app-build.sh')],
+                                            cwd=root, env=env, capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn('missing field `queue_only`', result.stderr)
+                    self.assertIn('[mac-app-build] manual-target Clippy FAILED', result.stdout)
+                    invocations = [line.split() for line in calls.read_text().splitlines()]
+                    self.assertEqual(len(invocations), 2)
+                    self.assertEqual(invocations[0][0], 'build')
+                    self.assertEqual(invocations[1][0], 'build')
+                    self.assertIn('--output_groups=clippy_checks', invocations[1])
+                    self.assertIn(live, invocations[1])
+                    self.assertTrue(all(cmd[0] != 'test' for cmd in invocations))
+                    self.assertIn('cquery', queries.read_text())
+
+    def test_mac_app_build_manual_query_matches_integrity_universe(self):
+        workspace = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
+        steps = workspace / '.buildkite/steps'
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            shutil.copyfile(steps / 'mac-app-build.sh', root / 'mac-app-build.sh')
+            shutil.copyfile(steps / 'clippy-manual-targets.sh',
+                            root / 'clippy-manual-targets.sh')
+            real_bazel = root / 'real-bazel'
+            real_bazel.write_text(REAL_BAZEL_STUB)
+            real_bazel.chmod(real_bazel.stat().st_mode | stat.S_IEXEC)
+            (root / 'ci-env.sh').write_text('''bazel_verify_only() {
+  printf '%s\\n' "$*" >> "$CALLS"
+  return 0
+}
+''')
+            stub = root / 'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh'
+            stub.parent.mkdir(parents=True)
+            stub.write_text('#!/bin/bash\nexit 0\n')
+            stub.chmod(0o755)
+            (root / 'report-flaky-tests.py').write_text('')
+            (root / 'upload-failed-test-logs.py').write_text('')
+            calls = root / 'calls'
+            queries = root / 'queries'
+            env = dict(
+                os.environ,
+                CALLS=str(calls),
+                QUERIES=str(queries),
+                CI_REAL_BAZEL=str(real_bazel),
+                CI_BAZEL_STARTUP_FLAGS='--max_idle_secs=1',
+                REPOBIN_BAZEL_FLAGS='--config=ci-darwin --config=ci-remote',
+                CI_BAZEL_FLAGS='--config=ci-darwin --config=ci-remote --config=ci-strip --compilation_mode=fastbuild',
+                BUILDKITE_GITHUB_EVENT='merge_group',
+                BUILDKITE_BRANCH='gh-readonly-queue/main/pr-4408',
+                BUILDKITE_PULL_REQUEST='false',
+            )
+            result = subprocess.run(['bash', str(root / 'mac-app-build.sh')], cwd=root,
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            query = queries.read_text()
+            self.assertIn('cquery', query)
+            self.assertIn('--universe_scope=//... ', query)
+            self.assertNotIn('except //tools/boss/app-macos/...', query)
+            self.assertIn("attr(tags, '\\bmanual\\b'", query)
+            invocations = [line.split() for line in calls.read_text().splitlines()]
+            manual = [line for line in invocations if '--output_groups=clippy_checks' in line]
+            self.assertEqual(len(manual), 1)
+            self.assertIn('//tools/boss/engine/core:tmux_recovery_integration_test', manual[0])
+            self.assertIn('//fixture:incompatible_manual_test', manual[0])
+            self.assertIn('--skip_incompatible_explicit_targets', manual[0])
+            self.assertEqual([cmd[0] for cmd in invocations], ['build', 'build', 'test', 'test'])
 
     def test_query_failure_prints_diagnostics(self):
         workspace = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
