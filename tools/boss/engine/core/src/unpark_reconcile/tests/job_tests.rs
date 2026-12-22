@@ -1,6 +1,7 @@
 //! The background job: which items an un-park hands it, one child at a time
 //! with progress events, and how it paces itself against the GitHub quota.
 
+use boss_work_db::WorkDbTestCreators;
 use boss_work_db::parking_reconcile::{HaltStamp, UnparkedRow};
 
 use super::*;

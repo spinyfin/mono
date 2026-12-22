@@ -3,6 +3,7 @@
 //! stub implementations, and helper constructors; the individual test
 //! functions live in the `t01`..`tNN` submodules.
 
+use boss_work_db::WorkDbTestCreators;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;

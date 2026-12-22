@@ -1,4 +1,5 @@
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 use boss_protocol::{AgentType, CreateProjectInput, CreateRevisionInput, CreateTaskInput, ExecutionKind};
 

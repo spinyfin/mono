@@ -111,6 +111,7 @@ impl WorkDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::WorkDbTestCreators;
     use crate::{CreateChoreInput, RequestExecutionInput};
 
     #[test]

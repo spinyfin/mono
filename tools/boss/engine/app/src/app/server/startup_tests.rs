@@ -359,6 +359,7 @@ mod hub_startup_tests {
 }
 
 mod unverified_local_worker_adoption_tests {
+    use boss_work_db::WorkDbTestCreators;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;

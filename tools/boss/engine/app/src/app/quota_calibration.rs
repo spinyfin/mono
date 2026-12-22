@@ -297,6 +297,7 @@ mod tests {
         DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow,
         QuotaCalibrationStatus,
     };
+    use boss_work_db::WorkDbTestCreators;
 
     const NOW: i64 = 1_800_000_000;
 

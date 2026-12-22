@@ -1,4 +1,5 @@
 use super::*;
+use boss_engine_runtime::work::WorkDbTestCreators;
 
 fn apply_findings(db: &WorkDb, root: &str, sha: &str) -> String {
     let supervisor = db

@@ -19,7 +19,9 @@ use boss_protocol::{
     MismatchBasis, OperatorAnswer, PauseReason, ProposalKind, RunDoneOutcome, RunDoneProposalPayload, TaskStatus,
     WorkExecution, WorkItem, WorkItemPatch,
 };
-use boss_work_db::{ConflictResolutionInsertInput, FakePrStateChecker, PrOpenState, SubmitWorkerProposalInput};
+use boss_work_db::{
+    ConflictResolutionInsertInput, FakePrStateChecker, PrOpenState, SubmitWorkerProposalInput, WorkDbTestCreators,
+};
 use std::sync::Mutex;
 
 const PR_URL: &str = "https://github.com/spinyfin/mono/pull/3405";

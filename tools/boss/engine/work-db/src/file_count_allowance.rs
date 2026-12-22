@@ -227,6 +227,7 @@ fn load_latest_batch(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
 mod tests {
     use super::*;
     use crate::WorkDb;
+    use crate::WorkDbTestCreators;
     use crate::test_support::{create_test_chore_manual, create_test_product_named};
     use boss_protocol::{CreateRevisionInput, WorkItem};
     use std::path::PathBuf;

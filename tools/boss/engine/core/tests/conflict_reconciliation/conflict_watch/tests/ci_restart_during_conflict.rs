@@ -11,6 +11,7 @@
 
 use super::helpers::*;
 use crate::conflict_remediation::{ConflictRemediationJob, ConflictRemediationQueue, RemediationDisposition};
+use boss_work_db::WorkDbTestCreators;
 
 /// Stands in for a mechanical ladder that has not concluded: the conflict
 /// attempt stays `pending` with no revision, the state from which every

@@ -152,6 +152,7 @@ fn order_key(a: &BackgroundWorkItem, b: &BackgroundWorkItem) -> std::cmp::Orderi
 #[cfg(test)]
 mod tests {
     use boss_protocol::CreateProjectInput;
+    use boss_work_db::WorkDbTestCreators;
 
     use super::*;
     use crate::test_support::{create_test_chore_manual, create_test_product_with_repo};

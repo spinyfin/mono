@@ -1,4 +1,5 @@
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 /// A PR-review revision whose target merges while its worker is live must
 /// cross execution families automatically: cancel the obsolete

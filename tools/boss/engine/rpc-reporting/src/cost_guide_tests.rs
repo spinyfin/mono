@@ -5,6 +5,7 @@
 use super::super::tests::{make_session_sink, test_services};
 use super::*;
 use boss_protocol::{RunCoverage, UsageDimension};
+use boss_work_db::WorkDbTestCreators;
 
 const SINCE: i64 = 1_000;
 const UNTIL: i64 = 9_000;

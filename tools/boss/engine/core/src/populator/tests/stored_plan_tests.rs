@@ -1,4 +1,5 @@
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 use boss_protocol::{
     AddDependencyInput, Confidence, CreateTaskInput, DependencyDirection, EffortLevel, ExecutionKind, ExecutionStatus,

@@ -736,6 +736,7 @@ struct ReapCandidate {
 
 #[cfg(test)]
 mod tests {
+    use boss_work_db::WorkDbTestCreators;
     use std::sync::Arc;
     use std::sync::Mutex;
 

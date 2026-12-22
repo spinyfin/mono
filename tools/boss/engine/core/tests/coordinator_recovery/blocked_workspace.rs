@@ -1,5 +1,6 @@
 use super::helpers::*;
 use super::recovery_restage::bookmark_targets;
+use boss_engine_runtime::work::WorkDbTestCreators;
 
 pub(super) fn blocked_pair(path: &std::path::Path) -> (Arc<WorkDb>, WorkExecution, WorkExecution) {
     let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path.to_path_buf()).unwrap());

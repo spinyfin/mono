@@ -7,6 +7,7 @@
 
 use super::*;
 use boss_protocol::BoardRefusalCode;
+use boss_work_db::WorkDbTestCreators;
 
 #[cfg(test)]
 mod design_reader_tests;

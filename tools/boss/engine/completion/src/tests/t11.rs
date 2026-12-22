@@ -10,6 +10,7 @@
 //! (`WorkerCompletionHandler::collect_remote_structured_output`).
 
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 /// Build a `pr_review` execution attributed to `host_id` (via
 /// `start_execution_run_on_host`) instead of `pr_review_exec_fixture`'s

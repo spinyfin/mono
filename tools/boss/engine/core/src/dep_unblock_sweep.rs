@@ -217,6 +217,7 @@ pub async fn run_one_pass(work_db: &WorkDb) -> DepUnblockSweepOutcome {
 
 #[cfg(test)]
 mod tests {
+    use boss_work_db::WorkDbTestCreators;
     use std::sync::Arc;
 
     use super::*;

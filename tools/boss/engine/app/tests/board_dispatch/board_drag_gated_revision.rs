@@ -10,7 +10,7 @@ use boss_protocol::{
     BoardColumn, BoardDropTarget, CreateRevisionInput, ExecutionKind, FrontendRequest, Task, TaskStatus, WorkItem,
     WorkItemPatch,
 };
-use boss_work_db::{PrOpenState, StaticPrStateChecker};
+use boss_work_db::{PrOpenState, StaticPrStateChecker, WorkDbTestCreators};
 
 fn dispatch(state: &TestServer, sink: &Arc<SessionSink>, request_id: &str) -> Dispatch {
     state.dispatch_ctx(sink, "session-test", request_id)

@@ -5,6 +5,7 @@ use boss_protocol::{
     MERGE_INTENT_REASON_AWAITING_OWNER_DECISION, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
     MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MergeHeadBounceReason, TaskStatus,
 };
+use boss_work_db::WorkDbTestCreators;
 
 const LATER: &str = "dddd4444dddd4444dddd4444dddd4444dddd4444";
 const HUMAN: &str = "eeee5555eeee5555eeee5555eeee5555eeee5555";

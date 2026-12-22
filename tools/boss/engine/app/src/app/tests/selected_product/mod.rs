@@ -1,4 +1,5 @@
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 // ── The merge poller's active products ─────────────────────────────────────
 //

@@ -1,5 +1,6 @@
 use super::*;
 use boss_protocol::{TaskKind, TaskStatus};
+use boss_work_db::WorkDbTestCreators;
 use rusqlite::{OptionalExtension, params};
 
 pub(super) fn fixture(

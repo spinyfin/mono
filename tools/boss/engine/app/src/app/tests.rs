@@ -313,6 +313,7 @@ mod finding_decision_loop {
         CreateChoreInput, CreateExecutionInput, CreateProductInput, ExecutionKind, OperatorAnswerType,
         OperatorChoiceOption, OperatorQuestion,
     };
+    use boss_work_db::WorkDbTestCreators;
     use rusqlite::params;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

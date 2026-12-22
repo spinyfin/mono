@@ -51,6 +51,7 @@
 use boss_protocol::{
     CREATED_VIA_MERGE_CONFLICT_PREFIX, CreateRevisionInput, EffortLevel, FrontendEvent, ReasoningMode,
 };
+use boss_work_db::WorkDbTestCreators;
 
 use crate::blocking_signal::{self, SignalKind};
 use crate::conflict_deferral;

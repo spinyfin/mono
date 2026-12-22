@@ -1,6 +1,7 @@
 //! Routing, quorum, guard, cycle-counting, and post-merge eligibility tests
 //! for `delta_rereview` (one-member Light-tier delta re-review from round 2).
 
+use boss_work_db::WorkDbTestCreators;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

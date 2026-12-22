@@ -1402,6 +1402,7 @@ mod tests {
 
     mod stored_pointer {
         use boss_protocol::{CreateChoreInput, CreateProjectInput, CreateTaskInput, ProjectDesignDocState, WorkItem};
+        use boss_work_db::WorkDbTestCreators;
 
         use super::*;
         use crate::test_support::{create_test_product_with_repo, open_db};

@@ -804,6 +804,7 @@ impl ServerState {
 #[cfg(test)]
 mod submission_tests {
     use super::*;
+    use boss_work_db::WorkDbTestCreators;
 
     #[tokio::test]
     async fn pending_question_answers_close_without_another_request() {

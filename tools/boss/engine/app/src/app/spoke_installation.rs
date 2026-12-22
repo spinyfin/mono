@@ -252,6 +252,7 @@ pub(super) fn progression_network_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boss_work_db::WorkDbTestCreators;
 
     fn assert_terminal_instructions(spawn: &boss_protocol_spoke::v1::Spawn, normal: bool) {
         let prompt = std::str::from_utf8(&spawn.prompt_utf8).unwrap();

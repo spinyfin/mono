@@ -1,4 +1,5 @@
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 /// A Merge press on a `blocked: merge_conflict` card belonging to a
 /// `trunk_queue` product with no prior Trunk intent creates a parked Trunk

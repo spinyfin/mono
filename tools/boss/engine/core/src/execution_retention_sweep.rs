@@ -179,6 +179,7 @@ mod tests {
     use super::*;
     use crate::test_support::*;
     use crate::work::CreateChoreInput;
+    use boss_work_db::WorkDbTestCreators;
 
     #[tokio::test]
     async fn sweep_prunes_old_abandoned_backlog_on_first_pass() {

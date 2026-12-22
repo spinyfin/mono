@@ -21,6 +21,7 @@ use boss_execution_runner::spawn_confirmation::current_run_has_turn_start_eviden
 use boss_execution_runner::test_exports::{
     capture_shows_driver_ready, confirm_spawn_started, ensure_worker_bin_dir_for_engine,
 };
+use boss_work_db::WorkDbTestCreators;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;

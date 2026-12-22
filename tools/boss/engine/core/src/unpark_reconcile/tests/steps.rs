@@ -7,6 +7,7 @@
 //! recorded hold, re-enter its revisions into chain serialization, and tell
 //! progression to look at it.
 
+use boss_work_db::WorkDbTestCreators;
 use boss_work_db::WorkerFailureBasis;
 use boss_work_db::parking_reconcile::{HaltStamp, KeptHold};
 

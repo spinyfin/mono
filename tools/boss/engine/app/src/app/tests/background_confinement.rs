@@ -1,4 +1,5 @@
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 use serde_json::json;
 
 fn pid() -> libc::pid_t {

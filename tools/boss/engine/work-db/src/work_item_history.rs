@@ -714,6 +714,7 @@ impl WorkDb {
 
 #[cfg(test)]
 mod tests {
+    use crate::WorkDbTestCreators;
     use boss_protocol::CreateChoreInput;
 
     use crate::test_support::{create_test_product_named, open_db};

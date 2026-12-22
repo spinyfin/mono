@@ -1,5 +1,6 @@
 use super::*;
 use boss_protocol::{CreateChoreInput, CreateRevisionInput, ExecutionStatus, TaskKind, TaskStatus};
+use boss_work_db::WorkDbTestCreators;
 use rusqlite::params;
 
 #[tokio::test]

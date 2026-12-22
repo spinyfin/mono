@@ -1,4 +1,5 @@
 use super::helpers::*;
+use boss_work_db::WorkDbTestCreators;
 
 /// T2381/PR#1861 regression: a row that another watcher flipped to
 /// `blocked: ci_failure` and never returned to `in_review` (the exact

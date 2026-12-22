@@ -2,6 +2,7 @@ use super::*;
 use boss_feature_flags::test_support::{self, experiment};
 use boss_feature_flags::{ApplicableDrivers, ExperimentFocus, ExperimentSpec, ExperimentState};
 use boss_protocol::{CreateChoreInput, CreateProductInput};
+use boss_work_db::WorkDbTestCreators;
 
 const LOCAL_FLAG: &str = "local_plain_flag";
 const LOCAL_EXPERIMENT: &str = "local_experiment";

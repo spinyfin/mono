@@ -2,6 +2,7 @@ use super::super::ConflictDeliveryDecision;
 use super::*;
 use boss_observation_contracts::OpenPrMergeability;
 use boss_protocol::WorkItemPatch;
+use boss_work_db::WorkDbTestCreators;
 #[tokio::test]
 async fn conflict_no_op_cannot_complete_after_attempt_retired_while_pr_still_conflicts() {
     let workspace = tempdir().unwrap();

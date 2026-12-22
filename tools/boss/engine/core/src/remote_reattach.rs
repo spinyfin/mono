@@ -155,6 +155,7 @@ mod tests {
     use async_trait::async_trait;
     use boss_execution_contracts::HostAdapter;
     use boss_protocol::RequestExecutionInput;
+    use boss_work_db::WorkDbTestCreators;
     use std::sync::Arc;
     use std::sync::Mutex;
 

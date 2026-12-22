@@ -1,6 +1,7 @@
 //! Integration tests for background coordinator CI job log read and
 //! infrastructure-classified job retry verbs (`ReadCiJobLog`, `RetryCiJob`).
 
+use boss_work_db::WorkDbTestCreators;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;

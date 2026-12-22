@@ -353,6 +353,7 @@ mod tests {
     use crate::test_support::*;
     use boss_protocol::ProposedEdge;
     use boss_protocol::{Confidence, CreateTaskInput, EffortLevel, ProposedMergeOrderHint, ProposedTask, TaskKind};
+    use boss_work_db::WorkDbTestCreators;
 
     use crate::work::{ClaimPlannerRunInput, WorkDb};
 

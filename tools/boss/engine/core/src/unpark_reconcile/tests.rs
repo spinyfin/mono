@@ -6,6 +6,7 @@
 //! trail. The GitHub quota is the one injected dependency that is not a stub of
 //! a service the engine already has a fake for.
 
+use boss_work_db::WorkDbTestCreators;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

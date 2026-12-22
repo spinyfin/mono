@@ -68,6 +68,7 @@ pub fn append_reconcile_audit_best_effort(work_db: &WorkDb, work_item_id: &str, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boss_work_db::WorkDbTestCreators;
 
     use boss_protocol::{CreateProjectInput, WorkItem, WorkItemPatch};
 

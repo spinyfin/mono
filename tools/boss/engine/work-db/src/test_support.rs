@@ -222,6 +222,7 @@ mod db_helpers {
     };
 
     use super::WorkDb;
+    use crate::WorkDbTestCreators;
     use crate::{PrSourceCapturePersistOutcome, PrSourceCaptureTrigger, PublishReviewGuideOutcome, WorkItemPatch};
 
     pub const TEST_REPO_REMOTE_URL: &str = "git@github.com:spinyfin/mono.git";

@@ -7,6 +7,7 @@ use super::*;
 use crate::merge_conflict_handoff::{ConflictReport, ConflictReportOutcome, ConflictSource, report_conflict};
 use crate::merge_when_ready::{DirectMergeExecutor, DirectMergeSuccess, MergeFailure, MergeFailureKind};
 use crate::work::{CreateExecutionInput, GithubMergeIntentInsertInput, ReviewVerdictInput, WorkerPrCompletionTarget};
+use boss_work_db::WorkDbTestCreators;
 use std::sync::Mutex;
 
 #[derive(Default)]

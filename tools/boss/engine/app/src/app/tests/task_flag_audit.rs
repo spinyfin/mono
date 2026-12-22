@@ -13,6 +13,7 @@ use boss_protocol::{
     CreateProjectInput, CreateTaskInput, FrontendRequest, IdeaGraduationKind, OperatorAnswer, OperatorAnswerType,
     OperatorQuestion, RequestExecutionInput, TaskFieldAuditRow, TaskKind, WorkItemPatch,
 };
+use boss_work_db::WorkDbTestCreators;
 
 fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>, request_id: &str) -> Dispatch {
     Dispatch::builder()

@@ -408,6 +408,7 @@ pub async fn try_defer_for_active_main_red(
 
 #[cfg(test)]
 mod tests {
+    use boss_work_db::WorkDbTestCreators;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use async_trait::async_trait;

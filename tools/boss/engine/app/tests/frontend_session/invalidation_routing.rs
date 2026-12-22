@@ -15,6 +15,7 @@ use boss_protocol::{
     CreateProjectInput, CreateTaskInput, InvalidationClass, SetTaskDocPointerInput, TopicEventPayload, WorkItem,
     work_product_topic,
 };
+use boss_work_db::WorkDbTestCreators;
 
 #[derive(bon::Builder)]
 #[builder(on(String, into))]

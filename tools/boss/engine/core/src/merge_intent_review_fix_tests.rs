@@ -1,3 +1,4 @@
+use boss_work_db::WorkDbTestCreators;
 use std::sync::Mutex;
 
 use super::*;

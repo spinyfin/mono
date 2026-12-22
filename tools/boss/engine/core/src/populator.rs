@@ -1452,6 +1452,7 @@ pub fn enqueue_from_merge(work_db: &WorkDb, ctx: PopulateContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boss_work_db::WorkDbTestCreators;
 
     use crate::test_support::*;
     use boss_protocol::{Confidence, CreateProjectInput, CreateTaskInput, EffortLevel, ProposedEdge, ProposedTask};

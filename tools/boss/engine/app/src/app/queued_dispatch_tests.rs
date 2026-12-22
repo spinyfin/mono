@@ -1,3 +1,4 @@
+use boss_work_db::WorkDbTestCreators;
 use std::collections::HashMap;
 
 use boss_protocol::{CreateExecutionInput, DispatchPauseScope, ExecutionKind, ExecutionStatus};

@@ -16,6 +16,7 @@
 //!
 //! Shared fixtures live in [`super::helpers`].
 
+use boss_engine_runtime::work::WorkDbTestCreators;
 use std::collections::HashSet;
 
 use super::helpers::*;

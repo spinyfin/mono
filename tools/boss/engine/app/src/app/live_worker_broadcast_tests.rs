@@ -9,6 +9,7 @@ use boss_protocol::{
     CreateExecutionInput, DoingSection, ExecutionKind, ExecutionStatus, FrontendEvent, LiveWorkerState, QueuedDispatch,
     WorkerEvent,
 };
+use boss_work_db::WorkDbTestCreators;
 use boss_work_db::db_diagnostics::read_volume::measure;
 use std::collections::BTreeMap;
 use std::sync::Arc;

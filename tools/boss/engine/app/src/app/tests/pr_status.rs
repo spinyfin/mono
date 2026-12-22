@@ -8,6 +8,7 @@
 // worker session — see that file's doc comment for why this stands in for
 // "an actual worker session" without spawning a real `claude` process.
 
+use boss_work_db::WorkDbTestCreators;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

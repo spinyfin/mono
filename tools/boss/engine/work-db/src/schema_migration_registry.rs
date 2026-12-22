@@ -1550,6 +1550,7 @@ pub(super) fn all() -> Vec<Migration> {
 
 #[cfg(test)]
 mod tests {
+    use crate::WorkDbTestCreators;
     #[test]
     fn head_observation_generation_upgrades_and_counts_identical_observations() {
         let (_dir, db) = crate::test_support::open_db();

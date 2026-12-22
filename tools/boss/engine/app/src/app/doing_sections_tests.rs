@@ -4,6 +4,7 @@ use boss_engine_runtime::test_support::{
 };
 use boss_protocol::{ExecutionStatus, RequestExecutionInput, WorkItemBinding, WorkerActivity};
 use boss_work_db::WorkDb;
+use boss_work_db::WorkDbTestCreators;
 
 fn worker(id: &str, kind: ExecutionKind, activity: WorkerActivity) -> LiveWorkerState {
     let mut state = LiveWorkerState::new_spawning_with_routing(

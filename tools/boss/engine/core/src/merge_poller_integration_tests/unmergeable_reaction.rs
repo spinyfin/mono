@@ -1,4 +1,5 @@
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 /// A parent parked in `blocked: dependency` with a CONFLICTING PR is
 /// still probed and still gets a conflict revision, without stealing

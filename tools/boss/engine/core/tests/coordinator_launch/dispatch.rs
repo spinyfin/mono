@@ -5,6 +5,7 @@
 //! Shared fixtures live in [`super::helpers`].
 
 use super::helpers::*;
+use boss_engine_runtime::work::WorkDbTestCreators;
 
 #[tokio::test]
 async fn read_remote_transcript_tail_local_returns_none_and_unknown_host_errors() {

@@ -120,6 +120,7 @@ fn merge_warnings(issues: Vec<boss_protocol::EngineHealthIssue>) -> Vec<boss_pro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boss_work_db::WorkDbTestCreators;
 
     #[tokio::test]
     async fn repaired_preflight_clears_only_its_dispatch_block() {

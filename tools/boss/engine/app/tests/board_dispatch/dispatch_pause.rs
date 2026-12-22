@@ -5,6 +5,7 @@
 // reason on record.
 
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 fn dispatch(state: &TestServer, sink: &Arc<SessionSink>) -> Dispatch {
     state.dispatch_ctx(sink, "session-test", "req-1")

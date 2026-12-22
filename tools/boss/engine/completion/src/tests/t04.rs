@@ -3,6 +3,7 @@
 //! in the parent [`super`] module (`completion/tests.rs`).
 
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 #[test]
 fn parse_api_pr_tsv_treats_null_and_empty_merged_at_as_none() {
