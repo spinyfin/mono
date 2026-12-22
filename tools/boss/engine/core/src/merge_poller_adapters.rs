@@ -501,9 +501,10 @@ impl ConflictHandling for CoreSweepHost {
             (true, None, Some(cube)) => ConflictRemediationMode::Inline(cube),
             (true, None, None) => ConflictRemediationMode::Disabled,
         };
-        let deferral = self.feature_flags.as_deref().map_or(ConflictDeferralArm::Off, |flags| {
-            conflict_deferral::arm_for(flags, candidate)
-        });
+        let deferral = self
+            .feature_flags
+            .as_deref()
+            .map_or(ConflictDeferralArm::Off, |flags| flags.conflict_deferral_arm());
         let signal = ConflictSignal::Mergeability {
             remediation: mode,
             deferral,

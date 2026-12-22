@@ -20,7 +20,7 @@ A deferred PR is never reported clean, and a deferred conflict is never forgotte
 
 All of these must hold when the poller observes the PR conflicting:
 
-1. The PR is in the deferring arm (see [the experiment](#the-ab-experiment)).
+1. Deferral is on.
 2. No merge has been requested for it.
 3. Its work item is `in_review` with no resolution in flight or owed: no `pending`/`running` attempt, no live conflict revision, no active `merge_conflict` signal. A row that is blocked, or that a person moved, keeps the watcher's existing handling.
 4. This conflict has not already been released. A conflict is deferred at most once.
@@ -29,12 +29,12 @@ The product-level and per-PR opt-outs, a parked row, and an active auto-rebase a
 
 ## When it is resolved
 
-| Trigger                                      | How                                                                                                                                                        | `deferral_end_reason` |
-| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
-| A merge is requested                         | Merge When Ready in Boss, or auto-merge / the merge queue on GitHub. If GitHub refuses the request because of the conflict, the request still releases it. | `merge_requested`     |
-| A person asks                                | `boss engine conflicts retry <id>` on the `deferred` row.                                                                                                  | `human_request`       |
-| Deferral is switched off, or the arm changes | The next pass releases every held conflict.                                                                                                                | `deferral_disabled`   |
-| A resolution started some other way          | For example a recovery path minted a conflict revision.                                                                                                    | `resolution_started`  |
+| Trigger                             | How                                                                                                                                                        | `deferral_end_reason` |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
+| A merge is requested                | Merge When Ready in Boss, or auto-merge / the merge queue on GitHub. If GitHub refuses the request because of the conflict, the request still releases it. | `merge_requested`     |
+| A person asks                       | `boss engine conflicts retry <id>` on the `deferred` row.                                                                                                  | `human_request`       |
+| Deferral is switched off            | The next pass releases every held conflict.                                                                                                                | `deferral_disabled`   |
+| A resolution started some other way | For example a recovery path minted a conflict revision.                                                                                                    | `resolution_started`  |
 
 Releasing only closes the deferral record. The same merge-poller pass then runs the unchanged resolution path, so a released conflict goes through the escalation ladder, the worker fallback, the churn guard and the push gate exactly like one that was never deferred. There is no shorter path for a PR that is about to merge.
 
@@ -62,28 +62,19 @@ A deferred, conflicted PR that nobody asks to merge stays `deferred`. It costs n
 
 ## Turning it on
 
-Two flags in `tools/boss/engine/feature-flags/src/flags/conflict_resolution_deferral.rs`, both in the `conflict` section of Debug → Feature Flags:
+One flag in `tools/boss/engine/feature-flags/src/flags/conflict_resolution_deferral.rs`, in the `conflict` section of Debug → Feature Flags:
 
-| Flag                                    | Default | Effect                                                                                                       |
-| --------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------ |
-| `conflict_resolution_deferral`          | off     | Master switch. Off: every conflict is resolved on detection, and anything held is released on the next pass. |
-| `conflict_resolution_deferral_ab_split` | on      | Only odd-numbered PRs are deferred. Has no effect while the master switch is off.                            |
+| Flag                           | Default | Effect                                                                                                                                            |
+| ------------------------------ | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `conflict_resolution_deferral` | off     | Master switch. On: every PR's conflict is deferred. Off: every conflict is resolved on detection, and anything held is released on the next pass. |
 
-Flags are read on every detection, so a change takes effect on the next merge-poller pass with no restart.
+The flag is read on every detection, so a change takes effect on the next merge-poller pass with no restart.
 
-### The A/B experiment
-
-With both flags on, PRs split by number parity: **odd** numbers are the treatment arm (deferred), **even** numbers and PRs whose number cannot be read are the control arm (resolved on detection). Turn the split off to defer every PR.
-
-Every `conflict_resolutions` row written while deferral is on records its arm in `deferral_arm` (`deferred` or `control`), so the comparison does not depend on the flags staying put. The three measures the investigation asks for (experiment 5) come from:
-
-- **Resolutions per merged PR:** rows with status `succeeded`, grouped by `deferral_arm`, over merged PRs. Deferral records (`deferred`, or `superseded` with a `deferral_end_reason`) are not resolutions.
-- **Time from merge request to merge:** `github_merge_intents.created_at` (or `trunk_merge_intents.created_at`) to the task's `completed_at`, by arm.
-- **How often a deferred conflict needed a human:** deferral records whose `deferral_end_reason` is `human_request`, against all deferral records. `merge_requested` is the designed path and is not a human rescue.
+Every `conflict_resolutions` row written while deferral is on records `deferral_arm = deferred`. Rows written by an earlier PR-number-parity experiment may carry `deferral_arm = control`; that experiment no longer runs and every PR is now deferred while the flag is on.
 
 ## Where the code is
 
 - Decision (when to hold, when to release): `tools/boss/engine/core/src/conflict_deferral.rs`, called at the front of `conflict_watch::on_conflict_detected_with`.
 - Ledger rows and their invariants: `tools/boss/engine/work-db/src/conflict_deferral.rs`.
-- Arm assignment: `ConflictDeferralArm` in `tools/boss/engine/feature-flags/src/lib.rs`, using the flags declared in `tools/boss/engine/feature-flags/src/flags/conflict_resolution_deferral.rs`.
+- Arm assignment: `ConflictDeferralArm` in `tools/boss/engine/feature-flags/src/lib.rs`, using the flag declared in `tools/boss/engine/feature-flags/src/flags/conflict_resolution_deferral.rs`. Callers read `flags.conflict_deferral_arm()`; there is no per-PR adapter.
 - Card wait reason: `conflict_deferred` in `tools/boss/engine/storage-values/src/dispatch_wait.rs`, named in `tools/boss/engine/work-db/src/unscheduled_wait.rs`.

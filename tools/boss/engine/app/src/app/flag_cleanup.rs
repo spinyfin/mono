@@ -82,13 +82,6 @@ impl Target {
                 ExperimentState::Off => ("OFF".into(), Some(false)),
             });
         }
-        // This older rollout uses PR parity rather than the token registry.
-        if self.name == boss_feature_flags::CONFLICT_RESOLUTION_DEFERRAL_FLAG
-            && enabled
-            && flags.is_enabled(boss_feature_flags::CONFLICT_RESOLUTION_DEFERRAL_AB_SPLIT_FLAG)
-        {
-            return Ok(("Split between ON and OFF pull requests".into(), None));
-        }
         Ok((on_off(enabled).into(), Some(enabled)))
     }
 

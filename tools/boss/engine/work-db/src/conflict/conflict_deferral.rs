@@ -35,7 +35,7 @@ pub const CONFLICT_STATUS_DEFERRED: &str = "deferred";
 /// the PR ending), which is what `superseded` already means in this ledger.
 pub const CONFLICT_STATUS_DEFERRAL_ENDED: &str = "superseded";
 
-/// `conflict_resolutions.deferral_arm` for a row in the treatment arm.
+/// `conflict_resolutions.deferral_arm` for a row deferred at detection time.
 pub const CONFLICT_DEFERRAL_ARM_DEFERRED: &str = "deferred";
 
 /// Why a deferral ended. Stored in `conflict_resolutions.deferral_end_reason`.
@@ -46,7 +46,7 @@ pub enum ConflictDeferralEnd {
     MergeRequested,
     /// A human asked for this conflict to be resolved now.
     HumanRequest,
-    /// Deferral was switched off, or the PR left the treatment arm.
+    /// Deferral was switched off.
     DeferralDisabled,
     /// A resolution attempt for the PR started through another path.
     ResolutionStarted,
@@ -329,9 +329,9 @@ impl WorkDb {
     }
 
     /// Record that `input`'s conflict was observed and its resolution held
-    /// back. Writes a `deferred` row in the treatment arm; touches nothing
-    /// else, in particular not the task row, so a repeat probe of a deferred
-    /// PR leaves no trace that could be read as activity.
+    /// back. Writes a `deferred` row; touches nothing else, in particular
+    /// not the task row, so a repeat probe of a deferred PR leaves no trace
+    /// that could be read as activity.
     ///
     /// The row keeps the head it was observed at but not the base: the
     /// ledger's UNIQUE key is `(work_item_id, base_sha_at_trigger,
@@ -404,9 +404,9 @@ impl WorkDb {
         Ok(ended)
     }
 
-    /// Label an attempt row with the rollout arm its PR was in when the
-    /// conflict was detected. First label wins: a row keeps the arm it was
-    /// actually handled under even if the flags change later.
+    /// Label an attempt row with whether the conflict was deferred at
+    /// detection time. First label wins: a row keeps the label it was written
+    /// with even if the flags change later.
     pub fn stamp_conflict_resolution_deferral_arm(&self, attempt_id: &str, arm: &str) -> Result<()> {
         let conn = self.connect()?;
         conn.execute(
