@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 workspace = "../../../.."
 
+[features]
+# Fixture helpers are unconditional; retain the feature requested by consumers.
+test-support = []
+
 [dependencies]
 boss-engine-worker-bin = { path = "../worker-bin" }
 boss-write-batch = { path = "../write-batch" }

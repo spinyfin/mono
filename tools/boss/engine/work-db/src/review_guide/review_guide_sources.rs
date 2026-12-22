@@ -521,6 +521,31 @@ impl WorkDb {
         .map_err(Into::into)
     }
 
+    /// Look up a persisted immutable source packet for `(root_task_id, head_sha)`,
+    /// even if the series later moved `selected_comparison_id` to a newer head.
+    pub fn get_pr_review_guide_source_capture_for_head(
+        &self,
+        root_task_id: &str,
+        head_sha: &str,
+    ) -> Result<Option<PrReviewGuideSourceCapture>> {
+        let conn = self.connect()?;
+        let artifact_root = self.artifact_root()?;
+        conn.query_row(
+            "SELECT s.id, s.root_task_id, c.observation_sequence, c.trigger, c.packet_hash,
+                    c.complete, c.captured_at, c.id, c.packet_path, c.omission_count, c.omission_summary_json, c.attempt_count
+             FROM pr_review_guide_source_series s
+             JOIN pr_review_guide_source_comparisons c ON c.series_id = s.id
+             WHERE s.root_task_id = ?1
+               AND c.head_sha = ?2
+             ORDER BY c.complete DESC, c.observation_sequence DESC, c.id DESC
+             LIMIT 1",
+            params![root_task_id, head_sha],
+            |row| map_capture(row, &artifact_root),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// Look up one immutable comparison by its own id — the review-guide job
     /// path's entry point (synthetic work-item resolution, spawn-time packet
     /// load). Unlike [`Self::get_latest_pr_review_guide_source_capture`],

@@ -145,6 +145,20 @@ impl CiRepairBandaid {
     }
 }
 
+/// First terminal or in-flight CI observation recorded for a `(work_item_id, head_sha)` pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiHeadFirstObservation {
+    pub ci_result: Option<CiRepairCiResult>,
+    pub ci_in_flight: bool,
+}
+
+/// Stored `tasks.pr_head_sha` and `tasks.ci_observed_head_sha` for a work item.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskHeadSnapshot {
+    pub pr_head_sha: Option<String>,
+    pub ci_observed_head_sha: Option<String>,
+}
+
 /// One stored CI-repair observation, keyed on its family root `work_item_id`.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
@@ -851,6 +865,55 @@ impl WorkDb {
     pub fn ci_repair_outcome(&self, attempt_id: &str) -> Result<Option<CiRepairOutcome>> {
         let conn = self.connect()?;
         read_outcome(&conn, attempt_id)
+    }
+
+    /// Read stored `tasks.pr_head_sha` and `tasks.ci_observed_head_sha` for `work_item_id`.
+    pub fn task_head_snapshot(&self, work_item_id: &str) -> Result<TaskHeadSnapshot> {
+        let conn = self.connect()?;
+        let has_ci_observed_head = crate::schema_init::table_has_column(&conn, "tasks", "ci_observed_head_sha")?;
+        let sql = if has_ci_observed_head {
+            "SELECT NULLIF(TRIM(pr_head_sha), ''), NULLIF(TRIM(ci_observed_head_sha), '')
+               FROM tasks
+              WHERE id = ?1 AND deleted_at IS NULL"
+        } else {
+            "SELECT NULLIF(TRIM(pr_head_sha), ''), NULL
+               FROM tasks
+              WHERE id = ?1 AND deleted_at IS NULL"
+        };
+        Ok(conn
+            .query_row(sql, [work_item_id], |row| {
+                Ok(TaskHeadSnapshot {
+                    pr_head_sha: row.get(0)?,
+                    ci_observed_head_sha: row.get(1)?,
+                })
+            })
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Read the first recorded CI observation for `(work_item_id, head_sha)`, if any.
+    pub fn ci_head_first_observation(
+        &self,
+        work_item_id: &str,
+        head_sha: &str,
+    ) -> Result<Option<CiHeadFirstObservation>> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT ci_result, ci_in_flight
+               FROM ci_head_first_observations
+              WHERE work_item_id = ?1 AND head_sha = ?2",
+            params![work_item_id, head_sha],
+            |row| {
+                let raw_result: Option<String> = row.get(0)?;
+                let in_flight: i64 = row.get(1)?;
+                Ok(CiHeadFirstObservation {
+                    ci_result: CiRepairCiResult::parse(raw_result.as_deref()),
+                    ci_in_flight: in_flight != 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn ci_repair_outcome_for_execution(&self, execution_id: &str) -> Result<Option<CiRepairOutcome>> {

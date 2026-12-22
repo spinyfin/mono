@@ -29,6 +29,7 @@ RUNNER_DEPS = [
     "//tools/boss/engine/planner-validation",
     "//tools/boss/engine/pr-template",
     "//tools/boss/protocol",
+    "//tools/boss/engine/review-fix-brief",
     "//tools/boss/engine/review-guide",
     "//tools/boss/tmux",
     "//tools/boss/engine/work-db",

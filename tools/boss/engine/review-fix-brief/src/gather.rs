@@ -1,0 +1,851 @@
+//! Assemble [`ReviewFixEvidence`] from stored `WorkDb` artifacts (and local
+//! read-only git object store when no `SourcePacket` was captured for the
+//! reviewed commit). Zero network requests.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Command;
+
+use boss_ci_log_reader::FailureDetail;
+use boss_pr_review::{ConsolidatedFinding, SupervisorVerdict};
+use boss_pr_review_sources::{ChangeKind, MAX_PINNED_SOURCE_BYTES, SourcePacket};
+use boss_protocol::{
+    CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX, ExecutionKind, ReviewVerdictProposalPayload,
+    Task, WorkItem,
+};
+use boss_work_db::{
+    CREATED_VIA_FOLLOWUP_PREFIX, CREATED_VIA_PREFIX, CiRepairCiResult, RevisionReviewVerdictRecord, TaskHeadSnapshot,
+    WorkDb, WorkExecution, merge_queue_rebounce_pr_head,
+};
+
+use crate::hunks::{is_trusted_repo_path, is_valid_commit_sha, select_affected_file_hunks};
+use crate::packet::{
+    CheckOutcomeSummary, FileHunkEvidence, FileHunkState, HeadFreshness, PinnedFindingRef, ReviewFixEvidence,
+    ReviewFixFallbackReason, TargetOutcomeSummary, TestOutcomeEvidence,
+};
+
+/// Inputs required to gather pinned review-fix evidence at worker spawn time.
+#[derive(bon::Builder)]
+pub struct GatherReviewFixInput<'a> {
+    pub work_db: &'a WorkDb,
+    pub execution: &'a WorkExecution,
+    pub work_item: &'a WorkItem,
+    pub workspace_path: &'a Path,
+    #[builder(default)]
+    pub remote_workspace: bool,
+    #[builder(default)]
+    pub recovered_local_work: bool,
+}
+
+/// True iff `(execution_kind, work_item)` is a pre-merge review-finding revision
+/// updating an existing PR (never post-merge follow-up, scope decision, scope
+/// standalone follow-up, CI-fix, conflict fix, or filed work).
+pub fn is_review_finding_revision(execution_kind: &ExecutionKind, work_item: &WorkItem) -> bool {
+    if *execution_kind != ExecutionKind::RevisionImplementation {
+        return false;
+    }
+    let (WorkItem::Task(task) | WorkItem::Chore(task)) = work_item else {
+        return false;
+    };
+    task.created_via.starts_with(CREATED_VIA_PR_REVIEW_PREFIX)
+        && !task.created_via.starts_with(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX)
+        && !task.created_via.starts_with(CREATED_VIA_PREFIX)
+        && !task.created_via.starts_with(CREATED_VIA_FOLLOWUP_PREFIX)
+}
+
+/// Gather pinned review-fix evidence for a treated review-finding revision.
+///
+/// Returns `Err(ReviewFixFallbackReason)` when core review provenance (the
+/// verdict record, a valid reviewed commit SHA, or the revision's findings) is
+/// missing or untrusted, signalling the caller to fall back to today's control
+/// prompt and record the reason in `TreatmentApplications`.
+pub fn gather_review_fix_evidence(
+    input: GatherReviewFixInput<'_>,
+) -> Result<ReviewFixEvidence, ReviewFixFallbackReason> {
+    if !is_review_finding_revision(&input.execution.kind, input.work_item) {
+        return Err(ReviewFixFallbackReason::NotReviewFindingRevision);
+    }
+    let (WorkItem::Task(revision_task) | WorkItem::Chore(revision_task)) = input.work_item else {
+        return Err(ReviewFixFallbackReason::NotReviewFindingRevision);
+    };
+
+    let verdict_record = input
+        .work_db
+        .review_verdict_for_revision_task(&revision_task.id, &revision_task.created_via)
+        .map_err(|err| {
+            tracing::warn!(
+                execution_id = %input.execution.id,
+                revision_id = %revision_task.id,
+                ?err,
+                "review_fix_evidence_v1: failed to read review verdict; falling back to existing prompt"
+            );
+            ReviewFixFallbackReason::UntrustedReviewEvidence
+        })?
+        .ok_or(ReviewFixFallbackReason::MissingReviewVerdict)?;
+
+    let (reviewed_sha, supervisor_verdict) = resolve_and_validate_verdict(&verdict_record)?;
+
+    let findings = extract_assigned_findings(&revision_task.description, supervisor_verdict.as_ref());
+    if findings.is_empty() {
+        return Err(ReviewFixFallbackReason::MissingReviewFindings);
+    }
+
+    let cycle_root_id = input.work_db.review_cycle_root_id(&revision_task.id);
+    let root_task = match input.work_db.get_work_item(&cycle_root_id) {
+        Ok(WorkItem::Task(task) | WorkItem::Chore(task)) => Some(task),
+        Ok(_) => None,
+        Err(err) => {
+            tracing::warn!(
+                execution_id = %input.execution.id,
+                cycle_root_id,
+                ?err,
+                "review_fix_evidence_v1: could not load cycle root task"
+            );
+            None
+        }
+    };
+
+    let root_heads = input.work_db.task_head_snapshot(&cycle_root_id).unwrap_or_default();
+
+    let freshness = determine_head_freshness(
+        &reviewed_sha,
+        input.execution.pr_head_before.as_deref(),
+        root_heads.pr_head_sha.as_deref(),
+        input.recovered_local_work,
+    );
+
+    let source_capture = input
+        .work_db
+        .get_pr_review_guide_source_capture_for_head(&cycle_root_id, &reviewed_sha)
+        .ok()
+        .flatten();
+
+    let local_git = if source_capture.is_none() && !input.remote_workspace && input.workspace_path.exists() {
+        prepare_local_git_diff_context(
+            input.workspace_path,
+            verdict_record.batch_base_sha.as_deref(),
+            &reviewed_sha,
+        )
+    } else {
+        None
+    };
+
+    let merge_base_sha = source_capture
+        .as_ref()
+        .map(|capture| capture.packet.merge_base_sha.clone())
+        .filter(|sha| is_valid_commit_sha(sha))
+        .or_else(|| local_git.as_ref().map(|ctx| ctx.merge_base_sha.clone()));
+
+    let files = gather_file_hunks(
+        &findings,
+        source_capture.as_ref().map(|c| &c.packet),
+        local_git.as_ref(),
+        &reviewed_sha,
+    );
+
+    let test_outcomes = gather_test_outcomes(
+        input.work_db,
+        &cycle_root_id,
+        root_task.as_ref(),
+        &root_heads,
+        &reviewed_sha,
+    );
+
+    Ok(ReviewFixEvidence {
+        reviewed_sha,
+        merge_base_sha,
+        freshness,
+        findings,
+        files,
+        test_outcomes,
+    })
+}
+
+fn resolve_and_validate_verdict(
+    record: &RevisionReviewVerdictRecord,
+) -> Result<(String, Option<SupervisorVerdict>), ReviewFixFallbackReason> {
+    let parsed_verdict = if record.proposal_id.is_some() {
+        let raw = record
+            .proposal_payload_json
+            .as_deref()
+            .ok_or(ReviewFixFallbackReason::UntrustedReviewEvidence)?;
+        let payload: ReviewVerdictProposalPayload =
+            serde_json::from_str(raw).map_err(|_| ReviewFixFallbackReason::UntrustedReviewEvidence)?;
+        let verdict: SupervisorVerdict =
+            serde_json::from_value(payload.verdict).map_err(|_| ReviewFixFallbackReason::UntrustedReviewEvidence)?;
+        Some(verdict)
+    } else {
+        None
+    };
+
+    let candidates: Vec<&str> = [
+        record.verdict.head_sha.as_deref(),
+        record.batch_target_sha.as_deref(),
+        parsed_verdict.as_ref().map(|v| v.target_sha.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|sha| !sha.is_empty())
+    .collect();
+
+    let Some(&first_sha) = candidates.first() else {
+        return Err(ReviewFixFallbackReason::MissingReviewedSha);
+    };
+    if !is_valid_commit_sha(first_sha) {
+        return Err(ReviewFixFallbackReason::UntrustedReviewEvidence);
+    }
+    if candidates.iter().any(|other| !other.eq_ignore_ascii_case(first_sha)) {
+        return Err(ReviewFixFallbackReason::UntrustedReviewEvidence);
+    }
+
+    Ok((first_sha.to_owned(), parsed_verdict))
+}
+
+fn determine_head_freshness(
+    reviewed_sha: &str,
+    execution_head_before: Option<&str>,
+    root_pr_head_sha: Option<&str>,
+    recovered_local_work: bool,
+) -> HeadFreshness {
+    let raw_observed = execution_head_before
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| root_pr_head_sha.map(str::trim).filter(|s| !s.is_empty()));
+
+    let Some(observed) = raw_observed else {
+        if recovered_local_work {
+            return HeadFreshness::RecoveredLocalWork { observed_head: None };
+        }
+        return HeadFreshness::Unknown {
+            reason: "current PR head was not recorded before launch".to_owned(),
+        };
+    };
+
+    if !is_valid_commit_sha(observed) {
+        return HeadFreshness::Unknown {
+            reason: "recorded PR head SHA failed commit-hash validation".to_owned(),
+        };
+    }
+
+    if !observed.eq_ignore_ascii_case(reviewed_sha) {
+        return HeadFreshness::StaleMoved {
+            current_head: observed.to_owned(),
+            recovered_local_work,
+        };
+    }
+
+    if recovered_local_work {
+        return HeadFreshness::RecoveredLocalWork {
+            observed_head: Some(observed.to_owned()),
+        };
+    }
+
+    HeadFreshness::Current
+}
+
+/// Parse the compact finding references assigned to THIS revision from its
+/// rendered description, enriching with structured fields from `SupervisorVerdict`
+/// when available so no prose bodies are duplicated and scope-held or silenced
+/// findings omitted from the revision stay excluded.
+fn extract_assigned_findings(description: &str, verdict: Option<&SupervisorVerdict>) -> Vec<PinnedFindingRef> {
+    #[derive(Default)]
+    struct RawSection {
+        severity: Option<String>,
+        title: String,
+        id: Option<String>,
+        target: Option<(String, Option<String>)>,
+        category: String,
+    }
+
+    let structured_by_id: HashMap<&str, &ConsolidatedFinding> = verdict
+        .map(|v| v.findings.iter().filter_map(|f| Some((f.id.as_deref()?, f))).collect())
+        .unwrap_or_default();
+
+    let mut sections: Vec<RawSection> = Vec::new();
+    let mut current: Option<RawSection> = None;
+    let mut in_header = false;
+
+    for raw_line in description.lines() {
+        let line = raw_line.trim_end();
+        if let Some(rest) = line.strip_prefix("### [") {
+            if let Some(done) = current.take()
+                && done.severity.is_some()
+                && done.target.as_ref().is_some_and(|(f, _)| !f.is_empty())
+            {
+                sections.push(done);
+            }
+            if let Some(end) = rest.find(']') {
+                let sev = &rest[..end];
+                if matches!(sev, "critical" | "high" | "medium" | "low") {
+                    current = Some(RawSection {
+                        severity: Some(sev.to_owned()),
+                        title: rest[end + 1..].trim().to_owned(),
+                        ..RawSection::default()
+                    });
+                    in_header = true;
+                    continue;
+                }
+            }
+            in_header = false;
+            continue;
+        }
+        if line.starts_with("**Review summary:**") {
+            if let Some(done) = current.take()
+                && done.severity.is_some()
+                && done.target.as_ref().is_some_and(|(f, _)| !f.is_empty())
+            {
+                sections.push(done);
+            }
+            in_header = false;
+            continue;
+        }
+        if !in_header {
+            continue;
+        }
+        if line.is_empty() {
+            in_header = false;
+            continue;
+        }
+        let Some(active) = current.as_mut() else {
+            continue;
+        };
+        if let Some(rest) = line.strip_prefix("**Finding id:**") {
+            active.id = parse_backticked_value(rest);
+        } else if let Some(rest) = line.strip_prefix("**Category:**") {
+            active.category = rest.trim().to_owned();
+        } else if let Some(rest) = line.strip_prefix("**File:**") {
+            active.target = Some(parse_file_and_location(rest));
+        }
+    }
+    if let Some(done) = current
+        && done.severity.is_some()
+        && done.target.as_ref().is_some_and(|(f, _)| !f.is_empty())
+    {
+        sections.push(done);
+    }
+
+    sections
+        .into_iter()
+        .enumerate()
+        .map(|(idx, sec)| {
+            let (file, location) = sec.target.unwrap_or_default();
+            let structured = sec
+                .id
+                .as_deref()
+                .and_then(|id| structured_by_id.get(id).copied())
+                .or_else(|| {
+                    verdict.and_then(|v| {
+                        v.findings
+                            .iter()
+                            .find(|f| f.id.is_none() && f.file == file && f.title == sec.title)
+                    })
+                });
+
+            let label = sec.id.unwrap_or_else(|| format!("#{}", idx + 1));
+            if let Some(cf) = structured {
+                PinnedFindingRef {
+                    label,
+                    severity: cf.severity.as_str().to_owned(),
+                    category: cf.category.as_str().to_owned(),
+                    file: cf.file.clone(),
+                    location: cf.location.clone(),
+                    title: cf.title.clone(),
+                }
+            } else {
+                PinnedFindingRef {
+                    label,
+                    severity: sec.severity.unwrap_or_else(|| "medium".to_owned()),
+                    category: if sec.category.is_empty() {
+                        "other".to_owned()
+                    } else {
+                        sec.category
+                    },
+                    file,
+                    location,
+                    title: sec.title,
+                }
+            }
+        })
+        .collect()
+}
+
+fn parse_backticked_value(rest: &str) -> Option<String> {
+    rest.trim()
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_file_and_location(rest: &str) -> (String, Option<String>) {
+    let trimmed = rest.trim();
+    let Some(after_tick) = trimmed.strip_prefix('`') else {
+        return (String::new(), None);
+    };
+    let Some(end_tick) = after_tick.find('`') else {
+        return (String::new(), None);
+    };
+    let file = after_tick[..end_tick].trim().to_owned();
+    let tail = after_tick[end_tick + 1..].trim();
+    let location = tail
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (file, location)
+}
+
+struct LocalGitDiffContext {
+    git_dir: std::path::PathBuf,
+    merge_base_sha: String,
+}
+
+fn prepare_local_git_diff_context(
+    workspace_path: &Path,
+    batch_base_sha: Option<&str>,
+    reviewed_sha: &str,
+) -> Option<LocalGitDiffContext> {
+    let base_sha = batch_base_sha.map(str::trim).filter(|s| is_valid_commit_sha(s))?;
+    let git_dir = boss_conflict_diagnosis::resolve_git_dir(workspace_path).ok()?;
+    if !git_dir.exists() {
+        return None;
+    }
+    if !git_commit_exists(&git_dir, base_sha) || !git_commit_exists(&git_dir, reviewed_sha) {
+        return None;
+    }
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(&git_dir)
+        .args(["merge-base", base_sha, reviewed_sha])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let merge_base = String::from_utf8(output.stdout).ok()?;
+    let merge_base = merge_base.trim();
+    if !is_valid_commit_sha(merge_base) {
+        return None;
+    }
+    Some(LocalGitDiffContext {
+        git_dir,
+        merge_base_sha: merge_base.to_owned(),
+    })
+}
+
+fn git_commit_exists(git_dir: &Path, sha: &str) -> bool {
+    Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+fn local_git_file_hunks(
+    ctx: &LocalGitDiffContext,
+    reviewed_sha: &str,
+    path: &str,
+    locations: &[Option<&str>],
+) -> FileHunkState {
+    let Ok(output) = Command::new("git")
+        .arg("--git-dir")
+        .arg(&ctx.git_dir)
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=3",
+            &ctx.merge_base_sha,
+            reviewed_sha,
+            "--",
+            path,
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+    else {
+        return FileHunkState::Unavailable {
+            reason: "local git object-store read failed".to_owned(),
+        };
+    };
+    if !output.status.success() {
+        return FileHunkState::Unavailable {
+            reason: "local git diff exited non-zero for reviewed commit".to_owned(),
+        };
+    }
+    if output.stdout.len() as u64 > MAX_PINNED_SOURCE_BYTES {
+        return FileHunkState::Unavailable {
+            reason: "file diff exceeds pinned source capture byte budget".to_owned(),
+        };
+    }
+    let Ok(raw_diff) = String::from_utf8(output.stdout) else {
+        return FileHunkState::Unavailable {
+            reason: "diff is binary or non-UTF-8".to_owned(),
+        };
+    };
+    if raw_diff.trim().is_empty() {
+        return FileHunkState::Unavailable {
+            reason: "file has no diff between merge-base and reviewed commit".to_owned(),
+        };
+    }
+    if raw_diff.lines().any(|line| line.starts_with("Binary files ")) {
+        return FileHunkState::Unavailable {
+            reason: "binary file has no textual unified diff".to_owned(),
+        };
+    }
+    let deleted_file = raw_diff.lines().any(|line| line == "+++ /dev/null");
+    let Some(first_hunk_idx) = raw_diff
+        .find("\n@@ ")
+        .map(|i| i + 1)
+        .or_else(|| raw_diff.starts_with("@@ ").then_some(0))
+    else {
+        return FileHunkState::Unavailable {
+            reason: "file metadata changed without textual diff hunks".to_owned(),
+        };
+    };
+    select_affected_file_hunks(&raw_diff[first_hunk_idx..], deleted_file, locations)
+}
+
+fn gather_file_hunks(
+    findings: &[PinnedFindingRef],
+    packet: Option<&SourcePacket>,
+    local_git: Option<&LocalGitDiffContext>,
+    reviewed_sha: &str,
+) -> Vec<FileHunkEvidence> {
+    let mut file_order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, Vec<&PinnedFindingRef>> = HashMap::new();
+    for finding in findings {
+        if !grouped.contains_key(&finding.file) {
+            file_order.push(finding.file.clone());
+        }
+        grouped.entry(finding.file.clone()).or_default().push(finding);
+    }
+
+    file_order
+        .into_iter()
+        .map(|path| {
+            let entries = &grouped[&path];
+            let finding_labels: Vec<String> = entries.iter().map(|f| f.label.clone()).collect();
+            if !is_trusted_repo_path(&path) {
+                return FileHunkEvidence {
+                    path,
+                    finding_labels,
+                    state: FileHunkState::Untrusted {
+                        reason: "rejected non-repository-relative or control-character file path".to_owned(),
+                    },
+                };
+            }
+            let locations: Vec<Option<&str>> = entries.iter().map(|f| f.location.as_deref()).collect();
+            let state = if let Some(packet) = packet {
+                file_hunks_from_packet(packet, reviewed_sha, &path, &locations)
+            } else if let Some(git_ctx) = local_git {
+                local_git_file_hunks(git_ctx, reviewed_sha, &path, &locations)
+            } else {
+                FileHunkState::Unavailable {
+                    reason: format!(
+                        "no stored source packet or local commit diff available for reviewed commit {reviewed_sha}"
+                    ),
+                }
+            };
+            FileHunkEvidence {
+                path,
+                finding_labels,
+                state,
+            }
+        })
+        .collect()
+}
+
+fn file_hunks_from_packet(
+    packet: &SourcePacket,
+    reviewed_sha: &str,
+    path: &str,
+    locations: &[Option<&str>],
+) -> FileHunkState {
+    if !packet.head_sha.eq_ignore_ascii_case(reviewed_sha) {
+        return FileHunkState::Untrusted {
+            reason: "source packet head mismatch".to_owned(),
+        };
+    }
+    let matched_file = packet
+        .files
+        .iter()
+        .find(|file| file.path == path || file.previous_path.as_deref() == Some(path));
+
+    let Some(file) = matched_file else {
+        if let Some(omission) = packet.omissions.iter().find(|o| o.path.as_deref() == Some(path)) {
+            return FileHunkState::Unavailable {
+                reason: format!("omitted in source packet ({})", omission.reason),
+            };
+        }
+        return FileHunkState::Unavailable {
+            reason: "file is not in the reviewed commit's changed-file diff".to_owned(),
+        };
+    };
+
+    let deleted_file = matches!(file.change_kind, ChangeKind::Deleted);
+    if let Some(patch) = file.patch.as_deref().filter(|p| !p.trim().is_empty()) {
+        return select_affected_file_hunks(patch, deleted_file, locations);
+    }
+
+    let omission = file
+        .after
+        .as_ref()
+        .and_then(|s| s.omission.as_deref())
+        .or_else(|| file.before.as_ref().and_then(|s| s.omission.as_deref()))
+        .or_else(|| {
+            packet
+                .omissions
+                .iter()
+                .find(|o| o.path.as_deref() == Some(path))
+                .map(|o| o.reason.as_str())
+        });
+
+    match omission {
+        Some(reason) => FileHunkState::Unavailable {
+            reason: format!("patch omitted in stored source packet ({reason})"),
+        },
+        None => FileHunkState::Unavailable {
+            reason: "no textual patch recorded for this file in the stored source packet".to_owned(),
+        },
+    }
+}
+
+fn gather_test_outcomes(
+    work_db: &WorkDb,
+    cycle_root_id: &str,
+    root_task: Option<&Task>,
+    root_heads: &TaskHeadSnapshot,
+    reviewed_sha: &str,
+) -> TestOutcomeEvidence {
+    let mut failing_checks: Vec<CheckOutcomeSummary> = Vec::new();
+    let mut pending_checks: Vec<CheckOutcomeSummary> = Vec::new();
+    let mut passed_check_count = 0usize;
+    let mut failing_targets: Vec<TargetOutcomeSummary> = Vec::new();
+    let mut untrusted_notes: Vec<&'static str> = Vec::new();
+    let mut observed_state: Option<String> = None;
+
+    // 1. Check any CI remediation attempt triggered specifically at `reviewed_sha`.
+    if let Ok(attempts) = work_db.list_ci_remediations(None, &[], Some(cycle_root_id), None) {
+        for attempt in attempts {
+            let trigger_raw = attempt.head_sha_at_trigger.trim();
+            if trigger_raw.starts_with("trunk:") {
+                continue;
+            }
+            let trigger_sha = merge_queue_rebounce_pr_head(trigger_raw).trim();
+            if !trigger_sha.eq_ignore_ascii_case(reviewed_sha) {
+                continue;
+            }
+            observed_state = Some("fail".to_owned());
+            parse_remediation_failed_checks(&attempt.failed_checks, &mut failing_checks, &mut untrusted_notes);
+            if let Some(detail_raw) = attempt.failure_detail.as_deref() {
+                match FailureDetail::from_json(detail_raw) {
+                    Some(detail) => {
+                        for job in detail.jobs {
+                            for target in job.targets {
+                                if !failing_targets.iter().any(|t| t.label == target.label) {
+                                    failing_targets.push(TargetOutcomeSummary {
+                                        label: target.label,
+                                        status: target.status,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if !untrusted_notes.contains(&"stored CI failure_detail JSON failed validation") {
+                            untrusted_notes.push("stored CI failure_detail JSON failed validation");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check PR poll state on the chain root iff its CI-observed head is `reviewed_sha`.
+    let mut other_head_polled: Option<String> = None;
+    let polled_head_opt = root_heads
+        .ci_observed_head_sha
+        .as_deref()
+        .or(root_heads.pr_head_sha.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(root), Some(polled_head)) = (root_task, polled_head_opt) {
+        if polled_head.eq_ignore_ascii_case(reviewed_sha) {
+            if let Some(state) = root
+                .ci_required_state
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && observed_state.is_none()
+            {
+                observed_state = Some(state.to_owned());
+            }
+            if let Some(detail_json) = root
+                .ci_required_detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parse_polled_ci_detail(
+                    detail_json,
+                    &mut failing_checks,
+                    &mut pending_checks,
+                    &mut passed_check_count,
+                    &mut untrusted_notes,
+                );
+            }
+        } else if is_valid_commit_sha(polled_head) {
+            other_head_polled = Some(polled_head.to_owned());
+        }
+    }
+
+    // 3. Check durable `(cycle_root_id, reviewed_sha)` first-CI observation table.
+    if observed_state.is_none()
+        && let Ok(Some(obs)) = work_db.ci_head_first_observation(cycle_root_id, reviewed_sha)
+    {
+        if let Some(result) = obs.ci_result {
+            observed_state = Some(match result {
+                CiRepairCiResult::Success => "success".to_owned(),
+                CiRepairCiResult::Fail => "fail".to_owned(),
+            });
+        } else if obs.ci_in_flight {
+            observed_state = Some("in_progress".to_owned());
+        }
+    }
+
+    if let Some(overall_state) = observed_state {
+        return TestOutcomeEvidence::Recorded {
+            overall_state,
+            failing_checks,
+            pending_checks,
+            passed_check_count,
+            failing_targets,
+            untrusted_note: (!untrusted_notes.is_empty()).then(|| untrusted_notes.join("; ")),
+        };
+    }
+
+    if !untrusted_notes.is_empty() {
+        return TestOutcomeEvidence::Unavailable {
+            reason: format!(
+                "stored CI check payload was unreadable ({})",
+                untrusted_notes.join("; ")
+            ),
+        };
+    }
+
+    let reason = match other_head_polled {
+        Some(other) => format!(
+            "no CI/test observation recorded for reviewed commit {reviewed_sha} (latest stored PR poll is at {other})"
+        ),
+        None => format!("no CI/test observation recorded for reviewed commit {reviewed_sha}"),
+    };
+    TestOutcomeEvidence::Unavailable { reason }
+}
+
+fn parse_remediation_failed_checks(
+    raw_json: &str,
+    failing_checks: &mut Vec<CheckOutcomeSummary>,
+    untrusted_notes: &mut Vec<&'static str>,
+) {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        name: String,
+        #[serde(default)]
+        conclusion: String,
+    }
+    let Ok(entries) = serde_json::from_str::<Vec<Entry>>(raw_json) else {
+        if !untrusted_notes.contains(&"stored failed_checks JSON failed validation") {
+            untrusted_notes.push("stored failed_checks JSON failed validation");
+        }
+        return;
+    };
+    for entry in entries {
+        let name = entry.name.trim();
+        if name.is_empty() || failing_checks.iter().any(|c| c.name == name) {
+            continue;
+        }
+        let status = if entry.conclusion.trim().is_empty() {
+            "FAILURE".to_owned()
+        } else {
+            entry.conclusion.trim().to_owned()
+        };
+        failing_checks.push(CheckOutcomeSummary {
+            name: name.to_owned(),
+            status,
+        });
+    }
+}
+
+fn parse_polled_ci_detail(
+    raw_json: &str,
+    failing_checks: &mut Vec<CheckOutcomeSummary>,
+    pending_checks: &mut Vec<CheckOutcomeSummary>,
+    passed_check_count: &mut usize,
+    untrusted_notes: &mut Vec<&'static str>,
+) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        if !untrusted_notes.contains(&"stored ci_required_detail JSON failed validation") {
+            untrusted_notes.push("stored ci_required_detail JSON failed validation");
+        }
+        return;
+    };
+    let Some(items) = value.as_array() else {
+        if !untrusted_notes.contains(&"stored ci_required_detail JSON is not an array") {
+            untrusted_notes.push("stored ci_required_detail JSON is not an array");
+        }
+        return;
+    };
+    for item in items {
+        if item.get("surface").and_then(|v| v.as_str()) == Some("merge_queue") {
+            continue;
+        }
+        let Some(name) = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let conclusion = item
+            .get("conclusion")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let state = item.get("state").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+        let upper = conclusion.to_ascii_uppercase();
+        if matches!(upper.as_str(), "SUCCESS" | "NEUTRAL" | "SKIPPED") || state.eq_ignore_ascii_case("passed") {
+            *passed_check_count += 1;
+        } else if matches!(
+            upper.as_str(),
+            "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+        ) || state.eq_ignore_ascii_case("failed")
+        {
+            if !failing_checks.iter().any(|c| c.name == name) {
+                let label = if !conclusion.is_empty() { conclusion } else { "failed" };
+                failing_checks.push(CheckOutcomeSummary {
+                    name: name.to_owned(),
+                    status: label.to_owned(),
+                });
+            }
+        } else if !pending_checks.iter().any(|c| c.name == name) {
+            let label = if !state.is_empty() {
+                state
+            } else if !conclusion.is_empty() {
+                conclusion
+            } else {
+                "pending"
+            };
+            pending_checks.push(CheckOutcomeSummary {
+                name: name.to_owned(),
+                status: label.to_owned(),
+            });
+        }
+    }
+}

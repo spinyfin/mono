@@ -16,6 +16,7 @@ rust_library(
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/merge-poller:__pkg__",
         "//tools/boss/engine/proposal-validation:__pkg__",
+        "//tools/boss/engine/review-fix-brief:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
         "//tools/boss/engine/worker-settings:__pkg__",
     ],

@@ -32,6 +32,7 @@ boss-pr-review-sources = { path = "../pr-review-sources" }
 boss-engine-planner-validation = { path = "../planner-validation" }
 boss-pr-template = { path = "../pr-template" }
 boss-protocol = { path = "../../protocol" }
+boss-review-fix-brief = { path = "../review-fix-brief" }
 boss-review-guide = { path = "../review-guide" }
 boss-tmux = { path = "../../tmux" }
 boss-work-db = { path = "../work-db" }

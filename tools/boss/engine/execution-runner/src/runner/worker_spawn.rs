@@ -1345,6 +1345,7 @@ pub async fn compose_worker_spawn(
     let ci_as_checkleft = experiment_arms.is_treated(crate::feature_flags::flags::ci_as_checkleft::KEY);
     let ci_fix_standard_tier_v2 = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT);
     let ci_fix_detailed_brief = experiment_arms.is_treated(crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT);
+    let review_fix_evidence_v1 = experiment_arms.is_treated(crate::feature_flags::REVIEW_FIX_EVIDENCE_V1_EXPERIMENT);
     let codex_reasoning_effort = experiment_arms.is_treated(crate::feature_flags::CODEX_REASONING_EFFORT_EXPERIMENT);
     let investigation_routing = experiment_arms.is_treated(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT);
     // Load the PR template for editorial-rules prompt injection. Uses
@@ -1909,6 +1910,53 @@ pub async fn compose_worker_spawn(
             }
             _ => false,
         };
+        let review_fix_evidence = if !boss_review_fix_brief::is_review_finding_revision(&execution.kind, work_item) {
+            if execution.kind == ExecutionKind::RevisionImplementation {
+                application::decision(
+                    &mut applications,
+                    crate::feature_flags::REVIEW_FIX_EVIDENCE_V1_EXPERIMENT,
+                    false,
+                    None,
+                    boss_review_fix_brief::ReviewFixFallbackReason::NotReviewFindingRevision.as_str(),
+                );
+            }
+            None
+        } else if review_fix_evidence_v1 {
+            let recovered_work = bookmark_recovery.as_ref().is_some_and(|(_, has_work)| *has_work);
+            match boss_review_fix_brief::gather_review_fix_evidence(
+                boss_review_fix_brief::GatherReviewFixInput::builder()
+                    .work_db(work_db)
+                    .execution(execution)
+                    .work_item(work_item)
+                    .workspace_path(workspace_path)
+                    .remote_workspace(remote_workspace)
+                    .recovered_local_work(recovered_work)
+                    .build(),
+            ) {
+                Ok(evidence) => {
+                    application::decision(
+                        &mut applications,
+                        crate::feature_flags::REVIEW_FIX_EVIDENCE_V1_EXPERIMENT,
+                        true,
+                        Some("prompt"),
+                        "",
+                    );
+                    Some(evidence)
+                }
+                Err(reason) => {
+                    application::decision(
+                        &mut applications,
+                        crate::feature_flags::REVIEW_FIX_EVIDENCE_V1_EXPERIMENT,
+                        false,
+                        None,
+                        reason.as_str(),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         super::prompt::compose_execution_prompt_with_evidence(
             ExecutionPromptParams::builder()
                 .append_fix_commits(
@@ -1948,6 +1996,8 @@ pub async fn compose_worker_spawn(
                 .ci_build_decision(&mut ci_build)
                 .ci_as_checkleft(ci_as_checkleft)
                 .ci_fix_detailed_brief(ci_fix_detailed_brief)
+                .review_fix_evidence_v1(review_fix_evidence_v1)
+                .maybe_review_fix_evidence(review_fix_evidence.as_ref())
                 .review_finding_ids(review_finding_ids)
                 .build(),
             &mut applications,

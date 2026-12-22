@@ -309,6 +309,19 @@ pub struct ReviewVerdict {
     pub held_back_finding_ids: Vec<String>,
 }
 
+/// Pinned review verdict, optional batch endpoints, and optional supervisor
+/// proposal payload associated with a review-finding revision task.
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
+pub struct RevisionReviewVerdictRecord {
+    pub verdict: ReviewVerdict,
+    pub batch_id: Option<String>,
+    pub batch_base_sha: Option<String>,
+    pub batch_target_sha: Option<String>,
+    pub proposal_id: Option<String>,
+    pub proposal_payload_json: Option<String>,
+}
+
 fn map_review_verdict(row: &rusqlite::Row) -> rusqlite::Result<ReviewVerdict> {
     Ok(ReviewVerdict {
         id: row.get(0)?,
@@ -835,5 +848,84 @@ impl WorkDb {
                 .maybe_legacy_revision_instructions(legacy_instructions)
                 .build(),
         ))
+    }
+
+    /// Resolve the pre-merge review verdict that spawned `revision_task_id`
+    /// (or its `created_via` provenance token when `revision_task_id` points
+    /// at the ordinary sibling revision, as in `pr_review:scope-accepted:`).
+    pub fn review_verdict_for_revision_task(
+        &self,
+        revision_task_id: &str,
+        created_via: &str,
+    ) -> Result<Option<RevisionReviewVerdictRecord>> {
+        fn map_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<RevisionReviewVerdictRecord> {
+            Ok(RevisionReviewVerdictRecord {
+                verdict: map_review_verdict(row)?,
+                batch_id: row.get(10)?,
+                batch_base_sha: row.get(11)?,
+                batch_target_sha: row.get(12)?,
+                proposal_id: row.get(13)?,
+                proposal_payload_json: row.get(14)?,
+            })
+        }
+
+        const SELECT_PREFIX: &str = "
+            SELECT v.id, v.execution_id, v.work_item_id, v.head_sha, v.findings_count,
+                   v.revision_warranted, v.gate_outcome, v.revision_task_id, v.created_at,
+                   v.held_back_finding_ids_json,
+                   v.batch_id, b.base_sha, b.target_sha, v.proposal_id, p.payload_json
+            FROM pr_review_verdicts v
+            LEFT JOIN pr_review_batches b ON b.id = v.batch_id
+            LEFT JOIN worker_proposals p ON p.id = v.proposal_id";
+
+        let conn = self.connect()?;
+        if let Some(record) = conn
+            .query_row(
+                &format!(
+                    "{SELECT_PREFIX}
+                     WHERE v.revision_task_id = ?1
+                       AND COALESCE(b.phase, 'pre_merge') = 'pre_merge'
+                     ORDER BY v.created_at DESC, v.id DESC
+                     LIMIT 1"
+                ),
+                params![revision_task_id],
+                map_record,
+            )
+            .optional()?
+        {
+            return Ok(Some(record));
+        }
+
+        let origin_token = created_via
+            .strip_prefix(crate::review_scope_gate::CREATED_VIA_ACCEPTED_PREFIX)
+            .or_else(|| {
+                if created_via.starts_with(boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX)
+                    || created_via.starts_with(crate::review_scope_gate::CREATED_VIA_PREFIX)
+                    || created_via.starts_with(crate::review_scope_gate::CREATED_VIA_FOLLOWUP_PREFIX)
+                {
+                    None
+                } else {
+                    created_via.strip_prefix(boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX)
+                }
+            })
+            .map(str::trim)
+            .filter(|token| !token.is_empty());
+
+        let Some(token) = origin_token else {
+            return Ok(None);
+        };
+        conn.query_row(
+            &format!(
+                "{SELECT_PREFIX}
+                 WHERE (v.proposal_id = ?1 OR v.execution_id = ?1)
+                   AND COALESCE(b.phase, 'pre_merge') = 'pre_merge'
+                 ORDER BY v.created_at DESC, v.id DESC
+                 LIMIT 1"
+            ),
+            params![token],
+            map_record,
+        )
+        .optional()
+        .map_err(Into::into)
     }
 }
