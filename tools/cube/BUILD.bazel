@@ -110,6 +110,11 @@ rust_test(
         "CUBE_TEST_BIN": "$(rootpath :cube)",
         "CUBE_TEST_LSOF": "$(rootpath @host_lsof//:lsof)",
     },
+    # Environment-dependent tests serialize within one process. Separate
+    # groups so the real GC/lease fixture does not hold up unrelated cases;
+    # the sharding wrapper assigns every case to exactly one shard.
+    experimental_enable_sharding = True,
+    shard_count = 4,
     deps = [
         "//lib/rust/workspace_procs",
         "//lib/rust/workspace_procs:workspace_procs_testing",
