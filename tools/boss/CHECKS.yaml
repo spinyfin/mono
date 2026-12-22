@@ -188,12 +188,15 @@ checks:
           message: "Do not hand-write a zoned timestamp format. Use boss_engine_utils::iso8601::format_epoch_iso8601 (or try_format_epoch_iso8601) and let the app localize display text."
           severity: error
         # `... epoch {x}` inside a string literal. A marker's audit stamp
-        # (`{MARKER} epoch {now}:`, `[engine-x] epoch {now}:`) is allowed
+        # (`{MARKER} epoch {now}:`, `[engine-x] epoch {now}:`, and the unspaced
+        # `{MARKER}epoch {now}:` / `[engine-x]epoch {now}:` forms) is allowed
         # because the app localizes it. Stay within one quoted literal (allowing
-        # `\` escapes and `\` line continuations, never unescaped newlines) and
-        # require a format placeholder `{...}` so a closing `"` followed by Rust
-        # code like `if gen != epoch {` never matches.
+        # `\` escapes, `\` line continuations, and physical newlines inside the
+        # literal) and require a format placeholder `{...}` before the closing
+        # `"`. The first character after `"` must not be a typical post-closer
+        # token (`;),.?]`) so a closing `"` followed by Rust code like
+        # `if gen != epoch {` or `match epoch {}` never starts a match.
         - name: raw-epoch-in-prose
-          pattern: '"(( |\\\r?\n|\\[tnr])*|(\\.|\\\r?\n|[^"\\\r\n])*([^"\\\r\nA-Za-z0-9_ ]|(\\[^tnr\r\n]|[^"\\\r\n}\] ])( |\\\r?\n|\\[tnr])+))epoch \{([A-Za-z_][A-Za-z0-9_]*|\d+)?(:[^}"\r\n]*)?\}(\\.|\\\r?\n|[^"\\\r\n])*"'
+          pattern: '"(( |\\\r?\n|\\[tnr]|\r?\n)*|(\\.|[^"\\);,.?\]])(\\.|\\\r?\n|[^"\\])*([^"\\A-Za-z0-9_ }\]]|(\\[^tnr\r\n]|[^"\\}\] ])( |\\\r?\n|\\[tnr]|\r?\n)+)|([^"\\A-Za-z0-9_ }\];,.?]|(\\[^tnr\r\n]|[^"\\}\];,.? ])( |\\\r?\n|\\[tnr]|\r?\n)+))epoch \{([A-Za-z_][A-Za-z0-9_]*|\d+)?(:[^}"\\\r\n]*)?\}(\\.|\\\r?\n|[^"\\])*"'
           message: "Do not show epoch seconds in prose. Emit an RFC 3339 instant (boss_engine_utils::iso8601::format_epoch_iso8601) and let the app localize it."
           severity: error

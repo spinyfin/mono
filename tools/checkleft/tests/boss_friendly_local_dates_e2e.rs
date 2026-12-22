@@ -218,7 +218,8 @@ let s = ISO8601DateFormatter().string(from: Date())
         ),
         // Closing `"` of a string literal followed across lines (or on the same line)
         // by Rust control flow using a generation counter named `epoch` (`!= epoch {`, `match epoch {}`),
-        // plus sanctioned audit markers and identifier suffixes.
+        // plus sanctioned audit markers (spaced and unspaced `{MARKER}` / `[engine-x]` stamps)
+        // and identifier suffixes.
         (
             "tools/boss/engine/app/src/app/readoption.rs",
             r#"pub fn check_generation(cur: u64, epoch: u64, marker: &str, now: i64, started_epoch: i64) {
@@ -236,6 +237,8 @@ let s = ISO8601DateFormatter().string(from: Date())
          detail=ok"
     );
     let _audit_lit = format!("[engine-reconcile] epoch {now}: parked");
+    let _unspaced_brace = format!("{marker}epoch {now}: parked");
+    let _unspaced_bracket = format!("[engine-x]epoch {now}: parked");
     let _ident_suffix = format!("started_epoch {started_epoch}");
     let _rfc3339 = boss_engine_utils::iso8601::format_epoch_iso8601(now);
 }
@@ -373,6 +376,16 @@ async fn friendly_local_dates_engine_rejects_real_violations() {
         (
             "epoch with positional placeholder",
             r#"fn bad(now: i64) -> String { format!("stalled at epoch {}", now) }"#,
+            "raw-epoch-in-prose",
+        ),
+        (
+            "epoch after physical newline inside a string literal",
+            "fn bad(now: i64) -> String {\n    format!(\n        \"worker stalled at\nepoch {now} please retry\"\n    )\n}\n",
+            "raw-epoch-in-prose",
+        ),
+        (
+            "epoch before physical newline inside a string literal",
+            "fn bad(now: i64) -> String {\n    format!(\n        \"worker stalled at epoch {now}\nplease retry\"\n    )\n}\n",
             "raw-epoch-in-prose",
         ),
     ];
