@@ -35,6 +35,7 @@ pub(super) async fn send(app: &mut App, text: &str, attachments: Vec<Coordinator
         .request(FrontendRequest::CoordinatorChat {
             operation: CoordinatorChatOperation::Send {
                 active_thread_id: None,
+                queue_only: false,
                 text: text.into(),
                 client_message_id: format!("scenario-{after}"),
                 attachments,
