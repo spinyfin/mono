@@ -4,13 +4,178 @@
 //! revisions and policy stops. Human-driven rows are never touched.
 use super::*;
 use crate::gatekeeper::{GatekeeperIngressOutcome, GatekeeperTxSinks, task_description_sha256};
+use crate::gatekeeper_guard::{ACTOR, refuse};
 use crate::prerequisite_question::RestartOptions;
 use boss_protocol::{
     ChoiceDisposition, DECLARED_INCOMPLETE_DETAIL_PREFIX, DECLARED_INCOMPLETE_QUESTION_ID_PREFIX,
-    GatekeeperDisposition, OperatorAnswerType, OperatorQuestion, OperatorQuestionView,
+    GatekeeperDisposition, GatekeeperRefusal as Refusal, OperatorAnswerType, OperatorQuestion, OperatorQuestionView,
 };
 
 pub const DECLARED_INCOMPLETE_DECISIONS_FLAG: &str = "declared_incomplete_decisions";
+
+/// Metadata key mirroring the `forwarded_card_decision` feature flag.
+pub const FORWARDED_CARD_DECISION_FLAG: &str = "forwarded_card_decision";
+
+/// Engine-authored headline for a bare declared-incomplete stop card.
+pub const GENERIC_STOP_HEADLINE: &str = "The worker could not finish. What should happen next?";
+
+const GENERIC_STOP_RECOMMENDATION: &str = "Review the worker's explanation before choosing";
+const GENERIC_STOP_FORWARD_REFUSAL: &str = "Do not forward the generic worker-stop card. Rewrite --question and --explanation to the real decision, your recommendation, and what each existing button will do. If a more specific question is already open, resolve with --outcome answer (no --answer).";
+const EXISTING_QUESTION_FORWARD_REFUSAL: &str = "This item already has a more specific open question. Do not forward a second generic stop card beside it. Resolve with --outcome answer (no --answer) to leave that question.";
+
+/// Missing metadata keeps the requirement on (default-on kill switch).
+pub(crate) fn forward_requires_decision(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [FORWARDED_CARD_DECISION_FLAG],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
+
+/// True when a forwarded headline is still the generic "what next" stop card.
+pub(crate) fn is_generic_stop_headline(text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    text == GENERIC_STOP_HEADLINE.to_lowercase()
+        || text.ends_with("what next?")
+        || text.ends_with("what should happen next?")
+        || (text.contains("could not finish") && text.contains("what should happen next"))
+}
+
+/// Reason to refuse a forwarded stop card that does not state a real decision.
+pub(crate) fn generic_stop_rewrite_reason(text: &str, explanation: &str) -> Option<&'static str> {
+    if is_generic_stop_headline(text) || explanation.contains(GENERIC_STOP_RECOMMENDATION) {
+        Some(GENERIC_STOP_FORWARD_REFUSAL)
+    } else {
+        None
+    }
+}
+
+/// Another already-open owner question on the same item, excluding `pending_id`.
+pub(crate) fn other_visible_question_id(
+    conn: &Connection,
+    work_item_id: &str,
+    pending_id: &str,
+) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM operator_questions
+             WHERE work_item_id = ?1 AND id != ?2 AND status = 'open'
+               AND COALESCE(question_kind, 'worker') NOT IN ('candidate_review', 'origin_gap')
+             ORDER BY created_at ASC, id ASC LIMIT 1",
+            params![work_item_id, pending_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+pub(crate) fn existing_question_forward_refusal() -> &'static str {
+    EXISTING_QUESTION_FORWARD_REFUSAL
+}
+
+fn validate_forward_rewrite(
+    text: &str,
+    explanation: &str,
+    answer_type: &OperatorAnswerType,
+) -> std::result::Result<(), String> {
+    if text.trim().is_empty() || text.chars().count() > 500 || text.contains(['\n', '\r']) {
+        return Err("The question must be one nonempty line of at most 500 characters.".into());
+    }
+    let submitted = OperatorQuestion {
+        text: text.to_owned(),
+        explanation: explanation.to_owned(),
+        answer_type: answer_type.clone(),
+    };
+    if let Some((_, message)) = boss_protocol::question_internal_id_error(&submitted) {
+        return Err(message);
+    }
+    let visible = format!("{text}\n{}", boss_protocol::explanation_user_facing_text(explanation));
+    if let Some(phrase) = boss_protocol::owner_handoff_wording(&visible) {
+        return Err(format!("The card asks the human to do coordinator work: {phrase}"));
+    }
+    Ok(())
+}
+
+/// Rewrite a forwarded stop card, or restore the stored decision when the
+/// kill switch is off. Per-item scope cards stay as built.
+pub(crate) fn apply_forward_text(
+    conn: &Connection,
+    work_item_id: &str,
+    question: &OperatorQuestionView,
+    submitted_text: String,
+    submitted_explanation: String,
+    assessment: &str,
+) -> Result<(String, String, bool)> {
+    let declared_incomplete = is_decision(question);
+    let require_decision = declared_incomplete && forward_requires_decision(conn)?;
+    let immutable = crate::finding_confirmation::is_per_item_scope_decision(&question.answer_type)
+        || (declared_incomplete && !require_decision);
+    if immutable || declared_incomplete {
+        validate_forward_rewrite(&submitted_text, &submitted_explanation, &question.answer_type)
+            .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
+    }
+    if immutable {
+        let mut explanation = question.explanation.clone();
+        if declared_incomplete {
+            explanation = with_assessment(&explanation, assessment);
+        }
+        return Ok((question.text.clone(), explanation, true));
+    }
+    if declared_incomplete {
+        if let Some(reason) = generic_stop_rewrite_reason(&submitted_text, &submitted_explanation) {
+            return Err(refuse(Refusal::InvalidResolution, reason));
+        }
+        if other_visible_question_id(conn, work_item_id, &question.id)?.is_some() {
+            return Err(refuse(Refusal::InvalidResolution, existing_question_forward_refusal()));
+        }
+    }
+    Ok((submitted_text, submitted_explanation, false))
+}
+
+/// True when `--outcome answer` without `--answer` should drop the generic
+/// pending stop card and leave the item's already-open question.
+pub(crate) fn points_to_existing_question(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<bool> {
+    let Some(id) = event.operator_question_id.as_deref() else {
+        return Ok(false);
+    };
+    if !id.starts_with(DECLARED_INCOMPLETE_QUESTION_ID_PREFIX) || !forward_requires_decision(conn)? {
+        return Ok(false);
+    }
+    Ok(other_visible_question_id(conn, &event.work_item_id, id)?.is_some())
+}
+
+pub(crate) fn restore_awaiting_answer(tx: &rusqlite::Transaction<'_>, work_item_id: &str, now: &str) -> Result<()> {
+    crate::task_status_audit::execute(
+        tx,
+        "declared_incomplete_existing_question",
+        ACTOR,
+        "UPDATE tasks SET blocked_reason = 'awaiting_operator_answer', blocked_detail = NULL,
+         last_status_actor = ?2, updated_at = ?3
+         WHERE id = ?1 AND blocked_reason = 'awaiting_gatekeeper'",
+        params![work_item_id, ACTOR, now],
+    )?;
+    Ok(())
+}
+
+impl WorkDb {
+    /// Whether forwarding a stopped worker requires a decision rewrite.
+    pub fn forwarded_card_decision_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        forward_requires_decision(&conn)
+    }
+
+    /// Mirror `forwarded_card_decision` into the transactional read model.
+    pub fn set_forwarded_card_decision(&self, enabled: bool) -> Result<()> {
+        self.connect()?.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![FORWARDED_CARD_DECISION_FLAG, enabled.to_string()],
+        )?;
+        Ok(())
+    }
+}
 
 /// Replace only the recommendation; retain the worker evidence verbatim.
 pub(crate) fn with_assessment(explanation: &str, assessment: &str) -> String {

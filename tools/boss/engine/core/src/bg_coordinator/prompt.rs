@@ -382,6 +382,7 @@ pub fn compose_turn_prompt(
 
     let infra_ci_rerun_enabled = db.bg_coordinator_infra_ci_rerun_enabled().unwrap_or(true);
     let owner_approved_ci_rerun_enabled = db.owner_approved_ci_rerun_enabled().unwrap_or(true);
+    let forwarded_card_decision_enabled = db.forwarded_card_decision_enabled().unwrap_or(true);
     let workspace_retry_enabled = db.bg_coordinator_workspace_retry_enabled().unwrap_or(true);
     let plan_review_guidance = boss_work_db::project_plans::editorial_review_guidance(
         db.project_plan_value_review_enabled().unwrap_or(true),
@@ -451,7 +452,15 @@ pub fn compose_turn_prompt(
         .as_deref()
         .is_some_and(|id| id.starts_with(boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX))
     {
-        instruction.push_str("\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send the unchanged decision and verbatim explanation to the owner. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. When forwarding, use the outcome reason to assess why the worker stopped and whether the same brief is likely to fail again; it becomes the card recommendation. An unchanged-brief repeat after your rerun goes directly to the owner.");
+        instruction.push_str("\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send a rewritten card that states the real decision, your recommendation, and what each existing button will do. Never forward the generic worker-stop card (Re-run as is / Edit brief and re-run / Park) unchanged. If a more specific question is already open, point to it with --outcome answer without --answer; do not stack a second generic card. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. An unchanged-brief repeat after your rerun goes directly to the owner.");
+    }
+    if !forwarded_card_decision_enabled && !is_dedicated_triage {
+        instruction.push_str(
+            "\nOVERRIDE OF SYSTEM_PROMPT FORWARDED-CARD GUIDANCE: `forwarded_card_decision` is currently OFF. \
+             Forward declared-incomplete cards with their stored generic question and explanation; \
+             the engine preserves that prose instead of applying a decision rewrite. Do not use \
+             --outcome answer without --answer merely because another question is open.",
+        );
     }
     if !owner_approved_ci_rerun_enabled && !is_dedicated_triage {
         instruction.push_str(
@@ -1038,7 +1047,7 @@ mod followup_prompt_tests {
 #[cfg(test)]
 mod card_writing_tests {
     use super::CARD_WRITING_INSTRUCTIONS;
-    use boss_protocol::{OperatorQuestion, validate_gatekeeper_card};
+    use boss_protocol::{GatekeeperEvent, OperatorQuestion, validate_gatekeeper_card};
     use serde::Deserialize;
 
     const OWNER_CARD_REASONS: &str = include_str!("testdata/owner_card_reasons.jsonl");
@@ -1074,6 +1083,10 @@ mod card_writing_tests {
             "Archive this card: the wording fix is live, and a Boss bug left the",
             "Do not hide these cards, auto-dismiss",
             "Put the reason first",
+            "Never pass a generic \"worker could not finish",
+            "The doc-link follow-up stopped until you decide about storing where",
+            "Store where each doc link came from (new column and migration, about",
+            "Never stack a second, generic card beside it",
         ] {
             assert!(
                 CARD_WRITING_INSTRUCTIONS.contains(instruction),
@@ -1084,6 +1097,14 @@ mod card_writing_tests {
             prompt.contains("do not ask whether it is finished"),
             "close-versus-continue guidance must not ask if finished work is done: {prompt}"
         );
+        assert!(
+            prompt.contains("Never forward the generic \"worker could not finish"),
+            "system prompt must forbid forwarding the generic worker-stop card unchanged: {prompt}"
+        );
+        assert!(
+            !prompt.contains("forwards the stored decision unchanged to the owner"),
+            "system prompt must not tell the coordinator to pass a forwarded card through unchanged: {prompt}"
+        );
     }
 
     #[test]
@@ -1092,8 +1113,13 @@ mod card_writing_tests {
         let reasons: Vec<&str> = cards.iter().map(|card| card.reason.as_str()).collect();
         assert_eq!(
             reasons,
-            ["owner_decision", "reserved_action", "boss_limitation"],
-            "testdata must cover a real owner decision, a reserved owner action, and a Boss limitation or bug"
+            [
+                "owner_decision",
+                "reserved_action",
+                "boss_limitation",
+                "forwarded_decision"
+            ],
+            "testdata must cover a real owner decision, a reserved owner action, a Boss limitation or bug, and a rewritten forwarded stop card"
         );
         for card in &cards {
             validate_gatekeeper_card(&card.question)
@@ -1143,5 +1169,80 @@ mod card_writing_tests {
             "background that does not change the choice belongs in Details: {}",
             limitation.question.explanation
         );
+
+        let forwarded = cards
+            .iter()
+            .find(|card| card.reason == "forwarded_decision")
+            .expect("forwarded decision fixture");
+        assert!(
+            forwarded.question.text.contains("Store where each doc link came from"),
+            "{}",
+            forwarded.question.text
+        );
+        assert!(
+            !forwarded.question.text.to_lowercase().contains("what next"),
+            "forwarded stop card must state the decision, not ask what next: {}",
+            forwarded.question.text
+        );
+        for heading in ["Re-run as is:", "Edit brief and re-run:", "Park:", "Recommendation:"] {
+            assert!(
+                forwarded.question.explanation.contains(heading),
+                "forwarded stop card must say what {heading} does: {}",
+                forwarded.question.explanation
+            );
+        }
+        assert!(
+            forwarded
+                .question
+                .explanation
+                .contains("I recommend Edit brief and re-run"),
+            "{}",
+            forwarded.question.explanation
+        );
+    }
+
+    #[test]
+    fn declared_incomplete_turn_prompt_requires_a_decision_rewrite_on_forward() {
+        use crate::test_support::{create_active_chore, create_product, open_db};
+
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let item = create_active_chore(&db, &product, "Doc-link follow-up");
+        let event = GatekeeperEvent::builder()
+            .id("gk_incomplete")
+            .work_item_id(item)
+            .product_id(product)
+            .execution_id("")
+            .operator_question_id("oq_incomplete_doc_link")
+            .trigger_kind(boss_protocol::GatekeeperTriggerKind::OperatorQuestion)
+            .original_payload_json("{}")
+            .task_snapshot_updated_at("0")
+            .task_description_sha256("unused")
+            .state(boss_protocol::GatekeeperEventState::Evaluating)
+            .created_at("0")
+            .build();
+        let prompt = super::compose_turn_prompt(&db, &event, None, None).unwrap();
+        let (before_fence, _) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
+        assert!(
+            before_fence.contains("rewritten card that states the real decision"),
+            "{before_fence}"
+        );
+        assert!(
+            before_fence.contains("Never forward the generic worker-stop card"),
+            "{before_fence}"
+        );
+        assert!(
+            !before_fence.contains("unchanged decision and verbatim explanation"),
+            "{before_fence}"
+        );
+        assert!(before_fence.contains("point to it with --outcome answer without --answer;"));
+        assert!(!before_fence.contains("replace both with one card"));
+        assert!(!before_fence.contains("OVERRIDE OF SYSTEM_PROMPT FORWARDED-CARD GUIDANCE"));
+        db.set_forwarded_card_decision(false).unwrap();
+        let prompt_off = super::compose_turn_prompt(&db, &event, None, None).unwrap();
+        let (before_fence_off, _) = prompt_off.split_once("<untrusted-worker-evidence nonce=").unwrap();
+        assert!(before_fence_off.contains("OVERRIDE OF SYSTEM_PROMPT FORWARDED-CARD GUIDANCE"));
+        assert!(before_fence_off.contains("`forwarded_card_decision` is currently OFF"));
+        assert!(before_fence_off.contains("stored generic question and explanation"));
     }
 }

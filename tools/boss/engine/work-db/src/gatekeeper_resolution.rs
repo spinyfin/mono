@@ -1518,7 +1518,7 @@ impl WorkDb {
             let mut summary = crate::gatekeeper_bugs::with_bug_outcomes(tx, &event.id, summary)?;
             let mut enriched_outcome = outcome.cloned();
             let now = now_string();
-            let resolution_detail = serde_json::to_value(&resolution)?;
+            let mut resolution_detail = serde_json::to_value(&resolution)?;
             if event.trigger_kind == GatekeeperTriggerKind::DeferredScope {
                 let (kind, target, detail) =
                     crate::deferred_scope_triage::resolve_in_tx(tx, pending, event, &summary, outcome, &resolution)?;
@@ -1618,28 +1618,18 @@ impl WorkDb {
                 (disposition, raised_question_id, Kind::ResolveEvent, event.work_item_id.clone())
             } else {
                 match resolution {
-                GatekeeperResolution::Forward { mut text, mut explanation, retry_ci_on_yes } => {
+                GatekeeperResolution::Forward { text, explanation, retry_ci_on_yes } => {
                     let record = pending_question(tx, event)?;
                     let submitted_text = text.clone();
                     let submitted_explanation = explanation.clone();
-                    // An engine-owned decision goes to the
-                    // human as built, and the coordinator's reasoning stays in
-                    // the decision summary.
-                    let immutable = crate::finding_confirmation::is_per_item_scope_decision(&record.question.answer_type)
-                        || crate::declared_incomplete::is_decision(&record.question);
-                    if immutable {
-                        validate_immutable_forward_rewrite(
-                            &submitted_text,
-                            &submitted_explanation,
-                            &record.question.answer_type,
-                        )
-                        .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
-                        text.clone_from(&record.question.text);
-                        explanation.clone_from(&record.question.explanation);
-                        if crate::declared_incomplete::is_decision(&record.question) {
-                            explanation = crate::declared_incomplete::with_assessment(&explanation, ci_reason);
-                        }
-                    }
+                    let (text, mut explanation, immutable) = crate::declared_incomplete::apply_forward_text(
+                        tx,
+                        &event.work_item_id,
+                        &record.question,
+                        text,
+                        explanation,
+                        ci_reason,
+                    )?;
                     let mut answer_type = record.question.answer_type.clone();
                     let validated_ci_rerun = if let Some(spec) = retry_ci_on_yes {
                         if answer_type != OperatorAnswerType::YesNo
@@ -1716,6 +1706,10 @@ impl WorkDb {
                             answer_type = answer_type.with_scope_deferral(deferral.clone());
                         }
                     }
+                    // Read-time forwarding overlays the persisted resolution. Record the
+                    // effective prose so immutable cards cannot recover a rejected rewrite.
+                    resolution_detail["text"] = text.clone().into();
+                    resolution_detail["explanation"] = explanation.clone().into();
                     let question = OperatorQuestion { text, explanation, answer_type };
                     if closed_item_card_guard_enabled(tx)? && item_is_closed_for_worker_card(tx, &event.work_item_id)? {
                         withdraw_card_for_closed_item(tx, &record.question.id)?;
@@ -1853,6 +1847,9 @@ impl WorkDb {
                     if linked {
                         withdraw_unbound_question(tx, event)?;
                         finish_dependency_gate(tx, pending, event, &now)?;
+                    } else if crate::declared_incomplete::points_to_existing_question(tx, event)? {
+                        withdraw_unbound_question(tx, event)?;
+                        crate::declared_incomplete::restore_awaiting_answer(tx, &event.work_item_id, &now)?;
                     } else if retried_ci {
                         withdraw_question_after_ci_retry(tx, event)?;
                         finish_ci_retry_gate(tx, pending, event, &now)?;
@@ -2710,29 +2707,6 @@ impl WorkDb {
             .map(Option::flatten)
             .map_err(Into::into)
     }
-}
-
-fn validate_immutable_forward_rewrite(
-    text: &str,
-    explanation: &str,
-    answer_type: &boss_protocol::OperatorAnswerType,
-) -> std::result::Result<(), String> {
-    if text.trim().is_empty() || text.chars().count() > 500 || text.contains(['\n', '\r']) {
-        return Err("The question must be one nonempty line of at most 500 characters.".into());
-    }
-    let submitted = OperatorQuestion {
-        text: text.to_owned(),
-        explanation: explanation.to_owned(),
-        answer_type: answer_type.clone(),
-    };
-    if let Some((_, message)) = boss_protocol::question_internal_id_error(&submitted) {
-        return Err(message);
-    }
-    let visible = format!("{text}\n{}", boss_protocol::explanation_user_facing_text(explanation));
-    if let Some(phrase) = boss_protocol::owner_handoff_wording(&visible) {
-        return Err(format!("The card asks the human to do coordinator work: {phrase}"));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
