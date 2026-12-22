@@ -304,6 +304,6 @@ impl boss_engine_app_test_support::worker_fixture::ProbeFixture for TestServer {
         self.probe_lifecycle_state(probe_id)
     }
     fn probe_record_debug(&self, probe_id: &str) -> String {
-        format!("{:?}", self.probe_record(probe_id))
+        format!("{:?}", self.worker_probe_record(probe_id))
     }
 }

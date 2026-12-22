@@ -244,7 +244,7 @@ async fn displaced_buffered_nudges_are_not_charged_as_delivery_failures() {
 
         let urgent = server_state.queue_probe_resolving_worker_signal(run_id.clone(), "redirect".into(), false, true);
         server_state
-            .try_reserve_specific_probe_for_delivery(&run_id, &urgent, None, 0)
+            .worker_try_reserve_specific_probe_for_delivery(&run_id, &urgent, None, 0)
             .expect("an interrupting probe displaces a buffered nudge");
         assert_eq!(
             server_state.settle_interrupted_probe_reply(&run_id, &urgent),
@@ -563,7 +563,7 @@ async fn task_update_edits_and_interrupting_probes_reproduce_incident_without_fa
 
         // (2) The displaced nudge must record `displaced_by_probe`, and the
         // execution must stay live with all 10 uncommitted files intact.
-        let displaced_record = server_state.probe_record(&active_nudge_probe_id).unwrap();
+        let displaced_record = server_state.worker_probe_record(&active_nudge_probe_id).unwrap();
         assert_eq!(displaced_record.state, ProbeDeliveryState::Orphaned);
         assert_eq!(
             displaced_record.displaced_by_probe.as_deref(),
@@ -853,7 +853,9 @@ async fn out_of_order_boundary_is_pre_probe_only_for_an_interrupting_claim() {
     // A probe delivered at a boundary, awaiting its reply: not interrupting.
     let boundary_run = "run-out-of-order-boundary".to_owned();
     let boundary_probe = state.queue_probe(boundary_run.clone(), "status?".into(), false);
-    state.try_reserve_probe_for_delivery(&boundary_run, None, 0).unwrap();
+    state
+        .worker_try_reserve_probe_for_delivery(&boundary_run, None, 0)
+        .unwrap();
     state.set_probe_lifecycle(&boundary_probe, ProbeDeliveryState::Consumed);
     assert!(!state.consume_pre_probe_interrupt_boundary(&boundary_run, state.next_fanout_seq(), true, Some(3)));
 
@@ -862,7 +864,7 @@ async fn out_of_order_boundary_is_pre_probe_only_for_an_interrupting_claim() {
     let run = "run-out-of-order-interrupting".to_owned();
     let probe = state.queue_probe(run.clone(), "re-read the task".into(), false);
     state
-        .try_reserve_specific_probe_for_delivery(&run, &probe, None, 0)
+        .worker_try_reserve_specific_probe_for_delivery(&run, &probe, None, 0)
         .unwrap();
     state.mark_in_flight_probe_interrupting(&run, &probe);
     state.begin_post_interrupt_probe_write(&run, &probe);

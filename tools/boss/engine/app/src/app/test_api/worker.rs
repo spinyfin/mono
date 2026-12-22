@@ -62,10 +62,6 @@ impl TestServer {
         self.inner.refresh_hung_workers(previous)
     }
 
-    pub fn live_worker_states_snapshot(&self) -> Vec<boss_protocol::LiveWorkerState> {
-        self.inner.live_worker_states_snapshot()
-    }
-
     pub fn worker_hung_since(
         &self,
         state: &boss_protocol::LiveWorkerState,
@@ -199,12 +195,6 @@ impl TestServer {
 
 
 
-
-
-
-    pub fn classify_peer(&self, peer_pid: Option<libc::pid_t>) -> PeerClass {
-        self.inner.classify_peer(peer_pid)
-    }
 
     pub fn worker_tier_denial(&self, peer_class: &PeerClass, request: &FrontendRequest) -> Option<WorkerTierDenial> {
         self.inner.worker_tier_denial(peer_class, request)

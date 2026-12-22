@@ -115,7 +115,7 @@ async fn probe_injects_mid_turn_for_a_working_claude_worker() {
     );
     // Popped from the queue (delivered), not left behind for Stop.
     assert!(
-        server_state.pop_pending_probe(&run_id).is_none(),
+        server_state.worker_pop_pending_probe(&run_id).is_none(),
         "a delivered probe must not remain queued",
     );
     // No UserPromptSubmit arrives while the agent is still mid-turn, and
@@ -143,7 +143,7 @@ async fn probe_injects_mid_turn_for_a_working_codex_worker() {
     let text = runner.last_paste();
     assert_eq!(text, "[nudge] re-read the spec");
     assert!(
-        server_state.pop_pending_probe(&run_id).is_none(),
+        server_state.worker_pop_pending_probe(&run_id).is_none(),
         "a delivered probe must not remain queued",
     );
     // `Buffered`, and it can never be anything better on this driver: Codex's
@@ -182,7 +182,7 @@ async fn probe_still_refused_mid_turn_for_a_driver_that_rejects_stdin() {
         "a mid-turn write to a driver that does not consume stdin must never reach the pane",
     );
     let still = server_state
-        .pop_pending_probe(&run_id)
+        .worker_pop_pending_probe(&run_id)
         .expect("refused probe must remain queued for the Stop boundary");
     assert_eq!(still.probe_id, probe_id);
     assert_eq!(
@@ -282,7 +282,7 @@ async fn probe_run_steers_a_mid_turn_worker_without_any_boundary() {
         Some("[nudge] stop — you are building the wrong target"),
     );
     assert!(
-        server_state.pop_pending_probe(&run_id).is_none(),
+        server_state.worker_pop_pending_probe(&run_id).is_none(),
         "a probe written during the call must not also be left queued for a boundary",
     );
     assert_eq!(
@@ -443,7 +443,7 @@ async fn probe_run_accepts_urgent_for_a_driver_that_rejects_mid_turn_input() {
         other => panic!("expected ProbeQueued, got {other:?}"),
     }
     assert!(
-        server_state.pop_pending_probe(&run_id).is_some(),
+        server_state.worker_pop_pending_probe(&run_id).is_some(),
         "an accepted probe must be queued for the boundary it was promised",
     );
 }
@@ -757,7 +757,7 @@ async fn a_probe_outliving_its_run_is_abandoned_not_left_queued() {
         "an abandoned probe was never delivered and must not claim to be",
     );
     let record = server_state
-        .probe_record(&probe_id)
+        .worker_probe_record(&probe_id)
         .expect("probe record must still be queryable");
     assert!(
         record.detail.is_some_and(|d| d.contains("pane released")),
@@ -812,7 +812,7 @@ async fn clearing_a_stale_queued_probe_records_that_it_was_dropped_and_why() {
     queuer.clear_pending_probes(&run_id, "worker reported [blocked]");
 
     let record = server_state
-        .probe_record(&probe_id)
+        .worker_probe_record(&probe_id)
         .expect("a discarded probe must remain queryable — that is the whole point");
     assert_eq!(
         record.state,
@@ -1187,7 +1187,7 @@ async fn stop_drain_reports_already_in_flight_when_another_path_holds_the_slot()
 
     // Another dispatch path already claimed the run's only delivery slot.
     let claimed = server_state
-        .try_reserve_probe_for_delivery(&run_id, None, 0)
+        .worker_try_reserve_probe_for_delivery(&run_id, None, 0)
         .expect("claiming the first probe must succeed");
     assert_eq!(claimed.probe_id, first);
 
@@ -1234,7 +1234,7 @@ async fn stop_drain_requeues_after_a_failed_pane_write() {
         "the failed claim must free the run's delivery slot",
     );
     let requeued = server_state
-        .pop_pending_probe(&run_id)
+        .worker_pop_pending_probe(&run_id)
         .expect("probe must be back on the queue");
     assert_eq!(
         requeued.probe_id, probe_id,
@@ -1246,7 +1246,7 @@ async fn stop_drain_requeues_after_a_failed_pane_write() {
 /// tries to requeue (the run was released — e.g. the pane was torn down
 /// between the claim and the failed write), the probe must not go back onto
 /// a queue nothing will ever drain again. It is settled `Abandoned` instead.
-/// Regression test for the hole where `requeue_probe_front` pushed
+/// Regression test for the hole where `worker_requeue_probe_front` pushed
 /// unconditionally, leaving a probe reading `queued` forever against a dead
 /// run.
 #[tokio::test]
@@ -1256,7 +1256,7 @@ async fn release_probe_reservation_abandons_instead_of_requeuing_against_a_relea
     server_state.worker_registry.register_run_slot(run_id, 7);
     let probe_id = server_state.queue_probe(run_id.to_owned(), "hello".into(), false);
     let claimed = server_state
-        .try_reserve_probe_for_delivery(run_id, None, 0)
+        .worker_try_reserve_probe_for_delivery(run_id, None, 0)
         .expect("claiming the probe must succeed");
     assert_eq!(claimed.probe_id, probe_id);
 
@@ -1381,7 +1381,7 @@ async fn a_delivered_but_unanswered_probe_is_orphaned_when_its_run_ends() {
     let run_id = register_working_worker_with_driver(&server_state, 4, None);
     let probe_id = server_state.queue_probe(run_id.clone(), "status?".into(), false);
     let claimed = server_state
-        .try_reserve_probe_for_delivery(&run_id, None, 0)
+        .worker_try_reserve_probe_for_delivery(&run_id, None, 0)
         .expect("the queued probe must be claimable");
     assert_eq!(claimed.probe_id, probe_id);
     server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Consumed);
@@ -1390,7 +1390,7 @@ async fn a_delivered_but_unanswered_probe_is_orphaned_when_its_run_ends() {
     server_state.release_worker_pane(&run_id).await;
 
     let record = server_state
-        .probe_record(&probe_id)
+        .worker_probe_record(&probe_id)
         .expect("the probe record must survive its run");
     assert_eq!(record.state, ProbeDeliveryState::Orphaned);
     assert!(
@@ -1419,7 +1419,7 @@ async fn teardown_leaves_an_already_replied_probe_alone() {
     let run_id = register_working_worker_with_driver(&server_state, 5, None);
     let probe_id = server_state.queue_probe(run_id.clone(), "status?".into(), false);
     let claimed = server_state
-        .try_reserve_probe_for_delivery(&run_id, None, 0)
+        .worker_try_reserve_probe_for_delivery(&run_id, None, 0)
         .expect("the queued probe must be claimable");
     assert_eq!(claimed.probe_id, probe_id);
     server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Replied);

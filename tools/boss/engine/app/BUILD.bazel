@@ -170,6 +170,7 @@ rust_test(
 )
 
 _PROPOSAL_COMMON_DEPS = [
+    ":app_test_support",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/core:runtime_test_support",
     "//tools/boss/engine/driver",

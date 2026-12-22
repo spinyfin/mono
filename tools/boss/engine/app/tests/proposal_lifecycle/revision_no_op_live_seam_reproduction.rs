@@ -40,7 +40,7 @@ use async_trait::async_trait;
 use boss_protocol::{CreateExecutionInput, CreateRevisionInput, ExecutionKind, ExecutionStatus};
 
 use super::*;
-use boss_engine_app_test_support::server::worker_events::dispatch_worker_event_fanout;
+use boss_engine_app::app::test_api::worker_events::dispatch_worker_event_fanout;
 use boss_engine_completion::{BranchVerifier, REVISION_NO_OP_ATTENTION_KIND};
 use boss_engine_runtime::test_support::declare_no_changes_needed;
 use boss_work_db::WorkDbTestCreators;

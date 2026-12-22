@@ -29,7 +29,6 @@ impl TestServer {
         self.inner.pane_text_shows_turn_ended(run_id).await
     }
 
-
     pub fn set_probe_lifecycle_detail(&self, probe_id: &str, state: ProbeDeliveryState, detail: Option<String>) {
         self.inner.set_probe_lifecycle_detail(probe_id, state, detail)
     }
@@ -38,15 +37,13 @@ impl TestServer {
         self.inner.mark_probe_for_worker_signal_resolution(probe_id, run_id)
     }
 
-    pub fn probe_record(&self, probe_id: &str) -> Option<ProbeRecord> {
+    pub fn worker_probe_record(&self, probe_id: &str) -> Option<ProbeRecord> {
         self.inner.probe_record(probe_id)
     }
-
 
     pub fn has_pending_turn_boundary_probe(&self, run_id: &str) -> bool {
         self.inner.has_pending_turn_boundary_probe(run_id)
     }
-
 
     pub fn mark_in_flight_probe_awaiting_turn_start(&self, run_id: &str, probe_id: &str, text: &str) {
         self.inner
@@ -98,13 +95,35 @@ impl TestServer {
 
 
 
-    pub fn requeue_probe_front(&self, run_id: String, probe: PendingProbe) -> ProbeRequeueOutcome {
+    pub fn worker_requeue_probe_front(&self, run_id: String, probe: PendingProbe) -> ProbeRequeueOutcome {
         self.inner.requeue_probe_front(run_id, probe)
     }
 
+    pub fn worker_pop_pending_probe(&self, run_id: &str) -> Option<PendingProbe> {
+        self.inner.pop_pending_probe(run_id)
+    }
 
 
+    pub fn worker_try_reserve_probe_for_delivery(
+        &self,
+        run_id: &str,
+        transcript_path: Option<String>,
+        offset_bytes: u64,
+    ) -> Option<PendingProbe> {
+        self.inner
+            .try_reserve_probe_for_delivery(run_id, transcript_path, offset_bytes)
+    }
 
+    pub fn worker_try_reserve_specific_probe_for_delivery(
+        &self,
+        run_id: &str,
+        probe_id: &str,
+        transcript_path: Option<String>,
+        offset_bytes: u64,
+    ) -> Option<PendingProbe> {
+        self.inner
+            .try_reserve_specific_probe_for_delivery(run_id, probe_id, transcript_path, offset_bytes)
+    }
 
     pub fn update_in_flight_probe_snapshot(
         &self,
@@ -122,7 +141,6 @@ impl TestServer {
     pub fn has_pending_probe(&self, run_id: &str) -> bool {
         self.inner.has_pending_probe(run_id)
     }
-
 
     pub fn drain_pending_probes(&self, run_id: &str, state: ProbeDeliveryState, detail: &str) -> Vec<String> {
         self.inner.drain_pending_probes(run_id, state, detail)
@@ -143,10 +161,6 @@ impl TestServer {
         eligible: impl FnOnce(ProbeDeliveryState) -> bool,
     ) -> Option<InFlightProbe> {
         self.inner.take_in_flight_probe_if(run_id, probe_id, eligible)
-    }
-
-    pub fn settle_interrupted_probe_reply(&self, run_id: &str, probe_id: &str) -> Vec<String> {
-        self.inner.settle_interrupted_probe_reply(run_id, probe_id)
     }
 
     pub fn take_previous_probe_reply(&self, run_id: &str) -> Option<InFlightProbe> {

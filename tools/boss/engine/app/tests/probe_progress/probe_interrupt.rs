@@ -1233,7 +1233,7 @@ async fn a_turn_boundary_does_not_steal_a_claim_whose_probe_has_not_been_written
     let run_id = register_working_worker_with_driver(&server_state, 11, None);
     let probe_id = server_state.queue_probe(run_id.clone(), "held across the interrupt".into(), false);
     let claimed = server_state
-        .try_reserve_probe_for_delivery(&run_id, Some("/tmp/t.jsonl".to_owned()), 0)
+        .worker_try_reserve_probe_for_delivery(&run_id, Some("/tmp/t.jsonl".to_owned()), 0)
         .expect("claim succeeds");
     assert_eq!(claimed.probe_id, probe_id);
     assert_eq!(
@@ -1272,7 +1272,7 @@ async fn updating_the_in_flight_snapshot_keeps_the_claim() {
     server_state.worker_registry.register_run_slot("run-snap", 1);
     let probe_id = server_state.queue_probe("run-snap".into(), "text".into(), false);
     let claimed = server_state
-        .try_reserve_probe_for_delivery("run-snap", Some("/tmp/before.jsonl".to_owned()), 10)
+        .worker_try_reserve_probe_for_delivery("run-snap", Some("/tmp/before.jsonl".to_owned()), 10)
         .expect("claim succeeds");
     assert_eq!(claimed.probe_id, probe_id);
 
@@ -1462,7 +1462,7 @@ async fn interrupting_a_busy_worker_stays_injected_without_a_prompt_submit_hook(
                 server_state.probe_lifecycle_state(&probe_id),
                 Some(ProbeDeliveryState::Injected),
             );
-            let detail = server_state.probe_record(&probe_id).unwrap().detail.unwrap();
+            let detail = server_state.worker_probe_record(&probe_id).unwrap().detail.unwrap();
             assert!(detail.contains("submitted=true"));
             assert!(detail.contains("resumed=unconfirmed"));
         }
@@ -1503,7 +1503,7 @@ async fn a_write_after_an_interrupt_that_starts_no_turn_is_taken_back() {
     tokio::time::sleep(TURN_START_CONFIRM_TIMEOUT * (RETURN_RETRIES + 1) + Duration::from_secs(5)).await;
 
     assert_eq!(runner.return_presses(), 1 + RETURN_RETRIES as usize);
-    let record = server_state.probe_record(&probe_id).unwrap();
+    let record = server_state.worker_probe_record(&probe_id).unwrap();
     assert_eq!(record.state, ProbeDeliveryState::Unconfirmed);
     assert!(
         record.detail.unwrap().contains("the driver never started a turn"),
@@ -1525,7 +1525,7 @@ async fn interrupting_path_reports_the_other_path_outcome_when_this_probe_is_alr
     let probe_id = server_state.queue_probe(run_id.clone(), "already in flight".into(), false);
     assert!(
         server_state
-            .try_reserve_specific_probe_for_delivery(&run_id, &probe_id, None, 0)
+            .worker_try_reserve_specific_probe_for_delivery(&run_id, &probe_id, None, 0)
             .is_some(),
         "the 'other path' must hold the claim",
     );
@@ -1562,7 +1562,7 @@ async fn interrupting_path_reports_queued_not_failed_when_a_different_probe_hold
     let older = server_state.queue_probe(run_id.clone(), "older in-flight probe".into(), false);
     assert!(
         server_state
-            .try_reserve_specific_probe_for_delivery(&run_id, &older, None, 0)
+            .worker_try_reserve_specific_probe_for_delivery(&run_id, &older, None, 0)
             .is_some()
     );
 
@@ -1642,7 +1642,7 @@ async fn failed_second_interrupt_preserves_first_probe_reply() {
     std::fs::write(&path, "").unwrap();
     let first = server_state.queue_probe(run_id.clone(), "first".into(), false);
     server_state
-        .try_reserve_probe_for_delivery(&run_id, Some(path.to_string_lossy().into_owned()), 0)
+        .worker_try_reserve_probe_for_delivery(&run_id, Some(path.to_string_lossy().into_owned()), 0)
         .unwrap();
     server_state.set_probe_lifecycle(&first, ProbeDeliveryState::Consumed);
 
@@ -1702,12 +1702,12 @@ async fn natural_stop_dispatches_previous_reply_without_releasing_new_claim() {
     std::fs::write(&path, "").unwrap();
     let first = state.queue_probe(run_id.clone(), "first".into(), false);
     state
-        .try_reserve_probe_for_delivery(&run_id, Some(path.to_string_lossy().into_owned()), 0)
+        .worker_try_reserve_probe_for_delivery(&run_id, Some(path.to_string_lossy().into_owned()), 0)
         .unwrap();
     state.set_probe_lifecycle(&first, ProbeDeliveryState::Consumed);
     let second = state.queue_probe(run_id.clone(), "second".into(), false);
     state
-        .try_reserve_specific_probe_for_delivery(&run_id, &second, None, 0)
+        .worker_try_reserve_specific_probe_for_delivery(&run_id, &second, None, 0)
         .unwrap();
     // The interrupt boundary can arrive before the transcript flushes a reply.
     dispatch_probe_reply_on_stop(
@@ -1751,12 +1751,12 @@ async fn restored_earlier_reply_does_not_read_replacement_answer() {
     let path_str = path.to_string_lossy().into_owned();
     let first = state.queue_probe(run_id.clone(), "first".into(), false);
     state
-        .try_reserve_probe_for_delivery(&run_id, Some(path_str.clone()), 0)
+        .worker_try_reserve_probe_for_delivery(&run_id, Some(path_str.clone()), 0)
         .unwrap();
     state.set_probe_lifecycle(&first, ProbeDeliveryState::Consumed);
     let second = state.queue_probe(run_id.clone(), "second".into(), false);
     state
-        .try_reserve_specific_probe_for_delivery(&run_id, &second, Some(path_str.clone()), 0)
+        .worker_try_reserve_specific_probe_for_delivery(&run_id, &second, Some(path_str.clone()), 0)
         .unwrap();
     // Interrupted boundary with no assistant text: A keeps its retained snapshot.
     dispatch_probe_reply_on_stop(&state, &interrupted_stop(&run_id)).await;
@@ -1795,11 +1795,11 @@ async fn teardown_orphans_retained_previous_reply() {
     let (state, _dir) = test_server_state();
     let run_id = register_working_worker_with_driver(&state, 3, None);
     let first = state.queue_probe(run_id.clone(), "first".into(), false);
-    state.try_reserve_probe_for_delivery(&run_id, None, 0).unwrap();
+    state.worker_try_reserve_probe_for_delivery(&run_id, None, 0).unwrap();
     state.set_probe_lifecycle(&first, ProbeDeliveryState::Consumed);
     let second = state.queue_probe(run_id.clone(), "second".into(), false);
     state
-        .try_reserve_specific_probe_for_delivery(&run_id, &second, None, 0)
+        .worker_try_reserve_specific_probe_for_delivery(&run_id, &second, None, 0)
         .unwrap();
     state.set_probe_lifecycle(&second, ProbeDeliveryState::Consumed);
     let mut orphaned = state.orphan_in_flight_probe_for_terminated_run(&run_id, "test teardown");
@@ -1837,7 +1837,7 @@ async fn buffered_busy_send_is_an_error_and_must_not_be_requeued() {
             ..
         } => {
             assert_eq!(delivery_state, boss_protocol::ProbeDeliveryState::Buffered);
-            assert_eq!(state.probe_record(&probe_id).unwrap().submitted, Some(false));
+            assert_eq!(state.worker_probe_record(&probe_id).unwrap().submitted, Some(false));
         }
         other => panic!("expected buffered error, got {other:?}"),
     }
@@ -1848,12 +1848,12 @@ async fn stale_stop_and_cleanup_cannot_remove_or_rewrite_replacement_claim() {
     let (state, _dir) = test_server_state();
     let run = register_working_worker_with_driver(&state, 3, None);
     let first = state.queue_probe(run.clone(), "first".into(), false);
-    state.try_reserve_probe_for_delivery(&run, None, 7).unwrap();
+    state.worker_try_reserve_probe_for_delivery(&run, None, 7).unwrap();
     state.set_probe_lifecycle(&first, ProbeDeliveryState::Consumed);
     let observed = state.in_flight_probe_id(&run).unwrap();
     let second = state.queue_probe(run.clone(), "second".into(), false);
     state
-        .try_reserve_specific_probe_for_delivery(&run, &second, None, 11)
+        .worker_try_reserve_specific_probe_for_delivery(&run, &second, None, 11)
         .unwrap();
     assert!(
         state
@@ -1870,10 +1870,10 @@ async fn stale_stop_and_cleanup_cannot_remove_or_rewrite_replacement_claim() {
     let sibling = state.queue_probe(run.clone(), "sibling".into(), false);
     assert!(
         state
-            .try_reserve_specific_probe_for_delivery(&run, &sibling, None, 0)
+            .worker_try_reserve_specific_probe_for_delivery(&run, &sibling, None, 0)
             .is_none()
     );
-    assert!(state.try_reserve_probe_for_delivery(&run, None, 0).is_none());
+    assert!(state.worker_try_reserve_probe_for_delivery(&run, None, 0).is_none());
     let held = state.take_in_flight_probe_if(&run, &second, |_| true).unwrap();
     assert_eq!(held.offset_bytes, 11);
     assert_eq!(held.transcript_path, None);
@@ -1885,13 +1885,13 @@ async fn buffered_holder_blocks_interrupt_takeover() {
     let (state, _dir) = test_server_state();
     let run = register_working_worker_with_driver(&state, 3, None);
     let first = state.queue_probe(run.clone(), "composer text".into(), false);
-    state.try_reserve_probe_for_delivery(&run, None, 0).unwrap();
+    state.worker_try_reserve_probe_for_delivery(&run, None, 0).unwrap();
     state.set_probe_lifecycle(&first, ProbeDeliveryState::Buffered);
     state.set_probe_submission(&first, false, None);
     let second = state.queue_probe(run.clone(), "second".into(), false);
     assert!(
         state
-            .try_reserve_specific_probe_for_delivery(&run, &second, None, 0)
+            .worker_try_reserve_specific_probe_for_delivery(&run, &second, None, 0)
             .is_none()
     );
     assert_eq!(state.in_flight_probe_id(&run), Some(first));
@@ -1904,7 +1904,7 @@ async fn confirmed_second_interrupt_settles_displaced_reply() {
     let run = register_working_worker_with_driver(&state, 3, None);
     let runner = tmux_hosted(&state, &run, 3);
     let first = state.queue_probe(run.clone(), "first".into(), false);
-    state.try_reserve_probe_for_delivery(&run, None, 0).unwrap();
+    state.worker_try_reserve_probe_for_delivery(&run, None, 0).unwrap();
     state.set_probe_lifecycle(&first, ProbeDeliveryState::Consumed);
     let second = state.queue_probe(run.clone(), "second".into(), false);
     let parker = park_once_interrupted(&state, &runner, 3);
@@ -1914,7 +1914,7 @@ async fn confirmed_second_interrupt_settles_displaced_reply() {
     confirmer.await.unwrap();
     assert_eq!(result.interrupt, ProbeInterruptOutcome::Interrupted);
     assert_eq!(result.state, ProbeDeliveryState::Consumed);
-    let record = state.probe_record(&first).unwrap();
+    let record = state.worker_probe_record(&first).unwrap();
     assert_eq!(record.state, ProbeDeliveryState::Orphaned);
     assert_eq!(record.detail, Some(format!("reply turn interrupted by probe {second}")));
     assert_eq!(state.in_flight_probe_id(&run), Some(second));
@@ -1926,7 +1926,7 @@ async fn confirmed_interrupt_surfaces_buffered_predecessor_as_unconfirmed() {
     let run = register_working_worker_with_driver(&state, 3, None);
     let runner = tmux_hosted(&state, &run, 3);
     let first = state.queue_probe(run.clone(), "composer text".into(), false);
-    state.try_reserve_probe_for_delivery(&run, None, 0).unwrap();
+    state.worker_try_reserve_probe_for_delivery(&run, None, 0).unwrap();
     state.set_probe_lifecycle(&first, ProbeDeliveryState::Buffered);
     state.mark_in_flight_probe_awaiting_turn_start(&run, &first, "composer text");
     let second = state.queue_probe_resolving_worker_signal(run.clone(), "second".into(), false, true);
@@ -1937,7 +1937,7 @@ async fn confirmed_interrupt_surfaces_buffered_predecessor_as_unconfirmed() {
     confirmer.await.unwrap();
     assert_eq!(result.interrupt, ProbeInterruptOutcome::Interrupted);
     assert_eq!(result.state, ProbeDeliveryState::Consumed);
-    let record = state.probe_record(&first).unwrap();
+    let record = state.worker_probe_record(&first).unwrap();
     assert_eq!(record.state, ProbeDeliveryState::Unconfirmed);
     assert_eq!(
         record.detail,
@@ -1953,11 +1953,11 @@ async fn interrupted_reply_read_cannot_resurrect_settled_snapshot() {
     let (state, _dir) = test_server_state();
     let run = register_working_worker_with_driver(&state, 3, None);
     let first = state.queue_probe(run.clone(), "first".into(), false);
-    state.try_reserve_probe_for_delivery(&run, None, 0).unwrap();
+    state.worker_try_reserve_probe_for_delivery(&run, None, 0).unwrap();
     state.set_probe_lifecycle(&first, ProbeDeliveryState::Consumed);
     let second = state.queue_probe(run.clone(), "second".into(), false);
     state
-        .try_reserve_specific_probe_for_delivery(&run, &second, None, 0)
+        .worker_try_reserve_specific_probe_for_delivery(&run, &second, None, 0)
         .unwrap();
     let reading = state.take_previous_probe_reply(&run).unwrap();
     assert!(state.take_previous_probe_reply(&run).is_none());
@@ -2015,7 +2015,7 @@ async fn refused_native_interrupt_keeps_queued_probes() {
     *state.delivery_tmux_override().write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
     let first = state.queue_probe_resolving_worker_signal(run.clone(), "urgent".into(), false, true);
     let mut probe = state
-        .try_reserve_specific_probe_for_delivery(&run, &first, None, 0)
+        .worker_try_reserve_specific_probe_for_delivery(&run, &first, None, 0)
         .unwrap();
     let queued = state.queue_probe(run.clone(), "later".into(), false);
     let window = state.interrupt_plan_for_run(&run).unwrap().worst_case_duration() + Duration::from_secs(2);

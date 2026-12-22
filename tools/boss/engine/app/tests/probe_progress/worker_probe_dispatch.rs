@@ -9,14 +9,18 @@ async fn queue_probe_mints_unique_probe_ids() {
     assert_ne!(id_one, id_two, "probe ids must be unique per call");
     assert!(id_one.starts_with("probe-"));
     assert!(id_two.starts_with("probe-"));
-    let popped_one = server_state.pop_pending_probe("run-x").expect("first probe present");
-    let popped_two = server_state.pop_pending_probe("run-x").expect("second probe present");
+    let popped_one = server_state
+        .worker_pop_pending_probe("run-x")
+        .expect("first probe present");
+    let popped_two = server_state
+        .worker_pop_pending_probe("run-x")
+        .expect("second probe present");
     assert_eq!(popped_one.probe_id, id_one);
     assert_eq!(popped_one.text, "first");
     assert_eq!(popped_two.probe_id, id_two);
     assert_eq!(popped_two.text, "second");
     assert!(
-        server_state.pop_pending_probe("run-x").is_none(),
+        server_state.worker_pop_pending_probe("run-x").is_none(),
         "queue must be empty after both probes pop",
     );
 }
@@ -35,13 +39,15 @@ async fn reserving_a_probe_claims_the_runs_only_delivery_slot() {
     let second = server_state.queue_probe("run-y".into(), "second".into(), false);
 
     let claimed = server_state
-        .try_reserve_probe_for_delivery("run-y", Some("/tmp/t.jsonl".to_owned()), 42)
+        .worker_try_reserve_probe_for_delivery("run-y", Some("/tmp/t.jsonl".to_owned()), 42)
         .expect("the first claim must succeed");
     assert_eq!(claimed.probe_id, first);
     assert!(server_state.has_in_flight_probe("run-y"));
 
     assert!(
-        server_state.try_reserve_probe_for_delivery("run-y", None, 0).is_none(),
+        server_state
+            .worker_try_reserve_probe_for_delivery("run-y", None, 0)
+            .is_none(),
         "the queued second probe must not be claimable while the first holds the slot",
     );
     assert!(
@@ -53,7 +59,7 @@ async fn reserving_a_probe_claims_the_runs_only_delivery_slot() {
     server_state.release_probe_reservation("run-y", claimed);
     assert!(!server_state.has_in_flight_probe("run-y"));
     let reclaimed = server_state
-        .try_reserve_probe_for_delivery("run-y", None, 0)
+        .worker_try_reserve_probe_for_delivery("run-y", None, 0)
         .expect("the released probe must be claimable again");
     assert_eq!(
         reclaimed.probe_id, first,
@@ -386,7 +392,7 @@ async fn dispatch_probe_defers_when_worker_not_accepting_input() {
     );
     // Probe remains queued (never popped) for Stop-boundary delivery.
     let still = server_state
-        .pop_pending_probe(&run_id)
+        .worker_pop_pending_probe(&run_id)
         .expect("deferred probe must remain queued for Stop boundary");
     assert_eq!(still.probe_id, probe_id);
     assert_eq!(
@@ -468,7 +474,7 @@ async fn dispatch_probe_on_idle_records_unconfirmed_without_redelivery() {
         "Return retries must never type a second copy of the probe",
     );
     assert!(
-        server_state.pop_pending_probe(&run_id).is_none(),
+        server_state.worker_pop_pending_probe(&run_id).is_none(),
         "delivered probe must not be auto-redelivered",
     );
     assert_eq!(
@@ -562,7 +568,7 @@ async fn probe_queued_for_idle_worker_dispatches_immediately() {
     // Probe must have been consumed (popped from pending_probes and
     // an in-flight entry recorded).
     assert!(
-        server_state.pop_pending_probe(&execution.id).is_none(),
+        server_state.worker_pop_pending_probe(&execution.id).is_none(),
         "probe must be consumed, not left in pending_probes",
     );
 }
@@ -644,7 +650,7 @@ async fn probe_queued_for_waiting_for_input_worker_dispatches_immediately() {
         runner.calls(),
     );
     assert!(
-        server_state.pop_pending_probe(&execution.id).is_none(),
+        server_state.worker_pop_pending_probe(&execution.id).is_none(),
         "probe must be consumed, not left in pending_probes",
     );
 }
@@ -712,7 +718,7 @@ async fn completion_probe_dispatched_on_same_stop_as_completion() {
         runner.calls(),
     );
     assert!(
-        server_state.pop_pending_probe(&execution.id).is_none(),
+        server_state.worker_pop_pending_probe(&execution.id).is_none(),
         "probe must be consumed by dispatch_probe_on_stop",
     );
 }
@@ -791,7 +797,7 @@ async fn probe_dispatch_ignores_a_stop_from_a_driver_with_no_turn_boundary() {
     dispatch_probe_on_stop(&server_state, &stop).await;
 
     let still_queued = server_state
-        .pop_pending_probe(run_id)
+        .worker_pop_pending_probe(run_id)
         .expect("probe must survive an event the driver does not call a turn boundary");
     assert_eq!(still_queued.probe_id, probe_id);
 }
@@ -839,7 +845,7 @@ async fn probe_multi_tool_post_tool_use_does_not_escalate_spam() {
     }
 
     let still = server_state
-        .pop_pending_probe(run_id)
+        .worker_pop_pending_probe(run_id)
         .expect("probe must remain queued across multi-tool deferrals");
     assert_eq!(still.probe_id, probe_id);
     assert_eq!(
@@ -892,10 +898,10 @@ async fn probe_defers_through_fanout_then_delivers_on_stop() {
     );
     // Peek without consuming for the Stop step: re-queue after assert.
     let still = server_state
-        .pop_pending_probe(&run_id)
+        .worker_pop_pending_probe(&run_id)
         .expect("probe must still be queued after mid-turn fan-out");
     assert_eq!(still.probe_id, probe_id);
-    server_state.requeue_probe_front(run_id.clone(), still);
+    server_state.worker_requeue_probe_front(run_id.clone(), still);
 
     // Turn ends: Stop flips activity to Idle, then probe dispatches.
 
@@ -918,7 +924,7 @@ async fn probe_defers_through_fanout_then_delivers_on_stop() {
         runner.calls(),
     );
     assert!(
-        server_state.pop_pending_probe(&run_id).is_none(),
+        server_state.worker_pop_pending_probe(&run_id).is_none(),
         "probe must be consumed on Stop after mid-turn deferral",
     );
     assert_eq!(
@@ -972,7 +978,7 @@ async fn dispatch_probe_on_stop_refuses_when_live_state_missing() {
         runner.calls(),
     );
     let still = server_state
-        .pop_pending_probe(&run_id)
+        .worker_pop_pending_probe(&run_id)
         .expect("probe must remain queued when Stop refuses");
     assert_eq!(still.probe_id, probe_id);
 }
@@ -1069,7 +1075,7 @@ async fn dispatch_probe_on_stop_refuses_when_slot_mapping_is_already_gone() {
         "a local run whose pane mapping is already gone must fail closed",
     );
     let still = server_state
-        .pop_pending_probe(&run_id)
+        .worker_pop_pending_probe(&run_id)
         .expect("probe stays queued when there is no pane to write into");
     assert_eq!(still.probe_id, probe_id);
 }

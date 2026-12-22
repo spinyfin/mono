@@ -14,7 +14,7 @@
 use super::{
     call_with_peer, new_execution, review_classification, submit_request, submitted, test_server_state_with_fakes, *,
 };
-use boss_engine_app_test_support::server::{ServeOverrides, serve_with_overrides};
+use boss_engine_app::app::test_api::{ServeOverrides, serve_with_overrides};
 use boss_engine_runtime::config::{RuntimeConfig, WorkConfig};
 use boss_engine_runtime::worker_registry::WorkerRegistry;
 use boss_protocol::{

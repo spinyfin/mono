@@ -586,7 +586,7 @@ async fn send_input_to_worker_records_unconfirmed_without_probe_fallback() {
     assert_eq!(slot, 3);
 
     assert!(
-        server_state.pop_pending_probe(&run_id).is_none(),
+        server_state.worker_pop_pending_probe(&run_id).is_none(),
         "unconfirmed pane write must not be re-queued as a probe — that would duplicate delivery \
          if the worker really did consume the original write",
     );
@@ -651,7 +651,10 @@ async fn chore_update_notify_requeues_when_worker_not_accepting_input() {
                 Some(ProbeDeliveryState::Queued),
             );
             assert!(
-                !server_state.probe_record(&probe_id).expect("probe record").urgent,
+                !server_state
+                    .worker_probe_record(&probe_id)
+                    .expect("probe record")
+                    .urgent,
                 "chore-update requeue must not jump the run's probe queue",
             );
         }
@@ -659,7 +662,7 @@ async fn chore_update_notify_requeues_when_worker_not_accepting_input() {
     }
 
     let queued = server_state
-        .pop_pending_probe(run_id)
+        .worker_pop_pending_probe(run_id)
         .expect("chore-update notice must be re-queued for Stop delivery");
     assert_eq!(queued.text, msg);
 }
@@ -683,7 +686,7 @@ async fn send_input_to_worker_interrupts_a_long_tool_call_before_submitting() {
     confirmer.await.unwrap();
     assert_eq!(slot, 6);
     let record = server_state
-        .probe_record(&receipt.expect("busy send must return a receipt"))
+        .worker_probe_record(&receipt.expect("busy send must return a receipt"))
         .unwrap();
     assert_eq!(record.state, ProbeDeliveryState::Consumed);
     assert!(record.detail.unwrap().contains("resumed=confirmed"));
@@ -699,7 +702,7 @@ async fn send_input_to_worker_interrupts_a_long_tool_call_before_submitting() {
     assert_eq!(calls.iter().filter(|c| c.iter().any(|a| a == "load-buffer")).count(), 1);
     let pasted = String::from_utf8(runner.stdin().first().unwrap().clone()).unwrap();
     assert!(pasted.ends_with("mid-turn nudge"));
-    assert!(server_state.pop_pending_probe(&run_id).is_none());
+    assert!(server_state.worker_pop_pending_probe(&run_id).is_none());
 }
 
 /// Brief updates buffer into a mid-turn worker's composer without sending
@@ -733,7 +736,7 @@ async fn chore_update_notify_buffers_without_interrupting_mid_turn_tool_call() {
         server_state.probe_lifecycle_state(&probe_id),
         Some(boss_protocol::ProbeDeliveryState::Buffered),
     );
-    assert!(server_state.pop_pending_probe(&run_id).is_none());
+    assert!(server_state.worker_pop_pending_probe(&run_id).is_none());
 }
 
 /// Fail closed when the slot has no live-worker-state entry: unknown
@@ -842,7 +845,7 @@ async fn send_input_fails_visibly_when_the_long_tool_call_does_not_stop() {
     );
     assert_eq!(runner.escape_presses(), 2);
     assert!(!runner.wrote_text());
-    assert!(server_state.pop_pending_probe(&run_id).is_none());
+    assert!(server_state.worker_pop_pending_probe(&run_id).is_none());
 }
 
 /// Park `slot_id` (as the driver's turn-boundary signal would) once at least
@@ -970,10 +973,10 @@ async fn second_nudge_interrupts_a_worker_that_resumed_into_another_long_tool_ca
         "the superseded probe was delivered but its reply turn was interrupted",
     );
     assert_eq!(
-        server_state.probe_record(&first).unwrap().detail,
+        server_state.worker_probe_record(&first).unwrap().detail,
         Some(format!("reply turn interrupted by probe {second}")),
     );
-    assert!(server_state.pop_pending_probe(&run_id).is_none());
+    assert!(server_state.worker_pop_pending_probe(&run_id).is_none());
 }
 
 /// Duplicate-delivery protection: a sibling probe whose write is still in
@@ -987,7 +990,7 @@ async fn nudge_reports_its_state_when_a_sibling_probe_holds_the_slot() {
     let runner = install_live_tmux_delivery(&server_state, &run_id, 6, "boss-6");
     let sibling = server_state.queue_probe(run_id.clone(), "sibling".into(), false);
     let claimed = server_state
-        .try_reserve_probe_for_delivery(&run_id, None, 0)
+        .worker_try_reserve_probe_for_delivery(&run_id, None, 0)
         .expect("sibling claims the slot");
     assert_eq!(claimed.probe_id, sibling);
     server_state.set_probe_lifecycle(&sibling, ProbeDeliveryState::Injected);

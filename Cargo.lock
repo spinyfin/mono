@@ -1024,6 +1024,7 @@ dependencies = [
  "boss-event-bus",
  "boss-protocol",
  "boss-rpc-session-queue",
+ "boss-rpc-work-catalog",
  "boss-tmux",
  "boss-work-db",
  "boss-worker-processes",

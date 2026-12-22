@@ -3,7 +3,7 @@ pub use super::worker_routes::ServerState;
 pub use super::worker_routes::process_signals::*;
 pub use super::worker_routes::worker_events::*;
 pub use super::worker_routes::*;
-pub use super::worker_routes::{executions, work_items};
+pub use super::worker_routes::{executions, work_items, worker_events};
 pub use super::*;
 pub use boss_engine_app_test_support::prelude::*;
 pub use boss_engine_app_test_support::{tmux_stub, worker_helpers::*};

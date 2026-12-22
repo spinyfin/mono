@@ -86,7 +86,8 @@ pub(super) fn test_server_state_with_fakes_branch_verifier_and_pr_state(
     (state.inner.clone(), dir)
 }
 
-pub(super) use boss_engine_app_test_support::{tmux_stub, worker_helpers::*};
+mod tmux_stub;
+pub(super) use boss_engine_app_test_support::worker_helpers::*;
 mod coordinator_chat;
 mod coordinator_chat_stream;
 mod coordinator_guidance;
