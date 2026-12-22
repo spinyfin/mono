@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # checks.sh — CHECKS.yaml runner (checkleft, no-generated-artifacts, etc.).
 # Scoped to what changed — checkleft classifies the environment automatically.
-# --all is manual-only, for catching/fixing pre-existing violations.
+# Checkleft expands file coverage automatically when CHECKS configuration changes.
 #
 # checkleft is invoked via repobin (bin/checkleft) rather than `bazel run` so
 # that the binary runs with the repository root as its working directory.
@@ -31,9 +31,4 @@ source "$(dirname "${BASH_SOURCE[0]}")/checkleft-analysis-log.sh"
 ci_checkleft_analysis_start
 
 echo "--- [checks] running checks"
-# checkleft already defaults --show-progress off outside an interactive
-# terminal (see should_show_progress in tools/checkleft/src/main.rs), which
-# covers CI. Leave it on auto rather than forcing it, so the log stays
-# readable and the automated log-excerpt collector can find the failure.
-# Retain per-check elapsed_ms in real CI logs for configuration/cache regressions.
 RUST_LOG="${RUST_LOG:-checkleft::runner=info}" CLICOLOR_FORCE=1 bin/checkleft run

@@ -104,7 +104,7 @@ impl<'a> GitHeadProber<'a> {
 impl HeadProber for GitHeadProber<'_> {
     fn resolve(&self, rev: &str) -> Option<String> {
         let output = Command::new("git")
-            .args(["rev-parse", rev])
+            .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
             .current_dir(self.root)
             .output()
             .ok()?;

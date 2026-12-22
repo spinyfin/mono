@@ -1,6 +1,7 @@
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@mono_crates_rs//checkleft:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/checkleft/musl:transition.bzl", "musl_binary")
 load("//tools/checkleft/tests/fixtures/aspect_owners:query.bzl", "OWNER_QUERY")
 load("//tools/checkleft/wasm:defs.bzl", "precompiled_cwasm_dir")
@@ -530,4 +531,32 @@ write_file(
     name = "aspect_owner_query_text",
     out = "aspect_owner_query.txt",
     content = [OWNER_QUERY],
+)
+
+# Exercise plain CLI scope selection with the real binary and real Git histories.
+sh_test(
+    name = "config_scope_e2e_test",
+    size = "small",
+    srcs = ["tests/config_scope_e2e_test.sh"],
+    data = [
+        ":checkleft",
+        ":precompiled_cwasm",
+    ],
+    env = {
+        "CHECKLEFT_PRECOMPILED_CWASM_DIR": "$(rlocationpath :precompiled_cwasm)",
+    },
+)
+
+sh_test(
+    name = "config_scope_matrix_test",
+    size = "small",
+    srcs = ["tests/config_scope_matrix_test.sh"],
+    data = [
+        "tests/config_scope_matrix_test.py",
+        ":checkleft",
+        ":precompiled_cwasm",
+    ],
+    env = {
+        "CHECKLEFT_PRECOMPILED_CWASM_DIR": "$(rlocationpath :precompiled_cwasm)",
+    },
 )

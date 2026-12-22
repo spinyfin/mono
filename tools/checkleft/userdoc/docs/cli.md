@@ -29,6 +29,15 @@ Flags:
 
 Behavior:
 
+When a diff adds, edits, renames, or deletes `CHECKS.yaml` or `CHECKS.toml`,
+`run` also checks every tracked file below each affected configuration directory.
+This includes untouched files and untouched lines in changed files. Both the old
+and new directories of a renamed configuration are covered. Current inherited
+rules apply after a configuration is deleted. Metadata and change-size checks
+still run against the original diff, even when that pass reports findings.
+Ordinary changes retain diff scope; `--all` remains an explicit integrity scan.
+An unresolved changeset or failure to enumerate expanded coverage fails visibly.
+
 - Exit code is `1` if any check reports an `error` finding.
 - `warning` and `info` findings do not fail the command.
 

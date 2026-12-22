@@ -38,7 +38,9 @@ pub enum Scenario {
 /// 7. No CI signal → `Local`
 pub fn classify(env: &CiEnvironment, default_branch: &str) -> Scenario {
     // Rule 1 — GitHub merge_group event (highest priority for merge-queue).
-    if env.github_event_name.as_deref().is_some_and(|e| e == "merge_group") {
+    if env.github_event_name.as_deref().is_some_and(|e| e == "merge_group")
+        || env.buildkite_github_event.as_deref() == Some("merge_group")
+    {
         return Scenario::MergeQueue;
     }
 

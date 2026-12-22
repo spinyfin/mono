@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7,6 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use tokio::task::JoinSet;
 
+use crate::config_scope::is_checks_config_file;
 use crate::progress::{NoopProgressReporter, ProgressReporter, files_failed_count};
 
 use crate::bypass::{
@@ -251,7 +251,26 @@ impl Runner {
         changeset: &ChangeSet,
         reporter: Arc<dyn ProgressReporter>,
     ) -> Result<Vec<CheckResult>> {
-        let scheduled = self.schedule_runs(changeset)?;
+        self.run_with_scope(changeset, reporter, true).await
+    }
+
+    /// Run supplemental file checks after a configuration change. Metadata
+    /// checks remain attached to the original diff, never the expanded tree.
+    pub async fn run_file_scope_with_progress(
+        &self,
+        changeset: &ChangeSet,
+        reporter: Arc<dyn ProgressReporter>,
+    ) -> Result<Vec<CheckResult>> {
+        self.run_with_scope(changeset, reporter, false).await
+    }
+
+    async fn run_with_scope(
+        &self,
+        changeset: &ChangeSet,
+        reporter: Arc<dyn ProgressReporter>,
+        include_metadata: bool,
+    ) -> Result<Vec<CheckResult>> {
+        let scheduled = self.schedule_runs_with_metadata(changeset, include_metadata)?;
         info!(
             scheduled_runs = scheduled.runs.len(),
             diagnostics = scheduled.diagnostics.len(),
@@ -1155,6 +1174,10 @@ impl Runner {
     }
 
     fn schedule_runs(&self, changeset: &ChangeSet) -> Result<ScheduledRuns> {
+        self.schedule_runs_with_metadata(changeset, true)
+    }
+
+    fn schedule_runs_with_metadata(&self, changeset: &ChangeSet, include_metadata: bool) -> Result<ScheduledRuns> {
         info!(changed_files = changeset.changed_files.len(), "scheduling checks");
         let mut grouped_runs: BTreeMap<RunGroupKey, ScheduledCheckRun> = BTreeMap::new();
         let mut grouped_diagnostics: BTreeMap<DiagnosticGroupKey, CheckResult> = BTreeMap::new();
@@ -1233,7 +1256,9 @@ impl Runner {
             }
         }
 
-        self.schedule_changeset_scope_runs(changeset, &mut grouped_runs, &mut grouped_diagnostics)?;
+        if include_metadata {
+            self.schedule_changeset_scope_runs(changeset, &mut grouped_runs, &mut grouped_diagnostics)?;
+        }
 
         Ok(ScheduledRuns {
             runs: grouped_runs.into_values().collect(),
@@ -1537,11 +1562,6 @@ fn locate_entry_line(contents: &str, entry: &str) -> Option<u32> {
         .enumerate()
         .find(|(_, line)| line.contains(entry))
         .map(|(index, _)| (index + 1) as u32)
-}
-
-fn is_checks_config_file(path: &std::path::Path) -> bool {
-    let file_name = path.file_name();
-    file_name == Some(OsStr::new("CHECKS.yaml")) || file_name == Some(OsStr::new("CHECKS.toml"))
 }
 
 /// Drop findings located on files outside the run's change scope.

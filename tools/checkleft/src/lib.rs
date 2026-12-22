@@ -11,6 +11,7 @@ pub mod change_detection;
 pub mod check;
 pub mod checks;
 pub mod config;
+pub mod config_scope;
 pub mod exclusion;
 pub mod external;
 pub mod fix;
