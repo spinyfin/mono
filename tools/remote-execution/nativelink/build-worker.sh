@@ -30,7 +30,8 @@ set -euo pipefail
 
 # Pinned fork commit every binary runs, worker or hub. Change these together
 # with MODULE.bazel (@nativelink_hub_source) and the version the runbook names;
-# ../tests/config_test.sh keeps them in step.
+# ../tests/config_test.sh keeps the runbook in step and
+# ../tests/hub_compression_test.py keeps MODULE.bazel in step.
 NATIVELINK_REPOSITORY="https://github.com/spinyfin/nativelink"
 NATIVELINK_VERSION="1.8.6"
 NATIVELINK_COMMIT="c64e4bb75ff38473caa4fcf2467885e123a1d6a7"

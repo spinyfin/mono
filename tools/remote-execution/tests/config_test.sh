@@ -431,34 +431,42 @@ grep -q -F '/admin/scheduler/MAIN_SCHEDULER/workers' "$slots_exporter" ||
 # cannot parse it (Restart=always would crash-loop the hub). During the fork
 # transition, accept either the fork version format (+spinyfin.<12-char-sha>)
 # or the legacy patched marker pair.
-# Check the shell gate accepts +spinyfin.<12-char-sha> and legacy
-# zstd-at-rest.size-partitioning + cache-events, and rejects 0.0.0 / bare 1.8.6.
-check_hub_gate() {
-  local hub_version="$1"
-  printf '%s\n' "$hub_version" | grep -qE '\+spinyfin\.[0-9a-f]{12}' ||
-    { printf '%s\n' "$hub_version" | grep -q 'zstd-at-rest.size-partitioning' && printf '%s\n' "$hub_version" | grep -q 'cache-events'; }
-}
-for ok_ver in \
-  "nativelink 1.8.6+spinyfin.c64e4bb75ff3" \
-  "nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire-retry.workload-metrics.cache-events.store-lookups.fast-startup"; do
-  check_hub_gate "$ok_ver" || fail "hub.json5 transition gate rejected valid version: ${ok_ver}"
-done
-for bad_ver in \
-  "nativelink 0.0.0" \
-  "nativelink 1.8.6" \
-  "nativelink 1.8.6+zstd-at-rest.size-partitioning" \
-  "nativelink 1.8.6+spinyfin.short"; do
-  if check_hub_gate "$bad_ver"; then
-    fail "hub.json5 transition gate accepted invalid version: ${bad_ver}"
-  fi
-done
-# Validate that README.md's manual sync checks match this exact rule.
-[[ "$(grep -c -F "grep -qE '\+spinyfin\.[0-9a-f]{12}'" "$readme")" -ge 2 ]] ||
-  fail "README.md's hub-file sync and new-hub setup must each accept the fork version format (+spinyfin.<12-char-sha>) for hub.json5"
-[[ "$(grep -c -F "grep -q 'zstd-at-rest.size-partitioning'" "$readme")" -ge 2 ]] ||
-  fail "README.md's hub-file sync and new-hub setup must keep accepting legacy zstd-at-rest.size-partitioning binaries during transition"
+# Check the actual hub.json5 transition gate blocks in README.md accept
+# +spinyfin.<12-char-sha> and legacy zstd-at-rest.size-partitioning +
+# cache-events, and reject 0.0.0, bare 1.8.6, incomplete legacy markers, and
+# short fork SHAs. Extracting and executing the documented blocks directly
+# avoids a mirror copy that could drift from README.md.
+# Note: use python3 -c rather than a bash heredoc because the test sandbox
+# denies heredoc temp files on macOS.
+python3 -c '
+import re, subprocess, sys
+text = open(sys.argv[1]).read()
+pattern = re.compile(r"(if printf \x27%s\\n\x27 \"\$hub_version\".*?;\s*then)", re.S)
+gates = [" ".join(match.group(1).splitlines()) for match in pattern.finditer(text)]
+if len(gates) != 2:
+    sys.exit(f"expected 2 hub.json5 version-gate blocks in README.md (hub-file sync and new-hub setup), found {len(gates)}")
+ok_versions = [
+    "nativelink 1.8.6+spinyfin.c64e4bb75ff3",
+    "nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire-retry.workload-metrics.cache-events.store-lookups.fast-startup",
+]
+bad_versions = [
+    "nativelink 0.0.0",
+    "nativelink 1.8.6",
+    "nativelink 1.8.6+zstd-at-rest.size-partitioning",
+    "nativelink 1.8.6+cache-events",
+    "nativelink 1.8.6+spinyfin.short",
+]
+for idx, gate_cond in enumerate(gates, start=1):
+    script = "hub_version=\"$1\"; " + gate_cond + " exit 0; else exit 1; fi"
+    for ver in ok_versions:
+        if subprocess.run(["bash", "-c", script, "_", ver]).returncode != 0:
+            sys.exit(f"README.md hub.json5 gate #{idx} rejected valid version: {ver}")
+    for ver in bad_versions:
+        if subprocess.run(["bash", "-c", script, "_", ver]).returncode == 0:
+            sys.exit(f"README.md hub.json5 gate #{idx} accepted invalid version: {ver}")
+' "$readme" || fail "README.md hub.json5 version gate check failed"
 grep -q -F 'if [[ "$hub_has_zstd" == 1 ]]; then' "$readme" ||
-  fail "README.md's routine sync must install hub.json5 only when the hub binary carries +spinyfin.<12-char-sha> or legacy zstd-at-rest.size-partitioning + cache-events"
+  fail "README.md's routine sync must install hub.json5 only when the hub binary passes the version gate"
 # Metrics come from the native map. The exporter must not stat/walk blobs
 # or classify filesystem renames as LRU removals.
 if grep -q -E 'os.scandir|inotify_add_watch|target=_scan_loop' "$slots_exporter"; then

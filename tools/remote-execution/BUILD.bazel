@@ -96,6 +96,7 @@ sh_test(
         "nativelink/release/macho_uuid.py",
         "nativelink/release/macos_metadata.py",
         "tests/hub_compression_test.py",
+        "//:MODULE.bazel",
         "@nativelink_hub_source//file",
     ],
 )

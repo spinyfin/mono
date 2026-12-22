@@ -14,8 +14,18 @@ import unittest
 REPO = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
 SOURCE = REPO / "tools/remote-execution/nativelink"
 ARCHIVE = Path(sys.argv.pop(1)).resolve()
-PINNED_FORK_COMMIT = "c64e4bb75ff38473caa4fcf2467885e123a1d6a7"
-EXPECTED_VERSION = f"1.8.6+spinyfin.{PINNED_FORK_COMMIT[:12]}"
+
+
+def parse_build_worker_pin():
+    """Read NATIVELINK_REPOSITORY, NATIVELINK_VERSION, and NATIVELINK_COMMIT from build-worker.sh."""
+    text = (SOURCE / "build-worker.sh").read_text()
+    values = {}
+    for key in ("NATIVELINK_REPOSITORY", "NATIVELINK_VERSION", "NATIVELINK_COMMIT"):
+        match = re.search(rf'^{key}="([^"]+)"$', text, flags=re.M)
+        if not match:
+            raise AssertionError(f"build-worker.sh is missing {key}")
+        values[key] = match.group(1)
+    return values
 
 
 def hub_config(policy):
@@ -77,12 +87,13 @@ def recipe_fixture(test, root, role="hub", platform="Linux"):
     shutil.copyfile(SOURCE / "release/macho_uuid.py", recipe / "release/macho_uuid.py")
     shutil.copyfile(SOURCE / "release/macos_metadata.py", recipe / "release/macos_metadata.py")
     text = (SOURCE / "build-worker.sh").read_text()
-    test.assertIn('NATIVELINK_REPOSITORY="https://github.com/spinyfin/nativelink"', text)
-    test.assertIn(f'NATIVELINK_COMMIT="{PINNED_FORK_COMMIT}"', text)
+    pin = parse_build_worker_pin()
+    test.assertEqual(pin["NATIVELINK_REPOSITORY"], "https://github.com/spinyfin/nativelink")
+    test.assertRegex(pin["NATIVELINK_COMMIT"], r"^[0-9a-f]{40}$")
     test.assertNotIn("PATCHES=(", text)
     text = re.sub(r'^NATIVELINK_REPOSITORY=.*$', f'NATIVELINK_REPOSITORY="{base.as_uri()}"', text, flags=re.M)
     text = re.sub(r'^NATIVELINK_COMMIT=.*$', f'NATIVELINK_COMMIT="{commit}"', text, flags=re.M)
-    expected_version = f"1.8.6+spinyfin.{commit[:12]}"
+    expected_version = f'{pin["NATIVELINK_VERSION"]}+spinyfin.{commit[:12]}'
     script = recipe / "build-worker.sh"
     script.write_text(text)
     bin_dir = root / "bin"
@@ -105,6 +116,24 @@ def hub_fixture(test, root):
 
 
 class HubCompressionTests(unittest.TestCase):
+    def test_module_bazel_hub_source_matches_build_worker_pin(self):
+        pin = parse_build_worker_pin()
+        repo = pin["NATIVELINK_REPOSITORY"]
+        version = pin["NATIVELINK_VERSION"]
+        commit = pin["NATIVELINK_COMMIT"]
+        module_text = (REPO / "MODULE.bazel").read_text()
+        match = re.search(
+            r'http_file\(\s*name\s*=\s*"nativelink_hub_source"(.*?)\)',
+            module_text,
+            flags=re.S,
+        )
+        self.assertIsNotNone(match, "MODULE.bazel is missing http_file(name = 'nativelink_hub_source')")
+        block = match.group(1)
+        expected_url = f"{repo}/archive/{commit}.tar.gz"
+        expected_archive = f"nativelink-{version}-spinyfin-{commit[:12]}.tar.gz"
+        self.assertIn(f'urls = ["{expected_url}"]', block)
+        self.assertIn(f'downloaded_file_path = "{expected_archive}"', block)
+
     def test_rendered_hub_partitions_compressed_cas_with_bounded_budget(self):
         policy = json.loads((SOURCE / "release/hub.json").read_text())
         config = hub_config(policy)
