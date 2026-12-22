@@ -827,3 +827,48 @@ fn a_stored_mismatch_card_without_options_is_repaired_by_the_migration() {
         Some(boss_protocol::ChoiceDisposition::ForceMerge)
     );
 }
+
+#[test]
+fn non_human_mismatch_answer_is_guarded_and_flag_off_preserves_author() {
+    for choice in [CONFLICT_MISMATCH_CHOICE_FORCE_MERGE, CONFLICT_MISMATCH_CHOICE_REWRITE] {
+        let f = fixture();
+        raise_question(&f);
+        let answer = OperatorAnswer::MultipleChoice { value: choice.into() };
+        let err =
+            f.db.answer_operator_question_from(
+                &f.revision_id,
+                answer.clone(),
+                &open_pr(),
+                "boss",
+                Some("test:answer"),
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Architectural-mismatch choices require the repo owner"),
+            "{err:#}"
+        );
+        assert_eq!(open_questions(&f).len(), 1);
+        f.db.set_metadata("human_answer_guards", "false").unwrap();
+        let result =
+            f.db.answer_operator_question_from(&f.revision_id, answer, &open_pr(), "boss", Some("test:answer"), false)
+                .unwrap();
+        let task = super::gatekeeper_routing_tests::load_task(&f.db, result.dispatch_work_item_id.as_deref().unwrap());
+        assert!(
+            task.description.contains("The interactive coordinator chose"),
+            "{}",
+            task.description
+        );
+        assert!(
+            !task.description.contains("The repo owner chose"),
+            "{}",
+            task.description
+        );
+        if choice == CONFLICT_MISMATCH_CHOICE_REWRITE {
+            let archived = super::gatekeeper_routing_tests::load_task(&f.db, &f.revision_id);
+            let reason = archived.archived_reason.unwrap();
+            assert!(reason.contains("the interactive coordinator chose"), "{reason}");
+        }
+    }
+}

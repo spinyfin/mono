@@ -331,6 +331,27 @@ fn non_human_cannot_authorize_file_count_bypass_via_answer_api() {
         err.to_string().contains("File-count exceptions require the repo owner"),
         "{err}"
     );
+    db.set_metadata("human_answer_guards", "false").unwrap();
+    db.answer_operator_question_from(
+        &chore.id,
+        OperatorAnswer::YesNo { value: true },
+        &FakePrStateChecker::always(PrOpenState::Open),
+        LAST_STATUS_ACTOR_BOSS,
+        Some("test:boss"),
+        false,
+    )
+    .unwrap();
+    let task = load_task(&db, &chore.id);
+    assert!(
+        task.description.contains("Interactive coordinator answer"),
+        "{}",
+        task.description
+    );
+    assert!(
+        !task.description.contains("## Repo owner approval"),
+        "{}",
+        task.description
+    );
 }
 
 #[test]
@@ -430,4 +451,233 @@ fn bg_coordinator_pure_scope_confirmation_never_claims_repo_owner_acceptance() {
         "{}",
         task.description
     );
+}
+
+#[test]
+fn attention_successor_keeps_author_through_recovery_and_different_submitter() {
+    struct Unavailable;
+    impl PrStateChecker for Unavailable {
+        fn check(&self, _: &str) -> anyhow::Result<PrOpenState> {
+            anyhow::bail!("temporary PR lookup failure")
+        }
+    }
+    for (author, recovery) in [("bg_coordinator", true), ("boss", false), ("human", false)] {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, product.id, "Prerequisite answer provenance");
+        let execution = start_chore_execution(&db, &chore.id);
+        let question = OperatorQuestion {
+            answer_type: OperatorAnswerType::CreatePrerequisiteTask {
+                name: "Extract shared helper".into(),
+                brief: "Move the helper to a focused crate.".into(),
+                file_count_bypass: None,
+                option_labels: None,
+                existing_id: None,
+                existing_pr: None,
+            },
+            ..sample_question("Create the shared helper prerequisite?")
+        };
+        submit_run_done_question(&db, &execution, &chore.id, &question, false, "attention-author");
+        let record = db.list_operator_questions(&chore.id).unwrap().remove(0);
+        let source = load_task(&db, &chore.id);
+        let (member, group) = {
+            let conn = db.connect().unwrap();
+            conn.execute("UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/99' WHERE id = ?1", [&chore.id]).unwrap();
+            crate::attentions::worker_questions::create_for_question_in_tx(
+                &conn,
+                &source,
+                &execution,
+                &record.question.id,
+                &question,
+            )
+            .unwrap()
+        };
+        db.answer_attention_as_actor(&member.id, Some("yes".into()), false, false, author)
+            .unwrap();
+        let checker = FakePrStateChecker::always(PrOpenState::Open);
+        let result = if recovery {
+            let err = db
+                .action_attention_group_as_actor(&group.id, false, &Default::default(), &Unavailable, "human")
+                .unwrap_err();
+            assert!(err.to_string().contains("temporary PR lookup failure"), "{err:#}");
+            db.submit_resolved_question_groups(&checker).unwrap().remove(0).unwrap()
+        } else {
+            db.action_attention_group_as_actor(&group.id, false, &Default::default(), &checker, "engine")
+                .unwrap()
+        };
+        let successor = load_task(&db, &result.produced_work_item_ids[0]);
+        let label = crate::answer_blocks::AnswerAuthor::from_actor(author).display_actor();
+        assert!(
+            successor
+                .description
+                .contains(&format!("**Answered by:** {label} (`{author}`)")),
+            "{}",
+            successor.description
+        );
+        let heading = if author == "human" {
+            "## Prerequisite approved by the repo owner".to_owned()
+        } else {
+            format!("## Prerequisite approved by {label}")
+        };
+        assert!(successor.description.contains(&heading), "{}", successor.description);
+        if author != "human" {
+            assert!(
+                !successor.description.contains("approved by the repo owner"),
+                "{}",
+                successor.description
+            );
+        }
+    }
+}
+
+#[test]
+fn forwarded_followup_answers_honor_runtime_guard() {
+    for value in [true, false] {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, product.id, "Forwarded follow-up");
+        let execution = start_chore_execution(&db, &chore.id);
+        let question = sample_question("Accept this follow-up proposal?");
+        submit_run_done_question(&db, &execution, &chore.id, &question, false, "forwarded-answer-guard");
+        db.record_worker_awaiting_operator_answer(&execution, "blocked", &question)
+            .unwrap()
+            .unwrap();
+        let record = db.list_operator_questions(&chore.id).unwrap().remove(0);
+        let (member, _) = db
+            .create_attention(
+                CreateAttentionInput::builder()
+                    .kind("followup")
+                    .association_task_id(&chore.id)
+                    .source_kind("task_transcript")
+                    .source_task_id(&chore.id)
+                    .proposed_name("Follow-up")
+                    .proposed_description("Apply the follow-up.")
+                    .build(),
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO followup_materializations (attention_id, task_id, question_id) VALUES (?1, ?2, ?3)",
+                params![member.id, chore.id, record.question.id],
+            )
+            .unwrap();
+        let checker = FakePrStateChecker::always(PrOpenState::Open);
+        let err = db
+            .answer_operator_question_from(
+                &chore.id,
+                OperatorAnswer::YesNo { value },
+                &checker,
+                "boss",
+                None,
+                false,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("requires the repo owner"), "{err:#}");
+        db.set_metadata("human_answer_guards", "false").unwrap();
+        let result = db.answer_operator_question_from(
+            &chore.id,
+            OperatorAnswer::YesNo { value },
+            &checker,
+            "boss",
+            None,
+            false,
+        );
+        if !value {
+            // Disabling the new refusal preserves the independent archive-authority check.
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string().contains("only the owner can choose to archive an item"),
+                "{err:#}"
+            );
+            continue;
+        }
+        result.unwrap();
+        let task = load_task(&db, &chore.id);
+        assert!(
+            !task.description.contains("## Repo owner approval"),
+            "{}",
+            task.description
+        );
+        if value {
+            assert_eq!(task.status, TaskStatus::Todo);
+            assert!(!task.autostart);
+            assert!(
+                task.description.contains("Interactive coordinator answer"),
+                "{}",
+                task.description
+            );
+        }
+    }
+}
+
+#[test]
+fn attention_file_count_guard_and_context_preserve_author() {
+    for pr_state in [PrOpenState::Open, PrOpenState::Merged] {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, product.id, "File-count answer provenance");
+        let execution = start_chore_execution(&db, &chore.id);
+        let spec = FileCountBypassSpec::new(48, 30);
+        let question = OperatorQuestion {
+            text: OperatorAnswerType::no_coherent_split_question_text(&spec),
+            explanation: "Context:\n48 files versus a 30 file limit.\nYes:\nContinue in one PR.\nNo:\nFind a split."
+                .into(),
+            answer_type: OperatorAnswerType::CreatePrerequisiteTask {
+                name: String::new(),
+                brief: String::new(),
+                file_count_bypass: Some(spec),
+                option_labels: None,
+                existing_id: None,
+                existing_pr: None,
+            },
+        };
+        submit_run_done_question(&db, &execution, &chore.id, &question, false, "attention-file-count");
+        let record = db.list_operator_questions(&chore.id).unwrap().remove(0);
+        let source = load_task(&db, &chore.id);
+        let (member, group) = {
+            let conn = db.connect().unwrap();
+            conn.execute("UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/99' WHERE id = ?1", [&chore.id]).unwrap();
+            crate::attentions::worker_questions::create_for_question_in_tx(
+                &conn,
+                &source,
+                &execution,
+                &record.question.id,
+                &question,
+            )
+            .unwrap()
+        };
+        db.answer_attention_as_actor(&member.id, Some("yes".into()), false, false, "boss")
+            .unwrap();
+        let checker = FakePrStateChecker::always(pr_state.clone());
+        if pr_state == PrOpenState::Open {
+            let err = db
+                .action_attention_group(&group.id, false, &Default::default(), &checker)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("File-count exceptions require the repo owner"),
+                "{err:#}"
+            );
+            db.set_metadata("human_answer_guards", "false").unwrap();
+        }
+        let result = db
+            .action_attention_group(&group.id, false, &Default::default(), &checker)
+            .unwrap();
+        let successor = load_task(&db, &result.produced_work_item_ids[0]);
+        assert!(
+            successor.description.contains("the interactive coordinator (`boss`)"),
+            "{}",
+            successor.description
+        );
+        assert!(
+            !successor.description.contains("## Repo owner approval"),
+            "{}",
+            successor.description
+        );
+        assert!(
+            !successor.description.contains("The operator answered"),
+            "{}",
+            successor.description
+        );
+    }
 }

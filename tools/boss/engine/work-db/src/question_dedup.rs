@@ -1069,11 +1069,15 @@ pub(super) fn apply_item_answer_in_tx(
             if question.question.answer_type.no_coherent_split().is_some() =>
         {
             anyhow::ensure!(
-                ctx.actor == LAST_STATUS_ACTOR_HUMAN,
+                !crate::answer_blocks::human_answer_guards_enabled(tx)? || ctx.actor == LAST_STATUS_ACTOR_HUMAN,
                 "File-count exceptions require the repo owner."
             );
             let spec = question.question.answer_type.no_coherent_split().expect("guarded");
-            let block = file_count_bypass_authorization_block(&question.question, spec, &timestamp);
+            let block = if ctx.actor == LAST_STATUS_ACTOR_HUMAN {
+                file_count_bypass_authorization_block(&question.question, spec, &timestamp)
+            } else {
+                authorization_block(&question.question, &timestamp, ctx.actor)
+            };
             let restart = restart_after_answer_from(
                 pending,
                 tx,
@@ -1136,7 +1140,7 @@ pub(super) fn apply_item_answer_in_tx(
         }
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo) if forwarded_followup_card => {
             anyhow::ensure!(
-                ctx.actor == LAST_STATUS_ACTOR_HUMAN,
+                !crate::answer_blocks::human_answer_guards_enabled(tx)? || ctx.actor == LAST_STATUS_ACTOR_HUMAN,
                 "Accepting a forwarded follow-up proposal requires the repo owner."
             );
             // Forwarded follow-up proposal accepted by human: keep it parked in
@@ -1162,8 +1166,12 @@ pub(super) fn apply_item_answer_in_tx(
                     tx,
                     Some(proposal_id),
                     Some(&task.id),
-                    "human accepted forwarded follow-up proposal",
-                    boss_protocol::ProposalDecider::Human,
+                    &format!("{} accepted forwarded follow-up proposal", ctx.actor),
+                    if ctx.actor == LAST_STATUS_ACTOR_HUMAN {
+                        boss_protocol::ProposalDecider::Human
+                    } else {
+                        boss_protocol::ProposalDecider::Coordinator
+                    },
                 )?;
             }
             stage_task_board_change(pending, tx, &task.id)?;
@@ -1171,7 +1179,7 @@ pub(super) fn apply_item_answer_in_tx(
         }
         (OperatorAnswer::YesNo { value: false }, OperatorAnswerType::YesNo) if forwarded_followup_card => {
             anyhow::ensure!(
-                ctx.actor == LAST_STATUS_ACTOR_HUMAN,
+                !crate::answer_blocks::human_answer_guards_enabled(tx)? || ctx.actor == LAST_STATUS_ACTOR_HUMAN,
                 "Declining a forwarded follow-up proposal requires the repo owner."
             );
             if !proposal_id.is_empty() {
@@ -1179,15 +1187,19 @@ pub(super) fn apply_item_answer_in_tx(
                     tx,
                     Some(proposal_id),
                     None,
-                    "human declined forwarded follow-up proposal",
-                    boss_protocol::ProposalDecider::Human,
+                    &format!("{} declined forwarded follow-up proposal", ctx.actor),
+                    if ctx.actor == LAST_STATUS_ACTOR_HUMAN {
+                        boss_protocol::ProposalDecider::Human
+                    } else {
+                        boss_protocol::ProposalDecider::Coordinator
+                    },
                 )?;
             }
             if task.kind == TaskKind::Design
                 && let Some(project_id) = &task.project_id
             {
                 let project = query_project(tx, project_id)?.context("Missing forwarded follow-up project")?;
-                let basis = "human declined forwarded follow-up proposal";
+                let basis = format!("{} declined forwarded follow-up proposal", ctx.actor);
                 tx.execute(
                     "UPDATE projects SET status = 'archived', updated_at = ?2, last_status_actor = ?3,
                      status_basis = ?4 WHERE id = ?1",
@@ -1199,12 +1211,12 @@ pub(super) fn apply_item_answer_in_tx(
                     project.status,
                     ProjectStatus::Archived,
                     attribution.actor,
-                    basis,
+                    &basis,
                     ctx.now,
                 )?;
                 cascade_dependents_after_prereq_status_change(pending, tx, project_id, "archived", ctx.now)?;
             }
-            archive_reason = Some("human declined forwarded follow-up proposal".to_owned());
+            archive_reason = Some(format!("{} declined forwarded follow-up proposal", ctx.actor));
         }
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo)
             if question.complete_item_on_yes && ctx.is_canonical =>
@@ -1316,8 +1328,12 @@ pub(super) fn apply_item_answer_in_tx(
                     tx,
                     Some(proposal_id),
                     None,
-                    &format!("human declined forwarded follow-up proposal ({value})"),
-                    boss_protocol::ProposalDecider::Human,
+                    &format!("{} declined forwarded follow-up proposal ({value})", ctx.actor),
+                    if ctx.actor == LAST_STATUS_ACTOR_HUMAN {
+                        boss_protocol::ProposalDecider::Human
+                    } else {
+                        boss_protocol::ProposalDecider::Coordinator
+                    },
                 )?;
             }
             archive_reason = Some(value.clone());
@@ -1473,10 +1489,14 @@ pub(super) fn apply_item_answer_in_tx(
             },
         ) if question.question.answer_type.no_authorizes_file_count_bypass() => {
             anyhow::ensure!(
-                ctx.actor == LAST_STATUS_ACTOR_HUMAN,
+                !crate::answer_blocks::human_answer_guards_enabled(tx)? || ctx.actor == LAST_STATUS_ACTOR_HUMAN,
                 "File-count exceptions require the repo owner."
             );
-            let block = file_count_bypass_authorization_block(&question.question, spec, &timestamp);
+            let block = if ctx.actor == LAST_STATUS_ACTOR_HUMAN {
+                file_count_bypass_authorization_block(&question.question, spec, &timestamp)
+            } else {
+                authorization_block(&question.question, &timestamp, ctx.actor)
+            };
             let restart = restart_after_answer_from(
                 pending,
                 tx,

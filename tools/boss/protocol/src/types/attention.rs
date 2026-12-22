@@ -40,6 +40,9 @@ pub struct Attention {
     /// Captured answer: `"yes"`/`"no"`, chosen index/value, or free text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    /// Stored author of the answer, independent of whoever submits the group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_actor: Option<String>,
     // --- followup fields (populated when group.kind = "followup") ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_name: Option<String>,

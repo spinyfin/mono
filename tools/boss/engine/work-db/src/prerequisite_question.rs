@@ -452,7 +452,9 @@ fn park_behind(
             retired_question_ids,
             chain_labels,
             timestamp: &timestamp,
-            actor,
+            actor: crate::attentions::question_answer_actor(conn, question)?
+                .as_deref()
+                .unwrap_or(actor),
         })
     );
     super::description_guard::validate_description_update(&task.description, &description, false)?;

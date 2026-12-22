@@ -11,6 +11,9 @@ pub(crate) enum AnswerAuthor {
     BackgroundCoordinator,
     InteractiveCoordinator,
     Engine,
+    Boothby,
+    Progression,
+    Unknown,
 }
 
 impl AnswerAuthor {
@@ -19,7 +22,10 @@ impl AnswerAuthor {
             Ok(StatusActor::Human) => Self::Human,
             Ok(StatusActor::BgCoordinator) => Self::BackgroundCoordinator,
             Ok(StatusActor::Boss) => Self::InteractiveCoordinator,
-            Ok(StatusActor::Engine | StatusActor::Boothby | StatusActor::Progression) | Err(_) => Self::Engine,
+            Ok(StatusActor::Engine) => Self::Engine,
+            Ok(StatusActor::Boothby) => Self::Boothby,
+            Ok(StatusActor::Progression) => Self::Progression,
+            Err(_) => Self::Unknown,
         }
     }
 
@@ -32,13 +38,13 @@ impl AnswerAuthor {
             Self::Human => "Repo owner approval",
             Self::BackgroundCoordinator => "Background coordinator answer",
             Self::InteractiveCoordinator => "Interactive coordinator answer",
-            Self::Engine => "Recorded answer",
+            Self::Engine | Self::Boothby | Self::Progression | Self::Unknown => "Recorded answer",
         }
     }
 
     pub(crate) fn recorded_heading(self) -> &'static str {
         match self {
-            Self::Human | Self::Engine => "Recorded answer",
+            Self::Human | Self::Engine | Self::Boothby | Self::Progression | Self::Unknown => "Recorded answer",
             Self::BackgroundCoordinator => "Background coordinator answer",
             Self::InteractiveCoordinator => "Interactive coordinator answer",
         }
@@ -50,6 +56,9 @@ impl AnswerAuthor {
             Self::BackgroundCoordinator => "the background coordinator",
             Self::InteractiveCoordinator => "the interactive coordinator",
             Self::Engine => "the engine",
+            Self::Boothby => "Boothby",
+            Self::Progression => "the progression service",
+            Self::Unknown => "an unrecognised actor",
         }
     }
 
@@ -59,6 +68,9 @@ impl AnswerAuthor {
             Self::BackgroundCoordinator => "The background coordinator",
             Self::InteractiveCoordinator => "The interactive coordinator",
             Self::Engine => "The engine",
+            Self::Boothby => "Boothby",
+            Self::Progression => "The progression service",
+            Self::Unknown => "An unrecognised actor",
         }
     }
 }
@@ -213,4 +225,36 @@ pub(crate) fn file_count_bypass_authorization_block(
 The repo owner recorded this answer. It is explicit, human-granted approval to finish this change as a single PR by declaring `BYPASS_CHANGE_FILE_COUNT=Split-vs-bypass question answered {answer} by the repo owner on {timestamp}; one-PR exception for this PR only` in the commit description. Checkleft does not enforce the approved count. Before pushing, compare the non-deleted file count from `jj diff --stat` against the PR base with the approved bound above and ask again if it is over. It does not authorize bypassing any other check, raising any other limit, or using the exception on a different PR. State in the PR body that this file-count exception was approved by the repo owner on the date above.\n",
         question.text, spec.files, spec.limit, question.explanation, question.execution_id
     )
+}
+
+/// Answer-time policy shared by all owner-only refusal paths.
+pub(crate) fn human_answer_guards_enabled(conn: &rusqlite::Connection) -> anyhow::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = 'human_answer_guards'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
+
+#[cfg(test)]
+mod author_label_tests {
+    use super::*;
+
+    #[test]
+    fn service_and_unknown_authors_are_distinct_from_engine() {
+        assert_eq!(AnswerAuthor::from_actor("boothby").display_actor(), "Boothby");
+        assert_eq!(
+            AnswerAuthor::from_actor("progression").display_actor(),
+            "the progression service"
+        );
+        assert_eq!(
+            AnswerAuthor::from_actor("future_service").display_actor(),
+            "an unrecognised actor"
+        );
+        assert_eq!(AnswerAuthor::from_actor("engine").display_actor(), "the engine");
+    }
 }
