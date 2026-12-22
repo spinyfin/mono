@@ -1016,6 +1016,23 @@ async fn settle_with_remediation_options(
         };
         intent = refreshed;
     }
+    if !db.design_plan_merge_signoff_allows_continuation(
+        &candidate.work_item_id,
+        &candidate.pr_url,
+        current_head.as_deref(),
+    )? {
+        let _ = db.clear_design_plan_merge_approval(&candidate.work_item_id);
+        let end = MergeIntentEnd {
+            status: MERGE_INTENT_NEEDS_REVIEW,
+            reason: MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+            detail: Some(
+                "This design plan requires explicit Merge approval in Review for the current commit and plan."
+                    .to_owned(),
+            ),
+            decided_head_sha: current_head,
+        };
+        return end_request(db, &intent, end, parked_trunk.as_ref());
+    }
 
     // The bounce switch owns retries of reviews it admitted, independently of
     // the older semantic-delta switch. Turning it off stops new bounce batches.

@@ -191,6 +191,13 @@ async fn resume(
     let Some(head) = probe.head_ref_oid.as_deref().filter(|head| !head.is_empty()) else {
         return Ok(ResumeOutcome::Unchanged);
     };
+    if !db.design_plan_merge_signoff_allows_continuation(&candidate.work_item_id, &candidate.pr_url, Some(head))? {
+        let _ = db.clear_design_plan_merge_approval(&candidate.work_item_id);
+        return pause(
+            MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+            "Merge paused: this design plan requires explicit Merge approval in Review for the current commit.".into(),
+        );
+    }
     if intent.approved_head_sha.as_deref() != Some(head) {
         if db.merge_intent_repaired_head(&intent, head)? || db.merge_intent_repair_pending(&intent)? {
             // A quick automatic repair can finish between two observations,

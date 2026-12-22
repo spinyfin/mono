@@ -110,6 +110,19 @@ struct ReviewGuideViewerHeader: View {
                     .disclosureGroupStyle(.fullRow)
                 } else {
                     metadata(for: task)
+                    if let signoff = task.designPlanSignoff {
+                        DesignPlanSignoffView(
+                            signoff: signoff,
+                            compact: true,
+                            actionsDisabled: actionsDisabled,
+                            onOpenDesignDoc: chatModel.workItemDocPresentation(for: task) != nil
+                                ? { chatModel.openWorkItemDoc(task) }
+                                : nil,
+                            onRequestRevision: !["done", "archived"].contains(task.status)
+                                ? { chatModel.revisionComposerTaskID = task.id }
+                                : nil
+                        )
+                    }
                 }
                 if inlineGuide == nil { mergeFeedbackRow(for: task) }
             }

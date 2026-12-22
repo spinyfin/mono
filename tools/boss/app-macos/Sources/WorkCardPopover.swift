@@ -117,6 +117,19 @@ struct WorkCardPopoverView: View {
                 if let allowance = task.fileCountAllowance {
                     metadataRow("File count", value: allowance.summary)
                 }
+                if let signoff = task.designPlanSignoff {
+                    DesignPlanSignoffView(
+                        signoff: signoff,
+                        compact: true,
+                        actionsDisabled: !model.isConnected,
+                        onOpenDesignDoc: model.workItemDocPresentation(for: task) != nil
+                            ? { model.openWorkItemDoc(task) }
+                            : nil,
+                        onRequestRevision: !["done", "archived"].contains(task.status)
+                            ? { model.revisionComposerTaskID = task.id }
+                            : nil
+                    )
+                }
                 docRow
                 reviewGuideRow
                 if task.sourceAutomationId != nil, task.provenance == nil {

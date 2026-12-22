@@ -1623,6 +1623,13 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_count_allowance: Option<FileCountAllowance>,
 
+    /// Structured plan-size and scope-decision disclosures projected for a
+    /// design task whose plan is approved through the Merge action in Review.
+    /// Derived projection from `project_plan_proposals`, not a stored column.
+    /// Boxed to keep `Task` stack footprint small in unoptimised async frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_plan_signoff: Option<Box<crate::DesignPlanMergeSignoff>>,
+
     /// Resolved doc-link state for this work item, derived from the
     /// task's own `doc_*` columns. Independent of `kind`: any work item
     /// may carry a per-task doc pointer. The engine resolves those

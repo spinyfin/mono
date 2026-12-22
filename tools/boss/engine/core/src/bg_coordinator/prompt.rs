@@ -391,9 +391,10 @@ pub fn compose_turn_prompt(
     let forwarded_card_decision_enabled = db.forwarded_card_decision_enabled().unwrap_or(true);
     let workspace_retry_enabled = db.bg_coordinator_workspace_retry_enabled().unwrap_or(true);
     let forwarded_question_rewrites = db.forwarded_question_rewrites_enabled().unwrap_or(true);
-    let plan_review_guidance = boss_work_db::project_plans::editorial_review_guidance(
+    let plan_review_guidance = boss_work_db::project_plans::editorial_review_guidance_with_merge_approval(
         db.project_plan_value_review_enabled().unwrap_or(true),
         db.project_plan_scope_review_enabled().unwrap_or(true),
+        db.project_plan_merge_approval_enabled().unwrap_or(true),
     );
     let base_instruction = if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::DeferredScope {
         boss_work_db::deferred_scope_triage::GUIDANCE
@@ -775,14 +776,24 @@ mod followup_prompt_tests {
             .build();
         let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
         use boss_work_db::project_plans::{
-            EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE, EDITORIAL_REVIEW_SCOPE_CHECKS,
-            EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE, EDITORIAL_REVIEW_VALUE_CHECKS, editorial_review_guidance,
+            EDITORIAL_REVIEW_LEGACY_SCOPE_CHECKS, EDITORIAL_REVIEW_LEGACY_VALUE_CHECKS,
+            EDITORIAL_REVIEW_MERGE_SIGNOFF_VERDICT_CLAUSE, EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE,
+            EDITORIAL_REVIEW_SCOPE_CHECKS, EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE, EDITORIAL_REVIEW_VALUE_CHECKS,
+            editorial_review_guidance, editorial_review_guidance_with_merge_approval,
         };
         assert!(prompt.contains(&editorial_review_guidance(true, true)));
         assert!(prompt.contains(EDITORIAL_REVIEW_VALUE_CHECKS));
         assert!(prompt.contains(EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE));
         assert!(prompt.contains(EDITORIAL_REVIEW_SCOPE_CHECKS));
         assert!(prompt.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
+        assert!(prompt.contains(EDITORIAL_REVIEW_MERGE_SIGNOFF_VERDICT_CLAUSE));
+        db.set_project_plan_merge_approval(false).unwrap();
+        let merge_off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
+        assert!(merge_off_prompt.contains(&editorial_review_guidance_with_merge_approval(true, true, false)));
+        assert!(merge_off_prompt.contains(EDITORIAL_REVIEW_LEGACY_VALUE_CHECKS));
+        assert!(merge_off_prompt.contains(EDITORIAL_REVIEW_LEGACY_SCOPE_CHECKS));
+        assert!(!merge_off_prompt.contains(EDITORIAL_REVIEW_MERGE_SIGNOFF_VERDICT_CLAUSE));
+        db.set_project_plan_merge_approval(true).unwrap();
         db.set_project_plan_value_review(false).unwrap();
         let value_off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
         assert!(value_off_prompt.contains(&editorial_review_guidance(false, true)));

@@ -46,10 +46,27 @@ struct WorkNavigatorReview: View {
         pane.showsSurfacePicker ? selectedSurface : pane.defaultSurface
     }
 
+    private var liveRoot: WorkTask { model.task(withID: root.id) ?? root }
+
     var body: some View {
         let _ = NavigatorWorkCounters.shared.record(.reviewBody)
         VStack(alignment: .leading, spacing: 6) {
             actions
+            if let signoff = liveRoot.designPlanSignoff {
+                DesignPlanSignoffView(
+                    signoff: signoff,
+                    actionsDisabled: actionsDisabled,
+                    onReadInlineDesignDoc: (pane.attached != nil && surface != .attachedDoc)
+                        ? { selectedSurface = .attachedDoc }
+                        : nil,
+                    onOpenDesignDoc: model.workItemDocPresentation(for: liveRoot) != nil
+                        ? { model.openWorkItemDoc(liveRoot) }
+                        : nil,
+                    onRequestRevision: !["done", "archived"].contains(liveRoot.status)
+                        ? { model.revisionComposerTaskID = liveRoot.id }
+                        : nil
+                )
+            }
             guide
         }
         .environmentObject(model)
@@ -288,8 +305,15 @@ struct WorkNavigatorReview: View {
                 base = "\(reason). Merge is not currently available; the engine updates readiness as work and checks progress."
             }
         }
+        var extras: [String] = []
         if let allowance = root.fileCountAllowance {
-            return "\(base) · \(allowance.summary)"
+            extras.append(allowance.summary)
+        }
+        if let signoff = root.designPlanSignoff {
+            extras.append("\(signoff.sizeSummary) · \(signoff.approvalStatement)")
+        }
+        if !extras.isEmpty {
+            return ([base] + extras).joined(separator: " · ")
         }
         return base
     }

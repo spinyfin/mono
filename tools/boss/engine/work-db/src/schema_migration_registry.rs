@@ -1286,6 +1286,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: project_plans::migrate_editorial_review,
         },
         Migration {
+            id: project_plans::MERGE_SIGNOFF_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: project_plans::migrate_merge_signoff,
+        },
+        Migration {
             id: project_plans::MIGRATION_ID.into(),
             legacy_version: None,
             apply: project_plans::migrate,

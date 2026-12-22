@@ -1449,6 +1449,38 @@ async fn resubmit_intent(
     if ended_since_snapshot(ctx, member) {
         return;
     }
+    let current_head = ctx
+        .work_db
+        .get_pr_status_snapshot(&member.intent.work_item_id)
+        .ok()
+        .flatten()
+        .and_then(|s| s.head_sha)
+        .filter(|sha| !sha.is_empty());
+    if !ctx
+        .work_db
+        .design_plan_merge_signoff_allows_continuation(
+            &member.intent.work_item_id,
+            &member.intent.pr_url,
+            current_head.as_deref(),
+        )
+        .unwrap_or(true)
+    {
+        let _ = ctx
+            .work_db
+            .clear_design_plan_merge_approval(&member.intent.work_item_id);
+        let _ = ctx.work_db.retire_trunk_merge_intent(&member.intent.id, "cancelled");
+        let _ = ctx
+            .work_db
+            .set_task_merge_queue_state(&member.intent.work_item_id, None, None);
+        ctx.publisher
+            .publish_work_item_changed(
+                &member.product_id,
+                &member.intent.work_item_id,
+                "trunk_merge_signoff_review_required",
+            )
+            .await;
+        return;
+    }
     let request = SubmitPullRequestRequest::builder()
         .repo(repo.clone())
         .pr(TrunkPrRef::new(member.intent.pr_number as u64))

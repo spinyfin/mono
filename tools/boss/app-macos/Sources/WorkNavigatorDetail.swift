@@ -69,6 +69,20 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
                     .id(root.id)
             }
             .padding(12)
+            .sheet(isPresented: Binding(
+                get: { model.revisionComposerTaskID == root.id },
+                set: { presented in
+                    if !presented, model.revisionComposerTaskID == root.id {
+                        model.cancelRevisionComposer()
+                    }
+                }
+            )) {
+                WorkRevisionComposer(
+                    taskName: root.name,
+                    onSubmit: { model.submitRevision(parentTaskID: root.id, description: $0) },
+                    onCancel: { model.cancelRevisionComposer() }
+                )
+            }
         } else {
             ContentUnavailableView("Select a task", systemImage: "sidebar.left",
                                    description: Text("See its brief, activity and review here."))

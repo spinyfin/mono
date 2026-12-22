@@ -147,9 +147,10 @@ final class WorkCardSnapshotTests: XCTestCase {
         "parkedReason",
         "parkedUntil",
         "parkedVia",
-        // Origin and creation time show in the card popover, which reads the task.
+        // Origin, creation time, and design-plan review disclosures show in the popover/Navigator.
         "createdAt",
         "provenance",
+        "designPlanSignoff",
     ]
 
     /// Fails when a new stored property is added to `WorkTask` without
@@ -249,6 +250,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         other.parkedReason = "not now"
         other.parkedVia = "direct"
         other.parkedUntil = "1800590000"
+        other.designPlanSignoff = WorkDesignPlanSignoff(state: .pendingMerge, reviewedPrHeadSha: "0720827", currentPrHeadSha: "0720827", inScopeEntryCount: 13, deferredEntryCount: 0, estimatedChangedFiles: 190, estimatedChangedLines: 3120, sizeSignoffRequired: true, sizeNote: nil, sizeSummary: "13 tasks", scopeDecisions: [], approvalStatement: "Choosing Merge approves this plan.", blocksMerge: false, mergeBlockedReason: nil)
 
         let context = WorkCardSnapshotContext(column: .backlog)
         let a = WorkCardSnapshot.build(task: base, context: context)
@@ -359,6 +361,9 @@ final class WorkCardSnapshotTests: XCTestCase {
             }),
             ("parkedUntil", { t in
                 var t = t; t.parkedUntil = "1800590000"; return t
+            }),
+            ("designPlanSignoff", { t in
+                var t = t; t.designPlanSignoff = WorkDesignPlanSignoff(state: .pendingMerge, reviewedPrHeadSha: "0720827", currentPrHeadSha: "0720827", inScopeEntryCount: 4, deferredEntryCount: 0, estimatedChangedFiles: 48, estimatedChangedLines: 820, sizeSignoffRequired: false, sizeNote: nil, sizeSummary: "4 tasks", scopeDecisions: ["Decision S1"], approvalStatement: "Merge approves.", blocksMerge: false, mergeBlockedReason: nil); return t
             }),
         ]
 

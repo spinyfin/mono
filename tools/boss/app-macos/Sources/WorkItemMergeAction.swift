@@ -37,6 +37,9 @@ struct WorkItemMergeAction: View {
             if task.deletedAt != nil || task.status == "archived" { return "Item is archived" }
             if task.mergeQueueState != nil { return "Merge already requested" }
             if !task.isMergeWhenReadyEligible {
+                if let blocked = task.designPlanSignoff?.mergeBlockedReason, task.designPlanSignoff?.blocksMerge == true {
+                    return blocked
+                }
                 if task.blockedReason == "review_feedback" { return "Resolve review feedback before requesting a merge" }
                 if task.blockedReason == "merge_conflict" { return "Resolve the merge conflict state before requesting a merge" }
                 return "Item must be ready for review before requesting a merge"

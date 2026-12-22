@@ -2206,6 +2206,7 @@ impl WorkDb {
                 GatekeeperResolution::DeferredScope { .. }
                 | GatekeeperResolution::CandidateReview { .. }
                 | GatekeeperResolution::ProjectPlanReview { .. }
+                | GatekeeperResolution::ProjectPlanMergeSignoff { .. }
                 | GatekeeperResolution::FleetEpisode { .. }
                 | GatekeeperResolution::CiClassify { .. }
                 | GatekeeperResolution::CiRefund { .. }

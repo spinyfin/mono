@@ -285,6 +285,7 @@ pub enum ProjectPlanReviewStatus {
     #[default]
     Pending,
     Approved,
+    AwaitingMergeApproval,
     ChangesRequested,
     Escalated,
 }
@@ -294,6 +295,7 @@ impl ProjectPlanReviewStatus {
         match self {
             Self::Pending => "pending",
             Self::Approved => "approved",
+            Self::AwaitingMergeApproval => "awaiting_merge_approval",
             Self::ChangesRequested => "changes_requested",
             Self::Escalated => "escalated",
         }
@@ -313,6 +315,7 @@ impl std::str::FromStr for ProjectPlanReviewStatus {
         match s {
             "pending" => Ok(Self::Pending),
             "approved" => Ok(Self::Approved),
+            "awaiting_merge_approval" => Ok(Self::AwaitingMergeApproval),
             "changes_requested" => Ok(Self::ChangesRequested),
             "escalated" => Ok(Self::Escalated),
             other => Err(format!("unknown project plan review status `{other}`")),
@@ -326,6 +329,7 @@ impl std::str::FromStr for ProjectPlanReviewStatus {
 #[serde(rename_all = "snake_case")]
 pub enum ProjectPlanReviewVerdict {
     Approve,
+    MergeSignoff,
     RequestChanges,
     Escalate,
 }
@@ -334,6 +338,7 @@ impl ProjectPlanReviewVerdict {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Approve => "approve",
+            Self::MergeSignoff => "merge_signoff",
             Self::RequestChanges => "request_changes",
             Self::Escalate => "escalate",
         }
@@ -352,6 +357,7 @@ impl std::str::FromStr for ProjectPlanReviewVerdict {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "approve" => Ok(Self::Approve),
+            "merge_signoff" => Ok(Self::MergeSignoff),
             "request_changes" => Ok(Self::RequestChanges),
             "escalate" => Ok(Self::Escalate),
             other => Err(format!("unknown project plan review verdict `{other}`")),
@@ -407,9 +413,106 @@ pub struct ProjectPlanEditorialReview {
     pub review_event_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_question_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_disclosures: Option<ProjectPlanMergeDisclosures>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_approval: Option<ProjectPlanMergeApproval>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub history: Vec<ProjectPlanReviewRound>,
+}
+
+/// Structured plan-size and verbatim `## Scope vs. the ask` disclosures
+/// cleared by editorial review to be approved through the owner's deliberate
+/// Merge action in Review on the exact reviewed PR head and plan.
+#[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[builder(on(String, into))]
+pub struct ProjectPlanMergeDisclosures {
+    pub proposal_id: String,
+    pub reviewed_pr_url: String,
+    pub reviewed_pr_head_sha: String,
+    #[serde(default)]
+    #[builder(default)]
+    pub size_signoff_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_note: Option<String>,
+    pub in_scope_entry_count: usize,
+    #[serde(default)]
+    #[builder(default)]
+    pub deferred_entry_count: usize,
+    pub estimated_changed_files: usize,
+    pub estimated_changed_lines: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub scope_decisions: Vec<String>,
+}
+
+/// Deliberate human Merge decision bound to one exact project-plan submission
+/// and one exact reviewed design-PR head commit.
+#[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[builder(on(String, into))]
+pub struct ProjectPlanMergeApproval {
+    pub approved_proposal_id: String,
+    pub approved_pr_url: String,
+    pub approved_head_sha: String,
+    pub approved_at: String,
+    pub approved_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+}
+
+/// User-facing state of a design PR's plan size and scope signoff in Review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignPlanMergeSignoffState {
+    PendingMerge,
+    MergeRequested,
+    StaleHead,
+    Approved,
+}
+
+impl DesignPlanMergeSignoffState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PendingMerge => "pending_merge",
+            Self::MergeRequested => "merge_requested",
+            Self::StaleHead => "stale_head",
+            Self::Approved => "approved",
+        }
+    }
+}
+
+/// Engine-computed disclosure card projected onto a design [`crate::Task`]
+/// so Review surfaces display plan size, verbatim scope decisions, and what
+/// Merge approves before the user acts.
+#[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[builder(on(String, into))]
+pub struct DesignPlanMergeSignoff {
+    pub state: DesignPlanMergeSignoffState,
+    pub reviewed_pr_head_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_pr_head_sha: Option<String>,
+    pub in_scope_entry_count: usize,
+    #[serde(default)]
+    #[builder(default)]
+    pub deferred_entry_count: usize,
+    pub estimated_changed_files: usize,
+    pub estimated_changed_lines: usize,
+    #[serde(default)]
+    #[builder(default)]
+    pub size_signoff_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_note: Option<String>,
+    pub size_summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub scope_decisions: Vec<String>,
+    pub approval_statement: String,
+    #[serde(default)]
+    #[builder(default)]
+    pub blocks_merge: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_blocked_reason: Option<String>,
 }
 
 /// A row in `project_plan_proposals`: the latest valid plan for a design task.

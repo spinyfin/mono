@@ -603,6 +603,10 @@ impl Populator {
                     "stored project plan for design task {} is still pending background coordinator editorial review (round {round})",
                     stored.design_task_id
                 ),
+                ProjectPlanReviewStatus::AwaitingMergeApproval => format!(
+                    "stored project plan for design task {} is awaiting the repo owner's explicit Merge approval of its plan size and scope disclosures (round {round})",
+                    stored.design_task_id
+                ),
                 ProjectPlanReviewStatus::ChangesRequested => {
                     let findings = if stored.review.findings.is_empty() {
                         stored

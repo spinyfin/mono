@@ -409,16 +409,20 @@ impl WorkDb {
                 .is_some_and(|bound| !merge_evidence::same_binding(bound, pr_url));
 
         let now = now_string();
-        // An open major deferred-scope owner decision holds the originating
-        // item in `blocked` / `awaiting_operator_answer` across PR delivery so
-        // the PR binds cleanly without withdrawing the owner's question.
+        // An open major deferred-scope owner decision (or any other open
+        // worker question holding the item in `awaiting_operator_answer`)
+        // keeps the item in `blocked` across PR delivery so the PR binds
+        // cleanly without clearing an unresolved pending question.
         let held_by_major_deferred_scope = !stale_merge
             && matches!(
                 target,
                 WorkerPrCompletionTarget::InReview | WorkerPrCompletionTarget::PendingReview
             )
             && !task.status.is_terminal()
-            && crate::deferred_scope_owner_gate::has_open_question_for_item(&tx, &task.id)?;
+            && (crate::deferred_scope_owner_gate::has_open_question_for_item(&tx, &task.id)?
+                || (task.status == TaskStatus::Blocked
+                    && task.blocked_reason.as_deref() == Some("awaiting_operator_answer")
+                    && crate::gatekeeper::has_open_worker_card(&tx, &task.id)?));
         // Compute the new status. The chore can only advance — if it
         // is already past the target column (`done` / `archived`), we
         // keep the existing status. `PendingReview` holds the task in
@@ -2000,6 +2004,19 @@ impl WorkDb {
         pr_url: &str,
         background_coordinator_enabled: bool,
     ) -> Result<MergeObservation> {
+        self.observe_chore_pr_merged_with_plan_gate_at_head(work_item_id, pr_url, None, background_coordinator_enabled)
+    }
+
+    /// Merge-driven completion carrying the GitHub-observed merged head SHA so
+    /// head-bound design plan Merge signoff is verified against the commit that
+    /// actually landed before finalizing plan approval.
+    pub fn observe_chore_pr_merged_with_plan_gate_at_head(
+        &self,
+        work_item_id: &str,
+        pr_url: &str,
+        merged_head_sha: Option<&str>,
+        background_coordinator_enabled: bool,
+    ) -> Result<MergeObservation> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
@@ -2074,6 +2091,16 @@ impl WorkDb {
         // `isInMergingSection` (see `Models.swift`) misroute the task into
         // the kanban's "Merging" section instead of the normal Done/recency
         // buckets.
+        if task.kind == TaskKind::Design {
+            crate::project_plans::finalize_merge_approved_design_plan_in_tx(
+                &tx,
+                &task.id,
+                pr_url,
+                merged_head_sha,
+                background_coordinator_enabled,
+                &now,
+            )?;
+        }
         crate::task_status_audit::execute(
             &tx,
             "mark_chore_pr_merged",
@@ -2081,6 +2108,7 @@ impl WorkDb {
             "UPDATE tasks
              SET status             = 'done',
                  pr_url             = ?2,
+                 pr_head_sha        = COALESCE(NULLIF(TRIM(?4), ''), pr_head_sha),
                  updated_at         = ?3,
                  last_status_actor  = 'engine',
                  blocked_reason     = NULL,
@@ -2089,7 +2117,7 @@ impl WorkDb {
                  merge_queue_detail = NULL,
                  completed_at       = COALESCE(completed_at, ?3)
              WHERE id = ?1",
-            params![task.id, pr_url, now],
+            params![task.id, pr_url, now, merged_head_sha],
         )?;
         cascade_dependents_after_prereq_status_change(&mut pending, &tx, &task.id, "done", &now)?;
         // merge_order sequencing (direction 2): order the pair. Any in-flight
