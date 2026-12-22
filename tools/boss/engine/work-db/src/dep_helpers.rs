@@ -1248,6 +1248,12 @@ pub fn cascade_dependents_after_prereq_status_change(
         return Ok(());
     }
     let dependents = deps::dependents_of(conn, prereq_id, Some("blocks"))?;
+    // Capture split declarations before graph repair removes stale edges.
+    for edge in &dependents {
+        if deps::status_satisfies(new_prereq_status) {
+            crate::split_prerequisite_resume::resume(pending, conn, &edge.dependent_id, now_epoch, None)?;
+        }
+    }
     for cleared_dependent_id in deps::clear_satisfied_same_chain_revision_edges_for_prereq(conn, prereq_id)? {
         stage_task_board_change(pending, conn, &cleared_dependent_id)?;
     }
@@ -1255,6 +1261,14 @@ pub fn cascade_dependents_after_prereq_status_change(
         deps::drop_stale_blocks_edges(conn, prereq_id)?;
     }
     for edge in dependents {
+        let pending_split = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
+            [crate::split_prerequisite_requests::request_key(&edge.dependent_id)],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if pending_split && crate::split_prerequisite_resume::enabled(conn)? {
+            continue;
+        }
         repair_stale_dependency_graph(pending, conn, &edge.dependent_id, now_epoch)?;
     }
     Ok(())

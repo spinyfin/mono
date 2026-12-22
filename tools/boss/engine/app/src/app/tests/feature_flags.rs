@@ -1233,6 +1233,29 @@ async fn experiment_state_request_returns_the_complete_committed_pair() {
 }
 
 #[tokio::test]
+async fn split_prerequisite_resume_is_mirrored_at_startup_set_and_unset() {
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    let name = boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG;
+    assert_eq!(state.work_db.get_metadata(name).unwrap().as_deref(), Some("true"));
+    set(&state, &sink, "off", name, false, Some("bossctl")).await;
+    assert_eq!(state.work_db.get_metadata(name).unwrap().as_deref(), Some("false"));
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: name.into(),
+            source: Some("bossctl".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "unset").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    assert_eq!(state.work_db.get_metadata(name).unwrap().as_deref(), Some("true"));
+}
+
+#[tokio::test]
 async fn light_review_fallback_switch_is_listed_and_mirrored_on_set_and_unset() {
     let (state, _dir) = test_server_state();
     let sink = make_session_sink();

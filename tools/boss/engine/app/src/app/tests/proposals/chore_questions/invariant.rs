@@ -352,12 +352,21 @@ async fn exercise(kind: &TaskKind, status: &TaskStatus, payload: Value, answer: 
 #[tokio::test]
 async fn over_limit_split_on_in_review_creates_the_prerequisite_without_a_question() {
     for kind in [TaskKind::ProjectTask, TaskKind::Chore] {
-        over_limit_split_in_review_for_kind(&kind).await;
+        for resume_on_completion in [true, false] {
+            over_limit_split_in_review_for_kind(&kind, resume_on_completion).await;
+        }
     }
 }
 
-async fn over_limit_split_in_review_for_kind(kind: &TaskKind) {
+async fn over_limit_split_in_review_for_kind(kind: &TaskKind, resume_on_completion: bool) {
     let (state, _dir, execution, task) = fixture(kind, &TaskStatus::InReview, false);
+    state
+        .work_db
+        .set_metadata(
+            boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG,
+            &resume_on_completion.to_string(),
+        )
+        .unwrap();
     submitted(
         call_with_peer(
             &state,
@@ -412,19 +421,32 @@ async fn over_limit_split_in_review_for_kind(kind: &TaskKind) {
         )
         .unwrap();
     assert_eq!(created, 1, "{kind:?}");
-    let continuation: String = state
+    let continuation: Option<(String, String, Option<String>)> = state
         .work_db
         .connect()
         .unwrap()
         .query_row(
-            "SELECT id FROM tasks
+            "SELECT id, status, blocked_reason FROM tasks
              WHERE kind = 'revision' AND deleted_at IS NULL
-               AND status = 'blocked' AND blocked_reason = 'dependency'
+               AND parent_task_id = ?1
              ORDER BY created_at DESC, id DESC LIMIT 1",
-            [],
-            |row| row.get(0),
+            [&task],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
+        .optional()
         .unwrap();
+    let waiting_item = if resume_on_completion {
+        assert!(
+            continuation.is_none(),
+            "the revision is created when the prerequisite completes"
+        );
+        task
+    } else {
+        let (id, status, reason) = continuation.expect("flag OFF retains the split-time waiting revision");
+        assert_eq!(status, "blocked");
+        assert_eq!(reason.as_deref(), Some("dependency"));
+        id
+    };
     let edge: i64 = state
         .work_db
         .connect()
@@ -433,9 +455,9 @@ async fn over_limit_split_in_review_for_kind(kind: &TaskKind) {
             "SELECT COUNT(*) FROM work_item_dependencies
              WHERE dependent_id = ?1 AND relation = 'blocks'
                AND prerequisite_id IN (SELECT id FROM tasks WHERE name = 'Extract the first capability')",
-            [&continuation],
+            [&waiting_item],
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(edge, 1, "continuation {continuation} {kind:?}");
+    assert_eq!(edge, 1, "waiting item {waiting_item} {kind:?}");
 }
