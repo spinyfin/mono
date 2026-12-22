@@ -163,6 +163,7 @@ final class WorkSwitcherTitlebarHost {
     private var titlebarWindowResizeToken: NSObjectProtocol?
     private var splitResizeToken: NSObjectProtocol?
     private var isPresented = false
+    private var chromeTimer: Timer?
     private var lastReportedMounted = false
 
     /// Called whenever the host gains or loses a usable titlebar frame.
@@ -196,6 +197,19 @@ final class WorkSwitcherTitlebarHost {
                     self?.layoutIfNeeded()
                 }
             }
+        }
+
+        if isPresented, chromeTimer == nil {
+            // AppKit reparents and animates full-screen chrome without a public
+            // reveal notification. Sample actual geometry, never pointer position.
+            let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.layoutIfNeeded() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            chromeTimer = timer
+        } else if !isPresented {
+            chromeTimer?.invalidate()
+            chromeTimer = nil
         }
 
         guard isPresented else {
@@ -236,7 +250,9 @@ final class WorkSwitcherTitlebarHost {
             reportMounted(false)
             return
         }
-        container.frame = frame
+        if container.frame != frame {
+            container.frame = frame
+        }
         container.isHidden = false
         reportMounted(true)
     }
@@ -249,6 +265,8 @@ final class WorkSwitcherTitlebarHost {
     }
 
     private func detachFromWindowKeepingContainer() {
+        chromeTimer?.invalidate()
+        chromeTimer = nil
         let center = NotificationCenter.default
         if let windowResizeToken {
             center.removeObserver(windowResizeToken)
@@ -331,7 +349,7 @@ final class WorkSwitcherTitlebarHost {
             return nil
         }
         let sidebarRect = convert(sidebarView.bounds, from: sidebarView, to: titlebarView)
-        let originX = max(0, sidebarRect.minX)
+        var originX = max(0, sidebarRect.minX)
         var maxX = sidebarRect.maxX
 
         if let toggleItem = window.toolbar?.items.first(where: {
@@ -342,6 +360,24 @@ final class WorkSwitcherTitlebarHost {
             if toggleRect.minX > originX && toggleRect.minX < maxX {
                 maxX = toggleRect.minX - 4
             }
+        }
+
+        if window.styleMask.contains(.fullScreen) {
+            let buttons = titlebarCandidateWindows(for: window).flatMap { candidate in
+                [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
+                    .compactMap { candidate.standardWindowButton($0) }
+            }
+            let visibleFrames = buttons.compactMap { button -> NSRect? in
+                guard isEffectivelyVisible(button), let buttonWindow = button.window,
+                      buttonWindow.isVisible, buttonWindow.alphaValue > 0 else { return nil }
+                // Hidden full-screen chrome can remain ordered above the
+                // screen. Its local view frames alone then look visible.
+                let screenFrame = buttonWindow.convertToScreen(button.convert(button.visibleRect, to: nil))
+                guard let screen = window.screen, screen.frame.intersects(screenFrame) else { return nil }
+                let frame = convert(button.bounds, from: button, to: titlebarView)
+                return frame.intersects(titlebarView.bounds) ? frame : nil
+            }
+            originX = leadingEdge(normal: originX, visibleButtonFrames: visibleFrames)
         }
 
         let width = max(0, maxX - originX)
@@ -358,6 +394,23 @@ final class WorkSwitcherTitlebarHost {
         let height = min(barRect.height, max(28, fittingHeight > 0 ? fittingHeight : 34))
         let y = barRect.minY + (barRect.height - height) / 2
         return NSRect(x: originX, y: y, width: width, height: height)
+    }
+
+    /// The header already supplies the same 8pt leading padding as the
+    /// windowed sidebar. Start its container at the buttons' trailing edge
+    /// so that existing padding supplies the gap, without reserving space
+    /// when the buttons disappear.
+    static func leadingEdge(normal: CGFloat, visibleButtonFrames: [NSRect]) -> CGFloat {
+        max(normal, visibleButtonFrames.map(\.maxX).max() ?? normal)
+    }
+
+    static func isEffectivelyVisible(_ view: NSView) -> Bool {
+        var ancestor: NSView? = view
+        while let current = ancestor {
+            if current.isHidden || current.alphaValue <= 0 { return false }
+            ancestor = current.superview
+        }
+        return !view.visibleRect.isEmpty
     }
 
     /// Native full screen can reparent the toolbar into an

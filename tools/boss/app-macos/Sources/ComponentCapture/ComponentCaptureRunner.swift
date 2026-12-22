@@ -230,7 +230,7 @@ enum ComponentCaptureRenderer {
             .background(Color(nsColor: .windowBackgroundColor))
             .environment(\.colorScheme, job.appearance.colorScheme)
 
-        let window = NSWindow(
+        let window = scene.makeWindow?(context) ?? NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled, .resizable],
             backing: .buffered,

@@ -72,6 +72,8 @@ struct ComponentCaptureScene {
     let states: [String]
     /// Other spellings accepted for those states, not shown by `--list`.
     var stateAliases: [String] = []
+    /// Native window fixtures for components that depend on window chrome.
+    var makeWindow: (@MainActor (ComponentCaptureContext) -> NSWindow)? = nil
     /// Drive dynamic fixtures after initial layout, immediately before capture.
     /// Unlike the ordinary settle phase, this can preserve a transient state.
     var prepareCapture: (@MainActor (NSView, ComponentCaptureContext) throws -> Void)? = nil
@@ -120,6 +122,7 @@ enum ComponentCaptureRegistry {
         NavigatorBriefComponentScene.scene,
         NavigatorDescriptionDatesComponentScene.scene,
         NavigatorSidebarComponentScene.scene,
+        WorkSwitcherChromeComponentScene.scene,
         BedrockConcurrencyComponentScene.scene,
         DriverTrafficLevelsComponentScene.scene,
         CoordinatorAgentModesComponentScene.scene,
