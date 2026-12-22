@@ -6,7 +6,6 @@ edition = "2024"
 [dependencies]
 boss-worker-processes = { path = "../../worker-processes", optional = true }
 tempfile = { workspace = true, optional = true }
-boss-worker-processes = { path = "../../worker-processes", optional = true }
 boss-rpc-handler-context = { path = "../rpc-handler-context" }
 boss-rpc-read-admission = { path = "../rpc-read-admission" }
 boss-rpc-reporting = { path = "../rpc-reporting" }

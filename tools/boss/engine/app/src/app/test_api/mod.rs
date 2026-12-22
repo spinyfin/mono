@@ -5,8 +5,16 @@
 //! signatures never mention `ServerState`. Compiled into the app fixture rlib
 //! (`feature = "test-support"`) and into remaining in-crate `app_test`.
 
+mod board_dispatch;
+pub use board_dispatch::*;
 pub(crate) mod fixtures;
 mod handlers;
+pub mod proposal_fixtures;
+pub mod proposal_prelude;
+pub mod proposal_probes;
+pub mod proposal_server;
+pub(in crate::app) mod socket_peer;
+pub mod tmux_stub;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -138,6 +146,8 @@ pub struct TestServer {
         Arc<dyn boss_engine_runtime::external_tracker::credentials::TrackerCredentialResolver>,
     pub syspolicyd_health: Arc<boss_engine_runtime::syspolicyd_monitor::SyspolicydHealth>,
     pub dispatch_events: Arc<dyn boss_dispatch_events::DispatchEventSink>,
+    pub dispatch_event_root: std::path::PathBuf,
+    pub spawn_health: Arc<boss_engine_runtime::spawn_health::SpawnHealthTracker>,
     pub attachment_store: boss_engine_attachments::AttachmentStore,
     pub progression_launch_backoff: Arc<boss_engine_runtime::progression_sweep::LaunchBackoffSignal>,
     pub anthropic_api_key: Option<String>,
@@ -245,6 +255,8 @@ fn wrap_state(state: Arc<ServerState>) -> TestServer {
         tracker_credential_resolver: state.tracker_credential_resolver.clone(),
         syspolicyd_health: state.syspolicyd_health.clone(),
         dispatch_events: state.dispatch_events.clone(),
+        dispatch_event_root: state.dispatch_event_root.clone(),
+        spawn_health: state.spawn_health.clone(),
         attachment_store: boss_engine_attachments::AttachmentStore::at(state.attachment_store.root().to_path_buf()),
         progression_launch_backoff: state.progression_launch_backoff.clone(),
         anthropic_api_key: state.anthropic_api_key.clone(),
