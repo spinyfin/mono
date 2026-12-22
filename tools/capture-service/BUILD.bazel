@@ -113,12 +113,9 @@ rust_test(
     crate_root = "tests/jobs.rs",
     data = ["//tools/capture-service/runner:capture-runner"],
     edition = "2024",
-    # One thread: `real_runner_processes_fail_a_job_and_verify_its_cleanup`
-    # forks a runner child that inherits every other test's `service.lock` fd
-    # between fork and exec. A concurrent case that `drop(jobs)` then
-    # `root.open` then sees WouldBlock, even though each case has its own
-    # tempdir. `catch_unwind` in the crash-before-publish case is not the
-    # contention; do not restore parallelism after removing that unwind.
+    # Runs single-threaded: the real-runner case forks a child that briefly
+    # inherits other cases' service.lock descriptors, which makes a concurrent
+    # root.open fail with WouldBlock.
     env = {"RUST_TEST_THREADS": "1"},
     rustc_env = {"RUNNER_BIN": "$(rootpath //tools/capture-service/runner:capture-runner)"},
     deps = [

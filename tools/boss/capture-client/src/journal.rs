@@ -1,12 +1,14 @@
 //! SQLite commits the mapping before any submission. A process lock prevents
-//! two routers from racing the same journal. Unknown outcomes are never evicted.
+//! two writers from racing the same journal. Read-only opens skip the lock so
+//! diagnostics can inspect a live consumer's journal. Unknown outcomes are
+//! never evicted.
 use crate::Host;
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Ceiling on stored mappings. Completed rows older than
 /// [`COMPLETED_RETENTION_MS`] are dropped on insert and by `archive`.
@@ -17,7 +19,8 @@ pub const COMPLETED_RETENTION_MS: u64 = 8 * 24 * 60 * 60 * 1000;
 
 pub(crate) struct Journal {
     db: Mutex<Connection>,
-    _lock: File,
+    _lock: Option<File>,
+    writable: bool,
 }
 
 pub(crate) struct Mapping {
@@ -32,6 +35,14 @@ pub(crate) fn unix_ms() -> Result<u64> {
 
 impl Journal {
     pub fn open(directory: &Path) -> Result<Self> {
+        Self::open_with_inspection(directory, false)
+    }
+
+    pub fn open_diagnostic(directory: &Path) -> Result<Self> {
+        Self::open_with_inspection(directory, true)
+    }
+
+    fn open_with_inspection(directory: &Path, inspect_if_locked: bool) -> Result<Self> {
         std::fs::create_dir_all(directory)?;
         let directory = std::fs::canonicalize(directory)?;
         #[cfg(unix)]
@@ -47,7 +58,13 @@ impl Journal {
             .truncate(false)
             .write(true)
             .open(directory.join("router.lock"))?;
-        lock.try_lock().context("another capture router owns this journal")?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) if inspect_if_locked => {
+                return Self::open_read_only(&directory);
+            }
+            Err(error) => return Err(error).context("another capture router owns this journal"),
+        }
         let db = Connection::open(directory.join("requests.sqlite"))?;
         db.execute_batch(
             "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
@@ -59,17 +76,24 @@ impl Journal {
                 completed_unix_ms INTEGER
             );",
         )?;
-        let has_completed: i64 = db.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name='completed_unix_ms'",
-            [],
-            |r| r.get(0),
-        )?;
-        if has_completed == 0 {
-            db.execute("ALTER TABLE requests ADD COLUMN completed_unix_ms INTEGER", [])?;
-        }
         Ok(Self {
             db: Mutex::new(db),
-            _lock: lock,
+            _lock: Some(lock),
+            writable: true,
+        })
+    }
+
+    /// Inspect an existing journal without taking `router.lock`. Writes fail.
+    pub fn open_read_only(directory: &Path) -> Result<Self> {
+        let directory = std::fs::canonicalize(directory).context("capture journal directory")?;
+        let db = Connection::open_with_flags(directory.join("requests.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .context("cannot open capture journal read-only")?;
+        db.busy_timeout(Duration::from_millis(500))?;
+        db.pragma_update(None, "query_only", true)?;
+        Ok(Self {
+            db: Mutex::new(db),
+            _lock: None,
+            writable: false,
         })
     }
 
@@ -90,7 +114,13 @@ impl Journal {
         .transpose()
     }
 
+    pub(crate) fn writable(&self) -> Result<()> {
+        ensure!(self.writable, "capture journal is read-only");
+        Ok(())
+    }
+
     pub fn insert(&self, id: &str, hash: &str, host: &Host) -> Result<()> {
+        self.writable()?;
         let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let cutoff = unix_ms()?.saturating_sub(COMPLETED_RETENTION_MS) as i64;
         db.execute(
@@ -114,6 +144,7 @@ impl Journal {
 
     /// Only a definitive rejection of this submission permits routing elsewhere.
     pub fn rejected(&self, id: &str) -> Result<()> {
+        self.writable()?;
         self.db
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -122,6 +153,7 @@ impl Journal {
     }
 
     pub fn refuse(&self, id: &str, code: tonic::Code) -> Result<()> {
+        self.writable()?;
         self.db.lock().unwrap_or_else(|e| e.into_inner()).execute(
             "UPDATE requests SET refusal=?, completed_unix_ms=? WHERE id=?",
             params![code as i32, unix_ms()? as i64, id],
@@ -130,6 +162,9 @@ impl Journal {
     }
 
     pub fn completed(&self, id: &str, at_unix_ms: u64) -> Result<()> {
+        if !self.writable {
+            return Ok(());
+        }
         self.db.lock().unwrap_or_else(|e| e.into_inner()).execute(
             "UPDATE requests SET completed_unix_ms=? WHERE id=? AND completed_unix_ms IS NULL",
             params![at_unix_ms as i64, id],
@@ -138,6 +173,7 @@ impl Journal {
     }
 
     pub fn archive(&self, older_than_unix_ms: u64) -> Result<u64> {
+        self.writable()?;
         let cutoff = i64::try_from(older_than_unix_ms).unwrap_or(i64::MAX);
         let n = self.db.lock().unwrap_or_else(|e| e.into_inner()).execute(
             "DELETE FROM requests WHERE completed_unix_ms IS NOT NULL AND completed_unix_ms <= ?",
@@ -215,5 +251,23 @@ mod tests {
         );
         assert_eq!(journal.archive(u64::MAX).unwrap(), 1);
         assert!(journal.get("r").unwrap().is_none());
+    }
+
+    #[test]
+    fn read_only_open_inspects_a_live_journal_without_taking_the_lock() {
+        let (directory, journal) = journal();
+        journal.insert("a", "ha", &host()).unwrap();
+        let reader = Journal::open_read_only(directory.path()).unwrap();
+        assert!(reader.get("a").unwrap().is_some());
+        assert!(
+            reader
+                .insert("b", "hb", &host())
+                .unwrap_err()
+                .to_string()
+                .contains("read-only")
+        );
+        reader.completed("a", 1).unwrap();
+        assert_eq!(journal.archive(u64::MAX).unwrap(), 0);
+        assert!(journal.get("a").unwrap().is_some());
     }
 }
