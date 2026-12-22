@@ -1,18 +1,13 @@
 //! Small test-only support crate linked against the production `boss_work_db`
 //! library.
 //!
-//! Downstream test targets that depend on this crate share the production
-//! `WorkDb` type, including consumers of the legacy `work_db_test_support`
-//! Bazel alias.
+//! This crate is a fixture facade over the production `WorkDb`. Downstream
+//! test targets that depend on it share that type, including consumers of the
+//! `work_db_test_support` Bazel alias.
 //!
-//! # Temporary compatibility duplication
-//!
-//! Legacy `boss_work_db::test_support` and `boss_work_db::FakePrStateChecker`
-//! remain inside `tools/boss/engine/work-db` as hidden, unconditionally compiled
-//! support. The helpers here intentionally retain their existing API for
-//! migrated consumers. Both support paths now use the same `WorkDb` type;
-//! consolidating these duplicate helpers no longer requires a staged type
-//! migration.
+//! `boss_work_db::test_support` carries overlapping fixture helpers, and both
+//! operate on the same `WorkDb` type, so a caller can mix them. The overlap is
+//! redundant and could be folded into one of the two crates in a later change.
 
 mod db_template;
 mod fixtures;
