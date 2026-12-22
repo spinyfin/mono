@@ -21,9 +21,10 @@ use anyhow::{Context, Result, anyhow};
 use boss_client::BossClient;
 use boss_engine::cost_pricing::RateTableUsdEstimator;
 use boss_engine::work::{
-    BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, DriverDecision, REASON_ALLOCATION_OVERFLOW, REASON_TRIAL, WorkDb,
-    experiment_bucket,
+    BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, DriverDecision, REASON_ALLOCATION_FAILED, REASON_ALLOCATION_OVERFLOW,
+    REASON_TRIAL, WorkDb, experiment_bucket,
 };
+use boss_engine_driver::opencode::OpencodeProvisionOptions;
 use boss_engine_driver::{HARNESS_CODEX, HARNESS_OPENCODE};
 use boss_feature_flags::route_trial_spec;
 use boss_protocol::{
@@ -34,6 +35,14 @@ use boss_usage_report::{PricedTokens, UsdEstimator};
 
 mod common;
 use common::{TestEngine, TestEngineOptions};
+
+fn hosted_claude_and_bedrock_capabilities() -> Vec<String> {
+    vec![
+        "drivers-probed=true".to_owned(),
+        "driver=claude".to_owned(),
+        "driver=bedrock".to_owned(),
+    ]
+}
 
 fn trial_treatment_buckets() -> u8 {
     route_trial_spec(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG)
@@ -130,22 +139,15 @@ async fn isolated_engine_trial_routes_overflows_and_stays_inert_by_default() -> 
     let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
     let engine = TestEngine::spawn_with(TestEngineOptions {
         on_disk_db: true,
+        local_capabilities: Some(hosted_claude_and_bedrock_capabilities()),
         ..Default::default()
     })
     .await?;
     let db = WorkDb::open(engine.db_path.clone())?;
-    // Routing fixtures declare their runnable drivers independently of the
-    // hermetic test host's installed CLIs; user tags survive probe refreshes.
-    db.add_user_host_capability("local", "driver=claude")?;
-    db.add_user_host_capability("local", "driver=bedrock")?;
     let mirrored = db.get_metadata(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG)?;
     assert_ne!(mirrored.as_deref(), Some("true"), "the trial ships inert");
 
     let mut client = BossClient::connect_socket(engine.socket_str()).await?;
-    // Isolated engine tests run without host driver binaries on PATH; disable
-    // the background host-capability filter so it cannot drop Bedrock or Claude
-    // mid-test.
-    set_flag(&mut client, "traffic_split_host_capability", false).await?;
     let product_id = create_product(&mut client).await?;
     let off = enroll_trial_chore(&db, &product_id, "e2e off", true);
     let off_exec = ready_chore(&db, &off.id);
@@ -219,19 +221,12 @@ async fn isolated_engine_ordinary_split_overflows_capped_bedrock() -> Result<()>
     let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
     let engine = TestEngine::spawn_with(TestEngineOptions {
         on_disk_db: true,
+        local_capabilities: Some(hosted_claude_and_bedrock_capabilities()),
         ..Default::default()
     })
     .await?;
     let db = WorkDb::open(engine.db_path.clone())?;
-    // Routing fixtures declare their runnable drivers independently of the
-    // hermetic test host's installed CLIs; user tags survive probe refreshes.
-    db.add_user_host_capability("local", "driver=claude")?;
-    db.add_user_host_capability("local", "driver=bedrock")?;
     let mut client = BossClient::connect_socket(engine.socket_str()).await?;
-    // Isolated engine tests run without host driver binaries on PATH; disable
-    // the background host-capability filter so it cannot drop Bedrock or Claude
-    // mid-test.
-    set_flag(&mut client, "traffic_split_host_capability", false).await?;
     let product_id = create_product(&mut client).await?;
     db.set_driver_traffic_split(DriverTrafficSplit {
         bedrock: 50,
@@ -289,14 +284,132 @@ async fn isolated_engine_ordinary_split_overflows_capped_bedrock() -> Result<()>
     Ok(())
 }
 
+/// Deterministic reproduction of the background ambient-probe race from Linux CI:
+/// when a local capability probe records `drivers-probed=true` without `driver=bedrock`
+/// (or a CLI admission probe refuses `"bedrock"` where the macOS-only `opencode`
+/// runtime is absent), the control arm's decision snapshot omits `trial_key`
+/// (`trial_key == Null`) and ordinary 50/50 split allocation excludes `"bedrock"`.
+#[tokio::test]
+async fn unhosted_or_cli_refused_local_probe_reproduces_routing_exclusions() -> Result<()> {
+    let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
+    let engine = TestEngine::spawn_with(TestEngineOptions {
+        on_disk_db: true,
+        local_capabilities: Some(vec!["drivers-probed=true".to_owned()]),
+        ..Default::default()
+    })
+    .await?;
+    let db = WorkDb::open(engine.db_path.clone())?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let product_id = create_product(&mut client).await?;
+
+    set_flag(&mut client, BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, true).await?;
+    let treatment = enroll_trial_chore(&db, &product_id, "repro treatment", true);
+    let treatment_exec = ready_chore(&db, &treatment.id);
+    let treatment_decision = db
+        .get_execution_driver_decision(&treatment_exec.id)?
+        .context("treatment decision")?;
+    assert_eq!(treatment_decision.reason, REASON_ALLOCATION_FAILED);
+
+    let control = enroll_trial_chore(&db, &product_id, "repro control", false);
+    let control_exec = ready_chore(&db, &control.id);
+    let control_decision = db
+        .get_execution_driver_decision(&control_exec.id)?
+        .context("control decision")?;
+    assert_eq!(control_decision.reason, REASON_ALLOCATION_FAILED);
+    assert_eq!(
+        control_snapshot_trial_key(&db, &control_exec.id),
+        serde_json::Value::Null
+    );
+
+    // Hosting Claude without Bedrock still keeps the family out of the Bedrock
+    // trial (`trial_key == Null`) while letting Claude serve ordinary split work.
+    db.replace_auto_host_capabilities("local", &["drivers-probed=true".to_owned(), "driver=claude".to_owned()])?;
+    let claude_only_control = decide_again(&db, &control_exec.id)?;
+    assert_eq!(claude_only_control.driver.as_deref(), Some("claude"));
+    assert_eq!(
+        control_snapshot_trial_key(&db, &control_exec.id),
+        serde_json::Value::Null
+    );
+
+    // Restoring hosted capabilities for both drivers re-enables trial enrolment;
+    // recording a Linux-style CLI admission refusal for `"bedrock"` then
+    // deterministically reproduces the ordinary-split Bedrock exclusion until cleared.
+    db.replace_auto_host_capabilities("local", &hosted_claude_and_bedrock_capabilities())?;
+    let recovered_treatment = decide_again(&db, &treatment_exec.id)?;
+    assert_eq!(recovered_treatment.reason, REASON_TRIAL);
+    assert_eq!(recovered_treatment.driver.as_deref(), Some("bedrock"));
+    let recovered_control = decide_again(&db, &control_exec.id)?;
+    assert_eq!(recovered_control.driver.as_deref(), Some("claude"));
+    assert_eq!(
+        control_snapshot_trial_key(&db, &control_exec.id),
+        serde_json::json!(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG)
+    );
+
+    set_flag(&mut client, BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, false).await?;
+    db.set_driver_traffic_split(DriverTrafficSplit {
+        bedrock: 50,
+        claude: 50,
+        ..DriverTrafficSplit::new(0, 50, 0, 0)
+    })?;
+    db.record_driver_cli_admission("bedrock", Some("packaged opencode 1.19.6 is unavailable"))?;
+    for i in 0..40 {
+        let chore = db.create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product_id)
+                .name(format!("refused bedrock {i}"))
+                .autostart(false)
+                .build(),
+        )?;
+        let execution = ready_chore(&db, &chore.id);
+        let decision = db
+            .get_execution_driver_decision(&execution.id)?
+            .context("refused bedrock decision")?;
+        assert_eq!(decision.driver.as_deref(), Some("claude"));
+    }
+    db.record_driver_cli_admission("bedrock", None)?;
+    let mut placed_on_bedrock = false;
+    for i in 0..40 {
+        let chore = db.create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product_id)
+                .name(format!("admitted bedrock {i}"))
+                .autostart(false)
+                .build(),
+        )?;
+        let execution = ready_chore(&db, &chore.id);
+        if db
+            .get_execution_driver_decision(&execution.id)?
+            .is_some_and(|decision| decision.driver.as_deref() == Some("bedrock"))
+        {
+            placed_on_bedrock = true;
+            break;
+        }
+    }
+    assert!(
+        placed_on_bedrock,
+        "clearing the CLI refusal must restore Bedrock routing"
+    );
+    Ok(())
+}
+
+fn control_snapshot_trial_key(db: &WorkDb, execution_id: &str) -> serde_json::Value {
+    decision_snapshot(db, execution_id)["trial_key"].clone()
+}
+
 #[test]
 fn missing_bearer_token_fails_closed() {
     let tmp = tempfile::tempdir().unwrap();
-    let _inputs = boss_engine_driver::test_support::bedrock_inputs_override(&tmp.path().join("missing-token"), None);
-    let _homes = boss_engine_driver::test_support::opencode_homes_override(&tmp.path().join("homes"));
+    let host_home = tmp.path().join("host");
+    fs::create_dir_all(&host_home).unwrap();
+    let options = OpencodeProvisionOptions::builder()
+        .homes_root(tmp.path().join("homes"))
+        .transcripts_root(tmp.path().join("transcripts"))
+        .host_home(host_home)
+        .token_file(tmp.path().join("missing-token"))
+        .build();
     let workspace = tmp.path().join("workspace");
     fs::create_dir_all(&workspace).unwrap();
-    let err = boss_engine_driver::opencode::home::provision(&workspace, "cred-hold").unwrap_err();
+    let err = boss_engine_driver::opencode::home::provision_with(&workspace, "cred-hold", &options).unwrap_err();
     assert!(
         err.downcast_ref::<boss_engine_driver::DriverCredentialsUnavailable>()
             .is_some(),
@@ -309,12 +422,13 @@ async fn isolated_engine_harness_flag_controls_trial_enrolment_across_restart() 
     let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
     let mut engine = TestEngine::spawn_with(TestEngineOptions {
         on_disk_db: true,
+        local_capabilities: Some(hosted_claude_and_bedrock_capabilities()),
         ..Default::default()
     })
     .await?;
     let db = WorkDb::open(engine.db_path.clone())?;
-    // Routing fixtures declare their runnable drivers independently of the
-    // hermetic test host's installed CLIs; user tags survive probe refreshes.
+    // Flag changes refresh automatic capabilities using real host probes. Keep
+    // the fixture's hosted drivers available even when those CLIs are absent.
     db.add_user_host_capability("local", "driver=claude")?;
     db.add_user_host_capability("local", "driver=bedrock")?;
     let flag = boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG;
@@ -354,16 +468,28 @@ async fn isolated_engine_harness_flag_controls_trial_enrolment_across_restart() 
 fn live_bedrock_opencode_acp_rollback_keeps_recorded_harness() {
     let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
     let registry = boss_engine_driver::DriverRegistry::default();
-    boss_engine_driver::set_bedrock_opencode_acp_enabled(true);
+    let rolled_back = boss_engine_driver::DriverRegistry::default().with_bedrock_opencode_acp(false);
     assert_eq!(
         registry.require("bedrock").unwrap().descriptor().harness,
         HARNESS_OPENCODE
+    );
+    assert_eq!(
+        rolled_back.require("bedrock").unwrap().descriptor().harness,
+        HARNESS_CODEX
     );
     let in_flight = boss_engine_driver::DriverRuntimeState::new(serde_json::json!({"harness": HARNESS_OPENCODE}));
     boss_engine_driver::set_bedrock_opencode_acp_enabled(false);
     assert_eq!(registry.require("bedrock").unwrap().descriptor().harness, HARNESS_CODEX);
     assert_eq!(
         registry
+            .require_for_runtime_state("bedrock", Some(&in_flight))
+            .unwrap()
+            .descriptor()
+            .harness,
+        HARNESS_OPENCODE
+    );
+    assert_eq!(
+        rolled_back
             .require_for_runtime_state("bedrock", Some(&in_flight))
             .unwrap()
             .descriptor()

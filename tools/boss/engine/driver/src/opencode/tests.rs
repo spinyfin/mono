@@ -397,7 +397,7 @@ fn private_provisioning_guards_and_teardown_preserve_the_durable_journal() {
         "OPENCODE_BOSS_HOME".into(),
         home.join("sessions").display().to_string()
     )));
-    let launch = OpencodeBedrockDriver
+    let launch = OpencodeBedrockDriver::default()
         .acp_worker_launch(Some(&state.to_driver_runtime_state()), "private-run", &workspace)
         .unwrap();
     let plugin_home = directives
@@ -412,7 +412,7 @@ fn private_provisioning_guards_and_teardown_preserve_the_durable_journal() {
     let mut legacy = serde_json::to_value(&state).unwrap();
     legacy.as_object_mut().unwrap().remove("usage_jsonl_path");
     let legacy = DriverRuntimeState::new(legacy);
-    let launch = OpencodeBedrockDriver
+    let launch = OpencodeBedrockDriver::default()
         .acp_worker_launch(Some(&legacy), "private-run", &workspace)
         .unwrap();
     assert_eq!(launch.usage_jsonl_path, Some(home.join("usage.jsonl")));

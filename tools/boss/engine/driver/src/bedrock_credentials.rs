@@ -1,9 +1,7 @@
 //! Shared Bedrock bearer-token storage and credential-recovery probes.
 
 use std::fs;
-use std::path::PathBuf;
-#[cfg(test)]
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
 
@@ -42,12 +40,11 @@ pub fn bedrock_token_store_path() -> Option<PathBuf> {
     )
 }
 
-/// Read the Bedrock bearer token fresh from the app's secret-store file.
+/// Read a Bedrock bearer token from an explicit file path.
 /// Trims surrounding whitespace and newlines; treats missing, unreadable, or
 /// whitespace-only files as absent.
-pub fn read_bedrock_bearer_token() -> Option<String> {
-    let path = bedrock_token_store_path()?;
-    let raw = fs::read_to_string(&path).ok()?;
+pub fn read_bedrock_bearer_token_from(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         None
@@ -56,16 +53,31 @@ pub fn read_bedrock_bearer_token() -> Option<String> {
     }
 }
 
+/// Read the Bedrock bearer token fresh from the app's secret-store file.
+/// Trims surrounding whitespace and newlines; treats missing, unreadable, or
+/// whitespace-only files as absent.
+pub fn read_bedrock_bearer_token() -> Option<String> {
+    let path = bedrock_token_store_path()?;
+    read_bedrock_bearer_token_from(&path)
+}
+
+/// Credential-recovery probe against an explicit secret-store file path.
+pub fn probe_bedrock_credentials_at(path: &Path) -> anyhow::Result<()> {
+    read_bedrock_bearer_token_from(path)
+        .map(|_| ())
+        .ok_or_else(|| anyhow!("Bedrock bearer token is missing or empty at {}", path.display()))
+}
+
 /// Credential-recovery probe for `bedrock`: succeeds iff the secret-store file
 /// currently yields a non-empty bearer token.
 pub fn probe_bedrock_credentials() -> anyhow::Result<()> {
-    read_bedrock_bearer_token().map(|_| ()).ok_or_else(|| {
-        let path_desc = bedrock_token_store_path()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| format!("~/Library/Application Support/Boss/{BEDROCK_SECRET_STORE_FILENAME}"));
-        anyhow!("Bedrock bearer token is missing or empty at {path_desc}")
-    })
+    match bedrock_token_store_path() {
+        Some(path) => probe_bedrock_credentials_at(&path),
+        None => Err(anyhow!(
+            "Bedrock bearer token is missing or empty at ~/Library/Application Support/Boss/{BEDROCK_SECRET_STORE_FILENAME}"
+        )),
+    }
 }
 
 #[cfg(test)]
-pub(crate) static BEDROCK_TOKEN_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) use crate::scoped_home::SCOPED_HOME_ENV_TEST_LOCK as BEDROCK_TOKEN_ENV_TEST_LOCK;

@@ -71,6 +71,7 @@ async fn bedrock_startup_loads_the_persisted_harness_switch() {
 
 #[tokio::test]
 async fn bedrock_harness_flip_refreshes_local_driver_capability() {
+    let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
     let (state, _dir) = test_server_state();
     let sink = make_session_sink();
     state

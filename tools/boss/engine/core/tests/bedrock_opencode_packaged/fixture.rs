@@ -5,6 +5,7 @@ use boss_engine_driver::test_support::*;
 use boss_engine_driver::{PermissionInput, WorkerKind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, LazyLock};
 
 pub(super) const TOKEN: &str = "FAKE_CONTRACT_SECRET";
 pub(super) const MODEL: &str = "global.amazon.ergo-1.0";
@@ -174,7 +175,7 @@ pub(super) async fn provision_for(scenario: Scenario) -> Result<Fixture> {
         .is_remote(false)
         .path_guard_script(path_guard)
         .build();
-    OpencodeBedrockDriver
+    OpencodeBedrockDriver::default()
         .write_permission_config(&input, &workspace)
         .await?;
     Ok(Fixture::builder()
@@ -188,8 +189,19 @@ pub(super) async fn provision_for(scenario: Scenario) -> Result<Fixture> {
         .build())
 }
 
+/// Cap concurrent packaged Bun `opencode 1.19.6` JIT subprocesses inside one
+/// test container so six parallel JS runtimes do not starve each other's
+/// internal loopback HTTP server while all non-subprocess tests run in parallel.
+static PACKAGED_OPENCODE_PERMIT: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(1)));
+
+struct PackagedChild {
+    _process: Process,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
 pub(super) struct PackagedSession {
-    _child: Process,
+    _child: PackagedChild,
     pub controller: AcpWorkerController,
     pub usage_path: PathBuf,
     pub endpoint: AcpHostEndpoint,
@@ -198,7 +210,12 @@ pub(super) struct PackagedSession {
 
 impl PackagedSession {
     pub(super) async fn start(workspace: &Path, state: &OpencodeRuntimeState) -> Result<Self> {
-        let plan = OpencodeBedrockDriver.spawn_invocation(
+        let permit = Arc::clone(&PACKAGED_OPENCODE_PERMIT)
+            .acquire_owned()
+            .await
+            .context("packaged opencode permit")?;
+        let driver = OpencodeBedrockDriver::default();
+        let plan = driver.spawn_invocation(
             SpawnRequest::builder()
                 .model(MODEL)
                 .non_opus_auto_mode(false)
@@ -234,10 +251,14 @@ impl PackagedSession {
         for directive in &plan.env {
             directive.apply_to_command(&mut command);
         }
-        let child = Process(command.spawn().context("spawn plan")?);
-        let pid = libc::pid_t::try_from(child.0.id()).expect("host pid");
+        let process = Process(command.spawn().context("spawn plan")?);
+        let pid = libc::pid_t::try_from(process.0.id()).expect("host pid");
+        let child = PackagedChild {
+            _process: process,
+            _permit: permit,
+        };
         let endpoint = AcpHostEndpoint::new(&state.socket_path, pid);
-        let launch = OpencodeBedrockDriver
+        let launch = driver
             .acp_worker_launch(Some(&state.to_driver_runtime_state()), "e2e", workspace)
             .context("ACP launch")?;
         let tuning = AcpControllerTuning::builder()

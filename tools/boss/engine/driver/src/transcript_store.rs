@@ -141,12 +141,21 @@ pub(crate) fn durable_transcript_containment_root(
     driver: &str,
     run_id: &str,
 ) -> anyhow::Result<Option<PathBuf>> {
+    durable_transcript_containment_root_in(link, &transcript_store_root()?, driver, run_id)
+}
+
+pub(crate) fn durable_transcript_containment_root_in(
+    link: &Path,
+    store_root: &Path,
+    driver: &str,
+    run_id: &str,
+) -> anyhow::Result<Option<PathBuf>> {
     match fs::symlink_metadata(link) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            verified_durable_link(link, &transcript_store_root()?, driver, run_id).map(Some)
+            verified_durable_link(link, store_root, driver, run_id).map(Some)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let durable = durable_sessions_dir(&transcript_store_root()?, driver, run_id)?;
+            let durable = durable_sessions_dir(store_root, driver, run_id)?;
             Ok(fs::canonicalize(durable).ok().filter(|canonical| canonical.is_dir()))
         }
         Err(error) => {

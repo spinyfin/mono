@@ -1923,6 +1923,7 @@ pub struct CodexDriver {
     // stateful drivers without tripping clippy's unit-default lint.
     observe_timeout: Option<Duration>,
     hook_trust_binary: Option<PathBuf>,
+    bedrock_token_file: Option<PathBuf>,
     provider: CodexProvider,
 }
 
@@ -1932,6 +1933,7 @@ impl CodexDriver {
         Self {
             observe_timeout: None,
             hook_trust_binary: None,
+            bedrock_token_file: None,
             provider,
         }
     }
@@ -1958,6 +1960,15 @@ impl CodexDriver {
     /// Switch the model provider after other builder-style setters.
     pub fn with_provider(self, provider: CodexProvider) -> Self {
         Self { provider, ..self }
+    }
+
+    /// Read the Bedrock bearer token from an explicit file path rather than the
+    /// process environment or default secret-store location.
+    pub fn with_bedrock_token_file(self, path: PathBuf) -> Self {
+        Self {
+            bedrock_token_file: Some(path),
+            ..self
+        }
     }
 
     fn spawn_env(&self, codex_home: PathBuf) -> Vec<EnvDirective> {
@@ -2221,9 +2232,16 @@ impl AgentDriver for CodexDriver {
 
         let runtime = match self.provider {
             CodexProvider::Bedrock => {
-                let token = read_bedrock_bearer_token().ok_or_else(|| {
-                    let path_desc = bedrock_token_store_path()
+                let token = match &self.bedrock_token_file {
+                    Some(path) => crate::read_bedrock_bearer_token_from(path),
+                    None => read_bedrock_bearer_token(),
+                }
+                .ok_or_else(|| {
+                    let path_desc = self
+                        .bedrock_token_file
+                        .as_ref()
                         .map(|p| p.display().to_string())
+                        .or_else(|| bedrock_token_store_path().map(|p| p.display().to_string()))
                         .unwrap_or_else(|| {
                             format!("~/Library/Application Support/Boss/{BEDROCK_SECRET_STORE_FILENAME}")
                         });
