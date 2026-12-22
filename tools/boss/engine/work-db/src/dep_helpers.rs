@@ -1116,24 +1116,6 @@ pub fn cascade_dependents_after_prereq_status_change(
     new_prereq_status: &str,
     now_epoch: &str,
 ) -> Result<()> {
-    cascade_dependents_with_pr_checker(
-        pending,
-        conn,
-        prereq_id,
-        new_prereq_status,
-        now_epoch,
-        &GhPrStateChecker,
-    )
-}
-
-pub(crate) fn cascade_dependents_with_pr_checker(
-    pending: &mut PendingEvents,
-    conn: &Connection,
-    prereq_id: &str,
-    new_prereq_status: &str,
-    now_epoch: &str,
-    checker: &dyn PrStateChecker,
-) -> Result<()> {
     // A conflict fix parks same-chain writers whose tasks are not `blocked`
     // (restarted `in_review`, released `active`), so the dependents walk below
     // never visits them; wake them directly.
@@ -1159,6 +1141,12 @@ pub(crate) fn cascade_dependents_with_pr_checker(
         return Ok(());
     }
     let dependents = deps::dependents_of(conn, prereq_id, Some("blocks"))?;
+    // Capture split declarations before graph repair removes stale edges.
+    for edge in &dependents {
+        if deps::status_satisfies(new_prereq_status) {
+            crate::split_prerequisite_resume::resume(pending, conn, &edge.dependent_id, now_epoch, None)?;
+        }
+    }
     for cleared_dependent_id in deps::clear_satisfied_same_chain_revision_edges_for_prereq(conn, prereq_id)? {
         stage_task_board_change(pending, conn, &cleared_dependent_id)?;
     }
@@ -1166,8 +1154,15 @@ pub(crate) fn cascade_dependents_with_pr_checker(
         deps::drop_stale_blocks_edges(conn, prereq_id)?;
     }
     for edge in dependents {
-        if deps::status_satisfies(new_prereq_status) {
-            crate::split_prerequisite_resume::resume(pending, conn, &edge.dependent_id, now_epoch, checker)?;
+        let pending_split = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
+            [crate::split_prerequisite_requests::request_key(&edge.dependent_id)],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if (pending_split && crate::split_prerequisite_resume::enabled(conn)?)
+            || !parking::upkeep_eligible(conn, &edge.dependent_id)?
+        {
+            continue;
         }
         repair_stale_dependency_graph(pending, conn, &edge.dependent_id, now_epoch)?;
     }

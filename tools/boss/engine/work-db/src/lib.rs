@@ -954,6 +954,7 @@ mod schema_init;
 mod schema_provider_credits;
 mod semantic_progress;
 mod signal_retirement;
+mod split_prerequisite_requests;
 mod split_prerequisite_resume;
 mod spoke;
 mod status_reason;

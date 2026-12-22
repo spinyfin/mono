@@ -27,7 +27,7 @@ pub(crate) fn resume(
     conn: &Connection,
     dependent_id: &str,
     now: &str,
-    checker: &dyn PrStateChecker,
+    pr_state: Option<PrOpenState>,
 ) -> Result<()> {
     if !enabled(conn)? {
         return Ok(());
@@ -46,20 +46,36 @@ pub(crate) fn resume(
     let declared = deps::prerequisites_of(conn, dependent_id, Some(RELATION_BLOCKS))?
         .iter()
         .any(|edge| split.contains(&format!("(`{}`)", edge.prerequisite_id)));
-    if !declared || task.deleted_at.is_some() {
+    let recorded = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [crate::split_prerequisite_requests::request_key(dependent_id)],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some_and(|description| description == task.description);
+    if !parking::upkeep_eligible(conn, dependent_id)? {
+        tracing::info!(%dependent_id, "split prerequisite completed; continuation remains parked");
+        return Ok(());
+    }
+    if (!declared && !recorded) || task.deleted_at.is_some() {
         return Ok(());
     }
     let root = get_chain_root_task(conn, &task.id)?.unwrap_or_else(|| task.clone());
-    let brief = format!(
+    let mut brief = format!(
         "Rebase onto the repository default branch (main) with the completed prerequisite's changes. \
          Finish the remaining scope and measurements recorded below; do not redo the prerequisite's work.\n\n{}",
         task.description
     );
+    if task.kind == TaskKind::Revision {
+        brief.push_str(&format!("\n\n## Original scope\n\n{}", root.description));
+    }
     let continuation = if let Some(pr_url) = root.pr_url.as_deref().filter(|url| !url.is_empty()) {
-        // Use the existing bounded PR checker. A failed read fails the enclosing
-        // status-change transaction, leaving the dependency and split intact for
-        // that producer to retry; never turn an unknown lifecycle into "open".
-        match checker.check(pr_url)? {
+        let Some(state) = pr_state else {
+            crate::split_prerequisite_requests::enqueue(pending, conn, &task)?;
+            return Ok(());
+        };
+        match state {
             PrOpenState::Open => {
                 if root.status.is_terminal() {
                     crate::task_status_audit::execute(
@@ -71,16 +87,39 @@ pub(crate) fn resume(
                         params![root.id, now],
                     )?;
                 }
-                if task.kind == TaskKind::Revision {
+                let waiting = query_latest_execution_for_work_item(conn, &task.id)?;
+                let reuse = task.kind == TaskKind::Revision
+                    && task.status == TaskStatus::Blocked
+                    && task.blocked_reason.as_deref() == Some("dependency")
+                    && waiting.as_ref().is_some_and(|execution| {
+                        execution.kind == ExecutionKind::RevisionImplementation
+                            && execution.status == ExecutionStatus::WaitingDependency
+                    });
+                if reuse {
                     // Older split producers already created a waiting revision.
                     // Resume that row, carrying its root's remaining scope too.
-                    let description = format!("{brief}\n\n## Original scope\n\n{}", root.description);
+                    let description = brief.clone();
                     conn.execute(
                         "UPDATE tasks SET description = ?2 WHERE id = ?1",
                         params![task.id, description],
                     )?;
                     format!("The prerequisite completed. Continuing this revision on {pr_url}.")
                 } else {
+                    // A finished revision must not remain a stale sequencing
+                    // writer in front of its replacement. Preserve live runs;
+                    // the sequencing gate will wait for those normally.
+                    if task.kind == TaskKind::Revision && query_live_execution_for_work_item(conn, &task.id)?.is_none()
+                    {
+                        archive_revision_task(
+                            conn,
+                            &task.id,
+                            now,
+                            ArchiveProvenance::new(
+                                "split_prerequisite_continuation",
+                                "Remaining split scope moves to a fresh revision",
+                            ),
+                        )?;
+                    }
                     let revision = crate::revision_helpers::assert_parent_revisable_and_insert_as_actor(
                         pending,
                         conn,

@@ -59,15 +59,24 @@ fn complete(db: &WorkDb, prerequisite: &str, checker: &dyn PrStateChecker) -> Re
     let mut conn = db.connect()?;
     let tx = conn.transaction()?;
     tx.execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [prerequisite])?;
-    crate::dep_helpers::cascade_dependents_with_pr_checker(
+    crate::dep_helpers::cascade_dependents_after_prereq_status_change(
         &mut PendingEvents::new(),
         &tx,
         prerequisite,
         "done",
         &now_string(),
-        checker,
     )?;
     tx.commit()?;
+    drop(conn);
+    let ids = {
+        let conn = db.connect()?;
+        let mut stmt = conn.prepare("SELECT key FROM metadata WHERE key GLOB ?1")?;
+        stmt.query_map(["split_prerequisite_request:*"], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for key in ids {
+        db.resume_split_prerequisite(key.strip_prefix("split_prerequisite_request:").unwrap(), checker)?;
+    }
     Ok(())
 }
 
@@ -193,6 +202,13 @@ fn legacy_waiting_revision_is_reused_and_receives_the_original_scope() {
         .unwrap();
     let (task, prerequisite) = split(&db, Some(PR));
     let revision = revisions(&db, &task).pop().unwrap();
+    crate::prerequisite_question::queue_continuation_for_execution(
+        &db.connect().unwrap(),
+        &revision,
+        "",
+        ExecutionStatus::WaitingDependency,
+    )
+    .unwrap();
     db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "true")
         .unwrap();
     complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
@@ -264,7 +280,7 @@ fn last_dependency_releases_the_split_and_flag_off_preserves_previous_behavior()
 }
 
 #[test]
-fn failed_pr_probe_keeps_the_completion_and_continuation_atomic() {
+fn failed_pr_probe_does_not_roll_back_completion_and_can_retry() {
     struct Unavailable;
     impl PrStateChecker for Unavailable {
         fn check(&self, _: &str) -> Result<PrOpenState> {
@@ -275,7 +291,7 @@ fn failed_pr_probe_keeps_the_completion_and_continuation_atomic() {
     let (task, prerequisite) = split(&db, Some(PR));
     let error = complete(&db, &prerequisite, &Unavailable).unwrap_err();
     assert!(error.to_string().contains("PR lookup unavailable"));
-    assert_ne!(
+    assert_eq!(
         query_task(&db.connect().unwrap(), &prerequisite)
             .unwrap()
             .unwrap()
@@ -285,4 +301,120 @@ fn failed_pr_probe_keeps_the_completion_and_continuation_atomic() {
     assert!(revisions(&db, &task).is_empty());
     complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
     assert_eq!(latest(&db, &revisions(&db, &task)[0].id).status, ExecutionStatus::Ready);
+}
+
+#[test]
+fn revision_without_a_waiting_implementation_gets_a_fresh_revision() {
+    for status in ["in_review", "done", "archived", "todo"] {
+        let (_dir, db) = open_db();
+        db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "false")
+            .unwrap();
+        let (root, prerequisite) = split(&db, Some(PR));
+        let old = revisions(&db, &root).pop().unwrap();
+        crate::prerequisite_question::queue_continuation_for_execution(
+            &db.connect().unwrap(),
+            &old,
+            "",
+            ExecutionStatus::WaitingDependency,
+        )
+        .unwrap();
+        db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "true")
+            .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute("UPDATE tasks SET status = ?2 WHERE id = ?1", params![old.id, status])
+                .unwrap();
+            conn.execute(
+                "UPDATE work_executions SET status = 'completed' WHERE work_item_id = ?1",
+                [&old.id],
+            )
+            .unwrap();
+        }
+        let checker = FakePrStateChecker::always(PrOpenState::Open);
+        complete(&db, &prerequisite, &checker).unwrap();
+        let fresh = revisions(&db, &root).into_iter().find(|row| row.id != old.id).unwrap();
+        assert!(fresh.description.contains(REMAINDER));
+        assert_eq!(latest(&db, &fresh.id).status, ExecutionStatus::Ready, "{status}");
+        complete(&db, &prerequisite, &checker).unwrap();
+        assert_eq!(revisions(&db, &root).len(), 2);
+    }
+}
+
+#[test]
+fn parked_no_pr_split_keeps_its_status_and_has_no_continuation_claim() {
+    let (_dir, db) = open_db();
+    let (task, prerequisite) = split(&db, None);
+    let before = {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET parked_at = ?2 WHERE id = ?1",
+            params![task, now_string()],
+        )
+        .unwrap();
+        query_task(&conn, &task).unwrap().unwrap()
+    };
+    let execution = latest(&db, &task);
+    complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
+    let after = query_task(&db.connect().unwrap(), &task).unwrap().unwrap();
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.autostart, before.autostart);
+    assert_eq!(after.description, before.description);
+    assert_eq!(latest(&db, &task).id, execution.id);
+}
+
+#[test]
+fn legacy_waiting_revision_on_an_ended_pr_is_retired() {
+    for state in [PrOpenState::Merged, PrOpenState::ClosedUnmerged] {
+        let (_dir, db) = open_db();
+        db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "false")
+            .unwrap();
+        let (root, prerequisite) = split(&db, Some(PR));
+        let old = revisions(&db, &root).pop().unwrap();
+        crate::prerequisite_question::queue_continuation_for_execution(
+            &db.connect().unwrap(),
+            &old,
+            "",
+            ExecutionStatus::WaitingDependency,
+        )
+        .unwrap();
+        db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "true")
+            .unwrap();
+        complete(&db, &prerequisite, &FakePrStateChecker::always(state)).unwrap();
+        let old = query_task(&db.connect().unwrap(), &old.id).unwrap().unwrap();
+        assert_eq!(old.status, TaskStatus::Archived);
+        assert!(old.description.contains("continue in chore"));
+        assert_eq!(latest(&db, &old.id).status, ExecutionStatus::Abandoned);
+    }
+}
+
+#[test]
+fn pr_checker_can_read_the_committed_prerequisite_without_the_connection_lock() {
+    struct Inspect<'a>(&'a WorkDb, &'a str);
+    impl PrStateChecker for Inspect<'_> {
+        fn check(&self, _: &str) -> Result<PrOpenState> {
+            let conn = self.0.connect()?;
+            assert_eq!(query_task(&conn, self.1)?.unwrap().status, TaskStatus::Done);
+            Ok(PrOpenState::Open)
+        }
+    }
+    let (_dir, db) = open_db();
+    let (task, prerequisite) = split(&db, Some(PR));
+    complete(&db, &prerequisite, &Inspect(&db, &prerequisite)).unwrap();
+    assert_eq!(latest(&db, &revisions(&db, &task)[0].id).status, ExecutionStatus::Ready);
+}
+
+#[test]
+fn stale_declared_edge_is_captured_before_graph_repair() {
+    let (_dir, db) = open_db();
+    let (task, prerequisite) = split(&db, Some(PR));
+    // Reproduce a stored cycle from older producers without the edge-insertion
+    // API's cycle guard. Completing the prerequisite repairs this stale edge.
+    db.connect().unwrap().execute(
+        "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at) VALUES (?1, ?2, 'blocks', ?3)",
+        params![prerequisite, task, now_string()],
+    ).unwrap();
+    complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
+    let revision = revisions(&db, &task).pop().unwrap();
+    assert!(revision.description.contains(REMAINDER));
+    assert_eq!(latest(&db, &revision.id).status, ExecutionStatus::Ready);
 }
