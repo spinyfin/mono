@@ -22,7 +22,6 @@
 //! reads) fails one of these assertions.
 
 use super::*;
-use crate::app::work_items::apply_work_item_patch;
 use boss_engine_runtime::test_support::create_test_product_with_repo;
 use boss_protocol::{
     CreateManyTasksInput, CreateProjectInput, CreateTaskInput, Project, ProjectStatus, TopicEventPayload, WorkItem,
@@ -61,19 +60,11 @@ fn count_statement(event: TraceEvent<'_>) {
 /// its status audit row. Journal writes have their own exact assertions.
 const MAX_ROW_WRITES: u64 = 2;
 
-fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id("session-archive")
-        .request_id("req-archive-project")
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .build()
+fn dispatch(state: &TestServer, sink: &Arc<SessionSink>) -> Dispatch {
+    state.dispatch_ctx(sink, "session-archive", "req-archive-project")
 }
 
-fn seed_project_with_children(state: &ServerState, child_count: usize) -> (String, Project) {
+fn seed_project_with_children(state: &TestServer, child_count: usize) -> (String, Project) {
     let product = create_test_product_with_repo(
         &state.work_db,
         "ArchiveCascade",
@@ -215,11 +206,12 @@ async fn archive_with_children(child_count: usize) -> Cost {
 
     let sink = make_session_sink();
     let ctx = dispatch(&state, &sink);
-    apply_work_item_patch(
+    route(
         ctx,
-        project.id.clone(),
-        WorkItemPatch::builder().status("archived").build(),
-        None,
+        FrontendRequest::UpdateWorkItem {
+            id: project.id.clone(),
+            patch: Box::new(WorkItemPatch::builder().status("archived").build()),
+        },
     )
     .await;
 

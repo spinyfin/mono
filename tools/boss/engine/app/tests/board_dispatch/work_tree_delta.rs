@@ -1,11 +1,11 @@
 use super::*;
 
-async fn fetch(state: &Arc<ServerState>, sink: &Arc<SessionSink>, product: &str, delta: bool) -> FrontendEvent {
+async fn fetch(state: &TestServer, sink: &Arc<SessionSink>, product: &str, delta: bool) -> FrontendEvent {
     fetch_with_db(state, sink, product, delta, state.work_db.clone()).await
 }
 
 async fn fetch_with_db(
-    state: &Arc<ServerState>,
+    state: &TestServer,
     sink: &Arc<SessionSink>,
     product: &str,
     delta: bool,
@@ -18,7 +18,7 @@ async fn fetch_with_db(
 }
 
 async fn send_fetch(
-    state: &Arc<ServerState>,
+    state: &TestServer,
     sink: &Arc<SessionSink>,
     product: &str,
     delta: bool,
@@ -26,16 +26,12 @@ async fn send_fetch(
 ) -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = format!("fetch-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    let ctx = Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(db)
-        .sink(sink.clone())
-        .session_id("board")
-        .request_id(id.clone())
-        .recv_instant(Instant::now())
-        .decode_ms(0.0)
-        .build();
-    work_items::handle_get_work_tree(
+    let ctx = {
+        let mut ctx = state.dispatch_ctx(sink, "board", &id);
+        ctx.work_db = db;
+        ctx
+    };
+    route(
         ctx,
         FrontendRequest::GetWorkTree {
             product_id: product.into(),
@@ -88,20 +84,14 @@ async fn standalone_attention_reads_do_not_acquire_the_writer_connection() {
                     state: None,
                 },
             ] {
-                let ctx = Dispatch::builder()
-                    .server_state(worker_state.clone())
-                    .work_db(reader.clone())
-                    .sink(sink.clone())
-                    .session_id("attention reader")
-                    .request_id("read")
-                    .recv_instant(Instant::now())
-                    .decode_ms(0.0)
-                    .build();
+                let ctx = {
+                    let mut ctx = worker_state.dispatch_ctx(&sink, "attention reader", "read");
+                    ctx.work_db = reader.clone();
+                    ctx
+                };
                 match request {
-                    req @ FrontendRequest::ListAttentionItemsForWorkItem { .. } => {
-                        attentions::handle_list_attention_items_for_work_item(ctx, req).await
-                    }
-                    req => attentions::handle_list_attention_groups(ctx, req).await,
+                    req @ FrontendRequest::ListAttentionItemsForWorkItem { .. } => route(ctx, req).await,
+                    req => route(ctx, req).await,
                 }
                 let response = sink.next().await.unwrap().payload;
                 assert!(matches!(
@@ -292,15 +282,9 @@ async fn release_and_unpopulate_invalidate_the_product_work_topic() {
         .subscribe("s1", &[boss_protocol::work_product_topic(&product.id)])
         .await;
     let dispatch = |request_id: &str| {
-        Dispatch::builder()
-            .server_state(state.clone())
-            .work_db(db.clone())
-            .sink(sink.clone())
-            .session_id("s1")
-            .request_id(request_id)
-            .recv_instant(Instant::now())
-            .decode_ms(0.0)
-            .build()
+        let mut ctx = state.dispatch_ctx(&sink, "s1", request_id);
+        ctx.work_db = db.clone();
+        ctx
     };
     let next_invalidation_reason = || async {
         match sink.next().await.expect("topic push").payload {
@@ -315,7 +299,7 @@ async fn release_and_unpopulate_invalidate_the_product_work_topic() {
         }
     };
 
-    planner_ops::handle_release_project(
+    route(
         dispatch("release"),
         FrontendRequest::ReleaseProject {
             project_id: project.id.clone(),
@@ -328,7 +312,7 @@ async fn release_and_unpopulate_invalidate_the_product_work_topic() {
         FrontendEvent::ReleaseProjectResult { .. }
     ));
 
-    planner_ops::handle_unpopulate_project(
+    route(
         dispatch("unpopulate"),
         FrontendRequest::UnpopulateProject {
             project_id: project.id.clone(),
@@ -543,7 +527,7 @@ async fn work_tree_delta_handler_moves_deletes_and_recovers_full_snapshots() {
 }
 
 async fn fetch_selective(
-    state: &Arc<ServerState>,
+    state: &TestServer,
     sink: &Arc<SessionSink>,
     product: &str,
     delta: bool,
@@ -551,16 +535,8 @@ async fn fetch_selective(
 ) -> FrontendEvent {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10_000);
     let id = format!("sel-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    let ctx = Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id("board-selective")
-        .request_id(id.clone())
-        .recv_instant(Instant::now())
-        .decode_ms(0.0)
-        .build();
-    work_items::handle_get_work_tree(
+    let ctx = state.dispatch_ctx(sink, "board-selective", &id);
+    route(
         ctx,
         FrontendRequest::GetWorkTree {
             product_id: product.into(),
@@ -747,16 +723,8 @@ async fn selective_done_sections_collapse_expand_deltas_deps_and_rollover() {
         boss_protocol::short_id_wire_form(earlier_prereq.short_id.unwrap()),
     ] {
         let lookup_sink = make_session_sink();
-        let ctx = Dispatch::builder()
-            .server_state(state.clone())
-            .work_db(state.work_db.clone())
-            .sink(lookup_sink.clone())
-            .session_id("lookup")
-            .request_id("lookup-1")
-            .recv_instant(Instant::now())
-            .decode_ms(0.0)
-            .build();
-        work_items::handle_get_work_item(ctx, FrontendRequest::GetWorkItem { id: selector }).await;
+        let ctx = state.dispatch_ctx(&lookup_sink, "lookup", "lookup-1");
+        route(ctx, FrontendRequest::GetWorkItem { id: selector }).await;
         let FrontendEvent::WorkItemResult {
             item: boss_protocol::WorkItem::Chore(fetched),
         } = lookup_sink.next().await.unwrap().payload

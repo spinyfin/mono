@@ -3,8 +3,6 @@
 //! a bare error string, so the app can show it next to the dragged card.
 
 use super::*;
-use crate::app::projects::handle_reorder_project_tasks;
-use crate::app::work_items::{handle_move_work_item_on_board, handle_update_work_item};
 use boss_engine_runtime::test_support::{create_test_chore_manual, create_test_product_with_repo};
 use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED;
 use boss_protocol::{
@@ -14,20 +12,12 @@ use boss_protocol::{
 
 /// Like `test_server_state_with_fakes`, with the PR open/merged/closed probe
 /// answering `pr_state` for every PR.
-fn state_with_pr_state(pr_state: boss_work_db::PrOpenState) -> (Arc<ServerState>, tempfile::TempDir) {
+fn state_with_pr_state(pr_state: boss_work_db::PrOpenState) -> (TestServer, tempfile::TempDir) {
     test_server_state_with_pr_state_checker(Arc::new(boss_work_db::FakePrStateChecker::always(pr_state)))
 }
 
-fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id("session-test")
-        .request_id("req-board-drag-refusal")
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .build()
+fn dispatch(state: &TestServer, sink: &Arc<SessionSink>) -> Dispatch {
+    state.dispatch_ctx(sink, "session-test", "req-board-drag-refusal")
 }
 
 async fn sole_response(sink: &SessionSink) -> FrontendEvent {
@@ -76,7 +66,7 @@ async fn drag_to_doing_of_item_with_bound_pr_is_refused_with_code_and_reason() {
         .expect("bind a PR");
 
     let sink = make_session_sink();
-    handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
+    route(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
 
     match sole_response(&sink).await {
         FrontendEvent::WorkItemRefused {
@@ -110,7 +100,7 @@ async fn drag_to_doing_of_item_with_bound_pr_is_refused_with_code_and_reason() {
 async fn drop_of_unknown_item_is_refused_as_not_a_card() {
     let (state, _dir) = test_server_state_with_fakes();
     let sink = make_session_sink();
-    handle_move_work_item_on_board(dispatch(&state, &sink), drop_on("task_missing", BoardColumn::Doing)).await;
+    route(dispatch(&state, &sink), drop_on("task_missing", BoardColumn::Doing)).await;
     match sole_response(&sink).await {
         FrontendEvent::WorkItemRefused { code, message, .. } => {
             assert_eq!(code, BoardRefusalCode::NotACard);
@@ -141,7 +131,7 @@ async fn drag_to_doing_without_a_repo_is_refused_in_plain_language() {
         .expect("clear product repo");
 
     let sink = make_session_sink();
-    handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
+    route(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
 
     match sole_response(&sink).await {
         FrontendEvent::WorkItemRefused { code, message, .. } => {
@@ -183,7 +173,7 @@ async fn plain_update_work_item_refusal_stays_a_work_error() {
         id: chore.id.clone(),
         patch: Box::new(WorkItemPatch::builder().status("active").build()),
     };
-    handle_update_work_item(dispatch(&state, &sink), req).await;
+    route(dispatch(&state, &sink), req).await;
 
     match sole_response(&sink).await {
         FrontendEvent::WorkError { message } => {
@@ -193,7 +183,7 @@ async fn plain_update_work_item_refusal_stays_a_work_error() {
     }
 }
 
-fn bind_pr(state: &Arc<ServerState>, id: &str, status: Option<&str>) {
+fn bind_pr(state: &TestServer, id: &str, status: Option<&str>) {
     let mut patch = WorkItemPatch::builder()
         .pr_url("https://github.com/example/repo/pull/3170")
         .build();
@@ -212,7 +202,7 @@ async fn drag_of_merged_item_to_doing_offers_no_revision() {
     bind_pr(&state, &chore.id, Some("done"));
 
     let sink = make_session_sink();
-    handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
+    route(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
 
     match sole_response(&sink).await {
         FrontendEvent::WorkItemRefused {
@@ -240,7 +230,7 @@ async fn bound_pr_refusal(
     let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "Probed");
     bind_pr(&state, &chore.id, None);
     let sink = make_session_sink();
-    handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
+    route(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
     match sole_response(&sink).await {
         FrontendEvent::WorkItemRefused {
             code,
@@ -292,7 +282,7 @@ async fn bound_pr_refusal_with_failing_probe_offers_no_action_and_rolls_back() {
     let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "Unprobed");
     bind_pr(&state, &chore.id, None);
     let sink = make_session_sink();
-    handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
+    route(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
     match sole_response(&sink).await {
         FrontendEvent::WorkItemRefused {
             code,
@@ -341,7 +331,7 @@ async fn refused_explicit_status_board_request_returns_work_item_refused() {
         observed_pause_since_epoch_s: None,
         explicit_status: Some(TaskStatus::Active),
     };
-    handle_move_work_item_on_board(dispatch(&state, &sink), req).await;
+    route(dispatch(&state, &sink), req).await;
 
     match sole_response(&sink).await {
         FrontendEvent::WorkItemRefused { id, code, .. } => {
@@ -376,7 +366,7 @@ async fn explicit_status_unblocks_a_blocked_card_in_its_own_column() {
         observed_pause_since_epoch_s: None,
         explicit_status: Some(TaskStatus::Todo),
     };
-    handle_move_work_item_on_board(dispatch(&state, &sink), req).await;
+    route(dispatch(&state, &sink), req).await;
 
     match sole_response(&sink).await {
         FrontendEvent::WorkItemUpdated {
@@ -417,11 +407,7 @@ async fn rejected_reorder_is_refused_with_code_on_the_moved_card() {
     };
 
     let sink = make_session_sink();
-    handle_reorder_project_tasks(
-        dispatch(&state, &sink).into_catalog(),
-        reorder(Some("task_moved".to_owned())),
-    )
-    .await;
+    route(dispatch(&state, &sink), reorder(Some("task_moved".to_owned()))).await;
     match sole_response(&sink).await {
         FrontendEvent::WorkItemRefused { id, code, message, .. } => {
             assert_eq!(id, "task_moved");
@@ -432,7 +418,7 @@ async fn rejected_reorder_is_refused_with_code_on_the_moved_card() {
     }
 
     let sink = make_session_sink();
-    handle_reorder_project_tasks(dispatch(&state, &sink).into_catalog(), reorder(None)).await;
+    route(dispatch(&state, &sink), reorder(None)).await;
     match sole_response(&sink).await {
         FrontendEvent::WorkError { .. } => {}
         other => panic!("expected WorkError for a non-board caller, got {other:?}"),
@@ -462,7 +448,7 @@ async fn board_drag_on_bounced_todo_with_pr_restores_in_review_and_starts_review
         .unwrap();
 
     let sink = make_session_sink();
-    handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
+    route(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
     match sole_response(&sink).await {
         FrontendEvent::WorkItemUpdated { item } => {
             let boss_protocol::WorkItem::Chore(task) = item else {
@@ -486,9 +472,7 @@ async fn board_drag_on_bounced_todo_with_pr_restores_in_review_and_starts_review
 /// A bounced review card with a churn-guard stop on it and a review pool
 /// with every slot it can ever have in use. `reuse` leaves a reviewer
 /// execution already queued for the card.
-async fn bounced_review_with_a_full_review_pool(
-    reuse: bool,
-) -> (Arc<ServerState>, tempfile::TempDir, boss_protocol::Task) {
+async fn bounced_review_with_a_full_review_pool(reuse: bool) -> (TestServer, tempfile::TempDir, boss_protocol::Task) {
     let (state, dir) = state_with_pr_state(boss_work_db::PrOpenState::Open);
     let product = create_test_product_with_repo(&state.work_db, "ReviewFull", Some("git@example.com:board/review.git"));
     let chore = create_test_chore_manual(&state.work_db, product.id, "interrupted review");
@@ -542,7 +526,7 @@ async fn bounced_review_at_a_full_pool_queues_and_lifts_the_churn_guard_stop() {
     for reuse in [false, true] {
         let (state, _dir, chore) = bounced_review_with_a_full_review_pool(reuse).await;
         let sink = make_session_sink();
-        handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
+        route(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
         let FrontendEvent::WorkItemUpdated {
             item: WorkItem::Chore(after),
         } = sole_response(&sink).await
@@ -618,7 +602,7 @@ async fn bounced_review_full_pool_refusal_preserves_status_and_failure_fields() 
             )
             .unwrap();
         let sink = make_session_sink();
-        handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
+        route(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
         assert!(matches!(
             sole_response(&sink).await,
             FrontendEvent::WorkItemRefused { .. }
@@ -672,7 +656,7 @@ async fn moving_review_card_with_queued_reviewer_to_doing_retains_board_move_beh
         )
         .unwrap();
     let sink = make_session_sink();
-    handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
+    route(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
     let FrontendEvent::WorkItemUpdated {
         item: WorkItem::Chore(task),
     } = sole_response(&sink).await
@@ -697,7 +681,7 @@ async fn drag_of_held_merge_request_to_review_withdraws_it() {
     assert!(state.work_db.merge_request_withdrawable(&chore.id).unwrap());
 
     let sink = make_session_sink();
-    handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Review)).await;
+    route(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Review)).await;
 
     let FrontendEvent::WorkItemUpdated {
         item: WorkItem::Chore(item),

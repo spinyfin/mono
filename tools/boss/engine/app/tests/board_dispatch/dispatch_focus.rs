@@ -3,20 +3,11 @@
 // across an engine restart, and the all-or-nothing handling of bad targets.
 
 use super::*;
-use crate::app::dispatch_focus;
 use boss_engine_runtime::test_support::request_manual_execution;
 use boss_protocol::{CreateProjectInput, DispatchFocusAction, DispatchFocusState, DispatchFocusTargetKind};
 
-fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id("session-test")
-        .request_id("req-1")
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .build()
+fn dispatch(state: &TestServer, sink: &Arc<SessionSink>) -> Dispatch {
+    state.dispatch_ctx(sink, "session-test", "req-1")
 }
 
 async fn sole_response(sink: &SessionSink) -> FrontendEvent {
@@ -26,9 +17,9 @@ async fn sole_response(sink: &SessionSink) -> FrontendEvent {
     response
 }
 
-async fn update(state: &Arc<ServerState>, action: DispatchFocusAction, targets: &[&str]) -> FrontendEvent {
+async fn update(state: &TestServer, action: DispatchFocusAction, targets: &[&str]) -> FrontendEvent {
     let sink = make_session_sink();
-    dispatch_focus::handle_update_dispatch_focus(
+    route(
         dispatch(state, &sink),
         FrontendRequest::UpdateDispatchFocus {
             action,
@@ -39,9 +30,9 @@ async fn update(state: &Arc<ServerState>, action: DispatchFocusAction, targets: 
     sole_response(&sink).await
 }
 
-async fn show(state: &Arc<ServerState>) -> DispatchFocusState {
+async fn show(state: &TestServer) -> DispatchFocusState {
     let sink = make_session_sink();
-    dispatch_focus::handle_get_dispatch_focus(dispatch(state, &sink), FrontendRequest::GetDispatchFocus).await;
+    route(dispatch(state, &sink), FrontendRequest::GetDispatchFocus).await;
     focus_of(sole_response(&sink).await)
 }
 
@@ -52,7 +43,7 @@ fn focus_of(event: FrontendEvent) -> DispatchFocusState {
     }
 }
 
-fn project(state: &ServerState, product_id: &str, name: &str) -> boss_protocol::Project {
+fn project(state: &TestServer, product_id: &str, name: &str) -> boss_protocol::Project {
     state
         .work_db
         .create_project(CreateProjectInput {
@@ -238,8 +229,7 @@ async fn focus_survives_an_engine_restart() {
             .build(),
         None,
     ));
-    let restarted =
-        ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
+    let restarted = TestServer::from_config(cfg).unwrap();
 
     assert_eq!(restarted.execution_coordinator.dispatch_focus(), before);
     let shown = show(&restarted).await;
@@ -284,10 +274,9 @@ async fn restart_with_focus_seeds_queue_order_without_out_of_scope_rows() {
             .build(),
         None,
     ));
-    let restarted =
-        ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
+    let restarted = TestServer::from_config(cfg).unwrap();
 
-    let order = restarted.published_queued_dispatch.lock().unwrap().clone();
+    let order = restarted.queued_dispatch();
     assert_eq!(order[&ready[0]].position, Some(0), "in-scope row is ranked: {order:?}");
     assert_eq!(
         order[&ready[1]].position, None,
@@ -310,8 +299,7 @@ async fn an_unreadable_persisted_focus_is_reported_in_the_focus_state() {
             .build(),
         None,
     ));
-    let restarted =
-        ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
+    let restarted = TestServer::from_config(cfg).unwrap();
 
     let shown = show(&restarted).await;
     assert!(!shown.active, "an unreadable set starts with focus off");

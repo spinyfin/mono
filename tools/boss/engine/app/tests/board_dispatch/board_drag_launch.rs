@@ -8,7 +8,6 @@
 //! only thing that can.
 
 use super::*;
-use crate::app::work_items::{handle_move_work_item_on_board, handle_update_work_item};
 use boss_engine_dispatch::coordinator::DispatchPauseOrigin;
 use boss_engine_runtime::test_support::request_manual_execution;
 use boss_engine_runtime::test_support::{create_test_product_with_repo, release_finished_execution_lease};
@@ -21,16 +20,8 @@ use boss_protocol::{
 
 const TASK_NAME: &str = "Precompute panel figures";
 
-fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id("session-test")
-        .request_id("req-board-drag-launch")
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .build()
+fn dispatch(state: &TestServer, sink: &Arc<SessionSink>) -> Dispatch {
+    state.dispatch_ctx(sink, "session-test", "req-board-drag-launch")
 }
 
 struct Seeded {
@@ -42,7 +33,7 @@ struct Seeded {
     prior: Vec<String>,
 }
 
-fn project(state: &ServerState, product_id: &str, name: &str) -> String {
+fn project(state: &TestServer, product_id: &str, name: &str) -> String {
     state
         .work_db
         .create_project(CreateProjectInput {
@@ -58,7 +49,7 @@ fn project(state: &ServerState, product_id: &str, name: &str) -> String {
         .id
 }
 
-fn project_task(state: &ServerState, product_id: &str, project_id: &str, name: &str) -> Task {
+fn project_task(state: &TestServer, product_id: &str, project_id: &str, name: &str) -> Task {
     state
         .work_db
         .create_task(
@@ -76,7 +67,7 @@ fn project_task(state: &ServerState, product_id: &str, project_id: &str, name: &
 /// orphaned, two that failed before starting, and a newest one that started
 /// and then failed, which is what left the task `blocked: worker_failed` in
 /// Backlog.
-fn seed(state: &Arc<ServerState>) -> Seeded {
+fn seed(state: &TestServer) -> Seeded {
     let db = &state.work_db;
     let product = create_test_product_with_repo(db, "DragLaunch", Some("git@example.com:drag/launch.git"));
     let project_id = project(state, &product.id, "Focused project");
@@ -127,18 +118,18 @@ fn seed(state: &Arc<ServerState>) -> Seeded {
     }
 }
 
-fn current_task(state: &ServerState, id: &str) -> Task {
+fn current_task(state: &TestServer, id: &str) -> Task {
     match state.work_db.get_work_item(id).expect("get work item") {
         WorkItem::Task(task) | WorkItem::Chore(task) => task,
         other => panic!("expected a task, got {other:?}"),
     }
 }
 
-fn executions(state: &ServerState, task_id: &str) -> Vec<WorkExecution> {
+fn executions(state: &TestServer, task_id: &str) -> Vec<WorkExecution> {
     state.work_db.list_executions(Some(task_id)).expect("list executions")
 }
 
-fn focus_on(state: &ServerState, project_id: &str) -> DispatchFocus {
+fn focus_on(state: &TestServer, project_id: &str) -> DispatchFocus {
     let mut focus = DispatchFocus::default();
     focus.insert(DispatchFocusTargetKind::Project, project_id.to_owned());
     state.work_db.save_dispatch_focus(&focus).expect("persist focus");
@@ -148,7 +139,7 @@ fn focus_on(state: &ServerState, project_id: &str) -> DispatchFocus {
 
 /// Whether the owner's launch is recorded on `task_id`: a focus set that
 /// names only an unrelated project admits the item exactly when it is.
-fn launch_recorded(state: &ServerState, seeded: &Seeded, task_id: &str) -> bool {
+fn launch_recorded(state: &TestServer, seeded: &Seeded, task_id: &str) -> bool {
     let mut elsewhere = DispatchFocus::default();
     elsewhere.insert(DispatchFocusTargetKind::Project, seeded.other_project_id.clone());
     state
@@ -157,9 +148,9 @@ fn launch_recorded(state: &ServerState, seeded: &Seeded, task_id: &str) -> bool 
         .expect("resolve focus scope")
 }
 
-async fn drop_on_doing(state: &Arc<ServerState>, task_id: &str) -> FrontendEvent {
+async fn drop_on_doing(state: &TestServer, task_id: &str) -> FrontendEvent {
     let sink = make_session_sink();
-    handle_move_work_item_on_board(
+    route(
         dispatch(state, &sink),
         FrontendRequest::MoveWorkItemOnBoard {
             id: task_id.to_owned(),
@@ -186,7 +177,7 @@ fn assert_moved_to_active(response: FrontendEvent) {
 }
 
 /// The execution the move's `status_transition` event reports as dispatched.
-fn dispatched_by_the_move(state: &ServerState, task_id: &str) -> String {
+fn dispatched_by_the_move(state: &TestServer, task_id: &str) -> String {
     let transition = boss_dispatch_reader::read_current(&state.dispatch_event_root)
         .expect("read dispatch events")
         .events
@@ -209,7 +200,7 @@ fn dispatched_by_the_move(state: &ServerState, task_id: &str) -> String {
 /// the request under test can start it: these tests run no sweep and never
 /// drain the queue themselves. The dispatch log is the evidence rather than
 /// the row's status, which a fixture worker does not hold for long.
-async fn wait_until_started(state: &ServerState, execution_id: &str) -> WorkExecution {
+async fn wait_until_started(state: &TestServer, execution_id: &str) -> WorkExecution {
     let events = || {
         boss_dispatch_reader::read_current(&state.dispatch_event_root)
             .expect("read dispatch events")
@@ -237,7 +228,7 @@ async fn wait_until_started(state: &ServerState, execution_id: &str) -> WorkExec
 
 /// Move the seeded task to Doing and assert a new implementation run started
 /// for it, with the launch recorded.
-async fn assert_move_starts_a_worker(state: &Arc<ServerState>, seeded: &Seeded) -> WorkExecution {
+async fn assert_move_starts_a_worker(state: &TestServer, seeded: &Seeded) -> WorkExecution {
     assert_moved_to_active(drop_on_doing(state, &seeded.task.id).await);
     let execution_id = dispatched_by_the_move(state, &seeded.task.id);
     assert!(
@@ -381,7 +372,7 @@ async fn a_status_edit_to_active_queues_the_task_while_its_progression_run_is_qu
         .expect("queue a progression run for the stuck item");
 
     let sink = make_session_sink();
-    handle_update_work_item(
+    route(
         dispatch(&state, &sink),
         FrontendRequest::UpdateWorkItem {
             id: seeded.task.id.clone(),
@@ -443,7 +434,7 @@ fn assert_refused(response: FrontendEvent, task_id: &str) -> String {
 
 /// A refused move leaves the card where it was, with nothing queued to start
 /// later and no launch recorded.
-fn assert_nothing_left_behind(state: &ServerState, seeded: &Seeded) {
+fn assert_nothing_left_behind(state: &TestServer, seeded: &Seeded) {
     let task = current_task(state, &seeded.task.id);
     assert_eq!(task.status, TaskStatus::Blocked, "the refused move must be reverted");
     assert_eq!(task.blocked_reason, seeded.task.blocked_reason);
@@ -501,7 +492,7 @@ async fn moving_a_task_to_doing_while_dispatch_is_paused_is_refused_with_the_rea
 }
 
 /// Occupy every slot the main pool can ever have.
-async fn fill_pool_to_its_hard_cap(state: &ServerState) {
+async fn fill_pool_to_its_hard_cap(state: &TestServer) {
     let pool = state.execution_coordinator.worker_pool();
     let mut filled = 0;
     while pool
@@ -516,7 +507,7 @@ async fn fill_pool_to_its_hard_cap(state: &ServerState) {
 
 /// Free the slot `fill_pool_to_its_hard_cap` gave to occupant `index`, and
 /// let the queue react the way it does when a worker finishes.
-async fn free_one_slot(state: &ServerState, index: usize) {
+async fn free_one_slot(state: &TestServer, index: usize) {
     let pool = state.execution_coordinator.worker_pool();
     let occupant = format!("exec-occupant-{index}");
     let claim = pool
@@ -536,7 +527,7 @@ async fn free_one_slot(state: &ServerState, index: usize) {
 /// the move created and that nothing was created only to be cancelled. The
 /// queue pass the start kicks may hold the row for a moment before it finds
 /// the pool full and puts it back, so this waits for the row to settle.
-async fn queued_by_the_move(state: &ServerState, seeded: &Seeded) -> WorkExecution {
+async fn queued_by_the_move(state: &TestServer, seeded: &Seeded) -> WorkExecution {
     let created = || -> Vec<WorkExecution> {
         executions(state, &seeded.task.id)
             .into_iter()
@@ -945,5 +936,4 @@ async fn a_racing_worker_keeps_the_move_when_intent_cannot_be_written() {
     );
 }
 
-#[path = "board_drag_admission.rs"]
 mod admission;

@@ -24,7 +24,7 @@ const PAUSED_AT_EPOCH_S: i64 = 1_786_385_816;
 /// A session sink registered with the topic broker and subscribed to
 /// `engine.health` — exactly what the macOS app does on connect
 /// (`ChatViewModel.desiredWorkTopics`).
-async fn subscribed_health_session(state: &Arc<ServerState>) -> Arc<SessionSink> {
+async fn subscribed_health_session(state: &TestServer) -> Arc<SessionSink> {
     let sink = make_session_sink();
     state.topic_broker.register_session(TEST_SESSION, sink.clone()).await;
     let added = state
@@ -58,19 +58,9 @@ async fn intentional_outcomes_set_and_unset_push_health_without_terminal_events(
     let (state, _dir) = test_server_state();
     let health_sink = subscribed_health_session(&state).await;
     let reply_sink = make_session_sink();
-    let dispatch = |request_id: &str| {
-        Dispatch::builder()
-            .server_state(state.clone())
-            .work_db(state.work_db.clone())
-            .sink(reply_sink.clone())
-            .session_id("caller")
-            .request_id(request_id)
-            .recv_instant(std::time::Instant::now())
-            .decode_ms(0.0)
-            .build()
-    };
+    let dispatch = |request_id: &str| state.dispatch_ctx(&reply_sink, "caller", request_id);
     let name = boss_feature_flags::POST_START_STREAK_INTENTIONAL_OUTCOMES_FLAG;
-    crate::app::engine_meta::handle_set_feature_flag(
+    route(
         dispatch("set"),
         FrontendRequest::SetFeatureFlag {
             name: name.into(),
@@ -80,7 +70,7 @@ async fn intentional_outcomes_set_and_unset_push_health_without_terminal_events(
     )
     .await;
     let _ = next_health_report(&health_sink).await;
-    crate::app::engine_meta::handle_unset_feature_flag(
+    route(
         dispatch("unset"),
         FrontendRequest::UnsetFeatureFlag {
             name: name.into(),
@@ -104,7 +94,7 @@ fn automation_paused_issue(report: &boss_protocol::EngineHealthReport) -> Option
 
 /// Trip the spawn-capability circuit breaker — a pauser that never goes
 /// anywhere near a `FrontendRequest` handler.
-async fn trip_breaker(state: &Arc<ServerState>) {
+async fn trip_breaker(state: &TestServer) {
     trip_spawn_capability_circuit(
         &state.work_db,
         &state.execution_coordinator,
@@ -227,16 +217,8 @@ async fn operator_pause_rpc_still_pushes_engine_health() {
     let _initial = next_health_report(&sink).await;
 
     let request_sink = make_session_sink();
-    crate::app::engine_meta::handle_set_dispatch_paused(
-        Dispatch::builder()
-            .server_state(state.clone())
-            .work_db(state.work_db.clone())
-            .sink(request_sink.clone())
-            .session_id("session-operator")
-            .request_id("req-pause")
-            .recv_instant(std::time::Instant::now())
-            .decode_ms(0.0)
-            .build(),
+    route(
+        state.dispatch_ctx(&request_sink, "session-operator", "req-pause"),
         FrontendRequest::SetDispatchPaused {
             paused: true,
             reason: Some("operator is rebooting the build host".to_owned()),
@@ -322,7 +304,7 @@ fn codex_review_guide() -> StreakKey {
     StreakKey::for_execution(Some("codex"), &boss_protocol::ExecutionKind::PrReviewGuide)
 }
 
-fn fail_guide_spawn(state: &Arc<ServerState>, execution_id: &str, at_epoch_s: i64) {
+fn fail_guide_spawn(state: &TestServer, execution_id: &str, at_epoch_s: i64) {
     state.execution_coordinator.pre_start_streaks().record_failure(
         codex_review_guide(),
         execution_id,

@@ -5,28 +5,22 @@
 //! work item, which is worse than no answer at all.
 
 use super::*;
-use crate::app::selected_product::{handle_get_selected_product, handle_report_selected_product};
 use boss_protocol::SelectedProductState;
 
 /// A `Dispatch` addressed to `session_id` from `peer_pid`, the two inputs the
 /// two handlers gate on: the report handler trusts only the registered app
 /// session, and the read handler trusts only the app/Boss subtree.
 fn dispatch_for(
-    state: &Arc<ServerState>,
+    state: &TestServer,
     sink: &Arc<SessionSink>,
     session_id: &str,
     peer_pid: Option<libc::pid_t>,
 ) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id(session_id)
-        .request_id("req-1")
-        .maybe_peer_pid(peer_pid)
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .build()
+    {
+        let mut ctx = state.dispatch_ctx(sink, session_id, "req-1");
+        ctx.peer_pid = peer_pid;
+        ctx
+    }
 }
 
 async fn sole_response(sink: &SessionSink) -> FrontendEvent {
@@ -603,7 +597,7 @@ async fn get_from_outside_the_app_or_boss_subtree_is_refused() {
     server_state.worker_registry.register(worker_pid, "exec-worker-test");
 
     let sink = make_session_sink();
-    handle_get_selected_product(
+    route(
         dispatch_for(&server_state, &sink, "session-worker", Some(worker_pid)),
         FrontendRequest::GetSelectedProduct,
     )
@@ -632,7 +626,7 @@ async fn authorized_get_replies_with_the_resolved_state() {
         .await;
 
     let sink = make_session_sink();
-    handle_get_selected_product(
+    route(
         dispatch_for(&server_state, &sink, "session-app", None),
         FrontendRequest::GetSelectedProduct,
     )
@@ -674,7 +668,7 @@ async fn report_from_a_non_app_session_is_acked_as_not_accepted() {
         .await;
 
     let sink = make_session_sink();
-    handle_report_selected_product(
+    route(
         dispatch_for(&server_state, &sink, "session-cli", None),
         FrontendRequest::ReportSelectedProduct {
             product_id: Some("prod_attacker".into()),
@@ -705,7 +699,7 @@ fn mark_done(db: &boss_work_db::WorkDb, id: &str) {
     .unwrap();
 }
 
-async fn complete_reveal(server_state: &Arc<ServerState>, sink: &Arc<SessionSink>, expected_id: &str) -> String {
+async fn complete_reveal(server_state: &TestServer, sink: &Arc<SessionSink>, expected_id: &str) -> String {
     let envelope = tokio::time::timeout(std::time::Duration::from_secs(5), sink.next())
         .await
         .expect("reveal should enqueue an app request promptly")
@@ -1005,7 +999,7 @@ async fn report_from_the_app_session_is_acked_as_accepted_and_recorded() {
         .await;
 
     let sink = make_session_sink();
-    handle_report_selected_product(
+    route(
         dispatch_for(&server_state, &sink, "session-app", None),
         FrontendRequest::ReportSelectedProduct {
             product_id: Some(product.id.clone()),
@@ -1021,82 +1015,5 @@ async fn report_from_the_app_session_is_acked_as_accepted_and_recorded() {
     assert_eq!(
         server_state.selected_product_state().await.product_id(),
         Some(product.id.as_str()),
-    );
-}
-
-// ── The merge poller's active products ─────────────────────────────────────
-//
-// The poller probes a product's PRs in full only for the active products: the
-// product selected in the app plus any named by dispatch focus. Singling out
-// nothing must read as "every product is active", never as "no product is", or
-// every row would be demoted at once.
-
-async fn active_products(server_state: &Arc<ServerState>) -> Option<std::collections::HashSet<String>> {
-    use boss_engine_merge_poller::ActiveProducts;
-    crate::app::selected_product::PollerActiveProducts(Arc::downgrade(server_state))
-        .active_product_ids()
-        .await
-}
-
-#[tokio::test]
-async fn no_selection_and_no_focus_single_out_no_product() {
-    let (server_state, _dir) = test_server_state();
-    boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "only-product");
-    assert_eq!(active_products(&server_state).await, None, "no app connected");
-
-    server_state
-        .register_app_session("session-app".into(), make_session_sink())
-        .await;
-    assert_eq!(
-        active_products(&server_state).await,
-        None,
-        "app connected, nothing selected"
-    );
-}
-
-#[tokio::test]
-async fn the_selected_product_is_active() {
-    let (server_state, _dir) = test_server_state();
-    let selected = boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "flunge");
-    boss_engine_runtime::test_support::create_test_product_named(&server_state.work_db, "mono");
-    server_state
-        .register_app_session("session-app".into(), make_session_sink())
-        .await;
-    server_state
-        .record_selected_product("session-app", Some(selected.id.clone()))
-        .await;
-
-    assert_eq!(
-        active_products(&server_state).await,
-        Some([selected.id].into_iter().collect()),
-    );
-}
-
-#[tokio::test]
-async fn focused_products_and_the_products_of_focused_projects_are_active() {
-    let (server_state, _dir) = test_server_state();
-    let db = &server_state.work_db;
-    let focused = boss_engine_runtime::test_support::create_test_product_named(db, "focused");
-    let via_project = boss_engine_runtime::test_support::create_test_product_named(db, "via-project");
-    boss_engine_runtime::test_support::create_test_product_named(db, "other");
-    let project = db
-        .create_project(boss_protocol::CreateProjectInput {
-            product_id: via_project.id.clone(),
-            name: "Project".into(),
-            description: None,
-            goal: None,
-            autostart: true,
-            no_design_task: true,
-            design_reasoning_effort_xhigh: false,
-        })
-        .unwrap();
-    let mut focus = boss_protocol::DispatchFocus::default();
-    focus.product_ids.insert(focused.id.clone());
-    focus.project_ids.insert(project.id);
-    db.save_dispatch_focus(&focus).unwrap();
-
-    assert_eq!(
-        active_products(&server_state).await,
-        Some([focused.id, via_project.id].into_iter().collect()),
     );
 }
