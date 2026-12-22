@@ -83,6 +83,21 @@ struct Streak {
     latest_execution_id: String,
 }
 
+/// Outcome of attempting to withdraw a [`WorkerKind::Standard`] pre-start
+/// streak conditionally on its latest execution id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WithdrawStandardOutcome {
+    /// No standard streak existed for the driver.
+    Absent,
+    /// The streak's latest execution id changed since it was snapshotted.
+    /// Nothing was removed; callers should re-evaluate and retry.
+    Stale,
+    /// The matching streak was removed. Contains the active alert when the
+    /// removed streak had reached [`PRE_START_FAILURE_STREAK_THRESHOLD`], or
+    /// `None` when a sub-threshold partial count was reset.
+    Removed(Option<SpawnFailureStreak>),
+}
+
 /// Per-(driver, worker kind) consecutive pre-start failure counter. One per
 /// engine, owned by the coordinator.
 ///
@@ -220,36 +235,55 @@ impl PreStartStreakTracker {
 
     /// Withdraw `driver`'s [`WorkerKind::Standard`] pre-start streak when its
     /// latest recorded execution still matches `expected_latest_execution_id`
-    /// (for example when the operator deliberately switches `driver`'s traffic
-    /// share to Off and no independently enabled standard dispatch path
-    /// remains). Distinct from [`Self::record_success`]: no successful spawn
-    /// occurred, while any active alert is withdrawn and any sub-threshold
-    /// partial count resets so re-enabling starts fresh. Returns the active
-    /// alert that was withdrawn, or `None` when nothing active was removed.
-    pub fn withdraw_standard_if_latest(
+    /// (for example when `driver`'s traffic share is deliberately set to Off
+    /// and no independently enabled standard dispatch path remains). Distinct
+    /// from [`Self::record_success`]: no successful spawn occurred, while any
+    /// active alert is withdrawn and any sub-threshold partial count resets so
+    /// re-enabling starts fresh. Returns a [`WithdrawStandardOutcome`] so
+    /// callers can distinguish a stale snapshot from an absent or removed
+    /// streak.
+    pub fn try_withdraw_standard_if_latest(
         &self,
         driver: &str,
         expected_latest_execution_id: &str,
-    ) -> Option<SpawnFailureStreak> {
+    ) -> WithdrawStandardOutcome {
         let key = StreakKey::new(driver, WorkerKind::Standard);
-        let removed = {
+        let outcome = {
             let mut streaks = self.streaks.lock().expect("pre-start streak lock poisoned");
-            if streaks
-                .get(&key)
-                .is_some_and(|streak| streak.latest_execution_id == expected_latest_execution_id)
-            {
-                streaks.remove_entry(&key)
-            } else {
-                None
+            match streaks.get(&key) {
+                None => return WithdrawStandardOutcome::Absent,
+                Some(streak) if streak.latest_execution_id != expected_latest_execution_id => {
+                    return WithdrawStandardOutcome::Stale;
+                }
+                Some(_) => streaks.remove_entry(&key),
             }
         };
-        let withdrawn = removed
+        let withdrawn = outcome
             .filter(|(_, streak)| streak.consecutive_failures >= PRE_START_FAILURE_STREAK_THRESHOLD)
             .map(|(key, streak)| to_wire(&key, &streak));
         if withdrawn.is_some() {
             self.notify_alerts_changed();
         }
-        withdrawn
+        WithdrawStandardOutcome::Removed(withdrawn)
+    }
+
+    /// Withdraw `driver`'s [`WorkerKind::Standard`] pre-start streak when its
+    /// latest recorded execution still matches `expected_latest_execution_id`
+    /// (for example when `driver`'s traffic share is deliberately set to Off
+    /// and no independently enabled standard dispatch path remains). Distinct
+    /// from [`Self::record_success`]: no successful spawn occurred, while any
+    /// active alert is withdrawn and any sub-threshold partial count resets so
+    /// re-enabling starts fresh. Returns the active alert that was withdrawn,
+    /// or `None` when nothing active was removed.
+    pub fn withdraw_standard_if_latest(
+        &self,
+        driver: &str,
+        expected_latest_execution_id: &str,
+    ) -> Option<SpawnFailureStreak> {
+        match self.try_withdraw_standard_if_latest(driver, expected_latest_execution_id) {
+            WithdrawStandardOutcome::Removed(alert) => alert,
+            WithdrawStandardOutcome::Absent | WithdrawStandardOutcome::Stale => None,
+        }
     }
 
     /// Every combination currently at or past the threshold, ordered by
@@ -291,6 +325,7 @@ fn to_wire(key: &StreakKey, streak: &Streak) -> SpawnFailureStreak {
 
 #[cfg(test)]
 mod tests {
+    use crate::pre_start_streak::WithdrawStandardOutcome;
     use crate::{
         PRE_START_FAILURE_STREAK_THRESHOLD, PreStartStreakTracker, StreakKey, UNRESOLVED_DRIVER_LABEL, WorkerKind,
     };
@@ -360,8 +395,18 @@ mod tests {
             tracker.standard_latest_execution_id("bedrock").as_deref(),
             Some("exec_b2")
         );
-        // Stale execution id does not withdraw a newer failure.
-        assert!(tracker.withdraw_standard_if_latest("bedrock", "exec_b1").is_none());
+        // Absent driver returns Absent without notifying subscribers.
+        assert_eq!(
+            tracker.try_withdraw_standard_if_latest("grok", "exec_none"),
+            WithdrawStandardOutcome::Absent
+        );
+        assert!(!changes.has_changed().unwrap());
+
+        // Stale execution id returns Stale and does not withdraw a newer failure.
+        assert_eq!(
+            tracker.try_withdraw_standard_if_latest("bedrock", "exec_b1"),
+            WithdrawStandardOutcome::Stale
+        );
         assert!(!changes.has_changed().unwrap());
 
         let withdrawn = tracker
@@ -371,6 +416,11 @@ mod tests {
         assert_eq!(withdrawn.worker_kind, "standard");
         assert!(changes.has_changed().unwrap());
         changes.mark_unchanged();
+
+        assert_eq!(
+            tracker.try_withdraw_standard_if_latest("bedrock", "exec_b2"),
+            WithdrawStandardOutcome::Absent
+        );
 
         let alerts = tracker.active_alerts();
         assert_eq!(

@@ -2428,7 +2428,7 @@ async fn reply_driver_traffic_split(
                 }),
             );
             let streak_withdrawn =
-                server_state.withdraw_disabled_traffic_pre_start_streaks(before, applied, explicit_off_driver);
+                server_state.withdraw_disabled_traffic_pre_start_streaks(before, explicit_off_driver);
             let event = server_state
                 .publish_and_traffic_split_event_with_health(streak_withdrawn)
                 .await;

@@ -726,10 +726,10 @@ impl WorkDb {
     /// Whether [`boss_engine_storage_values::worker_kind::WorkerKind::Standard`]
     /// dispatch on `driver` remains independently enabled when `driver` holds a
     /// 0% share in `split` — via a non-archived product `default_driver` pin, a
-    /// runnable task/execution explicit pin, an explicit/pool routing decision
-    /// on `latest_execution_id`, or a still-active zero-share capability
-    /// fallback on `latest_execution_id`. Route trials are checked separately
-    /// against live runtime feature flags.
+    /// runnable task pin, an active explicit execution pin, or a still-active
+    /// zero-share capability fallback for `latest_execution_id`'s kind under
+    /// `split`. Route trials are checked separately against live runtime
+    /// feature flags.
     pub fn standard_path_independently_enabled_at_zero_share(
         &self,
         driver: &str,
@@ -788,15 +788,30 @@ fn standard_path_independently_enabled_at_zero_share_conn(
         return Ok(true);
     }
 
-    let mut stmt = conn.prepare(
+    let active_statuses = [
+        ExecutionStatus::Queued,
+        ExecutionStatus::Ready,
+        ExecutionStatus::Claimed,
+        ExecutionStatus::Running,
+        ExecutionStatus::WaitingHuman,
+    ];
+    let status_placeholders = active_statuses.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+    let sql = format!(
         "SELECT we.kind
            FROM work_executions we
            JOIN execution_driver_decisions edd ON edd.execution_id = we.id
-          WHERE we.status IN ('ready', 'running')
-            AND edd.driver = ?1
-            AND edd.reason = ?2",
-    )?;
-    let mut rows = stmt.query(params![driver, REASON_EXPLICIT])?;
+          WHERE edd.driver = ?
+            AND edd.reason = ?
+            AND we.status IN ({status_placeholders})"
+    );
+    let mut query_params: Vec<&str> = Vec::with_capacity(2 + active_statuses.len());
+    query_params.push(driver);
+    query_params.push(REASON_EXPLICIT);
+    for status in &active_statuses {
+        query_params.push(status.as_str());
+    }
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(query_params))?;
     while let Some(row) = rows.next()? {
         let kind_raw: String = row.get(0)?;
         if kind_raw
@@ -810,20 +825,68 @@ fn standard_path_independently_enabled_at_zero_share_conn(
     drop(stmt);
 
     if !latest_execution_id.is_empty()
-        && let Some(decision) = get_execution_driver_decision_conn(conn, latest_execution_id)?
+        && capability_fallback_still_targets_driver_conn(conn, driver, split, latest_execution_id)?
     {
-        match decision.reason {
-            REASON_EXPLICIT | REASON_POOL => return Ok(true),
-            REASON_CAPABILITY
-                if capability_fallback_still_targets_driver_conn(conn, driver, split, latest_execution_id)? =>
-            {
-                return Ok(true);
-            }
-            _ => {}
-        }
+        return Ok(true);
     }
 
     Ok(false)
+}
+
+fn filter_by_enabled_hosts(conn: &Connection, drivers: &mut Vec<&'static str>) -> Result<Vec<&'static str>> {
+    let mut dropped = Vec::new();
+    if traffic_split_host_capability_enabled(conn)?
+        && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
+    {
+        dropped = drivers
+            .iter()
+            .copied()
+            .filter(|driver| !hosted.contains(*driver))
+            .collect();
+        drivers.retain(|driver| hosted.contains(*driver));
+    }
+    Ok(dropped)
+}
+
+fn sole_capable_driver(
+    capable: &[&'static str],
+    launchable_capable: &[&'static str],
+    eligible: &[&'static str],
+    zero_share_capability_fallback: bool,
+) -> Option<&'static str> {
+    let sole_capable = if zero_share_capability_fallback {
+        launchable_capable
+    } else {
+        capable
+    };
+    if let [driver] = sole_capable
+        && eligible.contains(driver)
+    {
+        Some(*driver)
+    } else {
+        None
+    }
+}
+
+fn zero_share_fallback_driver(
+    split: DriverTrafficSplit,
+    capable: &[&'static str],
+    launchable_capable: &[&'static str],
+    eligible: &[&'static str],
+    zero_share_capability_fallback: bool,
+) -> Option<&'static str> {
+    if zero_share_capability_fallback
+        && !eligible.is_empty()
+        && !launchable_capable.is_empty()
+        && capable.iter().all(|driver| split.share_for(driver) == Some(0))
+    {
+        launchable_capable
+            .iter()
+            .copied()
+            .find(|driver| eligible.contains(driver))
+    } else {
+        None
+    }
 }
 
 fn capability_fallback_still_targets_driver_conn(
@@ -851,6 +914,8 @@ fn capability_fallback_still_targets_driver_conn(
     ) else {
         return Ok(false);
     };
+    let mut eligible = eligible_drivers_for(&task_kind, &exec_kind, None, false);
+    filter_by_enabled_hosts(conn, &mut eligible)?;
     let capable = boss_engine_driver::DriverRegistry::shared().eligible_drivers_for_kind(
         &task_kind,
         Some(&exec_kind),
@@ -858,16 +923,21 @@ fn capability_fallback_still_targets_driver_conn(
     );
     let mut launchable_capable = eligible_drivers_for(&task_kind, &exec_kind, None, false);
     if !bedrock_traffic_allocation_enabled(conn)? {
+        eligible.retain(|slug| *slug != DRIVER_SLUG_BEDROCK);
         launchable_capable.retain(|slug| *slug != DRIVER_SLUG_BEDROCK);
     }
-    if zero_share_capability_fallback_enabled(conn)? {
-        if launchable_capable.as_slice() == [driver] {
-            return Ok(true);
-        }
-        return Ok(capable.iter().all(|slug| split.share_for(slug) == Some(0))
-            && launchable_capable.first().copied() == Some(driver));
-    }
-    Ok(capable.as_slice() == [driver])
+    let zero_share_capability_fallback = zero_share_capability_fallback_enabled(conn)?;
+    let target =
+        sole_capable_driver(&capable, &launchable_capable, &eligible, zero_share_capability_fallback).or_else(|| {
+            zero_share_fallback_driver(
+                split,
+                &capable,
+                &launchable_capable,
+                &eligible,
+                zero_share_capability_fallback,
+            )
+        });
+    Ok(target == Some(driver))
 }
 
 /// Map `driver, reason, split_at_decision, model` columns starting at
@@ -1430,17 +1500,7 @@ fn allocate_from_task_kind(
     let mut eligible = eligible_drivers_for(&task_kind, &kind, model_override, design_or_investigation_tier);
     // Both arms and treatment overflow use the same host-capable pool. A
     // family cannot enter a trial whose candidate has no enabled host.
-    let mut host_capability_dropped = Vec::new();
-    if traffic_split_host_capability_enabled(conn)?
-        && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
-    {
-        host_capability_dropped = eligible
-            .iter()
-            .copied()
-            .filter(|driver| !hosted.contains(*driver))
-            .collect();
-        eligible.retain(|driver| hosted.contains(*driver));
-    }
+    let host_capability_dropped = filter_by_enabled_hosts(conn, &mut eligible)?;
     let trial = trial_assignment(conn, work_item_id, &kind, &task_kind, &eligible)?;
     if let Some(assignment) = trial
         .as_ref()
@@ -1474,15 +1534,9 @@ fn allocate_from_task_kind(
         Some(&kind),
         &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER,
     );
-    let sole_capable = if zero_share_capability_fallback {
-        launchable_capable.as_slice()
-    } else {
-        capable.as_slice()
-    };
-    if let [driver] = sole_capable
-        && eligible.contains(driver)
+    if let Some(driver) = sole_capable_driver(&capable, &launchable_capable, &eligible, zero_share_capability_fallback)
     {
-        let exhausted = crate::driver_exhaustion::available_drivers(conn, &[*driver], probe)?.exhausted;
+        let exhausted = crate::driver_exhaustion::available_drivers(conn, &[driver], probe)?.exhausted;
         return enforce_concurrency_limit(
             conn,
             work_item_id,
@@ -1513,16 +1567,13 @@ fn allocate_from_task_kind(
         // funded driver is capability-eligible but excluded by a kill
         // switch, launch restriction, model override, or tier restriction:
         // those remain real zeroes for ordinary work.
-        if zero_share_capability_fallback
-            && !eligible.is_empty()
-            && !launchable_capable.is_empty()
-            && capable.iter().all(|driver| split.share_for(driver) == Some(0))
-        {
-            let driver = launchable_capable
-                .iter()
-                .copied()
-                .find(|driver| eligible.contains(driver))
-                .expect("non-empty eligible subset of launchable capable drivers");
+        if let Some(driver) = zero_share_fallback_driver(
+            split,
+            &capable,
+            &launchable_capable,
+            &eligible,
+            zero_share_capability_fallback,
+        ) {
             let exhausted = crate::driver_exhaustion::available_drivers(conn, &[driver], probe)?.exhausted;
             return enforce_concurrency_limit(
                 conn,

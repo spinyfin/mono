@@ -509,7 +509,7 @@ async fn preserves_unrelated_alerts_and_independently_enabled_paths_on_traffic_o
         .connect()
         .unwrap()
         .execute(
-            "UPDATE tasks SET driver = ?2 WHERE id = ?1",
+            "UPDATE tasks SET driver = ?2, autostart = 1 WHERE id = ?1",
             rusqlite::params![pinned_bedrock_item, DRIVER_SLUG_BEDROCK],
         )
         .unwrap();
@@ -888,4 +888,163 @@ async fn temporary_unavailability_preview_and_rejected_edits_do_not_withdraw_ban
             .all(|c| c.kind != ConditionKind::DriverSpawnFailureStreak),
         "{reconciled:?}"
     );
+}
+
+#[tokio::test]
+async fn clearing_pin_or_finishing_pinned_task_withdraws_banner_on_off_preserving_history() {
+    let (state, dir) = test_server_state();
+    state
+        .work_db
+        .set_driver_traffic_split(DriverTrafficSplit {
+            claude: 50,
+            bedrock: 50,
+            ..DriverTrafficSplit::new(0, 0, 0, 0)
+        })
+        .unwrap();
+    let product = create_test_product(&state.work_db).id;
+    let pinned_item = create_test_chore_manual(&state.work_db, &product, "Pinned bedrock item").id;
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET driver = ?2, autostart = 1 WHERE id = ?1",
+            rusqlite::params![pinned_item, DRIVER_SLUG_BEDROCK],
+        )
+        .unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let exec_1 = record_real_pre_start_failure(
+        &state,
+        &pinned_item,
+        ExecutionKind::TaskImplementation,
+        DRIVER_SLUG_BEDROCK,
+        "pinned failure 1",
+        now - 20,
+        dir.path(),
+    );
+    let exec_2 = record_real_pre_start_failure(
+        &state,
+        &pinned_item,
+        ExecutionKind::TaskImplementation,
+        DRIVER_SLUG_BEDROCK,
+        "pinned failure 2",
+        now - 10,
+        dir.path(),
+    );
+
+    // Finish the task / clear the pin so no live explicit path remains.
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET driver = NULL, status = 'done' WHERE id = ?1",
+            [&pinned_item],
+        )
+        .unwrap();
+
+    let caller = make_session_sink();
+    crate::app::engine_meta::handle_set_driver_traffic_split(
+        dispatch(&state, caller.clone(), "off-after-pin-cleared"),
+        FrontendRequest::SetDriverTrafficSplit {
+            split: DriverTrafficSplit::new(0, 100, 0, 0),
+        },
+    )
+    .await;
+    let _ = next_event(&caller, Some("off-after-pin-cleared")).await;
+
+    let report = crate::app::handler_helpers::build_engine_health_report(&state);
+    assert!(
+        report.spawn_failure_streaks.is_empty(),
+        "historical REASON_EXPLICIT must not block withdrawal after pin is cleared: {report:?}"
+    );
+    for exec_id in [&exec_1, &exec_2] {
+        let stored = state.work_db.get_execution(exec_id).unwrap();
+        assert_eq!(stored.status, ExecutionStatus::Failed);
+        assert_eq!(stored.pre_start_failure_count, 1);
+    }
+}
+
+#[tokio::test]
+async fn in_flight_failure_after_off_is_reconciled_and_concurrent_reenable_is_not_withdrawn() {
+    let (state, dir) = test_server_state();
+    // 1. Start with bedrock already Off and verify the broadcaster reconciles an in-flight failure.
+    state
+        .work_db
+        .set_driver_traffic_split(DriverTrafficSplit::new(0, 100, 0, 0))
+        .unwrap();
+    let product = create_test_product(&state.work_db).id;
+    let item = create_test_chore_manual(&state.work_db, &product, "In-flight item").id;
+    let health_sub = make_session_sink();
+    state
+        .topic_broker
+        .register_session("health-sub", health_sub.clone())
+        .await;
+    state
+        .topic_broker
+        .subscribe("health-sub", &[TOPIC_ENGINE_HEALTH.to_owned()])
+        .await;
+    let broadcaster = state.spawn_spawn_streak_health_broadcaster();
+    // Wait for initial startup broadcast.
+    let _ = next_pushed_health(&health_sub).await;
+
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    record_real_pre_start_failure(
+        &state,
+        &item,
+        ExecutionKind::TaskImplementation,
+        DRIVER_SLUG_BEDROCK,
+        "in-flight failure 1",
+        now - 10,
+        dir.path(),
+    );
+    record_real_pre_start_failure(
+        &state,
+        &item,
+        ExecutionKind::TaskImplementation,
+        DRIVER_SLUG_BEDROCK,
+        "in-flight failure 2",
+        now - 5,
+        dir.path(),
+    );
+
+    let pushed = next_pushed_health(&health_sub).await;
+    assert!(
+        pushed.spawn_failure_streaks.is_empty(),
+        "broadcaster must reconcile in-flight failure arriving while driver traffic is Off: {pushed:?}"
+    );
+    broadcaster.abort();
+
+    // 2. If persisted split is no longer 0% (concurrent re-enable), withdrawal must NOT clear the streak.
+    let funded_split = DriverTrafficSplit {
+        claude: 50,
+        bedrock: 50,
+        ..DriverTrafficSplit::new(0, 0, 0, 0)
+    };
+    state.work_db.set_driver_traffic_split(funded_split).unwrap();
+    record_real_pre_start_failure(
+        &state,
+        &item,
+        ExecutionKind::TaskImplementation,
+        DRIVER_SLUG_BEDROCK,
+        "funded failure 1",
+        now + 10,
+        dir.path(),
+    );
+    record_real_pre_start_failure(
+        &state,
+        &item,
+        ExecutionKind::TaskImplementation,
+        DRIVER_SLUG_BEDROCK,
+        "funded failure 2",
+        now + 20,
+        dir.path(),
+    );
+    // Simulate a stale caller saying bedrock was switched off while DB now shows bedrock=50.
+    let withdrew = state.withdraw_disabled_traffic_pre_start_streaks(Some(funded_split), Some(DRIVER_SLUG_BEDROCK));
+    assert!(
+        !withdrew,
+        "must not withdraw when persisted split re-enabled the driver"
+    );
+    assert_eq!(state.execution_coordinator.pre_start_streaks().active_alerts().len(), 1);
 }
