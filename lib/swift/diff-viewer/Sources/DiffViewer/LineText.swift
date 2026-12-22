@@ -64,7 +64,11 @@ package struct LineText {
 
     /// Font sizes already warmed up in this process.
     @MainActor
-    private(set) static var warmedFontSizes: Set<CGFloat> = []
+    package private(set) static var warmedFontSizes: Set<CGFloat> = []
+
+    /// Internal observation seam for verifying completed drawing and actor isolation.
+    @MainActor
+    package static var onWarmUpCompleted: (@MainActor (CGFloat) -> Void)?
 
     /// Lays out and draws every printable ASCII character once per font size,
     /// then discards the result so later rows avoid first-draw font setup.
@@ -73,7 +77,7 @@ package struct LineText {
     /// `TAttributes::ApplyFont` when invoked off the main thread concurrently
     /// with main-thread layout.
     @MainActor
-    static func warmUp(fontSize: CGFloat) {
+    package static func warmUp(fontSize: CGFloat) {
         guard warmedFontSizes.insert(fontSize).inserted else { return }
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: 1600, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
@@ -86,6 +90,7 @@ package struct LineText {
             context.textPosition = CGPoint(x: 0, y: 10 + CGFloat(row) * 20)
             CTLineDraw(layOut(printable, font: font, tabInterval: metrics.tabInterval), context)
         }
+        onWarmUpCompleted?(fontSize)
     }
 
     /// A line that takes its colour from the context, so a cached line survives
