@@ -345,6 +345,7 @@ async fn owner_approved_ci_rerun_enforces_head_sha_bound_no_answer_and_human_onl
                 candidate_decisions: true,
                 classified_routing: true,
                 owner_approved_ci_rerun: true,
+                post_merge_pr_metadata_followup_completion: true,
             },
         )
         .unwrap_err();
