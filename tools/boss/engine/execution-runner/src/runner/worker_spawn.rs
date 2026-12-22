@@ -6,6 +6,7 @@ use std::path::Path;
 pub mod application;
 
 mod codex_review_sol;
+mod compact_build;
 
 #[cfg(test)]
 mod agy_helium_review_flag_tests;
@@ -2136,6 +2137,16 @@ pub async fn compose_worker_spawn(
         blocking_waits,
         &spawn_config.driver,
         &execution.kind,
+        &mut applications,
+    );
+    let prompt_text = compact_build::apply(
+        prompt_text,
+        experiment_arms
+            .is_treated(crate::feature_flags::flags::compact_build_output_v1::COMPACT_BUILD_OUTPUT_EXPERIMENT),
+        &spawn_config.driver,
+        workspace_path,
+        execution,
+        remote_workspace,
         &mut applications,
     );
     let prompt_text = match prompt_addendum_to_prepend(&execution.kind, spawn_config.prompt_addendum) {

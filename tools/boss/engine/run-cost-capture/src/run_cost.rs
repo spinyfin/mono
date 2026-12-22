@@ -88,6 +88,7 @@ pub mod active_time;
 pub use active_time::TurnSettlement;
 #[cfg(test)]
 mod active_time_tests;
+mod compact_build;
 mod native;
 mod round_attribution;
 mod tool_classes;

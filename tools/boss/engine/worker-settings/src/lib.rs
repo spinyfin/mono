@@ -11,6 +11,7 @@ pub mod answer_agent;
 pub mod automation_triage;
 pub mod build_info;
 pub mod ci_failure;
+pub mod compact_build;
 pub mod operator_question;
 pub mod progression_agent;
 pub mod prompt_fragments;

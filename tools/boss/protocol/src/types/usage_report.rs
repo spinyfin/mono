@@ -513,6 +513,10 @@ pub struct ToolCallClassSummary {
 /// `work_runs.tool_calls_json` (NULL when unavailable, never coalesced to zero).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct RunToolCalls {
+    /// Observed compact-command receipts, independent of assigned experiment arm.
+    /// Absent for transcripts captured before receipt collection or unsupported drivers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_build: Option<CompactBuildUsage>,
     #[serde(default)]
     #[builder(default)]
     pub build_or_test: ToolCallClassSummary,
@@ -559,6 +563,15 @@ pub struct RunToolCalls {
     /// recorded before this capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_tokens: Option<ToolClassTokens>,
+}
+
+/// Deduplicated invocation receipts emitted by the explicit compact build command.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactBuildUsage {
+    pub invocations: u64,
+    pub summaries: u64,
+    pub fallbacks: u64,
+    pub log_reads: u64,
 }
 
 impl RunToolCalls {

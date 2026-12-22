@@ -1,4 +1,5 @@
 load("@mono_crates_rs//boss-worker-settings:data.bzl", "all_crate_deps")
+load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -22,6 +23,7 @@ DEPS = [
 rust_library(
     name = "worker-settings",
     srcs = glob(["src/**/*.rs"]),
+    compile_data = ["src/compact_build.py"],
     crate_name = "boss_worker_settings",
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -36,6 +38,7 @@ rust_library(
     name = "worker_settings_test_support",
     testonly = True,
     srcs = glob(["src/**/*.rs"]),
+    compile_data = ["src/compact_build.py"],
     crate_features = ["test-support"],
     crate_name = "boss_worker_settings",
     crate_root = "src/lib.rs",
@@ -52,9 +55,22 @@ rust_test(
     size = "small",
     timeout = "moderate",
     crate = ":worker-settings",
+    data = ["@jj_test_tools//:jj"],
     edition = "2024",
+    env = {"BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)"},
     deps = ["//tools/boss/engine/prose-vocabulary"] + all_crate_deps(
         cargo_only = True,
         normal_dev = True,
     ),
+)
+
+py_test(
+    name = "compact_build_test",
+    size = "small",
+    srcs = [
+        "src/compact_build.py",
+        "src/compact_build_test.py",
+    ],
+    imports = ["src"],
+    main = "src/compact_build_test.py",
 )
