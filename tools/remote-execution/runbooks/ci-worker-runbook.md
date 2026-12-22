@@ -3630,7 +3630,9 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   set -euo pipefail
   export XDG_RUNTIME_DIR=/run/user/$(id -u)
   systemctl --user stop nativelink-worker.service
-  bazel --nohome_rc --output_user_root=/mnt/ephemeral/bazel-gate/output shutdown || exit 1
+  # Match J25's workspace and startup options to address the same server.
+  cd "$HOME/mono-re"
+  bazel --nohome_rc --output_user_root=/mnt/ephemeral/bazel-gate/output --bazelrc=.ci.bazelrc shutdown || exit 1
   sudo umount /mnt/ephemeral || exit 1
   if "$HOME/nativelink/check-ephemeral-ready.py" 2>/dev/null; then
     echo 'ERROR: check-ephemeral-ready.py accepted unmounted /mnt/ephemeral'; exit 1

@@ -223,6 +223,22 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
         self.assertNotIn("systemctl", log.read_text())
         self.assertIn("SCHEDULER=", log.read_text())
 
+    def test_gate_shutdown_failure_prevents_unmount(self) -> None:
+        code = _step_code_texts(self._step_by_marker("sudo umount /mnt/ephemeral"))[0]
+        checkout = self.tmp / "mono-re"
+        checkout.mkdir()
+        log = self.tmp / "unmount.log"
+        for name, body in (("systemctl", "exit 0"), ("bazel", 'pwd >> "$CALL_LOG"; printf "%s\\n" "$*" >> "$CALL_LOG"; exit 23'), ("sudo", 'echo unmount >> "$CALL_LOG"')):
+            script = self.tmp / name
+            script.write_text("#!/bin/sh\n" + body + "\n")
+            script.chmod(0o755)
+        result = subprocess.run(["bash", "-c", code], env={**os.environ, "HOME": str(self.tmp), "PATH": str(self.tmp) + os.pathsep + os.environ["PATH"], "CALL_LOG": str(log)}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        recorded = log.read_text()
+        self.assertIn(str(checkout), recorded)
+        self.assertIn("--output_user_root=/mnt/ephemeral/bazel-gate/output --bazelrc=.ci.bazelrc shutdown", recorded)
+        self.assertNotIn("unmount", recorded)
+
     def test_gate_commands_override_persistent_ci_cache_paths(self) -> None:
         gate = self._step_by_marker("--remote_default_exec_properties=<reviewed-test-only-exec-properties>")
         code = _step_code_texts(gate)[0]
