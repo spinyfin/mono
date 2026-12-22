@@ -93,6 +93,7 @@ _APP_PRODUCTION_SWAPS = APP_TEST_SWAPS + ["//tools/boss/engine/core:runtime"]
 
 APP_FIXTURE_LIB_DEPS = [d for d in APP_DEPS if d not in _APP_PRODUCTION_SWAPS] + APP_TEST_DEPS + [
     "//tools/boss/engine/app-test-support",
+    "//tools/boss/engine/engine-test-support",
     "//tools/boss/worker-processes",
 ]
 
