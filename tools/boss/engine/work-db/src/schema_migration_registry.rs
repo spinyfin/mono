@@ -588,6 +588,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: driver_quota_history::migrate,
         },
         Migration {
+            id: driver_quota_history::WINDOW_AMOUNTS_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: driver_quota_history::migrate_window_amounts,
+        },
+        Migration {
             id: "20261212_0503_driver_quota_window_model_scope".into(),
             legacy_version: None,
             apply: driver_quota_history::migrate_window_model_scope,

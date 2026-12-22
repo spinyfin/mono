@@ -66,7 +66,7 @@ pub struct DriverExhaustion {
 }
 
 impl DriverExhaustion {
-    fn covered_by_credits(&self) -> bool {
+    pub(crate) fn covered_by_credits(&self) -> bool {
         self.credits_available
             && !self.refusal_on_credits
             && !boss_engine_driver::provider_limit::is_auth_refusal_text(self.effective_refusal_message())
@@ -450,7 +450,7 @@ fn probe_owner_state(conn: &Connection, execution_id: &str) -> Result<ProbeOwner
 /// Pure projection of the stored exhaustion map after applying probe-owner
 /// reconciliation; the flag says whether the projection differs from storage.
 /// It never writes, so presentation reads cannot race transactional writers.
-fn reconcile_view(conn: &Connection) -> Result<(BTreeMap<String, DriverExhaustion>, bool)> {
+pub(crate) fn reconcile_view(conn: &Connection) -> Result<(BTreeMap<String, DriverExhaustion>, bool)> {
     let mut entries = load_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let mut changed = false;

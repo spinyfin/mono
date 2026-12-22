@@ -1,10 +1,14 @@
-//! Projects `work-db`'s per-driver concurrency limiters into the router's
-//! [`FleetSnapshot`]. It reads state only and does not route or dispatch.
+//! Builds the router's [`FleetSnapshot`] from stored engine state.
+//! Reads only; it does not route, dispatch, or probe a provider.
+
+mod snapshot;
 
 use anyhow::Result;
 use boss_engine_router::{ConcurrencyCap, FleetSnapshot};
 use boss_protocol::{DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO};
 use boss_work_db::{CONCURRENCY_RECHECK_SECS, WorkDb};
+
+pub use snapshot::load_fleet_snapshot;
 
 /// Set [`DriverState::concurrency`](boss_engine_router::DriverState) for the
 /// limited drivers already present in `fleet`; an absent driver stays absent,
@@ -13,12 +17,12 @@ pub fn project_concurrency(db: &WorkDb, fleet: &mut FleetSnapshot, now_epoch_s: 
     if let Some(state) = fleet.drivers.get_mut(DRIVER_SLUG_KIRO) {
         state.concurrency = db
             .kiro_concurrency_status()?
-            .map(|kiro| cap("Kiro", kiro.limit, kiro.occupancy, Some(kiro.last_signal), now_epoch_s));
+            .map(|kiro| concurrency_cap("Kiro", kiro.limit, kiro.occupancy, Some(kiro.last_signal), now_epoch_s));
     }
     if let Some(state) = fleet.drivers.get_mut(DRIVER_SLUG_BEDROCK) {
         state.concurrency = if db.bedrock_concurrency_cap_enabled()? {
             let bedrock = db.bedrock_concurrency_status()?;
-            Some(cap(
+            Some(concurrency_cap(
                 "Bedrock",
                 bedrock.limit,
                 bedrock.occupancy,
@@ -32,7 +36,13 @@ pub fn project_concurrency(db: &WorkDb, fleet: &mut FleetSnapshot, now_epoch_s: 
     Ok(())
 }
 
-fn cap(label: &str, limit: u32, occupancy: u32, signal: Option<String>, now_epoch_s: i64) -> ConcurrencyCap {
+pub(crate) fn concurrency_cap(
+    label: &str,
+    limit: u32,
+    occupancy: u32,
+    signal: Option<String>,
+    now_epoch_s: i64,
+) -> ConcurrencyCap {
     let mut cap = ConcurrencyCap {
         limit,
         occupancy,

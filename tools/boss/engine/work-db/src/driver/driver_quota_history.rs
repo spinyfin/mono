@@ -119,6 +119,19 @@ pub(crate) fn migrate_credits(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Independent upgrade: old window rows retain unknown plan amounts.
+pub(crate) const WINDOW_AMOUNTS_MIGRATION_ID: &str = "20261222_1319_driver_quota_window_amounts";
+
+pub(crate) fn migrate_window_amounts(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "driver_quota_snapshot_windows", "used_amount")? {
+        conn.execute_batch("ALTER TABLE driver_quota_snapshot_windows ADD COLUMN used_amount REAL")?;
+    }
+    if !crate::schema_init::table_has_column(conn, "driver_quota_snapshot_windows", "limit_amount")? {
+        conn.execute_batch("ALTER TABLE driver_quota_snapshot_windows ADD COLUMN limit_amount REAL")?;
+    }
+    Ok(())
+}
+
 const COLUMNS: &str = "driver, observed_at_epoch_s, state, used_percent, window_kind, \
      window_minutes, resets_at_epoch_s, resets_at_text, source, failure_kind, failure_reason, credit_state";
 
@@ -196,6 +209,74 @@ fn map_sample_row(row: &Row<'_>) -> rusqlite::Result<QuotaSampleRow> {
             outcome,
         },
     })
+}
+
+/// Snapshots in `[since_epoch_s, until_epoch_s]`, oldest first. Callers that
+/// already hold a transaction pass that connection so the read stays in one
+/// snapshot.
+pub(crate) fn load_quota_samples(
+    conn: &Connection,
+    since_epoch_s: i64,
+    until_epoch_s: i64,
+) -> Result<Vec<QuotaSampleRow>> {
+    let mut rows = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, {COLUMNS} FROM driver_quota_snapshots
+             WHERE observed_at_epoch_s >= ?1 AND observed_at_epoch_s <= ?2
+             ORDER BY observed_at_epoch_s ASC, id ASC"
+        ))?;
+        stmt.query_map(params![since_epoch_s, until_epoch_s], map_sample_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if rows.is_empty() {
+        return Ok(rows);
+    }
+    let mut windows_by_sample: HashMap<i64, Vec<DriverQuotaLimit>> = HashMap::new();
+    let mut stmt = conn.prepare_cached(
+        "SELECT w.sample_id, w.limit_id, w.label, w.model_group, w.applies_to_dispatch,
+                w.used_percent, w.window_kind, w.window_minutes,
+                w.resets_at_epoch_s, w.resets_at_text, w.source, w.is_summary, w.covers_all_models,
+                w.used_amount, w.limit_amount
+         FROM driver_quota_snapshots s
+         JOIN driver_quota_snapshot_windows w ON w.sample_id = s.id
+         WHERE s.observed_at_epoch_s >= ?1 AND s.observed_at_epoch_s <= ?2
+         ORDER BY w.sample_id ASC, w.ordinal ASC",
+    )?;
+    let window_rows = stmt.query_map(params![since_epoch_s, until_epoch_s], |row| {
+        let sample_id: i64 = row.get(0)?;
+        let kind: Option<String> = row.get(6)?;
+        let minutes: Option<i64> = row.get(7)?;
+        Ok((
+            sample_id,
+            DriverQuotaLimit {
+                id: row.get(1)?,
+                label: row.get(2)?,
+                model_group: row.get(3)?,
+                applies_to_dispatch: row.get::<_, i64>(4)? != 0,
+                used_percent: row.get(5)?,
+                window: window_from_row(kind.as_deref(), minutes),
+                resets_at_epoch_s: row.get(8)?,
+                resets_at_text: row.get(9)?,
+                source: row.get(10)?,
+                is_summary: row.get::<_, i64>(11)? != 0,
+                covers_all_models: row.get::<_, i64>(12)? != 0,
+                used_amount: row.get(13)?,
+                limit_amount: row.get(14)?,
+            },
+        ))
+    })?;
+    for row in window_rows {
+        let (sample_id, limit) = row?;
+        windows_by_sample.entry(sample_id).or_default().push(limit);
+    }
+    for row in &mut rows {
+        if let DriverQuotaOutcome::Reading(reading) = &mut row.entry.outcome
+            && let Some(windows) = windows_by_sample.remove(&row.sample_id)
+        {
+            reading.windows = windows;
+        }
+    }
+    Ok(rows)
 }
 
 impl WorkDb {
@@ -280,8 +361,8 @@ impl WorkDb {
                 "INSERT INTO driver_quota_snapshot_windows (
                      sample_id, ordinal, limit_id, label, model_group, applies_to_dispatch,
                      used_percent, window_kind, window_minutes, resets_at_epoch_s, resets_at_text, source,
-                     is_summary, covers_all_models
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                     is_summary, covers_all_models, used_amount, limit_amount
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             )?;
             for (ordinal, limit) in reading.windows.iter().enumerate() {
                 let (kind, minutes) = window_columns(limit.window);
@@ -300,6 +381,8 @@ impl WorkDb {
                     limit.source,
                     i64::from(limit.is_summary),
                     i64::from(limit.covers_all_models),
+                    limit.used_amount,
+                    limit.limit_amount,
                 ])?;
             }
         }
@@ -338,65 +421,7 @@ impl WorkDb {
     ) -> Result<Vec<QuotaSampleRow>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-        let mut rows = {
-            let mut stmt = tx.prepare(&format!(
-                "SELECT id, {COLUMNS} FROM driver_quota_snapshots
-                 WHERE observed_at_epoch_s >= ?1 AND observed_at_epoch_s <= ?2
-                 ORDER BY observed_at_epoch_s ASC, id ASC"
-            ))?;
-            stmt.query_map(params![since_epoch_s, until_epoch_s], map_sample_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        if !rows.is_empty() {
-            let mut windows_by_sample: HashMap<i64, Vec<DriverQuotaLimit>> = HashMap::new();
-            let mut stmt = tx.prepare_cached(
-                "SELECT w.sample_id, w.limit_id, w.label, w.model_group, w.applies_to_dispatch,
-                        w.used_percent, w.window_kind, w.window_minutes,
-                        w.resets_at_epoch_s, w.resets_at_text, w.source, w.is_summary, w.covers_all_models
-                 FROM driver_quota_snapshots s
-                 JOIN driver_quota_snapshot_windows w ON w.sample_id = s.id
-                 WHERE s.observed_at_epoch_s >= ?1 AND s.observed_at_epoch_s <= ?2
-                 ORDER BY w.sample_id ASC, w.ordinal ASC",
-            )?;
-            let window_rows = stmt.query_map(params![since_epoch_s, until_epoch_s], |row| {
-                let sample_id: i64 = row.get(0)?;
-                let kind: Option<String> = row.get(6)?;
-                let minutes: Option<i64> = row.get(7)?;
-                Ok((
-                    sample_id,
-                    DriverQuotaLimit {
-                        id: row.get(1)?,
-                        label: row.get(2)?,
-                        model_group: row.get(3)?,
-                        applies_to_dispatch: row.get::<_, i64>(4)? != 0,
-                        used_percent: row.get(5)?,
-                        window: window_from_row(kind.as_deref(), minutes),
-                        resets_at_epoch_s: row.get(8)?,
-                        resets_at_text: row.get(9)?,
-                        source: row.get(10)?,
-                        is_summary: row.get::<_, i64>(11)? != 0,
-                        covers_all_models: row.get::<_, i64>(12)? != 0,
-                        // History stores each allowance's percentage only.
-                        // A provider's absolute plan figures are not kept
-                        // per reading, so a stored reading reads back
-                        // without them.
-                        used_amount: None,
-                        limit_amount: None,
-                    },
-                ))
-            })?;
-            for row in window_rows {
-                let (sample_id, limit) = row?;
-                windows_by_sample.entry(sample_id).or_default().push(limit);
-            }
-            for row in &mut rows {
-                if let DriverQuotaOutcome::Reading(reading) = &mut row.entry.outcome
-                    && let Some(windows) = windows_by_sample.remove(&row.sample_id)
-                {
-                    reading.windows = windows;
-                }
-            }
-        }
+        let rows = load_quota_samples(&tx, since_epoch_s, until_epoch_s)?;
         tx.commit()?;
         Ok(rows)
     }
@@ -537,6 +562,103 @@ mod tests {
                 panic!("reading")
             };
             assert_eq!(reading.credits, None);
+        }
+    }
+
+    #[test]
+    fn amount_upgrade_preserves_old_windows_and_roundtrips_kiro_plan_amounts() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        migrate_windows(&conn).unwrap();
+        migrate_window_summary(&conn).unwrap();
+        migrate_window_model_scope(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO driver_quota_snapshots (id, driver, observed_at_epoch_s, state, used_percent)
+             VALUES (1, 'kiro', 1, 'reading', 0.2);
+             INSERT INTO driver_quota_snapshot_windows
+             (sample_id, ordinal, limit_id, label, applies_to_dispatch, used_percent, window_kind, source, is_summary, covers_all_models)
+             VALUES (1, 0, 'plan-credits', 'Plan credits (20.07 of 9326)', 0, 0.2, 'other', 'test', 1, 0)",
+        )
+        .unwrap();
+        migrate_window_amounts(&conn).unwrap();
+        migrate_window_amounts(&conn).unwrap();
+        let legacy: (Option<f64>, Option<f64>) = conn
+            .query_row(
+                "SELECT used_amount, limit_amount FROM driver_quota_snapshot_windows",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            legacy,
+            (None, None),
+            "pre-migration rows stay unknown, never parsed from the label"
+        );
+
+        let db = WorkDb::open_in_memory().unwrap();
+        let first = kiro_plan("kiro", 1_000, 20.07, 9326.0, 0.2, "2027-01-01");
+        let later = kiro_plan("kiro", 1_001, 2597.52, 9326.0, 27.9, "2027-02-01");
+        let missing = DriverQuotaEntry {
+            driver: "kiro".to_owned(),
+            observed_at_epoch_s: 1_002,
+            outcome: DriverQuotaOutcome::Reading(DriverQuotaReading::from_windows(
+                vec![
+                    DriverQuotaLimit::builder()
+                        .id("plan-credits")
+                        .label("Plan credits")
+                        .applies_to_dispatch(false)
+                        .used_percent(0.0)
+                        .window(DriverQuotaWindow::Other { minutes: 0 })
+                        .resets_at_text("2027-02-01")
+                        .source("test")
+                        .build(),
+                ],
+                0,
+            )),
+        };
+        db.driver_quota_insert(&first).unwrap();
+        db.driver_quota_insert(&later).unwrap();
+        db.driver_quota_insert(&missing).unwrap();
+        let rows = db.driver_quota_samples_in_range(1_000, 1_002).unwrap();
+        assert_eq!(rows, vec![first, later, missing]);
+        let DriverQuotaOutcome::Reading(first_reading) = &rows[0].outcome else {
+            panic!("reading")
+        };
+        assert_eq!(first_reading.windows[0].used_amount, Some(20.07));
+        assert_eq!(first_reading.windows[0].limit_amount, Some(9326.0));
+        assert_eq!(first_reading.windows[0].resets_at_text.as_deref(), Some("2027-01-01"));
+        let DriverQuotaOutcome::Reading(later_reading) = &rows[1].outcome else {
+            panic!("reading")
+        };
+        assert_eq!(later_reading.windows[0].used_amount, Some(2597.52));
+        assert_eq!(later_reading.windows[0].resets_at_text.as_deref(), Some("2027-02-01"));
+        let DriverQuotaOutcome::Reading(missing_reading) = &rows[2].outcome else {
+            panic!("reading")
+        };
+        assert_eq!(missing_reading.windows[0].used_amount, None);
+        assert_eq!(missing_reading.windows[0].limit_amount, None);
+    }
+
+    fn kiro_plan(driver: &str, at: i64, used: f64, total: f64, percent: f64, reset: &str) -> DriverQuotaEntry {
+        DriverQuotaEntry {
+            driver: driver.to_owned(),
+            observed_at_epoch_s: at,
+            outcome: DriverQuotaOutcome::Reading(DriverQuotaReading::from_windows(
+                vec![
+                    DriverQuotaLimit::builder()
+                        .id("plan-credits")
+                        .label(format!("Plan credits ({used} of {total})"))
+                        .applies_to_dispatch(false)
+                        .used_percent(percent)
+                        .window(DriverQuotaWindow::Other { minutes: 0 })
+                        .resets_at_text(reset)
+                        .source("test")
+                        .used_amount(used)
+                        .limit_amount(total)
+                        .build(),
+                ],
+                0,
+            )),
         }
     }
 

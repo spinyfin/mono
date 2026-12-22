@@ -128,7 +128,7 @@ pub(super) fn project_refusal_coverage(
     Ok(())
 }
 
-pub(super) fn project(conn: &Connection, entries: &mut BTreeMap<String, DriverExhaustion>) -> Result<()> {
+pub(crate) fn project(conn: &Connection, entries: &mut BTreeMap<String, DriverExhaustion>) -> Result<()> {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     for driver in covered_drivers(conn, now)? {
         let Some(entry) = entries.get_mut(driver) else {
