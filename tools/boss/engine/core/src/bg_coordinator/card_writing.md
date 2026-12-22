@@ -42,7 +42,9 @@ says what to click and why. Do not phrase already-verified facts as a question
 such as "Is this finished?". A statement headline is valid.
 
 Keep the card short. Put the reason first. Background that does not change the
-choice goes in Details.
+choice goes in Details. If a card recommends or records parking an item, state
+what will unpark it (a dependency, scheduled date, pending owner decision, or
+engine signal that routes back to the item).
 
 Write cards for someone arriving cold: describe what they physically do, what
 each answer changes, and your recommendation in everyday language. Put only

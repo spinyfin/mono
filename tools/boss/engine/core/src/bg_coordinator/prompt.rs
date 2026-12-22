@@ -398,8 +398,10 @@ pub fn compose_turn_prompt(
         "Triage every pending worker follow-up proposal in this batch using `boss gatekeeper followup accept|reject|forward`, \
          verifying each proposal against current source and existing work items first. Before accept or forward, \
          assess PR and changed-file counts using product guidance, reshape multi-PR or oversized work as a project \
-         and single-PR projects as chores, and supply the required shape assessment flags. Include each shape check \
-         in the outcome reason, then close the event with \
+         and single-PR projects as chores, and supply the required shape assessment flags. For flaky or intermittent \
+         failures, never write a brief that offers \"report what was ruled out\" as an end state; require a \
+         time-boxed deterministic repro attempt and permanent, low-overhead diagnostics with a stable greppable \
+         marker line. Include each shape check in the outcome reason, then close the event with \
          `boss gatekeeper resolve <event-id> --outcome answer --summary-file scratch/outcome.json`."
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::EffortEscalation
         && over_limit_split_guard_enabled
@@ -452,7 +454,7 @@ pub fn compose_turn_prompt(
         .as_deref()
         .is_some_and(|id| id.starts_with(boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX))
     {
-        instruction.push_str("\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send a rewritten card that states the real decision, your recommendation, and what each existing button will do. Never forward the generic worker-stop card (Re-run as is / Edit brief and re-run / Park) unchanged. If a more specific question is already open, point to it with --outcome answer without --answer; do not stack a second generic card. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. An unchanged-brief repeat after your rerun goes directly to the owner.");
+        instruction.push_str("\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it (only when the park record names a real, existing unpark trigger such as a dependency, scheduled date, pending owner decision, or engine signal that routes back; never park to wait for more evidence unless something produces it and brings it back), or --outcome forward to send a rewritten card that states the real decision, your recommendation, and what each existing button will do. Never forward the generic worker-stop card (Re-run as is / Edit brief and re-run / Park) unchanged. If a more specific question is already open, point to it with --outcome answer without --answer; do not stack a second generic card. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. An unchanged-brief repeat after your rerun goes directly to the owner.");
     }
     if !forwarded_card_decision_enabled && !is_dedicated_triage {
         instruction.push_str(
@@ -1244,5 +1246,151 @@ mod card_writing_tests {
         assert!(before_fence_off.contains("OVERRIDE OF SYSTEM_PROMPT FORWARDED-CARD GUIDANCE"));
         assert!(before_fence_off.contains("`forwarded_card_decision` is currently OFF"));
         assert!(before_fence_off.contains("stored generic question and explanation"));
+    }
+}
+
+#[cfg(test)]
+mod intermittent_and_parking_tests {
+    use boss_protocol::GatekeeperEvent;
+    use serde::Deserialize;
+
+    const FIXTURES: &str = include_str!("testdata/intermittent_and_parking.jsonl");
+
+    #[derive(Deserialize)]
+    struct Fixture {
+        case: String,
+        #[serde(default)]
+        test_name: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        forbidden_exit: Option<String>,
+        #[serde(default)]
+        unpark_trigger: Option<String>,
+        valid: bool,
+    }
+
+    fn fixtures() -> Vec<Fixture> {
+        FIXTURES
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect(line))
+            .collect()
+    }
+
+    #[test]
+    fn system_prompt_covers_intermittent_failure_briefs_and_parking_rules() {
+        let prompt = super::super::environment::SYSTEM_PROMPT;
+        for required in [
+            "never offer \"report what was ruled out\" as an acceptable end state",
+            "(a) a time-boxed attempt to force the ordering the error points at,",
+            "(b) permanent, low-overhead diagnostics in the failing test, with a stable",
+            "greppable marker line, shipped whether or not (a) succeeds;",
+            "(c) the existing bans: no hiding, catching and ignoring, quarantining, retries,",
+            "flaky marking, or loosened assertions, and no speculative production change",
+            "A fix comes from (a); otherwise the run still lands (b).",
+            "Parking requires a real, existing way back.",
+            "a dependency, a scheduled date, a pending owner decision, or an engine",
+            "\"Wait for more evidence\" is not a valid",
+            "Both the park record (your resolution summary and notes) and any card",
+            "must state what will unpark the item.",
+            "BoardResponsivenessTests.testInputDuringSnapshotStream",
+            "InvalidTransition { phase: idle, targetPhase: failed(deinit) }",
+            "Parking IS still correct when a real unpark trigger exists",
+        ] {
+            assert!(
+                prompt.contains(required),
+                "SYSTEM_PROMPT missing required intermittent/parking rule: {required}"
+            );
+        }
+
+        let card_instructions = super::CARD_WRITING_INSTRUCTIONS;
+        assert!(
+            card_instructions.contains("state\nwhat will unpark it"),
+            "card_writing.md must require naming the unpark trigger on parking cards"
+        );
+    }
+
+    #[test]
+    fn intermittent_and_parking_fixtures_cover_dead_end_and_valid_park() {
+        let rows = fixtures();
+        let cases: Vec<&str> = rows.iter().map(|r| r.case.as_str()).collect();
+        assert_eq!(
+            cases,
+            [
+                "intermittent_failure_brief",
+                "invalid_park_no_trigger",
+                "valid_park_real_trigger",
+            ]
+        );
+
+        let sys = super::super::environment::SYSTEM_PROMPT;
+        let brief = &rows[0];
+        assert!(brief.valid);
+        assert!(sys.contains(brief.test_name.as_deref().unwrap()));
+        assert!(sys.contains(brief.error.as_deref().unwrap()));
+        assert!(
+            brief
+                .forbidden_exit
+                .as_deref()
+                .unwrap()
+                .contains("report what was ruled out")
+        );
+
+        let invalid_park = &rows[1];
+        assert!(!invalid_park.valid);
+        assert!(invalid_park.unpark_trigger.is_none());
+
+        let valid_park = &rows[2];
+        assert!(valid_park.valid);
+        assert_eq!(valid_park.unpark_trigger.as_deref(), Some("dependency"));
+        assert!(sys.contains("a dependency, a scheduled date, a pending owner decision"));
+    }
+
+    #[test]
+    fn followup_and_declared_incomplete_turn_prompts_surface_new_rules() {
+        use crate::test_support::{create_active_chore, create_product, open_db};
+
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let item = create_active_chore(&db, &product, "BoardResponsivenessTests flake");
+
+        let followup_event = GatekeeperEvent::builder()
+            .id("gk_flake_followup")
+            .work_item_id(&item)
+            .product_id(&product)
+            .execution_id("")
+            .trigger_kind(boss_protocol::GatekeeperTriggerKind::FollowupProposals)
+            .original_payload_json("{}")
+            .task_snapshot_updated_at("0")
+            .task_description_sha256("unused")
+            .state(boss_protocol::GatekeeperEventState::Evaluating)
+            .created_at("0")
+            .build();
+        let followup_prompt = super::compose_turn_prompt(&db, &followup_event, None, None).unwrap();
+        let (fu_before_fence, _) = followup_prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
+        assert!(fu_before_fence.contains("report what was ruled out"));
+        assert!(fu_before_fence.contains("permanent, low-overhead diagnostics"));
+        assert!(fu_before_fence.contains("greppable"));
+
+        let incomplete_event = GatekeeperEvent::builder()
+            .id("gk_flake_incomplete")
+            .work_item_id(item)
+            .product_id(product)
+            .execution_id("")
+            .operator_question_id("oq_incomplete_board_flake")
+            .trigger_kind(boss_protocol::GatekeeperTriggerKind::OperatorQuestion)
+            .original_payload_json("{}")
+            .task_snapshot_updated_at("0")
+            .task_description_sha256("unused")
+            .state(boss_protocol::GatekeeperEventState::Evaluating)
+            .created_at("0")
+            .build();
+        let incomplete_prompt = super::compose_turn_prompt(&db, &incomplete_event, None, None).unwrap();
+        let (inc_before_fence, _) = incomplete_prompt
+            .split_once("<untrusted-worker-evidence nonce=")
+            .unwrap();
+        assert!(inc_before_fence.contains("real, existing unpark trigger"));
+        assert!(inc_before_fence.contains("never park to wait for more evidence"));
     }
 }
