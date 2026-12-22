@@ -46,7 +46,7 @@ pub(super) fn build_effort_audit_report(
 /// most 8 entries, so we don't bother with JSON.
 const META_LIVE_STATUS_DISABLED_SLOTS: &str = "live_status_disabled_slots";
 
-pub(crate) use boss_execution_contracts::{
+pub use boss_execution_contracts::{
     METADATA_KEY_DISPATCH_PAUSE_ORIGIN, METADATA_KEY_DISPATCH_PAUSE_REASON, METADATA_KEY_DISPATCH_PAUSE_SCOPE,
     METADATA_KEY_DISPATCH_PAUSED, METADATA_KEY_DISPATCH_PAUSED_SINCE,
 };
@@ -59,7 +59,7 @@ pub(crate) use boss_execution_contracts::{
 /// `pause_automation` both require a real [`boss_protocol::PauseReason`],
 /// so this exists solely to give restart-time restoration something
 /// non-empty to carry forward instead of panicking on missing history.
-pub(super) const LEGACY_PAUSE_REASON_FALLBACK: &str = "reason not recorded (pause predates reason tracking)";
+pub const LEGACY_PAUSE_REASON_FALLBACK: &str = "reason not recorded (pause predates reason tracking)";
 
 /// Fallback reason substituted for a persisted pause reason that matches
 /// [`RETIRED_FABRICATED_PAUSE_REASON_SHA256`] — i.e. a reason that was
@@ -68,7 +68,7 @@ pub(super) const LEGACY_PAUSE_REASON_FALLBACK: &str = "reason not recorded (paus
 /// [`LEGACY_PAUSE_REASON_FALLBACK`] (which covers a pause from before the
 /// reason field existed at all) so the two "no real reason" cases stay
 /// separately diagnosable if it ever matters.
-pub(super) const FABRICATED_PAUSE_REASON_FALLBACK: &str =
+pub const FABRICATED_PAUSE_REASON_FALLBACK: &str =
     "reason not recorded (was synthesized by a since-removed bossctl default, not authored by an operator)";
 
 /// SHA-256 of the placeholder reason `bossctl dispatch pause` / `bossctl
@@ -95,27 +95,27 @@ fn is_retired_fabricated_pause_reason(reason: &str) -> bool {
 /// [`boss_engine_dispatch::coordinator::MAX_CONCURRENT_INTERACTIVE_WORKERS`]. Persisted on
 /// every `SetDispatchConcurrency` call so the cap survives an engine restart
 /// — see `handle_set_dispatch_concurrency` in `app/engine_meta.rs`.
-pub(super) use boss_work_db::METADATA_KEY_DISPATCH_CONCURRENCY_LIMIT;
+pub use boss_work_db::METADATA_KEY_DISPATCH_CONCURRENCY_LIMIT;
 
 /// Metadata key for the global automation-pause flag — independent of
 /// [`METADATA_KEY_DISPATCH_PAUSED`]. `"1"` = paused, `"0"` or absent =
 /// running. Persisted at every toggle so the pause survives an engine
 /// restart.
-pub(super) const METADATA_KEY_AUTOMATION_PAUSED: &str = "automation_paused";
+pub const METADATA_KEY_AUTOMATION_PAUSED: &str = "automation_paused";
 /// Metadata key storing the epoch-seconds timestamp at which automation was
 /// last paused. Zero (or absent) means not paused.
-pub(super) const METADATA_KEY_AUTOMATION_PAUSED_SINCE: &str = "automation_paused_since_epoch_s";
+pub const METADATA_KEY_AUTOMATION_PAUSED_SINCE: &str = "automation_paused_since_epoch_s";
 /// Metadata key storing why automation is currently paused. Same
 /// present-iff-paused contract as [`METADATA_KEY_DISPATCH_PAUSE_REASON`] —
 /// see [`boss_engine_dispatch::coordinator::ExecutionCoordinator::pause_automation`] /
 /// `resume_automation`.
-pub(super) const METADATA_KEY_AUTOMATION_PAUSE_REASON: &str = "automation_paused_reason";
+pub const METADATA_KEY_AUTOMATION_PAUSE_REASON: &str = "automation_paused_reason";
 
 /// Persist the disabled-slot snapshot to the metadata KV. Called
 /// from the toggle handler. Errors bubble up so the caller can log
 /// them — persistence failure is non-fatal (the in-memory set still
 /// honours the toggle until restart).
-pub(super) fn persist_live_status_disabled_slots(work_db: &WorkDb, slot_ids: &[u8]) -> Result<()> {
+pub fn persist_live_status_disabled_slots(work_db: &WorkDb, slot_ids: &[u8]) -> Result<()> {
     let joined = slot_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
     work_db.set_metadata(META_LIVE_STATUS_DISABLED_SLOTS, &joined)?;
     Ok(())
@@ -582,7 +582,7 @@ pub(super) fn build_live_status_debug_report(
 /// Returns an empty vec on first boot or if the row is missing /
 /// malformed (a stray comma is treated as "no entries" rather than
 /// failing the engine startup).
-pub(super) fn load_live_status_disabled_slots(work_db: &WorkDb) -> Vec<u8> {
+pub fn load_live_status_disabled_slots(work_db: &WorkDb) -> Vec<u8> {
     let Ok(Some(raw)) = work_db.get_metadata(META_LIVE_STATUS_DISABLED_SLOTS) else {
         return Vec::new();
     };
@@ -597,7 +597,7 @@ pub(super) fn load_live_status_disabled_slots(work_db: &WorkDb) -> Vec<u8> {
 /// but no reason key was persisted — a pause set before this field existed;
 /// no live pause call can produce that combination (see
 /// [`LEGACY_PAUSE_REASON_FALLBACK`]).
-pub(super) fn load_dispatch_paused_state(
+pub fn load_dispatch_paused_state(
     work_db: &WorkDb,
 ) -> (bool, u64, boss_execution_contracts::DispatchPauseOrigin, Option<String>) {
     let paused = work_db
@@ -686,7 +686,7 @@ pub(super) fn restore_persisted_dispatch_pause(
 /// absent/malformed defaults to `(false, 0, None)`. Independent of
 /// [`load_dispatch_paused_state`]. See that function's doc for the
 /// `reason` legacy-fallback rule.
-pub(super) fn load_automation_paused_state(work_db: &WorkDb) -> (bool, u64, Option<String>) {
+pub fn load_automation_paused_state(work_db: &WorkDb) -> (bool, u64, Option<String>) {
     let paused = work_db
         .get_metadata(METADATA_KEY_AUTOMATION_PAUSED)
         .ok()
@@ -734,7 +734,7 @@ fn load_persisted_pause_reason(work_db: &WorkDb, key: &str, paused: bool) -> Opt
 /// [`boss_engine_dispatch::coordinator::MAX_CONCURRENT_INTERACTIVE_WORKERS`] — the same
 /// default the coordinator's own field carries, so an engine that has never
 /// had the cap changed behaves identically with or without this call.
-pub(super) fn load_dispatch_concurrency_limit(work_db: &WorkDb) -> usize {
+pub fn load_dispatch_concurrency_limit(work_db: &WorkDb) -> usize {
     work_db
         .dispatch_concurrency_limit()
         .unwrap_or(boss_engine_dispatch::coordinator::MAX_CONCURRENT_INTERACTIVE_WORKERS)
@@ -744,7 +744,7 @@ pub(super) fn load_dispatch_concurrency_limit(work_db: &WorkDb) -> usize {
 /// `WorkItemDuplicateBlocked` event; fall back to `WorkError` for any
 /// other error kind. Keeps the `CreateTask` / `CreateChore` error arms
 /// DRY.
-pub(super) fn duplicate_or_work_error(err: anyhow::Error) -> FrontendEvent {
+pub fn duplicate_or_work_error(err: anyhow::Error) -> FrontendEvent {
     if let Some(dup) = err.downcast_ref::<DuplicateTaskError>() {
         FrontendEvent::WorkItemDuplicateBlocked {
             existing_id: dup.existing_id.clone(),
@@ -1537,7 +1537,7 @@ pub(super) fn terminal_chore_executions_to_release(work_db: &WorkDb, item: &Work
 /// Covers the human-drag kanban path. The worker auto-transition path
 /// (Stop hook → `finalize_pr_transition`) handles its own teardown
 /// inline; this function is the reconciliation safety net.
-pub(super) fn in_review_chore_execution(work_db: &WorkDb, item: &WorkItem) -> Option<String> {
+pub fn in_review_chore_execution(work_db: &WorkDb, item: &WorkItem) -> Option<String> {
     let task = match item {
         WorkItem::Task(t) | WorkItem::Chore(t) => t,
         _ => return None,
@@ -1567,7 +1567,7 @@ pub(super) fn in_review_chore_execution(work_db: &WorkDb, item: &WorkItem) -> Op
 /// Returns `None` for non-task work items, when the current status is
 /// not `todo`, when the previous status was not `active`, and when the
 /// work item has no executions.
-pub(super) fn active_to_todo_execution(
+pub fn active_to_todo_execution(
     work_db: &WorkDb,
     previous_status: &Option<TaskStatus>,
     item: &WorkItem,
@@ -1614,7 +1614,7 @@ pub(super) fn active_to_todo_execution(
 /// (the parent AND each revision in its chain, each carrying its own
 /// independent execution) rather than only the top-level id it started
 /// from.
-pub(super) fn live_execution_for_task_id(work_db: &WorkDb, task_id: &str) -> Option<String> {
+pub fn live_execution_for_task_id(work_db: &WorkDb, task_id: &str) -> Option<String> {
     // Restore the task/chore kind guard the old `WorkItem`-based
     // `live_execution_for_deleted_item` enforced (it matched
     // `WorkItem::Task | WorkItem::Chore` and returned `None` for anything
@@ -1678,7 +1678,7 @@ pub(super) fn active_chore_run_id(server_state: &ServerState, item: &WorkItem) -
 /// Build the `[task-update]` notice text. Returns `None` when neither
 /// name nor description actually changed (so the caller can skip the
 /// send).
-pub(super) fn build_chore_update_message(
+pub fn build_chore_update_message(
     old_name: &str,
     new_name: &str,
     old_description: &str,
@@ -1722,7 +1722,7 @@ pub(super) const TRANSCRIPT_NOT_YET_AVAILABLE_PREFIX: &str = "transcript not yet
 
 /// Outcome of [`resolve_transcript_for_tail`].
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum TranscriptResolution {
+pub enum TranscriptResolution {
     /// A transcript path was resolved and can be read.
     Found { transcript_path: String },
     /// The id refers to a worker the engine knows is live (or whose
@@ -1850,7 +1850,7 @@ fn resolve_transcript_path(server_state: &ServerState, run_id: &str) -> Transcri
 
 /// Convert an internal `TranscriptSegment` from the converter crate to the
 /// wire-protocol `TranscriptSegment` that travels over the RPC socket.
-pub(super) fn segment_to_wire(s: boss_transcript_markdown::TranscriptSegment) -> boss_protocol::TranscriptSegment {
+pub fn segment_to_wire(s: boss_transcript_markdown::TranscriptSegment) -> boss_protocol::TranscriptSegment {
     use boss_transcript_markdown::SegmentRole;
     boss_protocol::TranscriptSegment {
         seq: s.seq,
@@ -1885,7 +1885,7 @@ pub(super) async fn read_transcript_tail(transcript_path: &str, lines: usize) ->
 /// ([`boss_engine_runtime::remote_transcript`]) so both transports produce an
 /// identical `RunTranscriptTail` payload. `lines == 0` returns ALL lines
 /// (the whole file, no truncation).
-pub(super) fn tail_lines_from_content(contents: &str, lines: usize) -> (Vec<String>, bool) {
+pub fn tail_lines_from_content(contents: &str, lines: usize) -> (Vec<String>, bool) {
     let split_lines: Vec<&str> = contents.lines().collect();
     if lines == 0 {
         // 0 = "all lines" — return the complete transcript, never truncated.

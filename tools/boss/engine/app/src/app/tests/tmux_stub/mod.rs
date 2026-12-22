@@ -5,9 +5,5 @@ pub(super) fn install_teardown(server: &super::ServerState, execution_id: &str, 
 }
 
 pub(super) fn seed_teardown(server: &super::ServerState) -> String {
-    let product = boss_engine_runtime::test_support::create_product(&server.work_db);
-    let item = boss_engine_runtime::test_support::create_active_chore(&server.work_db, &product, "tmux worker");
-    let execution = boss_engine_runtime::test_support::create_old_execution(&server.work_db, &item);
-    install_teardown(server, &execution, 4_194_303);
-    execution
+    super::super::test_api::tmux_stub::seed_teardown_inner(server)
 }

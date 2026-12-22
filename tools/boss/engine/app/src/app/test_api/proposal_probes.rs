@@ -1,23 +1,8 @@
-//! Opaque probe handles for proposal delivery regressions.
+//! Probe helpers for proposal delivery regressions.
 use super::TestServer;
 use crate::app::probes::PendingProbe;
 use boss_protocol::ProbeDeliveryState;
 use std::sync::Arc;
-
-pub struct TestProbe {
-    pub probe_id: String,
-    pub text: String,
-    inner: PendingProbe,
-}
-impl From<PendingProbe> for TestProbe {
-    fn from(inner: PendingProbe) -> Self {
-        Self {
-            probe_id: inner.probe_id.clone(),
-            text: inner.text.clone(),
-            inner,
-        }
-    }
-}
 
 pub struct TestProbeRecord {
     pub state: ProbeDeliveryState,
@@ -26,43 +11,14 @@ pub struct TestProbeRecord {
 }
 
 impl TestServer {
-    pub fn queue_probe(&self, run: String, text: String, urgent: bool) -> String {
-        self.inner.queue_probe(run, text, urgent)
-    }
     pub fn queue_project_plan_review_probe(&self, run: String, text: String) -> String {
         self.inner.queue_project_plan_review_probe(run, text)
     }
-    pub fn pending_probe_count(&self, run: &str) -> usize {
-        self.inner.pending_probe_count(run)
+
+    pub fn requeue_probe_front(&self, run: String, probe: PendingProbe) {
+        self.inner.requeue_probe_front(run, probe);
     }
-    pub fn pop_pending_probe(&self, run: &str) -> Option<TestProbe> {
-        self.inner.pop_pending_probe(run).map(Into::into)
-    }
-    pub fn requeue_probe_front(&self, run: String, probe: TestProbe) {
-        self.inner.requeue_probe_front(run, probe.inner);
-    }
-    pub fn probe_lifecycle_state(&self, id: &str) -> Option<ProbeDeliveryState> {
-        self.inner.probe_lifecycle_state(id)
-    }
-    pub fn set_probe_lifecycle(&self, id: &str, state: ProbeDeliveryState) {
-        self.inner.set_probe_lifecycle(id, state);
-    }
-    pub fn try_reserve_probe_for_delivery(&self, run: &str, path: Option<String>, offset: u64) -> Option<TestProbe> {
-        self.inner
-            .try_reserve_probe_for_delivery(run, path, offset)
-            .map(Into::into)
-    }
-    pub fn try_reserve_specific_probe_for_delivery(
-        &self,
-        run: &str,
-        id: &str,
-        path: Option<String>,
-        offset: u64,
-    ) -> Option<TestProbe> {
-        self.inner
-            .try_reserve_specific_probe_for_delivery(run, id, path, offset)
-            .map(Into::into)
-    }
+
     pub fn probe_record(&self, id: &str) -> Option<TestProbeRecord> {
         self.inner.probe_record(id).map(|p| TestProbeRecord {
             state: p.state,

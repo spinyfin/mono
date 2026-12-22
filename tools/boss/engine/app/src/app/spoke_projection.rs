@@ -123,7 +123,14 @@ pub(super) fn start_summary_slot(state: &Arc<ServerState>, slot_id: u8, run_id: 
 /// on this machine, and its liveness is what the spoke reports. Treating the
 /// absence of a local process as death would mark a healthy remote worker
 /// terminated.
-pub(super) struct SpokeSlotResolver(pub(super) Arc<ServerState>);
+pub struct SpokeSlotResolver(Arc<ServerState>);
+
+impl SpokeSlotResolver {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::app) fn new(state: Arc<ServerState>) -> Self {
+        Self(state)
+    }
+}
 
 #[async_trait]
 impl TranscriptPathResolver for SpokeSlotResolver {

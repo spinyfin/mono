@@ -38,7 +38,7 @@ mod lifecycle;
 /// `dispatch_probe_on_stop` — which runs later in that same fan-out —
 /// types it into the pane via tmux `send-keys` as if the user had typed it.
 #[derive(Default)]
-pub(super) struct ServerStateProbeQueuer {
+pub struct ServerStateProbeQueuer {
     server: std::sync::OnceLock<Weak<ServerState>>,
     /// The most recent engine nudge per run and whether an interrupting
     /// delivery task currently owns it. `deliver_queued_probes_now` consults
@@ -61,7 +61,7 @@ struct QueuedNudge {
 }
 
 impl ServerStateProbeQueuer {
-    pub(super) fn set_server_state(&self, weak: Weak<ServerState>) {
+    pub(in crate::app) fn set_server_state(&self, weak: Weak<ServerState>) {
         let _ = self.server.set(weak);
     }
 
@@ -464,7 +464,7 @@ impl ProbeQueuer for ServerStateProbeQueuer {
 /// downstream of this function. Every branch, including the routine
 /// `NothingQueued` case, names itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ProbeDispatchOutcome {
+pub enum ProbeDispatchOutcome {
     /// The hook event was not a delivery boundary for this path (wrong event
     /// kind, or a driver whose `Stop` is not a turn boundary).
     NotADeliveryBoundary,
@@ -505,7 +505,7 @@ pub(super) enum ProbeDispatchOutcome {
 /// requeue: the probe is in no queue and its record is
 /// [`ProbeDeliveryState::Dropped`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ProbeRequeueOutcome {
+pub enum ProbeRequeueOutcome {
     /// The probe is at the front of the run's queue again, same id.
     Requeued,
     /// The returning notice and a notice queued meanwhile cancelled out.
@@ -519,9 +519,9 @@ pub(super) enum ProbeRequeueOutcome {
 /// Claim release plus the queue transition, returned together because they
 /// happen in one critical section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ReleasedReservation {
-    pub(super) outcome: ProbeRequeueOutcome,
-    pub(super) deferred_completion: bool,
+pub struct ReleasedReservation {
+    pub outcome: ProbeRequeueOutcome,
+    pub deferred_completion: bool,
 }
 
 fn claim_is_terminal(records: &HashMap<String, ProbeRecord>, probe_id: &str) -> bool {
@@ -648,7 +648,7 @@ pub(super) struct QueueOptions {
 /// in-flight slot, and only a delivery somebody explicitly asked for keeps
 /// the right to displace a submitted probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ProbeOrigin {
+pub enum ProbeOrigin {
     /// A single continuation of one expired wait, conditional on the same idle boundary.
     WaitResume(super::wait_resume::WaitResumeRequest),
     /// A delivery somebody asked for: `bossctl probe`, `bossctl agents send`,
@@ -679,9 +679,9 @@ impl ProbeOrigin {
 /// One queued probe that has not yet been dispatched into the worker.
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
-pub(super) struct PendingProbe {
-    pub(super) probe_id: String,
-    pub(super) text: String,
+pub struct PendingProbe {
+    pub probe_id: String,
+    pub text: String,
     pub(super) origin: ProbeOrigin,
     /// Preserve the caller's delivery contract across competing dispatchers.
     pub(super) interrupt: bool,
@@ -693,7 +693,7 @@ pub(super) struct PendingProbe {
 
 /// What [`ServerState::queue_task_update_probe`] did with an edit.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum TaskUpdateQueued {
+pub enum TaskUpdateQueued {
     /// No notice was waiting for the run: a new probe was queued.
     Queued(String),
     /// A notice was still waiting: it now describes both edits, under the

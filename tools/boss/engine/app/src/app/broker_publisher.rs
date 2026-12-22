@@ -48,7 +48,7 @@ impl BrokerExecutionPublisher {
         let _ = self.kick.set(Arc::new(f));
     }
 
-    pub(super) fn set_feature_flags(&self, flags: Arc<boss_feature_flags::FeatureFlagsStore>) {
+    pub fn set_feature_flags(&self, flags: Arc<boss_feature_flags::FeatureFlagsStore>) {
         let _ = self.feature_flags.set(flags);
     }
 

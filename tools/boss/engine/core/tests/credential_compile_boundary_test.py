@@ -53,6 +53,8 @@ APP_ROOTS = (
     "//tools/boss/engine/app:app_test",
     "//tools/boss/engine/app:app_test_support",
     "//tools/boss/engine/app:frontend_session_test",
+    "//tools/boss/engine/app:review_service_rpc_test",
+    "//tools/boss/engine/app:policy_rpc_test",
     "//tools/boss/engine/app-test-support:app-test-support",
 )
 TRUNK_ROOTS = (

@@ -34,7 +34,7 @@ use boss_protocol::{
 /// `work_invalidated` reason published when a `boss pr status --refresh`
 /// observation changed a stored PR-state column. `pub(super)` so the handler
 /// tests assert on the same constant the handler publishes.
-pub(super) const PR_STATUS_REFRESHED_REASON: &str = "pr_status_refreshed";
+pub const PR_STATUS_REFRESHED_REASON: &str = "pr_status_refreshed";
 
 /// Engine-wide bound on `boss pr status --refresh` probes: at most
 /// [`Self::MAX_PER_WINDOW`] live `gh pr view` calls per
@@ -49,7 +49,7 @@ pub(super) const PR_STATUS_REFRESHED_REASON: &str = "pr_status_refreshed";
 /// stored snapshot with `refresh_throttled: true` rather than blocking or
 /// erroring — see that function's doc comment.
 #[derive(Default)]
-pub(super) struct PrStatusRefreshBudget {
+pub struct PrStatusRefreshBudget {
     window: StdMutex<RefreshWindow>,
 }
 
@@ -76,7 +76,7 @@ impl PrStatusRefreshBudget {
     /// `pub(super)`: exercised directly by `app::tests::pr_status`'s budget
     /// exhaustion test, so the test can burn exactly the real limit instead
     /// of a magic number that would silently drift from the real one.
-    pub(super) const MAX_PER_WINDOW: u32 = 20;
+    pub const MAX_PER_WINDOW: u32 = 20;
     /// Minimum spacing, in seconds, between two `--refresh` probes issued by
     /// the SAME execution. `pub(super)` for the same reason as
     /// `MAX_PER_WINDOW`.
@@ -575,8 +575,8 @@ pub(super) struct PublishedAnnouncement {
 /// Parse a `cube pr create|update|ensure|push` publication for the verified
 /// GitHub head SHA. Accepts the JSON payload (`--json`) and the default
 /// two-line output (`<pr-url>\nhead <sha>`).
-#[cfg(test)]
-pub(super) fn parse_published_head(output: &str) -> Option<String> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn parse_published_head(output: &str) -> Option<String> {
     parse_published_announcement(output).map(|published| published.sha)
 }
 
@@ -633,7 +633,7 @@ pub(super) fn parse_published_announcement(output: &str) -> Option<PublishedAnno
 
 /// Announce a publication's head for the PR it actually published. Ignores
 /// read-only `gh pr view|list|edit` output and unverified SHA-shaped text.
-pub(super) fn announce_from_publication_output(
+pub fn announce_from_publication_output(
     observations: &boss_observation_contracts::ci_observations::CiObservations,
     command: &str,
     output: &str,
@@ -657,7 +657,7 @@ pub(super) fn announce_from_publication_output(
     }
 }
 
-pub(super) fn invalidate_unverified_push(
+pub fn invalidate_unverified_push(
     observations: &boss_observation_contracts::ci_observations::CiObservations,
     work_db: &WorkDb,
     task: &Task,

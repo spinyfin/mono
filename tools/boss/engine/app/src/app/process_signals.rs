@@ -33,7 +33,7 @@ pub(super) fn is_descendant_of_any(pid: libc::pid_t, trust_roots: &[libc::pid_t]
 /// process. Used by `RegisterAppSession` to decide whether a stale app
 /// trust root can be superseded by a relaunched app — only when the old
 /// app process is genuinely gone.
-pub(super) fn pid_is_alive(pid: libc::pid_t) -> bool {
+pub fn pid_is_alive(pid: libc::pid_t) -> bool {
     // Reject pid <= 0: `kill(0, _)` targets the caller's process group
     // and `kill(-pid, _)` a process group, neither of which is the
     // single-process liveness probe we want — interpreting their result
@@ -56,7 +56,7 @@ pub(super) fn pid_is_alive(pid: libc::pid_t) -> bool {
 /// the trust transitions (matching pid, engine-ancestor, dead-old-app
 /// reattach) are unit-testable. See the call site for the rationale of
 /// each branch.
-pub(super) fn register_app_session_trust_ok(
+pub fn register_app_session_trust_ok(
     current_app_pid: Option<libc::pid_t>,
     peer_pid: Option<libc::pid_t>,
     engine_pid: libc::pid_t,
@@ -121,7 +121,7 @@ pub(super) async fn resolve_write_basis(
     format!("{source} peer={peer} pid={pid} session={session_id} request={request_id}")
 }
 
-pub(super) fn current_parent_pid() -> Option<libc::pid_t> {
+pub fn current_parent_pid() -> Option<libc::pid_t> {
     // BOSS_APP_PID is the only signal we trust to identify the app
     // tier. The macOS app sets it to its own pid before spawning the
     // engine — necessary because `bazel run` daemonizes its server,

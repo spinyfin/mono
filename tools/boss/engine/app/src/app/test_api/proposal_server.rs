@@ -4,6 +4,7 @@ pub use super::TestServer as ServerState;
 pub use super::TestServer;
 pub use super::{ServerStateOverrides, test_credentials};
 pub use crate::app::Credentials;
+use anyhow::Result;
 use boss_engine_runtime::config::RuntimeConfig;
 use std::sync::Arc;
 
@@ -57,12 +58,8 @@ pub fn test_server_state_with_fakes() -> (Arc<ServerState>, tempfile::TempDir) {
 pub fn test_server_state_with_pr_state_checker(
     checker: Arc<dyn boss_work_db::PrStateChecker>,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_overrides(ServerStateOverrides {
-        cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
-        execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
-        pr_state_checker: Some(checker),
-        ..Default::default()
-    })
+    let (server, temp) = super::test_server_state_with_pr_state_checker(checker);
+    (Arc::new(server), temp)
 }
 
 /// Like [`test_server_state_with_fakes`], but also swaps in a fake
@@ -194,10 +191,8 @@ pub fn test_server_state_with_fakes_branch_verifier_and_pr_state(
             .build(),
         None,
     ));
-    let state = ServerState::new_arc_with_app_pid_and_merge_probe(
+    let state = ServerState::from_config(
         cfg,
-        None,
-        None,
         ServerStateOverrides {
             cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
             execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
@@ -205,9 +200,8 @@ pub fn test_server_state_with_fakes_branch_verifier_and_pr_state(
             pr_state_checker,
             ..Default::default()
         },
-    )
-    .unwrap();
-    (state, temp)
+    );
+    (Arc::new(state), temp)
 }
 
 /// Register a worker with activity at
@@ -284,4 +278,48 @@ pub(in crate::app) fn register_working_worker_inner(server_state: &crate::app::S
         WorkerActivity::Working,
         "register_working_worker precondition: slot must be Working",
     );
+}
+
+impl TestServer {
+    pub async fn refresh_decisions(&self, force: bool) {
+        use crate::app::decision_notifications::DecisionNotifications;
+        self.topic_broker.refresh_decisions(&self.work_db, force).await;
+    }
+
+    pub fn new_arc_with_app_pid_and_merge_probe(
+        cfg: Arc<RuntimeConfig>,
+        app_pid: Option<libc::pid_t>,
+        control_token: Option<Arc<String>>,
+        overrides: ServerStateOverrides,
+    ) -> Result<Arc<Self>> {
+        Self::new_arc_with_credentials(cfg, app_pid, control_token, overrides, test_credentials())
+    }
+
+    pub fn new_arc_with_credentials(
+        cfg: Arc<RuntimeConfig>,
+        app_pid: Option<libc::pid_t>,
+        control_token: Option<Arc<String>>,
+        overrides: ServerStateOverrides,
+        credentials: Credentials,
+    ) -> Result<Arc<Self>> {
+        let state =
+            crate::app::ServerState::new_arc_with_credentials(cfg, app_pid, control_token, overrides, credentials)?;
+        Ok(Arc::new(super::wrap_state(state)))
+    }
+
+    pub fn set_bg_coordinator_pid(&self, pid: Option<libc::pid_t>) {
+        self.inner.set_bg_coordinator_pid(pid);
+    }
+
+    pub fn bind_gatekeeper_event(&self, binding: Option<boss_work_db::gatekeeper_guard::GatekeeperBinding>) {
+        self.inner.bind_gatekeeper_event(binding);
+    }
+
+    pub fn classify_peer(&self, pid: Option<libc::pid_t>) -> crate::app::PeerClass {
+        self.inner.classify_peer(pid)
+    }
+
+    pub fn live_worker_states_snapshot(&self) -> Vec<boss_protocol::LiveWorkerState> {
+        self.inner.live_worker_states_snapshot()
+    }
 }

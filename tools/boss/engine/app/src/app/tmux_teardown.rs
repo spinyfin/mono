@@ -33,12 +33,12 @@ pub(crate) use grok::GROK_TEARDOWN_INGEST_FAILED_REASON;
 /// ServerState owns the completion handler, which owns the releaser,
 /// which calls back into ServerState.
 #[derive(Default)]
-pub(super) struct ServerStatePaneReleaser {
+pub struct ServerStatePaneReleaser {
     server: std::sync::OnceLock<Weak<ServerState>>,
 }
 
 impl ServerStatePaneReleaser {
-    pub(super) fn set_server_state(&self, weak: Weak<ServerState>) {
+    pub(in crate::app) fn set_server_state(&self, weak: Weak<ServerState>) {
         let _ = self.server.set(weak);
     }
 }

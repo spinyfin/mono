@@ -510,3 +510,15 @@ pub(in crate::app) fn install_teardown_inner(server: &crate::app::ServerState, e
 pub fn install_teardown(server: &super::TestServer, execution_id: &str, pane_pid: i64) {
     install_teardown_inner(&server.inner, execution_id, pane_pid);
 }
+
+pub(in crate::app) fn seed_teardown_inner(server: &crate::app::ServerState) -> String {
+    let product = boss_engine_runtime::test_support::create_product(&server.work_db);
+    let item = boss_engine_runtime::test_support::create_active_chore(&server.work_db, &product, "tmux worker");
+    let execution = boss_engine_runtime::test_support::create_old_execution(&server.work_db, &item);
+    install_teardown_inner(server, &execution, 4_194_303);
+    execution
+}
+
+pub fn seed_teardown(server: &super::TestServer) -> String {
+    seed_teardown_inner(&server.inner)
+}

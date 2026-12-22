@@ -136,11 +136,11 @@ const DETAIL_WRITTEN_BUT_MID_TURN_AGAIN: &str = "submitted=false; the worker was
 /// whether the worker got the text, `interrupt` says what it cost to get it
 /// there.
 #[derive(Debug)]
-pub(super) struct InterruptingDelivery {
-    pub(super) state: ProbeDeliveryState,
-    pub(super) interrupt: ProbeInterruptOutcome,
-    pub(super) attempts: u8,
-    pub(super) detail: Option<String>,
+pub struct InterruptingDelivery {
+    pub state: ProbeDeliveryState,
+    pub interrupt: ProbeInterruptOutcome,
+    pub attempts: u8,
+    pub detail: Option<String>,
 }
 
 impl InterruptingDelivery {

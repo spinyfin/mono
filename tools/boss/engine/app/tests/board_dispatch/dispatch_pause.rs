@@ -235,7 +235,7 @@ async fn scope_survives_an_engine_restart_via_persisted_metadata() {
                 .build(),
             None,
         ));
-        let server_state = TestServer::from_config(cfg).unwrap();
+        let server_state = TestServer::try_from_config(cfg).unwrap();
 
         let restored = server_state.execution_coordinator.dispatch_pause().expect("restored");
         assert_eq!(restored.scope, scope);
@@ -584,7 +584,7 @@ async fn restored_focus_and_pause_readmit_after_reconnect_and_gate_change() {
                 .build(),
             None,
         ));
-        let restarted = TestServer::from_config(cfg).unwrap();
+        let restarted = TestServer::try_from_config(cfg).unwrap();
         // Startup restores focus; repeating restore must remain idempotent.
         restarted.restore_dispatch_focus();
         assert!(restarted.work_db.review_batch(&batch_id).unwrap().is_none());

@@ -11,7 +11,7 @@ impl TestServer {
         super::super::dispatch_focus::restore_persisted_dispatch_focus(&self.inner);
     }
 
-    pub fn from_config(cfg: Arc<RuntimeConfig>) -> Result<Self> {
+    pub fn try_from_config(cfg: Arc<RuntimeConfig>) -> Result<Self> {
         let inner = ServerState::new_arc_with_credentials(
             cfg,
             None,
@@ -19,7 +19,7 @@ impl TestServer {
             ServerStateOverrides::default(),
             test_credentials(),
         )?;
-        Ok(super::wrap(inner))
+        Ok(super::wrap_state(inner))
     }
 
     pub fn queued_dispatch(&self) -> std::collections::BTreeMap<String, boss_protocol::QueuedDispatch> {
@@ -37,9 +37,6 @@ impl TestServer {
     }
     pub async fn record_selected_product(&self, session_id: &str, product_id: Option<String>) -> bool {
         self.inner.record_selected_product(session_id, product_id).await
-    }
-    pub async fn selected_product_state(&self) -> boss_protocol::SelectedProductState {
-        self.inner.selected_product_state().await
     }
     pub async fn resolve_work_item_id(&self, id: &str) -> Result<String> {
         self.inner.resolve_work_item_id(id).await
@@ -68,10 +65,6 @@ pub fn test_server_state_with_pr_state_checker(
 
 pub fn restore_persisted_dispatch_pause(db: &WorkDb, coordinator: &ExecutionCoordinator) -> bool {
     super::super::handler_helpers::restore_persisted_dispatch_pause(db, coordinator)
-}
-
-pub fn register_idle_worker(server: &TestServer, run_id: &str, slot_id: u8) {
-    register_idle_worker_handles(&server.worker_registry, &server.live_worker_states, run_id, slot_id);
 }
 
 pub fn register_idle_worker_handles(

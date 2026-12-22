@@ -651,18 +651,7 @@ pub(super) fn park_once_interrupted(
     runner: &Arc<RecordingTmux>,
     slot_id: u8,
 ) -> tokio::task::JoinHandle<()> {
-    let server_state = server_state.clone();
-    let runner = runner.clone();
-    tokio::spawn(async move {
-        for _ in 0..2000 {
-            if runner.escape_presses() > 0 {
-                park_slot(&server_state, slot_id);
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        panic!("engine never sent an interrupt keystroke");
-    })
+    super::super::test_api::fixtures::park_once_interrupted_state(server_state, runner, slot_id)
 }
 
 /// Confirm the injected text the way the worker's CLI does, by firing the

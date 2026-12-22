@@ -155,7 +155,7 @@ impl SpokeTurns {
         self.1.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn clear(&self) {
         if let Ok(mut turns) = self.0.lock() {
             turns.clear();

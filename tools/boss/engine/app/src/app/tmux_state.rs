@@ -18,8 +18,8 @@ pub(super) struct TmuxState {
     /// uses the resolved path recorded in the ready variant.
     #[builder(default = Arc::new(std::sync::RwLock::new(boss_engine_runtime::tmux_preflight::TmuxPreflight::Unavailable { reason: "tmux preflight has not run yet".to_owned() })))]
     pub(super) preflight: Arc<std::sync::RwLock<boss_engine_runtime::tmux_preflight::TmuxPreflight>>,
-    #[builder(default)]
-    pub(super) health_issues: std::sync::RwLock<Vec<boss_protocol::EngineHealthIssue>>,
+    #[builder(default = Arc::new(std::sync::RwLock::new(Vec::new())))]
+    pub(super) health_issues: Arc<std::sync::RwLock<Vec<boss_protocol::EngineHealthIssue>>>,
     /// Consecutive tmux version-probe failures, so transient ones raise nothing.
     #[builder(default)]
     pub(super) probe_tracker: tokio::sync::Mutex<boss_engine_runtime::tmux_health::ProbeTracker>,

@@ -28,13 +28,13 @@ use super::*;
 
 /// The two fields of a task a worker is told about when they change.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct TaskSpec {
-    pub(super) name: String,
-    pub(super) description: String,
+pub struct TaskSpec {
+    pub name: String,
+    pub description: String,
 }
 
 impl TaskSpec {
-    pub(super) fn new(name: impl Into<String>, description: impl Into<String>) -> Self {
+    pub fn new(name: impl Into<String>, description: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             description: description.into(),
@@ -45,14 +45,14 @@ impl TaskSpec {
 /// One change to a task as its worker needs to hear about it: how the task
 /// read when the worker last saw it, and how it reads now.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct TaskEdit {
-    pub(super) from: TaskSpec,
-    pub(super) to: TaskSpec,
+pub struct TaskEdit {
+    pub from: TaskSpec,
+    pub to: TaskSpec,
 }
 
 impl TaskEdit {
     /// The notice for this edit, or `None` when it changes nothing.
-    pub(super) fn notice_text(&self) -> Option<String> {
+    pub fn notice_text(&self) -> Option<String> {
         build_chore_update_message(
             &self.from.name,
             &self.to.name,
@@ -63,7 +63,7 @@ impl TaskEdit {
 
     /// This edit and `later` as one: from what the worker saw before this
     /// edit to what `later` left behind.
-    pub(super) fn followed_by(&self, later: &TaskEdit) -> TaskEdit {
+    pub fn followed_by(&self, later: &TaskEdit) -> TaskEdit {
         TaskEdit {
             from: self.from.clone(),
             to: later.to.clone(),
@@ -80,7 +80,7 @@ impl TaskEdit {
 /// `Orphaned` — queueing it again would show the worker the notice twice) or
 /// means the run is gone or the probe was deliberately discarded
 /// (`Abandoned`, `Dropped` — queueing it again would strand or resurrect it).
-pub(super) fn goes_back_on_the_queue_after(state: ProbeDeliveryState) -> bool {
+pub fn goes_back_on_the_queue_after(state: ProbeDeliveryState) -> bool {
     state == ProbeDeliveryState::InterruptFailed
 }
 

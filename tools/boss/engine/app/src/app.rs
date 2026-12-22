@@ -246,7 +246,7 @@ use process_signals::{
 
 // Re-import pane-op error types for child test modules.
 #[cfg(test)]
-use pane_ops::{FocusPaneError, InterruptPaneError, OpenDocumentError, RetirePaneError, SendInputError, SlotOccupancy};
+use pane_ops::{FocusPaneError, InterruptPaneError, OpenDocumentError, SendInputError};
 
 // Re-import worker event dispatch functions so child modules can access them via `use super::*`.
 use worker_events::{dispatch_codex_unobserved_command_on_notification, dispatch_probe_now};
@@ -626,24 +626,24 @@ use tmux_teardown::ServerStatePaneReleaser;
 pub struct ServerStateOverrides {
     /// An independent, already initialized fixture database. `None` runs
     /// production database startup at the configured path.
-    work_db: Option<WorkDb>,
-    design_docs: Option<Arc<boss_engine_design_docs::DesignDocsService>>,
-    pr_diff: Option<Arc<boss_engine_pr_diff::PrDiffService>>,
-    pr_file_contents: Option<Arc<boss_engine_pr_diff::PrFileContentsService>>,
-    pr_file_source: Option<Arc<dyn boss_engine_pr_diff::PrFileSource>>,
-    read_admission: Option<Arc<read_admission::ReadAdmission>>,
-    live_read_admission: Option<Arc<read_admission::ReadAdmission>>,
+    pub work_db: Option<WorkDb>,
+    pub design_docs: Option<Arc<boss_engine_design_docs::DesignDocsService>>,
+    pub pr_diff: Option<Arc<boss_engine_pr_diff::PrDiffService>>,
+    pub pr_file_contents: Option<Arc<boss_engine_pr_diff::PrFileContentsService>>,
+    pub pr_file_source: Option<Arc<dyn boss_engine_pr_diff::PrFileSource>>,
+    pub read_admission: Option<Arc<read_admission::ReadAdmission>>,
+    pub live_read_admission: Option<Arc<read_admission::ReadAdmission>>,
     /// Fake provider quota cache. `None` uses the production probes.
-    driver_quota: Option<Arc<boss_engine_driver_quota::QuotaCache>>,
+    pub driver_quota: Option<Arc<boss_engine_driver_quota::QuotaCache>>,
     /// Run-cost capture override; `None` uses `transcript_persist::run_cost_capture_for_app`.
-    run_cost_capture: Option<Arc<boss_engine_runtime::run_cost::RunCostCapture>>,
+    pub run_cost_capture: Option<Arc<boss_engine_runtime::run_cost::RunCostCapture>>,
     /// Global limiter for on-demand coordinator guidance fetches. `None` uses
     /// `coordinator_guidance::MAX_CONCURRENT_FETCHES` permits.
-    guidance_fetches: Option<Arc<tokio::sync::Semaphore>>,
+    pub guidance_fetches: Option<Arc<tokio::sync::Semaphore>>,
     #[builder(skip)]
     org_recheck: Option<Arc<github_auth::OrgRecheck>>,
     /// Fake live-CI probe. `None` uses `CommandMergeProbe`.
-    merge_probe: Option<Arc<dyn MergeProbe>>,
+    pub merge_probe: Option<Arc<dyn MergeProbe>>,
     /// Fake CI log reader / job retry factory. `None` uses `boss_ci_log_reader::reader_for`.
     #[builder(skip)]
     ci_log_reader: Option<ci_jobs::DynamicCiLogReaderFactory>,
@@ -651,63 +651,63 @@ pub struct ServerStateOverrides {
     #[builder(skip)]
     trunk_token_store: Option<Arc<dyn trunk_auth::TrunkTokenSource>>,
     /// Fake Trunk REST client. `None` builds a production `TrunkClient`.
-    trunk_client: Option<boss_trunk_client::TrunkClient>,
+    pub trunk_client: Option<boss_trunk_client::TrunkClient>,
     /// Fake Direct-merge executor. `None` uses `CommandDirectMergeExecutor`.
-    direct_merge_executor: Option<Arc<dyn merge_when_ready::DirectMergeExecutor>>,
+    pub direct_merge_executor: Option<Arc<dyn merge_when_ready::DirectMergeExecutor>>,
     /// Fake cube client. `None` uses `CommandCubeClient`. Tests inject
     /// [`boss_engine_runtime::test_support::AlwaysSucceedsCube`] to claim without a real cube.
-    cube_client: Option<Arc<dyn CubeClient>>,
+    pub cube_client: Option<Arc<dyn CubeClient>>,
     /// Fake execution runner. `None` uses `PaneSpawnRunner`. Tests inject
     /// [`boss_engine_runtime::test_support::AlwaysSucceedsRunner`] to skip a real pane.
-    execution_runner: Option<Arc<dyn ExecutionRunner>>,
-    host_adapter_provider: Option<Arc<dyn boss_execution_contracts::HostAdapterProvider>>,
+    pub execution_runner: Option<Arc<dyn ExecutionRunner>>,
+    pub host_adapter_provider: Option<Arc<dyn boss_execution_contracts::HostAdapterProvider>>,
     /// Shared worker pid map so a test can register its process as a
     /// worker shell before a subprocess `boss` call is attributed.
-    worker_registry: Option<WorkerRegistry>,
+    pub worker_registry: Option<WorkerRegistry>,
     /// Fake branch verifier for the completion handler. `None` uses
     /// `CommandBranchVerifier` (shells out to `gh pr view`). Tests inject a
     /// stub here to fail the GitHub head-fetch deterministically.
-    branch_verifier: Option<Arc<dyn BranchVerifier>>,
+    pub branch_verifier: Option<Arc<dyn BranchVerifier>>,
     /// Workspace evidence for tests using a temporary directory instead of jj.
-    workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
+    pub workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
     /// Test-injected source-packet collector. `None` uses the GitHub-backed
     /// default on the completion handler.
-    source_packet_collector: Option<boss_engine_completion::review_guide_capture::SourcePacketCollector>,
+    pub source_packet_collector: Option<boss_engine_completion::review_guide_capture::SourcePacketCollector>,
     /// Fake PR detector. `None` uses `CommandPrDetector` (shells out to `gh`).
-    pr_detector: Option<Arc<dyn PrDetector>>,
+    pub pr_detector: Option<Arc<dyn PrDetector>>,
     /// Fake PR lifecycle checker for completion and comment revision handlers. `None` uses the
     /// `gh`-backed default.
-    pr_state_checker: Option<Arc<dyn boss_work_db::PrStateChecker>>,
+    pub pr_state_checker: Option<Arc<dyn boss_work_db::PrStateChecker>>,
     /// Coordinator-reset handoff wait. `None` uses the production timeout.
-    coordinator_handoff_timeout: Option<std::time::Duration>,
-    coordinator_handoff_delivery: Option<Arc<dyn boss_engine_runtime::coordinator_tmux::inbox::HandoffDelivery>>,
+    pub coordinator_handoff_timeout: Option<std::time::Duration>,
+    pub coordinator_handoff_delivery: Option<Arc<dyn boss_engine_runtime::coordinator_tmux::inbox::HandoffDelivery>>,
     /// Chat backend delivery timeout override for tests. `None` uses `DELIVERY_TIMEOUT`.
-    coordinator_chat_delivery_timeout: Option<std::time::Duration>,
+    pub coordinator_chat_delivery_timeout: Option<std::time::Duration>,
     /// Tmux handle used for worker tmux operations (boot-time adoption,
     /// teardown, live inspection). `None` resolves the system `tmux` binary.
-    tmux: Option<boss_tmux::Tmux>,
+    pub tmux: Option<boss_tmux::Tmux>,
     /// Tmux handle used for every coordinator lifecycle path (app-registration
     /// attach, supervisor, UI-confirmed reset). `None` resolves the preflighted
     /// executable.
-    coordinator_tmux: Option<boss_tmux::Tmux>,
+    pub coordinator_tmux: Option<boss_tmux::Tmux>,
     /// Prepared coordinator session directory. `None` uses the production
     /// directory under Application Support.
-    coordinator_working_directory: Option<PathBuf>,
-    coordinator_usage_recorder: Option<Arc<boss_engine_runtime::coordinator_usage::CoordinatorUsageRecorder>>,
+    pub coordinator_working_directory: Option<PathBuf>,
+    pub coordinator_usage_recorder: Option<Arc<boss_engine_runtime::coordinator_usage::CoordinatorUsageRecorder>>,
     /// Skip hub binding and its startup guard, for a test that rebuilds a server
     /// over spoke hosts without hub configuration. Injecting a database alone does not.
     #[builder(default)]
-    skip_hub_installation: bool,
+    pub skip_hub_installation: bool,
     /// Stable-bin-dir candidate for spawn-time `boss-event` resolution.
     /// Production passes the state-root `bin`; fixture engines pass `None`
     /// so workers resolve the checkout's build instead of the installed
     /// engine's shim under the inherited `$HOME`. `None` in tests.
-    boss_event_stable_bin_dir: Option<PathBuf>,
+    pub boss_event_stable_bin_dir: Option<PathBuf>,
     /// Fake utility-model provider. `None` uses `cfg.utility_model()`.
-    utility_model: Option<Arc<dyn boss_engine_utility_model::UtilityModel>>,
+    pub utility_model: Option<Arc<dyn boss_engine_utility_model::UtilityModel>>,
     /// Local flag and experiment registries for tests that must not borrow
     /// production entries as fixtures. `None` uses the compiled-in registries.
-    feature_flag_registries: Option<(
+    pub feature_flag_registries: Option<(
         Vec<boss_feature_flags::FeatureFlagSpec>,
         Vec<boss_feature_flags::ExperimentSpec>,
     )>,
@@ -984,7 +984,7 @@ struct ServerState {
     /// Why the cube command could not be resolved at startup, if it could not.
     /// Reported by the health verb as `cube_unresolved`.
     #[builder(default)]
-    cube_resolution_error: std::sync::RwLock<Option<String>>,
+    cube_resolution_error: Arc<std::sync::RwLock<Option<String>>>,
     /// Where the engine's *own* short inference calls — live status, pane
     /// title, attentions backstop, comment intent, Planner — get their
     /// endpoint, model and credential.
@@ -1511,17 +1511,16 @@ impl ServerState {
                 "feature-flags: load failed; falling back to registry defaults",
             );
         }
-        // Resolve the engine's own inference provider once, here, and install
-        // it process-wide so paths too deep to thread a handle through (the
-        // attentions backstop, reached from the completion handler with only a
-        // `&WorkDb`) reach the same one. `utility_model()` logs which provider
-        // it picked and why, including the fall-back-to-default case.
-        // Every call it resolves is recorded in the utility-call usage ledger,
-        // which is why this waits for the feature flags.
+        // Resolve the engine's own inference provider once, here. Every call
+        // it resolves is recorded in the utility-call usage ledger, which is
+        // why this waits for the feature flags. Process-wide installation
+        // (`boss_engine_utility_model::install`) happens in
+        // `server::serve_with_overrides` rather than here so throwaway test
+        // `ServerState` instances do not permanently pin their `Arc<WorkDb>`
+        // inside the global `OnceLock`.
         let utility_model = cfg.install_utility_model(utility_model_override, |provider| {
             boss_engine_utility_usage::metered(provider, work_db.clone(), feature_flags.clone())
         });
-        boss_engine_utility_model::install(utility_model.clone());
         // One-time startup signal so the missing-credential case is
         // immediately visible in engine stderr — the chore calls out
         // that the summarizer used to drop this silently and the user
@@ -2218,7 +2217,7 @@ impl ServerState {
                 .pr_file_contents(pr_file_contents)
                 .editorial_deny_tracker(Arc::new(boss_engine_runtime::editorial_hook::DenyTracker::new()))
                 .maybe_anthropic_api_key(anthropic_api_key)
-                .cube_resolution_error(std::sync::RwLock::new(cube_resolution_error))
+                .cube_resolution_error(Arc::new(std::sync::RwLock::new(cube_resolution_error)))
                 .utility_model(utility_model)
                 .worker_pool_size(worker_pool_size)
                 .automation_pool_size(automation_pool_size)

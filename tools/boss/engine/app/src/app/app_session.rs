@@ -15,7 +15,7 @@ use super::*;
 /// Live state for the registered app session. The sink is used to
 /// push `EngineRequest` events; the pending map keys outstanding
 /// engine→app calls by their `request_id`.
-pub(super) struct AppSessionHandle {
+pub struct AppSessionHandle {
     pub(super) session_id: String,
     sink: Arc<SessionSink>,
     pending: HashMap<String, oneshot::Sender<EngineToAppResponse>>,
@@ -23,7 +23,7 @@ pub(super) struct AppSessionHandle {
 }
 
 impl AppSessionHandle {
-    pub(super) fn new(session_id: String, sink: Arc<SessionSink>) -> Self {
+    pub fn new(session_id: String, sink: Arc<SessionSink>) -> Self {
         Self {
             session_id,
             sink,
@@ -40,7 +40,7 @@ impl AppSessionHandle {
     /// registration, and the session counter it's nested in also restarts
     /// at 1 on every engine boot, so neither survives a restart on its own.
     /// See `ipc_log`'s `# Correlation` doc block.
-    pub(super) fn allocate_request_id(&mut self) -> String {
+    pub fn allocate_request_id(&mut self) -> String {
         let id = format!("{}-eng-req-{}", self.session_id, self.next_request_id);
         self.next_request_id += 1;
         id
@@ -52,7 +52,7 @@ impl AppSessionHandle {
 /// observed `reveal_work_item` incident failed two RPCs back-to-back, so
 /// two in a row already indicates a saturated channel rather than a
 /// one-off slow reply.
-pub(super) const APP_CHANNEL_UNHEALTHY_STREAK: u64 = 2;
+pub const APP_CHANNEL_UNHEALTHY_STREAK: u64 = 2;
 
 /// Liveness signal for the engine→app push channel. Updated by every
 /// [`ServerState::send_to_app`] attempt and read synchronously by
