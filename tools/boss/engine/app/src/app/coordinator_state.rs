@@ -14,8 +14,8 @@ use anyhow::Context;
 use tokio::sync::{Mutex, Notify};
 
 use super::coordinator_auto_upgrade::CoordinatorIdleTracker;
-use super::coordinator_chat::CoordinatorChatSlot;
-use super::coordinator_handoff::PendingAuthorizationDelivery;
+use super::coordinator_chat::CoordinatorRegistry;
+use super::coordinator_handoff::AuthorizationDeliveryPendingMap;
 use super::isolation::IsolationPaths;
 
 /// The last installed-version probe and successfully advertised update state
@@ -82,12 +82,13 @@ pub(super) struct CoordinatorState {
     #[builder(default)]
     pub(super) size_rotation_gate:
         Arc<StdMutex<boss_engine_runtime::coordinator_tmux::size_rotation::CoordinatorSizeRotationGate>>,
-    /// The handoff credential delivery to the coordinator's main inbox that
-    /// awaits confirmation, keyed to the session it targets, so adoption and
+    /// In-flight handoff credential deliveries keyed by instance id, so a
+    /// pending delivery on one coordinator instance cannot clobber another.
+    /// Each entry is also keyed to the spawn token it targets, so adoption and
     /// `boss handoff show --redeliver` do not queue the same credential twice for one
     /// session but a replacement session is never suppressed.
     #[builder(default)]
-    pub(super) authorization_delivery_pending: Arc<StdMutex<Option<PendingAuthorizationDelivery>>>,
+    pub(super) authorization_delivery_pending: Arc<StdMutex<AuthorizationDeliveryPendingMap>>,
     /// Test seam for the coordinator lifecycle (app-registration attach, the
     /// child-exit supervisor, and UI-confirmed reset): when set,
     /// [`super::ServerState::tmux_from_program`] returns it instead of building a
@@ -138,9 +139,10 @@ pub(super) struct CoordinatorState {
     /// Nonblank `BOSS_COORDINATOR_MODEL` environment override, if present at
     /// engine start. Takes explicit precedence over `coordinator.model`.
     pub(super) model_env_override: Option<String>,
-    /// Native chat backend slot. See [`super::coordinator_chat`].
+    /// Multi-instance native chat backend registry (`main` plus lazy remote
+    /// `device:<device_id>` ACP instances). See [`super::coordinator_chat`].
     #[builder(default)]
-    pub(super) chat: Arc<StdMutex<CoordinatorChatSlot>>,
+    pub(super) chat: Arc<StdMutex<CoordinatorRegistry>>,
     /// Optional `BOSS_COORDINATOR_ACP_ADAPTER_CMD` override.
     pub(super) acp_adapter_cmd: Option<Vec<String>>,
     /// Work-item ids waiting for a coalesced coordinator-thread pass.

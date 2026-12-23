@@ -83,8 +83,8 @@ pub(super) fn resolve_status_actor(server_state: &ServerState, peer_pid: Option<
         PeerClass::BackgroundCoordinator => boss_protocol::StatusActor::BgCoordinator.as_str(),
         PeerClass::Coordinator => boss_protocol::LAST_STATUS_ACTOR_BOSS,
         PeerClass::Worker { .. } | PeerClass::Other => {
-            if let (Some(boss_pid), Some(peer_pid)) = (server_state.current_boss_pid(), peer_pid)
-                && is_descendant_of_any(peer_pid, &[boss_pid])
+            if let Some(peer_pid) = peer_pid
+                && is_descendant_of_any(peer_pid, &server_state.all_coordinator_pids())
             {
                 return boss_protocol::LAST_STATUS_ACTOR_BOSS;
             }

@@ -41,6 +41,18 @@ pub fn render_session_directory(
     direct_developer_mode: bool,
     claude_home: Option<&Path>,
 ) -> Result<()> {
+    render_session_directory_with_memory(session_dir, direct_developer_mode, claude_home, None)
+}
+
+/// Like [`render_session_directory`], optionally pointing Codex's `AGENTS.md`
+/// at a shared canonical project-memory directory (for secondary coordinator
+/// instances that share `main`'s operator memory store).
+pub fn render_session_directory_with_memory(
+    session_dir: &Path,
+    direct_developer_mode: bool,
+    claude_home: Option<&Path>,
+    memory_directory_override: Option<&Path>,
+) -> Result<()> {
     std::fs::create_dir_all(session_dir)
         .with_context(|| format!("create coordinator session directory {}", session_dir.display()))?;
     let claude_dir = session_dir.join(".claude");
@@ -51,10 +63,15 @@ pub fn render_session_directory(
     boss_engine_utils::atomic_blob::write_blob_atomic(&claude_md_path, claude_md.as_bytes())
         .with_context(|| format!("write {}", claude_md_path.display()))?;
 
-    let resolved_home = claude_home
-        .map(Path::to_path_buf)
-        .unwrap_or_else(default_claude_config_dir);
-    let memory_directory = coordinator_memory_directory(&resolved_home, session_dir);
+    let memory_directory = match memory_directory_override {
+        Some(override_dir) => override_dir.to_path_buf(),
+        None => {
+            let resolved_home = claude_home
+                .map(Path::to_path_buf)
+                .unwrap_or_else(default_claude_config_dir);
+            coordinator_memory_directory(&resolved_home, session_dir)
+        }
+    };
     let agents_md = render_instructions(
         InstructionDriver::Codex,
         direct_developer_mode,

@@ -431,6 +431,7 @@ fn coordinator_verbs_stay_closed() {
         FrontendRequest::SetCoordinatorHandoff {
             authorization: String::new(),
             body: "- greyarea is down".into(),
+            expected_write_id: None,
         },
         FrontendRequest::VerifyCoordinatorResetRequest {
             authorization: false,

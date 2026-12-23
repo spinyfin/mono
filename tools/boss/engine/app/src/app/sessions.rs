@@ -1813,10 +1813,10 @@ async fn replace_coordinator_through_handoff(
         boss_engine_runtime::coordinator_handoff::clear_switch_recovery(working_directory);
     }
 
-    // Clear any in-flight authorization delivery targeting the outgoing session
-    // before tearing it down.
+    // Clear any in-flight authorization delivery targeting the outgoing `main`
+    // session before tearing it down. Other instances keep their own slots.
     if let Ok(mut pending) = server_state.coordinator.authorization_delivery_pending.lock() {
-        *pending = None;
+        pending.remove(boss_work_db::MAIN_COORDINATOR_INSTANCE_ID);
     }
 
     if !fresh_handoff && !force_without_handoff {

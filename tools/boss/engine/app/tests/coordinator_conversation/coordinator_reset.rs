@@ -318,6 +318,7 @@ async fn coordinator_pid_refresh_works_without_app_and_clears_stale_pid() {
         FrontendRequest::SetCoordinatorHandoff {
             body: "preserve context while the app is closed".to_owned(),
             authorization: f.state.work_db.coordinator_handoff_authorization().unwrap().unwrap(),
+            expected_write_id: None,
         },
     )
     .await;
@@ -367,7 +368,7 @@ async fn handoff_show_only_reads_without_minting_or_delivering_authorization() {
                 .authorization_delivery_pending
                 .lock()
                 .unwrap()
-                .is_none()
+                .is_empty()
         );
     }
 }
@@ -555,6 +556,7 @@ async fn surviving_coordinator_without_authorization_can_reset_with_fresh_handof
         FrontendRequest::SetCoordinatorHandoff {
             body: "- facts preserved across the upgrade".to_owned(),
             authorization,
+            expected_write_id: None,
         },
     )
     .await;
@@ -653,6 +655,7 @@ async fn handoff_show_mints_authorization_for_a_surviving_pre_auth_coordinator()
         FrontendRequest::SetCoordinatorHandoff {
             body: "- bootstrapped after show".to_owned(),
             authorization,
+            expected_write_id: None,
         },
     )
     .await;
@@ -771,6 +774,7 @@ async fn handoff_write_through_the_handler_replaces_the_coordinator() {
         FrontendRequest::SetCoordinatorHandoff {
             body: "- fresh facts".to_owned(),
             authorization: state.work_db.coordinator_handoff_authorization().unwrap().unwrap(),
+            expected_write_id: None,
         },
     )
     .await;
@@ -1091,6 +1095,7 @@ async fn adopted_coordinator_from_before_authorization_receives_its_credential_a
         FrontendRequest::SetCoordinatorHandoff {
             body: "- facts from the session that outlived the upgrade".to_owned(),
             authorization,
+            expected_write_id: None,
         },
     )
     .await;

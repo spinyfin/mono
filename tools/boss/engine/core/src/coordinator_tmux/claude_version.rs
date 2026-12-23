@@ -40,13 +40,14 @@ impl ClaudeVersionProbe for RealClaudeVersionProbe {
 /// value is intentionally *not* treated as missing).
 pub(super) async fn seed_claude_version_baseline_if_missing(
     work_db: &WorkDb,
+    instance_id: &str,
     record: &mut CoordinatorTmuxRecord,
     version_probe: &dyn ClaudeVersionProbe,
 ) {
     if record.driver != crate::work::CoordinatorDriver::Claude {
         return;
     }
-    let is_missing = match work_db.coordinator_tmux_claude_version_is_missing() {
+    let is_missing = match work_db.coordinator_tmux_claude_version_is_missing_for_instance(instance_id) {
         Ok(is_missing) => is_missing,
         Err(error) => {
             tracing::warn!(
@@ -62,7 +63,7 @@ pub(super) async fn seed_claude_version_baseline_if_missing(
     let Some(current_version) = version_probe.probe().await else {
         return;
     };
-    match work_db.seed_coordinator_tmux_claude_version_if_absent(Some(&current_version)) {
+    match work_db.seed_coordinator_tmux_claude_version_if_absent_for_instance(instance_id, Some(&current_version)) {
         Ok(seeded) => {
             if seeded {
                 record.launched_claude_version = Some(current_version);

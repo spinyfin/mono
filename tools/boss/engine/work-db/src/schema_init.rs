@@ -29,6 +29,8 @@ mod migrations;
 mod registry;
 #[path = "schema_coordinator_history.rs"]
 pub(super) mod schema_coordinator_history;
+#[path = "schema_coordinator_history_instance.rs"]
+pub(super) mod schema_coordinator_history_instance;
 #[path = "schema_coordinator_threads.rs"]
 pub(super) mod schema_coordinator_threads;
 

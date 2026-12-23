@@ -25,8 +25,8 @@ pub(super) async fn publish(
         .chat
         .lock()
         .expect("coordinator_chat lock")
-        .live_service
-        .as_ref()
+        .main()
+        .and_then(|slot| slot.live_service.as_ref())
         .map(|s| s.generation_id().to_owned())
         .unwrap_or_default();
     state

@@ -5,6 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 
+fn default_writer_instance_id() -> String {
+    "main".to_owned()
+}
+
 /// The stored coordinator handoff as the engine will hand it to a
 /// `boss handoff show` caller. Coordinator-private state: it lives in the
 /// engine's own database, never in a repo.
@@ -21,6 +25,15 @@ pub struct CoordinatorHandoffView {
     pub age_secs: i64,
     /// The handoff text, verbatim as written.
     pub body: String,
+    /// Unique write identifier used for compare-and-swap via
+    /// `SetCoordinatorHandoff.expected_write_id`.
+    #[serde(default)]
+    #[builder(default)]
+    pub write_id: String,
+    /// Coordinator instance id that wrote this handoff (`"main"` or `"device:<id>"`).
+    #[serde(default = "default_writer_instance_id")]
+    #[builder(default = default_writer_instance_id())]
+    pub writer_instance_id: String,
     /// Spawn token of the coordinator session that wrote this handoff.
     pub writer_spawn_token: String,
     /// Unix epoch seconds at which the handoff was written.

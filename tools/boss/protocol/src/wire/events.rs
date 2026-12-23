@@ -690,6 +690,14 @@ pub enum FrontendEvent {
     /// `BOSS_COORDINATOR.md` and the commit sha it was resolved at.
     #[worker(passthrough)]
     CoordinatorGuidanceList { guidance: Vec<CoordinatorGuidanceView> },
+    /// Reply for [`FrontendRequest::SetCoordinatorHandoff`] when
+    /// `coordinator_handoff_cas` is enabled and the caller's expected write id
+    /// no longer matches the stored handoff.
+    #[worker(passthrough)]
+    CoordinatorHandoffConflict {
+        current_write_id: String,
+        current_body: String,
+    },
     /// Reply for [`FrontendRequest::GetCoordinatorHandoff`]. `handoff` is
     /// `None` only when no coordinator session has ever written one; a
     /// stored-but-undecodable handoff is reported as `WorkError` instead.

@@ -1297,6 +1297,7 @@ fn bg_start_brief_and_delta_cover_present_missing_and_unreadable_handoff_states(
         body: "- ci-host-1 is down for maintenance".into(),
         written_at: NOW - 120,
         writer_spawn_token: "interactive-token".into(),
+        writer_instance_id: "main".into(),
     });
     let guidance = [boss_protocol::CoordinatorGuidanceView::builder()
         .product_id("prod_boss")

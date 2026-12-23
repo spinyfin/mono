@@ -11,8 +11,8 @@ use serde_json::json;
 
 use super::handoff_write_recipe::HandoffWriteForm;
 use super::{
-    COORDINATOR_SESSION_NAME, CoordinatorSpawn, FRONTEND_SOCKET_ENV, SESSION_SCHEMA_ENV, SPAWN_TOKEN_ENV,
-    SPAWN_TOKEN_OPTION, StartedCoordinator, chat_backend, inbox, seed_prompt_nudge_baseline,
+    CoordinatorSpawn, FRONTEND_SOCKET_ENV, SESSION_SCHEMA_ENV, SPAWN_TOKEN_ENV, SPAWN_TOKEN_OPTION, StartedCoordinator,
+    chat_backend, inbox, seed_prompt_nudge_baseline_for_instance,
 };
 use crate::audit;
 use crate::coordinator_handoff::{self, CoordinatorStartReason, HandoffState, PreviousSession, StartBriefInputs};
@@ -32,6 +32,8 @@ pub(super) async fn start_new(
     let CoordinatorSpawn {
         work_db,
         create_tmux: tmux,
+        instance_id,
+        session_name,
         model,
         effort,
         working_directory,
@@ -58,13 +60,14 @@ pub(super) async fn start_new(
     // Persist the launch intent before preflight so the supervisor retries
     // failed first starts; unstarted intents keep the predecessor identity.
     let previous = work_db
-        .coordinator_tmux_record()?
+        .coordinator_tmux_record_for_instance(instance_id)?
         .and_then(|r| PreviousSession::from_record(&r));
     let effort = inbox::non_default_effort(effort);
     let spawn_token = generate_token();
     if backend == CoordinatorBackend::Chat {
-        work_db.record_coordinator_tmux_spawn_intent_with_driver(
-            COORDINATOR_SESSION_NAME,
+        work_db.record_coordinator_tmux_spawn_intent_with_driver_for_instance(
+            instance_id,
+            session_name,
             &spawn_token,
             (model, effort),
             (driver, None),
@@ -86,8 +89,9 @@ pub(super) async fn start_new(
         .then(|| runtime_version.clone())
         .flatten();
     let chat_generation_id = chat_plan.as_ref().map(|plan| plan.generation.id().to_owned());
-    work_db.record_coordinator_tmux_spawn_intent_with_driver(
-        COORDINATOR_SESSION_NAME,
+    work_db.record_coordinator_tmux_spawn_intent_with_driver_for_instance(
+        instance_id,
+        session_name,
         &spawn_token,
         (model, effort),
         (driver, runtime_version.as_deref()),
@@ -107,8 +111,9 @@ pub(super) async fn start_new(
         boss_engine_utils::epoch_time::now_epoch_secs(),
     )
     .await;
-    let initial_prompt = prepare_session_start_brief(
+    let initial_prompt = prepare_session_start_brief_for_instance(
         work_db,
+        instance_id,
         working_directory,
         previous.as_ref(),
         reason,
@@ -175,7 +180,7 @@ pub(super) async fn start_new(
     );
     tmux.new_session_with_exec_wrapper(
         &NewSession {
-            name: COORDINATOR_SESSION_NAME.to_owned(),
+            name: session_name.to_owned(),
             environment,
             working_directory: working_directory.to_path_buf(),
             command: command.clone(),
@@ -184,15 +189,13 @@ pub(super) async fn start_new(
     )
     .await
     .context("creating detached coordinator tmux session")?;
-    crate::tmux_session_options::apply(tmux, COORDINATOR_SESSION_NAME)
+    crate::tmux_session_options::apply(tmux, session_name)
         .await
         .context("applying Boss coordinator tmux session options")?;
-    tmux.set_option(COORDINATOR_SESSION_NAME, SPAWN_TOKEN_OPTION, &spawn_token)
+    tmux.set_option(session_name, SPAWN_TOKEN_OPTION, &spawn_token)
         .await
         .context("mirroring coordinator spawn token in tmux")?;
-    let pane_id = tmux
-        .display_message(COORDINATOR_SESSION_NAME, DisplayField::PaneId)
-        .await?;
+    let pane_id = tmux.display_message(session_name, DisplayField::PaneId).await?;
 
     let chat_service = if let Some(plan) = chat_plan {
         let owned_chat = effort
@@ -211,6 +214,8 @@ pub(super) async fn start_new(
             chat_backend::complete_chat_launch(
                 work_db,
                 tmux,
+                instance_id,
+                session_name,
                 &spawn_token,
                 model,
                 working_directory,
@@ -223,21 +228,21 @@ pub(super) async fn start_new(
         None
     };
 
-    if !work_db.record_coordinator_tmux_session_created_with_pane(&spawn_token, &pane_id)? {
+    if !work_db.record_coordinator_tmux_session_created_with_pane_for_instance(instance_id, &spawn_token, &pane_id)? {
         if let Some(service) = chat_service {
             service.shutdown().await;
         }
         bail!("coordinator session was created but its metadata intent was replaced");
     }
-    seed_prompt_nudge_baseline(work_db, working_directory);
-    let persisted = work_db.coordinator_tmux_record().ok().flatten();
+    seed_prompt_nudge_baseline_for_instance(work_db, instance_id, working_directory);
+    let persisted = work_db.coordinator_tmux_record_for_instance(instance_id).ok().flatten();
     let default_src = effort.map_or("driver_default", |_| "coordinator_setting");
     let effort_source = persisted.as_ref().and_then(|r| r.effort_source.clone());
     Ok(StartedCoordinator {
         record: CoordinatorTmuxRecord {
             driver,
             runtime_version,
-            session_name: COORDINATOR_SESSION_NAME.to_owned(),
+            session_name: session_name.to_owned(),
             spawn_token,
             spawn_state: "created".to_owned(),
             model: model.to_owned(),
@@ -280,8 +285,32 @@ pub(super) struct BriefCredential<'a> {
 /// silently, as if there were nothing to hand off, because the engine hit
 /// a filesystem error. Every outcome is audited as
 /// `coordinator_handoff_brief`.
+#[cfg(test)]
 pub(super) fn prepare_session_start_brief(
     work_db: &WorkDb,
+    working_directory: &Path,
+    previous: Option<&PreviousSession>,
+    reason: CoordinatorStartReason,
+    guidance: &[boss_protocol::CoordinatorGuidanceView],
+    guidance_error: Option<&str>,
+    credential: BriefCredential<'_>,
+) -> String {
+    prepare_session_start_brief_for_instance(
+        work_db,
+        crate::work::MAIN_COORDINATOR_INSTANCE_ID,
+        working_directory,
+        previous,
+        reason,
+        guidance,
+        guidance_error,
+        credential,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_session_start_brief_for_instance(
+    work_db: &WorkDb,
+    instance_id: &str,
     working_directory: &Path,
     previous: Option<&PreviousSession>,
     reason: CoordinatorStartReason,
@@ -295,9 +324,32 @@ pub(super) fn prepare_session_start_brief(
         threads_enabled,
     } = credential;
     let state = work_db.coordinator_handoff_state();
+    match &state {
+        HandoffState::Present(handoff) => {
+            if let Err(error) =
+                work_db.record_coordinator_handoff_write_id_delivered(instance_id, spawn_token, &handoff.write_id)
+            {
+                tracing::warn!(
+                    instance_id,
+                    error = %format!("{error:#}"),
+                    "coordinator handoff: could not record initial handoff write_id"
+                );
+            }
+        }
+        HandoffState::Missing => {
+            if let Err(error) = work_db.record_coordinator_handoff_write_id_delivered(instance_id, spawn_token, "") {
+                tracing::warn!(
+                    instance_id,
+                    error = %format!("{error:#}"),
+                    "coordinator handoff: could not record missing initial handoff state"
+                );
+            }
+        }
+        HandoffState::Unreadable(_) => {}
+    }
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let driver = work_db
-        .coordinator_tmux_record()
+        .coordinator_tmux_record_for_instance(instance_id)
         .ok()
         .flatten()
         .map(|r| r.driver)
@@ -433,7 +485,7 @@ pub(super) fn prepare_session_start_brief(
             )
         }
     };
-    match work_db.coordinator_handoff_authorization() {
+    match work_db.coordinator_handoff_authorization_for_instance(instance_id) {
         Ok(Some(authorization)) => {
             let form = HandoffWriteForm::for_driver(driver, codex_inline_handoff_write);
             delivered.push_str(&format!(
@@ -443,7 +495,9 @@ pub(super) fn prepare_session_start_brief(
             ));
             // The brief is the fresh session's first prompt, so adoption
             // after a later engine restart must not redeliver the credential.
-            if let Err(error) = work_db.record_coordinator_handoff_authorization_delivered(spawn_token) {
+            if let Err(error) =
+                work_db.record_coordinator_handoff_authorization_delivered_for_instance(instance_id, spawn_token)
+            {
                 tracing::warn!(
                     error = %format!("{error:#}"),
                     "coordinator handoff: could not record that the brief carries the credential"

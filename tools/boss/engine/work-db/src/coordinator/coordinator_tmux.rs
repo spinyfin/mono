@@ -10,21 +10,69 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::WorkDb;
 
-const SESSION_NAME_KEY: &str = "coordinator.tmux_session_name";
+/// Canonical instance id of the primary desktop coordinator (`boss-coordinator`).
+pub const MAIN_COORDINATOR_INSTANCE_ID: &str = "main";
+
+/// Metadata key prefix for secondary remote coordinator instances
+/// (`coordinator.instance.<instance_id>.<suffix>`).
+const SECONDARY_METADATA_PREFIX: &str = "coordinator.instance.";
+
+const SESSION_NAME_SUFFIX: &str = "tmux_session_name";
+const HANDOFF_AUTHORIZATION_SUFFIX: &str = "handoff_authorization";
+const HANDOFF_AUTHORIZATION_DELIVERED_SUFFIX: &str = "handoff_authorization_delivered_to";
+const HANDOFF_LAST_DELIVERED_SUFFIX: &str = "handoff_last_delivered";
+const SPAWN_TOKEN_SUFFIX: &str = "tmux_spawn_token";
+const SPAWN_STATE_SUFFIX: &str = "tmux_spawn_state";
+const MODEL_SUFFIX: &str = "tmux_model";
+const EFFORT_SUFFIX: &str = "tmux_effort";
+const EFFORT_SOURCE_SUFFIX: &str = "tmux_effort_source";
+const CLAUDE_VERSION_SUFFIX: &str = "tmux_claude_version";
+const DRIVER_SUFFIX: &str = "driver";
+const RUNTIME_VERSION_SUFFIX: &str = "runtime_version";
+const SPAWNED_AT_SUFFIX: &str = "tmux_spawned_at";
+const PANE_ID_SUFFIX: &str = "tmux_pane_id";
+const LIVENESS_PASSED_AT_SUFFIX: &str = "tmux_liveness_passed_at";
+const EXPERIMENT_ARMS_SUFFIX: &str = "tmux_experiment_arms";
+const BACKEND_SUFFIX: &str = "backend";
+const CHAT_GENERATION_ID_SUFFIX: &str = "chat_generation_id";
+const PREVIOUS_SPAWN_TOKEN_SUFFIX: &str = "tmux_previous_spawn_token";
+const PREVIOUS_SPAWNED_AT_SUFFIX: &str = "tmux_previous_spawned_at";
+const PENDING_START_REASON_SUFFIX: &str = "tmux_pending_start_reason";
+
+fn instance_metadata_key(instance_id: &str, suffix: &str) -> String {
+    if instance_id == MAIN_COORDINATOR_INSTANCE_ID {
+        format!("coordinator.{suffix}")
+    } else {
+        format!("{SECONDARY_METADATA_PREFIX}{instance_id}.{suffix}")
+    }
+}
+
+pub(crate) fn handoff_last_delivered_key(instance_id: &str) -> String {
+    instance_metadata_key(instance_id, HANDOFF_LAST_DELIVERED_SUFFIX)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LastDeliveredHandoff {
+    spawn_token: String,
+    write_id: String,
+}
+
+pub(crate) fn encode_last_delivered_handoff(spawn_token: &str, write_id: &str) -> Result<String> {
+    Ok(serde_json::to_string(&LastDeliveredHandoff {
+        spawn_token: spawn_token.to_owned(),
+        write_id: write_id.to_owned(),
+    })?)
+}
+
 const HANDOFF_AUTHORIZATION_KEY: &str = "coordinator.handoff_authorization";
-/// Spawn token of the coordinator session whose main inbox (or session-start
-/// brief) is known to have received the handoff write credential. Empty when
-/// the live session has not: a session that outlived the authorization deploy
-/// or an engine restart is re-briefed from this marker, never by guessing.
 const HANDOFF_AUTHORIZATION_DELIVERED_KEY: &str = "coordinator.handoff_authorization_delivered_to";
 const SPAWN_TOKEN_KEY: &str = "coordinator.tmux_spawn_token";
-const SPAWN_STATE_KEY: &str = "coordinator.tmux_spawn_state";
-const MODEL_KEY: &str = "coordinator.tmux_model";
-const EFFORT_KEY: &str = "coordinator.tmux_effort";
-const EFFORT_SOURCE_KEY: &str = "coordinator.tmux_effort_source";
-const CLAUDE_VERSION_KEY: &str = "coordinator.tmux_claude_version";
-const DRIVER_KEY: &str = "coordinator.driver";
-const RUNTIME_VERSION_KEY: &str = "coordinator.runtime_version";
+#[cfg(test)]
+const EXPERIMENT_ARMS_KEY: &str = "coordinator.tmux_experiment_arms";
+#[cfg(test)]
+const BACKEND_KEY: &str = "coordinator.backend";
+#[cfg(test)]
+const CHAT_GENERATION_ID_KEY: &str = "coordinator.chat_generation_id";
 
 /// Runtime identity is independent of the chat/terminal transport.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -49,41 +97,6 @@ impl CoordinatorDriver {
         }
     }
 }
-/// Unix epoch seconds at which the spawn intent for the current record was
-/// committed — i.e. when this coordinator session was started. Read back by
-/// the session-handoff brief (`crate::coordinator_handoff`) so an incoming
-/// session can be told when the session it replaces began, and whether that
-/// session ever wrote a handoff after starting.
-const SPAWNED_AT_KEY: &str = "coordinator.tmux_spawned_at";
-/// Stable tmux pane id assigned when the current session was created. Unlike
-/// a pane index, this remains useful after the session has disappeared.
-const PANE_ID_KEY: &str = "coordinator.tmux_pane_id";
-/// Epoch seconds of the last completed healthy liveness observation for the
-/// current spawn token. Bound to that token so a new session cannot inherit
-/// stale evidence about the one it replaced.
-const LIVENESS_PASSED_AT_KEY: &str = "coordinator.tmux_liveness_passed_at";
-/// Canonical experiment arm set in force when this session's spawn intent
-/// was committed (`boss_feature_flags::ExperimentArmSet::encode`). Empty
-/// when the spawn did not record arms; [`WorkDb::coordinator_tmux_record`]
-/// maps absent and empty values to `None` so pre-existing records stay
-/// indistinguishable from "not recorded".
-const EXPERIMENT_ARMS_KEY: &str = "coordinator.tmux_experiment_arms";
-/// Which backend owns the coordinator pane (`"terminal"` or `"chat"`). Absent
-/// on pre-chat records, which read back as [`CoordinatorBackend::Terminal`].
-const BACKEND_KEY: &str = "coordinator.backend";
-/// Generation directory id under `<state_root>/coordinator-chat` for a
-/// chat-backed coordinator session. Empty for terminal sessions.
-const CHAT_GENERATION_ID_KEY: &str = "coordinator.chat_generation_id";
-/// Spawn token of the last coordinator that actually ran, carried across
-/// unstarted (`intended`) intents so a preflight-failure retry still names
-/// the real predecessor in the session-start brief.
-const PREVIOUS_SPAWN_TOKEN_KEY: &str = "coordinator.tmux_previous_spawn_token";
-/// `spawned_at` of that predecessor, stored as epoch seconds.
-const PREVIOUS_SPAWNED_AT_KEY: &str = "coordinator.tmux_previous_spawned_at";
-/// Start-reason audit label of the in-flight launch, kept across unstarted
-/// intents so a supervisor retry does not rewrite FirstCreation as
-/// SessionMissing (or a confirmed reset as a missing session).
-const PENDING_START_REASON_KEY: &str = "coordinator.tmux_pending_start_reason";
 
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
@@ -161,7 +174,104 @@ impl CoordinatorTmuxRecord {
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn coordinator_handoff_authorization(&self) -> Result<Option<String>> {
-        self.get_metadata(HANDOFF_AUTHORIZATION_KEY)
+        self.coordinator_handoff_authorization_for_instance(MAIN_COORDINATOR_INSTANCE_ID)
+    }
+
+    pub fn coordinator_handoff_authorization_for_instance(&self, instance_id: &str) -> Result<Option<String>> {
+        self.get_metadata(&instance_metadata_key(instance_id, HANDOFF_AUTHORIZATION_SUFFIX))
+    }
+
+    /// Last `coordinator.handoff` write id delivered to `(instance_id, spawn_token)`
+    /// (in its start brief, a `[Boss handoff update]` delta, or its own write).
+    /// Returns `None` when no record exists for that spawn token.
+    pub fn coordinator_last_delivered_handoff_write_id(
+        &self,
+        instance_id: &str,
+        spawn_token: &str,
+    ) -> Result<Option<String>> {
+        let Some(raw) = self.get_metadata(&handoff_last_delivered_key(instance_id))? else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let Ok(parsed) = serde_json::from_str::<LastDeliveredHandoff>(&raw) else {
+            return Ok(None);
+        };
+        Ok((parsed.spawn_token == spawn_token).then_some(parsed.write_id))
+    }
+
+    /// Record the latest `coordinator.handoff` write id delivered to
+    /// `(instance_id, spawn_token)`. Returns `false` if `spawn_token` is no
+    /// longer the live record for `instance_id`.
+    pub fn record_coordinator_handoff_write_id_delivered(
+        &self,
+        instance_id: &str,
+        spawn_token: &str,
+        write_id: &str,
+    ) -> Result<bool> {
+        let spawn_token_key = instance_metadata_key(instance_id, SPAWN_TOKEN_SUFFIX);
+        let delivered_key = handoff_last_delivered_key(instance_id);
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let live_token: Option<String> = tx
+            .query_row("SELECT value FROM metadata WHERE key = ?1", [spawn_token_key], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if live_token.as_deref() != Some(spawn_token) {
+            return Ok(false);
+        }
+        let encoded = encode_last_delivered_handoff(spawn_token, write_id)?;
+        tx.execute(
+            "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![delivered_key, encoded],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// List every coordinator instance id with durable tmux metadata (`"main"`
+    /// first when present, followed by sorted secondary instance ids).
+    pub fn list_coordinator_instance_ids(&self) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        let mut ids = Vec::new();
+        let has_main: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
+            [SPAWN_TOKEN_KEY],
+            |row| row.get(0),
+        )?;
+        if has_main {
+            ids.push(MAIN_COORDINATOR_INSTANCE_ID.to_owned());
+        }
+        let pattern = format!("{SECONDARY_METADATA_PREFIX}%.{SPAWN_TOKEN_SUFFIX}");
+        let suffix = format!(".{SPAWN_TOKEN_SUFFIX}");
+        let mut stmt = conn.prepare("SELECT key FROM metadata WHERE key LIKE ?1 ORDER BY key ASC")?;
+        let rows = stmt.query_map([pattern], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let key = row?;
+            if let Some(rest) = key.strip_prefix(SECONDARY_METADATA_PREFIX)
+                && let Some(instance_id) = rest.strip_suffix(&suffix)
+                && !instance_id.is_empty()
+            {
+                ids.push(instance_id.to_owned());
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Delete every `coordinator.instance.<instance_id>.*` metadata key.
+    /// Refused for `main`, whose keys live under `coordinator.*`.
+    pub fn clear_coordinator_instance_metadata(&self, instance_id: &str) -> Result<()> {
+        anyhow::ensure!(
+            instance_id != MAIN_COORDINATOR_INSTANCE_ID,
+            "refusing to clear main coordinator metadata"
+        );
+        let prefix = format!("{SECONDARY_METADATA_PREFIX}{instance_id}.");
+        let conn = self.connect()?;
+        conn.execute("DELETE FROM metadata WHERE key LIKE ?1", [format!("{prefix}%")])?;
+        Ok(())
     }
 
     /// Return the live coordinator's handoff write credential, minting one
@@ -174,10 +284,20 @@ impl WorkDb {
     /// race this with a new generation; the token check is the belt that
     /// still applies if that lock is dropped.
     pub fn ensure_coordinator_handoff_authorization(&self, spawn_token: &str) -> Result<String> {
+        self.ensure_coordinator_handoff_authorization_for_instance(MAIN_COORDINATOR_INSTANCE_ID, spawn_token)
+    }
+
+    pub fn ensure_coordinator_handoff_authorization_for_instance(
+        &self,
+        instance_id: &str,
+        spawn_token: &str,
+    ) -> Result<String> {
+        let spawn_token_key = instance_metadata_key(instance_id, SPAWN_TOKEN_SUFFIX);
+        let auth_key = instance_metadata_key(instance_id, HANDOFF_AUTHORIZATION_SUFFIX);
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let live_token: Option<String> = tx
-            .query_row("SELECT value FROM metadata WHERE key = ?1", [SPAWN_TOKEN_KEY], |row| {
+            .query_row("SELECT value FROM metadata WHERE key = ?1", [spawn_token_key], |row| {
                 row.get(0)
             })
             .optional()?;
@@ -186,11 +306,9 @@ impl WorkDb {
             "coordinator spawn token does not match the live record"
         );
         let existing: Option<String> = tx
-            .query_row(
-                "SELECT value FROM metadata WHERE key = ?1",
-                [HANDOFF_AUTHORIZATION_KEY],
-                |row| row.get(0),
-            )
+            .query_row("SELECT value FROM metadata WHERE key = ?1", [&auth_key], |row| {
+                row.get(0)
+            })
             .optional()?;
         if let Some(existing) = existing.filter(|value| !value.is_empty()) {
             tx.commit()?;
@@ -200,7 +318,7 @@ impl WorkDb {
         tx.execute(
             "INSERT INTO metadata (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![HANDOFF_AUTHORIZATION_KEY, authorization.as_str()],
+            params![auth_key, authorization.as_str()],
         )?;
         tx.commit()?;
         Ok(authorization)
@@ -210,8 +328,17 @@ impl WorkDb {
     /// known to hold its handoff write credential (delivered in its brief or
     /// confirmed into its main inbox).
     pub fn coordinator_handoff_authorization_delivered_to(&self, spawn_token: &str) -> Result<bool> {
+        self.coordinator_handoff_authorization_delivered_to_for_instance(MAIN_COORDINATOR_INSTANCE_ID, spawn_token)
+    }
+
+    pub fn coordinator_handoff_authorization_delivered_to_for_instance(
+        &self,
+        instance_id: &str,
+        spawn_token: &str,
+    ) -> Result<bool> {
+        let key = instance_metadata_key(instance_id, HANDOFF_AUTHORIZATION_DELIVERED_SUFFIX);
         Ok(self
-            .get_metadata(HANDOFF_AUTHORIZATION_DELIVERED_KEY)?
+            .get_metadata(&key)?
             .is_some_and(|delivered_to| !delivered_to.is_empty() && delivered_to == spawn_token))
     }
 
@@ -220,10 +347,20 @@ impl WorkDb {
     /// the live record, so a confirmation that lands after a replacement
     /// cannot mark the new session as briefed.
     pub fn record_coordinator_handoff_authorization_delivered(&self, spawn_token: &str) -> Result<bool> {
+        self.record_coordinator_handoff_authorization_delivered_for_instance(MAIN_COORDINATOR_INSTANCE_ID, spawn_token)
+    }
+
+    pub fn record_coordinator_handoff_authorization_delivered_for_instance(
+        &self,
+        instance_id: &str,
+        spawn_token: &str,
+    ) -> Result<bool> {
+        let spawn_token_key = instance_metadata_key(instance_id, SPAWN_TOKEN_SUFFIX);
+        let delivered_key = instance_metadata_key(instance_id, HANDOFF_AUTHORIZATION_DELIVERED_SUFFIX);
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let live_token: Option<String> = tx
-            .query_row("SELECT value FROM metadata WHERE key = ?1", [SPAWN_TOKEN_KEY], |row| {
+            .query_row("SELECT value FROM metadata WHERE key = ?1", [spawn_token_key], |row| {
                 row.get(0)
             })
             .optional()?;
@@ -233,69 +370,74 @@ impl WorkDb {
         tx.execute(
             "INSERT INTO metadata (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![HANDOFF_AUTHORIZATION_DELIVERED_KEY, spawn_token],
+            params![delivered_key, spawn_token],
         )?;
         tx.commit()?;
         Ok(true)
     }
 
     pub fn coordinator_tmux_record(&self) -> Result<Option<CoordinatorTmuxRecord>> {
+        self.coordinator_tmux_record_for_instance(MAIN_COORDINATOR_INSTANCE_ID)
+    }
+
+    pub fn coordinator_tmux_record_for_instance(&self, instance_id: &str) -> Result<Option<CoordinatorTmuxRecord>> {
         let conn = self.connect()?;
-        let value_for = |key: &str| {
+        let value_for = |suffix: &str| {
+            let key = instance_metadata_key(instance_id, suffix);
             conn.query_row("SELECT value FROM metadata WHERE key = ?1", [key], |row| {
                 row.get::<_, String>(0)
             })
             .optional()
         };
         let (Some(session_name), Some(spawn_token), Some(spawn_state)) = (
-            value_for(SESSION_NAME_KEY)?,
-            value_for(SPAWN_TOKEN_KEY)?,
-            value_for(SPAWN_STATE_KEY)?,
+            value_for(SESSION_NAME_SUFFIX)?,
+            value_for(SPAWN_TOKEN_SUFFIX)?,
+            value_for(SPAWN_STATE_SUFFIX)?,
         ) else {
             return Ok(None);
         };
         // A pre-release engine never wrote this key. Treat that record as the
         // currently configured model rather than destructively recreating a
         // still-live coordinator merely because the representation evolved.
-        let model = value_for(MODEL_KEY)?.unwrap_or_default();
-        let effort = value_for(EFFORT_KEY)?
+        let model = value_for(MODEL_SUFFIX)?.unwrap_or_default();
+        let effort = value_for(EFFORT_SUFFIX)?
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty() && v != "default");
-        let effort_source = value_for(EFFORT_SOURCE_KEY)?
+        let effort_source = value_for(EFFORT_SOURCE_SUFFIX)?
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty());
         // Same compat posture as `model`: a record predating this field (or
         // written when the version probe failed) has no opinion, not an
         // empty string — the update-available check must treat that as
         // "can't tell", never "no update".
-        let launched_claude_version = value_for(CLAUDE_VERSION_KEY)?.filter(|v| !v.is_empty());
-        let driver = match value_for(DRIVER_KEY)?.as_deref() {
+        let launched_claude_version = value_for(CLAUDE_VERSION_SUFFIX)?.filter(|v| !v.is_empty());
+        let driver = match value_for(DRIVER_SUFFIX)?.as_deref() {
             None | Some("" | "claude") => CoordinatorDriver::Claude,
             Some("codex") => CoordinatorDriver::Codex,
             Some(raw) => bail!("unknown coordinator driver metadata value: {raw:?}"),
         };
-        let runtime_version = value_for(RUNTIME_VERSION_KEY)?.filter(|v| !v.is_empty());
+        let runtime_version = value_for(RUNTIME_VERSION_SUFFIX)?.filter(|v| !v.is_empty());
         // Same posture again: a record from before this key was written has
         // no start time, and an unparseable value is treated the same way
         // rather than surfacing a bogus epoch.
-        let spawned_at = value_for(SPAWNED_AT_KEY)?.and_then(|v| v.trim().parse::<i64>().ok());
-        let pane_id = value_for(PANE_ID_KEY)?.filter(|v| !v.is_empty());
-        let liveness_passed_at = value_for(LIVENESS_PASSED_AT_KEY)?.and_then(|v| v.trim().parse::<i64>().ok());
+        let spawned_at = value_for(SPAWNED_AT_SUFFIX)?.and_then(|v| v.trim().parse::<i64>().ok());
+        let pane_id = value_for(PANE_ID_SUFFIX)?.filter(|v| !v.is_empty());
+        let liveness_passed_at = value_for(LIVENESS_PASSED_AT_SUFFIX)?.and_then(|v| v.trim().parse::<i64>().ok());
         // Same compat posture: a record from before this key was written, or
         // an empty value from a spawn that did not record arms, has no
         // opinion. `"{}"` is a recorded empty set and is kept.
-        let experiment_arms = value_for(EXPERIMENT_ARMS_KEY)?.filter(|v| !v.is_empty());
-        let backend = match value_for(BACKEND_KEY)?.as_deref() {
+        let experiment_arms = value_for(EXPERIMENT_ARMS_SUFFIX)?.filter(|v| !v.is_empty());
+        let backend = match value_for(BACKEND_SUFFIX)?.as_deref() {
             None | Some("") => CoordinatorBackend::Terminal,
             Some(raw) => match CoordinatorBackend::parse(raw) {
                 Some(backend) => backend,
                 None => bail!("unknown coordinator backend metadata value: {raw:?}"),
             },
         };
-        let chat_generation_id = value_for(CHAT_GENERATION_ID_KEY)?.filter(|v| !v.is_empty());
-        let previous_spawn_token = value_for(PREVIOUS_SPAWN_TOKEN_KEY)?.filter(|v| !v.is_empty());
-        let previous_spawned_at = value_for(PREVIOUS_SPAWNED_AT_KEY)?.and_then(|v| v.trim().parse::<i64>().ok());
-        let pending_start_reason = value_for(PENDING_START_REASON_KEY)?.filter(|v| !v.is_empty());
+        let chat_generation_id = value_for(CHAT_GENERATION_ID_SUFFIX)?.filter(|v| !v.is_empty());
+        let previous_spawn_token = value_for(PREVIOUS_SPAWN_TOKEN_SUFFIX)?.filter(|v| !v.is_empty());
+        let previous_spawned_at = value_for(PREVIOUS_SPAWNED_AT_SUFFIX)?.and_then(|v| v.trim().parse::<i64>().ok());
+        let pending_start_reason = value_for(PENDING_START_REASON_SUFFIX)?.filter(|v| !v.is_empty());
         Ok(Some(CoordinatorTmuxRecord {
             driver,
             runtime_version,
@@ -415,6 +557,30 @@ impl WorkDb {
         backend: CoordinatorBackend,
         chat: (Option<&str>, Option<&str>, Option<&str>),
     ) -> Result<()> {
+        self.record_coordinator_tmux_spawn_intent_with_driver_for_instance(
+            MAIN_COORDINATOR_INSTANCE_ID,
+            session_name,
+            spawn_token,
+            model_and_effort,
+            runtime,
+            backend,
+            chat,
+        )
+    }
+
+    /// Atomically bind the driver and runtime version to this spawn token for
+    /// `instance_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_coordinator_tmux_spawn_intent_with_driver_for_instance(
+        &self,
+        instance_id: &str,
+        session_name: &str,
+        spawn_token: &str,
+        model_and_effort: (&str, Option<&str>),
+        runtime: (CoordinatorDriver, Option<&str>),
+        backend: CoordinatorBackend,
+        chat: (Option<&str>, Option<&str>, Option<&str>),
+    ) -> Result<()> {
         let (driver, runtime_version) = runtime;
         anyhow::ensure!(
             driver != CoordinatorDriver::Codex || backend == CoordinatorBackend::Chat,
@@ -439,19 +605,20 @@ impl WorkDb {
         let authorization = (self.token_generator)();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (prev_token, prev_at, start_reason) = {
-            let value_for = |key: &str| -> Result<Option<String>> {
+            let value_for = |suffix: &str| -> Result<Option<String>> {
+                let key = instance_metadata_key(instance_id, suffix);
                 Ok(tx
                     .query_row("SELECT value FROM metadata WHERE key = ?1", [key], |row| {
                         row.get::<_, String>(0)
                     })
                     .optional()?)
             };
-            let current_state = value_for(SPAWN_STATE_KEY)?;
-            let current_token = value_for(SPAWN_TOKEN_KEY)?;
-            let current_spawned_at = value_for(SPAWNED_AT_KEY)?;
-            let stored_prev_token = value_for(PREVIOUS_SPAWN_TOKEN_KEY)?;
-            let stored_prev_at = value_for(PREVIOUS_SPAWNED_AT_KEY)?;
-            let stored_reason = value_for(PENDING_START_REASON_KEY)?;
+            let current_state = value_for(SPAWN_STATE_SUFFIX)?;
+            let current_token = value_for(SPAWN_TOKEN_SUFFIX)?;
+            let current_spawned_at = value_for(SPAWNED_AT_SUFFIX)?;
+            let stored_prev_token = value_for(PREVIOUS_SPAWN_TOKEN_SUFFIX)?;
+            let stored_prev_at = value_for(PREVIOUS_SPAWNED_AT_SUFFIX)?;
+            let stored_reason = value_for(PENDING_START_REASON_SUFFIX)?;
             if current_state.as_deref() == Some("intended") {
                 (
                     stored_prev_token.unwrap_or_default(),
@@ -474,28 +641,30 @@ impl WorkDb {
                 )
             }
         };
-        for (key, value) in [
-            (SESSION_NAME_KEY, session_name),
-            (HANDOFF_AUTHORIZATION_KEY, authorization.as_str()),
-            (HANDOFF_AUTHORIZATION_DELIVERED_KEY, ""),
-            (SPAWN_TOKEN_KEY, spawn_token),
-            (SPAWN_STATE_KEY, "intended"),
-            (MODEL_KEY, model),
-            (EFFORT_KEY, effort_value),
-            (EFFORT_SOURCE_KEY, effort_source),
-            (CLAUDE_VERSION_KEY, claude_version.unwrap_or_default()),
-            (DRIVER_KEY, driver.as_str()),
-            (RUNTIME_VERSION_KEY, runtime_version.unwrap_or_default()),
-            (SPAWNED_AT_KEY, spawned_at.as_str()),
-            (PANE_ID_KEY, ""),
-            (LIVENESS_PASSED_AT_KEY, ""),
-            (EXPERIMENT_ARMS_KEY, experiment_arms.unwrap_or_default()),
-            (BACKEND_KEY, backend.as_str()),
-            (CHAT_GENERATION_ID_KEY, chat_generation_id.unwrap_or_default()),
-            (PREVIOUS_SPAWN_TOKEN_KEY, prev_token.as_str()),
-            (PREVIOUS_SPAWNED_AT_KEY, prev_at.as_str()),
-            (PENDING_START_REASON_KEY, start_reason.as_str()),
+        for (suffix, value) in [
+            (SESSION_NAME_SUFFIX, session_name),
+            (HANDOFF_AUTHORIZATION_SUFFIX, authorization.as_str()),
+            (HANDOFF_AUTHORIZATION_DELIVERED_SUFFIX, ""),
+            (HANDOFF_LAST_DELIVERED_SUFFIX, ""),
+            (SPAWN_TOKEN_SUFFIX, spawn_token),
+            (SPAWN_STATE_SUFFIX, "intended"),
+            (MODEL_SUFFIX, model),
+            (EFFORT_SUFFIX, effort_value),
+            (EFFORT_SOURCE_SUFFIX, effort_source),
+            (CLAUDE_VERSION_SUFFIX, claude_version.unwrap_or_default()),
+            (DRIVER_SUFFIX, driver.as_str()),
+            (RUNTIME_VERSION_SUFFIX, runtime_version.unwrap_or_default()),
+            (SPAWNED_AT_SUFFIX, spawned_at.as_str()),
+            (PANE_ID_SUFFIX, ""),
+            (LIVENESS_PASSED_AT_SUFFIX, ""),
+            (EXPERIMENT_ARMS_SUFFIX, experiment_arms.unwrap_or_default()),
+            (BACKEND_SUFFIX, backend.as_str()),
+            (CHAT_GENERATION_ID_SUFFIX, chat_generation_id.unwrap_or_default()),
+            (PREVIOUS_SPAWN_TOKEN_SUFFIX, prev_token.as_str()),
+            (PREVIOUS_SPAWNED_AT_SUFFIX, prev_at.as_str()),
+            (PENDING_START_REASON_SUFFIX, start_reason.as_str()),
         ] {
+            let key = instance_metadata_key(instance_id, suffix);
             tx.execute(
                 "INSERT INTO metadata (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -510,6 +679,16 @@ impl WorkDb {
     /// matches the session this engine created. A stale confirmation must not
     /// overwrite a newer recreate's identity.
     pub fn record_coordinator_tmux_session_created(&self, spawn_token: &str) -> Result<bool> {
+        self.record_coordinator_tmux_session_created_for_instance(MAIN_COORDINATOR_INSTANCE_ID, spawn_token)
+    }
+
+    pub fn record_coordinator_tmux_session_created_for_instance(
+        &self,
+        instance_id: &str,
+        spawn_token: &str,
+    ) -> Result<bool> {
+        let state_key = instance_metadata_key(instance_id, SPAWN_STATE_SUFFIX);
+        let token_key = instance_metadata_key(instance_id, SPAWN_TOKEN_SUFFIX);
         let conn = self.connect()?;
         let changed = conn.execute(
             "UPDATE metadata SET value = 'created'
@@ -518,7 +697,7 @@ impl WorkDb {
                    SELECT 1 FROM metadata
                    WHERE key = ?2 AND value = ?3
                )",
-            params![SPAWN_STATE_KEY, SPAWN_TOKEN_KEY, spawn_token],
+            params![state_key, token_key, spawn_token],
         )?;
         Ok(changed == 1)
     }
@@ -528,23 +707,55 @@ impl WorkDb {
     /// the same update means a later missing-session recreate can identify
     /// the vanished pane and say when it was last known healthy.
     pub fn record_coordinator_tmux_session_created_with_pane(&self, spawn_token: &str, pane_id: &str) -> Result<bool> {
-        self.write_pane_observation(spawn_token, pane_id, true)
+        self.record_coordinator_tmux_session_created_with_pane_for_instance(
+            MAIN_COORDINATOR_INSTANCE_ID,
+            spawn_token,
+            pane_id,
+        )
+    }
+
+    pub fn record_coordinator_tmux_session_created_with_pane_for_instance(
+        &self,
+        instance_id: &str,
+        spawn_token: &str,
+        pane_id: &str,
+    ) -> Result<bool> {
+        self.write_pane_observation(instance_id, spawn_token, pane_id, true)
     }
 
     /// Persist a successful liveness observation only if it still belongs to
     /// the current coordinator. The caller supplies the pane id it just
     /// observed, so a later session-loss record retains the real old pane.
     pub fn record_coordinator_tmux_liveness_pass(&self, spawn_token: &str, pane_id: &str) -> Result<bool> {
-        self.write_pane_observation(spawn_token, pane_id, false)
+        self.record_coordinator_tmux_liveness_pass_for_instance(MAIN_COORDINATOR_INSTANCE_ID, spawn_token, pane_id)
     }
 
-    fn write_pane_observation(&self, spawn_token: &str, pane_id: &str, mark_created: bool) -> Result<bool> {
+    pub fn record_coordinator_tmux_liveness_pass_for_instance(
+        &self,
+        instance_id: &str,
+        spawn_token: &str,
+        pane_id: &str,
+    ) -> Result<bool> {
+        self.write_pane_observation(instance_id, spawn_token, pane_id, false)
+    }
+
+    fn write_pane_observation(
+        &self,
+        instance_id: &str,
+        spawn_token: &str,
+        pane_id: &str,
+        mark_created: bool,
+    ) -> Result<bool> {
+        let token_key = instance_metadata_key(instance_id, SPAWN_TOKEN_SUFFIX);
+        let state_key = instance_metadata_key(instance_id, SPAWN_STATE_SUFFIX);
+        let pane_key = instance_metadata_key(instance_id, PANE_ID_SUFFIX);
+        let liveness_key = instance_metadata_key(instance_id, LIVENESS_PASSED_AT_SUFFIX);
         let mut conn = self.connect()?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let matches_token = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1 AND value = ?2)",
-            params![SPAWN_TOKEN_KEY, spawn_token],
+            params![token_key, spawn_token],
             |row| row.get::<_, bool>(0),
         )?;
         if !matches_token {
@@ -553,10 +764,10 @@ impl WorkDb {
         if mark_created {
             tx.execute(
                 "UPDATE metadata SET value = 'created' WHERE key = ?1",
-                params![SPAWN_STATE_KEY],
+                params![state_key],
             )?;
         }
-        for (key, value) in [(PANE_ID_KEY, pane_id), (LIVENESS_PASSED_AT_KEY, now.as_str())] {
+        for (key, value) in [(pane_key, pane_id), (liveness_key, now.as_str())] {
             tx.execute(
                 "INSERT INTO metadata (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -572,12 +783,15 @@ impl WorkDb {
     /// previous probe failure and must retain the update check's fail-closed
     /// semantics.
     pub fn coordinator_tmux_claude_version_is_missing(&self) -> Result<bool> {
+        self.coordinator_tmux_claude_version_is_missing_for_instance(MAIN_COORDINATOR_INSTANCE_ID)
+    }
+
+    pub fn coordinator_tmux_claude_version_is_missing_for_instance(&self, instance_id: &str) -> Result<bool> {
+        let key = instance_metadata_key(instance_id, CLAUDE_VERSION_SUFFIX);
         let conn = self.connect()?;
-        let exists = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
-            params![CLAUDE_VERSION_KEY],
-            |row| row.get::<_, bool>(0),
-        )?;
+        let exists = conn.query_row("SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)", [key], |row| {
+            row.get::<_, bool>(0)
+        })?;
         Ok(!exists)
     }
 
@@ -586,10 +800,19 @@ impl WorkDb {
     /// an adopted pre-feature session, so callers seed from a current probe
     /// rather than fabricating historical evidence.
     pub fn seed_coordinator_tmux_claude_version_if_absent(&self, claude_version: Option<&str>) -> Result<bool> {
+        self.seed_coordinator_tmux_claude_version_if_absent_for_instance(MAIN_COORDINATOR_INSTANCE_ID, claude_version)
+    }
+
+    pub fn seed_coordinator_tmux_claude_version_if_absent_for_instance(
+        &self,
+        instance_id: &str,
+        claude_version: Option<&str>,
+    ) -> Result<bool> {
+        let key = instance_metadata_key(instance_id, CLAUDE_VERSION_SUFFIX);
         let conn = self.connect()?;
         let inserted = conn.execute(
             "INSERT INTO metadata (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
-            params![CLAUDE_VERSION_KEY, claude_version.unwrap_or_default()],
+            params![key, claude_version.unwrap_or_default()],
         )?;
         Ok(inserted == 1)
     }
@@ -927,5 +1150,99 @@ mod tests {
         .unwrap();
         let rec = db.coordinator_tmux_record().unwrap().unwrap();
         assert_eq!(rec.effort, None);
+    }
+
+    #[test]
+    fn secondary_instance_metadata_is_isolated_from_main() {
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
+        db.record_coordinator_tmux_spawn_intent_with_driver_for_instance(
+            MAIN_COORDINATOR_INSTANCE_ID,
+            "boss-coordinator",
+            "tok-main",
+            ("opus", None),
+            (CoordinatorDriver::Claude, None),
+            CoordinatorBackend::Chat,
+            (Some("gen-main"), None, Some("first_creation")),
+        )
+        .unwrap();
+        db.record_coordinator_tmux_spawn_intent_with_driver_for_instance(
+            "device:iphone-1",
+            "boss-coordinator-dev_abc",
+            "tok-phone",
+            ("sonnet", Some("high")),
+            (CoordinatorDriver::Claude, None),
+            CoordinatorBackend::Chat,
+            (Some("gen-phone"), None, Some("first_creation")),
+        )
+        .unwrap();
+        let main_rec = db.coordinator_tmux_record().unwrap().unwrap();
+        let phone_rec = db
+            .coordinator_tmux_record_for_instance("device:iphone-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(main_rec.spawn_token, "tok-main");
+        assert_eq!(main_rec.session_name, "boss-coordinator");
+        assert_eq!(phone_rec.spawn_token, "tok-phone");
+        assert_eq!(phone_rec.session_name, "boss-coordinator-dev_abc");
+        assert_eq!(phone_rec.effort.as_deref(), Some("high"));
+
+        let main_auth = db
+            .coordinator_handoff_authorization_for_instance(MAIN_COORDINATOR_INSTANCE_ID)
+            .unwrap()
+            .unwrap();
+        let phone_auth = db
+            .coordinator_handoff_authorization_for_instance("device:iphone-1")
+            .unwrap()
+            .unwrap();
+        assert_ne!(main_auth, phone_auth);
+
+        assert!(
+            db.record_coordinator_tmux_session_created_with_pane_for_instance("device:iphone-1", "tok-phone", "%p2")
+                .unwrap()
+        );
+        assert_eq!(
+            db.coordinator_tmux_record().unwrap().unwrap().spawn_state,
+            "intended",
+            "secondary confirmation must not mutate main"
+        );
+        assert_eq!(
+            db.coordinator_tmux_record_for_instance("device:iphone-1")
+                .unwrap()
+                .unwrap()
+                .spawn_state,
+            "created"
+        );
+
+        assert!(
+            db.record_coordinator_handoff_write_id_delivered("device:iphone-1", "tok-phone", "w-1")
+                .unwrap()
+        );
+        assert_eq!(
+            db.coordinator_last_delivered_handoff_write_id("device:iphone-1", "tok-phone")
+                .unwrap()
+                .as_deref(),
+            Some("w-1")
+        );
+        assert_eq!(
+            db.coordinator_last_delivered_handoff_write_id("main", "tok-main")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.list_coordinator_instance_ids().unwrap(),
+            vec!["main".to_owned(), "device:iphone-1".to_owned()]
+        );
+
+        db.clear_coordinator_instance_metadata("device:iphone-1").unwrap();
+        assert_eq!(db.list_coordinator_instance_ids().unwrap(), vec!["main".to_owned()]);
+        assert!(
+            db.coordinator_tmux_record_for_instance("device:iphone-1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.clear_coordinator_instance_metadata("main").is_err(),
+            "clearing main metadata must be refused"
+        );
     }
 }

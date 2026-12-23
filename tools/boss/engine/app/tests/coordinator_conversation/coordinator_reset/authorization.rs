@@ -86,13 +86,13 @@ async fn proof_survives_input_confirmation_until_turn_end() {
     assert!(verify(&f.state, id, true).await, "verification is idempotent");
     f.runner.faults.lock().unwrap().authorization_turn_end.notify_one();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while f
+        while !f
             .state
             .coordinator
             .authorization_delivery_pending
             .lock()
             .unwrap()
-            .is_some()
+            .is_empty()
         {
             tokio::task::yield_now().await;
         }
@@ -120,13 +120,13 @@ async fn confirmation_timeout_withdraws_authorization_proof() {
     )
     .await;
     tokio::time::timeout(Duration::from_secs(2), async {
-        while f
+        while !f
             .state
             .coordinator
             .authorization_delivery_pending
             .lock()
             .unwrap()
-            .is_some()
+            .is_empty()
         {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -148,13 +148,13 @@ async fn confirmation_failure_withdraws_authorization_proof() {
     let prompts = f.runner.inbox_prompts("[Boss handoff authorization");
     let id = authorization_id_from_prompt(&prompts[0]);
     tokio::time::timeout(Duration::from_secs(2), async {
-        while f
+        while !f
             .state
             .coordinator
             .authorization_delivery_pending
             .lock()
             .unwrap()
-            .is_some()
+            .is_empty()
         {
             tokio::task::yield_now().await;
         }
@@ -188,13 +188,13 @@ async fn missed_turn_end_releases_authorization_after_coalesce_window() {
     assert_eq!(f.runner.inbox_prompts("[Boss handoff authorization").len(), 1);
     tokio::time::advance(coordinator_handoff::PENDING_COALESCE_WINDOW + Duration::from_secs(1)).await;
     tokio::time::timeout(Duration::from_secs(2), async {
-        while f
+        while !f
             .state
             .coordinator
             .authorization_delivery_pending
             .lock()
             .unwrap()
-            .is_some()
+            .is_empty()
         {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }

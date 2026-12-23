@@ -720,7 +720,13 @@ async fn startup_import_backfills_generations_claude_and_codex_idempotently_and_
             .generation_store_root_override(store_root)
             .build(),
     ));
-    state.coordinator.chat.lock().unwrap().test_history_import_override = Some(HistoryImportSourceOverrides {
+    state
+        .coordinator
+        .chat
+        .lock()
+        .unwrap()
+        .main_mut()
+        .test_history_import_override = Some(HistoryImportSourceOverrides {
         claude_projects_dir: Some(claude_dir),
         codex_homes: vec![(codex_home, Some(coord_cwd))],
     });
@@ -911,7 +917,13 @@ async fn generation_identity_suppresses_matching_claude_transcript_after_pruning
             .generation_store_root_override(root.clone())
             .build(),
     ));
-    state.coordinator.chat.lock().unwrap().test_history_import_override = Some(HistoryImportSourceOverrides {
+    state
+        .coordinator
+        .chat
+        .lock()
+        .unwrap()
+        .main_mut()
+        .test_history_import_override = Some(HistoryImportSourceOverrides {
         claude_projects_dir: Some(claude.clone()),
         codex_homes: Vec::new(),
     });
@@ -1032,7 +1044,7 @@ async fn clearing_chat_during_import_holds_lifecycle_until_final_archive_drains(
     let (mut archive, worker) = live_history_archiver(&state, "cleared-generation");
     archive.upsert_item(history_message("reply", 2, "final reply before clear"));
     drop(archive);
-    state.coordinator.chat.lock().unwrap().history_worker = Some(worker);
+    state.coordinator.chat.lock().unwrap().main_mut().history_worker = Some(worker);
     let lifecycle = state.coordinator.tmux_lock.lock().await;
     let mut clear = Box::pin(state.clear_coordinator_chat_service());
     assert!(

@@ -24,9 +24,11 @@ pub mod chat_backend;
 pub mod chat_delivery;
 pub mod handoff_write_recipe;
 pub mod inbox;
+pub mod instances;
 pub mod reset_handoff;
 pub mod size_rotation;
 pub mod version;
+pub use instances::{CoordinatorInstanceId, CoordinatorInstancePaths, ensure_shared_memory_link};
 pub use version::coordinator_working_directory;
 
 mod claude_version;
@@ -43,7 +45,7 @@ use claude_version::seed_claude_version_baseline_if_missing;
 pub use claude_version::{ClaudeVersionProbe, RealClaudeVersionProbe, coordinator_update_available};
 #[cfg(test)]
 use prompt_nudge::{PROMPT_NUDGE_HASH_KEY, RENDERED_PROMPT_FILENAME, hash_rendered_prompt};
-use prompt_nudge::{maybe_nudge_prompt_change_with_chat, seed_prompt_nudge_baseline};
+use prompt_nudge::{maybe_nudge_prompt_change_with_chat_for_instance, seed_prompt_nudge_baseline_for_instance};
 pub use restart_failures::{CoordinatorRestartFailures, RestartChurnDecision, RestartFailureDecision};
 #[cfg(test)]
 use session_start::prepare_session_start_brief;
@@ -69,9 +71,20 @@ pub struct CoordinatorSpawn<'a> {
     pub(crate) work_db: &'a WorkDb,
     pub(crate) tmux: &'a Tmux,
     pub(crate) create_tmux: &'a Tmux,
+    /// Instance identity (`"main"` or `"device:<device_id>"`).
+    #[builder(default = crate::work::MAIN_COORDINATOR_INSTANCE_ID)]
+    pub(crate) instance_id: &'a str,
+    /// Detached tmux session name hosting this instance.
+    #[builder(default = COORDINATOR_SESSION_NAME)]
+    pub(crate) session_name: &'a str,
     pub(crate) model: &'a str,
     pub(crate) effort: Option<&'a str>,
     pub(crate) working_directory: &'a Path,
+    /// Canonical `main` working directory whose Claude project-memory store is
+    /// symlinked into secondary instances (and named in Codex `AGENTS.md`).
+    pub(crate) main_working_directory: Option<&'a Path>,
+    /// Optional Claude config home override (tests).
+    pub(crate) claude_home_override: Option<&'a Path>,
     pub(crate) version_probe: &'a dyn ClaudeVersionProbe,
     /// GitHub reader for each product's `BOSS_COORDINATOR.md`, injected
     /// into the session-start brief of a fresh session.
@@ -122,13 +135,40 @@ impl CoordinatorSpawn<'_> {
     ///
     /// When [`Self::engine_prompt_render`] is on, create the directory and
     /// write instruction files. When it is off, require the directory to
-    /// already exist (legacy app-macos preparation).
+    /// already exist (legacy app-macos preparation). For secondary instances
+    /// (`main_working_directory` differs from `working_directory`), always
+    /// link Claude project memory to the canonical `main` memory directory and
+    /// point Codex `AGENTS.md` there.
     pub(crate) fn ensure_session_directory(&self) -> Result<()> {
+        let secondary_main = self
+            .main_working_directory
+            .filter(|main_dir| *main_dir != self.working_directory);
+        if let Some(main_dir) = secondary_main {
+            let resolved_home = self
+                .claude_home_override
+                .map(Path::to_path_buf)
+                .unwrap_or_else(boss_engine_coordinator_prompt::default_claude_config_dir);
+            let canonical_memory = ensure_shared_memory_link(&resolved_home, main_dir, self.working_directory)?;
+            if self.engine_prompt_render {
+                boss_engine_coordinator_prompt::render_session_directory_with_memory(
+                    self.working_directory,
+                    self.direct_developer_mode,
+                    Some(&resolved_home),
+                    Some(&canonical_memory),
+                )?;
+            } else if !self.working_directory.is_dir() {
+                bail!(
+                    "coordinator session directory is not prepared: {}",
+                    self.working_directory.display()
+                );
+            }
+            return Ok(());
+        }
         if self.engine_prompt_render {
             boss_engine_coordinator_prompt::render_session_directory(
                 self.working_directory,
                 self.direct_developer_mode,
-                None,
+                self.claude_home_override,
             )?;
             return Ok(());
         }
@@ -364,7 +404,7 @@ pub async fn ensure_for_attach(spawn: &CoordinatorSpawn<'_>) -> Result<Coordinat
 /// [`ChatService`] when the coordinator runs on the chat backend.
 pub async fn ensure_for_attach_with_chat(spawn: &CoordinatorSpawn<'_>) -> Result<CoordinatorLifecycleOutcome> {
     let mut timing = crate::startup_timing::StartupTimeline::begin_runtime("coordinator_session_lookup");
-    let record = spawn.work_db.coordinator_tmux_record()?;
+    let record = spawn.work_db.coordinator_tmux_record_for_instance(spawn.instance_id)?;
     timing.mark("metadata");
     match record {
         None => start_new(spawn, CoordinatorStartReason::FirstCreation)
@@ -403,7 +443,7 @@ pub async fn restart_if_dead_with_chat(
     spawn: &CoordinatorSpawn<'_>,
     supervisor_restart_churn_before: u32,
 ) -> Result<CoordinatorSupervisorOutcome> {
-    let Some(mut record) = spawn.work_db.coordinator_tmux_record()? else {
+    let Some(mut record) = spawn.work_db.coordinator_tmux_record_for_instance(spawn.instance_id)? else {
         return Ok(CoordinatorSupervisorOutcome::Healthy);
     };
     if !session_exists(spawn.tmux, &record.session_name).await? {
@@ -421,6 +461,7 @@ pub async fn restart_if_dead_with_chat(
             match chat_backend::evaluate_live_chat_session(
                 spawn.work_db,
                 spawn.tmux,
+                spawn.instance_id,
                 &record,
                 spawn.working_directory,
                 spawn.chat,
@@ -431,12 +472,13 @@ pub async fn restart_if_dead_with_chat(
                 chat_backend::LiveChatCheck::Adopted(chat_service) => {
                     record_live_pane_observation(spawn, &mut record).await;
                     if record.spawn_state == "intended" {
-                        confirm_existing_intent(spawn.work_db, spawn.tmux, &record).await?;
+                        confirm_existing_intent(spawn.work_db, spawn.tmux, spawn.instance_id, &record).await?;
                         record.spawn_state = "created".to_owned();
                     }
                     spawn.refresh_session_directory_for_adoption();
-                    maybe_nudge_prompt_change_with_chat(
+                    maybe_nudge_prompt_change_with_chat_for_instance(
                         spawn.work_db,
+                        spawn.instance_id,
                         spawn.tmux,
                         &record,
                         spawn.working_directory,
@@ -476,7 +518,7 @@ pub async fn restart_if_dead_with_chat(
         }
         record_live_pane_observation(spawn, &mut record).await;
         if record.spawn_state == "intended" {
-            confirm_existing_intent(spawn.work_db, spawn.tmux, &record).await?;
+            confirm_existing_intent(spawn.work_db, spawn.tmux, spawn.instance_id, &record).await?;
         }
         return Ok(CoordinatorSupervisorOutcome::Healthy);
     }
@@ -601,10 +643,11 @@ async fn record_live_pane_observation(spawn: &CoordinatorSpawn<'_>, record: &mut
     {
         Ok(pane_id) => {
             record.pane_id = Some(pane_id.clone());
-            match spawn
-                .work_db
-                .record_coordinator_tmux_liveness_pass(&record.spawn_token, &pane_id)
-            {
+            match spawn.work_db.record_coordinator_tmux_liveness_pass_for_instance(
+                spawn.instance_id,
+                &record.spawn_token,
+                &pane_id,
+            ) {
                 Ok(true) => record.liveness_passed_at = Some(boss_engine_utils::epoch_time::now_epoch_secs()),
                 Ok(false) => {
                     tracing::warn!("coordinator tmux: healthy liveness observation belonged to a replaced session")
@@ -682,7 +725,7 @@ pub async fn recreate_after_confirmation_with_chat(
 ) -> Result<CoordinatorLifecycleOutcome> {
     let mut record = spawn
         .work_db
-        .coordinator_tmux_record()?
+        .coordinator_tmux_record_for_instance(spawn.instance_id)?
         .ok_or_else(|| anyhow!("no coordinator tmux record exists"))?;
     let token_matches = record.spawn_token == expected_spawn_token
         || (force_without_handoff
@@ -800,6 +843,7 @@ async fn reconcile_existing(
         match chat_backend::evaluate_live_chat_session(
             spawn.work_db,
             spawn.tmux,
+            spawn.instance_id,
             &record,
             spawn.working_directory,
             spawn.chat,
@@ -840,7 +884,7 @@ async fn reconcile_existing(
         None
     };
     if record.spawn_state == "intended" {
-        confirm_existing_intent(spawn.work_db, spawn.tmux, &record).await?;
+        confirm_existing_intent(spawn.work_db, spawn.tmux, spawn.instance_id, &record).await?;
         record.spawn_state = "created".to_owned();
     }
     if let Some(app_pid) = spawn.app_pid {
@@ -855,12 +899,13 @@ async fn reconcile_existing(
     }
     record_live_pane_observation(spawn, &mut record).await;
     timing.mark("adopt_backend_and_identity");
-    seed_claude_version_baseline_if_missing(spawn.work_db, &mut record, spawn.version_probe).await;
+    seed_claude_version_baseline_if_missing(spawn.work_db, spawn.instance_id, &mut record, spawn.version_probe).await;
     timing.mark("version_baseline");
     spawn.refresh_session_directory_for_adoption();
     timing.mark("session_directory_refresh");
-    maybe_nudge_prompt_change_with_chat(
+    maybe_nudge_prompt_change_with_chat_for_instance(
         spawn.work_db,
+        spawn.instance_id,
         spawn.tmux,
         &record,
         spawn.working_directory,
@@ -955,14 +1000,19 @@ pub async fn pane_pid(tmux: &Tmux, record: &CoordinatorTmuxRecord) -> Result<lib
     Ok(pid)
 }
 
-async fn confirm_existing_intent(work_db: &WorkDb, tmux: &Tmux, record: &CoordinatorTmuxRecord) -> Result<()> {
+async fn confirm_existing_intent(
+    work_db: &WorkDb,
+    tmux: &Tmux,
+    instance_id: &str,
+    record: &CoordinatorTmuxRecord,
+) -> Result<()> {
     tmux.set_option(&record.session_name, SPAWN_TOKEN_OPTION, &record.spawn_token)
         .await
         .context("repairing coordinator token mirror after interrupted creation")?;
     tmux.set_option(&record.session_name, "remain-on-exit", "on")
         .await
         .context("repairing coordinator remain-on-exit option")?;
-    if !work_db.record_coordinator_tmux_session_created(&record.spawn_token)? {
+    if !work_db.record_coordinator_tmux_session_created_for_instance(instance_id, &record.spawn_token)? {
         bail!("coordinator intent changed while repairing its creation record");
     }
     Ok(())
