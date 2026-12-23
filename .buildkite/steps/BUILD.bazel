@@ -53,6 +53,8 @@ exports_files(
         "exec_with_timeout.py",
         "clippy-manual-targets.sh",
         "fetch-boss-tags.sh",
+        "flaky_test_gate.py",
+        "flaky_gate_interruptions.py",
         "integrity-bazel.sh",
         "integrity-checkleft.sh",
         "mac-app-build-decide.sh",

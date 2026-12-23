@@ -47,6 +47,23 @@ echo "--- [bazel-test] testing"
 # Use a fresh directory so an agent checkout cannot report a previous job's BEP.
 report_dir=$(mktemp -d "${TMPDIR:-/tmp}/bazel-flaky.XXXXXX")
 test_status=0
+# Before any test runs, mark the commit for the flaky-test gate below: a result
+# the gate then fails to record keeps later builds of the commit red.
+if ! python3 "$(dirname "${BASH_SOURCE[0]}")/flaky_test_gate.py" arm; then
+  echo "^^^ +++"
+  echo "[bazel-test] FAILED: flaky-test gate could not mark the commit (see above)"
+  exit 1
+fi
+# ci-env's SIGTERM handler exits through this finalizer too. Preserve known
+# flaky results even when Bazel or an upload is interrupted. A failed record
+# write must exit 1 rather than trigger the infrastructure retry policy.
+flaky_gate_finished=0
+flaky_gate_on_exit() {
+  if ((flaky_gate_finished == 0)); then
+    python3 "$(dirname "${BASH_SOURCE[0]}")/flaky_test_gate.py" --interrupted "${report_dir}/events.json" "${report_dir}" || _CI_STEP_EXIT_STATUS=1
+  fi
+}
+ci_set_exit_trap 'flaky_gate_on_exit'
 # Preserve retry evidence even with minimal remote output downloads.
 bazel_verify_only test --flaky_test_attempts=2 --remote_download_regex='.*testlogs/.*\.(log|xml)$' --build_event_json_file="${report_dir}/events.json" --nobuild_event_json_file_path_conversion --test_output=errors --keep_going -- //... -//tools/boss/app-macos/... -//tools/boss/app-ios/... -//tools/boss/installer/... -//lib/swift/... -//tools/capture-service/macos/... || test_status=$?
 
@@ -55,14 +72,20 @@ python3 "$(dirname "${BASH_SOURCE[0]}")/upload-failed-test-logs.py" "${report_di
 
 report_status=0
 python3 "$(dirname "${BASH_SOURCE[0]}")/report-flaky-tests.py" "${report_dir}/events.json" "${report_dir}" || report_status=$?
-if ((report_status == 0 && upload_status == 0)); then
+# A branch build fails when a test it adds or changes passed only on retry,
+# whatever else happened: the gate also records that against the commit.
+gate_status=0
+python3 "$(dirname "${BASH_SOURCE[0]}")/flaky_test_gate.py" "${report_dir}/events.json" "${report_dir}" || gate_status=$?
+flaky_gate_finished=1
+if ((report_status == 0 && upload_status == 0 && gate_status == 0)); then
   rm -rf "$report_dir"
 fi
 # A reporting error must stay visible, and must never hide a test failure.
 if ((test_status != 0)); then
   echo "^^^ +++"
   echo "[bazel-test] FAILED"
-  exit 1
+  if ((gate_status != 0)); then exit 1; fi
+  exit "$test_status"
 fi
 
 if ((upload_status != 0)); then
@@ -72,5 +95,11 @@ fi
 if ((report_status != 0)); then
   echo "[bazel-test] flaky reporting FAILED"
   exit "$report_status"
+fi
+
+if ((gate_status != 0)); then
+  echo "^^^ +++"
+  echo "[bazel-test] FAILED: flaky-test gate (see above)"
+  exit "$gate_status"
 fi
 echo "[bazel-test] ok"

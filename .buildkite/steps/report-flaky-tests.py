@@ -137,7 +137,8 @@ def step_log_summary(report):
     for test in report['tests']:
         lines.append(f"  {test['target']} ({test['attempt_count']} attempts)")
         lines.extend(f'    {case}' for case in test['test_cases'])
-    lines.append('  The step passes because of the retry (--flaky_test_attempts). Each '
+    lines.append('  Bazel counts these as passed because of the retry (--flaky_test_attempts); only a '
+                 'pull request that adds or changes one fails for it (flaky_test_gate.py). Each '
                  "attempt's log is in the flaky-logs/ artifacts and linked from the build's annotation.")
     return lines
 

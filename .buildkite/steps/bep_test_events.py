@@ -16,12 +16,19 @@ def identity(event_id):
     return event_id['label'], event_id.get('configuration', {}).get('id', '')
 
 
-def load_test_events(bep):
+def load_test_events(bep, allow_partial=False):
     results, summaries = {}, {}
     finished = False
     with Path(bep).open() as stream:
         for line in stream:
-            event = json.loads(line)
+            try:
+                event = json.loads(line)
+            except ValueError:
+                # A killed writer can leave its final event half-written. Keep
+                # every complete event before it, including finished summaries.
+                if allow_partial and not line.endswith('\n'):
+                    break
+                raise
             finished |= 'finished' in event
             if 'testResult' in event:
                 key = identity(event['id']['testResult'])

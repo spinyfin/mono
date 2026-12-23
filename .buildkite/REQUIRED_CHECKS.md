@@ -59,8 +59,9 @@ For a NativeLink failure, inspect the corresponding `nativelink-verify-linux` or
 `bazel-build-test` passes `--flaky_test_attempts=2` on its test command:
 each failed test gets one retry in PR, merge-queue and `main` builds. Developer
 defaults in `.bazelrc` are unchanged. A test that passes on retry is `FLAKY`
-and does not fail the required check; a test that fails both attempts still
-fails `buildkite/mono/bazel-build-test`.
+and does not fail the required check, except in a pull request's branch build
+when the pull request adds or changes that test (below). A test that fails both attempts
+still fails `buildkite/mono/bazel-build-test`.
 
 After testing, `bazel-build-test` reads Bazel's JSON Build Event Protocol,
 including on failed builds. A warning annotation lists every `FLAKY` target,
@@ -79,6 +80,89 @@ retry defaults and do not inherit this retry policy.
 
 The reporting step explicitly downloads test-log and XML outputs, including
 earlier retry attempts, while retaining minimal downloads for other remote outputs.
+
+### A test the pull request adds or changes
+
+In a branch build, `flaky_test_gate.py` fails
+`buildkite/mono/bazel-build-test` when a `FLAKY` target is a test the pull
+request adds or changes. A branch build is any build that is not of `main`, a
+merge-queue branch, a release branch or a tag. It is decided by branch because
+Buildkite builds a new branch's first push before its pull request exists. It names the target and failing cases, says where each
+failed attempt's log is, and records the result (below). The fix is to the test
+or the code it tests; running the build again does not clear it. Merge-queue
+and `main` builds are not affected.
+
+Compared with the merge base with the pull request's base branch, a test target
+is added or changed when:
+
+- the merge base has no target of that name;
+- a file in its `srcs` or `data` changed, listed directly or through a
+  `filegroup` or `alias`. A test that runs another target's code
+  (`rust_test(crate = ...)`, `twin_test(binary = ...)`) counts that target's
+  `srcs` and `data` too, so editing any source of a crate changes the crate's
+  unit tests. Files are matched as listed at the merge base as well as now, and
+  a test whose set of files differs is changed, so deleting a fixture or
+  dropping it from a `filegroup` counts; or
+- its own rule differs, as `bazel query` reports it after macros run: the rule
+  class, or any attribute the rule was given (`args`, `deps`, `tags`, `size`
+  and so on; not `visibility`).
+
+So a `BUILD` file or macro edit counts for the targets whose rules it rewrites,
+and not for every target in the package or every user of the macro. A test
+that only depends on changed code through `deps` or `compile_data` is not
+changed, and neither is one whose rule _implementation_ (the Starlark behind
+the rule class) was edited.
+
+**Rebuilds.** Bazel caches the passing retry, so the same commit rebuilt
+reports the test `PASSED (cached)` rather than `FLAKY`. The gate therefore
+records each failure as a commit status named `flaky-changed-test: <target>` on
+the built commit (it appears among the pull request's checks), and every later
+branch build of that commit fails on it whatever Bazel then reports. Only
+a new commit is judged afresh. The record belongs to the commit, so a new commit
+that leaves the test's inputs untouched can still be served the cached passing
+retry: push a fix, not an empty commit.
+
+**Lost records.** Before the tests, the step writes a pending
+`flaky-gate-run` commit status for the job, and fails without testing if it
+cannot. The gate turns it to `success` only once it has stored everything the
+test run showed. An EXIT handler also runs the gate after an interruption,
+including the remote-execution SIGTERM handler. It collects completed events
+from a partial BEP (ignoring a truncated final event). A cancelled job has only
+seconds left, so the handler runs no diff or `bazel query`: it records every
+known flaky target as an unclassified `error`, which a later build of the commit
+classifies, and resolves the marker when those writes succeed. An incomplete BEP
+fails the original normal run but does not permanently poison a rebuild.
+
+Where Bazel wrote no summary for a target, the target counts as flaky only if
+one shard of one run both failed and passed. One shard passing while another
+fails every attempt is a test failure, not a flake.
+
+For a hard agent loss, no handler can run. A later build checks the unresolved
+job in the public pipeline's Buildkite job data, including retried jobs
+(`/data/jobs.json?include_retried_jobs=true` beneath its build URL). A confirmed
+infrastructure interruption (agent loss, SIGTERM, cancellation, timeout, or the
+exact job automatically retried by the infrastructure retry rules) produces a
+warning annotation and resolves that job's marker. Its unrecorded results are
+unavailable; any flaky-test failures already recorded on the commit still apply.
+Both automatic retries and ordinary rebuilds can therefore recover from an
+infrastructure interruption without a new commit.
+
+An ordinary failed record write still blocks later builds, including manual
+retries. The EXIT handler changes an interruption to exit 1 if it cannot record
+the results, so it is not eligible for an infrastructure retry. An exit 1 is
+never exempted, even if Buildkite also reports cancellation or a retry. Running
+jobs, missing job data, unreadable responses, and unknown job outcomes remain
+blocking; rebuild once a running job finishes or the lookup recovers. The
+public job-data lookup needs no additional credential; a private pipeline
+would need an authenticated job lookup before using this recovery path.
+
+**When it cannot tell.** If the merge base, the changed files or Bazel's answer
+cannot be had, the step fails with the reason rather than passing. The affected
+targets are recorded as `error`, and a later build of the commit decides them
+again, so a transient fault is cleared by rebuilding once it is gone. A failure
+to read or write the records also fails the step; reads and writes are retried
+first. The gate needs an
+authenticated `gh` with permission to write commit statuses on the agent.
 
 ## Rollout: rename complete (`bazel-build` + `bazel-test` → `bazel-build-test`)
 
