@@ -9,7 +9,9 @@
 //! call `WorkDb` directly.
 
 use anyhow::Result;
-use boss_protocol::{CreateChoreInput, CreateProjectInput, CreateRevisionInput, CreateTaskInput, Project, Task};
+use boss_protocol::{
+    CreateChoreInput, CreateInvestigationInput, CreateProjectInput, CreateRevisionInput, CreateTaskInput, Project, Task,
+};
 use boss_work_db::WorkDbTestCreators;
 use boss_work_db::{PrStateChecker, WorkDb};
 
@@ -26,6 +28,9 @@ pub trait WorkDbFixtures {
 
     /// Forwards to [`WorkDb::create_chore_as_actor`].
     fn fixture_chore_as_actor(&self, input: CreateChoreInput, actor: &str) -> Result<Task>;
+
+    /// Forwards to [`WorkDb::create_investigation`].
+    fn fixture_investigation(&self, input: CreateInvestigationInput) -> Result<Task>;
 
     /// Forwards to [`WorkDb::create_project`].
     fn fixture_project(&self, input: CreateProjectInput) -> Result<Project>;
@@ -57,6 +62,10 @@ impl WorkDbFixtures for WorkDb {
 
     fn fixture_chore_as_actor(&self, input: CreateChoreInput, actor: &str) -> Result<Task> {
         self.create_chore_as_actor(input, actor)
+    }
+
+    fn fixture_investigation(&self, input: CreateInvestigationInput) -> Result<Task> {
+        self.create_investigation(input)
     }
 
     fn fixture_project(&self, input: CreateProjectInput) -> Result<Project> {

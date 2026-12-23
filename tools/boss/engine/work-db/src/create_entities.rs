@@ -321,24 +321,7 @@ impl WorkDb {
         Ok(task)
     }
 
-    /// Create a `kind = 'investigation'` task. Parallel to `create_chore`
-    /// but uses the `investigation` kind and supports an optional `project_id`.
-    /// Engine-internal — see [`Self::create_task`] for the actor rule.
-    pub fn create_investigation(&self, input: boss_protocol::CreateInvestigationInput) -> Result<Task> {
-        self.create_investigation_as_actor(input, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
-    }
-
-    /// Like [`Self::create_investigation`] with the resolved caller tier;
-    /// only `'human'` may create the row at `critical`.
-    pub fn create_investigation_as_actor(
-        &self,
-        input: boss_protocol::CreateInvestigationInput,
-        actor: &str,
-    ) -> Result<Task> {
-        self.create_investigation_as_actor_with_provenance(input, actor, None)
-    }
-
-    /// [`Self::create_investigation_as_actor`] with the socket caller identity.
+    /// [`WorkDbTestCreators::create_investigation_as_actor`] with the socket caller identity.
     pub fn create_investigation_as_actor_with_provenance(
         &self,
         input: boss_protocol::CreateInvestigationInput,
@@ -641,6 +624,19 @@ pub trait WorkDbTestCreators {
         creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
     ) -> Result<Task>;
 
+    /// Create a `kind = 'investigation'` task. Parallel to `create_chore`
+    /// but uses the `investigation` kind and supports an optional `project_id`.
+    /// Engine-internal — see [`Self::create_task`] for the actor rule.
+    fn create_investigation(&self, input: boss_protocol::CreateInvestigationInput) -> Result<Task>;
+
+    /// Like [`Self::create_investigation`] with the resolved caller tier;
+    /// only `'human'` may create the row at `critical`.
+    fn create_investigation_as_actor(
+        &self,
+        input: boss_protocol::CreateInvestigationInput,
+        actor: &str,
+    ) -> Result<Task>;
+
     /// Create a `kind = 'revision'` task bound to an existing parent task.
     /// Runs the create-time gate (`assert_parent_revisable`) to confirm the
     /// chain root's PR is open and unmerged before inserting.
@@ -779,6 +775,23 @@ impl WorkDbTestCreators for WorkDb {
         let chore = insert_chore_in_tx_with_creation_provenance(&tx, input, actor, provenance, creation_provenance)?;
         tx.commit()?;
         Ok(chore)
+    }
+
+    /// Create a `kind = 'investigation'` task. Parallel to `create_chore`
+    /// but uses the `investigation` kind and supports an optional `project_id`.
+    /// Engine-internal — see [`Self::create_task`] for the actor rule.
+    fn create_investigation(&self, input: boss_protocol::CreateInvestigationInput) -> Result<Task> {
+        self.create_investigation_as_actor(input, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
+    }
+
+    /// Like [`Self::create_investigation`] with the resolved caller tier;
+    /// only `'human'` may create the row at `critical`.
+    fn create_investigation_as_actor(
+        &self,
+        input: boss_protocol::CreateInvestigationInput,
+        actor: &str,
+    ) -> Result<Task> {
+        self.create_investigation_as_actor_with_provenance(input, actor, None)
     }
 
     /// Create a `kind = 'revision'` task bound to an existing parent task.

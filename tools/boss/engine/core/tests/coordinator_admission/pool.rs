@@ -2145,7 +2145,7 @@ async fn answer_agent_start_records_queue_wait_metric_and_dispatch_event() {
         )
         .unwrap();
     let investigation = db
-        .create_investigation(
+        .fixture_investigation(
             CreateInvestigationInput::builder()
                 .product_id(product.id.clone())
                 .name("Question owner")

@@ -663,7 +663,7 @@ mod tests {
     use crate::test_support::{
         create_ready_chore_execution, create_test_chore, create_test_product, create_test_product_named, open_db,
     };
-    use crate::{CreateCommentInput, WorkDb, WorkItemPatch};
+    use crate::{CreateCommentInput, WorkDb, WorkDbTestCreators, WorkItemPatch};
 
     const DOC_REPO: &str = "git@github.com:spinyfin/mono.git";
     const DOC_ARTIFACT: &str = "pr_doc:git@github.com:spinyfin/mono.git:main:docs/design.md";
