@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+async-trait = { workspace = true }
 boss-protocol = { path = "../../protocol" }
 boss-rpc-handler-context = { path = "../rpc-handler-context" }
 boss-work-db = { path = "../work-db" }
@@ -17,7 +18,6 @@ boss-http-retry = { path = "../../http_retry" }
 
 [dev-dependencies]
 boss-work-db-fixtures = { path = "../work-db-fixtures" }
-async-trait = { workspace = true }
 bon = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 boss-work-db = { path = "../work-db" }

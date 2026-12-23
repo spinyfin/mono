@@ -435,6 +435,19 @@ fn create_followup_in_tx_with_start(
         FollowupStart::Migration => (false, true, false),
     };
 
+    // `provenance_id` names a worker proposal or a legacy attention item; only
+    // a proposal is recorded as one.
+    let from_proposal = crate::table_exists(conn, "worker_proposals")?
+        && conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM worker_proposals WHERE id = ?1)",
+            [provenance_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+    let trigger = boss_protocol::CreationTrigger::DeferredScope {
+        origin_work_item_id: source_task.id.clone(),
+        proposal_id: from_proposal.then(|| provenance_id.to_owned()),
+    };
+
     let new_task = crate::insert_chore_in_tx(
         conn,
         CreateChoreInput::builder()
@@ -454,6 +467,7 @@ fn create_followup_in_tx_with_start(
             .maybe_origin_pr_number(pr_number)
             .depends_on(depends_on)
             .build(),
+        trigger,
     )?;
 
     if triage {

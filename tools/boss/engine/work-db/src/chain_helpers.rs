@@ -743,6 +743,10 @@ pub fn resolve_revision_on_parent_close(
             .maybe_repo_remote_url(rev.repo_remote_url.clone())
             .build(),
         project_id,
+        boss_protocol::CreationTrigger::PreservedRevision {
+            revision_id: rev.id.clone(),
+            chain_root_id: chain_root_id.to_owned(),
+        },
     )?;
     if waiting_split {
         crate::parking::copy_effective_parking(conn, &rev.id, &new_chore.id, now)?;

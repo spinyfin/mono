@@ -61,7 +61,12 @@ pub(crate) fn add_human_gate_in_tx(
         &dependent,
         (name, brief),
         true,
-        &creation_provenance,
+        (
+            &creation_provenance,
+            boss_protocol::CreationTrigger::GatekeeperAction {
+                gatekeeper_event_id: event.id.clone(),
+            },
+        ),
         crate::task_status_audit::WriteAttribution {
             actor: ACTOR,
             provenance: Some(&event.id),

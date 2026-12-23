@@ -134,6 +134,9 @@ pub fn create_task_from_candidate_in_transaction(
         .transpose()
         .map_err(anyhow::Error::msg)?;
     let created_via = format!("{CREATED_VIA_CANDIDATE_PREFIX}{id}");
+    let trigger = boss_protocol::CreationTrigger::CoordinatorCandidate {
+        candidate_id: id.to_owned(),
+    };
     let resolved_placement = crate::followup_placement::resolve_candidate_placement_in_tx(
         tx,
         crate::followup_placement::FollowupPlacementRequest::builder()
@@ -178,6 +181,7 @@ pub fn create_task_from_candidate_in_transaction(
                 .build(),
             actor,
             None,
+            trigger,
         )?,
         crate::followup_placement::FollowupPlacement::ProjectTask { project_id } => insert_task_in_tx_as_actor(
             tx,
@@ -192,6 +196,7 @@ pub fn create_task_from_candidate_in_transaction(
                 .created_via(&created_via)
                 .build(),
             actor,
+            trigger,
         )?,
         crate::followup_placement::FollowupPlacement::Chore => crate::insert_helpers::insert_chore_in_tx_as_actor(
             tx,
@@ -205,6 +210,7 @@ pub fn create_task_from_candidate_in_transaction(
                 .created_via(&created_via)
                 .build(),
             actor,
+            trigger,
         )?,
     };
     anyhow::ensure!(

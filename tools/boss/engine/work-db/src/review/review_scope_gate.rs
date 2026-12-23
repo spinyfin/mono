@@ -926,6 +926,12 @@ fn raise_review_scope_gate_decision_in_tx(
     } else {
         origin.repo_remote_url.clone()
     };
+    let trigger = boss_protocol::CreationTrigger::ReviewScopeGate {
+        pr: crate::creation_triggers::trigger_pull_request(pr_url),
+        review_batch_id: crate::review_findings_followup::proposal_review_source(tx, proposal_id)?
+            .and_then(|(_, batch_id)| batch_id),
+        proposal_id: Some(proposal_id.to_owned()),
+    };
     let chore = insert_chore_with_project_in_tx(
         tx,
         CreateChoreInput::builder()
@@ -940,6 +946,7 @@ fn raise_review_scope_gate_decision_in_tx(
             .maybe_repo_remote_url(repo_override)
             .build(),
         origin.project_id.as_deref(),
+        trigger,
     )?;
     let now = now_string();
     let raised_at = now.parse::<i64>().unwrap_or(0);
@@ -1530,6 +1537,7 @@ impl WorkDb {
             }
             return Ok(());
         }
+        let trigger = crate::review_findings_followup::review_findings_trigger(ctx.tx, &created_via, cycle_root_id)?;
         let input = CreateRevisionInput::builder()
             .parent_task_id(cycle_root_id)
             .description(instructions)
@@ -1544,6 +1552,7 @@ impl WorkDb {
             ctx.pr_checker,
             ctx.attribution.actor,
             ctx.attribution.provenance,
+            trigger,
         ) {
             Ok(_) => Ok(()),
             Err(error) if origin_not_revisable(&error) => {

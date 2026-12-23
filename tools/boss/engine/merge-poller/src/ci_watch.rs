@@ -1083,6 +1083,7 @@ pub(crate) async fn maybe_spawn_ci_revision(
         pr_checker,
         create_on_drop: failing_test_lines,
         attempt_id: attempt.id.clone(),
+        trigger: ci_failure_trigger(candidate, failures, attempt),
         input: Some(
             CreateRevisionInput::builder()
                 .parent_task_id(candidate.work_item_id.clone())
@@ -1220,11 +1221,14 @@ use revision_guard::CreateRevisionOnDrop;
 mod grant;
 #[path = "ci_watch_log_excerpt.rs"]
 mod log_excerpt;
+#[path = "ci_watch_trigger.rs"]
+mod trigger;
 #[cfg(test)]
 pub(crate) use grant::failing_checks_hooks;
 pub use grant::{GrantedCiFixAttempt, grant_ci_fix_attempt};
 pub(crate) use grant::{decode_failed_checks, encode_failed_checks};
 use log_excerpt::{fetch_and_store_log_excerpt, first_job_name};
+use trigger::ci_failure_trigger;
 
 pub(crate) use crate::{
     ExhaustedBudgetStep, coordinator_focus_description, evaluate_exhausted_budget_with_coordinator,

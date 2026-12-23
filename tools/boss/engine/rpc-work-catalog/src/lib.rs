@@ -12,8 +12,10 @@ use boss_work_db::WorkItem;
 pub type Dispatch = RequestContext<dyn CatalogServices>;
 type SessionSink = dyn ResponseSink;
 
+#[async_trait::async_trait]
 pub trait CatalogServices: WorkItemResolver + WorkPublisher {
     fn design_doc_review_revision_enabled(&self) -> bool;
+    async fn transport_default_created_via(&self, session_id: &str) -> String;
     fn design_docs(&self) -> &Arc<boss_engine_design_docs::DesignDocsService>;
     fn design_doc_revalidation(&self) -> &Arc<design_docs::RevalidationRegistry>;
     fn release_execution(&self, execution_id: String, active_runs: Vec<String>);
@@ -106,9 +108,13 @@ mod tests {
         }
     }
 
+    #[async_trait]
     impl CatalogServices for Services {
         fn design_doc_review_revision_enabled(&self) -> bool {
             true
+        }
+        async fn transport_default_created_via(&self, _: &str) -> String {
+            boss_protocol::CREATED_VIA_MAC_APP.to_owned()
         }
         fn design_docs(&self) -> &Arc<boss_engine_design_docs::DesignDocsService> {
             panic!("not a document request")

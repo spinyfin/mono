@@ -1019,6 +1019,7 @@ pub(crate) fn insert_seeded_design_task_in_tx(
     name: &str,
     description: &str,
     (created_via, actor, provenance): (&str, &str, Option<&str>),
+    trigger: boss_protocol::CreationTrigger,
 ) -> Result<Task> {
     let id = next_id("task");
     let now = now_string();
@@ -1037,6 +1038,7 @@ pub(crate) fn insert_seeded_design_task_in_tx(
             .created_at(&now)
             .created_via(created_via)
             .short_id(short_id)
+            .trigger(trigger)
             .build(),
         crate::task_status_audit::WriteAttribution { actor, provenance },
         "insert_seeded_design_task_in_tx",
@@ -1104,6 +1106,9 @@ fn action_question_group(
             && task.status == TaskStatus::Blocked
     });
     let name = question_artifact_name(group);
+    let trigger = boss_protocol::CreationTrigger::AnsweredQuestionGroup {
+        attention_group_id: group.id.clone(),
+    };
 
     let mut successor = worker_questions::QuestionSuccessor::NoPr;
     if let Some(parent_task_id) = group.source_task_id.as_deref().filter(|s| !s.is_empty()) {
@@ -1120,7 +1125,13 @@ fn action_question_group(
             // reasoning mode should be inherited.
             .build();
         match assert_parent_revisable_and_insert_as_actor_with_provenance(
-            pending, conn, input, pr_checker, actor, provenance,
+            pending,
+            conn,
+            input,
+            pr_checker,
+            actor,
+            provenance,
+            trigger.clone(),
         ) {
             Ok(revision) => {
                 if let Some(source) = recovery_source {
@@ -1176,6 +1187,9 @@ fn action_question_group(
                 &name,
                 &brief,
                 (CREATED_VIA_ATTENTION, actor, provenance),
+                boss_protocol::CreationTrigger::AnsweredQuestionGroup {
+                    attention_group_id: group.id.clone(),
+                },
             )?,
             "design_task",
         )
@@ -1193,6 +1207,7 @@ fn action_question_group(
                     .build(),
                 actor,
                 provenance,
+                trigger,
             )?,
             "chore",
         )
@@ -1485,6 +1500,11 @@ pub(crate) fn create_followup_task_for_member_in_tx(
         FollowupAcceptMode::Human | FollowupAcceptMode::BackgroundCoordinatorForwardCard
     );
 
+    let trigger = boss_protocol::CreationTrigger::WorkerFollowupProposal {
+        proposal_id: proposal_key.to_owned(),
+        origin_work_item_id: Some(origin.id.clone()),
+    };
+
     let mut created = match resolved_placement.placement.clone() {
         crate::followup_placement::FollowupPlacement::NewProject => crate::followup_shape::create_project_seed(
             conn,
@@ -1501,6 +1521,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
                 .build(),
             actor,
             provenance,
+            trigger,
         )?,
         crate::followup_placement::FollowupPlacement::Chore => insert_chore_in_tx_as_actor_with_provenance(
             conn,
@@ -1518,6 +1539,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
                 .build(),
             actor,
             provenance,
+            trigger,
         )?,
         crate::followup_placement::FollowupPlacement::ProjectTask { project_id } => {
             let task = insert_task_in_tx_as_actor_with_provenance(
@@ -1535,6 +1557,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
                     .build(),
                 actor,
                 provenance,
+                trigger,
             )?;
             if origin_task_short_id.is_some() || origin_pr_number.is_some() {
                 conn.execute(
@@ -2683,6 +2706,9 @@ fn seeded_design_creation_response_matches_later_provenance() {
         "Answered design",
         "Answers",
         (CREATED_VIA_ATTENTION, LAST_STATUS_ACTOR_HUMAN, None),
+        boss_protocol::CreationTrigger::AnsweredQuestionGroup {
+            attention_group_id: "attention_group_fixture".into(),
+        },
     )
     .unwrap();
     drop(conn);

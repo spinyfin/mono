@@ -97,10 +97,14 @@ impl boss_rpc_reporting::ReportingServices for ServerState {
     }
 }
 
+#[async_trait]
 impl boss_rpc_work_catalog::CatalogServices for ServerState {
     fn design_doc_review_revision_enabled(&self) -> bool {
         self.feature_flags
             .is_enabled(boss_feature_flags::DESIGN_DOC_REVIEW_REVISION_FLAG)
+    }
+    async fn transport_default_created_via(&self, session_id: &str) -> String {
+        transport_default_created_via(self, session_id).await
     }
     fn design_docs(&self) -> &Arc<boss_engine_design_docs::DesignDocsService> {
         &self.design_docs

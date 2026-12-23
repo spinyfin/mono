@@ -12,6 +12,7 @@ pub(super) struct CreateRevisionOnDrop<'a> {
     pub(super) pr_checker: &'a dyn PrStateChecker,
     pub(super) create_on_drop: bool,
     pub(super) attempt_id: String,
+    pub(super) trigger: boss_protocol::CreationTrigger,
     pub(super) input: Option<CreateRevisionInput>,
 }
 
@@ -25,7 +26,10 @@ impl CreateRevisionOnDrop<'_> {
             .input
             .take()
             .ok_or_else(|| anyhow::anyhow!("CI-fix revision already created"))?;
-        let revision = match self.work_db.create_revision(input, self.pr_checker) {
+        let revision = match self
+            .work_db
+            .create_revision_for_trigger(input, self.pr_checker, self.trigger.clone())
+        {
             Ok(rev) => rev,
             Err(err) => {
                 if let Err(abandon_err) = self
