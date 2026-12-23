@@ -309,10 +309,12 @@ pub fn select_affected_file_hunks(patch: &str, deleted_file: bool, locations: &[
     let mut selected = vec![false; parsed_hunks.len()];
     let mut unmatched_locations: Vec<String> = Vec::new();
     let mut had_any_anchor = false;
+    let mut unanchored_count = 0usize;
 
     for loc in locations {
         let anchors = parse_location_anchors(*loc);
         if anchors.is_empty() {
+            unanchored_count += 1;
             continue;
         }
         had_any_anchor = true;
@@ -361,12 +363,20 @@ pub fn select_affected_file_hunks(patch: &str, deleted_file: bool, locations: &[
         .map(|(_, hunk)| hunk.to_anchored_hunk(deleted_file))
         .collect();
 
-    let outside_hunks_note = (!unmatched_locations.is_empty()).then(|| {
-        format!(
+    let mut notes: Vec<String> = Vec::new();
+    if !unmatched_locations.is_empty() {
+        notes.push(format!(
             "cited location ({}) is outside the changed diff hunks; showing this file's changed hunk(s) at the reviewed commit",
             unmatched_locations.join("; ")
-        )
-    });
+        ));
+    }
+    if unanchored_count > 0 {
+        notes.push(format!(
+            "{unanchored_count} of the {} findings on this file cite no line or symbol anchor, so the hunks shown may not cover them; check those in the file directly",
+            locations.len()
+        ));
+    }
+    let outside_hunks_note = (!notes.is_empty()).then(|| notes.join(". "));
 
     FileHunkState::Available {
         hunks,

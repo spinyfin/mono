@@ -1417,3 +1417,97 @@ fn unanchored_finding_points_to_path_instead_of_inlining_all_hunks() {
         other => panic!("expected Available with matched hunk, got {other:?}"),
     }
 }
+
+/// Records in the shape the merge poller stores: `status_label` differs from
+/// `state`, and skipped / neutral passes carry no conclusion.
+#[test]
+fn polled_ci_outcomes_follow_machine_state_not_display_label() {
+    let (_dir, db) = open_db();
+    let workspace = tempfile::tempdir().unwrap();
+    let finding = ConsolidatedFinding::builder()
+        .id("C1")
+        .severity(ReviewFindingSeverity::Medium)
+        .category(ReviewFindingCategory::Correctness)
+        .confidence(ReviewFindingConfidence::High)
+        .file("src/cache.rs")
+        .location("L1")
+        .title("Classify stored checks")
+        .detail("Finished checks must not be listed as pending.")
+        .sources(vec!["claude-1".into()])
+        .build();
+    let verdict = build_verdict(REVIEWED_SHA, vec![finding]);
+    let (root_id, revision, rev_exec) = seed_review_fix_fixture(&db, &verdict, Some(REVIEWED_SHA));
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks
+                SET ci_observed_head_sha = ?2,
+                    ci_required_state = 'fail',
+                    ci_required_detail = ?3
+              WHERE id = ?1",
+            rusqlite::params![
+                root_id,
+                REVIEWED_SHA,
+                r#"[
+                    {"name":"ci/skipped","state":"passed","status_label":"skipped","is_required":true},
+                    {"name":"ci/neutral","state":"passed","status_label":"neutral","is_required":true},
+                    {"name":"ci/stale","state":"failed","status_label":"stale","conclusion":"STALE","is_required":true},
+                    {"name":"ci/error","state":"failed","status_label":"error","conclusion":"ERROR","is_required":true},
+                    {"name":"ci/running","state":"pending","status_label":"running","is_required":true}
+                ]"#
+            ],
+        )
+        .unwrap();
+
+    let evidence = gather_review_fix_evidence(
+        GatherReviewFixInput::builder()
+            .work_db(&db)
+            .execution(&rev_exec)
+            .work_item(&WorkItem::Task(revision))
+            .workspace_path(workspace.path())
+            .build(),
+    )
+    .expect("gather succeeds");
+
+    match &evidence.test_outcomes {
+        TestOutcomeEvidence::Recorded {
+            failing_checks,
+            pending_checks,
+            passed_check_count,
+            ..
+        } => {
+            assert_eq!(*passed_check_count, 2);
+            let failing: Vec<_> = failing_checks.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(failing, ["ci/stale", "ci/error"]);
+            let pending: Vec<_> = pending_checks.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(pending, ["ci/running"]);
+        }
+        other => panic!("expected Recorded CI outcome, got {other:?}"),
+    }
+}
+
+#[test]
+fn unanchored_sibling_finding_is_noted_beside_anchored_hunks() {
+    let patch = "\
+@@ -1,2 +1,2 @@ fn alpha
+-let a = 1;
++let a = 2;
+ a
+@@ -20,2 +20,2 @@ fn beta
+-let b = 1;
++let b = 2;
+ b";
+
+    match crate::hunks::select_affected_file_hunks(patch, false, &[Some("L21"), None]) {
+        FileHunkState::Available {
+            hunks,
+            outside_hunks_note,
+        } => {
+            assert_eq!(hunks.len(), 1);
+            let note = outside_hunks_note.expect("unanchored finding must be noted");
+            assert!(note.contains("1 of the 2 findings"), "{note}");
+        }
+        other => panic!("expected Available with matched hunk, got {other:?}"),
+    }
+}
