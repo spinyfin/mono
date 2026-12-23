@@ -39,7 +39,7 @@ public enum StreamStatus: Equatable, Sendable {
 ///
 /// Drive it with `run()` for as long as the view is on screen, and call
 /// `restart()` to resubscribe at once, for example after the channel manager
-/// has been disconnected.
+/// has been disconnected. Only the newest `run()` drives the store.
 @MainActor
 @Observable
 public final class StreamStore<Projection: StreamProjection> {
@@ -52,7 +52,8 @@ public final class StreamStore<Projection: StreamProjection> {
 
     @ObservationIgnored private let subscribe: Subscribe
     @ObservationIgnored private let retrier: Retrier
-    @ObservationIgnored private var isRunning = false
+    /// Which `run()` call owns the store; older ones must not write state.
+    @ObservationIgnored private var runGeneration = 0
     @ObservationIgnored private var attempt: Task<AttemptEnd, Never>?
     @ObservationIgnored private var restartRequested = false
     /// Drops since the stream last caught up.
@@ -78,23 +79,35 @@ public final class StreamStore<Projection: StreamProjection> {
     /// Subscribes until the task is cancelled, or until a failure retrying
     /// cannot fix (`unauthorized`, `upgradeRequired`, `failed`). Call it again
     /// to try again.
+    ///
+    /// A call supersedes any earlier one, which returns without touching the
+    /// store again, so a view may cancel one `run()` and start the next at once.
     public func run() async {
-        guard !isRunning else { return }
-        isRunning = true
-        defer { isRunning = false }
+        // A call that is already cancelled must not displace a live one.
+        guard !Task.isCancelled else { return }
+        runGeneration += 1
+        let generation = runGeneration
         drops = 0
         reopens = 0
         status = .connecting
         var backoffStep = 0
         while !Task.isCancelled {
             restartRequested = false
-            let attempt = Task { [backoffStep] in await self.subscribeOnce(backoffStep: backoffStep) }
+            // Left over only when this call supersedes another. Attempts share
+            // the projection, so the new one starts after the old one ends.
+            let previous = self.attempt
+            previous?.cancel()
+            let attempt = Task { [backoffStep] in
+                _ = await previous?.value
+                return await self.subscribeOnce(backoffStep: backoffStep)
+            }
             self.attempt = attempt
             let end = await withTaskCancellationHandler {
                 await attempt.value
             } onCancel: {
                 attempt.cancel()
             }
+            guard generation == runGeneration else { return }
             self.attempt = nil
             if Task.isCancelled { break }
             if restartRequested {
