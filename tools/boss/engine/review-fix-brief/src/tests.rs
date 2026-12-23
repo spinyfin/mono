@@ -13,14 +13,14 @@ use boss_pr_review_sources::{ChangeKind, PinnedSource, SourceFile, SourceOmissio
 use boss_prose_vocabulary::assert_no_forbidden_prose;
 use boss_protocol::{
     CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
-    CREATED_VIA_PR_REVIEW_PREFIX, CreateExecutionInput, CreateRevisionInput, ExecutionKind, ProposalKind,
-    ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewClassification, ReviewProfile,
-    ReviewVerdictProposalPayload, WorkItem,
+    CREATED_VIA_PR_REVIEW_PREFIX, CreateExecutionInput, CreateRevisionInput, ExecutionKind,
+    NonBlockingFindingRouteAction, ProposalKind, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase,
+    ReviewClassification, ReviewProfile, ReviewVerdictProposalPayload, WorkItem,
 };
 use boss_work_db::{
     CiRemediationInsertInput, FakePrStateChecker, PrOpenState, PrPollStateInput, PrSourceCaptureTrigger,
-    REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS, ReviewBatchCreateInput, ReviewBatchMemberCreateInput,
-    SubmitWorkerProposalInput, WorkDb,
+    REVIEW_GATE_OUTCOME_COMPLETED_CLEAN, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS, ReviewBatchCreateInput,
+    ReviewBatchMemberCreateInput, RouteNonBlockingFindingsInput, SubmitWorkerProposalInput, WorkDb,
 };
 use boss_work_db_test_support::{WorkDbFixtures, create_product, create_test_chore, open_db};
 use sha2::{Digest, Sha256};
@@ -441,6 +441,134 @@ fn multi_file_findings_select_anchored_hunks_exclude_unrelated_files_and_avoid_d
             "duplicated finding detail {detail}:\n{rendered}"
         );
     }
+}
+
+#[test]
+fn routed_non_blocking_revision_resolves_verdict_and_scopes_evidence_to_its_assignment() {
+    let (_dir, db) = open_db();
+    let workspace = tempfile::tempdir().unwrap();
+    let findings = vec![
+        ConsolidatedFinding::builder()
+            .id("C1")
+            .severity(ReviewFindingSeverity::High)
+            .category(ReviewFindingCategory::Correctness)
+            .confidence(ReviewFindingConfidence::High)
+            .file("src/cache.rs")
+            .location("L42")
+            .title("Assigned finding")
+            .detail("This finding belongs to the routed revision.")
+            .sources(vec!["claude-1".into()])
+            .build(),
+        ConsolidatedFinding::builder()
+            .id("C2")
+            .severity(ReviewFindingSeverity::Medium)
+            .category(ReviewFindingCategory::Correctness)
+            .confidence(ReviewFindingConfidence::High)
+            .file("src/cache.rs")
+            .location("L120")
+            .title("Other finding")
+            .detail("This finding belongs to a different destination.")
+            .sources(vec!["claude-2".into()])
+            .build(),
+        ConsolidatedFinding::builder()
+            .id("C3")
+            .severity(ReviewFindingSeverity::Low)
+            .category(ReviewFindingCategory::Tests)
+            .confidence(ReviewFindingConfidence::Medium)
+            .file("src/evict.rs")
+            .location("L10")
+            .title("Unassigned finding")
+            .detail("This finding is not part of the routed subset.")
+            .sources(vec!["codex-1".into()])
+            .build(),
+    ];
+    let verdict = build_verdict(REVIEWED_SHA, findings);
+    let (root_id, _ordinary_revision, _ordinary_exec) = seed_review_fix_fixture(&db, &verdict, Some(REVIEWED_SHA));
+
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE pr_review_verdicts
+         SET revision_warranted = 0, gate_outcome = ?1
+         WHERE id = 'rvv_fixture_1'",
+        rusqlite::params![REVIEW_GATE_OUTCOME_COMPLETED_CLEAN],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE worker_proposals SET state = 'applied'
+         WHERE id = (SELECT proposal_id FROM pr_review_verdicts WHERE id = 'rvv_fixture_1')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let routed = db
+        .route_non_blocking_review_findings(
+            RouteNonBlockingFindingsInput::builder()
+                .work_item_id(&root_id)
+                .verdict_id("rvv_fixture_1")
+                .head_sha(REVIEWED_SHA)
+                .finding_ids(vec!["C1".to_owned()])
+                .action(NonBlockingFindingRouteAction::FixInPr)
+                .actor("human")
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap()
+        .unwrap();
+    let routed_revision_id = routed.created_work_item_id.unwrap();
+    // Even if a routed revision's description contains the full verdict, the
+    // persisted route assignment is authoritative for its evidence scope.
+    let full_instructions =
+        render_revision_instructions(&verdict.to_review_result(), ReviewOrigin { pr_number: Some(42) });
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET description = ?2 WHERE id = ?1",
+            rusqlite::params![routed_revision_id, full_instructions],
+        )
+        .unwrap();
+    let routed_task = match db.get_work_item(&routed_revision_id).unwrap() {
+        WorkItem::Task(task) | WorkItem::Chore(task) => task,
+        other => panic!("expected routed task, got {other:?}"),
+    };
+
+    let record = db
+        .review_verdict_for_revision_task(&routed_task.id, &routed_task.created_via)
+        .unwrap()
+        .expect("routed revision must resolve its verdict through pr_review_finding_routes");
+    assert_eq!(record.verdict.id, "rvv_fixture_1");
+
+    let mut routed_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(routed_task.id.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .repo_remote_url("git@github.com:acme/widgets.git")
+                .pr_url(PR_URL)
+                .build(),
+        )
+        .unwrap();
+    db.set_execution_pr_head_before(&routed_exec.id, REVIEWED_SHA).unwrap();
+    routed_exec = db.get_execution(&routed_exec.id).unwrap();
+
+    let evidence = gather_review_fix_evidence(
+        GatherReviewFixInput::builder()
+            .work_db(&db)
+            .execution(&routed_exec)
+            .work_item(&WorkItem::Task(routed_task))
+            .workspace_path(workspace.path())
+            .build(),
+    )
+    .expect("routed revision evidence must be gathered");
+
+    assert_eq!(evidence.reviewed_sha, REVIEWED_SHA);
+    assert_eq!(evidence.findings.len(), 1);
+    assert_eq!(evidence.findings[0].label, "C1");
+    assert_eq!(evidence.findings[0].title, "Assigned finding");
+    let rendered = render_review_fix_evidence(&evidence);
+    assert!(rendered.contains("`C1`"), "{rendered}");
+    assert!(!rendered.contains("Other finding"), "{rendered}");
+    assert!(!rendered.contains("Unassigned finding"), "{rendered}");
 }
 
 #[test]

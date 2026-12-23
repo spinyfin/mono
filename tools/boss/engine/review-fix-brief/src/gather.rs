@@ -84,8 +84,26 @@ pub fn gather_review_fix_evidence(
         .ok_or(ReviewFixFallbackReason::MissingReviewVerdict)?;
 
     let (reviewed_sha, supervisor_verdict) = resolve_and_validate_verdict(&verdict_record)?;
+    let routed_assignment = input
+        .work_db
+        .routed_review_finding_assignment(&revision_task.id)
+        .map_err(|err| {
+            tracing::warn!(
+                execution_id = %input.execution.id,
+                revision_id = %revision_task.id,
+                ?err,
+                "review_fix_evidence_v1: failed to read routed finding assignment; falling back to existing prompt"
+            );
+            ReviewFixFallbackReason::UntrustedReviewEvidence
+        })?;
+    let supervisor_verdict = supervisor_verdict
+        .map(|verdict| scope_verdict_to_routed_findings(verdict, routed_assignment.as_ref().map(|(_, ids)| ids)));
 
-    let findings = extract_assigned_findings(&revision_task.description, supervisor_verdict.as_ref());
+    let findings = extract_assigned_findings(
+        &revision_task.description,
+        supervisor_verdict.as_ref(),
+        routed_assignment.as_ref().map(|(_, ids)| ids),
+    );
     if findings.is_empty() {
         return Err(ReviewFixFallbackReason::MissingReviewFindings);
     }
@@ -159,6 +177,39 @@ pub fn gather_review_fix_evidence(
         files,
         test_outcomes,
     })
+}
+
+/// Restrict structured supervisor findings to the ids assigned to this
+/// destination by non-blocking routing. Legacy all-id-less verdicts use the
+/// same deterministic `legacy-N` identities as the routing mutation.
+fn scope_verdict_to_routed_findings(
+    mut verdict: SupervisorVerdict,
+    routed_finding_ids: Option<&std::collections::BTreeSet<String>>,
+) -> SupervisorVerdict {
+    let Some(routed_finding_ids) = routed_finding_ids else {
+        return verdict;
+    };
+    let legacy_identity = verdict
+        .findings
+        .iter()
+        .all(|finding| finding.id.as_deref().is_none_or(|id| id.trim().is_empty()));
+    verdict.findings = verdict
+        .findings
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, finding)| {
+            let routed_id = match finding.id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+                Some(id) => Some(id.to_owned()),
+                None if legacy_identity => Some(format!("legacy-{}", idx + 1)),
+                None => None,
+            };
+            match routed_id {
+                Some(id) => routed_finding_ids.contains(&id).then_some(finding),
+                None => Some(finding),
+            }
+        })
+        .collect();
+    verdict
 }
 
 fn resolve_and_validate_verdict(
@@ -248,7 +299,11 @@ fn determine_head_freshness(
 /// rendered description, enriching with structured fields from `SupervisorVerdict`
 /// when available so no prose bodies are duplicated and scope-held or silenced
 /// findings omitted from the revision stay excluded.
-fn extract_assigned_findings(description: &str, verdict: Option<&SupervisorVerdict>) -> Vec<PinnedFindingRef> {
+fn extract_assigned_findings(
+    description: &str,
+    verdict: Option<&SupervisorVerdict>,
+    routed_finding_ids: Option<&std::collections::BTreeSet<String>>,
+) -> Vec<PinnedFindingRef> {
     let structured_by_id: HashMap<&str, &ConsolidatedFinding> = verdict
         .map(|v| v.findings.iter().filter_map(|f| Some((f.id.as_deref()?, f))).collect())
         .unwrap_or_default();
@@ -257,6 +312,14 @@ fn extract_assigned_findings(description: &str, verdict: Option<&SupervisorVerdi
         .into_iter()
         .filter(|sec| !sec.file.is_empty())
         .enumerate()
+        .filter(|(idx, sec)| {
+            let Some(routed_finding_ids) = routed_finding_ids else {
+                return true;
+            };
+            let legacy_id = format!("legacy-{}", idx + 1);
+            sec.id.as_deref().is_some_and(|id| routed_finding_ids.contains(id))
+                || (sec.id.is_none() && routed_finding_ids.contains(&legacy_id))
+        })
         .map(|(idx, sec)| {
             let structured = sec
                 .id

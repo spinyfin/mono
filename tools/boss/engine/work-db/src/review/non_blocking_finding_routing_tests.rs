@@ -9,6 +9,7 @@ use boss_protocol::{
     CreateProductInput, DependencyDirection, ListDependenciesInput, ProposalKind, ReviewBatchPhase,
     ReviewFindingDisposition, ReviewFindingOutcome, ReviewOutcomesProposalPayload,
 };
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
@@ -1778,6 +1779,311 @@ fn soft_deleted_destination_releases_findings_consistently_across_badge_read_and
     assert_ne!(new_rev2_id, fu_id);
     assert_eq!(reroute_cross.summary.routed_count, 2);
     assert_eq!(reroute_cross.summary.remaining_count, 0);
+}
+
+#[test]
+fn routed_destinations_resolve_review_verdict_and_work_provenance() {
+    let db = WorkDb::open(temp_db_path("nb-provenance")).unwrap();
+    let product_id = make_revision_product(&db, "nb-provenance");
+    let (root, verdict_id) = seed_non_blocking_verdict(
+        &db,
+        &product_id,
+        130,
+        "head_130",
+        vec![
+            sample_finding(Some("f1"), ReviewFindingSeverity::Low, "Routed to revision"),
+            sample_finding(Some("f2"), ReviewFindingSeverity::Medium, "Routed to follow-up"),
+        ],
+        REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+        false,
+    );
+    let open = FakePrStateChecker::always(PrOpenState::Open);
+
+    let revision_id = db
+        .route_non_blocking_review_findings(
+            route_input(
+                &root.id,
+                &verdict_id,
+                Some("head_130"),
+                Some(vec!["f1"]),
+                NonBlockingFindingRouteAction::FixInPr,
+            ),
+            &open,
+        )
+        .unwrap()
+        .unwrap()
+        .created_work_item_id
+        .unwrap();
+    let followup_id = db
+        .route_non_blocking_review_findings(
+            route_input(
+                &root.id,
+                &verdict_id,
+                Some("head_130"),
+                Some(vec!["f2"]),
+                NonBlockingFindingRouteAction::FollowUpAfterMerge,
+            ),
+            &open,
+        )
+        .unwrap()
+        .unwrap()
+        .created_work_item_id
+        .unwrap();
+
+    for (destination_id, expected_finding) in [(&revision_id, "f1"), (&followup_id, "f2")] {
+        let destination = query_task(&db.connect().unwrap(), destination_id).unwrap().unwrap();
+        let record = db
+            .review_verdict_for_revision_task(&destination.id, &destination.created_via)
+            .unwrap()
+            .expect("routed destination must resolve its verdict through pr_review_finding_routes");
+        assert_eq!(record.verdict.id, verdict_id);
+        assert_eq!(record.verdict.findings_count, 2);
+        assert!(record.proposal_payload_json.is_some());
+
+        let assignment = db
+            .routed_review_finding_assignment(destination_id)
+            .unwrap()
+            .expect("routed assignment");
+        assert_eq!(assignment.0, verdict_id);
+        assert_eq!(assignment.1, BTreeSet::from([expected_finding.to_owned()]));
+
+        let task = match db.get_work_item(destination_id).unwrap() {
+            boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task) => task,
+            other => panic!("expected task destination, got {other:?}"),
+        };
+        let provenance = task.provenance.as_ref().expect("routed destination provenance");
+        assert_eq!(
+            provenance.creator_kind,
+            boss_protocol::WorkProvenanceCreatorKind::PrReview
+        );
+        assert!(provenance.sources.iter().any(|source| matches!(
+            source,
+            boss_protocol::WorkProvenanceSource::ReviewBatch {
+                phase: Some(phase),
+                finding_count: Some(2),
+                ..
+            } if phase == "pre_merge"
+        )));
+    }
+}
+
+#[test]
+fn superseded_verdict_at_current_head_is_rejected_even_after_routing() {
+    let db = WorkDb::open(temp_db_path("nb-superseded")).unwrap();
+    let product_id = make_revision_product(&db, "nb-superseded");
+    let (root, old_verdict_id) = seed_non_blocking_verdict(
+        &db,
+        &product_id,
+        131,
+        "head_131",
+        vec![
+            sample_finding(Some("f1"), ReviewFindingSeverity::Low, "Already routed"),
+            sample_finding(Some("f2"), ReviewFindingSeverity::Low, "Never routed"),
+        ],
+        REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+        false,
+    );
+    let open = FakePrStateChecker::always(PrOpenState::Open);
+
+    let first = db
+        .route_non_blocking_review_findings(
+            route_input(
+                &root.id,
+                &old_verdict_id,
+                Some("head_131"),
+                Some(vec!["f1"]),
+                NonBlockingFindingRouteAction::FixInPr,
+            ),
+            &open,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.routed_finding_ids, vec!["f1"]);
+
+    let newer_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&root.id)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    let conn = db.connect().unwrap();
+    WorkDb::insert_review_verdict_in_tx(
+        &conn,
+        &newer_exec.id,
+        &root.id,
+        &ReviewVerdictInput {
+            head_sha: Some("head_131".to_owned()),
+            findings_count: 2,
+            revision_warranted: false,
+            gate_outcome: REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+        },
+    )
+    .unwrap();
+    let newer_verdict_id: String = conn
+        .query_row(
+            "SELECT id FROM pr_review_verdicts WHERE execution_id = ?1",
+            params![newer_exec.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    conn.execute(
+        "UPDATE pr_review_verdicts SET created_at = '9999999999' WHERE id = ?1",
+        params![newer_verdict_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    // An older verdict stays rejected for a retry of an already-routed finding
+    // and for a finding that was never routed.
+    for finding in ["f1", "f2"] {
+        let rejection = db
+            .route_non_blocking_review_findings(
+                route_input(
+                    &root.id,
+                    &old_verdict_id,
+                    Some("head_131"),
+                    Some(vec![finding]),
+                    NonBlockingFindingRouteAction::FixInPr,
+                ),
+                &open,
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            rejection.reason,
+            NonBlockingReviewRoutingRejectionReason::SupersededVerdict
+        );
+        assert!(rejection.message.contains(&newer_verdict_id));
+    }
+
+    let route_count: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM pr_review_finding_routes WHERE verdict_id = ?1",
+            params![old_verdict_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        route_count, 1,
+        "no new destination may be created from a superseded verdict"
+    );
+}
+
+#[test]
+fn archived_destination_releases_findings_consistently_across_badge_read_and_reroute() {
+    let db = WorkDb::open(temp_db_path("nb-archived-destination")).unwrap();
+    let product_id = make_revision_product(&db, "nb-archived-destination");
+    let (root, verdict_id) = seed_non_blocking_verdict(
+        &db,
+        &product_id,
+        132,
+        "head_132",
+        vec![
+            sample_finding(Some("f1"), ReviewFindingSeverity::Low, "First"),
+            sample_finding(Some("f2"), ReviewFindingSeverity::Low, "Second"),
+        ],
+        REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+        false,
+    );
+    let open = FakePrStateChecker::always(PrOpenState::Open);
+
+    let rev_id = db
+        .route_non_blocking_review_findings(
+            route_input(
+                &root.id,
+                &verdict_id,
+                Some("head_132"),
+                Some(vec!["f1"]),
+                NonBlockingFindingRouteAction::FixInPr,
+            ),
+            &open,
+        )
+        .unwrap()
+        .unwrap()
+        .created_work_item_id
+        .unwrap();
+    let fu_id = db
+        .route_non_blocking_review_findings(
+            route_input(
+                &root.id,
+                &verdict_id,
+                Some("head_132"),
+                Some(vec!["f2"]),
+                NonBlockingFindingRouteAction::FollowUpAfterMerge,
+            ),
+            &open,
+        )
+        .unwrap()
+        .unwrap()
+        .created_work_item_id
+        .unwrap();
+
+    let now = now_string();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'archived', archived_at = ?1 WHERE id IN (?2, ?3)",
+            params![now, rev_id, fu_id],
+        )
+        .unwrap();
+
+    let view = db
+        .get_non_blocking_review_findings(&root.id, Some(&verdict_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.routed_count, 0);
+    assert_eq!(view.remaining_count, 2);
+    assert!(view.destinations.is_empty());
+    assert!(view.findings.iter().all(|finding| finding.route.is_none()));
+
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let card = tree
+        .tasks
+        .into_iter()
+        .chain(tree.chores)
+        .find(|task| task.id == root.id)
+        .unwrap();
+    let badge_summary = card
+        .ai_review_badge
+        .as_ref()
+        .unwrap()
+        .non_blocking_routing
+        .as_ref()
+        .unwrap();
+    assert_eq!(badge_summary.routed_count, 0);
+    assert_eq!(badge_summary.remaining_count, 2);
+
+    let rerouted = db
+        .route_non_blocking_review_findings(
+            route_input(
+                &root.id,
+                &verdict_id,
+                Some("head_132"),
+                Some(vec!["f1"]),
+                NonBlockingFindingRouteAction::FixInPr,
+            ),
+            &open,
+        )
+        .unwrap()
+        .unwrap();
+    let new_rev_id = rerouted.created_work_item_id.expect("fresh revision created");
+    assert_ne!(new_rev_id, rev_id);
+    assert_eq!(rerouted.routed_finding_ids, vec!["f1"]);
+    let new_rev = query_task(&db.connect().unwrap(), &new_rev_id).unwrap().unwrap();
+    assert_ne!(
+        new_rev.created_via,
+        format!(
+            "{CREATED_VIA_PR_REVIEW_PREFIX}non_blocking:{verdict_id}:fix_in_pr:{:016x}",
+            deterministic_subset_hash(&["f1".to_owned()])
+        )
+    );
+    assert_eq!(rerouted.summary.routed_count, 1);
+    assert_eq!(rerouted.summary.remaining_count, 1);
 }
 
 #[test]
