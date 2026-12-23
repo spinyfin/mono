@@ -47,6 +47,13 @@ echo "--- [bazel-test] testing"
 # Use a fresh directory so an agent checkout cannot report a previous job's BEP.
 report_dir=$(mktemp -d "${TMPDIR:-/tmp}/bazel-flaky.XXXXXX")
 test_status=0
+# Before any test runs, mark the commit for the flaky-test gate below: a result
+# the gate then fails to record keeps later builds of the commit red.
+if ! python3 "$(dirname "${BASH_SOURCE[0]}")/flaky_test_gate.py" arm; then
+  echo "^^^ +++"
+  echo "[bazel-test] FAILED: flaky-test gate could not mark the commit (see above)"
+  exit 1
+fi
 # Preserve retry evidence even with minimal remote output downloads.
 bazel_verify_only test --flaky_test_attempts=2 --remote_download_regex='.*testlogs/.*\.(log|xml)$' --build_event_json_file="${report_dir}/events.json" --nobuild_event_json_file_path_conversion --test_output=errors --keep_going -- //... -//tools/boss/app-macos/... -//tools/boss/app-ios/... -//tools/boss/installer/... -//lib/swift/... -//tools/capture-service/macos/... || test_status=$?
 

@@ -48,6 +48,8 @@ class World:
         self.base = self.head if base is None else dict(base)
         self.changed = list(changed)
         self.statuses, self.annotations, self.broken = [], [], set()
+        # How many further record writes store nothing.
+        self.failing_writes = 0
         self.report_dir = Path(temp) / 'report'
         self.report_dir.mkdir()
 
@@ -84,15 +86,33 @@ class World:
                 return done(code=1)
             if '--paginate' in argv:
                 return done(''.join(json.dumps(s) + '\n' for s in reversed(self.statuses)))
-            self.statuses.append(dict(value.split('=', 1) for flag, value in zip(argv, argv[1:])
-                                      if flag == '-f'))
+            status = dict(value.split('=', 1) for flag, value in zip(argv, argv[1:]) if flag == '-f')
+            if self.failing_writes and status['context'] != gate.MARKER_CONTEXT:
+                self.failing_writes -= 1
+                return done(code=1)
+            self.statuses.append(status)
             return done()
         assert program == 'buildkite-agent', argv
         self.annotations.append(argv[-1])
         return done()
 
+    @property
+    def records(self):
+        return [s for s in self.statuses if s['context'] != gate.MARKER_CONTEXT]
+
+    def arm(self, env=PR_BUILD):
+        return gate.arm(str(self.root), env, run=self.run, sleep=lambda seconds: None,
+                        log=lambda message: None)
+
     def build(self, env=PR_BUILD, **summaries):
-        """Run the gate after a test run with these `target=status` summaries."""
+        """Arm, then run the gate after tests with these `target=status` summaries."""
+        # Each build is its own job, as on Buildkite.
+        self.jobs = getattr(self, 'jobs', 0) + 1
+        if self.jobs > 1:
+            env = dict(env, BUILDKITE_JOB_ID='job%d' % self.jobs)
+        armed = self.arm(env)
+        if armed:
+            return armed
         events = [dict(id=dict(testSummary=dict(label='//pkg:' + name)),
                        testSummary=dict(overallStatus=status))
                   for name, status in summaries.items()]
@@ -128,10 +148,10 @@ class GateTest(unittest.TestCase):
         for text in ('//pkg:t', 'case_one', 'passed only on retry', 'another run will not clear',
                      'artifact://flaky-logs/t/0-test.log', 'it adds this target'):
             self.assertIn(text, world.annotations[-1])
-        self.assertEqual([(s['state'], s['context']) for s in world.statuses],
+        self.assertEqual([(s['state'], s['context']) for s in world.records],
                          [('failure', 'flaky-changed-test: //pkg:t')])
-        self.assertEqual(world.statuses[0]['description'], 'Passed only on retry: case_one')
-        self.assertEqual(world.statuses[0]['target_url'], 'https://ci.example/builds/1#job')
+        self.assertEqual(world.records[0]['description'], 'Passed only on retry: case_one')
+        self.assertEqual(world.records[0]['target_url'], 'https://ci.example/builds/1#job')
 
     def test_a_target_added_to_an_existing_package_is_new(self):
         world = self.world(shell_test(), base=[rule('//pkg:other')])
@@ -170,7 +190,7 @@ class GateTest(unittest.TestCase):
             rule('//pkg:lib', 'sh_library', srcs=['//pkg:lib.sh']), source('//pkg:lib.sh')]
         world = self.world(head, changed=['pkg/tool.rs', 'pkg/lib.sh'])
         self.assertEqual(world.build(t='FLAKY'), 0)
-        self.assertEqual((world.statuses, world.annotations), ([], []))
+        self.assertEqual((world.records, world.annotations), ([], []))
 
     def test_cached_replay_of_the_same_commit_stays_red(self):
         world = self.world(shell_test(), changed=['pkg/t.sh'])
@@ -179,7 +199,7 @@ class GateTest(unittest.TestCase):
         self.assertEqual(world.build(t='PASSED'), 1)
         self.assertIn('Passed only on retry: case_one', world.annotations[-1])
         self.assertIn('https://ci.example/builds/1#job', world.annotations[-1])
-        self.assertEqual(len(world.statuses), 1)
+        self.assertEqual(len(world.records), 1)
         # A replay that does still say FLAKY is one failure, not two.
         self.assertEqual(world.build(t='FLAKY'), 1)
         self.assertEqual(world.annotations[-1].count('<code>//pkg:t</code>'), 1)
@@ -191,18 +211,22 @@ class GateTest(unittest.TestCase):
             self.assertEqual(world.build(t='FLAKY'), 1)
             self.assertIn('cannot tell whether this pull request adds or changes //pkg:t',
                           world.annotations[-1])
-            self.assertEqual(world.statuses[-1]['state'], 'error')
+            self.assertEqual(world.records[-1]['state'], 'error')
             # Still unreadable: still red, though the test now reports PASSED.
             self.assertEqual(world.build(t='PASSED'), 1)
             world.broken.clear()
             self.assertEqual(world.build(t='PASSED'), expected)
-            self.assertEqual(world.statuses[-1]['state'], state)
+            self.assertEqual(world.records[-1]['state'], state)
             self.assertEqual(world.build(t='PASSED'), expected)
 
     def test_missing_records_or_events_fail_closed(self):
         world = self.world(shell_test())
         world.broken.add('gh')
         self.assertEqual(world.build(t='PASSED'), 1)
+        self.assertIn('so no test was run', world.annotations[-1])
+        bep = world.report_dir / 'events.json'
+        self.assertEqual(gate.gate(bep, world.report_dir, str(world.root), PR_BUILD, run=world.run,
+                                   sleep=lambda seconds: None, log=lambda message: None), 1)
         self.assertIn('cannot read what earlier builds', world.annotations[-1])
         world.broken.clear()
         bep = world.report_dir / 'events.json'
@@ -211,7 +235,56 @@ class GateTest(unittest.TestCase):
             if content is not None:
                 bep.write_text(content)
             self.assertEqual(gate.gate(bep, world.report_dir, str(world.root), PR_BUILD,
-                                       run=world.run, log=lambda message: None), 1, content)
+                                       run=world.run, sleep=lambda seconds: None,
+                                       log=lambda message: None), 1, content)
+
+    def test_a_lost_record_keeps_later_builds_of_the_commit_red(self):
+        world = self.world(shell_test(), changed=['pkg/t.sh'])
+        world.failing_writes = 3  # every attempt at the first build's record
+        self.assertEqual(world.build(t='FLAKY'), 1)
+        self.assertEqual(world.records, [])
+        for _ in range(2):
+            self.assertEqual(world.build(t='PASSED'), 1)
+            self.assertIn('has not recorded its result: https://ci.example/builds/1#job',
+                          world.annotations[-1])
+
+    def test_a_record_write_is_retried(self):
+        world = self.world(shell_test(), changed=['pkg/t.sh'])
+        world.failing_writes = 2
+        self.assertEqual(world.build(t='FLAKY'), 1)
+        self.assertEqual([s['state'] for s in world.records], ['failure'])
+
+    def test_a_job_that_never_reached_the_gate_keeps_the_commit_red(self):
+        world = self.world(shell_test())
+        self.assertEqual(world.arm(dict(PR_BUILD, BUILDKITE_JOB_ID='killed')), 0)
+        self.assertEqual(world.build(t='PASSED'), 1)
+        self.assertIn('#killed', world.annotations[-1])
+
+    def test_a_generated_file_in_data_does_not_block_classification(self):
+        out = ('//pkg:out', dict(type='GENERATED_FILE', generatedFile=dict(name='//pkg:out')))
+        head = shell_test(data=['//pkg:out']) + [out]
+        world = self.world(head, changed=['other/file'])
+        self.assertEqual(world.build(t='FLAKY'), 0)
+        self.assertEqual(world.records, [])
+
+    def test_files_removed_from_the_test_count_as_changes(self):
+        def grouped(*names):
+            labels = ['//pkg:' + name for name in names]
+            return shell_test(data=['//pkg:files']) + [
+                rule('//pkg:files', 'filegroup', srcs=labels), *map(source, labels)]
+
+        def unit(*names):
+            labels = ['//pkg:' + name for name in names]
+            return [rule('//pkg:t', 'rust_test', crate='//pkg:lib'),
+                    rule('//pkg:lib', 'rust_library', srcs=labels), *map(source, labels)]
+
+        for build in (grouped, unit):
+            # Deleted from a glob, then only dropped from the list by a BUILD edit.
+            for changed, expected in (('pkg/gone', 'it changes pkg/gone'),
+                                      ('pkg/BUILD.bazel', 'files are this test&#x27;s: pkg/gone')):
+                world = self.world(build('kept'), base=build('kept', 'gone'), changed=[changed])
+                self.assertEqual(world.build(t='FLAKY'), 1, changed)
+                self.assertIn(expected, world.annotations[-1])
 
     def test_first_push_is_gated_before_the_pull_request_exists(self):
         world = self.world(shell_test(), changed=['pkg/t.sh'])
@@ -461,6 +534,8 @@ sys.exit(int(os.environ['REPORT_STATUS']))
             query_bazel.write_text('#!/bin/bash\nexit 0\n')
             query_bazel.chmod(0o755)
             (folder / 'flaky_test_gate.py').write_text('''import os, pathlib, sys
+if sys.argv[1:] == ['arm']:
+    sys.exit(int(os.environ['ARM_STATUS']))
 pathlib.Path(os.environ['GATE_MARKER']).touch()
 sys.exit(int(os.environ['GATE_STATUS']))
 ''')
@@ -474,11 +549,17 @@ sys.exit(int(os.environ['GATE_STATUS']))
                            REPORT_STATUS=str(report_status), REPORT_MARKER=str(marker),
                            UPLOAD_STATUS=str(upload_status),
                            GATE_STATUS=str(gate_status), GATE_MARKER=str(gate_marker),
-                           CI_REAL_BAZEL=str(query_bazel))
+                           ARM_STATUS='0', CI_REAL_BAZEL=str(query_bazel))
                 result = subprocess.run(['bash', str(script)], env=env, capture_output=True)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 self.assertTrue(marker.exists())
                 self.assertTrue(gate_marker.exists())
+            # A commit that cannot be marked stops the step before any test.
+            marker.unlink()
+            result = subprocess.run(['bash', str(script)], env=dict(env, ARM_STATUS='1'),
+                                    capture_output=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse(marker.exists())
 
 
 if __name__ == '__main__':

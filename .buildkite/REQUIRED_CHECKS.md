@@ -100,7 +100,9 @@ is added or changed when:
   `filegroup` or `alias`. A test that runs another target's code
   (`rust_test(crate = ...)`, `twin_test(binary = ...)`) counts that target's
   `srcs` and `data` too, so editing any source of a crate changes the crate's
-  unit tests; or
+  unit tests. Files are matched as listed at the merge base as well as now, and
+  a test whose set of files differs is changed, so deleting a fixture or
+  dropping it from a `filegroup` counts; or
 - its own rule differs, as `bazel query` reports it after macros run: the rule
   class, or any attribute the rule was given (`args`, `deps`, `tags`, `size`
   and so on; not `visibility`).
@@ -120,11 +122,21 @@ a new commit is judged afresh. The record belongs to the commit, so a new commit
 that leaves the test's inputs untouched can still be served the cached passing
 retry: push a fix, not an empty commit.
 
+**Lost records.** Before the tests, the step writes a pending
+`flaky-gate-run` commit status for the job, and fails without testing if it
+cannot. The gate turns it to `success` only once it has stored everything the
+test run showed. A later build that finds another job's status still pending
+fails, because that job may have seen a failure that nothing records. This
+covers a failed status write, and also a job cancelled or lost with its agent
+after it marked the commit: push a new commit. If the other job is still
+running, rebuild once it finishes.
+
 **When it cannot tell.** If the merge base, the changed files or Bazel's answer
 cannot be had, the step fails with the reason rather than passing. The affected
 targets are recorded as `error`, and a later build of the commit decides them
 again, so a transient fault is cleared by rebuilding once it is gone. A failure
-to read or write the records also fails the step. The gate needs an
+to read or write the records also fails the step; reads and writes are retried
+first. The gate needs an
 authenticated `gh` with permission to write commit statuses on the agent.
 
 ## Rollout: rename complete (`bazel-build` + `bazel-test` → `bazel-build-test`)
