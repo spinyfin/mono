@@ -415,7 +415,7 @@ fn assert_epoch_seconds(value: &str) {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     assert!(
         (now - secs).abs() < 300,
-        "changed_at {secs} should be near current epoch {now}"
+        "changed_at ({secs}s) should be within 300s of now ({now}s)"
     );
 }
 

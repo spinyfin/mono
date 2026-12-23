@@ -1,6 +1,11 @@
 # Tools
 
 exports_files(
+    ["boss/CHECKS.yaml"],
+    visibility = ["//tools/checkleft:__pkg__"],
+)
+
+exports_files(
     ["boss/release.toml"],
     visibility = [
         "//.buildkite/steps/tests:__pkg__",

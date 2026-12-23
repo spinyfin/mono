@@ -23,6 +23,20 @@ final class TokenUsageQuotaTests: XCTestCase {
         XCTAssertNil(UsageQuotaMapper(buckets: []).matching(driver: "claude", limitId: nil))
     }
 
+    func testBucketIdentityDistinguishesSeriesAndStartEpoch() {
+        let base = bucket(driver: "claude", limit: "session", start: 3_600)
+        var duplicateWithDifferentMetrics = base
+        duplicateWithDifferentMetrics.usedPercentChange = 9.0
+        duplicateWithDifferentMetrics.inputTokens = 999
+        XCTAssertEqual(base.id, duplicateWithDifferentMetrics.id)
+        XCTAssertNotEqual(base.id, bucket(driver: "claude", limit: "session", start: 7_200).id)
+        XCTAssertNotEqual(base.id, bucket(driver: "claude", limit: nil, start: 3_600).id)
+        XCTAssertNotEqual(base.id, bucket(driver: "codex", limit: "session", start: 3_600).id)
+        var differentWindow = base
+        differentWindow.window = .init(kind: "other", minutes: 300)
+        XCTAssertNotEqual(base.id, differentWindow.id)
+    }
+
     func testUnalignedRangeIncludesWholeBoundaryBucketsAndTheirMarkers() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .gmt

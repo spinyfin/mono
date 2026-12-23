@@ -33,8 +33,13 @@ struct UsageQuotaBucket: Codable, Equatable, Hashable, Sendable, Identifiable {
         var window: Window
     }
 
+    struct ID: Hashable, Sendable {
+        var series: Series
+        var startEpochS: Int64
+    }
+
     var series: Series { Series(driver: driver, limitId: limitId, window: window) }
-    var id: String { "\(series)-\(startEpochS)" }
+    var id: ID { ID(series: series, startEpochS: startEpochS) }
     var label: String { "\(driver) · \(limitLabel ?? window.label)" }
 
     func tokens(_ tokenClass: UsageTokenClass) -> Int64? {

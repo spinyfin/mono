@@ -514,6 +514,30 @@ rust_test(
     ),
 )
 
+rust_test(
+    name = "boss_friendly_local_dates_e2e_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = ["tests/boss_friendly_local_dates_e2e.rs"],
+    data = [
+        ":precompiled_cwasm",
+        "//tools:boss/CHECKS.yaml",
+    ],
+    edition = "2024",
+    env = {
+        "CHECKLEFT_BOSS_CHECKS_YAML": "$(rlocationpath //tools:boss/CHECKS.yaml)",
+        "CHECKLEFT_PRECOMPILED_CWASM_DIR": "$(rlocationpath :precompiled_cwasm)",
+    },
+    deps = [
+        ":checkleft_lib_test_support",
+        "@rules_rust//rust/runfiles",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
 # Evaluate the executor's regression query hermetically against real Bazel rules.
 genquery(
     name = "aspect_owner_results",
