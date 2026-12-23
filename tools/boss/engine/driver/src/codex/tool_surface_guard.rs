@@ -180,11 +180,30 @@ SHELL_FLAG_CLUSTER = re.compile(r"^-[A-Za-z]+$")
 # unlike ordinary options (-E, -s) that still leave a stdin-driven session.
 # Only a sole action is classified here; mixed argument lists still pass
 # through the interactive/program classification below.
+_LONG_EXIT_ACTIONS = frozenset({"--version", "--help"})
 EXIT_ACTIONS = {
+    **{shell: _LONG_EXIT_ACTIONS for shell in SHELLS},
     "node": {"--version", "-v", "--help", "-h"},
     "python": {"--version", "-V", "--help", "-h"},
     "python2": {"--version", "-V", "--help", "-h"},
     "python3": {"--version", "-V", "--help", "-h"},
+    "ipython": {"--version", "-V", "--help", "-h"},
+    "deno": {"--version", "-V", "--help", "-h"},
+    "bun": {"--version", "-v", "--help", "-h"},
+    "ruby": {"--version", "-v", "--help", "-h"},
+    "irb": {"--version", "--help", "-h"},
+    "perl": {"--version", "-v", "-V", "--help", "-h"},
+    "php": {"--version", "-v", "--help", "-h"},
+    "lua": {"--version", "-v", "--help", "-h"},
+    "julia": {"--version", "-v", "--help", "-h"},
+    "R": {"--version", "--help", "-h"},
+    "ghci": {"--version", "-V", "--help", "-h"},
+    "bc": {"--version", "-v", "--help", "-h"},
+    "gdb": {"--version", "--help", "-h"},
+    "lldb": {"--version", "-v", "--help", "-h"},
+    "sqlite3": {"--version", "-version", "--help", "-help"},
+    "psql": {"--version", "-V", "--help"},
+    "mysql": {"--version", "-V", "--help"},
 }
 
 
@@ -420,6 +439,29 @@ mod tests {
             "node --help",
             "python3 -V",
             "python3 --help",
+            "bash --version",
+            "bash --help",
+            "sh --version",
+            "zsh --version",
+            "ruby --version",
+            "ruby -v",
+            "deno --version",
+            "bun --version",
+            "perl --version",
+            "php --version",
+            "lua -v",
+            "julia --version",
+            "R --version",
+            "ghci --version",
+            "bc --version",
+            "gdb --version",
+            "lldb --version",
+            "sqlite3 --version",
+            "sqlite3 -version",
+            "sqlite3 --help",
+            "sqlite3 -help",
+            "psql --version",
+            "mysql --version",
             "node --version; pnpm --version",
             "env node --version",
         ] {
@@ -435,6 +477,13 @@ mod tests {
             "node -- --version",
             "python3 -E",
             "python3 -i -V",
+            "bash -v",
+            "bash -h",
+            "sh -v",
+            "zsh -h",
+            "ruby -e",
+            "sqlite3 --version db.sqlite",
+            "psql --version db",
         ] {
             let (decision, reason) = bash(command);
             assert_eq!(decision, "block", "{command}: {reason}");

@@ -283,12 +283,7 @@ fn parse_transcript_claude(jsonl_content: &str) -> Vec<TranscriptEvent> {
 /// entries without materialising a whole-transcript `Vec<Value>` first (see
 /// `boss_engine::driver_transcript::parse_transcript_with_driver`).
 pub fn parse_transcript_values(values: impl IntoIterator<Item = Value>) -> Vec<TranscriptEvent> {
-    let mut events = Vec::new();
-    let mut seq: u64 = 0;
-    for value in correlated_calls::pair(values) {
-        events.extend(parse_one_value(&value, &mut seq));
-    }
-    events
+    correlated_calls::parse_paired(values, parse_one_value)
 }
 
 // ── Codex rollout parsing ─────────────────────────────────────────────────────

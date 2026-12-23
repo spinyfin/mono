@@ -86,13 +86,32 @@ fn reported_commands_through_real_guards_singly_and_in_parallel() {
                 &payload,
                 &workspace,
             );
-            eprintln!(
-                "Claude/shared {}: {} {} {}",
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                result.status.success(),
+                "shared guard {} rejected {command:?}: status={} stdout={stdout} stderr={stderr}",
                 guard.name,
-                result.status,
-                String::from_utf8_lossy(&result.stdout),
-                String::from_utf8_lossy(&result.stderr)
+                result.status
             );
+            if !stdout.trim().is_empty() {
+                let parsed: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|err| {
+                    panic!(
+                        "shared guard {} emitted invalid JSON for {command:?}: {err}\nstdout={stdout}",
+                        guard.name
+                    )
+                });
+                let decision = parsed.get("decision").and_then(Value::as_str);
+                let permission = parsed
+                    .get("hookSpecificOutput")
+                    .and_then(|v| v.get("permissionDecision"))
+                    .and_then(Value::as_str);
+                assert!(
+                    !matches!(decision, Some("block" | "deny")) && permission != Some("deny"),
+                    "shared guard {} denied {command:?}: {stdout}",
+                    guard.name
+                );
+            }
         }
         let codex = invoke(
             &[
@@ -103,10 +122,19 @@ fn reported_commands_through_real_guards_singly_and_in_parallel() {
             &payload,
             &workspace,
         );
-        eprintln!(
-            "Codex tool-surface: {} {}",
-            codex.status,
-            String::from_utf8_lossy(&codex.stdout)
+        let codex_stdout = String::from_utf8_lossy(&codex.stdout);
+        let codex_stderr = String::from_utf8_lossy(&codex.stderr);
+        assert!(
+            codex.status.success(),
+            "codex tool-surface guard failed on {command:?}: status={} stdout={codex_stdout} stderr={codex_stderr}",
+            codex.status
+        );
+        let codex_parsed: Value = serde_json::from_str(codex_stdout.trim()).unwrap_or_else(|err| {
+            panic!("codex tool-surface guard emitted invalid JSON for {command:?}: {err}\nstdout={codex_stdout}")
+        });
+        assert_eq!(
+            codex_parsed["decision"], "approve",
+            "codex tool-surface guard denied {command:?}: {codex_stdout}"
         );
         if command.contains("$(") {
             assert!(!output.status.success());
