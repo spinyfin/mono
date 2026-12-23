@@ -13,7 +13,7 @@ use std::fmt;
 /// These are deliberately enumerated rather than free-form strings: the set is
 /// small, closed, and each member has a distinct latency/cost profile that an
 /// operator may want to tune independently (a one-sentence kanban subtitle and
-/// a full project plan should never be forced onto the same model).
+/// a review guide should never be forced onto the same model).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UtilityTask {
     /// One-sentence "what is this worker doing" for the kanban card
@@ -30,9 +30,6 @@ pub enum UtilityTask {
     CommentIntent,
     /// Compare approved and repaired PR patches before continuing a merge.
     MergeIntentReview,
-    /// Project decomposition into a task graph (`planner.rs`). Rare, slow, and
-    /// the one member that legitimately wants a large model.
-    Planner,
     /// One-call review guide written from the captured source packet
     /// (`review_guide_single_call` experiment). A treated family's guide is a
     /// single completion, not an agent session, so it cannot explore the
@@ -48,13 +45,12 @@ pub enum UtilityTask {
 
 /// Every task, in declaration order. Used by providers that resolve their
 /// whole table up front and by the crate's own coverage tests.
-pub const ALL_TASKS: [UtilityTask; 9] = [
+pub const ALL_TASKS: [UtilityTask; 8] = [
     UtilityTask::LiveStatus,
     UtilityTask::PaneSummary,
     UtilityTask::AttentionsBackstop,
     UtilityTask::CommentIntent,
     UtilityTask::MergeIntentReview,
-    UtilityTask::Planner,
     UtilityTask::ReviewGuide,
     UtilityTask::FindingDecision,
     UtilityTask::CoordinatorThread,
@@ -71,7 +67,6 @@ impl UtilityTask {
             Self::AttentionsBackstop => "attentions_backstop",
             Self::CommentIntent => "comment_intent",
             Self::MergeIntentReview => "merge_intent_review",
-            Self::Planner => "planner",
             Self::ReviewGuide => "review_guide",
             Self::FindingDecision => "finding_decision",
             Self::CoordinatorThread => "coordinator_thread",
@@ -88,7 +83,6 @@ impl UtilityTask {
             Self::CommentIntent => Some("BOSS_INTENT_CLASSIFIER_API_KEY"),
             Self::LiveStatus
             | Self::PaneSummary
-            | Self::Planner
             | Self::MergeIntentReview
             | Self::ReviewGuide
             | Self::FindingDecision
@@ -99,7 +93,7 @@ impl UtilityTask {
     /// Env var that overrides this task's model, e.g.
     /// `BOSS_UTILITY_MODEL_LIVE_STATUS`. Per-task rather than global on
     /// purpose: the whole point of the seam is that the cheap interactive
-    /// calls and the expensive planning call move independently.
+    /// calls and review-guide writing move independently.
     pub const fn model_env(self) -> &'static str {
         match self {
             Self::LiveStatus => "BOSS_UTILITY_MODEL_LIVE_STATUS",
@@ -107,7 +101,6 @@ impl UtilityTask {
             Self::AttentionsBackstop => "BOSS_UTILITY_MODEL_ATTENTIONS_BACKSTOP",
             Self::CommentIntent => "BOSS_UTILITY_MODEL_COMMENT_INTENT",
             Self::MergeIntentReview => "BOSS_UTILITY_MODEL_MERGE_INTENT_REVIEW",
-            Self::Planner => "BOSS_UTILITY_MODEL_PLANNER",
             Self::ReviewGuide => "BOSS_UTILITY_MODEL_REVIEW_GUIDE",
             Self::FindingDecision => "BOSS_UTILITY_MODEL_FINDING_DECISION",
             Self::CoordinatorThread => "BOSS_UTILITY_MODEL_COORDINATOR_THREAD",
@@ -127,7 +120,6 @@ impl UtilityTask {
             Self::AttentionsBackstop => "claude-haiku-4-5-20251001",
             Self::CommentIntent => "claude-haiku-4-5-20251001",
             Self::MergeIntentReview => "claude-sonnet-4-6",
-            Self::Planner => "claude-opus-4-8",
             // Balanced tier: a guide is read by a person, so prose quality
             // matters, but the call is one bounded completion, not a session.
             Self::ReviewGuide => "claude-sonnet-4-6",
@@ -179,7 +171,6 @@ mod tests {
         );
         assert_eq!(UtilityTask::CommentIntent.default_model(), "claude-haiku-4-5-20251001");
         assert_eq!(UtilityTask::MergeIntentReview.default_model(), "claude-sonnet-4-6");
-        assert_eq!(UtilityTask::Planner.default_model(), "claude-opus-4-8");
         assert_eq!(UtilityTask::ReviewGuide.default_model(), "claude-sonnet-4-6");
         assert_eq!(
             UtilityTask::CoordinatorThread.default_model(),
@@ -198,7 +189,6 @@ mod tests {
         );
         assert_eq!(UtilityTask::LiveStatus.key_env(), None);
         assert_eq!(UtilityTask::PaneSummary.key_env(), None);
-        assert_eq!(UtilityTask::Planner.key_env(), None);
         assert_eq!(UtilityTask::MergeIntentReview.key_env(), None);
         assert_eq!(UtilityTask::ReviewGuide.key_env(), None);
         assert_eq!(UtilityTask::CoordinatorThread.key_env(), None);

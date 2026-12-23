@@ -1,69 +1,17 @@
-//! The **Populator** — the auto-populate orchestration triggered when a
-//! project's `kind = 'design'` PR merges.
-//!
-//! See `tools/boss/docs/designs/auto-populate-project-tasks-on-design-pr-merge.md`
-//! (project P783) §1 "Trigger & idempotency" and the architecture overview.
-//! This module is task 7 of that design: the orchestrator that wires the
-//! sibling components — the idempotency ledger ([`crate::work::planner_runs`]),
-//! the live doc fetch ([`boss_design_doc_fetcher`]), the Planner
-//! ([`crate::planner`]), the validation layer ([`boss_engine_planner_validation`]),
-//! and the Materializer ([`crate::materializer`]) — into one fail-safe pass:
-//!
-//! ```text
-//!   claim → pre-seeded check → fetch → plan → validate → apply → audit → surface
-//! ```
-//!
-//! ## The Populator is *a* caller of the Planner, not the Planner
-//!
-//! It performs no inference itself; it owns steps 1, 2, 4, 5, 6, 7 of the
-//! design (idempotency, fetch, validate, apply, audit, surface) and delegates
-//! step 3 (infer) to the Planner. The two side-effecting network steps (doc
-//! fetch + LLM plan) are injected behind [`PopulatorSteps`] so the whole
-//! orchestration is unit-testable with an in-memory DB and no network.
-//!
-//! ## The cardinal rule: one state-mutating step
-//!
-//! The only step that writes task rows is the single Materializer
-//! transaction. Every failure mode before that commit leaves the project
-//! exactly as it was (design task `done`, pointer set, zero tasks created)
-//! and records a terminal `planner_runs` outcome plus an attention item so
-//! the operator — who cannot watch the run — learns what happened.
-//!
-//! ## Idempotency
-//!
-//! The first action is to *claim* the project by inserting a `planner_runs`
-//! row (`outcome = 'running'`) whose UNIQUE-per-project partial index makes
-//! concurrent triggers, poller restarts, and manual retries all safe: exactly
-//! one populate per project. A claim conflict → clean skip.
-//!
-//! ## Production wiring
-//!
-//! The merge poller's `mark_merged` calls [`enqueue_from_merge`], which spawns
-//! the pass on a background task (the poller must not block on a multi-second
-//! LLM call). The api-key/network capability is *installed once at engine
-//! startup* via [`install`]; contexts that never install it (the merge-poller
-//! unit tests, non-server callers) no-op the spawn, so no test reaches the
-//! network. This mirrors the process-wide `OnceLock` client pattern already
-//! used by [`crate::planner`] and [`crate::live_status`].
+//! Materialise validated worker-submitted project plans after design merge or
+//! an operator request. Missing plans fail explicitly; this path performs no
+//! inference or network calls. Claims, validation, staging and audit remain
+//! shared by automatic population and manual retries.
 
 use std::sync::{Arc, OnceLock};
 
-use async_trait::async_trait;
-
 use boss_protocol::{
-    CreateAttentionInput, DocRef, FrontendEvent, PLANNER_OUTCOME_DOC_MISSING, PLANNER_OUTCOME_FETCH_FAILED,
-    PLANNER_OUTCOME_NO_BREAKDOWN, PLANNER_OUTCOME_PLANNER_FAILED, PLANNER_OUTCOME_REJECTED_CYCLE,
-    PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN, PLANNER_OUTCOME_REJECTED_TOO_MANY, PLANNER_OUTCOME_SKIPPED_PRE_SEEDED,
-    PLANNER_OUTCOME_STAGED, PlannerInput, PlannerOutput, PlannerRun, ProductContext, ProjectContext, TaskBrief,
-    TaskKind, WorkItem,
+    CreateAttentionInput, FrontendEvent, PLANNER_OUTCOME_PLANNER_FAILED, PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN,
+    PLANNER_OUTCOME_SKIPPED_PRE_SEEDED, PLANNER_OUTCOME_STAGED, PlannerOutput, PlannerRun, TaskKind, WorkItem,
 };
 
 use crate::materializer::Materializer;
-use crate::planner::{PLANNER_MODEL, Planner, PlannerOutcome};
-use crate::utility_model::{UtilityAttribution, UtilityModel, UtilityTask};
 use crate::work::{ClaimPlannerRunInput, PlannerRunPatch, WorkDb};
-use boss_design_doc_fetcher::{DocFetchOutcome, fetch_design_doc};
-use boss_engine_planner_validation::{ValidationResult, validate};
 use boss_execution_contracts::ExecutionPublisher;
 
 mod pre_seed;
@@ -102,7 +50,7 @@ const DEFAULT_DOC_REF: &str = "main";
 /// pass. The design doc pointer itself is *not* carried here; it is read
 /// fresh from the project inside [`Populator::run`] (the merge trigger has
 /// already written it via `design_detector::on_design_pr_merged`), so the
-/// Populator always fetches from the authoritative merged pointer.
+/// Populator records the authoritative merged pointer in its audit trail.
 #[derive(Debug, Clone)]
 pub struct PopulateContext {
     pub project_id: String,
@@ -115,32 +63,14 @@ pub struct PopulateContext {
 }
 
 // ---------------------------------------------------------------------------
-// Injected side effects (fetch + plan)
+// Runtime policy
 // ---------------------------------------------------------------------------
 
-/// The two network-touching steps of a populate, injected so the
-/// orchestration is testable without GitHub or Anthropic. Production uses
-/// [`LivePopulatorSteps`]; tests use a fake returning canned outcomes.
-#[async_trait]
+/// Runtime policy for deterministic submitted-plan materialisation.
 pub trait PopulatorSteps: Send + Sync {
-    /// Fetch the design doc live from GitHub at the merged ref.
-    async fn fetch_doc(&self, repo_remote_url: &str, doc_path: &str, git_ref: &str) -> DocFetchOutcome;
-
-    /// Run the Planner (LLM inference) over the assembled input.
-    async fn plan(&self, input: &PlannerInput) -> PlannerOutcome;
-
-    /// [`Self::plan`], with the call's spend charged to `owner_task_id`. Steps
-    /// that record no spend keep the default.
-    async fn plan_for_task(&self, _owner_task_id: &str, input: &PlannerInput) -> PlannerOutcome {
-        self.plan(input).await
-    }
-
-    /// The model [`Self::plan`] will run on. Recorded on the `planner_runs`
-    /// audit row *before* the (slow) call, so it has to be askable separately
-    /// from making the call. Defaults to the pinned model, which is what every
-    /// test fake wants.
-    fn plan_model(&self) -> String {
-        PLANNER_MODEL.to_owned()
+    /// Route explicit missing-plan recovery to a design worker.
+    fn project_plan_worker_recovery_enabled(&self) -> bool {
+        true
     }
 
     /// Whether `background_coordinator` is enabled for this populate pass.
@@ -162,13 +92,9 @@ pub trait PopulatorSteps: Send + Sync {
     }
 }
 
-/// Production [`PopulatorSteps`]: real `gh api` fetch + real utility-model call.
+/// Production runtime policy, read from live feature flags for each pass.
 pub struct LivePopulatorSteps {
-    /// The engine's utility-model provider, captured from config at engine
-    /// startup. A provider that resolves no credential degrades the plan step
-    /// to [`PlannerOutcome::NoApiKey`] with no network call, exactly as
-    /// `live_status` degrades.
-    pub utility: Arc<dyn UtilityModel>,
+    pub project_plan_worker_recovery_enabled: bool,
     /// Live value of the `background_coordinator` feature flag.
     pub background_coordinator_enabled: bool,
     /// Live value of the `stored_plan_merge_validation` feature flag.
@@ -177,31 +103,9 @@ pub struct LivePopulatorSteps {
     pub mechanical_refactor_file_count_bypass_enabled: bool,
 }
 
-#[async_trait]
 impl PopulatorSteps for LivePopulatorSteps {
-    async fn fetch_doc(&self, repo_remote_url: &str, doc_path: &str, git_ref: &str) -> DocFetchOutcome {
-        fetch_design_doc(repo_remote_url, doc_path, git_ref).await
-    }
-
-    async fn plan(&self, input: &PlannerInput) -> PlannerOutcome {
-        Planner::plan(self.utility.as_ref(), &UtilityAttribution::unattributed(), input).await
-    }
-
-    async fn plan_for_task(&self, owner_task_id: &str, input: &PlannerInput) -> PlannerOutcome {
-        let attribution = UtilityAttribution::for_task(owner_task_id);
-        Planner::plan(self.utility.as_ref(), &attribution, input).await
-    }
-
-    /// Report the model the provider actually resolved, so the audit row is
-    /// truthful when an operator has overridden `BOSS_UTILITY_MODEL_PLANNER`.
-    /// Falls back to the pinned default when no credential resolves — the run
-    /// is about to fail anyway, and recording the default is more useful than
-    /// recording nothing.
-    fn plan_model(&self) -> String {
-        self.utility
-            .resolve(UtilityTask::Planner)
-            .map(|call| call.model)
-            .unwrap_or_else(|_| PLANNER_MODEL.to_owned())
+    fn project_plan_worker_recovery_enabled(&self) -> bool {
+        self.project_plan_worker_recovery_enabled
     }
 
     fn background_coordinator_enabled(&self) -> bool {
@@ -249,17 +153,11 @@ pub enum PopulateOutcome {
     /// The stored project plan was submitted for a different design PR than
     /// the one currently bound to the design task.
     RejectedStalePlan,
-    /// The design doc pointer is unset or the file 404'd at the merged ref.
-    DocMissing,
-    /// The doc fetch exhausted its retries (transient GitHub / transport).
-    FetchFailed,
-    /// GitHub traffic is paused. The claimed `planner_runs` row was
-    /// released without a terminal outcome. Automatic merge-triggered
-    /// populates surface a follow-up attention naming the manual
-    /// `boss project plan <project>` command to run after traffic resumes.
-    Deferred,
-    /// The Planner failed (no API key, API error, transport, or schema-
-    /// invalid output) after its own bounded retry.
+    /// No worker-submitted plan exists. No implementation tasks were created.
+    MissingPlan,
+    /// An existing or newly created design worker owns the missing plan.
+    DesignRequested { task_id: String },
+    /// A validated plan could not be applied transactionally.
     PlannerFailed { detail: String },
     /// Tasks were created (staged, `autostart = false`) and graph-wired.
     Staged {
@@ -286,18 +184,16 @@ impl PopulateOutcome {
             PopulateOutcome::RejectedBadGraph { .. } => "rejected_cycle",
             PopulateOutcome::RejectedInvalidBreakdown { .. } => "rejected_invalid_breakdown",
             PopulateOutcome::RejectedStalePlan => "rejected_stale_plan",
-            PopulateOutcome::DocMissing => "doc_missing",
-            PopulateOutcome::FetchFailed => "fetch_failed",
-            PopulateOutcome::Deferred => "deferred",
-            PopulateOutcome::PlannerFailed { .. } => "planner_failed",
             PopulateOutcome::Staged { .. } => "staged",
+            PopulateOutcome::MissingPlan => "missing_plan",
+            PopulateOutcome::DesignRequested { .. } => "design_requested",
+            PopulateOutcome::PlannerFailed { .. } => "planner_failed",
             PopulateOutcome::Errored => "errored",
         }
     }
 }
 
-/// Result of [`Populator::attempt_plan`] — the gather → fetch → plan →
-/// validate steps shared by a claimed run ([`Populator::run_claimed`]) and a
+/// Result of [`Populator::attempt_plan`] — the load → validate steps shared by a claimed run ([`Populator::run_claimed`]) and a
 /// read-only preview ([`Populator::preview`]). `Terminal` bundles everything
 /// [`Populator::finish`] needs (the caller decides whether to actually
 /// persist the patch and raise the attention item, or discard it for a
@@ -310,9 +206,6 @@ enum PlanAttempt {
         title: &'static str,
         body: String,
     },
-    /// GitHub traffic is paused. Release the claim without a terminal
-    /// outcome; the automatic caller surfaces the manual recovery command.
-    Deferred { message: String },
     Valid {
         output: PlannerOutput,
         low_confidence: bool,
@@ -331,7 +224,7 @@ pub enum PreviewOutcome {
     /// The project already has implementation tasks; a real run without
     /// `--force` would refuse.
     PreSeeded { existing: usize, tasks: Vec<String> },
-    /// One of the fetch/plan/validate failure or no-op outcomes a real run
+    /// One of the validation failure or no-op outcomes a real run
     /// could hit, reported without writing anything. `message` is the
     /// human-readable explanation a real run would also raise as an
     /// attention item.
@@ -353,7 +246,6 @@ struct AttemptPlanParams<'a> {
     project_id: &'a str,
     product_id: &'a str,
     design_task_id: Option<&'a str>,
-    project_tasks: &'a [(String, String, String)],
     run_id: Option<&'a str>,
     max_tasks: usize,
     force: bool,
@@ -365,24 +257,8 @@ pub struct Populator;
 impl Populator {
     /// Run one populate pass for the project named in `ctx`.
     ///
-    /// This is the fully-testable core: `steps` injects the two network
-    /// operations, `db` is any [`WorkDb`] (an in-memory one in tests), and
-    /// `max_tasks` is the guardrail cap. Returns the [`PopulateOutcome`] that
-    /// mirrors the recorded `planner_runs.outcome`.
-    ///
-    /// Ordering matches design §"Architecture overview":
-    ///
-    /// 1. **Claim** the project (`planner_runs` insert). Conflict → skip.
-    /// 2. **Pre-seeded check** — existing implementation tasks require an
-    ///    approved stored plan or an explicit operator `--force`.
-    /// 3. **Gather context** — project, product, existing task names, and the
-    ///    merged design-doc pointer.
-    /// 4. **Fetch** the doc live at the merged ref.
-    /// 5. **Plan** (the one LLM step).
-    /// 6. **Validate** the structured proposal.
-    /// 7. **Apply** via the Materializer (the single write transaction).
-    /// 8. **Audit + surface** — update the `planner_runs` row and raise an
-    ///    attention item.
+    /// Claims the project, validates its stored plan, applies it transactionally,
+    /// then records the result and publishes an attention item.
     pub async fn run(
         db: &WorkDb,
         steps: &dyn PopulatorSteps,
@@ -475,6 +351,9 @@ impl Populator {
     /// initiated runs get an attention-item target and a
     /// `planner_runs.design_task_id` audit column just like trigger runs.
     fn design_task_id_for_project(db: &WorkDb, product_id: &str, project_id: &str) -> anyhow::Result<String> {
+        if let Some(record) = db.project_plan_for_project(project_id)? {
+            return Ok(record.design_task_id);
+        }
         db.list_tasks(product_id, Some(project_id), None, false)?
             .into_iter()
             .find(|t| t.kind == TaskKind::Design)
@@ -495,6 +374,13 @@ impl Populator {
         force: bool,
         publisher: &dyn ExecutionPublisher,
     ) -> anyhow::Result<PopulateOutcome> {
+        if steps.project_plan_worker_recovery_enabled()
+            && db.live_planner_run_for_project(project_id)?.is_none()
+            && db.project_plan_for_project(project_id)?.is_none()
+            && let Some(task) = db.request_project_plan_worker(project_id)?
+        {
+            return Ok(PopulateOutcome::DesignRequested { task_id: task.id });
+        }
         let project = db.get_project(project_id)?;
         let design_task_id = Self::design_task_id_for_project(db, &project.product_id, project_id)?;
         let ctx = PopulateContext {
@@ -507,8 +393,7 @@ impl Populator {
     }
 
     /// Read-only preview for `boss project plan <project> --dry-run`
-    /// (design §2 "Reusability" #2). Runs the same gather → fetch → plan →
-    /// validate steps a real run would, but never claims the `planner_runs`
+    /// (design §2 "Reusability" #2). Runs the same load → validate steps a real run would, but never claims the `planner_runs`
     /// idempotency gate and never applies — nothing is written. `force`
     /// mirrors the real run's flag so a combined `--dry-run --force`
     /// previews what a forced apply would produce instead of reporting the
@@ -545,7 +430,6 @@ impl Populator {
             AttemptPlanParams::builder()
                 .project_id(project_id)
                 .product_id(&product_id)
-                .project_tasks(&project_tasks)
                 .max_tasks(max_tasks)
                 .force(force)
                 .build(),
@@ -553,10 +437,6 @@ impl Populator {
         .await?
         {
             PlanAttempt::Terminal { outcome, body, .. } => Ok(PreviewOutcome::Terminal { outcome, message: body }),
-            PlanAttempt::Deferred { message } => Ok(PreviewOutcome::Terminal {
-                outcome: PopulateOutcome::Deferred,
-                message,
-            }),
             PlanAttempt::Valid {
                 output, low_confidence, ..
             } => Ok(PreviewOutcome::Valid { output, low_confidence }),
@@ -599,14 +479,16 @@ impl Populator {
                 run_id,
                 PlannerRunPatch::builder()
                     .outcome(PLANNER_OUTCOME_SKIPPED_PRE_SEEDED)
-                    .result_summary(format!("refused: project already has {n} implementation task(s): {tasks}"))
+                    .result_summary(format!(
+                        "refused: project already has {n} implementation task(s): {tasks}"
+                    ))
                     .build(),
                 "Auto-populate skipped: project already has tasks",
                 format!(
                     "Skipped auto-populate: existing implementation tasks: {tasks}. \
                      No approved stored plan is eligible to merge with these tasks under the current feature flags. \
                      Inspect `boss project plan <project> --dry-run --force` before retrying with `--force`. \
-                     A stored plan is reused without re-planning; only projects without a stored plan invoke the planner."
+                     A stored plan is reused without re-planning; missing plans require a design worker."
                 ),
                 publisher,
             )
@@ -617,8 +499,7 @@ impl Populator {
             });
         }
 
-        // 3-6. Gather context, consume stored project plan (or fall back to
-        // doc fetch + LLM planner), and validate — shared with the operator's
+        // Consume and validate the stored project plan — shared with the operator's
         // dry-run preview ([`Self::preview`]).
         match Self::attempt_plan(
             db,
@@ -627,7 +508,6 @@ impl Populator {
                 .project_id(&ctx.project_id)
                 .product_id(&ctx.product_id)
                 .design_task_id(&ctx.design_task_id)
-                .project_tasks(&project_tasks)
                 .run_id(run_id)
                 .max_tasks(max_tasks)
                 .force(force)
@@ -644,41 +524,14 @@ impl Populator {
                 Self::finish(db, ctx, run_id, patch, title, body, publisher).await;
                 Ok(outcome)
             }
-            PlanAttempt::Deferred { message } => {
-                tracing::info!(
-                    project_id = %ctx.project_id,
-                    message,
-                    "populator: GitHub traffic is paused; releasing claim without a terminal outcome"
-                );
-                if let Err(err) = db.delete_planner_run(run_id) {
-                    tracing::warn!(
-                        project_id = %ctx.project_id,
-                        run_id,
-                        ?err,
-                        "populator: failed to release claimed planner run after GitHub pause"
-                    );
-                }
-                Self::publish_planner_run_changed(publisher, ctx).await;
-                if run.caller == CALLER_MERGE_TRIGGER {
-                    Self::surface_deferred(db, ctx, publisher, &message).await;
-                }
-                Ok(PopulateOutcome::Deferred)
-            }
             PlanAttempt::Valid { output, low_confidence } => {
                 Self::apply_and_stage(db, ctx, run_id, &output, low_confidence, publisher).await
             }
         }
     }
 
-    /// 3-6. Consume a stored project plan directly when one exists
-    /// (short-circuiting the GitHub doc fetch and LLM Planner); otherwise
-    /// gather project/product context, fetch the design doc live, run the
-    /// Planner, and validate the structured proposal. Shared by the
-    /// claimed-run path ([`Self::run_claimed`], `run_id = Some(..)` so
-    /// progress is persisted to the `planner_runs` row before the slow LLM
-    /// call) and the read-only preview path ([`Self::preview`], `run_id =
-    /// None` so nothing is written). Performs no claim, no pre-seeded check,
-    /// and no apply — those are the caller's responsibility.
+    /// Load and validate a submitted plan. A preview performs no writes;
+    /// a claimed run records its validation result in the audit ledger.
     async fn attempt_plan(
         db: &WorkDb,
         steps: &dyn PopulatorSteps,
@@ -712,240 +565,16 @@ impl Populator {
             );
         }
 
-        tracing::warn!(
-            project_id = params.project_id,
-            design_task_id = params.design_task_id.unwrap_or("<none>"),
-            "populator: no stored project plan found; falling back to legacy LLM document parsing",
-        );
-
-        let AttemptPlanParams {
-            project_id,
-            product_id,
-            project_tasks,
-            run_id,
-            max_tasks,
-            design_task_id,
-            ..
-        } = params;
-
-        // 3b. Gather context for legacy design docs without a stored plan. The
-        //     design-doc pointer was written by `on_design_pr_merged` before
-        //     this pass; read it back.
-        let project = db.get_project(project_id)?;
-        let product = db.get_product(product_id)?;
-
-        let Some(doc_path) = project.design_doc_path.clone() else {
-            tracing::warn!(project_id, "populator: project has no design_doc_path pointer");
-            return Ok(PlanAttempt::Terminal {
-                outcome: PopulateOutcome::DocMissing,
-                patch: PlannerRunPatch::builder()
-                    .outcome(PLANNER_OUTCOME_DOC_MISSING)
-                    .result_summary("project has no design_doc_path pointer")
-                    .build(),
-                title: "Auto-populate failed: no design doc pointer",
-                body: "The design PR merged but no design-doc path was recorded for this project, so the \
-                       planner has nothing to read. Set the pointer and re-run `boss project plan <project>`."
-                    .to_owned(),
-            });
-        };
-
-        // Repo the doc lives in: the design-doc pointer's repo (which may be a
-        // docs-site override) if set, else the product's primary repo.
-        let repo_remote_url = project
-            .design_doc_repo_remote_url
-            .clone()
-            .or_else(|| product.as_ref().and_then(|p| p.repo_remote_url.clone()));
-        let Some(repo_remote_url) = repo_remote_url else {
-            tracing::warn!(project_id, "populator: no repo_remote_url to fetch the doc from");
-            return Ok(PlanAttempt::Terminal {
-                outcome: PopulateOutcome::DocMissing,
-                patch: PlannerRunPatch::builder()
-                    .outcome(PLANNER_OUTCOME_DOC_MISSING)
-                    .result_summary("no repo_remote_url resolvable for the design doc")
-                    .build(),
-                title: "Auto-populate failed: no repo for design doc",
-                body: "The design PR merged but neither the project's design-doc pointer nor its product \
-                       resolves to a repository URL, so the planner cannot fetch the doc."
-                    .to_owned(),
-            });
-        };
-        let git_ref = project
-            .design_doc_branch
-            .clone()
-            .unwrap_or_else(|| DEFAULT_DOC_REF.to_owned());
-
-        let doc_ref = DocRef {
-            repo_remote_url: repo_remote_url.clone(),
-            git_ref: git_ref.clone(),
-            path: doc_path.clone(),
-        };
-        let doc_ref_summary = format!("{repo_remote_url}|{git_ref}|{doc_path}");
-
-        // 4. Fetch the doc live at the merged ref.
-        let doc = match steps.fetch_doc(&repo_remote_url, &doc_path, &git_ref).await {
-            DocFetchOutcome::Content(text) => text,
-            DocFetchOutcome::DocMissing => {
-                tracing::warn!(project_id, doc_path, git_ref, "populator: design doc 404 at merged ref");
-                return Ok(PlanAttempt::Terminal {
-                    outcome: PopulateOutcome::DocMissing,
-                    patch: PlannerRunPatch::builder()
-                        .outcome(PLANNER_OUTCOME_DOC_MISSING)
-                        .doc_ref(doc_ref_summary.clone())
-                        .result_summary(format!("design doc not found at {git_ref}: {doc_path}"))
-                        .build(),
-                    title: "Auto-populate failed: design doc not found",
-                    body: format!(
-                        "The design doc `{doc_path}` was not found at `{git_ref}` when the planner \
-                         tried to read it (it may have moved after merge). No tasks were created. \
-                         Re-run `boss project plan <project>` once the path is correct."
-                    ),
-                });
-            }
-            DocFetchOutcome::FetchFailed { reason } => {
-                tracing::warn!(project_id, reason, "populator: doc fetch failed");
-                return Ok(PlanAttempt::Terminal {
-                    outcome: PopulateOutcome::FetchFailed,
-                    patch: PlannerRunPatch::builder()
-                        .outcome(PLANNER_OUTCOME_FETCH_FAILED)
-                        .doc_ref(doc_ref_summary.clone())
-                        .result_summary(format!("doc fetch failed: {reason}"))
-                        .build(),
-                    title: "Auto-populate failed: could not fetch design doc",
-                    body: format!(
-                        "The planner could not fetch the design doc from GitHub after retries \
-                         ({reason}). No tasks were created. Re-run `boss project plan <project>` \
-                         once GitHub is reachable."
-                    ),
-                });
-            }
-            DocFetchOutcome::Paused => {
-                tracing::info!(
-                    project_id,
-                    "populator: GitHub traffic is paused; deferring auto-populate"
-                );
-                return Ok(PlanAttempt::Deferred {
-                    message: "GitHub traffic is paused; run `boss project plan <project>` to populate manually after traffic resumes."
-                        .to_owned(),
-                });
-            }
-        };
-
-        let footprints = match crate::planner::validate_breakdown_footprints(
-            &doc,
-            boss_engine_planner_validation::footprint::TaskFootprintValidationOptions {
-                allow_mechanical_refactor_file_count_bypass: steps.mechanical_refactor_file_count_bypass_enabled(),
-            },
-        ) {
-            Ok(footprints) => footprints,
-            Err(reason) => return Ok(Self::bad_breakdown_attempt(reason)),
-        };
-
-        // Assemble the Planner input. Existing task names are a dedup hint;
-        // design tasks are excluded (the merged design already exists, and the
-        // Planner must never re-propose it). Filtering on `kind != design`
-        // drops the design task without needing its id.
-        let existing_tasks: Vec<TaskBrief> = project_tasks
-            .iter()
-            .filter(|(_, _, kind)| kind != TaskKind::Design.as_str())
-            .map(|(id, name, _)| TaskBrief {
-                id: id.clone(),
-                name: name.clone(),
-            })
-            .collect();
-        let input_summary = format!(
-            "doc_len={} chars, project={}, product={}, existing_tasks={}, max_tasks={}",
-            doc.len(),
-            project.slug,
-            product.as_ref().map(|p| p.slug.as_str()).unwrap_or("?"),
-            existing_tasks.len(),
-            max_tasks,
-        );
-
-        let planner_input = PlannerInput::builder()
-            .design_doc(doc)
-            .design_doc_ref(doc_ref)
-            .project(ProjectContext {
-                id: project.id.clone(),
-                name: project.name.clone(),
-                slug: project.slug.clone(),
-                description: project.description.clone(),
-                goal: project.goal.clone(),
-            })
-            .product(ProductContext {
-                id: product_id.to_owned(),
-                slug: product.as_ref().map(|p| p.slug.clone()).unwrap_or_default(),
-                name: product.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
-                repo_remote_url,
-            })
-            .existing_tasks(existing_tasks)
-            .max_tasks(max_tasks)
-            .build();
-
-        // Record what we're about to send before the (slow) LLM call, so the
-        // audit row is informative even if the process dies mid-call. Skipped
-        // entirely for a dry-run preview (`run_id = None`) — nothing is
-        // written for a preview.
-        if let Some(run_id) = run_id {
-            let _ = db.update_planner_run(
-                run_id,
-                PlannerRunPatch::builder()
-                    .doc_ref(doc_ref_summary.clone())
-                    .model(steps.plan_model())
-                    .input_summary(input_summary)
-                    .build(),
-            );
-        }
-
-        // 5. Plan (the one LLM step).
-        // Spend is the design task's when the trigger names one; a preview has none.
-        let plan_outcome = match design_task_id {
-            Some(owner) => steps.plan_for_task(owner, &planner_input).await,
-            None => steps.plan(&planner_input).await,
-        };
-        let mut output = match plan_outcome {
-            PlannerOutcome::Success(output) => output,
-            failure => {
-                let detail = failure.detail();
-                tracing::warn!(project_id, outcome = failure.tag(), detail, "populator: planner failed");
-                return Ok(PlanAttempt::Terminal {
-                    outcome: PopulateOutcome::PlannerFailed {
-                        detail: format!("planner {}: {detail}", failure.tag()),
-                    },
-                    patch: PlannerRunPatch::builder()
-                        .outcome(PLANNER_OUTCOME_PLANNER_FAILED)
-                        .result_summary(format!("planner {}: {detail}", failure.tag()))
-                        .build(),
-                    title: "Auto-populate failed: planner error",
-                    body: format!(
-                        "The planner could not produce a task graph ({detail}). No tasks were \
-                         created. Re-run `boss project plan <project>` (configure ANTHROPIC_API_KEY \
-                         first if that is the cause)."
-                    ),
-                });
-            }
-        };
-
-        if let Err(reason) = crate::planner::attach_task_footprints(&mut output, &footprints) {
-            return Ok(Self::bad_breakdown_attempt(reason));
-        }
-
-        // Persist the raw structured output + rationale + effort audit before
-        // validating, so the operator can always read exactly what the model
-        // proposed (design §"Durable audit trail"). Skipped for a preview.
-        if let Some(run_id) = run_id {
-            let raw_output = serde_json::to_string(&output).unwrap_or_else(|e| format!("<unserializable: {e}>"));
-            let _ = db.update_planner_run(
-                run_id,
-                PlannerRunPatch::builder()
-                    .raw_output(raw_output)
-                    .notes(output.notes.clone())
-                    .effort_audit(output.effort_audit.join("\n"))
-                    .build(),
-            );
-        }
-
-        // 6. Validate the structured proposal.
-        Ok(Self::validate_plan_output(output, max_tasks))
+        let message = "No submitted project plan exists for this design. No implementation tasks were created. Run `boss project plan <project>` to request a design worker that submits a plan with `boss propose project-plan`.";
+        Ok(PlanAttempt::Terminal {
+            outcome: PopulateOutcome::MissingPlan,
+            patch: PlannerRunPatch::builder()
+                .outcome(PLANNER_OUTCOME_PLANNER_FAILED)
+                .result_summary(message)
+                .build(),
+            title: "Auto-populate stopped: no submitted project plan",
+            body: message.to_owned(),
+        })
     }
 
     /// Deterministically validate and prepare a stored [`boss_protocol::ProjectPlanRecord`]
@@ -1020,116 +649,6 @@ impl Populator {
         )
     }
 
-    fn validate_plan_output(output: PlannerOutput, max_tasks: usize) -> PlanAttempt {
-        match validate(&output, max_tasks) {
-            ValidationResult::NoBreakdown => PlanAttempt::Terminal {
-                outcome: PopulateOutcome::NoBreakdown,
-                patch: PlannerRunPatch::builder()
-                    .outcome(PLANNER_OUTCOME_NO_BREAKDOWN)
-                    .result_summary("no task-breakdown section in the doc")
-                    .build(),
-                title: "Auto-populate: no task breakdown found",
-                body: "The design doc for this project had no implementation task-breakdown section, \
-                       so no tasks were created. Plan manually, or add a breakdown and re-run \
-                       `boss project plan <project>`."
-                    .to_owned(),
-            },
-            ValidationResult::EmptyBreakdown => PlanAttempt::Terminal {
-                outcome: PopulateOutcome::EmptyBreakdown,
-                patch: PlannerRunPatch::builder()
-                    .outcome(PLANNER_OUTCOME_NO_BREAKDOWN)
-                    .result_summary("breakdown section present but no tasks extracted")
-                    .build(),
-                title: "Auto-populate: empty task breakdown",
-                body: "The planner found a task-breakdown section but extracted no tasks from it. \
-                       No tasks were created. Re-run `boss project plan <project>` or plan manually."
-                    .to_owned(),
-            },
-            ValidationResult::RejectedTooMany { count, max } => PlanAttempt::Terminal {
-                outcome: PopulateOutcome::RejectedTooMany { count, max },
-                patch: PlannerRunPatch::builder()
-                    .outcome(PLANNER_OUTCOME_REJECTED_TOO_MANY)
-                    .result_summary(format!("rejected: proposed {count} tasks, cap is {max}"))
-                    .build(),
-                title: "Auto-populate rejected: too many tasks",
-                // Both the merge-trigger attention item and the operator
-                // CLI (including `--dry-run`) share this body. Naming the
-                // real `--cap` flag makes the remedy copy-pasteable; the
-                // merge trigger cannot take a flag itself, but a manual
-                // re-run after a terminal rejection works because
-                // `rejected_too_many` does not hold the live gate.
-                body: format!(
-                    "The planner proposed {count} tasks, over the cap of {max}. The whole \
-                     proposal was rejected (nothing is silently truncated) and no tasks were \
-                     created. Split the project, or re-run `boss project plan <project> --cap \
-                     {count}` (or higher)."
-                ),
-            },
-            ValidationResult::RejectedDuplicateHandle { handle } => {
-                Self::bad_graph_attempt(format!("duplicate task handle: {handle}"))
-            }
-            ValidationResult::RejectedUnknownHandle { handle } => {
-                Self::bad_graph_attempt(format!("edge references unknown handle: {handle}"))
-            }
-            ValidationResult::RejectedCycle { cycle } => {
-                Self::bad_graph_attempt(format!("dependency cycle: {}", cycle.join(" → ")))
-            }
-            ValidationResult::Valid { low_confidence } => PlanAttempt::Valid { output, low_confidence },
-        }
-    }
-
-    fn bad_breakdown_attempt(reason: String) -> PlanAttempt {
-        tracing::warn!(reason, "populator: rejected invalid design breakdown");
-        PlanAttempt::Terminal {
-            outcome: PopulateOutcome::RejectedInvalidBreakdown { reason: reason.clone() },
-            patch: PlannerRunPatch::builder()
-                .outcome(PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN)
-                .result_summary(format!("rejected: {reason}"))
-                .build(),
-            title: "Auto-populate rejected: revise design breakdown",
-            body: format!(
-                "Return the design doc to its author. No tasks were created. Fix these entries:\n{reason}\n\n\
-                 Add numbered Major deliverables, Likely changed files (explicit paths or globs with \
-                 approximate counts), and Estimated size: ~N files / ~M changed lines. Split entries \
-                 exceeding 3 deliverables, {target} files, or 1,500 changed lines along capability boundaries. \
-                 Whole-file deletions of generated lockfiles (package-lock.json, pnpm-lock.yaml, yarn.lock, \
-                 Cargo.lock, MODULE.bazel.lock, go.sum, poetry.lock, uv.lock, Gemfile.lock) are not \
-                 counted in ~M: list each under Likely changed files marked (delete), exclude its lines from \
-                 ~M, and add `Generated deletions: ~K lines (<path>, <path>)` next to Estimated size \
-                 (they still count toward the {target}-file limit). Then re-run `boss project plan <project>`. The planner never splits entries.",
-                target = boss_protocol::PR_FILE_TARGET
-            ),
-        }
-    }
-
-    /// Build the terminal [`PlanAttempt`] for a rejected malformed graph
-    /// (cyclic, unknown-handle, or duplicate-handle proposal — the design's
-    /// `rejected_cycle` bucket covers all three). Nothing is written; the
-    /// caller decides whether to persist the patch (a claimed run) or
-    /// discard it (a preview).
-    fn bad_graph_attempt(reason: String) -> PlanAttempt {
-        tracing::warn!(reason, "populator: rejected malformed task graph");
-        PlanAttempt::Terminal {
-            outcome: PopulateOutcome::RejectedBadGraph { reason: reason.clone() },
-            patch: PlannerRunPatch::builder()
-                .outcome(PLANNER_OUTCOME_REJECTED_CYCLE)
-                .result_summary(format!("rejected: {reason}"))
-                .build(),
-            title: "Auto-populate rejected: malformed task graph",
-            body: format!(
-                "The planner's proposed task graph was rejected as malformed ({reason}). No tasks \
-                 were created. Re-run `boss project plan <project>` or plan manually."
-            ),
-        }
-    }
-
-    /// 7 + 8. Materialize a valid proposal (the single write transaction),
-    /// then audit and surface. The tasks are created staged
-    /// (`autostart = false`); an operator releases them to begin dispatch.
-    /// On success, also publishes a `WorkItemsCreated` batch event on the
-    /// project's product topic (design §"Surfacing": "a `work_items_created`
-    /// batch event lets it refresh in one round-trip") so the kanban picks up
-    /// the newly staged tasks immediately, without waiting on a poll.
     async fn apply_and_stage(
         db: &WorkDb,
         ctx: &PopulateContext,
@@ -1282,58 +801,6 @@ impl Populator {
     /// because GitHub traffic is paused. The claim row is already released;
     /// this attention is the only notice of the deferral, so it carries the exact
     /// manual recovery command rather than promising an automatic retry.
-    async fn surface_deferred(db: &WorkDb, ctx: &PopulateContext, publisher: &dyn ExecutionPublisher, message: &str) {
-        let body = format!(
-            "{message}\n\nProject id: `{}`. No tasks were created. Run `boss project plan <project>` \
-             after GitHub traffic resumes to populate it manually.",
-            ctx.project_id
-        );
-        match db.create_attention(
-            CreateAttentionInput::builder()
-                .kind("followup")
-                .group_key(format!("{ATTENTION_GROUP_KEY_PREFIX}|{}", ctx.design_task_id))
-                .association_task_id(ctx.design_task_id.clone())
-                .source_kind("manual")
-                .source_task_id(ctx.design_task_id.clone())
-                .proposed_name("Auto-populate deferred: GitHub traffic is paused")
-                .proposed_description(body)
-                .build(),
-        ) {
-            Ok((attention, group)) => {
-                publisher
-                    .publish_frontend_event_on_product(
-                        &ctx.product_id,
-                        FrontendEvent::AttentionCreated { attention, group },
-                    )
-                    .await;
-            }
-            Err(err) => {
-                tracing::warn!(
-                    project_id = %ctx.project_id,
-                    ?err,
-                    "populator: failed to surface paused auto-populate"
-                );
-            }
-        }
-    }
-
-    /// Update the claimed `planner_runs` row with the terminal patch and raise
-    /// the operator-facing attention, publishing `AttentionCreated` on the
-    /// project's product topic so the operator sees the outcome-specific text
-    /// live rather than only on next poll (design §"Surfacing": "the operator
-    /// learns it happened without watching"). Both the DB write and the
-    /// publish are best-effort: a failure to surface must not itself panic or
-    /// fail the pass (the pass already did the right thing to the DB / is
-    /// no-op).
-    ///
-    /// Raised as a `followup`-kind attention (not the legacy
-    /// `work_attention_items` table) so every populate outcome — success,
-    /// low-confidence, or an outright failure —
-    /// lands on the first-class surface `boss attention list` actually reads.
-    /// `title`/`body` double as the followup's `proposed_name` /
-    /// `proposed_description`: actioning the group files a task with that
-    /// name and body, which for a failure outcome is exactly "investigate
-    /// and re-run the populate".
     async fn finish(
         db: &WorkDb,
         ctx: &PopulateContext,
@@ -1385,8 +852,6 @@ impl Populator {
 /// callers — make [`enqueue_from_merge`] a no-op, so no test reaches the
 /// network.
 pub struct PopulatorConfig {
-    /// The engine's utility-model provider, captured at engine startup.
-    pub utility: Arc<dyn UtilityModel>,
     /// Hard cap on tasks per populate.
     pub max_tasks: usize,
     /// The engine's shared event publisher (the same `Arc` handed to the
@@ -1414,7 +879,7 @@ pub fn install(config: PopulatorConfig) {
 ///
 /// Called from `merge_poller::mark_merged`. Cheap and synchronous: it clones
 /// the (cheap) [`WorkDb`] handle and spawns the multi-second pass on a tokio
-/// task so the poller loop never blocks on the LLM call. A no-op when the
+/// task so the poller loop never blocks on materialisation. A no-op when the
 /// capability has not been [`install`]ed (tests / non-server contexts).
 pub fn enqueue_from_merge(work_db: &WorkDb, ctx: PopulateContext) {
     let Some(config) = POPULATOR.get() else {
@@ -1423,7 +888,7 @@ pub fn enqueue_from_merge(work_db: &WorkDb, ctx: PopulateContext) {
     };
     let db = work_db.clone();
     let steps = LivePopulatorSteps {
-        utility: config.utility.clone(),
+        project_plan_worker_recovery_enabled: config.feature_flags.is_enabled("project_plan_worker_recovery"),
         background_coordinator_enabled: config.feature_flags.is_enabled("background_coordinator"),
         stored_plan_merge_validation_enabled: config
             .feature_flags
@@ -1455,9 +920,9 @@ mod tests {
     use boss_work_db::WorkDbTestCreators;
 
     use crate::test_support::*;
-    use boss_protocol::{Confidence, CreateProjectInput, CreateTaskInput, EffortLevel, ProposedEdge, ProposedTask};
+    use boss_protocol::{Confidence, CreateProjectInput, CreateTaskInput, EffortLevel, ProposedEdge};
 
-    use crate::work::{WorkDb, next_id, now_string};
+    use crate::work::WorkDb;
 
     // ---- fixtures ----------------------------------------------------------
 
@@ -1508,95 +973,6 @@ mod tests {
         }
     }
 
-    /// A configurable fake for the two network steps.
-    struct FakeSteps {
-        doc: DocFetchOutcomeKind,
-        plan: PlannerOutcomeKind,
-    }
-
-    /// Cloneable descriptors the fake maps to real (non-Clone) outcome enums.
-    enum DocFetchOutcomeKind {
-        FromPlan,
-        Content(String),
-        Missing,
-        Failed,
-        Paused,
-    }
-    enum PlannerOutcomeKind {
-        Success(PlannerOutput),
-        NoApiKey,
-    }
-
-    #[async_trait]
-    impl PopulatorSteps for FakeSteps {
-        async fn fetch_doc(&self, _repo: &str, _path: &str, _git_ref: &str) -> DocFetchOutcome {
-            match &self.doc {
-                DocFetchOutcomeKind::FromPlan => {
-                    let doc = match &self.plan {
-                        PlannerOutcomeKind::Success(output) => footprint_tests::estimated_doc(output),
-                        PlannerOutcomeKind::NoApiKey => "# doc".to_owned(),
-                    };
-                    DocFetchOutcome::Content(doc)
-                }
-                DocFetchOutcomeKind::Content(s) => DocFetchOutcome::Content(s.clone()),
-                DocFetchOutcomeKind::Missing => DocFetchOutcome::DocMissing,
-                DocFetchOutcomeKind::Failed => DocFetchOutcome::FetchFailed {
-                    reason: "boom".to_owned(),
-                },
-                DocFetchOutcomeKind::Paused => DocFetchOutcome::Paused,
-            }
-        }
-
-        async fn plan(&self, _input: &PlannerInput) -> PlannerOutcome {
-            match &self.plan {
-                PlannerOutcomeKind::Success(out) => PlannerOutcome::Success(out.clone()),
-                PlannerOutcomeKind::NoApiKey => PlannerOutcome::NoApiKey,
-            }
-        }
-    }
-
-    fn ptask(handle: &str, name: &str) -> ProposedTask {
-        ProposedTask {
-            handle: handle.to_owned(),
-            name: name.to_owned(),
-            description: format!(
-                "Do {name}.\n\n[effort-classification] level=`small` matched-rule=`rule 5` reasons=\"x\""
-            ),
-            kind: TaskKind::ProjectTask,
-            effort: EffortLevel::Small,
-            ordinal: 0,
-            deferred: false,
-        }
-    }
-
-    fn plan_output(
-        tasks: Vec<ProposedTask>,
-        edges: Vec<ProposedEdge>,
-        confidence: Confidence,
-        breakdown_found: bool,
-    ) -> PlannerOutput {
-        PlannerOutput {
-            tasks,
-            edges,
-            merge_order_hints: vec![],
-            confidence,
-            breakdown_found,
-            notes: "rationale".to_owned(),
-            effort_audit: vec!["[effort-classification] level=`small` matched-rule=`rule 5` reasons=\"x\"".to_owned()],
-        }
-    }
-
-    fn steps_with(doc: DocFetchOutcomeKind, plan: PlannerOutcomeKind) -> FakeSteps {
-        FakeSteps { doc, plan }
-    }
-
-    /// Count of open/partially-answered `followup` attention *members* the
-    /// Populator raised against `design_id` — the `boss attention list`
-    /// visible surface, not the legacy `work_attention_items` table.
-    /// Counts members rather than groups: the group key is stable per
-    /// design task, so a duplicate raise against the same task joins the
-    /// existing group as an additional member rather than forming a new
-    /// group, and a group count would not detect it.
     fn open_attention_count(db: &WorkDb, product_id: &str, design_id: &str) -> usize {
         db.list_attention_groups(product_id, None, Some(design_id), Some("followup"), None)
             .unwrap()
@@ -1635,816 +1011,14 @@ mod tests {
     }
 
     mod approved_plan_tests;
-    mod footprint_tests;
+    mod recovery_tests;
     mod stored_plan_tests;
-
-    // ---- happy path: stage tasks ------------------------------------------
-
-    #[tokio::test]
-    async fn stages_tasks_on_valid_plan() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        let output = plan_output(
-            vec![ptask("schema", "Add schema"), ptask("engine", "Engine handler")],
-            vec![ProposedEdge {
-                dependent: "engine".to_owned(),
-                prerequisite: "schema".to_owned(),
-            }],
-            Confidence::High,
-            true,
-        );
-        let steps = steps_with(DocFetchOutcomeKind::FromPlan, PlannerOutcomeKind::Success(output));
-
-        let publisher = RecordingPublisher::default();
-        let outcome = Populator::run(
-            &db,
-            &steps,
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &publisher,
-        )
-        .await;
-        assert_eq!(
-            outcome,
-            PopulateOutcome::Staged {
-                created: 2,
-                edges: 1,
-                skipped: 0,
-                low_confidence: false
-            }
-        );
-
-        // Two staged (autostart=false) tasks now exist in the project.
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 2);
-        // The planner run landed on `staged`.
-        let run = db.live_planner_run_for_project(&project_id).unwrap().unwrap();
-        assert_eq!(run.outcome, PLANNER_OUTCOME_STAGED);
-        assert!(run.raw_output.is_some(), "raw output persisted for audit");
-        assert_eq!(run.model.as_deref(), Some(PLANNER_MODEL));
-        // An attention item was raised.
-        assert_eq!(open_attention_count(&db, &product_id, &design_id), 1);
-        // ... and published live on the product topic, alongside a
-        // `WorkItemsCreated` batch event carrying both new tasks so the
-        // kanban refreshes in one round-trip (design §"Surfacing").
-        assert_eq!(publisher.attentions_created().await, 1);
-        assert_eq!(publisher.work_items_created_len().await, Some(2));
-        // The run settling invalidates the product's work topic so the work
-        // tree (which carries the latest settled planner run) is refetched.
-        assert_eq!(
-            publisher.lifecycle_reasons().await,
-            vec!["planner_run_changed".to_owned()]
-        );
-    }
-
-    /// Codex-eligibility Phase 2 acceptance criterion (agent-driver design
-    /// doc, "Which work-item kinds are Codex-eligible"): a Codex-authored
-    /// design doc's `Proposed implementation task breakdown` must parse and
-    /// materialise follow-up tasks through the exact same path a
-    /// Claude-authored doc goes through. Nothing in this pipeline branches on
-    /// which driver wrote the doc — `fetch_doc` reads raw markdown off the
-    /// repo and `plan` hands it to the driver-agnostic utility-model
-    /// Planner — so this exercises `Populator::run` against doc content and a
-    /// breakdown shaped like Codex's own output, seeded into a project with
-    /// no pre-existing implementation rows. (The populator's pre-seed
-    /// refusal would otherwise skip the run and read as a driver failure
-    /// rather than the dedup guard it actually is — see `refuses_pre_seeded_project`.)
-    #[tokio::test]
-    async fn codex_authored_design_doc_task_breakdown_materialises_followups() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        // Confirm the fixture actually starts clean per the populator's own
-        // pre-seed guard (`is_pre_seed_kind`) — a stale fixture here would
-        // silently turn this into a `SkippedPreSeeded` run instead of `Staged`.
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
-
-        let codex_authored_doc = "# Codex driver follow-on: load balancing\n\n\
-            ## Proposed implementation task breakdown\n\n\
-            ### Per-driver capacity accounting\n\nAttach an in-flight counter at the dispatch gate.\nMajor deliverables:\n1. Capacity accounting.\nLikely changed files:\n- `src/dispatch.rs`\nEstimated size: ~1 files / ~100 changed lines\n\n\
-            ### Per-provider rate-limit state\n\nRecord Codex's per-turn `usage` fields. Depends on Per-driver capacity accounting.\nMajor deliverables:\n1. Rate-limit state.\nLikely changed files:\n- `src/usage.rs`\nEstimated size: ~1 files / ~100 changed lines\n";
-        let output = plan_output(
-            vec![
-                ptask("capacity", "Per-driver capacity accounting"),
-                ptask("rate-limit", "Per-provider rate-limit state"),
-            ],
-            vec![ProposedEdge {
-                dependent: "rate-limit".to_owned(),
-                prerequisite: "capacity".to_owned(),
-            }],
-            Confidence::High,
-            true,
-        );
-        let steps = steps_with(
-            DocFetchOutcomeKind::Content(codex_authored_doc.to_owned()),
-            PlannerOutcomeKind::Success(output),
-        );
-
-        let publisher = RecordingPublisher::default();
-        let outcome = Populator::run(
-            &db,
-            &steps,
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &publisher,
-        )
-        .await;
-
-        assert_eq!(
-            outcome,
-            PopulateOutcome::Staged {
-                created: 2,
-                edges: 1,
-                skipped: 0,
-                low_confidence: false,
-            },
-            "a Codex-authored doc's task breakdown must materialise exactly like a Claude-authored one"
-        );
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 2);
-        assert_eq!(publisher.work_items_created_len().await, Some(2));
-    }
-
-    #[tokio::test]
-    async fn low_confidence_still_stages_and_flags() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        let output = plan_output(vec![ptask("a", "Task A")], vec![], Confidence::Low, true);
-        let steps = steps_with(DocFetchOutcomeKind::FromPlan, PlannerOutcomeKind::Success(output));
-        let outcome = Populator::run(
-            &db,
-            &steps,
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &RecordingPublisher::default(),
-        )
-        .await;
-        assert_eq!(
-            outcome,
-            PopulateOutcome::Staged {
-                created: 1,
-                edges: 0,
-                skipped: 0,
-                low_confidence: true
-            }
-        );
-        assert_eq!(open_attention_count(&db, &product_id, &design_id), 1);
-    }
-
-    // ---- idempotency -------------------------------------------------------
-
-    #[tokio::test]
-    async fn second_run_skips_already_populated() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        let output = plan_output(vec![ptask("a", "Task A")], vec![], Confidence::High, true);
-        let first = Populator::run(
-            &db,
-            &steps_with(
-                DocFetchOutcomeKind::FromPlan,
-                PlannerOutcomeKind::Success(output.clone()),
-            ),
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &RecordingPublisher::default(),
-        )
-        .await;
-        assert!(matches!(first, PopulateOutcome::Staged { .. }));
-
-        // A second trigger for the same project must skip — the staged row
-        // holds the idempotency gate.
-        let second = Populator::run(
-            &db,
-            &steps_with(DocFetchOutcomeKind::FromPlan, PlannerOutcomeKind::Success(output)),
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &RecordingPublisher::default(),
-        )
-        .await;
-        assert_eq!(second, PopulateOutcome::SkippedAlreadyPopulated);
-        // Still exactly the first batch — no duplicates.
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 1);
-    }
-
-    // ---- pre-seeded refusal ------------------------------------------------
-
-    #[tokio::test]
-    async fn refuses_pre_seeded_project() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        // Operator pre-seeded an implementation task.
-        db.create_task(
-            CreateTaskInput::builder()
-                .product_id(product_id.clone())
-                .project_id(project_id.clone())
-                .name("Hand-written task")
-                .build(),
-        )
-        .unwrap();
-
-        let steps = steps_with(
-            DocFetchOutcomeKind::FromPlan,
-            PlannerOutcomeKind::Success(plan_output(vec![ptask("a", "Task A")], vec![], Confidence::High, true)),
-        );
-        let publisher = RecordingPublisher::default();
-        let outcome = Populator::run(
-            &db,
-            &steps,
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &publisher,
-        )
-        .await;
-        assert!(
-            matches!(
-                &outcome,
-                PopulateOutcome::SkippedPreSeeded { existing: 1, tasks }
-                    if tasks.len() == 1 && tasks[0].contains("Hand-written task")
-            ),
-            "unexpected outcome: {outcome:?}"
-        );
-        // The planner's task was NOT added; only the pre-seeded one remains.
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 1);
-        assert_eq!(open_attention_count(&db, &product_id, &design_id), 1);
-        // The claimed row went terminal (gate released for a `--force` replan).
-        assert!(db.live_planner_run_for_project(&project_id).unwrap().is_none());
-        // Refusal still surfaces an attention item live; no tasks were
-        // created, so no `WorkItemsCreated` event should have been published.
-        assert_eq!(publisher.attentions_created().await, 1);
-        assert_eq!(publisher.work_items_created_len().await, None);
-    }
-
-    /// Insert a `kind = 'revision'` task bound to the project, mirroring an
-    /// AI-review revision on the design task's own PR chain (e.g. what
-    /// `merge_trigger` observed as T264 under design task T261).
-    fn insert_project_revision_row(db: &WorkDb, product_id: &str, project_id: &str, parent_task_id: &str) -> String {
-        let conn = db.connect().unwrap();
-        let id = next_id("task");
-        let now = now_string();
-        conn.execute(
-            "INSERT INTO tasks (id, product_id, project_id, kind, name, description, status, created_at, updated_at, autostart, parent_task_id)
-             VALUES (?1, ?2, ?3, 'revision', 'Address review findings', '', 'todo', ?4, ?4, 0, ?5)",
-            rusqlite::params![id, product_id, project_id, now, parent_task_id],
-        )
-        .unwrap();
-        id
-    }
-
-    #[tokio::test]
-    async fn design_revision_alone_does_not_count_as_pre_seeded() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        // Only the auto-created design task plus a review-revision on its own
-        // PR chain — no operator pre-seeding. The merge trigger must still
-        // populate.
-        insert_project_revision_row(&db, &product_id, &project_id, &design_id);
-
-        let steps = steps_with(
-            DocFetchOutcomeKind::FromPlan,
-            PlannerOutcomeKind::Success(plan_output(vec![ptask("a", "Task A")], vec![], Confidence::High, true)),
-        );
-        let publisher = RecordingPublisher::default();
-        let outcome = Populator::run(
-            &db,
-            &steps,
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &publisher,
-        )
-        .await;
-        assert!(
-            matches!(outcome, PopulateOutcome::Staged { .. }),
-            "expected populate to proceed despite the design revision, got {outcome:?}"
-        );
-        // The revision and the newly staged planner task both remain,
-        // alongside the design task itself (3 rows total on the project).
-        // `list_project_task_briefs` is the source of the pre-seed count
-        // and is not kind-filtered; `list_tasks` is flavor-complete too
-        // (including revisions), but pre-seed counting uses the brief
-        // query + `is_pre_seed_kind` filter rather than list_tasks.
-        let briefs = db.list_project_task_briefs(&project_id).unwrap();
-        assert_eq!(briefs.len(), 3);
-        assert!(briefs.iter().any(|(_, _, kind)| kind == "revision"));
-        assert!(briefs.iter().any(|(_, name, _)| name == "Task A"));
-    }
-
-    // ---- fetch / plan failures leave nothing behind ------------------------
-
-    #[tokio::test]
-    async fn doc_missing_is_a_clean_no_op() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        let steps = steps_with(DocFetchOutcomeKind::Missing, PlannerOutcomeKind::NoApiKey);
-        let outcome = Populator::run(
-            &db,
-            &steps,
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &RecordingPublisher::default(),
-        )
-        .await;
-        assert_eq!(outcome, PopulateOutcome::DocMissing);
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
-        assert_eq!(open_attention_count(&db, &product_id, &design_id), 1);
-    }
-
-    /// A failed run settles the planner row without staging anything, so the
-    /// work tree's per-project planner summary changes with no task change to
-    /// piggyback on — the transition must publish its own invalidation.
-    #[tokio::test]
-    async fn failed_run_invalidates_the_product_work_topic() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        let steps = steps_with(DocFetchOutcomeKind::Missing, PlannerOutcomeKind::NoApiKey);
-        let publisher = RecordingPublisher::default();
-        Populator::run(
-            &db,
-            &steps,
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &publisher,
-        )
-        .await;
-        let events = publisher.events.lock().await.clone();
-        assert_eq!(events, vec![(product_id, project_id, "planner_run_changed".to_owned())]);
-    }
-
-    #[tokio::test]
-    async fn fetch_failure_is_recorded() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        let steps = steps_with(DocFetchOutcomeKind::Failed, PlannerOutcomeKind::NoApiKey);
-        let outcome = Populator::run(
-            &db,
-            &steps,
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &RecordingPublisher::default(),
-        )
-        .await;
-        assert_eq!(outcome, PopulateOutcome::FetchFailed);
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
-    }
-
-    #[tokio::test]
-    async fn paused_doc_fetch_defers_with_manual_command_and_no_terminal_row() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        let steps = steps_with(DocFetchOutcomeKind::Paused, PlannerOutcomeKind::NoApiKey);
-        let publisher = RecordingPublisher::default();
-        let outcome = Populator::run(
-            &db,
-            &steps,
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &publisher,
-        )
-        .await;
-        assert_eq!(outcome, PopulateOutcome::Deferred);
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
-        assert!(db.live_planner_run_for_project(&project_id).unwrap().is_none());
-
-        // The automatic path cannot retry itself: it must surface the manual
-        // recovery command and must not invent a later pass.
-        let attentions: Vec<_> = db
-            .list_attention_groups(&product_id, None, Some(&design_id), Some("followup"), None)
-            .unwrap()
-            .iter()
-            .flat_map(|group| db.list_attentions_for_group(&group.id).unwrap())
-            .collect();
-        assert_eq!(attentions.len(), 1, "{attentions:?}");
-        let body = attentions[0].proposed_description.as_deref().unwrap_or_default();
-        assert!(
-            body.contains("boss project plan <project>"),
-            "deferred attention must carry the manual command: {body}"
-        );
-        assert_eq!(publisher.attentions_created().await, 1);
-    }
-
-    #[tokio::test]
-    async fn planner_no_api_key_is_recorded() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        let steps = steps_with(DocFetchOutcomeKind::FromPlan, PlannerOutcomeKind::NoApiKey);
-        let outcome = Populator::run(
-            &db,
-            &steps,
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &RecordingPublisher::default(),
-        )
-        .await;
-        assert!(
-            matches!(outcome, PopulateOutcome::PlannerFailed { ref detail } if detail.contains("no utility-model credential"))
-        );
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
-        assert_eq!(open_attention_count(&db, &product_id, &design_id), 1);
-    }
-
-    /// The gap this migration closes: a `planner_failed` outcome must land on
-    /// the surface `boss attention list` actually reads
-    /// (`WorkDb::list_attention_groups`, the same query the
-    /// `ListAttentionGroups` RPC handler runs) — not only on the legacy
-    /// `work_attention_items` table, which that CLI surface never queries.
-    #[tokio::test]
-    async fn planner_failed_outcome_is_visible_via_the_attention_list_query_path() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        let steps = steps_with(DocFetchOutcomeKind::FromPlan, PlannerOutcomeKind::NoApiKey);
-        let outcome = Populator::run(
-            &db,
-            &steps,
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &RecordingPublisher::default(),
-        )
-        .await;
-        assert!(
-            matches!(outcome, PopulateOutcome::PlannerFailed { ref detail } if detail.contains("no utility-model credential"))
-        );
-
-        // Exactly what `boss attention list` queries: no state filter
-        // defaults to the actionable `open` + `partially_answered` set, so
-        // an item that only lands in `list_attention_groups` output is
-        // guaranteed operator-visible.
-        let groups = db.list_attention_groups(&product_id, None, None, None, None).unwrap();
-        let group = groups
-            .iter()
-            .find(|g| g.association_task_id.as_deref() == Some(design_id.as_str()))
-            .expect("planner_failed raises a group visible via the default (no-filter) attention list query");
-        assert_eq!(group.kind, "followup");
-        assert_eq!(group.state, "open");
-
-        let members = db.list_attentions_for_group(&group.id).unwrap();
-        assert_eq!(members.len(), 1);
-        assert_eq!(
-            members[0].proposed_name.as_deref(),
-            Some("Auto-populate failed: planner error")
-        );
-    }
-
-    // ---- validation rejections --------------------------------------------
-
-    #[tokio::test]
-    async fn no_breakdown_is_a_clean_no_op() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        let output = plan_output(vec![], vec![], Confidence::High, false);
-        let steps = steps_with(DocFetchOutcomeKind::FromPlan, PlannerOutcomeKind::Success(output));
-        let outcome = Populator::run(
-            &db,
-            &steps,
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &RecordingPublisher::default(),
-        )
-        .await;
-        assert_eq!(outcome, PopulateOutcome::NoBreakdown);
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
-        // The run is terminal (no_breakdown is not a live outcome).
-        assert!(db.live_planner_run_for_project(&project_id).unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn over_cap_rejects_whole_proposal() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        let tasks: Vec<_> = (0..3).map(|i| ptask(&format!("h{i}"), &format!("Task {i}"))).collect();
-        let output = plan_output(tasks, vec![], Confidence::High, true);
-        let steps = steps_with(DocFetchOutcomeKind::FromPlan, PlannerOutcomeKind::Success(output));
-        // Cap of 2, proposal of 3.
-        let outcome = Populator::run(
-            &db,
-            &steps,
-            &ctx(&product_id, &project_id, &design_id),
-            2,
-            &RecordingPublisher::default(),
-        )
-        .await;
-        assert_eq!(outcome, PopulateOutcome::RejectedTooMany { count: 3, max: 2 });
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
-        assert_eq!(open_attention_count(&db, &product_id, &design_id), 1);
-
-        // Attention body names the real `--cap` flag (merge-trigger path
-        // and operator dry-run share this text) so the remedy is followable.
-        let attention = populate_attention_member(&db, &product_id, &design_id);
-        let body = attention.proposed_description.as_deref().unwrap_or("");
-        assert!(
-            body.contains("--cap 3"),
-            "rejection attention must name --cap with proposed count: {body}"
-        );
-        // Terminal rejection must not hold the live gate — operator re-run
-        // with a higher cap is the other half of the remedy.
-        assert!(db.live_planner_run_for_project(&project_id).unwrap().is_none());
-    }
-
-    /// Default cap rejects an over-size proposal wholesale; raising the cap
-    /// (the operator `--cap` override) admits the same proposal.
-    #[tokio::test]
-    async fn default_cap_rejects_and_override_admits() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        // One more task than the default guardrail.
-        let n = DEFAULT_MAX_TASKS + 1;
-        let tasks: Vec<_> = (0..n).map(|i| ptask(&format!("h{i}"), &format!("Task {i}"))).collect();
-        let output = plan_output(tasks, vec![], Confidence::High, true);
-        let steps = steps_with(DocFetchOutcomeKind::FromPlan, PlannerOutcomeKind::Success(output));
-        let ctx = ctx(&product_id, &project_id, &design_id);
-
-        let rejected = Populator::run(&db, &steps, &ctx, DEFAULT_MAX_TASKS, &RecordingPublisher::default()).await;
-        assert_eq!(
-            rejected,
-            PopulateOutcome::RejectedTooMany {
-                count: n,
-                max: DEFAULT_MAX_TASKS,
-            }
-        );
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
-
-        // Same proposal, operator override at the proposed count — stages.
-        let admitted = Populator::run_operator(&db, &steps, &project_id, n, false, &RecordingPublisher::default())
-            .await
-            .expect("operator re-run after terminal rejection");
-        assert_eq!(
-            admitted,
-            PopulateOutcome::Staged {
-                created: n,
-                edges: 0,
-                skipped: 0,
-                low_confidence: false,
-            }
-        );
-        assert_eq!(project_task_count(&db, &product_id, &project_id), n);
-    }
-
-    /// Dry-run preview surfaces the same `--cap` remedy as a real run.
-    #[tokio::test]
-    async fn preview_over_cap_message_names_cap_flag() {
-        let db = open();
-        let (_product_id, project_id, _design_id) = seed(&db);
-        let tasks: Vec<_> = (0..3).map(|i| ptask(&format!("h{i}"), &format!("Task {i}"))).collect();
-        let output = plan_output(tasks, vec![], Confidence::High, true);
-        let steps = steps_with(DocFetchOutcomeKind::FromPlan, PlannerOutcomeKind::Success(output));
-        let preview = Populator::preview(&db, &steps, &project_id, 2, false)
-            .await
-            .expect("preview");
-        match preview {
-            PreviewOutcome::Terminal {
-                outcome: PopulateOutcome::RejectedTooMany { count: 3, max: 2 },
-                message,
-            } => {
-                assert!(
-                    message.contains("--cap 3"),
-                    "dry-run rejection must name --cap: {message}"
-                );
-                // Keep the "not truncated" guarantee visible in the remedy text.
-                assert!(
-                    message.contains("silently truncated"),
-                    "message must still stress whole-proposal rejection: {message}"
-                );
-            }
-            other => panic!("expected RejectedTooMany terminal preview, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn cyclic_proposal_is_rejected() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        let output = plan_output(
-            vec![ptask("a", "Task A"), ptask("b", "Task B")],
-            vec![
-                ProposedEdge {
-                    dependent: "a".to_owned(),
-                    prerequisite: "b".to_owned(),
-                },
-                ProposedEdge {
-                    dependent: "b".to_owned(),
-                    prerequisite: "a".to_owned(),
-                },
-            ],
-            Confidence::High,
-            true,
-        );
-        let steps = steps_with(DocFetchOutcomeKind::FromPlan, PlannerOutcomeKind::Success(output));
-        let outcome = Populator::run(
-            &db,
-            &steps,
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &RecordingPublisher::default(),
-        )
-        .await;
-        assert!(matches!(outcome, PopulateOutcome::RejectedBadGraph { .. }));
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
-        assert_eq!(open_attention_count(&db, &product_id, &design_id), 1);
-    }
-
-    // ---- enqueue is a no-op when not installed -----------------------------
-
-    #[tokio::test]
-    async fn enqueue_is_noop_when_not_installed() {
-        // The global is never installed in unit tests, so this must not spawn
-        // a populate (and must not panic without a config).
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        enqueue_from_merge(&db, ctx(&product_id, &project_id, &design_id));
-        // No planner run was claimed.
-        assert!(db.live_planner_run_for_project(&project_id).unwrap().is_none());
-    }
-
-    // ---- operator entry points (`boss project plan`) -----------------------
-
-    #[tokio::test]
-    async fn run_operator_stages_tasks_with_caller_operator() {
-        let db = open();
-        let (product_id, project_id, _design_id) = seed(&db);
-        let output = plan_output(vec![ptask("a", "Task A")], vec![], Confidence::High, true);
-        let steps = steps_with(DocFetchOutcomeKind::FromPlan, PlannerOutcomeKind::Success(output));
-        let outcome = Populator::run_operator(
-            &db,
-            &steps,
-            &project_id,
-            DEFAULT_MAX_TASKS,
-            false,
-            &RecordingPublisher::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            outcome,
-            PopulateOutcome::Staged {
-                created: 1,
-                edges: 0,
-                skipped: 0,
-                low_confidence: false,
-            }
-        );
-        let run = db.live_planner_run_for_project(&project_id).unwrap().unwrap();
-        assert_eq!(run.caller, CALLER_OPERATOR);
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 1);
-    }
-
-    #[tokio::test]
-    async fn run_operator_refuses_pre_seeded_without_force() {
-        let db = open();
-        let (product_id, project_id, _design_id) = seed(&db);
-        db.create_task(
-            CreateTaskInput::builder()
-                .product_id(product_id.clone())
-                .project_id(project_id.clone())
-                .name("Hand-written task")
-                .build(),
-        )
-        .unwrap();
-        let steps = steps_with(
-            DocFetchOutcomeKind::FromPlan,
-            PlannerOutcomeKind::Success(plan_output(vec![ptask("a", "Task A")], vec![], Confidence::High, true)),
-        );
-        let outcome = Populator::run_operator(
-            &db,
-            &steps,
-            &project_id,
-            DEFAULT_MAX_TASKS,
-            false,
-            &RecordingPublisher::default(),
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(
-                &outcome,
-                PopulateOutcome::SkippedPreSeeded { existing: 1, tasks }
-                    if tasks.len() == 1 && tasks[0].contains("Hand-written task")
-            ),
-            "unexpected outcome: {outcome:?}"
-        );
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 1);
-    }
-
-    #[tokio::test]
-    async fn run_operator_force_bypasses_pre_seeded_refusal() {
-        let db = open();
-        let (product_id, project_id, _design_id) = seed(&db);
-        db.create_task(
-            CreateTaskInput::builder()
-                .product_id(product_id.clone())
-                .project_id(project_id.clone())
-                .name("Hand-written task")
-                .build(),
-        )
-        .unwrap();
-        let steps = steps_with(
-            DocFetchOutcomeKind::FromPlan,
-            PlannerOutcomeKind::Success(plan_output(vec![ptask("a", "Task A")], vec![], Confidence::High, true)),
-        );
-        let outcome = Populator::run_operator(
-            &db,
-            &steps,
-            &project_id,
-            DEFAULT_MAX_TASKS,
-            true,
-            &RecordingPublisher::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            outcome,
-            PopulateOutcome::Staged {
-                created: 1,
-                edges: 0,
-                skipped: 0,
-                low_confidence: false,
-            }
-        );
-        // The pre-seeded task is preserved alongside the newly staged one.
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 2);
-    }
-
-    // ---- dry-run preview (`boss project plan --dry-run`) -------------------
-
-    #[tokio::test]
-    async fn preview_reports_valid_proposal_without_writing_anything() {
-        let db = open();
-        let (product_id, project_id, _design_id) = seed(&db);
-        let output = plan_output(vec![ptask("a", "Task A")], vec![], Confidence::High, true);
-        let steps = steps_with(DocFetchOutcomeKind::FromPlan, PlannerOutcomeKind::Success(output));
-        let preview = Populator::preview(&db, &steps, &project_id, DEFAULT_MAX_TASKS, false)
-            .await
-            .unwrap();
-        match preview {
-            PreviewOutcome::Valid { output, low_confidence } => {
-                assert_eq!(output.tasks.len(), 1);
-                assert!(!low_confidence);
-            }
-            other => panic!("expected Valid, got {other:?}"),
-        }
-        // Nothing was claimed or written.
-        assert!(db.live_planner_run_for_project(&project_id).unwrap().is_none());
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
-    }
-
-    #[tokio::test]
-    async fn preview_reports_pre_seeded_without_force() {
-        let db = open();
-        let (product_id, project_id, _design_id) = seed(&db);
-        db.create_task(
-            CreateTaskInput::builder()
-                .product_id(product_id.clone())
-                .project_id(project_id.clone())
-                .name("Hand-written task")
-                .build(),
-        )
-        .unwrap();
-        let steps = steps_with(
-            DocFetchOutcomeKind::FromPlan,
-            PlannerOutcomeKind::Success(plan_output(vec![ptask("a", "Task A")], vec![], Confidence::High, true)),
-        );
-        let preview = Populator::preview(&db, &steps, &project_id, DEFAULT_MAX_TASKS, false)
-            .await
-            .unwrap();
-        assert!(matches!(preview, PreviewOutcome::PreSeeded { existing: 1, .. }));
-        assert_eq!(project_task_count(&db, &product_id, &project_id), 1);
-    }
-
-    #[tokio::test]
-    async fn preview_reports_already_populated() {
-        let db = open();
-        let (product_id, project_id, design_id) = seed(&db);
-        let output = plan_output(vec![ptask("a", "Task A")], vec![], Confidence::High, true);
-        let steps = steps_with(DocFetchOutcomeKind::FromPlan, PlannerOutcomeKind::Success(output));
-        // A real run first stages the batch...
-        let first = Populator::run(
-            &db,
-            &steps,
-            &ctx(&product_id, &project_id, &design_id),
-            DEFAULT_MAX_TASKS,
-            &RecordingPublisher::default(),
-        )
-        .await;
-        assert!(matches!(first, PopulateOutcome::Staged { .. }));
-
-        // ...then a preview must report it rather than re-planning.
-        let preview = Populator::preview(&db, &steps, &project_id, DEFAULT_MAX_TASKS, false)
-            .await
-            .unwrap();
-        match preview {
-            PreviewOutcome::AlreadyPopulated { outcome } => assert_eq!(outcome, PLANNER_OUTCOME_STAGED),
-            other => panic!("expected AlreadyPopulated, got {other:?}"),
-        }
-    }
 
     struct PanicIfLlmCalledSteps {
         bg_coordinator_enabled: bool,
     }
 
-    #[async_trait]
     impl PopulatorSteps for PanicIfLlmCalledSteps {
-        async fn fetch_doc(&self, _repo: &str, _path: &str, _git_ref: &str) -> DocFetchOutcome {
-            panic!("materialising a stored project plan must not fetch the design doc for LLM planning");
-        }
-
-        async fn plan(&self, _input: &PlannerInput) -> PlannerOutcome {
-            panic!("materialising a stored project plan must stay deterministic and never invoke the LLM planner");
-        }
-
         fn background_coordinator_enabled(&self) -> bool {
             self.bg_coordinator_enabled
         }

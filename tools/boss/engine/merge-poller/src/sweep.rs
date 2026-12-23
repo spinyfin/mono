@@ -2879,13 +2879,10 @@ pub(crate) async fn mark_merged(
         )
         .await;
 
-        // Auto-populate the project's implementation tasks from the merged
-        // design doc. `on_design_pr_merged` above has just
-        // written the project's design-doc pointer, so the Populator reads
-        // it fresh. The enqueue is cheap and synchronous — it spawns the
-        // multi-second Planner call on a background task so the poller loop
-        // never blocks — and a no-op unless the capability was installed at
-        // engine startup (so unit tests never reach the network).
+        // Materialise the worker-submitted plan after recording the merged
+        // design-doc pointer. The background pass validates the stored plan
+        // and stages tasks; missing or invalid plans create no implementation
+        // work. No model or document-fetch call is made here.
         //
         // Only the initial `design` task triggers this: a postmortem's PR
         // updates the *existing* doc to reflect what already shipped, not a

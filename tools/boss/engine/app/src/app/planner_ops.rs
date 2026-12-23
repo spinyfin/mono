@@ -73,7 +73,7 @@ pub(super) async fn handle_plan_project(ctx: Dispatch, req: FrontendRequest) {
     let max_tasks = cap.unwrap_or(DEFAULT_MAX_TASKS);
 
     let steps = LivePopulatorSteps {
-        utility: server_state.utility_model.clone(),
+        project_plan_worker_recovery_enabled: server_state.feature_flags.is_enabled("project_plan_worker_recovery"),
         background_coordinator_enabled: server_state.feature_flags.is_enabled("background_coordinator"),
         stored_plan_merge_validation_enabled: server_state
             .feature_flags
@@ -132,7 +132,7 @@ pub(super) async fn handle_plan_project(ctx: Dispatch, req: FrontendRequest) {
                 run_id,
                 proposal: None,
             };
-            if staged {
+            if staged || matches!(outcome, PopulateOutcome::DesignRequested { .. }) {
                 let product_id = work_db.get_project(&project_id).ok().map(|project| project.product_id);
                 let revision = publish_work_invalidation(
                     &server_state,
@@ -432,7 +432,7 @@ fn describe_populate_outcome(outcome: &PopulateOutcome) -> (String, String) {
                 "Skipped: project already has {existing} implementation task(s): {}. No approved stored plan is \
                  eligible to merge with these tasks under the current feature flags. Inspect `boss project plan \
                  <project> --dry-run --force` before retrying with `--force`. A stored plan is reused without \
-                 re-planning; only projects without a stored plan invoke the planner.",
+                 re-planning; missing plans require a design worker.",
                 tasks.join(", ")
             ),
         ),
@@ -464,19 +464,13 @@ fn describe_populate_outcome(outcome: &PopulateOutcome) -> (String, String) {
             "The stored project plan was submitted for a different design PR. No tasks were created; inspect the stored plan with `bossctl work project-plan <design-task>` and create the implementation tasks manually (or disable `stored_plan_merge_validation` and re-run `boss project plan <project>` if the stored plan is still accurate)."
                 .to_owned(),
         ),
-        PopulateOutcome::DocMissing => (
+        PopulateOutcome::DesignRequested { task_id } => (
             outcome.tag().to_owned(),
-            "The design doc could not be found (no pointer set, no repo resolvable, or 404 at the merged ref)."
-                .to_owned(),
+            format!("No submitted project plan exists. Design task {task_id} owns plan recovery and must submit it with `boss propose project-plan`. No implementation tasks were created. Inspect that design task for dispatch status."),
         ),
-        PopulateOutcome::FetchFailed => (
+        PopulateOutcome::MissingPlan => (
             outcome.tag().to_owned(),
-            "Could not fetch the design doc from GitHub after retries.".to_owned(),
-        ),
-        PopulateOutcome::Deferred => (
-            outcome.tag().to_owned(),
-            "No tasks were created because GitHub traffic is paused. Run `boss project plan <project>` to populate manually after traffic resumes."
-                .to_owned(),
+            "No submitted project plan exists for this design. No implementation tasks were created. Run `boss project plan <project>` to request a design worker that submits a plan with `boss propose project-plan`.".to_owned(),
         ),
         PopulateOutcome::PlannerFailed { detail } => (outcome.tag().to_owned(), detail.clone()),
         PopulateOutcome::Staged {
@@ -661,9 +655,7 @@ mod tests {
             PopulateOutcome::RejectedInvalidBreakdown {
                 reason: "- entries[0].title: conflicts with existing task Foundation".into(),
             },
-            PopulateOutcome::DocMissing,
-            PopulateOutcome::FetchFailed,
-            PopulateOutcome::Deferred,
+            PopulateOutcome::MissingPlan,
             PopulateOutcome::PlannerFailed {
                 detail: "planner error".into(),
             },
@@ -682,13 +674,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn design_recovery_response_names_worker_and_submission_verb() {
+        let (tag, message) = describe_populate_outcome(&PopulateOutcome::DesignRequested {
+            task_id: "design-recovery".into(),
+        });
+        assert_eq!(tag, "design_requested");
+        assert!(message.contains("design-recovery"));
+        assert!(message.contains("boss propose project-plan"));
+        assert!(message.contains("No implementation tasks were created"));
+    }
+
     // --- describe_populate_outcome: interpolated values -------------------
 
     #[test]
     fn planner_failure_response_preserves_specific_error() {
         for detail in [
-            "planner truncated_output: planner output truncated: stop_reason=max_tokens, output_tokens=65536",
-            "planner invalid_output: tool input did not match the PlannerOutput schema: missing field `notes`",
+            "apply failed: database is locked",
+            "apply failed: dependency cycle with an existing task",
         ] {
             let (tag, message) = describe_populate_outcome(&PopulateOutcome::PlannerFailed { detail: detail.into() });
             assert_eq!(tag, "planner_failed");
@@ -856,13 +859,13 @@ mod tests {
         let event = preview_to_event(
             "proj-1".to_owned(),
             PreviewOutcome::Terminal {
-                outcome: PopulateOutcome::FetchFailed,
-                message: "could not fetch the doc".to_owned(),
+                outcome: PopulateOutcome::MissingPlan,
+                message: "No submitted project plan exists".to_owned(),
             },
         );
         let (_, outcome, message, created, edges, skipped, run_id, proposal) = unwrap_plan_result(event);
-        assert_eq!(outcome, "preview_fetch_failed");
-        assert_eq!(message, "could not fetch the doc");
+        assert_eq!(outcome, "preview_missing_plan");
+        assert_eq!(message, "No submitted project plan exists");
         assert_eq!((created, edges, skipped), (0, 0, 0));
         assert_eq!(run_id, None);
         assert!(proposal.is_none());

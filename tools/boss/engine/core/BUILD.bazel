@@ -817,32 +817,6 @@ rust_test(
     ),
 )
 
-# End-to-end auto-populate fixtures (design task 11). Drives the deterministic
-# Populator -> validate -> Materializer pipeline over real design-doc breakdowns
-# checked in under tests/fixtures/planner/ (embedded via include_str!, hence the
-# compile_data glob).
-rust_test(
-    name = "planner_e2e_fixtures_test",
-    size = "small",
-    timeout = "moderate",
-    srcs = ["tests/planner_e2e_fixtures.rs"],
-    compile_data = glob(["tests/fixtures/planner/**"]),
-    edition = "2024",
-    env = {"HOME": "/tmp"},
-    deps = [
-        ":engine_lib",
-        "//tools/boss/engine/design-doc-fetcher",
-        "//tools/boss/engine/execution-contracts",
-        "//tools/boss/engine/planner-validation",
-        "//tools/boss/engine/work-db-fixtures",
-        "//tools/boss/protocol",
-    ] + all_crate_deps(
-        cargo_only = True,
-        normal = True,
-        normal_dev = True,
-    ),
-)
-
 # Whole-HOME negative assertion: run apart from Claude-provisioning unit tests.
 rust_test(
     name = "worker_setup_trust_isolation_test",

@@ -186,11 +186,11 @@ mod tests {
             provider.resolve(UtilityTask::LiveStatus).unwrap().model,
             "some-tiny-model"
         );
-        // The whole point of per-task selection: the expensive planner call
+        // The whole point of per-task selection: the review-guide call
         // must not follow the cheap summarizer onto a small model.
         assert_eq!(
-            provider.resolve(UtilityTask::Planner).unwrap().model,
-            UtilityTask::Planner.default_model()
+            provider.resolve(UtilityTask::ReviewGuide).unwrap().model,
+            UtilityTask::ReviewGuide.default_model()
         );
     }
 
@@ -198,11 +198,11 @@ mod tests {
     fn blank_override_falls_back_to_the_default() {
         let provider = AnthropicUtilityModel::from_lookup(
             Some("k".to_owned()),
-            lookup_of(&[("BOSS_UTILITY_MODEL_PLANNER", "  ")]),
+            lookup_of(&[("BOSS_UTILITY_MODEL_REVIEW_GUIDE", "  ")]),
         );
         assert_eq!(
-            provider.resolve(UtilityTask::Planner).unwrap().model,
-            UtilityTask::Planner.default_model()
+            provider.resolve(UtilityTask::ReviewGuide).unwrap().model,
+            UtilityTask::ReviewGuide.default_model()
         );
     }
 

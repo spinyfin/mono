@@ -405,7 +405,7 @@ pub(super) fn project_plan_to_planner_output(
             }
             description = description.trim_end().to_owned();
         }
-        crate::planner::insert_footprint_block(&mut description, &footprint_brief);
+        insert_footprint_block(&mut description, &footprint_brief);
         description.push_str(&effort_line);
 
         tasks.push(ProposedTask {
@@ -447,4 +447,13 @@ pub(super) fn project_plan_to_planner_output(
         notes: plan.notes.clone(),
         effort_audit,
     }
+}
+
+fn insert_footprint_block(description: &mut String, brief: &str) {
+    // Task insertion lifts the effort audit into columns and removes its footer.
+    let at = description.find("[effort-classification]").unwrap_or(description.len());
+    description.insert_str(
+        at,
+        &format!("\n\nExpected implementation footprint (from the design):\n{brief}\n\n"),
+    );
 }

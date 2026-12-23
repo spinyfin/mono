@@ -484,8 +484,8 @@ pub(crate) enum ProjectCommand {
     /// found so the verb is usable from CI.
     #[command(name = "lint-design-docs")]
     LintDesignDocs(ProjectLintDesignDocsArgs),
-    /// Run the auto-populate Planner/Materializer for a project — the same
-    /// pipeline the design-PR-merge trigger runs, invoked by hand.
+    /// Materialise a submitted project plan, or request a design worker
+    /// to submit one when no plan exists.
     /// Reuses an approved stored plan without invoking the planner, including
     /// recovery after a pre-seeded-project skip. Existing tasks are preserved
     /// and matching plan rows are deduplicated by name.
@@ -1889,7 +1889,7 @@ pub(crate) struct ProjectPlanArgs {
     #[arg(long)]
     pub(crate) force: bool,
 
-    /// Preview the stored plan (or infer one when absent) and validate without creating anything
+    /// Preview and validate the stored plan; report a missing plan without creating anything
     /// or claiming the project's planner-run idempotency gate.
     #[arg(long)]
     pub(crate) dry_run: bool,

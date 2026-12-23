@@ -59,7 +59,7 @@ impl Fixture {
             })))
             .mount(&self.server)
             .await;
-        let call = self.utility.resolve(UtilityTask::Planner).unwrap();
+        let call = self.utility.resolve(UtilityTask::ReviewGuide).unwrap();
         boss_claude_client::send_messages_raw(
             &call.api_key,
             &serde_json::json!({"model": call.model}),
@@ -113,7 +113,7 @@ async fn a_served_call_is_recorded_once_with_its_usage_and_task() {
     let records = fixture.db.cost_records_for_window(0, i64::MAX).unwrap();
     assert_eq!(records.len(), 1);
     let record = &records[0];
-    assert_eq!(record.execution_kind, "utility:planner");
+    assert_eq!(record.execution_kind, "utility:review_guide");
     assert_eq!(record.input_tokens, Some(100));
     assert_eq!(record.output_tokens, Some(20));
     assert_eq!(record.cache_read_tokens, Some(1_000));

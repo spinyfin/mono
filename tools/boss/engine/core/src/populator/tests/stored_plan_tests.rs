@@ -15,16 +15,7 @@ use crate::work::{CreateExecutionInput, SubmitWorkerProposalInput};
 /// Proves stored-project-plan consumption is purely deterministic and offline.
 struct PanicSteps;
 
-#[async_trait]
-impl PopulatorSteps for PanicSteps {
-    async fn fetch_doc(&self, _repo: &str, _path: &str, _git_ref: &str) -> DocFetchOutcome {
-        panic!("stored project plan must not fetch the design doc from GitHub");
-    }
-
-    async fn plan(&self, _input: &PlannerInput) -> PlannerOutcome {
-        panic!("stored project plan must not invoke the LLM Planner");
-    }
-}
+impl PopulatorSteps for PanicSteps {}
 
 pub(super) fn plan_entry(title: &str) -> ProjectPlanEntry {
     ProjectPlanEntry {
@@ -861,16 +852,7 @@ async fn stored_project_plan_invalid_graph_or_footprint_fails_loudly_without_llm
 /// A `PopulatorSteps` double with `stored_plan_merge_validation` disabled.
 struct MergeValidationOffSteps;
 
-#[async_trait]
 impl PopulatorSteps for MergeValidationOffSteps {
-    async fn fetch_doc(&self, _repo: &str, _path: &str, _git_ref: &str) -> DocFetchOutcome {
-        panic!("stored project plan must not fetch the design doc from GitHub");
-    }
-
-    async fn plan(&self, _input: &PlannerInput) -> PlannerOutcome {
-        panic!("stored project plan must not invoke the LLM Planner");
-    }
-
     fn stored_plan_merge_validation_enabled(&self) -> bool {
         false
     }
