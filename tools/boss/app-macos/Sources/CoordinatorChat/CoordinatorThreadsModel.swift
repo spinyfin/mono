@@ -16,7 +16,8 @@ import Foundation
 @MainActor
 final class CoordinatorThreadsModel: ObservableObject {
     /// Threads shown in the pane for the selected product: open (`active` or
-    /// `reported`), most recently active first.
+    /// `reported`), with active threads grouped above reported threads and
+    /// most recently active first within each group.
     @Published private(set) var visibleThreads: [CoordinatorThreadSummary] = []
     /// Resolved, closed, and expired threads of the selected product.
     @Published private(set) var closedThreads: [CoordinatorThreadSummary] = []
@@ -104,7 +105,11 @@ final class CoordinatorThreadsModel: ObservableObject {
         let scoped = threadsById.values
             .filter { $0.belongs(toProduct: productId) }
             .sorted { ($0.lastActivityAtMs, $0.id) > ($1.lastActivityAtMs, $1.id) }
-        setIfChanged(&visibleThreads, scoped.filter { $0.status.isOpen })
+        let open = scoped.filter { $0.status.isOpen }
+        setIfChanged(
+            &visibleThreads,
+            open.filter { $0.status == .active } + open.filter { $0.status != .active }
+        )
         setIfChanged(&closedThreads, scoped.filter { $0.status.isArchived })
         refreshRevealLabels()
     }
