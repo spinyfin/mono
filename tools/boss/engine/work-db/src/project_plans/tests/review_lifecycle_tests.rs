@@ -1914,7 +1914,7 @@ fn merge_observed_without_head_sha_clears_approval_and_falls_back_to_owner_card(
             params![design, pr_url],
         )
         .unwrap();
-    submit_with_bg(&db, &design, &execution, &plan("Plan missing merged head"), "no-head-1");
+    let prop = submit_with_bg(&db, &design, &execution, &plan("Plan missing merged head"), "no-head-1");
     let binding = claim_review_event(&db, &design);
     db.resolve_structured_gatekeeper_event(
         &binding,
@@ -1926,7 +1926,6 @@ fn merge_observed_without_head_sha_clears_approval_and_falls_back_to_owner_card(
         },
     )
     .unwrap();
-    let prop = db.project_plan_for_design_task(&design).unwrap().unwrap();
     db.connect()
         .unwrap()
         .execute(
