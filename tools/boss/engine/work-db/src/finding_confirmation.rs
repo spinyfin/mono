@@ -2446,10 +2446,10 @@ fn build_confirm_and_reject_effects(
     if records.iter().any(|record| record.id.starts_with("cand_")) {
         return (
             format!(
-                "Saved for consideration in {list}. Choosing \"{accept}\" keeps these records; a candidate is not a scheduled task."
+                "Saved for consideration in {list}. Choosing \"{accept}\" keeps these records; this saved work is not a scheduled task."
             ),
             Some(format!(
-                "Choosing \"{fix}\" removes this PR's deferral and resumes the revision. Candidates shared with another PR stay available to that PR."
+                "Choosing \"{fix}\" removes this PR's deferral and resumes the revision. Saved work shared with another PR stays available to that PR."
             )),
         );
     }

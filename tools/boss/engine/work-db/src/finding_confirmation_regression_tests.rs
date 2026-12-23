@@ -1278,8 +1278,10 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
     assert_eq!(deferral.records[0].status.as_deref(), Some("candidate, unreviewed"));
     assert!(deferral.gives_up.contains("Leaves out of this PR: C1 (high)"));
     assert!(
-        deferral.confirm_effect.contains("candidate, unreviewed")
-            && deferral.confirm_effect.contains("a candidate is not a scheduled task"),
+        deferral.confirm_effect.contains("Saved for consideration")
+            && deferral
+                .confirm_effect
+                .contains("this saved work is not a scheduled task"),
         "unexpected confirm_effect: {}",
         deferral.confirm_effect
     );
