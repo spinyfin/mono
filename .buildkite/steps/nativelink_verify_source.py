@@ -18,6 +18,8 @@ def run(source, recipe, command):
         if not marker.exists() or marker.read_text() != recipe:
             # Only replace managed source trees. The stable paths keep Bazel's
             # output bases and action caches intact across patch revisions.
+            # Nothing builds in the `-hub` tree now; it is listed so agents
+            # that still hold one from an earlier recipe reclaim the space.
             for tree in (source, source.with_name(source.name + '-hub')):
                 if tree.exists():
                     shutil.rmtree(tree)

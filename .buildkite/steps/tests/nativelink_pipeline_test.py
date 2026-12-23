@@ -174,7 +174,7 @@ class PipelineTest(unittest.TestCase):
         pids = self.root / 'pids'
         args = self.root / 'args'
         helper = ROOT / '.buildkite/steps/nativelink_verify_source.py'
-        for tree in ('source', 'source-hub'):
+        for tree in ('first', 'second'):
             for status in (0, 42):
                 with self.subTest(tree=tree, status=status):
                     source = self.root / tree
@@ -244,10 +244,12 @@ class PipelineTest(unittest.TestCase):
                                                  'WORKER_EXIT': str(status)}, capture_output=True)
                     self.assertEqual(result.returncode, status, result.stderr)
                     calls = log.read_text()
-                    self.assertIn('worker --verify-only --src', calls)
+                    role = 'both' if system == 'Linux' else 'worker'
+                    workers = [line for line in calls.splitlines() if line.startswith('worker ')]
+                    self.assertEqual(len(workers), 1, calls)
+                    self.assertIn(f'worker --verify-only --role {role} --src ', workers[0])
                     self.assertNotIn('UNEXPECTED', calls)
                     if status == 0:
-                        self.assertEqual('--role hub' in calls, system == 'Linux')
                         self.assertIn('bazel test //tools/remote-execution/nativelink/release-probe:release-probe_test', calls)
                     else:
                         self.assertNotIn('bazel test', calls)

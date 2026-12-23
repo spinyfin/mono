@@ -191,6 +191,57 @@ class HubCompressionTests(unittest.TestCase):
             self.assertIn('name = "nativelink_info_plist"', build_bazel)
             self.assertIn("-sectcreate,__TEXT,__info_plist", build_bazel)
 
+    def test_both_recipe_tests_each_gate_and_stages_one_binary_for_worker_and_hub(self):
+        def build(role):
+            with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as tmp:
+                root = Path(tmp)
+                checkout, _, version, _ = recipe_fixture(self, root, role=role)
+                calls = root / "calls"
+                bazel = root / "bin/bazel"
+                # Records each invocation; only the first one in a run writes the
+                # stand-in binary. The assertions pin the invocation sequence and
+                # that the staged copies match, not the number of compiles.
+                bazel.write_text(
+                    '#!/bin/bash\n'
+                    'printf "%s " "$@" >> "$CALLS"; echo >> "$CALLS"\n'
+                    '[[ -e bazel-bin/nativelink ]] && exit 0\n'
+                    'mkdir -p bazel-bin\n'
+                    f'printf "#!/bin/sh\\necho nativelink {version}\\n# %s\\n" "$RANDOM$RANDOM" '
+                    '> bazel-bin/nativelink\n'
+                    'chmod 755 bazel-bin/nativelink\n')
+                bazel.chmod(0o755)
+                sha256sum = root / "bin/sha256sum"
+                sha256sum.write_text(
+                    '#!/usr/bin/env python3\nimport hashlib, sys\n'
+                    'print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() + "  " + sys.argv[1])\n')
+                sha256sum.chmod(0o755)
+                # The hermetic test PATH has no `install`, which staging uses.
+                install = root / "bin/install"
+                install.write_text('#!/bin/bash\nset -e\n[[ "$1" == -m ]]\ncp "$3" "$4"\nchmod "$2" "$4"\n')
+                install.chmod(0o755)
+                out = root / "out"
+                env = dict(os.environ, TMPDIR=str(root), CALLS=str(calls), CI_REAL_BAZEL=str(bazel),
+                           CI_BAZEL_STARTUP_FLAGS="", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                           PATH=str(root / "bin") + os.pathsep + os.environ["PATH"])
+                result = subprocess.run(
+                    ["bash", str(root / "recipe/build-worker.sh"), "--role", role,
+                     "--src", str(checkout), "--out", str(out)],
+                    env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                staged = {str(p.relative_to(out)): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+                return [tuple(line.split()) for line in calls.read_text().splitlines()], staged
+
+        worker_calls, _ = build("worker")
+        hub_calls, _ = build("hub")
+        calls, staged = build("both")
+        # Same invocations as the separate roles: every target is kept, and the
+        # worker's test filters never reach the hub's tests.
+        self.assertEqual(calls, worker_calls + hub_calls)
+        self.assertEqual(set(staged), {"nativelink", "nativelink.sha256",
+                                       "hub/nativelink", "hub/nativelink.sha256"})
+        self.assertEqual(staged["nativelink"], staged["hub/nativelink"])
+        self.assertEqual(staged["nativelink.sha256"], staged["hub/nativelink.sha256"])
+
     def test_linux_worker_recipe_stamps_fork_version_and_refuses_darwin_hub(self):
         with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as tmp:
             root = Path(tmp)

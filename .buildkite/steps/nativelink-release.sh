@@ -79,19 +79,17 @@ case "${1:-}" in
       # inherit the lock fd and outlive the job.
       python3 "${repo}/.buildkite/steps/nativelink_verify_source.py" \
         "$source_dir" "$recipe" bash -euo pipefail -c '
-          bash "${1}/../build-worker.sh" --verify-only --src "$2"
-          if [[ "$3" == linux-x86_64 ]]; then
-            bash "${1}/../build-worker.sh" --verify-only --role hub --src "${2}-hub"
-          fi
+          role=worker
+          [[ "$3" != linux-x86_64 ]] || role=both
+          bash "${1}/../build-worker.sh" --verify-only --role "$role" --src "$2"
         ' _ "$release" "$source_dir" "$target"
     elif [[ "$target" == darwin-arm64 ]]; then
       source "${repo}/.buildkite/steps/boss-signing-env.sh"
       load_signing_settings
       with_signing_env bash "${release}/../build-worker.sh" --src "$source_dir" --out "$binaries"
     else
-      bash "${release}/../build-worker.sh" --src "$source_dir" --out "$binaries"
-      bash "${release}/../build-worker.sh" --role hub \
-        --src "${source_dir}-hub" --out "${binaries}/hub"
+      # One compile: this also writes ${binaries}/hub/nativelink for bundle.py.
+      bash "${release}/../build-worker.sh" --role both --src "$source_dir" --out "$binaries"
     fi
     echo "--- :bazel: [nativelink-release] building release probe"
     bazel build --remote_download_outputs=toplevel //tools/remote-execution/nativelink/release-probe:release-probe
