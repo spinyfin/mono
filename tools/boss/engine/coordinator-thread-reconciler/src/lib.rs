@@ -17,7 +17,7 @@ mod selectors;
 mod work;
 pub use completion::reconcile_completed_agents;
 pub use memo::Reconciler;
-pub use work::reconcile_work;
+pub use work::{reconcile_work, reconcile_work_with_notice_policy};
 
 #[derive(Debug, Default)]
 pub struct Changes {

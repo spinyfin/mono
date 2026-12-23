@@ -968,9 +968,9 @@ impl WorkDb {
                     None
                 };
                 let rows = tx.execute(
-                    "UPDATE tasks SET deleted_at = ?2, updated_at = ?2
+                    "UPDATE tasks SET deleted_at = ?2, updated_at = ?2, last_status_actor = ?3
                      WHERE id = ?1 AND deleted_at IS NULL",
-                    params![id, now],
+                    params![id, now, actor],
                 )?;
                 if rows == 0 {
                     bail!("unknown task: {id}");

@@ -9,6 +9,7 @@ use boss_work_db::{
 use boss_work_db_fixtures::WorkDbFixtures;
 
 mod native_completions;
+mod work_notice_provenance;
 
 /// One pass with no memory of earlier ones, as after an engine restart.
 fn reconcile(
