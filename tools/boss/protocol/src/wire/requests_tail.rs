@@ -448,6 +448,13 @@ macro_rules! remaining_requests {
                 reason: Option<String>,
             },
 
+            /// Set the largest number of concurrent Bedrock workers the
+            /// adaptive limit may reach. Not the live limit, which still starts
+            /// at 1 and has to earn each step. The engine refuses values outside
+            /// `1..=upper_bound` of [`crate::BedrockMaxWorkersSetting`] and
+            /// replies with [`crate::FrontendEvent::DriverTrafficSplitResult`].
+            SetBedrockMaxWorkers { max_workers: u32 },
+
             /// Set (or clear) a work item's per-PR `tasks.ci_attempt_budget`
             /// override. Pass `Some(n)` (clamped server-side to `0..=10`) or
             /// `None` (clear → product default applies). Backs

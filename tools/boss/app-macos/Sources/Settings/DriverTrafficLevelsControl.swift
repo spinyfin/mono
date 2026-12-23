@@ -37,9 +37,7 @@ struct DriverTrafficLevelsControl: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let bedrock = chatModel.driverEffectiveRouting.bedrockConcurrency {
-                BedrockConcurrencyNote(concurrency: bedrock)
-            }
+            BedrockConcurrencyControls()
         }
         .padding(.vertical, 2)
         .onDisappear {

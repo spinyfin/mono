@@ -14,6 +14,8 @@ enum BedrockConcurrencyComponentScene {
         "throttled",
         "adaptive-off",
         "cap-disabled",
+        "older-engine",
+        "levels",
     ]
 
     static let scene = ComponentCaptureScene(
@@ -31,37 +33,78 @@ enum BedrockConcurrencyComponentScene {
     static func payload(state: String, now: Int) -> [String: Any] {
         var payload: [String: Any] = ["effective": split]
         var limit: [String: Any] = [
-            "limit": 1, "max_limit": 1, "occupancy": 0, "adaptive_enabled": true,
+            "limit": 1, "max_limit": 2, "occupancy": 0, "adaptive_enabled": true,
         ]
+        var maximum: [String: Any] = ["max_workers": 2, "upper_bound": 8, "cap_enabled": true]
         switch state {
         case "at-limit":
             limit["occupancy"] = 1
         case "throttled":
             limit["max_limit"] = 3
+            maximum["max_workers"] = 3
             limit["occupancy"] = 2
             limit["last_signal_epoch_s"] = now - 1800
             limit["last_signal"] = "DriverThrottlingStorm: 6 of 8 Bedrock requests returned HTTP 429"
         case "adaptive-off":
             limit["max_limit"] = 3
+            maximum["max_workers"] = 3
             limit["adaptive_enabled"] = false
         case "cap-disabled":
+            maximum["cap_enabled"] = false
+            payload["bedrock_max_workers"] = maximum
+            return payload
+        case "older-engine":
+            limit["max_limit"] = 1
+            payload["bedrock_concurrency"] = limit
             return payload
         default:
             break
         }
         payload["bedrock_concurrency"] = limit
+        payload["bedrock_max_workers"] = maximum
         return payload
+    }
+
+    /// The levels control is the default Driver Traffic variant; every other
+    /// state renders the percentage rows.
+    private static func showLevels(_ model: ChatViewModel) {
+        model.featureFlags = [
+            FeatureFlag(
+                name: "driver_traffic_levels",
+                description: "",
+                category: "dispatch",
+                defaultEnabled: true,
+                enabled: true,
+                capabilityPresent: true
+            ),
+        ]
+        model.driverTrafficLevels = DriverTrafficLevelsStatus(
+            custom: false, lastOn: nil,
+            levels: DriverTrafficLevels(
+                claude: .normal, codex: .normal, grok: .off, agy: .off,
+                agy3p: .off, kiro: .off, bedrock: .aLittle
+            ),
+            preview: false
+        )
+        model.driverTrafficLevelsKnown = true
     }
 
     static func makeView(state: String, size: CGSize) -> some View {
         let model = ComponentCaptureContext.makeDisconnectedModel()
         model.driverTrafficSplit = DriverTrafficSplit.decode(split) ?? model.driverTrafficSplit
+        if state == "levels" {
+            showLevels(model)
+        }
         model.driverEffectiveRouting = DriverEffectiveRouting.decode(
             from: payload(state: state, now: Int(Date().timeIntervalSince1970))
         )
         return Form {
             Section("Driver Traffic") {
-                DriverTrafficSplitRow()
+                if state == "levels" {
+                    DriverTrafficLevelsControl()
+                } else {
+                    DriverTrafficSplitRow()
+                }
             }
             DriverQuotaSection()
         }

@@ -12,8 +12,9 @@ pub const RANK: u32 = 1032;
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: BEDROCK_ADAPTIVE_CONCURRENCY_FLAG,
     description: "Enable adaptive Amazon Bedrock concurrency transitions (activity-gated \
-        step-up when max_limit > 1 and storm / terminal-429 step-down). Off pins Bedrock \
-        to a static 1-worker concurrency cap and never uncaps it.",
+        step-up toward the Bedrock maximum workers setting and storm / terminal-429 \
+        step-down). Off pins Bedrock to a static 1-worker concurrency cap, whatever that \
+        maximum is, and never uncaps it.",
     category: "dispatch",
     default_enabled: true,
     capability_id: None,

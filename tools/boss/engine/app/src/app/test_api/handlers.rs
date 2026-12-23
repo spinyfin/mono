@@ -133,6 +133,7 @@ pub mod engine_meta {
         handle_set_dispatch_concurrency,
         handle_get_driver_quota_usage,
         handle_get_driver_traffic_split,
+        handle_set_bedrock_max_workers,
         handle_sol_comparison_report,
         handle_codex_sol_percentage,
         handle_get_review_drivers,

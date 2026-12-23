@@ -208,6 +208,90 @@ final class DriverTrafficSplitTests: XCTestCase {
         XCTAssertNil(DriverEffectiveRouting.decode(from: [:]).bedrockConcurrency)
     }
 
+    func testDecodesBedrockMaximumAndToleratesAnOlderEngine() throws {
+        let routing = DriverEffectiveRouting.decode(from: [
+            "bedrock_max_workers": ["max_workers": 2, "upper_bound": 8, "cap_enabled": true],
+        ])
+        let setting = try XCTUnwrap(routing.bedrockMaxWorkers)
+        XCTAssertEqual(setting, BedrockMaxWorkersSetting(maxWorkers: 2, upperBound: 8, capEnabled: true))
+        XCTAssertEqual(setting.range, 1...8)
+
+        let older = DriverEffectiveRouting.decode(from: [
+            "bedrock_concurrency": ["limit": 1, "max_limit": 1, "occupancy": 0, "adaptive_enabled": true],
+        ])
+        XCTAssertNil(older.bedrockMaxWorkers)
+        XCTAssertNotNil(older.bedrockConcurrency)
+    }
+
+    func testBedrockWorkersStateExplainsALimitBelowTheMaximum() {
+        var state = BedrockWorkersState(
+            setting: BedrockMaxWorkersSetting(maxWorkers: 2, upperBound: 8, capEnabled: true),
+            concurrency: BedrockConcurrencyLimit(limit: 1, maxLimit: 2, occupancy: 1, adaptiveEnabled: true)
+        )
+        XCTAssertTrue(state.isEditable)
+        XCTAssertEqual(state.notes.first, "The current limit is 1, below the maximum of 2.")
+        XCTAssertTrue(state.notes.contains { $0.contains("30 active minutes") }, "\(state.notes)")
+        XCTAssertFalse(state.notes.contains { $0.hasPrefix("Running workers") })
+
+        // Lowered below the running workers: none of them is stopped.
+        state.setting.maxWorkers = 1
+        state.concurrency?.occupancy = 2
+        XCTAssertFalse(state.notes.contains { $0.hasPrefix("The current limit") })
+        XCTAssertTrue(state.notes.contains { $0.hasPrefix("Running workers are not stopped") })
+    }
+
+    func testBedrockWorkersStateIsReadOnlyWithEitherKillSwitchOff() {
+        let setting = BedrockMaxWorkersSetting(maxWorkers: 3, upperBound: 8, capEnabled: true)
+        let pinned = BedrockWorkersState(
+            setting: setting,
+            concurrency: BedrockConcurrencyLimit(limit: 1, maxLimit: 3, occupancy: 0, adaptiveEnabled: false)
+        )
+        XCTAssertFalse(pinned.isEditable)
+        XCTAssertEqual(
+            pinned.notes,
+            ["Adaptive concurrency is off, so the limit is fixed at 1 whatever the maximum is."]
+        )
+
+        var uncapped = BedrockWorkersState(setting: setting, concurrency: nil)
+        uncapped.setting.capEnabled = false
+        XCTAssertFalse(uncapped.isEditable)
+        XCTAssertEqual(
+            uncapped.notes,
+            ["The Bedrock concurrency cap is off, so no limit on Bedrock workers is enforced."]
+        )
+    }
+
+    @MainActor
+    func testSettingBedrockMaximumSendsTheRequestAndLeavesTheValueToTheEngine() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-bedrock-max-\(UUID().uuidString).sock")
+        var sent: [[String: Any]] = []
+        model.engine.outboundRecorder = { sent.append($0) }
+        let shown = BedrockMaxWorkersSetting(maxWorkers: 2, upperBound: 8, capEnabled: true)
+        model.driverEffectiveRouting.bedrockMaxWorkers = shown
+
+        model.setBedrockMaxWorkers(3)
+
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent.first?["type"] as? String, "set_bedrock_max_workers")
+        XCTAssertEqual(sent.first?["max_workers"] as? Int, 3)
+        XCTAssertEqual(model.driverEffectiveRouting.bedrockMaxWorkers, shown)
+    }
+
+    @MainActor
+    func testBedrockMaximumStepperRendersOnlyWhenTheEngineReportsASetting() throws {
+        var routing = DriverEffectiveRouting.empty
+        routing.bedrockConcurrency = BedrockConcurrencyLimit(
+            limit: 1, maxLimit: 2, occupancy: 0, adaptiveEnabled: true
+        )
+        _ = try renderAndAssertStructure(
+            split: .engineDefault, routing: routing, outputFilename: "bedrock-older-engine.png"
+        )
+        routing.bedrockMaxWorkers = BedrockMaxWorkersSetting(maxWorkers: 2, upperBound: 8, capEnabled: true)
+        _ = try renderAndAssertStructure(
+            split: .engineDefault, routing: routing, outputFilename: "bedrock-maximum.png"
+        )
+    }
+
     func testBedrockConcurrencyBelowLimitReportsNoOverflow() {
         var bedrock = BedrockConcurrencyLimit(
             limit: 1, maxLimit: 1, occupancy: 0, adaptiveEnabled: true
@@ -242,7 +326,9 @@ final class DriverTrafficSplitTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         let height = host.fittingSize.height
         XCTAssertGreaterThan(height, 120)
-        XCTAssertLessThan(height, quota == nil ? 440 : 1400)
+        // The Bedrock block under the shares adds its own stepper and lines.
+        let maximumSteppers = routing.bedrockMaxWorkers == nil ? 0 : 1
+        XCTAssertLessThan(height, quota == nil ? 440 + CGFloat(maximumSteppers) * 200 : 1400)
         host.frame.size.height = height
         host.layoutSubtreeIfNeeded()
 
@@ -260,7 +346,11 @@ final class DriverTrafficSplitTests: XCTestCase {
         }
         walkViews(host)
         if quota == nil { XCTAssertEqual(toggleCount, 0, "DriverTrafficSplitRow must have no launch-flag toggles") }
-        XCTAssertEqual(stepperCount, quota == nil ? DriverSlug.allCases.count : 0, "DriverTrafficSplitRow must render one stepper per driver")
+        XCTAssertEqual(
+            stepperCount,
+            quota == nil ? DriverSlug.allCases.count + maximumSteppers : 0,
+            "DriverTrafficSplitRow must render one stepper per driver, plus the Bedrock maximum when reported"
+        )
 
         // Each capture must paint the whole host, including unchanged labels
         // when two successive fixtures differ only in their percentages.

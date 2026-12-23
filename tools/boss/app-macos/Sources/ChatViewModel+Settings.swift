@@ -46,6 +46,12 @@ extension ChatViewModel {
         engine.sendGetCodexSolPercentage()
     }
 
+    /// Ask the engine to change Bedrock's maximum workers. The engine owns the
+    /// value; its reply updates `driverEffectiveRouting`.
+    func setBedrockMaxWorkers(_ maxWorkers: Int) {
+        engine.sendSetBedrockMaxWorkers(maxWorkers)
+    }
+
     func setCodexSolPercentage(_ percentage: Int) {
         engine.sendSetCodexSolPercentage(percentage)
     }

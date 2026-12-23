@@ -1082,6 +1082,8 @@ R::RevokeDecision { .. } => ordered_replayable(WorkerAccess::Coordinator, Progre
 R::RunAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::SendInputToWorker { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetAutomationPaused { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::SetBedrockMaxWorkers { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+    .with_coordinator(CoordinatorAccess::InteractiveConditional),
 R::SetCiBudget { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::SetCodexSolPercentage { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
     .with_coordinator(CoordinatorAccess::InteractiveConditional),
@@ -1173,6 +1175,7 @@ fn conditional_coordinator_policy_covers_flag_and_allocation_mutations() {
             level: crate::DriverTrafficLevel::ALot,
         },
         FrontendRequest::SetCodexSolPercentage { percentage: 50 },
+        FrontendRequest::SetBedrockMaxWorkers { max_workers: 2 },
     ] {
         let contract = request_contract(&request);
         assert_eq!(
@@ -1222,6 +1225,7 @@ fn coordinator_access_classifies_flag_and_allocation_rpcs() {
             level: crate::DriverTrafficLevel::ALot,
         },
         FrontendRequest::SetCodexSolPercentage { percentage: 50 },
+        FrontendRequest::SetBedrockMaxWorkers { max_workers: 2 },
     ] {
         assert_eq!(
             request_contract(&request).coordinator,

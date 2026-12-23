@@ -118,6 +118,11 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
                     .last_signal("HTTP 429")
                     .build(),
             ),
+            bedrock_max_workers: Some(crate::BedrockMaxWorkersSetting {
+                max_workers: 3,
+                upper_bound: 8,
+                cap_enabled: true,
+            }),
             pacing: Vec::new(),
         },
     };
@@ -138,6 +143,10 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
             "last_signal_epoch_s": 1_000,
             "last_signal": "HTTP 429",
         })
+    );
+    assert_eq!(
+        v["bedrock_max_workers"],
+        serde_json::json!({ "max_workers": 3, "upper_bound": 8, "cap_enabled": true })
     );
     match serde_json::from_value::<FrontendEvent>(v).unwrap() {
         FrontendEvent::DriverTrafficSplitResult { split, routing, levels } => {

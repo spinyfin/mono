@@ -147,6 +147,41 @@ async fn set_driver_traffic_split_replies_and_publishes_to_subscribers() {
     );
 }
 
+#[tokio::test]
+async fn set_bedrock_max_workers_replies_publishes_and_refuses_values_out_of_bounds() {
+    let (state, _dir) = test_server_state();
+    let caller = make_session_sink();
+    let subscriber = make_session_sink();
+    for (id, sink) in [("caller", &caller), ("subscriber", &subscriber)] {
+        state.topic_broker.register_session(id, sink.clone()).await;
+    }
+    state
+        .topic_broker
+        .subscribe("subscriber", &[boss_protocol::TOPIC_DRIVER_TRAFFIC_SPLIT.to_owned()])
+        .await;
+    let set = |request_id: &str, max_workers: u32| {
+        engine_meta::handle_set_bedrock_max_workers(
+            state.dispatch_ctx(&caller, "caller", request_id),
+            FrontendRequest::SetBedrockMaxWorkers { max_workers },
+        )
+    };
+    let reported = |event: FrontendEvent| match event {
+        FrontendEvent::DriverTrafficSplitResult { routing, .. } => routing.bedrock_max_workers.unwrap().max_workers,
+        other => panic!("expected split result, got {other:?}"),
+    };
+
+    set("raise", 4).await;
+    assert_eq!(reported(next_split_event(&caller, Some("raise")).await), 4);
+    assert_eq!(reported(next_split_event(&subscriber, None).await), 4);
+
+    set("too-high", boss_work_db::BEDROCK_MAX_WORKERS_UPPER_BOUND + 1).await;
+    match next_split_event(&caller, Some("too-high")).await {
+        FrontendEvent::WorkError { message } => assert!(message.contains("between 1 and 8"), "{message}"),
+        other => panic!("expected refusal, got {other:?}"),
+    }
+    assert_eq!(state.work_db.bedrock_concurrency_status().unwrap().max_limit, 4);
+}
+
 fn quota_signal(reset: i64) -> boss_engine_driver::ProviderLimitSignal {
     boss_engine_driver::ProviderLimitSignal {
         kind: boss_engine_driver::ProviderLimitKind::QuotaExhausted,

@@ -109,9 +109,9 @@ fn parse_set_spec(spec: &str) -> Result<DriverTrafficSplit> {
 }
 
 #[derive(Debug)]
-struct TrafficSplitView {
+pub(crate) struct TrafficSplitView {
     split: DriverTrafficSplit,
-    routing: DriverEffectiveRouting,
+    pub(crate) routing: DriverEffectiveRouting,
     levels: DriverTrafficLevelsStatus,
 }
 
@@ -142,7 +142,7 @@ fn view_from_event(event: FrontendEvent) -> Result<TrafficSplitView> {
     }
 }
 
-async fn request(socket_path: &Option<String>, request: FrontendRequest) -> Result<TrafficSplitView> {
+pub(crate) async fn request(socket_path: &Option<String>, request: FrontendRequest) -> Result<TrafficSplitView> {
     let mut client = super::connect(socket_path).await?;
     let event = client
         .send_request(&request)
@@ -666,6 +666,7 @@ mod tests {
                 all_unavailable: false,
                 kiro_concurrency: None,
                 bedrock_concurrency: None,
+                bedrock_max_workers: None,
                 pacing: Vec::new(),
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -692,6 +693,7 @@ mod tests {
                 all_unavailable: true,
                 kiro_concurrency: None,
                 bedrock_concurrency: None,
+                bedrock_max_workers: None,
                 pacing: Vec::new(),
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -730,6 +732,7 @@ mod tests {
                     last_signal: "CREDIT_CONSUMPTION_RATE_EXCEEDED".into(),
                 }),
                 bedrock_concurrency: None,
+                bedrock_max_workers: None,
                 pacing: Vec::new(),
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -1172,6 +1175,7 @@ mod tests {
                 all_unavailable: false,
                 kiro_concurrency: None,
                 bedrock_concurrency: None,
+                bedrock_max_workers: None,
                 pacing: vec![status.clone()],
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -1227,6 +1231,7 @@ mod tests {
                         all_unavailable: false,
                         kiro_concurrency: None,
                         bedrock_concurrency: None,
+                        bedrock_max_workers: None,
                         pacing: vec![
                             DriverPacingStatus::builder()
                                 .driver("claude")
