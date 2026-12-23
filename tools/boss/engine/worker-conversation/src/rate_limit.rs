@@ -26,7 +26,7 @@ struct Call {
 struct Response {
     ts_ms: u64,
     backoff_ms: u64,
-    recovered: bool,
+    status: u16,
 }
 
 pub(crate) struct RateLimits {
@@ -58,10 +58,11 @@ impl RateLimits {
         let ts_ms = u64::try_from(event.ts_ms).unwrap_or(0);
         let throttled = event.status == 429;
         let mut evicted = false;
+        // Any other status ends a request, well or badly.
         let open = self
             .calls
             .iter()
-            .rposition(|call| call.id == event.call_id && !call.latest.recovered);
+            .rposition(|call| call.id == event.call_id && call.latest.status == 429);
         let index = match open {
             Some(index) => index,
             None if throttled && new_calls => {
@@ -85,7 +86,7 @@ impl RateLimits {
         call.latest = Response {
             ts_ms,
             backoff_ms: event.backoff_ms,
-            recovered: !throttled,
+            status: event.status,
         };
         Observed {
             changed: Some(notice_id(&call.id)),
@@ -103,13 +104,15 @@ impl RateLimits {
         }
     }
 
+    /// Requests in a backoff begun at or after `since_ts_ms`.
+    fn waiting_calls(&self, since_ts_ms: u64) -> impl Iterator<Item = &Call> {
+        self.calls.iter().filter(move |call| call.waiting(Some(since_ts_ms)))
+    }
+
     /// The newest backoff still being waited out, when nothing has reached the
     /// journal since. Each request waits on its own.
-    pub(crate) fn waiting(&self, last_record_ts_ms: u64) -> Option<CoordinatorChatApiRetry> {
-        let outstanding = self.calls.iter().filter(|call| {
-            !call.latest.recovered && call.latest.backoff_ms > 0 && call.latest.ts_ms >= last_record_ts_ms
-        });
-        outstanding
+    pub(crate) fn waiting(&self, since_ts_ms: u64) -> Option<CoordinatorChatApiRetry> {
+        self.waiting_calls(since_ts_ms)
             .max_by_key(|call| call.latest.ts_ms)
             .map(|call| CoordinatorChatApiRetry {
                 attempt: call.attempts,
@@ -119,18 +122,28 @@ impl RateLimits {
             })
     }
 
+    /// The ids of the notices of [`Self::waiting_calls`].
+    pub(crate) fn waiting_ids(&self, since_ts_ms: u64) -> impl Iterator<Item = String> + '_ {
+        self.waiting_calls(since_ts_ms).map(|call| notice_id(&call.id))
+    }
+
+    /// The ids of notices that stop waiting once the journal moves from
+    /// `since_ts_ms` to `ts_ms`.
+    pub(crate) fn lapsed(&self, since_ts_ms: u64, ts_ms: u64) -> impl Iterator<Item = String> + '_ {
+        self.waiting_calls(since_ts_ms)
+            .filter(move |call| call.latest.ts_ms < ts_ms)
+            .map(|call| notice_id(&call.id))
+    }
+
     /// Notices, placed after the last record when not yet anchored.
-    pub(crate) fn items(&self, last_seq: u64) -> impl Iterator<Item = CoordinatorChatItem> + '_ {
+    /// `waiting_since` is `None` when no retry can still be waiting.
+    pub(crate) fn items(
+        &self,
+        last_seq: u64,
+        waiting_since: Option<u64>,
+    ) -> impl Iterator<Item = CoordinatorChatItem> + '_ {
         self.calls.iter().map(move |call| {
-            let attempts = call.attempts;
-            let outcome = if call.latest.recovered {
-                format!("succeeded after {attempts} rate-limited attempt(s)")
-            } else if call.latest.backoff_ms == 0 {
-                format!("gave up after {attempts} rate-limited attempt(s)")
-            } else {
-                let seconds = call.latest.backoff_ms as f64 / 1000.0;
-                format!("attempt {attempts}, waiting {seconds:.1}s to retry")
-            };
+            let outcome = call.outcome(waiting_since);
             let seq = call.anchor_seq.unwrap_or(last_seq);
             CoordinatorChatItem {
                 id: notice_id(&call.id),
@@ -146,6 +159,32 @@ impl RateLimits {
                 }),
             }
         })
+    }
+}
+
+impl Call {
+    /// Whether the request is in a backoff it may still come out of.
+    fn waiting(&self, since_ts_ms: Option<u64>) -> bool {
+        self.latest.status == 429
+            && self.latest.backoff_ms > 0
+            && since_ts_ms.is_some_and(|since| self.latest.ts_ms >= since)
+    }
+
+    /// What became of the request, for its notice.
+    fn outcome(&self, waiting_since: Option<u64>) -> String {
+        let attempts = self.attempts;
+        let after = format!("after {attempts} rate-limited attempt(s)");
+        match self.latest.status {
+            429 if self.latest.backoff_ms == 0 => format!("gave up {after}"),
+            429 if self.waiting(waiting_since) => {
+                let seconds = self.latest.backoff_ms as f64 / 1000.0;
+                format!("attempt {attempts}, waiting {seconds:.1}s to retry")
+            }
+            // The plugin records nothing when a backoff is interrupted.
+            429 => format!("abandoned {after}"),
+            200..300 => format!("succeeded {after}"),
+            status => format!("failed with HTTP {status} {after}"),
+        }
     }
 }
 

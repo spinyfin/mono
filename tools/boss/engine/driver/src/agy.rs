@@ -784,12 +784,12 @@ impl AgentDriver for AgyDriver {
         crate::provider_limit::last_error_lines_from_file(&path)
     }
 
-    // All typed delivery uses the engine's blocking-dialog guard and Enter
-    // submit key; a probe must never answer an approval or trust dialog.
     fn pane_conversation(&self, _run_id: &str) -> Option<crate::PaneConversation> {
         Some(crate::PaneConversation::TerminalInterface)
     }
 
+    // All typed delivery uses the engine's blocking-dialog guard and Enter
+    // submit key; a probe must never answer an approval or trust dialog.
     fn probe(&self) -> super::ProbeDelivery {
         super::ProbeDelivery::PaneText
     }

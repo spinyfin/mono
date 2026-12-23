@@ -18,7 +18,6 @@ use crate::tail::{Chunk, LineTail};
 use crate::translate::{Step, Translator};
 use crate::{Limits, RunInfo, sanitize};
 
-const SIDECAR: &str = "throttle-events.jsonl";
 const SKIPPED: &str = "A record too large to show was left out of this conversation";
 /// Bytes of one message or thought the reducer keeps. At four bytes a
 /// character this is past what [`sanitize`] sends, so a credential cut here is
@@ -100,6 +99,11 @@ impl Feed {
             if !info.secrets.contains(secret) {
                 info.secrets.push(secret.clone());
             }
+        }
+        // A request still waiting when the run ends was abandoned.
+        if info.live != self.info.live && self.outbox.loaded {
+            let waiting = self.fold.rate_limits.waiting_ids(self.fold.last_record_ts_ms);
+            self.outbox.changed.extend(waiting);
         }
         self.info = info;
         if added || moved {
@@ -205,6 +209,10 @@ impl Feed {
     fn apply(&mut self, record: WireRecord) {
         let previous_seq = self.fold.reducer.state().last_seq;
         self.fold.rate_limits.anchor(record.ts_ms, previous_seq);
+        if self.outbox.loaded {
+            let lapsed = self.fold.rate_limits.lapsed(self.fold.last_record_ts_ms, record.ts_ms);
+            self.outbox.changed.extend(lapsed);
+        }
         self.fold.last_record_ts_ms = record.ts_ms;
         for step in self.fold.translator.translate(record) {
             match step {
@@ -253,7 +261,7 @@ impl Feed {
     /// sharing a `seq` stay on one page, so paging by `seq` skips nothing.
     pub(crate) fn page(&self, before_seq: Option<u64>, limit: usize) -> WorkerConversationView {
         let mut items: Vec<CoordinatorChatItem> = self.fold.reducer.items().to_vec();
-        items.extend(self.fold.rate_limits.items(self.fold.reducer.state().last_seq));
+        items.extend(self.rate_limit_items());
         items.sort_by_key(|item| item.seq);
         items.retain(|item| before_seq.is_none_or(|before| item.seq < before));
         let view = WorkerConversationView {
@@ -285,9 +293,7 @@ impl Feed {
     pub(crate) fn updates(&mut self) -> Vec<WorkerConversationView> {
         let changed = std::mem::take(&mut self.outbox.changed);
         let mut items: Vec<CoordinatorChatItem> = self
-            .fold
-            .rate_limits
-            .items(self.fold.reducer.state().last_seq)
+            .rate_limit_items()
             // A reset replaces everything the viewer holds.
             .filter(|item| self.outbox.reset || changed.contains(&item.id))
             .collect();
@@ -336,18 +342,31 @@ impl Feed {
     /// A view with everything but its items.
     fn status(&self) -> WorkerConversationView {
         let mut state = self.fold.reducer.state().clone();
-        if self.info.live {
-            if let Some(retry) = self.fold.rate_limits.waiting(self.fold.last_record_ts_ms) {
-                state.api_retry = Some(retry);
+        match self.waiting_since() {
+            Some(since) => {
+                if let Some(retry) = self.fold.rate_limits.waiting(since) {
+                    state.api_retry = Some(retry);
+                }
             }
-        } else {
-            state.api_retry = None;
+            None => state.api_retry = None,
         }
         WorkerConversationView {
             state: sanitize::state(state),
             run_status: Some(self.info.status.clone()),
             ..Default::default()
         }
+    }
+
+    /// A retry can only still be waiting in a live run, and only if nothing
+    /// has reached the journal since its `429`.
+    fn waiting_since(&self) -> Option<u64> {
+        self.info.live.then_some(self.fold.last_record_ts_ms)
+    }
+
+    fn rate_limit_items(&self) -> impl Iterator<Item = CoordinatorChatItem> + '_ {
+        self.fold
+            .rate_limits
+            .items(self.fold.reducer.state().last_seq, self.waiting_since())
     }
 
     fn in_progress(&self) -> Option<CoordinatorChatInProgressMessage> {
@@ -361,7 +380,7 @@ impl Feed {
 fn tails(info: &RunInfo) -> Tails {
     Tails {
         journal: LineTail::new(info.journal.clone(), info.root.clone()),
-        sidecar: LineTail::new(info.journal.with_file_name(SIDECAR), info.root.clone()),
+        sidecar: LineTail::new(info.throttle_events.clone(), info.root.clone()),
         pending: VecDeque::new(),
         drained: false,
     }

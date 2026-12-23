@@ -1083,6 +1083,7 @@ fn opencode_run(state: &TestServer) -> (String, std::path::PathBuf, std::path::P
     let Some(boss_engine_driver::PaneConversation::ConversationFeed {
         journal: Some(journal),
         launch_credential: Some(credential),
+        ..
     }) = boss_engine_driver::DriverRegistry::shared()
         .require_for_runtime_state("bedrock", Some(&runtime))
         .unwrap()

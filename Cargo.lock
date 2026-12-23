@@ -2087,6 +2087,7 @@ dependencies = [
 name = "boss-engine-worker-conversation"
 version = "0.1.0"
 dependencies = [
+ "bon",
  "boss-agent-host",
  "boss-bedrock-throttle",
  "boss-engine-coordinator-chat",

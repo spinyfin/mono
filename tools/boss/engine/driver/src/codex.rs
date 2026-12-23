@@ -2679,13 +2679,13 @@ impl AgentDriver for CodexDriver {
         extract_codex_provider_limit(text, now_epoch_s)
     }
 
-    /// Probes are typed into the tmux pane via `send-keys`, at a turn
-    /// boundary or into the mid-turn composer, which the TUI buffers
-    /// (see [`Self::mid_turn_pane_input`]).
     fn pane_conversation(&self, _run_id: &str) -> Option<crate::PaneConversation> {
         Some(crate::PaneConversation::TerminalInterface)
     }
 
+    /// Probes are typed into the tmux pane via `send-keys`, at a turn
+    /// boundary or into the mid-turn composer, which the TUI buffers
+    /// (see [`Self::mid_turn_pane_input`]).
     fn probe(&self) -> ProbeDelivery {
         ProbeDelivery::PaneText
     }

@@ -34,24 +34,30 @@ impl RunSource for Runs {
         match conversation {
             Some(PaneConversation::ConversationFeed {
                 journal: Some(journal),
+                throttle_events: Some(throttle_events),
                 launch_credential,
-            }) => Ok(RunInfo {
-                journal,
-                root: driver
-                    .map(|driver| driver.transcript_containment_root(run_id))
-                    .transpose()
-                    .map_err(|_| "this run's conversation cannot be located".to_owned())?
-                    .flatten(),
-                status: execution.status.as_str().to_owned(),
-                live: !execution.status.is_terminal(),
+            }) => Ok(RunInfo::builder()
+                .journal(journal)
+                .throttle_events(throttle_events)
+                .maybe_root(
+                    driver
+                        .map(|driver| driver.transcript_containment_root(run_id))
+                        .transpose()
+                        .map_err(|_| "this run's conversation cannot be located".to_owned())?
+                        .flatten(),
+                )
+                .status(execution.status.as_str())
+                .live(!execution.status.is_terminal())
                 // The one the run started with, and the current one in case
                 // the run has seen it since.
-                secrets: launch_credential
-                    .and_then(|path| read_launch_credential(&path))
-                    .into_iter()
-                    .chain(boss_engine_driver::read_bedrock_bearer_token())
-                    .collect(),
-            }),
+                .secrets(
+                    launch_credential
+                        .and_then(|path| read_launch_credential(&path))
+                        .into_iter()
+                        .chain(boss_engine_driver::read_bedrock_bearer_token())
+                        .collect(),
+                )
+                .build()),
             Some(PaneConversation::TerminalInterface) => {
                 Err("this run's pane shows the agent's own terminal interface".to_owned())
             }

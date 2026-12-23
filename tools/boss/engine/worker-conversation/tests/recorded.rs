@@ -40,13 +40,14 @@ struct Source {
 
 impl RunSource for Source {
     fn lookup(&self, _run_id: &str) -> Result<RunInfo, String> {
-        Ok(RunInfo {
-            journal: self.journal.clone(),
-            root: self.journal.parent().map(Path::to_path_buf),
-            status: if self.live { "running" } else { "completed" }.to_owned(),
-            live: self.live,
-            secrets: self.secrets.clone(),
-        })
+        Ok(RunInfo::builder()
+            .journal(self.journal.clone())
+            .throttle_events(self.journal.with_file_name("throttle-events.jsonl"))
+            .maybe_root(self.journal.parent().map(Path::to_path_buf))
+            .status(if self.live { "running" } else { "completed" })
+            .live(self.live)
+            .secrets(self.secrets.clone())
+            .build())
     }
 }
 
@@ -171,7 +172,87 @@ async fn a_live_run_shows_the_rate_limit_it_is_waiting_out() {
             .any(|text| text.ends_with("waiting 0.3s to retry"))
     );
 
-    assert_eq!(whole(source(dir.path())).await.state.api_retry, None);
+    let ended = whole(source(dir.path())).await;
+    assert_eq!(ended.state.api_retry, None);
+    assert_abandoned(&ended.items);
+}
+
+fn assert_abandoned(items: &[CoordinatorChatItem]) {
+    let notices = notices(items);
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.ends_with("abandoned after 1 rate-limited attempt(s)")),
+        "{notices:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limited_request_that_then_errors_is_not_reported_as_succeeded() {
+    let dir = recorded(6);
+    let now = record_times()[5];
+    for status in [403, 500, 503] {
+        let sidecar = throttle(now + 1, "call", 429, 500) + &throttle(now + 2, "call", status, 0);
+        std::fs::write(dir.path().join("throttle-events.jsonl"), sidecar).unwrap();
+        let view = whole(source(dir.path())).await;
+        let expected =
+            format!("Rate limited by Bedrock (HTTP 429): failed with HTTP {status} after 1 rate-limited attempt(s)");
+        let notices = notices(&view.items);
+        assert!(notices.contains(&expected.as_str()), "{notices:?}");
+    }
+}
+
+/// Follows a run waiting out a `429`, then expects `end` to have the viewer
+/// told the retry was abandoned.
+async fn follow_until_abandoned(end: impl FnOnce(&Path, &AtomicBool)) {
+    let dir = recorded(6);
+    let sidecar = throttle(record_times()[5] + 1, "call", 429, 500);
+    std::fs::write(dir.path().join("throttle-events.jsonl"), sidecar).unwrap();
+    let live = Arc::new(AtomicBool::new(true));
+    let limits = Limits {
+        poll: Duration::from_millis(5),
+        ..Default::default()
+    };
+    let viewer = Viewer::default();
+    viewer.watching.store(true, Ordering::SeqCst);
+    let engine = Arc::new(ConversationHub::new(Ending(source(dir.path()), live.clone()), limits));
+    engine.follow(RUN, viewer.clone());
+    let mut held = by_id(&engine.page(RUN, None, None).await);
+    let id = "rate-limit-call";
+    let text = |held: &BTreeMap<String, CoordinatorChatItem>| notices(&[held[id].clone()])[0].to_owned();
+    assert!(text(&held).ends_with("to retry"), "{}", text(&held));
+
+    end(dir.path(), &live);
+
+    until("the abandoned notice", || {
+        for view in viewer.views.lock().unwrap().iter() {
+            merge(&mut held, view);
+        }
+        text(&held).ends_with("abandoned after 1 rate-limited attempt(s)")
+    })
+    .await;
+    viewer.watching.store(false, Ordering::SeqCst);
+}
+
+/// A run that is live until its flag is cleared.
+struct Ending(Source, Arc<AtomicBool>);
+
+impl RunSource for Ending {
+    fn lookup(&self, run_id: &str) -> Result<RunInfo, String> {
+        let mut source = self.0.clone();
+        source.live = self.1.load(Ordering::SeqCst);
+        source.lookup(run_id)
+    }
+}
+
+#[tokio::test]
+async fn a_follower_is_told_a_retry_was_abandoned_when_the_journal_moves_on() {
+    follow_until_abandoned(|dir, _| write_journal(dir, usize::MAX)).await;
+}
+
+#[tokio::test]
+async fn a_follower_is_told_a_retry_was_abandoned_when_the_run_ends() {
+    follow_until_abandoned(|_, live| live.store(false, Ordering::SeqCst)).await;
 }
 
 #[derive(Clone, Default)]

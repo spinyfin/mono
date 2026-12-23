@@ -1881,11 +1881,13 @@ pub enum PaneConversation {
     /// The agent's own terminal interface, printed in the pane.
     TerminalInterface,
     /// The pane process prints nothing, so the engine serves the conversation
-    /// from the run's ACP journal. `None` when the run's journal cannot be
-    /// located. `launch_credential` is the file holding the credential this
+    /// from the run's ACP journal. `throttle_events` is the run's
+    /// [`THROTTLE_EVENTS_FILE`] sidecar beside it. Both are `None` when the
+    /// run's journal cannot be located. `launch_credential` is the file holding the credential this
     /// run was launched with, for as long as the driver keeps it.
     ConversationFeed {
         journal: Option<std::path::PathBuf>,
+        throttle_events: Option<std::path::PathBuf>,
         launch_credential: Option<std::path::PathBuf>,
     },
 }
