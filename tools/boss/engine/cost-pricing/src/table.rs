@@ -136,6 +136,14 @@ pub const MODEL_PRICING: &[ModelPricing] = &[
         openai_cache: false,
         proxy: false,
     },
+    // https://platform.claude.com/docs/en/models/sonnet-4-6/overview — retrieved 2026-12-23.
+    ModelPricing {
+        model: "claude-sonnet-4-6",
+        base: price(3., 15., Some(3.75), Some(6.), 0.30),
+        long: None,
+        openai_cache: false,
+        proxy: false,
+    },
     // https://platform.claude.com/docs/en/about-claude/pricing — retrieved 2026-12-06.
     ModelPricing {
         model: "claude-haiku-5-5",

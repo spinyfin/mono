@@ -1,10 +1,9 @@
 //! The default [`UtilityModel`] provider: Anthropic's Messages API.
 //!
-//! This provider reproduces, exactly, what the four call sites did before the
-//! seam existed — the same endpoint, the same pinned model per task, and the
-//! same credential precedence (per-feature billing env var, then the engine's
-//! `ANTHROPIC_API_KEY`). Introducing the seam is a shape change; the model
-//! choice is deliberately untouched.
+//! Resolves the Anthropic Messages endpoint, the current exact model id for
+//! each task's family (or a per-task `BOSS_UTILITY_MODEL_<TASK>` override),
+//! and the same credential precedence the call sites used before the seam
+//! (per-feature billing env var, then the engine's `ANTHROPIC_API_KEY`).
 
 use std::collections::BTreeMap;
 use std::fmt;

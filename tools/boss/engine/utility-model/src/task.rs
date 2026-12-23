@@ -93,7 +93,8 @@ impl UtilityTask {
     /// Env var that overrides this task's model, e.g.
     /// `BOSS_UTILITY_MODEL_LIVE_STATUS`. Per-task rather than global on
     /// purpose: the whole point of the seam is that the cheap interactive
-    /// calls and review-guide writing move independently.
+    /// calls and review-guide writing move independently. The value
+    /// must be an exact Messages API model id, not a family name.
     pub const fn model_env(self) -> &'static str {
         match self {
             Self::LiveStatus => "BOSS_UTILITY_MODEL_LIVE_STATUS",
@@ -107,26 +108,46 @@ impl UtilityTask {
         }
     }
 
-    /// The model this task runs on when nothing overrides it.
-    ///
-    /// These are exactly the constants the call sites pinned before the seam
-    /// existed. Introducing the seam must not move a single call site onto a
-    /// different model — see the design doc's "Decision: UtilityModel shape
-    /// and ownership" ("only the shape changes, not the model choice").
-    pub const fn default_model(self) -> &'static str {
+    /// The model family this task runs on when nothing overrides it.
+    pub const fn default_family(self) -> UtilityModelFamily {
         match self {
-            Self::LiveStatus => "claude-haiku-4-5-20251001",
-            Self::PaneSummary => "claude-sonnet-4-6",
-            Self::AttentionsBackstop => "claude-haiku-4-5-20251001",
-            Self::CommentIntent => "claude-haiku-4-5-20251001",
-            Self::MergeIntentReview => "claude-sonnet-4-6",
-            // Balanced tier: a guide is read by a person, so prose quality
-            // matters, but the call is one bounded completion, not a session.
-            Self::ReviewGuide => "claude-sonnet-4-6",
-            Self::FindingDecision => "claude-sonnet-4-6",
-            // A small classification over a few short excerpts, like the
-            // comment-intent classifier.
-            Self::CoordinatorThread => "claude-haiku-4-5-20251001",
+            Self::LiveStatus | Self::AttentionsBackstop | Self::CommentIntent | Self::CoordinatorThread => {
+                UtilityModelFamily::Haiku
+            }
+            Self::PaneSummary | Self::MergeIntentReview | Self::ReviewGuide | Self::FindingDecision => {
+                UtilityModelFamily::Sonnet
+            }
+        }
+    }
+
+    /// The exact Messages API model id this task runs on when nothing
+    /// overrides it. Derived from [`Self::default_family`]; bumping a
+    /// family is a one-line change in [`UtilityModelFamily::current_model`].
+    pub const fn default_model(self) -> &'static str {
+        self.default_family().current_model()
+    }
+}
+
+/// A model family whose current exact Messages API id lives in one place.
+///
+/// The Messages API accepts only exact ids, not a bare family name, so
+/// [`Self::current_model`] is what every default utility call sends and
+/// records for cost. Per-task `BOSS_UTILITY_MODEL_<TASK>` overrides still
+/// take an exact id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UtilityModelFamily {
+    Haiku,
+    Sonnet,
+    Opus,
+}
+
+impl UtilityModelFamily {
+    /// The exact model id the Messages API currently accepts for this family.
+    pub const fn current_model(self) -> &'static str {
+        match self {
+            Self::Haiku => "claude-haiku-5-5",
+            Self::Sonnet => "claude-sonnet-4-6",
+            Self::Opus => "claude-opus-4-8",
         }
     }
 }
@@ -158,24 +179,30 @@ mod tests {
         }
     }
 
-    /// The seam is a shape change, not a migration. If a default model here
-    /// ever differs from what the call site pinned before, that is a
-    /// behaviour change dressed up as plumbing.
     #[test]
-    fn default_models_match_the_pre_seam_pins() {
-        assert_eq!(UtilityTask::LiveStatus.default_model(), "claude-haiku-4-5-20251001");
-        assert_eq!(UtilityTask::PaneSummary.default_model(), "claude-sonnet-4-6");
-        assert_eq!(
-            UtilityTask::AttentionsBackstop.default_model(),
-            "claude-haiku-4-5-20251001"
-        );
-        assert_eq!(UtilityTask::CommentIntent.default_model(), "claude-haiku-4-5-20251001");
-        assert_eq!(UtilityTask::MergeIntentReview.default_model(), "claude-sonnet-4-6");
-        assert_eq!(UtilityTask::ReviewGuide.default_model(), "claude-sonnet-4-6");
-        assert_eq!(
-            UtilityTask::CoordinatorThread.default_model(),
-            "claude-haiku-4-5-20251001"
-        );
+    fn default_model_is_the_family_current_id() {
+        for task in ALL_TASKS {
+            assert_eq!(
+                task.default_model(),
+                task.default_family().current_model(),
+                "{task} default_model drifted from its family"
+            );
+        }
+    }
+
+    /// Cost accounting records the exact id a call sent. A family whose
+    /// current id has no price row would silently drop those calls from
+    /// estimates.
+    #[test]
+    fn every_family_maps_to_a_model_with_a_price_row() {
+        let families: HashSet<UtilityModelFamily> = ALL_TASKS.iter().map(|task| task.default_family()).collect();
+        for family in families {
+            let model = family.current_model();
+            assert!(
+                boss_cost_pricing::price_for_model(model).is_some(),
+                "{family:?} maps to {model}, which has no price row"
+            );
+        }
     }
 
     /// The per-feature billing buckets predate the seam; carrying them over

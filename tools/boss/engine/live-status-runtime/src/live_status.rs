@@ -11,14 +11,15 @@
 //!
 //! Cost / latency target (see `tools/boss/docs/designs/worker-live-status.md`):
 //!
-//! - Model: Haiku 4.5 (`claude-haiku-4-5-20251001`). Sonnet would buy
-//!   slightly cleaner phrasing for ~3× the price and Haiku produces
-//!   the gerund-style sentence we want with no fuss.
-//! - Input cap: 800 tokens. The redactor trims oldest-first if the
-//!   transcript window overflows.
-//! - Output cap: 120 tokens. The reply is a forced tool call carrying
+//! - Model: current Haiku (`UtilityTask::LiveStatus`, family-mapped).
+//!   Sonnet would buy slightly cleaner phrasing for more money and Haiku
+//!   produces the gerund-style sentence we want with no fuss.
+//! - Input cap: 3200 bytes of redacted prompt text. Oldest-first if the
+//!   transcript window overflows. On Haiku 5.5's tokenizer that is a bit
+//!   over 800 tokens of the same text.
+//! - Output cap: 1024 tokens. The reply is a forced tool call carrying
 //!   a ≤ 8 word phrase (or a one-sentence "insufficient input" reason);
-//!   the cap exists to catch a runaway response.
+//!   the cap leaves room if adaptive thinking shares the budget.
 //! - Timeout: 5 s. P99 is usually closer to 2 s; we'd rather keep
 //!   the prior value than block the loop.
 //! - Budget: ≤ $1/hour at 8 fully-busy workers — see the design doc's
@@ -57,7 +58,7 @@ use boss_claude_client::{self as claude_client, ClaudeError, Message, MessagesRe
 use boss_engine_live_status_redact as live_status_redact;
 use boss_engine_utility_model::{UtilityAttribution, UtilityCall, UtilityModel, UtilityTask};
 
-/// Haiku 4.5 is the right shape for a one-sentence cheap summary —
+/// Current Haiku is the right shape for a one-sentence cheap summary —
 /// see Q3 in the design doc.
 ///
 /// This is the *default*; the model actually used comes from the
@@ -68,17 +69,18 @@ pub const SUMMARY_MODEL: &str = UtilityTask::LiveStatus.default_model();
 
 /// Output ceiling. The forced tool call wraps a ≤ 8 word phrase (or a
 /// one-sentence insufficient-input reason) in a small JSON object; this
-/// is the safety net for a runaway reply.
-pub const SUMMARY_MAX_TOKENS: u32 = 120;
+/// is the safety net for a runaway reply and leaves room if adaptive
+/// thinking shares the budget.
+pub const SUMMARY_MAX_TOKENS: u32 = 1024;
 
 /// Worst-case wall-clock budget for the API round trip. P99 on Haiku
 /// for ~800 input tokens is comfortably under this.
 pub const SUMMARY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bytes of redacted prompt text we'll feed to the model per call.
-/// Roughly ~800 tokens at the API's 4-bytes-per-token heuristic,
-/// matching the design's input cap. Oldest entries get dropped first
-/// when the transcript window overflows.
+/// Oldest entries get dropped first when the transcript window overflows.
+/// The same text is ~30% more tokens on Haiku 5.5 than on Haiku 4.5; this
+/// byte cap still bounds the window the redactor walks.
 pub const MAX_PROMPT_BYTES: usize = 3_200;
 
 /// Maximum number of transcript JSONL entries we'll consider per
@@ -196,6 +198,9 @@ pub enum SummarizerOutcome {
     /// did not match [`status_tool_schema`]. Payload is a short
     /// description of what came back instead.
     MalformedReply(String),
+    /// The model stopped with `refusal` or `max_tokens` before producing
+    /// a usable tool call. Not an empty status.
+    Unavailable { stop_reason: String },
 }
 
 impl SummarizerOutcome {
@@ -211,6 +216,7 @@ impl SummarizerOutcome {
             SummarizerOutcome::PostFilterDropped => "post_filter_dropped",
             SummarizerOutcome::InsufficientInput { .. } => "insufficient_input",
             SummarizerOutcome::MalformedReply(_) => "malformed_reply",
+            SummarizerOutcome::Unavailable { .. } => "unavailable",
         }
     }
 
@@ -248,6 +254,9 @@ impl SummarizerOutcome {
             ),
             SummarizerOutcome::MalformedReply(what) => {
                 format!("model reply did not carry a valid {STATUS_TOOL_NAME} call: {what}")
+            }
+            SummarizerOutcome::Unavailable { stop_reason } => {
+                format!("model stopped with stop_reason={stop_reason}")
             }
         }
     }
@@ -305,6 +314,13 @@ pub async fn summarize_transcript(
         Ok(ClaudeReply::Malformed(what)) => {
             tracing::error!(what = %what, "live_status: summarizer reply did not match the status tool schema");
             SummarizerOutcome::MalformedReply(what)
+        }
+        Ok(ClaudeReply::Unavailable { stop_reason }) => {
+            tracing::error!(
+                stop_reason = %stop_reason,
+                "live_status: summarizer stopped before a usable status; keeping prior"
+            );
+            SummarizerOutcome::Unavailable { stop_reason }
         }
         Err(ClaudeError::Api { status, body }) => {
             // Redact the body before logging so an error response
@@ -562,6 +578,10 @@ pub enum ClaudeReply {
     /// No forced tool call in the reply, or an input the schema does
     /// not describe.
     Malformed(String),
+    /// `stop_reason` was `refusal` or `max_tokens`.
+    Unavailable {
+        stop_reason: String,
+    },
 }
 
 /// Ask for a one-sentence summary via the shared [`boss_claude_client`]
@@ -577,16 +597,14 @@ pub async fn claude_one_sentence(
     transcript: &str,
 ) -> Result<ClaudeReply, ClaudeError> {
     let (system, user) = build_messages(transcript);
-    let request = MessagesRequest::builder()
-        .model(call.model.clone())
-        .max_tokens(SUMMARY_MAX_TOKENS)
-        .system(system)
-        .messages(vec![Message::user(user)])
-        .tools(status_tool_definitions())
-        .tool_choice(serde_json::json!({"type": "tool", "name": STATUS_TOOL_NAME}))
-        .build();
+    let request = summary_request(&call.model, system, user);
     let config = call.config(SUMMARY_TIMEOUT, attribution.clone());
     let response = claude_client::send_messages(&call.api_key, &request, &config).await?;
+    if let Some(stop_reason) = response.unavailable_stop_reason() {
+        return Ok(ClaudeReply::Unavailable {
+            stop_reason: stop_reason.to_owned(),
+        });
+    }
     let Some(input) = response.tool_use_input(STATUS_TOOL_NAME) else {
         let got = response
             .content
@@ -599,6 +617,19 @@ pub async fn claude_one_sentence(
         )));
     };
     Ok(parse_status_reply(input))
+}
+
+/// Messages API body for one live-status summary. Public for request-shape tests.
+pub fn summary_request(model: &str, system: String, user: String) -> MessagesRequest {
+    MessagesRequest::builder()
+        .model(model)
+        .max_tokens(SUMMARY_MAX_TOKENS)
+        .system(system)
+        .messages(vec![Message::user(user)])
+        .tools(status_tool_definitions())
+        .tool_choice(serde_json::json!({"type": "tool", "name": STATUS_TOOL_NAME}))
+        .output_config(serde_json::json!({ "effort": "low" }))
+        .build()
 }
 
 /// Redact-then-clip bound for [`ClaudeReply::InsufficientInput`]: the
@@ -1032,6 +1063,13 @@ mod tests {
             "insufficient_input"
         );
         assert_eq!(SummarizerOutcome::MalformedReply("x".into()).tag(), "malformed_reply");
+        assert_eq!(
+            SummarizerOutcome::Unavailable {
+                stop_reason: "refusal".into()
+            }
+            .tag(),
+            "unavailable"
+        );
     }
 
     #[tokio::test]
@@ -1081,6 +1119,24 @@ mod tests {
         assert_eq!(body["tools"][0]["name"], STATUS_TOOL_NAME);
         assert_eq!(body["tools"][0]["input_schema"], status_tool_schema());
         assert_eq!(body["max_tokens"], SUMMARY_MAX_TOKENS);
+        assert_eq!(body["output_config"]["effort"], "low");
+        assert!(body.get("temperature").is_none(), "{body}");
+        assert!(body.get("top_p").is_none(), "{body}");
+        assert!(body.get("top_k").is_none(), "{body}");
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["model"], SUMMARY_MODEL);
+    }
+
+    #[test]
+    fn summary_request_is_haiku_5_5_safe() {
+        let body = serde_json::to_value(summary_request(SUMMARY_MODEL, "sys".into(), "user".into())).unwrap();
+        assert_eq!(body["model"], "claude-haiku-5-5");
+        assert_eq!(body["max_tokens"], 1024);
+        assert_eq!(body["output_config"]["effort"], "low");
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["role"], "user");
     }
 
     #[tokio::test]
@@ -1138,6 +1194,83 @@ mod tests {
             "got {outcome:?}"
         );
         assert_eq!(outcome.tag(), "malformed_reply");
+    }
+
+    #[tokio::test]
+    async fn leading_thinking_block_still_reads_the_forced_tool() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content": [
+                    { "type": "thinking", "thinking": "", "signature": "sig" },
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_status",
+                        "name": STATUS_TOOL_NAME,
+                        "input": {"insufficient_input": false, "status": "reading the thinking skip"},
+                    }
+                ],
+                "stop_reason": "tool_use",
+            })))
+            .mount(&server)
+            .await;
+        let provider =
+            boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+                .with_endpoint(format!("{}/v1/messages", server.uri()));
+        let reply = claude_one_sentence(
+            &provider.resolve(UtilityTask::LiveStatus).unwrap(),
+            &UtilityAttribution::unattributed(),
+            "assistant: investigating",
+        )
+        .await
+        .expect("mock success");
+        assert_eq!(reply, ClaudeReply::Success("reading the thinking skip".into()));
+    }
+
+    #[tokio::test]
+    async fn refusal_is_unavailable_not_an_empty_status() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content": [],
+                "stop_reason": "refusal",
+            })))
+            .mount(&server)
+            .await;
+        let provider =
+            boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+                .with_endpoint(format!("{}/v1/messages", server.uri()));
+        let lines = vec![assistant_text("investigating the bug")];
+        let outcome = summarize_transcript(&provider, &UtilityAttribution::unattributed(), &lines).await;
+        assert!(
+            matches!(&outcome, SummarizerOutcome::Unavailable { stop_reason } if stop_reason == "refusal"),
+            "got {outcome:?}"
+        );
+        assert_eq!(outcome.tag(), "unavailable");
+    }
+
+    #[tokio::test]
+    async fn max_tokens_stop_is_unavailable_not_an_empty_status() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content": [{ "type": "thinking", "thinking": "" }],
+                "stop_reason": "max_tokens",
+            })))
+            .mount(&server)
+            .await;
+        let provider =
+            boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+                .with_endpoint(format!("{}/v1/messages", server.uri()));
+        let lines = vec![assistant_text("investigating the bug")];
+        let outcome = summarize_transcript(&provider, &UtilityAttribution::unattributed(), &lines).await;
+        assert!(
+            matches!(&outcome, SummarizerOutcome::Unavailable { stop_reason } if stop_reason == "max_tokens"),
+            "got {outcome:?}"
+        );
     }
 
     #[tokio::test]

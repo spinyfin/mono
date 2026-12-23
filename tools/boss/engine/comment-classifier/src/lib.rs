@@ -32,13 +32,15 @@ use boss_engine_utility_model::{UtilityAttribution, UtilityCall};
 
 // The model is no longer pinned here: it comes from the engine's
 // `UtilityModel` provider via `UtilityTask::CommentIntent`, whose default is
-// Haiku 4.5 — design § "Per-comment LLM cost/latency at scale" calls for "a
-// small/cheap model-appropriate call", matching the cheap-classification
-// precedent in `live_status.rs` / `attentions_detector.rs`. The provider also
-// still honours this feature's `BOSS_INTENT_CLASSIFIER_API_KEY` billing bucket.
+// the current Haiku — design § "Per-comment LLM cost/latency at scale" calls
+// for "a small/cheap model-appropriate call", matching the cheap-classification
+// precedent in `live_status.rs`. The provider also still honours this
+// feature's `BOSS_INTENT_CLASSIFIER_API_KEY` billing bucket.
 
-/// The reply is one small JSON object; this is generous headroom.
-const CLASSIFIER_MAX_TOKENS: u32 = 200;
+/// The reply is one small JSON object. Adaptive thinking shares this budget
+/// on Haiku 5.5, so the ceiling leaves room for a thinking block plus the
+/// object.
+const CLASSIFIER_MAX_TOKENS: u32 = 1024;
 /// Design § "The classifier": "a few-hundred-ms-to-low-seconds LLM round
 /// trip." 30s is a generous ceiling for a call this small — the create
 /// request itself never waits on this (it runs detached).
@@ -198,19 +200,41 @@ async fn call_classifier(
     attribution: &UtilityAttribution,
     prompt: String,
 ) -> Result<Classification, String> {
-    let request = MessagesRequest::builder()
-        .model(call.model.clone())
-        .max_tokens(CLASSIFIER_MAX_TOKENS)
-        .messages(vec![Message::user(prompt)])
-        .build();
+    let request = classifier_request(&call.model, prompt);
     let config = call.config(CLASSIFIER_TIMEOUT, attribution.clone());
 
     let response = claude_client::send_messages(&call.api_key, &request, &config)
         .await
         .map_err(|e| e.to_string())?;
 
-    let text = response.first_text().unwrap_or_default();
-    parse_classifier_reply(text)
+    classification_from_response(&response)
+}
+
+/// Messages API body for one comment-intent classification.
+pub fn classifier_request(model: &str, prompt: String) -> MessagesRequest {
+    MessagesRequest::builder()
+        .model(model)
+        .max_tokens(CLASSIFIER_MAX_TOKENS)
+        .messages(vec![Message::user(prompt)])
+        .output_config(serde_json::json!({ "effort": "low" }))
+        .build()
+}
+
+/// Interpret one Messages API response. A `refusal` or `max_tokens` stop
+/// is unavailable, not an empty classification.
+fn classification_from_response(response: &claude_client::MessagesResponse) -> Result<Classification, String> {
+    if let Some(stop_reason) = response.unavailable_stop_reason() {
+        return Err(unavailable_error(stop_reason));
+    }
+    parse_classifier_reply(response.first_text().unwrap_or_default())
+}
+
+fn unavailable_error(stop_reason: &str) -> String {
+    format!("model stopped with stop_reason={stop_reason}")
+}
+
+fn is_unavailable_error(err: &str) -> bool {
+    err.starts_with("model stopped with stop_reason=")
 }
 
 /// The pure parse+validate step of a classifier call: turn the model's raw
@@ -259,6 +283,9 @@ async fn call_classifier_with_retries(
             Ok(classification) => return Ok(classification),
             Err(err) => {
                 last_err = err;
+                if is_unavailable_error(&last_err) {
+                    return Err(last_err);
+                }
                 if attempt < CLASSIFIER_MAX_ATTEMPTS {
                     tokio::time::sleep(CLASSIFIER_RETRY_DELAY).await;
                 }
@@ -460,5 +487,58 @@ mod tests {
     fn parse_reply_clamps_a_negative_confidence_to_zero() {
         let classification = parse_classifier_reply(r#"{"intent": "revision", "confidence": -0.3}"#).unwrap();
         assert_eq!(classification.confidence, 0.0);
+    }
+
+    fn parse_response(value: serde_json::Value) -> claude_client::MessagesResponse {
+        serde_json::from_value(value).expect("valid MessagesResponse")
+    }
+
+    #[test]
+    fn classifier_request_is_haiku_5_5_safe() {
+        let body = serde_json::to_value(classifier_request("claude-haiku-5-5", "classify this".into())).unwrap();
+        assert_eq!(body["model"], "claude-haiku-5-5");
+        assert_eq!(body["max_tokens"], 1024);
+        assert_eq!(body["output_config"]["effort"], "low");
+        assert!(body.get("temperature").is_none(), "{body}");
+        assert!(body.get("top_p").is_none(), "{body}");
+        assert!(body.get("top_k").is_none(), "{body}");
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["role"], "user");
+    }
+
+    #[test]
+    fn classification_reads_text_after_a_thinking_block() {
+        let response = parse_response(serde_json::json!({
+            "content": [
+                { "type": "thinking", "thinking": "", "signature": "sig" },
+                { "type": "text", "text": "{\"intent\": \"question\", \"confidence\": 0.8}" }
+            ],
+            "stop_reason": "end_turn",
+        }));
+        let classification = classification_from_response(&response).unwrap();
+        assert_eq!(classification.intent, INTENT_QUESTION);
+        assert_eq!(classification.confidence, 0.8);
+    }
+
+    #[test]
+    fn refusal_is_unavailable_not_an_empty_classification() {
+        let response = parse_response(serde_json::json!({
+            "content": [],
+            "stop_reason": "refusal",
+        }));
+        let err = classification_from_response(&response).unwrap_err();
+        assert_eq!(err, "model stopped with stop_reason=refusal");
+        assert!(is_unavailable_error(&err));
+    }
+
+    #[test]
+    fn max_tokens_stop_is_unavailable_not_an_empty_classification() {
+        let response = parse_response(serde_json::json!({
+            "content": [{ "type": "thinking", "thinking": "" }],
+            "stop_reason": "max_tokens",
+        }));
+        let err = classification_from_response(&response).unwrap_err();
+        assert_eq!(err, "model stopped with stop_reason=max_tokens");
     }
 }
