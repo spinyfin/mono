@@ -23,27 +23,18 @@ def build_number(version):
     return int(version.split("-", 1)[0])
 
 
-def newer_release_reason(version, builds):
-    number = build_number(version)
-    newer = [b["number"] for b in builds if b["number"] > number
-             and any(j.get("step_key") == "nativelink-build-linux" for j in b.get("jobs", []))]
-    if newer:
-        return f"newer NativeLink release build {max(newer)} exists"
-    if not any(b["number"] == number for b in builds):
-        raise RuntimeError("Current build absent from Buildkite snapshot; refusing an uncertain rollout")
-    return None
-
-
-def skip_reason(version, builds, installed):
-    if reason := newer_release_reason(version, builds):
-        return reason
+def skip_reason(version, installed):
     number = build_number(version)
     versions = [build_number(v) for v in installed]
     if not versions:
         raise RuntimeError("Cannot select a rollout for an empty fleet")
-    if max(versions) > number:
-        return f"a worker already runs newer release {max(versions)}; refusing downgrade"
-    if min(versions) >= number:
+    newest, oldest = max(versions), min(versions)
+    if newest > number and oldest <= number:
+        raise RuntimeError(
+            f"workers already run newer release {newest} while others are at or below "
+            f"requested release {number}; "
+            "refusing to downgrade")
+    if oldest >= number:
         return f"fleet is already at or past release {number}"
     return None
 
@@ -89,7 +80,7 @@ def run(state_dir, automatic, command, runner=subprocess.run):
                             "NATIVELINK_WORKER_SKIP_FILE": str(skipped)}).returncode
             if result == SKIPPED and skipped.is_file():
                 save(path, previous)
-                return 0
+                return 0 if automatic else result
         if result == 0:
             save(path, {"failures": 0})
         return result

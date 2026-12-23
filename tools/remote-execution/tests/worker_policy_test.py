@@ -2,7 +2,6 @@
 
 import contextlib
 import fcntl
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -16,7 +15,6 @@ import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
-import urllib.parse
 
 import controller
 import hub_install
@@ -29,28 +27,32 @@ def version(number):
     return f"{number}-" + "a" * 40
 
 
-def build(number, release=True):
-    return {"number": number, "jobs": [{"step_key": "nativelink-build-linux"}] if release else []}
-
-
 class WorkerPolicyTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def test_release_selection_skips_newer_build_even_before_it_passes(self):
-        self.assertIn("newer", policy.skip_reason(version(2), [build(3)], [version(1)]))
-        self.assertIsNone(policy.skip_reason(version(2), [build(3, False), build(2)], [version(1)]))
-        with self.assertRaisesRegex(RuntimeError, "absent"):
-            policy.skip_reason(version(2), [build(3, False)], [version(1)])
+    def failures(self):
+        path = self.root / "automatic-workers.json"
+        return json.loads(path.read_text())["failures"] if path.exists() else 0
 
-    def test_fleet_comparison_prevents_downgrade_and_allows_partial_retry(self):
-        for installed in ([version(2), version(2)], [version(3), version(1)]):
-            self.assertIsNotNone(policy.skip_reason(version(2), [build(2)], installed))
-        self.assertIsNone(policy.skip_reason(version(2), [build(2)], [version(2), version(1)]))
+    def test_older_or_partly_current_fleet_is_eligible(self):
+        self.assertIsNone(policy.skip_reason(version(2), [version(1), version(1)]))
+        self.assertIsNone(policy.skip_reason(version(2), [version(2), version(1)]))
+
+    def test_whole_fleet_at_or_past_is_a_skip(self):
+        for installed in ([version(2), version(2)], [version(3), version(3)], [version(3), version(4)]):
+            self.assertIn("already at or past", policy.skip_reason(version(2), installed))
+
+    def test_partial_newer_fleet_refuses_downgrade(self):
+        for other in (1, 2):
+            with self.assertRaisesRegex(RuntimeError, "refusing to downgrade"):
+                policy.skip_reason(version(2), [version(3), version(other)])
         with self.assertRaises(ValueError):
-            policy.skip_reason(version(2), [build(2)], ["unreadable-version"])
+            policy.skip_reason(version(2), ["unreadable-version"])
+        with self.assertRaisesRegex(RuntimeError, "empty fleet"):
+            policy.skip_reason(version(2), [])
 
     def run_job(self, code, automatic=True):
         def runner(command, env):
@@ -73,7 +75,13 @@ class WorkerPolicyTests(unittest.TestCase):
         self.run_job(1)
         self.run_job(0)
         self.run_job(1)
+        self.assertEqual(self.failures(), 1)
         self.assertEqual(self.run_job(policy.SKIPPED), 0)
+        self.assertEqual(self.failures(), 1)
+        self.assertEqual(self.run_job(policy.SKIPPED, automatic=False), policy.SKIPPED)
+        self.assertEqual(self.failures(), 1)
+        self.assertEqual(self.run_job(1, automatic=False), 1)
+        self.assertEqual(self.failures(), 1)
         self.assertEqual(self.run_job(1), 1)
         with self.assertRaises(RuntimeError):
             self.run_job(0)
@@ -120,36 +128,124 @@ class WorkerPolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             policy.render_pipeline(template, "invalid")
 
+    def deploy_args(self):
+        return ["deploy", "--ci-policy", "--artifacts", str(self.root / version(2)),
+                "--identity", "fixture", "--known-hosts", "fixture", "--team", "AAAAAAAAAA"]
+
+    def run_ci_deploy(self, transport, automatic=True):
+        auto = "1" if automatic else "0"
+        marker = self.root / "skip-reason"
+        marker.unlink(missing_ok=True)
+        with (patch.object(controller, "controller_state_dir", return_value=self.root),
+              patch.object(controller, "Transport", return_value=transport),
+              patch.dict(os.environ, {"NATIVELINK_WORKER_AUTO_ROLLOUT": auto,
+                                     "NATIVELINK_WORKER_SKIP_FILE": str(marker)})):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                try:
+                    controller.main(self.deploy_args())
+                except BaseException as error:
+                    return error, output.getvalue()
+            return None, output.getvalue()
+
     def test_controller_skips_before_staging_and_preserves_fences(self):
         transport = Mock()
-        transport.release_builds.return_value = [build(2), build(3)]
-        transport.installed_version.side_effect = OSError("obsolete builds must not contact workers")
-        args = ["deploy", "--ci-policy", "--artifacts", str(self.root / version(2)),
-                "--identity", "fixture", "--known-hosts", "fixture", "--team", "AAAAAAAAAA"]
+        transport.installed_version.return_value = version(3)
+        error, output = self.run_ci_deploy(transport)
+        self.assertIsInstance(error, SystemExit)
+        self.assertEqual(error.code, policy.SKIPPED)
+        self.assertIn("Skipping NativeLink worker rollout: fleet is already at or past", output)
+        transport.stage.assert_not_called()
+        transport.install.assert_not_called()
+        transport.installed_version.assert_called()
+        (self.root / "pending.json").write_text('{}')
         with (patch.object(controller, "controller_state_dir", return_value=self.root),
               patch.object(controller, "Transport", return_value=transport)):
-            output = io.StringIO()
-            with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as result:
-                controller.main(args)
-            self.assertEqual(result.exception.code, policy.SKIPPED)
-            self.assertIn("Skipping NativeLink worker rollout: newer", output.getvalue())
-            transport.stage.assert_not_called()
-            transport.install.assert_not_called()
-            transport.installed_version.assert_not_called()
-            (self.root / "pending.json").write_text('{}')
             with self.assertRaisesRegex(RuntimeError, "Recover pending host"):
-                controller.main(args)
+                controller.main(self.deploy_args())
 
-    def test_api_and_host_read_failures_are_not_skips(self):
+    def test_controller_skip_and_downgrade_cover_automatic_and_approved(self):
         transport = Mock()
-        transport.release_builds.side_effect = OSError("API unavailable")
-        with (patch.object(controller, "controller_state_dir", return_value=self.root),
-              patch.object(controller, "Transport", return_value=transport)):
-            with self.assertRaisesRegex(OSError, "API unavailable"):
-                controller.main(["deploy", "--ci-policy", "--artifacts", str(self.root / version(2)),
-                                 "--identity", "fixture", "--known-hosts", "fixture",
-                                 "--team", "AAAAAAAAAA"])
+        for automatic in (True, False):
+            transport.reset_mock()
+            transport.installed_version.side_effect = None
+            transport.installed_version.return_value = version(3)
+            error, output = self.run_ci_deploy(transport, automatic=automatic)
+            self.assertIsInstance(error, SystemExit)
+            self.assertEqual(error.code, policy.SKIPPED)
+            self.assertEqual((self.root / "skip-reason").read_text(),
+                             "fleet is already at or past release 2")
+            if automatic:
+                self.assertIn("Skipping NativeLink worker rollout:", output)
+                self.assertNotIn("Nothing was deployed:", output)
+            else:
+                self.assertIn("Nothing was deployed: fleet is already at or past", output)
+                self.assertNotIn("Skipping NativeLink worker rollout:", output)
             transport.stage.assert_not_called()
+
+            for other in (1, 2):
+                transport.reset_mock()
+                first = {"n": True}
+
+                def mixed(_host):
+                    if first["n"]:
+                        first["n"] = False
+                        return version(3)
+                    return version(other)
+
+                transport.installed_version.side_effect = mixed
+                error, output = self.run_ci_deploy(transport, automatic=automatic)
+                self.assertIsInstance(error, RuntimeError)
+                self.assertIn("refusing to downgrade", str(error))
+                transport.stage.assert_not_called()
+                self.assertFalse((self.root / "skip-reason").exists())
+
+    def test_controller_rolls_out_older_fleet_without_build_state_lookup(self):
+        fleet = controller.inventory(Path(controller.__file__).with_name("hosts.json"))
+        artifacts = self.root / version(2)
+        artifacts.mkdir()
+        for platform in {host["platform"] for host in fleet["hosts"]}:
+            (artifacts / f"{platform}.tar.gz.sha256").write_text("fixture-checksum")
+        for automatic in (True, False):
+            with self.subTest(automatic=automatic):
+                transport = Mock(spec=controller.Transport)
+                transport.installed_version.return_value = version(1)
+                transport.installed_slots.return_value = 1
+                transport.stage.side_effect = lambda host, *_args: (
+                    self.root / host["name"] / version(2))
+                scheduler = Mock(spec=controller.Scheduler)
+                scheduler.workers.return_value = [
+                    {"platform_properties": {"worker-host": host["name"]}}
+                    for host in fleet["hosts"]]
+                scheduler.worker.return_value = {"is_paused": False, "is_draining": False}
+                with (patch.object(controller, "inventory", return_value=fleet),
+                      patch.object(controller, "unpack") as unpack,
+                      patch.object(controller, "verify", side_effect=lambda root: {
+                          "version": version(2), "platform": root.name}) as verify,
+                      patch.object(controller, "Scheduler", return_value=scheduler),
+                      patch("socket.create_connection", side_effect=AssertionError("network lookup")),
+                      patch.object(subprocess, "run", side_effect=AssertionError("external command"))):
+                    error, _output = self.run_ci_deploy(transport, automatic=automatic)
+                self.assertIsNone(error)
+                self.assertEqual(unpack.call_count, len({h["platform"] for h in fleet["hosts"]}))
+                self.assertEqual(verify.call_count, unpack.call_count)
+                self.assertEqual(transport.stage.call_count, len(fleet["hosts"]))
+                for host in fleet["hosts"]:
+                    release = self.root / host["name"] / version(2)
+                    calls = [(args[0]["name"], *args[1:])
+                             for args, _kwargs in transport.install.call_args_list]
+                    self.assertIn((host["name"], "preflight", release, "AAAAAAAAAA"), calls)
+                    self.assertIn((host["name"], "deploy", release, "AAAAAAAAAA"), calls)
+                self.assertFalse((self.root / "pending.json").exists())
+                self.assertFalse((self.root / "skip-reason").exists())
+
+    def test_host_read_failures_are_not_skips(self):
+        transport = Mock()
+        transport.installed_version.side_effect = OSError("unreadable host state")
+        error, _output = self.run_ci_deploy(transport)
+        self.assertIsInstance(error, OSError)
+        self.assertIn("unreadable host state", str(error))
+        transport.stage.assert_not_called()
 
     def test_unrelated_exit_ten_is_a_failure_not_a_supersession(self):
         runner = Mock(return_value=subprocess.CompletedProcess([], policy.SKIPPED))
@@ -257,7 +353,7 @@ class WorkerPolicyTests(unittest.TestCase):
         holder2.start()
         try:
             transport = Mock()
-            transport.release_builds.return_value = [build(2), build(3)]
+            transport.installed_version.return_value = version(3)
             with (patch.object(controller, "controller_state_dir", return_value=self.root),
                   patch.object(controller, "Transport", return_value=transport)):
                 with self.assertRaises(SystemExit) as result:
@@ -268,113 +364,6 @@ class WorkerPolicyTests(unittest.TestCase):
                 self.assertTrue(released.is_set())
         finally:
             holder2.join()
-
-    def test_snapshot_reuses_installed_reader_and_paginates_with_early_stop(self):
-        token_file = self.root / "buildkite-metrics/api-token"
-        token_file.parent.mkdir()
-        token_file.write_text("fixture-ro-token\n")
-        reader = self.root / "buildkite-metrics/buildkite-builds-exporter.py"
-        reader.write_text(f"TOKEN_FILE = {str(token_file)!r}\n")
-
-        pages_by_request = {}
-        requested_paths = []
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                assert self.headers.get("Authorization") == "Bearer fixture-ro-token"
-                requested_paths.append(self.path)
-                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-                page_num = int(query.get("page", ["1"])[0])
-                body, has_next = pages_by_request[page_num]
-                payload = json.dumps(body).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                if has_next:
-                    next_url = f"http://127.0.0.1:{self.server.server_port}/organizations/flunge/pipelines/mono/builds?branch=main&per_page=100&page={page_num + 1}"
-                    self.send_header("Link", f'<{next_url}>; rel="next"')
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, *_args):
-                pass
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-
-        real_run = subprocess.run
-
-        def local_reader(args, **kwargs):
-            self.assertEqual(args[0], "ssh")
-            self.assertIn("StrictHostKeyChecking=yes", args)
-            return real_run(shlex.split(args[-1]), **kwargs)
-
-        def run_snippet_in_process(args, **kwargs):
-            self.assertEqual(args[0], "ssh")
-            self.assertIn("StrictHostKeyChecking=yes", args)
-            cmd = shlex.split(args[-1])
-            self.assertEqual(cmd[:2], ["python3", "-c"])
-            buf = io.StringIO()
-            old_argv = sys.argv
-            sys.argv = ["-c", *cmd[3:]]
-            try:
-                with contextlib.redirect_stdout(buf):
-                    exec(compile(cmd[2], "<remote-snippet>", "exec"), {})
-            except SystemExit as exc:
-                if exc.code not in (None, 0):
-                    raise subprocess.CalledProcessError(int(exc.code), cmd) from exc
-            except Exception as exc:
-                raise subprocess.CalledProcessError(1, cmd) from exc
-            finally:
-                sys.argv = old_argv
-            out = buf.getvalue()
-            if not kwargs.get("text"):
-                out = out.encode("utf-8")
-            return subprocess.CompletedProcess(cmd, 0, stdout=out)
-
-        transport = controller.Transport("fixture-key", "fixture-hosts")
-        self.assertEqual(transport.api_base, "https://api.buildkite.com/v2")
-        transport.api_base = f"http://127.0.0.1:{server.server_port}"
-        hub_cfg = {"host": "fixture", "user": "fixture", "home": str(self.root)}
-
-        with patch.dict(os.environ, {"BUILDKITE_PIPELINE_SLUG": "mono",
-                                     "BUILDKITE_ORGANIZATION_SLUG": "flunge"}):
-            # Case 1: real subprocess verifies the full SSH python3 -c command end-to-end;
-            # current build is on page 1 -> stops after 1 request despite rel="next".
-            pages_by_request.clear()
-            requested_paths.clear()
-            pages_by_request[1] = (
-                [{"number": 3, "env": {"private": "not-returned"},
-                  "jobs": [{"step_key": "nativelink-build-linux", "state": "running"}]}],
-                True,
-            )
-            pages_by_request[2] = ([build(2)], False)
-            with patch.object(controller.subprocess, "run", side_effect=local_reader):
-                result = transport.release_builds(hub_cfg, current_build=3)
-            self.assertEqual(result, [build(3)])
-            self.assertEqual(len(requested_paths), 1)
-
-            with patch.object(controller.subprocess, "run", side_effect=run_snippet_in_process):
-                # Case 2: newer release build on page 1 -> stops after 1 request even before reaching current_build.
-                pages_by_request.clear()
-                requested_paths.clear()
-                pages_by_request[1] = ([build(10, True)], True)
-                pages_by_request[2] = ([build(5, True)], False)
-                result = transport.release_builds(hub_cfg, current_build=5)
-                self.assertEqual(result, [build(10)])
-                self.assertEqual(len(requested_paths), 1)
-
-                # Case 3: page 1 has only non-release builds > current -> fetches page 2 and stops there (not page 3).
-                pages_by_request.clear()
-                requested_paths.clear()
-                pages_by_request[1] = ([build(8, False), build(7, False)], True)
-                pages_by_request[2] = ([build(6, False), build(5, True)], True)
-                pages_by_request[3] = ([build(4, True)], False)
-                result = transport.release_builds(hub_cfg, current_build=5)
-                self.assertEqual(result, [build(8, False), build(7, False), build(6, False), build(5, True)])
-                self.assertEqual(len(requested_paths), 2)
 
     def test_installed_version_handles_imported_and_fails_closed(self):
         real_run = subprocess.run
