@@ -290,6 +290,10 @@ Do not suppress failures with exclusions/allowlists (`CHECKS.yaml`, checkleft), 
 
 Bazel's own per-test timeouts (test size and timeout attributes) are what bound tests; do not wrap other build or test commands in a shell `timeout` either. A build that is still compiling with no errors is making progress, even when it is slow because other builds share the machine. Run a long build or test in the background, writing its output and exit code to a log file; run `"$BOSS_BIN" propose wait --reason "<what you are waiting on>" --duration <expected>`; then end your turn. When you are next prompted, read the exit code and the log once. Never keep a turn open to poll a running command. To diagnose a command, inspect only this invocation's output base and logs; never infer ownership or blockage from global process-name matches.
 
+## Do not overload the shared machine
+
+Never deliberately saturate CPU, memory, disk, or network: no busy loops, stress tools, or test runs with parallelism raised to create contention. To prove a timing or race fix, make the bad ordering happen inside the test (inject a delay, use a controlled or fake clock, or gate on a signal). If real contention is the only way, use at most two busy processes, one round at a time, and stop them before the next round and on exit, including on failure; say so in the PR. Normal builds, normal test runs, and repeating a test at the default parallelism remain allowed.
+
 ## Merge-conflict telemetry
 
 Fully mechanical conflict resolutions are recorded for you:
