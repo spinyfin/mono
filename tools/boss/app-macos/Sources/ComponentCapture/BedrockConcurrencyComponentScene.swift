@@ -103,12 +103,12 @@ enum BedrockConcurrencyComponentScene {
         case "budget-near-limit":
             budget["spent_microusd"] = 185_500_000
             budget["state"] = "near_limit"
-            budget["reason"] = "Bedrock spend is at 92% of the monthly dollar limit ($185.50 / $200.00 estimate at list price, not the AWS bill); resets 2027-01-01 00:00 +01:00."
+            budget["reason"] = "Bedrock spend is at 92% of the monthly dollar limit ($185.50 / $200.00 estimate at list price, not the AWS bill); resets 2026-12-31T23:00:00Z."
         case "budget-limit-reached":
             budget["spent_microusd"] = 204_250_000
             budget["state"] = "limit_reached"
             budget["held"] = true
-            budget["reason"] = "Bedrock monthly dollar limit reached ($204.25 / $200.00 estimate at list price, not the AWS bill); resets 2027-01-01 00:00 +01:00."
+            budget["reason"] = "Bedrock monthly dollar limit reached ($204.25 / $200.00 estimate at list price, not the AWS bill); resets 2026-12-31T23:00:00Z."
         case "budget-unavailable":
             budget["spent_microusd"] = NSNull()
             budget["spend_incomplete"] = true

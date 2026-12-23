@@ -5,7 +5,8 @@
 //! `metadata['bedrock_monthly_budget_usd']` (default `200`; `0` stops all new
 //! Bedrock launches; there is no unlimited value).
 //!
-//! Enforcement is fail-closed and completely independent of
+//! Enforcement is switched by the default-on `bedrock_monthly_budget` flag (an
+//! emergency off switch), is fail-closed, and is completely independent of
 //! `bedrock_concurrency_cap`:
 //! - Unreadable budget metadata, disabled `bedrock_usage_capture`, database or
 //!   timestamp errors, unpriced Bedrock models, partial token records,
@@ -23,6 +24,7 @@
 use std::collections::BTreeSet;
 
 use boss_cost_pricing::RateTableUsdEstimator;
+use boss_engine_utils::iso8601::{format_epoch_iso8601, parse_stored_timestamp};
 use boss_protocol::{
     BEDROCK_BUDGET_NEAR_LIMIT_PERCENT, BedrockBudgetState, BedrockMonthlyBudgetStatus,
     DEFAULT_BEDROCK_MONTHLY_BUDGET_USD, DRIVER_SLUG_BEDROCK, MICROUSD_PER_USD, MIXED_MODEL_SENTINEL,
@@ -137,32 +139,11 @@ pub(crate) fn month_key_for_epoch_in_tz(epoch_s: i64, tz: MonthZone) -> Result<S
     }
 }
 
-pub(crate) fn format_reset_time(epoch_s: i64) -> String {
-    boss_engine_utils::format_local::format_local_epoch(epoch_s)
-}
-
-fn parse_stored_epoch_s(raw: &str) -> Option<i64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(secs) = trimmed.parse::<i64>() {
-        return Some(secs);
-    }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.timestamp());
-    }
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
-        return Some(naive.and_utc().timestamp());
-    }
-    None
-}
-
 fn parse_optional_timestamp(field: &str, run_id: &str, raw: Option<&str>) -> std::result::Result<Option<i64>, String> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    parse_stored_epoch_s(raw)
+    parse_stored_timestamp(raw)
         .map(Some)
         .ok_or_else(|| format!("unreadable {field} timestamp '{raw}' on run {run_id}"))
 }
@@ -510,6 +491,7 @@ pub(crate) fn record_snapshot_delta_in_tz(
         [&next.run_id],
         |r| r.get(0),
     )?;
+    let mut seeded = false;
     if existing_count == 0
         && let Some(prev) = prev
         && let Some(prev_tokens) = prev.tokens
@@ -517,12 +499,24 @@ pub(crate) fn record_snapshot_delta_in_tz(
     {
         let prev_epoch = prev
             .usage_updated_at
-            .or_else(|| prev.started_at.as_deref().and_then(parse_stored_epoch_s))
-            .or_else(|| parse_stored_epoch_s(&prev.created_at))
+            .or_else(|| prev.started_at.as_deref().and_then(parse_stored_timestamp))
+            .or_else(|| parse_stored_timestamp(&prev.created_at))
             .unwrap_or(recorded_at);
         let prev_month = month_key_for_epoch_in_tz(prev_epoch, tz)?;
         let prev_model = non_empty(prev.model.as_deref()).or_else(|| non_empty(prev.exec_model.as_deref()));
         upsert_month_row(conn, &next.run_id, &prev_month, prev_model, prev_tokens, prev_epoch)?;
+        seeded = true;
+    }
+    let curr_month = month_key_for_epoch_in_tz(recorded_at, tz)?;
+    // The run row's model is authoritative for the current month, whether or
+    // not the token totals moved: it replaces both a launch-model fallback and
+    // an earlier observation (the producer reports mixed usage as `<mixed>`),
+    // so an unknown or dearer correction is priced, or fails closed.
+    if let Some(observed) = non_empty(next.model.as_deref()) {
+        conn.execute(
+            "UPDATE bedrock_monthly_usage SET model = ?3 WHERE run_id = ?1 AND month_key = ?2",
+            params![next.run_id, curr_month, observed],
+        )?;
     }
     let (sum_i, sum_o, sum_c, sum_r): (i64, i64, i64, i64) = conn.query_row(
         "SELECT COALESCE(SUM(input_tokens), 0),
@@ -534,7 +528,6 @@ pub(crate) fn record_snapshot_delta_in_tz(
         [&next.run_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-    let curr_month = month_key_for_epoch_in_tz(recorded_at, tz)?;
     let delta = TokenCounts {
         input: next_tokens.input.saturating_sub(sum_i),
         output: next_tokens.output.saturating_sub(sum_o),
@@ -550,7 +543,7 @@ pub(crate) fn record_snapshot_delta_in_tz(
             params![next.run_id, curr_month],
             |r| r.get(0),
         )?;
-        if has_curr > 0 || existing_count > 0 {
+        if has_curr > 0 || existing_count > 0 || seeded {
             return Ok(());
         }
     }
@@ -946,12 +939,11 @@ fn evaluate_inner(
     let limit_microusd = i128::from(limit_usd) * i128::from(MICROUSD_PER_USD);
     let spent_wide = i128::from(spent_microusd);
     let spent_text = BedrockMonthlyBudgetStatus::format_microusd(spent_microusd);
-    let reset_text = format_reset_time(window.resets_at_epoch_s);
+    let reset_text = format_epoch_iso8601(window.resets_at_epoch_s);
     if spent_wide >= limit_microusd {
         let reason = if limit_usd == 0 {
             format!(
-                "Bedrock monthly dollar limit is $0.00 (no new Bedrock launches allowed; {spent_text} estimated at list price, not the AWS bill, in {}).",
-                window.month_key
+                "Bedrock monthly dollar limit is $0.00 (no new Bedrock launches allowed; {spent_text} estimated at list price, not the AWS bill, this month)."
             )
         } else {
             format!(
@@ -1016,7 +1008,7 @@ fn evaluate_in_tz_with_exclusion(
     tz: MonthZone,
     exclude_unstarted_execution_id: Option<&str>,
 ) -> BedrockMonthlyBudgetStatus {
-    match evaluate_inner(conn, now_epoch_s, tz, exclude_unstarted_execution_id) {
+    let status = match evaluate_inner(conn, now_epoch_s, tz, exclude_unstarted_execution_id) {
         Ok(status) => status,
         Err(err) => {
             let (month_key, resets_at_epoch_s) = month_window_in_tz(now_epoch_s, tz)
@@ -1035,7 +1027,31 @@ fn evaluate_in_tz_with_exclusion(
                 format!("Cannot establish Bedrock monthly spend: unreadable data ({err}). Failing closed."),
             )
         }
+    };
+    if enforcement_enabled(conn) {
+        return status;
     }
+    // Switched off: keep the spend figures, report and enforce no hold.
+    BedrockMonthlyBudgetStatus {
+        state: BedrockBudgetState::Ok,
+        held: false,
+        reason: None,
+        ..status
+    }
+}
+
+/// The `bedrock_monthly_budget` kill switch as mirrored into metadata. An
+/// unset or unreadable value keeps enforcement on.
+fn enforcement_enabled(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT value FROM metadata WHERE key = ?1",
+        [boss_feature_flags::BEDROCK_MONTHLY_BUDGET_FLAG],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_none_or(|value| value != "false")
 }
 
 #[cfg(test)]
@@ -1105,12 +1121,22 @@ impl WorkDb {
     /// Mirror `bedrock_usage_capture` into metadata and re-evaluate waiting
     /// Bedrock work (turning capture off fails closed immediately).
     pub fn set_bedrock_usage_capture(&self, enabled: bool) -> Result<()> {
+        self.mirror_bedrock_budget_flag(boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG, enabled)
+    }
+
+    /// Mirror the `bedrock_monthly_budget` kill switch into metadata and
+    /// re-evaluate waiting work (turning it off releases budget-owned waits).
+    pub fn set_bedrock_monthly_budget_enforcement(&self, enabled: bool) -> Result<()> {
+        self.mirror_bedrock_budget_flag(boss_feature_flags::BEDROCK_MONTHLY_BUDGET_FLAG, enabled)
+    }
+
+    fn mirror_bedrock_budget_flag(&self, flag: &str, enabled: bool) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO metadata(key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG, enabled.to_string()],
+            params![flag, enabled.to_string()],
         )?;
         let mut pending = PendingEvents::new();
         crate::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
@@ -1130,7 +1156,7 @@ mod tests {
     use boss_engine_utils::epoch_time::NowGuard;
     use boss_protocol::{
         BedrockBudgetState, CreateRunInput, DEFAULT_BEDROCK_MONTHLY_BUDGET_USD, DRIVER_SLUG_BEDROCK,
-        DriverDispatchState, DriverTrafficSplit, ExecutionKind,
+        DriverDispatchState, DriverTrafficSplit, ExecutionKind, MIXED_MODEL_SENTINEL,
     };
     use chrono::{FixedOffset, TimeZone};
     use rusqlite::params;
@@ -1589,10 +1615,28 @@ mod tests {
         let prod2 = test_support::create_test_product(&db2);
         db2.set_bedrock_monthly_budget_usd(5).unwrap();
         record_bedrock_spend_usd(&db2, &prod2.id, 5, prev_month_epoch);
+        let parked = {
+            let _prev = NowGuard::set(prev_month_epoch);
+            let chore = test_support::create_test_chore_manual(&db2, &prod2.id, "parked over the month boundary");
+            db2.connect()
+                .unwrap()
+                .execute("UPDATE tasks SET driver='bedrock' WHERE id=?1", [&chore.id])
+                .unwrap();
+            let parked = test_support::create_ready_chore_execution(&db2, &chore.id);
+            assert!(matches!(
+                db2.claim_execution_for_dispatch(&parked.id).unwrap(),
+                DispatchClaimOutcome::Rejected
+            ));
+            parked
+        };
         let _g = NowGuard::set(curr_month_epoch);
         let rolled = db2.bedrock_monthly_budget_status().unwrap();
         assert_eq!(rolled.spent_microusd, Some(0));
         assert!(!rolled.held);
+        assert!(matches!(
+            db2.claim_execution_for_dispatch(&parked.id).unwrap(),
+            DispatchClaimOutcome::Won
+        ));
     }
 
     #[test]
@@ -1916,5 +1960,149 @@ mod tests {
             assert_eq!(status.unmeasured_runs, 0);
             assert!(!status.held);
         }
+    }
+
+    fn bedrock_exec(db: &WorkDb, product_id: &str, name: &str) -> String {
+        let chore = test_support::create_test_chore_manual(db, product_id, name.to_owned());
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET driver='bedrock' WHERE id=?1", [&chore.id])
+            .unwrap();
+        test_support::create_ready_chore_execution(db, &chore.id).id
+    }
+
+    fn start_bedrock_run(db: &WorkDb, execution_id: &str) -> String {
+        db.start_execution_run(execution_id, "agent-bedrock", "repo-1", "lease-1", "ws-1", "/tmp/ws")
+            .expect("start bedrock run")
+            .1
+            .id
+    }
+
+    fn snapshot(model: &str, input_tokens: i64) -> boss_engine_storage_values::RunCostSnapshot {
+        boss_engine_storage_values::RunCostSnapshot::builder()
+            .model(model)
+            .input_tokens(input_tokens)
+            .output_tokens(0)
+            .cache_creation_tokens(0)
+            .cache_read_tokens(0)
+            .build()
+    }
+
+    #[test]
+    fn kill_switch_releases_budget_waits_and_reports_no_hold() {
+        let (_dir, db) = test_support::open_db();
+        let product = test_support::create_test_product(&db);
+        db.set_bedrock_monthly_budget_usd(5).unwrap();
+        record_bedrock_spend_usd(&db, &product.id, 5, boss_engine_utils::epoch_time::now_epoch_secs());
+        let parked = bedrock_exec(&db, &product.id, "parked");
+        assert!(matches!(
+            db.claim_execution_for_dispatch(&parked).unwrap(),
+            DispatchClaimOutcome::Rejected
+        ));
+        // The concurrency switch does not touch this gate.
+        db.set_bedrock_concurrency_cap(false).unwrap();
+        assert!(db.bedrock_monthly_budget_status().unwrap().held);
+
+        db.set_bedrock_monthly_budget_enforcement(false).unwrap();
+        let off = db.bedrock_monthly_budget_status().unwrap();
+        assert!(!off.held);
+        assert_eq!(off.state, BedrockBudgetState::Ok);
+        assert_eq!(off.reason, None);
+        assert_eq!(off.spent_microusd, Some(5_000_000));
+        assert!(matches!(
+            db.claim_execution_for_dispatch(&parked).unwrap(),
+            DispatchClaimOutcome::Won
+        ));
+
+        db.set_bedrock_monthly_budget_enforcement(true).unwrap();
+        assert!(db.bedrock_monthly_budget_status().unwrap().held);
+    }
+
+    #[test]
+    fn a_rejected_ledger_write_rolls_back_the_run_snapshot() {
+        let (_dir, db) = test_support::open_db();
+        let product = test_support::create_test_product(&db);
+        let exec = bedrock_exec(&db, &product.id, "atomic");
+        let run = start_bedrock_run(&db, &exec);
+        db.set_run_cost_snapshot(&exec, snapshot(ERGO_GLOBAL, 1_000_000))
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_ledger BEFORE UPDATE ON bedrock_monthly_usage
+                 BEGIN SELECT RAISE(ABORT, 'ledger rejected'); END;",
+            )
+            .unwrap();
+        assert!(
+            db.set_run_cost_snapshot(&exec, snapshot(ERGO_GLOBAL, 3_000_000))
+                .is_err()
+        );
+        let (run_tokens, ledger_tokens): (i64, i64) = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT input_tokens,
+                        (SELECT SUM(input_tokens) FROM bedrock_monthly_usage WHERE run_id = ?1)
+                   FROM work_runs WHERE id = ?1",
+                [&run],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((run_tokens, ledger_tokens), (1_000_000, 1_000_000));
+    }
+
+    #[test]
+    fn model_corrections_apply_when_token_totals_do_not_change() {
+        let (_dir, db) = test_support::open_db();
+        let product = test_support::create_test_product(&db);
+        let exec = bedrock_exec(&db, &product.id, "corrected");
+        start_bedrock_run(&db, &exec);
+        let status_for = |model: &str| {
+            db.set_run_cost_snapshot(&exec, snapshot(model, 1_000_000)).unwrap();
+            db.bedrock_monthly_budget_status().unwrap()
+        };
+        assert_eq!(status_for(ERGO_GLOBAL).spent_microusd, Some(1_000_000));
+        assert!(status_for("vendor.unpriced-model").held);
+        assert!(status_for(MIXED_MODEL_SENTINEL).held);
+        let dearer = status_for("claude-opus-4-8");
+        assert!(dearer.spent_microusd.unwrap() > 1_000_000, "{dearer:?}");
+    }
+
+    #[test]
+    fn a_zero_delta_update_after_seeding_writes_no_current_month_row() {
+        let (_dir, db) = test_support::open_db();
+        let product = test_support::create_test_product(&db);
+        let offset = FixedOffset::east_opt(0).unwrap();
+        let tz = MonthZone::Fixed(offset);
+        let at = |month, day| {
+            offset
+                .with_ymd_and_hms(2026, month, day, 1, 0, 0)
+                .single()
+                .unwrap()
+                .timestamp()
+        };
+        let (nov_at, dec_at) = (at(11, 30), at(12, 1));
+        let exec = bedrock_exec(&db, &product.id, "idle over the boundary");
+        let run = start_bedrock_run(&db, &exec);
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_runs SET created_at = ?2, started_at = ?2, model = ?3,
+                    input_tokens = 4000000, output_tokens = 0,
+                    cache_creation_tokens = 0, cache_read_tokens = 0,
+                    usage_unavailable = NULL, usage_updated_at = ?4
+              WHERE id = ?1",
+            params![run, nov_at.to_string(), ERGO_GLOBAL, nov_at],
+        )
+        .unwrap();
+        let prev = read_run_snapshot(&conn, &run).unwrap().unwrap();
+        record_snapshot_delta_in_tz(&conn, Some(&prev), &prev, dec_at, tz).unwrap();
+        let months: Vec<String> = conn
+            .prepare("SELECT month_key FROM bedrock_monthly_usage WHERE run_id = ?1")
+            .unwrap()
+            .query_map([&run], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(months, ["2026-11"]);
     }
 }

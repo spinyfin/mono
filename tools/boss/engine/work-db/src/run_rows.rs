@@ -367,7 +367,11 @@ impl WorkDb {
         execution_id: &str,
         snapshot: boss_engine_storage_values::RunCostSnapshot,
     ) -> Result<bool> {
-        let conn = self.connect()?;
+        // One Immediate transaction: the run snapshot and the Bedrock monthly
+        // ledger commit together or not at all, and concurrent writers cannot
+        // interleave between the previous-snapshot read and the ledger write.
+        let mut conn = self.connect()?;
+        let conn = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let run_id = resolve_run_id_for_execution_hooks(&conn, execution_id)?;
         let before = crate::usage_generation::run_usage_fingerprint(&conn, execution_id, run_id.as_deref())?;
         let is_bedrock = match run_id.as_deref() {
@@ -396,7 +400,9 @@ impl WorkDb {
         // and path ride the same hook seam, so they must land on the same
         // run row (the agent-session run, not a pre-start failure sibling).
         let Some(run_id) = run_id else {
-            if before != crate::usage_generation::run_usage_fingerprint(&conn, execution_id, None)? {
+            let changed = before != crate::usage_generation::run_usage_fingerprint(&conn, execution_id, None)?;
+            conn.commit()?;
+            if changed {
                 self.note_usage_changed();
             }
             return Ok(attempt_updated > 0);
@@ -497,7 +503,10 @@ impl WorkDb {
                 usage_updated_at,
             )?;
         }
-        if before != crate::usage_generation::run_usage_fingerprint(&conn, execution_id, Some(&run_id))? {
+        let changed = before != crate::usage_generation::run_usage_fingerprint(&conn, execution_id, Some(&run_id))?;
+        drop(stmt);
+        conn.commit()?;
+        if changed {
             self.note_usage_changed();
         }
         Ok(updated > 0 || attempt_updated > 0)

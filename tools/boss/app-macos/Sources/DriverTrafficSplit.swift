@@ -447,7 +447,7 @@ struct BedrockMonthlyBudgetStatus: Equatable, Sendable {
         case .limitReached: suffix = " — held (limit reached)"
         case .unavailable: suffix = " — held (spend unavailable)"
         }
-        return "\(spend) / \(limit) in \(monthKey) (estimate at list price, not the AWS bill)\(suffix)"
+        return "\(spend) / \(limit) this month (estimate at list price, not the AWS bill)\(suffix)"
     }
 
     static func decode(_ raw: [String: Any]) -> BedrockMonthlyBudgetStatus? {

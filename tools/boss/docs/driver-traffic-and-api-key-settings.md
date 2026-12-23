@@ -481,6 +481,11 @@ the next section.
 Bedrock is pay-per-token, so the engine enforces a local monthly dollar limit
 independent of `bedrock_concurrency_cap`:
 
+- **Kill switch.** The `bedrock_monthly_budget` engine flag (default **on**)
+  gates enforcement. `bossctl flags set bedrock_monthly_budget false` releases
+  budget-owned waits and reports no hold or near-limit state; spend is still
+  recorded and shown. It does not affect `bedrock_concurrency_cap`, and the
+  limit itself has no "unlimited" value.
 - **Setting and default.** Whole US dollars stored in
   `metadata['bedrock_monthly_budget_usd']`, defaulting to **$200**. Edit it in
   **Settings → Engine → Driver Traffic** or via

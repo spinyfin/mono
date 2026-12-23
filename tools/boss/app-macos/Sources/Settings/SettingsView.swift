@@ -537,7 +537,7 @@ struct BedrockMonthlyBudgetControl: View {
                     .foregroundStyle(statusColor(budget.state))
                     .fixedSize(horizontal: false, vertical: true)
                 if let reason = budget.reason {
-                    Text(reason)
+                    EngineText(reason)
                         .font(.caption)
                         .foregroundStyle(statusColor(budget.state))
                         .fixedSize(horizontal: false, vertical: true)
