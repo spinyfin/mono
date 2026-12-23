@@ -2117,7 +2117,7 @@ pub(crate) fn merge_intent_repaired_head_in(conn: &Connection, intent: &MergeInt
 }
 
 pub(crate) fn attempt_recorded_head(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<bool> {
-    let mut repaired = false;
+    let mut repaired = crate::merge_freshness::update_produced_head_in(conn, intent, head)?;
     for table in ["conflict_resolutions", "ci_remediations"] {
         repaired |= conn.query_row(
             &format!(

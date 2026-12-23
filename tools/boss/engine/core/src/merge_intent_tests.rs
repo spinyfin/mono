@@ -121,6 +121,7 @@ fn fixes(ci_fixes: usize, conflict_resolutions: usize) -> MergeIntentRemediation
         ci_fixes,
         conflict_resolutions,
         review_fix_revisions: 0,
+        base_updates: 0,
     }
 }
 
@@ -204,6 +205,7 @@ fn an_owed_fix_that_is_never_started_asks_owner_rather_than_dropping_silently() 
         ci_fixes: 1,
         conflict_resolutions: 0,
         review_fix_revisions: 0,
+        base_updates: 0,
     };
     let (head, detail) = asked_owner(decide(&intent(Some(APPROVED)), Some(APPROVED), direct(earlier_attempt)));
     assert_eq!(

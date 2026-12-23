@@ -13,11 +13,12 @@ use boss_observation_contracts::{
     MergeProbe, OpenPrCiStatus, OpenPrMergeability, PrLifecycleProbe, PrLifecycleState, PrReviewState,
 };
 
-use crate::conflict_watch::{CiMergeRebaseOutcome, auto_pr_maintenance_disabled, rebase_for_ci_failure_merge};
+use crate::conflict_ladder::WorkspaceRefusal;
+use crate::conflict_watch::{CiMergeRebaseOutcome, MergeRebaseTerms, auto_pr_maintenance_disabled, rebase_for_merge};
 use crate::feature_flags::{FeatureFlagsStore, MERGE_BASE_FRESHNESS_UPDATE_FLAG};
 use crate::merge_when_ready::{DirectMergeExecutor, DirectMergeSuccess};
 use crate::settings::{MERGE_FRESHNESS_MAX_BASE_AGE_HOURS_SETTING, SettingsStore};
-use crate::work::{CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE, GhPrStateChecker, PendingMergeCheck, WorkDb};
+use crate::work::{GhPrStateChecker, PendingMergeCheck, WorkDb};
 
 /// Used when the setting cannot be read.
 const DEFAULT_MAX_BASE_AGE_HOURS: i64 = 6;
@@ -110,11 +111,11 @@ impl FreshnessPolicy for LivePolicy {
     }
 }
 
-struct EngineHost {
-    work_db: Arc<WorkDb>,
-    publisher: Arc<dyn ExecutionPublisher>,
-    cube_client: Arc<dyn CubeClient>,
-    probe: Arc<dyn MergeProbe>,
+pub(crate) struct EngineHost {
+    pub(crate) work_db: Arc<WorkDb>,
+    pub(crate) publisher: Arc<dyn ExecutionPublisher>,
+    pub(crate) cube_client: Arc<dyn CubeClient>,
+    pub(crate) probe: Arc<dyn MergeProbe>,
 }
 
 impl EngineHost {
@@ -137,6 +138,12 @@ impl QueueHost for EngineHost {
             && !auto_pr_maintenance_disabled(&self.work_db, candidate, &probe.labels)
     }
 
+    async fn head_awaiting_checks(&self, candidate: &PendingMergeCheck) -> Option<String> {
+        let probe = self.probe_pr(&candidate.pr_url).await?;
+        let head = head_queued_once_checks_are(&probe, OpenPrCiStatus::InFlight)?;
+        (!auto_pr_maintenance_disabled(&self.work_db, candidate, &probe.labels)).then_some(head.head_sha)
+    }
+
     async fn update(&self, candidate: &PendingMergeCheck, head_sha: &str) -> UpdateOutcome {
         let Some(probe) = self.probe_pr(&candidate.pr_url).await else {
             return UpdateOutcome::NotUpdated("could not read the PR".into());
@@ -144,31 +151,36 @@ impl QueueHost for EngineHost {
         if probe.head_ref_oid.as_deref() != Some(head_sha) {
             return UpdateOutcome::NotUpdated("the PR head changed".into());
         }
-        let outcome = rebase_for_ci_failure_merge(
+        let (outcome, attempt_id) = rebase_for_merge(
             &self.work_db,
             self.publisher.as_ref(),
             self.cube_client.as_ref(),
             &GhPrStateChecker,
             candidate,
             &probe,
-            "ci_failure",
+            MergeRebaseTerms {
+                blocked_reason: "ci_failure",
+                // The update is optional: a workspace that cannot be
+                // prepared must leave the card as it is.
+                refusal: WorkspaceRefusal::DropAttempt,
+            },
         )
         .await;
+        // Read the attempt this rebase ran: rung 0 reclassifies it, so it
+        // cannot be looked up by event source.
+        let pushed_head = || {
+            let id = attempt_id.as_deref()?;
+            self.work_db.get_conflict_resolution(id).ok().flatten()?.head_sha_after
+        };
         match outcome {
             CiMergeRebaseOutcome::RebasedAndPushed => UpdateOutcome::Pushed {
-                new_head_sha: self
-                    .work_db
-                    .latest_conflict_resolution_for_source(
-                        &candidate.work_item_id,
-                        CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE,
-                    )
-                    .ok()
-                    .flatten()
-                    .and_then(|attempt| attempt.head_sha_after),
+                new_head_sha: pushed_head(),
+            },
+            CiMergeRebaseOutcome::HaltedForSignoff => UpdateOutcome::HaltedForSignoff {
+                new_head_sha: pushed_head(),
             },
             CiMergeRebaseOutcome::HandedOffToConflictLadder { .. }
-            | CiMergeRebaseOutcome::LockfileRegenerationFailed
-            | CiMergeRebaseOutcome::HaltedForSignoff => UpdateOutcome::Conflicted,
+            | CiMergeRebaseOutcome::LockfileRegenerationFailed => UpdateOutcome::Conflicted,
             CiMergeRebaseOutcome::Failed(reason) | CiMergeRebaseOutcome::Busy(reason) => {
                 UpdateOutcome::NotUpdated(reason)
             }
@@ -197,13 +209,19 @@ impl QueueHost for EngineHost {
 
 /// The head of `probe`, if it is one GitHub's merge queue would take now.
 fn queueable_head(probe: &PrLifecycleProbe) -> Option<PrHead> {
+    head_queued_once_checks_are(probe, OpenPrCiStatus::Clean)
+}
+
+/// The head of `probe`, if its required checks are `checks` and nothing other
+/// than them keeps it out of GitHub's merge queue.
+fn head_queued_once_checks_are(probe: &PrLifecycleProbe, checks: OpenPrCiStatus) -> Option<PrHead> {
     if probe.in_merge_queue || probe.github_merge_queue_available != Some(true) {
         return None;
     }
     let PrLifecycleState::Open(open) = &probe.state else {
         return None;
     };
-    if open.mergeability != OpenPrMergeability::Clean || open.ci != OpenPrCiStatus::Clean {
+    if open.mergeability != OpenPrMergeability::Clean || open.ci != checks {
         return None;
     }
     if matches!(

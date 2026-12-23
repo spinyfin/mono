@@ -2,6 +2,9 @@
 //! repair continuation paths. Only the rebase and the base lookup are faked.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tokio::sync::Notify;
 
 use boss_engine_merge_freshness::{
     BaseAge, BaseAgeLookup, FreshnessGate, FreshnessPolicy, PrHead, QueueHost, UpdateOutcome,
@@ -21,6 +24,20 @@ use crate::work::{CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE, ConflictResolutionInser
 struct Rebase {
     db: WorkDb,
     updated: Mutex<Vec<String>>,
+    checks_pending: AtomicBool,
+    /// When set, the rebase waits here until released.
+    stall: Mutex<Option<Arc<Notify>>>,
+}
+
+impl Rebase {
+    fn new(db: WorkDb) -> Arc<Self> {
+        Arc::new(Self {
+            db,
+            updated: Mutex::default(),
+            checks_pending: AtomicBool::new(false),
+            stall: Mutex::default(),
+        })
+    }
 }
 
 #[async_trait]
@@ -29,8 +46,16 @@ impl QueueHost for Rebase {
         head.head_sha == APPROVED
     }
 
+    async fn head_awaiting_checks(&self, _: &PendingMergeCheck) -> Option<String> {
+        self.checks_pending.load(Ordering::SeqCst).then(|| APPROVED.to_owned())
+    }
+
     async fn update(&self, candidate: &PendingMergeCheck, head_sha: &str) -> UpdateOutcome {
         self.updated.lock().unwrap().push(head_sha.to_owned());
+        let stall = self.stall.lock().unwrap().clone();
+        if let Some(stall) = stall {
+            stall.notified().await;
+        }
         let attempt = self
             .db
             .insert_conflict_resolution_with_source(
@@ -144,10 +169,7 @@ async fn updated() -> Updated {
         .unwrap();
     let intent_id = f.standing().unwrap().id;
     let github = Arc::new(FakeGitHub::default());
-    let rebase = Arc::new(Rebase {
-        db: open(),
-        updated: Mutex::default(),
-    });
+    let rebase = Rebase::new(open());
     let gate = FreshnessGate::builder()
         .work_db(Arc::new(open()))
         .host(rebase.clone())
@@ -232,4 +254,118 @@ async fn a_check_that_fails_after_the_update_keeps_the_request_for_repair() {
     assert_eq!(standing.id, u.intent_id);
     assert_eq!(standing.status, MERGE_INTENT_ACTIVE);
     assert!(u.github.merges().is_empty());
+}
+
+/// A review-ready work item and the gated executor its merge goes through.
+fn gated(dir: &tempfile::TempDir) -> (Fixture, Arc<FakeGitHub>, Arc<Rebase>, Arc<dyn DirectMergeExecutor>) {
+    let path = dir.path().join("state.db");
+    let open = || boss_work_db::test_support::open_with_cached_schema(path.clone()).unwrap();
+    let f = fixture_in(open(), APPROVED);
+    let github = Arc::new(FakeGitHub::default());
+    let rebase = Rebase::new(open());
+    let gate = FreshnessGate::builder()
+        .work_db(Arc::new(open()))
+        .host(rebase.clone())
+        .lookup(Arc::new(ElevenHoursOld))
+        .policy(Arc::new(SixHours))
+        .build();
+    let executor = with_gate(github.clone(), gate);
+    (f, github, rebase, executor)
+}
+
+/// What a Merge click leaves behind when the gate defers it.
+fn click(f: &Fixture) -> String {
+    let id = &f.candidate.work_item_id;
+    f.db.record_merge_observation(
+        id,
+        MergeLedgerEvent::Requested,
+        "merge_when_ready",
+        ("human", "app_button", "handle_merge_when_ready"),
+    )
+    .unwrap();
+    f.db.record_waiting_merge_intent(id, PR, APPROVED).unwrap();
+    f.standing().unwrap().id
+}
+
+async fn wait_for_update(f: &Fixture, intent_id: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let record = f.db.merge_freshness_update(intent_id).unwrap();
+            if record.is_some_and(|record| record.result != MergeFreshnessResult::Updating) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the update finishes");
+}
+
+async fn pass(f: &Fixture, executor: &dyn DirectMergeExecutor, head: &str, ci: OpenPrCiStatus) {
+    let probe = probe_at(head, ci);
+    resume_waiting_merge(&f.db, &NoopExecutionPublisher, &f.candidate, &probe, executor).await;
+}
+
+#[tokio::test]
+async fn a_click_with_pending_checks_on_an_old_base_updates_once_they_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let (f, github, rebase, executor) = gated(&dir);
+    rebase.checks_pending.store(true, Ordering::SeqCst);
+    f.observe(APPROVED, "in_progress");
+
+    // The click must not arm auto-merge, which would queue the old head.
+    let deferred = executor.defers_for_base_update(&f.candidate.work_item_id, PR).await;
+    assert_eq!(deferred.as_deref(), Some(APPROVED));
+    let intent_id = click(&f);
+    pass(&f, executor.as_ref(), APPROVED, OpenPrCiStatus::InFlight).await;
+    assert!(github.merges().is_empty());
+    assert!(rebase.updated.lock().unwrap().is_empty());
+
+    rebase.checks_pending.store(false, Ordering::SeqCst);
+    f.observe(APPROVED, "success");
+    pass(&f, executor.as_ref(), APPROVED, OpenPrCiStatus::Clean).await;
+    wait_for_update(&f, &intent_id).await;
+
+    assert!(github.merges().is_empty(), "the old base is not submitted");
+    assert_eq!(*rebase.updated.lock().unwrap(), [APPROVED]);
+}
+
+#[tokio::test]
+async fn a_second_click_during_an_update_merges_the_updated_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let (f, github, rebase, executor) = gated(&dir);
+    let stall = Arc::new(Notify::new());
+    *rebase.stall.lock().unwrap() = Some(stall.clone());
+    let first = click(&f);
+    pass(&f, executor.as_ref(), APPROVED, OpenPrCiStatus::Clean).await;
+
+    let second = click(&f);
+    assert_ne!(first, second);
+    // Later than anything the rebase recorded, so only the update record ties
+    // the new head to the engine.
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET created_at = CAST(created_at AS INTEGER) + 60 WHERE id = ?1",
+            [&second],
+        )
+        .unwrap();
+    pass(&f, executor.as_ref(), APPROVED, OpenPrCiStatus::Clean).await;
+    stall.notify_one();
+    wait_for_update(&f, &first).await;
+
+    f.observe(FIXED, "success");
+    f.skip_review(FIXED, REVIEW_GATE_OUTCOME_SKIPPED_NOOP);
+    pass(&f, executor.as_ref(), FIXED, OpenPrCiStatus::Clean).await;
+    settle_after_clean_probe(
+        &f.db,
+        &NoopExecutionPublisher,
+        &f.candidate,
+        executor.as_ref(),
+        &EquivalentReview,
+    )
+    .await;
+
+    assert_eq!(github.merges(), [FIXED]);
+    assert_eq!(f.standing().unwrap().id, second);
 }

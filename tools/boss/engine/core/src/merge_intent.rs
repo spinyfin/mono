@@ -374,6 +374,7 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
     let unchanged = approved == current;
     let started = remediation.ci_fixes > 0
         || remediation.conflict_resolutions > 0
+        || remediation.base_updates > 0
         || has_review_fix
         || (unchanged && facts.head_reapproved);
     let fixes = started && facts.head_accounted_for;

@@ -181,7 +181,7 @@ A standing intent also counts as "a merge has been requested" for [just-in-time 
 A PR whose checks passed against an old `main` can merge cleanly in git and still fail to build in GitHub's merge queue, which ejects it and rebuilds every entry behind it. So just before the engine submits a requested merge to GitHub's native merge queue (the Merge click, the waiting request resuming, or a re-merge after a repair), it checks how old the base is that the passing checks ran against. The update runs only when all of these hold:
 
 - the product merges directly and the PR's base branch has a GitHub merge queue;
-- required checks passed on the head and nothing else blocks queueing it;
+- required checks passed on the head and nothing else blocks queueing it (a click while checks are still pending is recorded as a waiting request instead of arming GitHub auto-merge, so the same check runs once they pass);
 - the base commit is older than the `merge.freshness_max_base_age_hours` setting (default 6) and the base branch has moved past it;
 - a person asked for the merge, and the work item's priority is not `critical`;
 - this merge request has not been updated before.
@@ -190,9 +190,13 @@ A PR with a fresh base costs two small GitHub reads here (its head and base bran
 
 The engine then rebases the PR with the same mechanical rebase it uses after a queue failure, and holds the submission. The click remains the approval. The request waits for required checks on the new head and continues through the ordinary repair continuation, so the review rules for a changed head apply unchanged. A conflict goes to conflict resolution and a failed check to CI repair. The card says "Updating to the latest main before queueing (base was 11 hours old)", then "Updated to the latest main …; waiting for checks".
 
+If the rebase trips the merged-parent deletion check, the card is blocked for deletion sign-off with an attention item and the request ends; nothing is queued until the deletions are approved.
+
+A request made while an update is running waits for it and then continues with the updated head: the engine's own rebase of the approved head is not an outside change.
+
 A request is updated at most once, so a fast-moving `main` cannot keep a PR out of the queue, and a re-merge after an ejection does not update again. A new Merge click is a new request. Each update is recorded in `merge_freshness_updates` with the old and new base and head, how far behind the head was, and the result, so its cost can be compared with the ejections it prevents.
 
-Anything that stops the update (the base age cannot be read, the rebase cannot run, or the engine restarts mid-rebase) submits the head as before. To skip the update for an urgent merge, set the work item's priority to `critical` before clicking Merge. The feature flag `merge_base_freshness_update` (on by default) turns it off.
+Anything that stops the update (the base age cannot be read, the rebase cannot run, no workspace can be prepared, or the engine restarts mid-rebase) submits the head as before; a failed optional rebase does not block the card or raise an attention item. To skip the update for an urgent merge, set the work item's priority to `critical` before clicking Merge. The feature flag `merge_base_freshness_update` (on by default) turns it off.
 
 ## Where it shows
 

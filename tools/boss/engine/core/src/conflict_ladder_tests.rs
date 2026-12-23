@@ -17,6 +17,9 @@ use boss_host_execution::types::{CubeRepoHandle, CubeWorkspaceLease};
 #[path = "conflict_workspace_tests.rs"]
 mod workspace_tests;
 
+#[path = "conflict_ladder_freshness_tests.rs"]
+mod freshness;
+
 /// What the scripted cube double's `rebase_workspace` returns.
 #[derive(Clone)]
 enum Script {
@@ -46,6 +49,8 @@ struct ScriptCube {
     /// made since this is a scripted double, not `CommandCubeClient`.
     tripwire_findings: Vec<String>,
     tripwire_gate: Option<Arc<tokio::sync::Notify>>,
+    /// What `pr_head_sha` reports: the head on GitHub after the push.
+    pushed_head: Option<String>,
     /// Workspace path handed back by `lease_workspace`. Defaults to a
     /// non-existent fixed path (fine for tests that never reach rung 0's
     /// real resolvers); tests exercising a *live* rung 0 through
@@ -76,6 +81,7 @@ impl ScriptCube {
             script,
             tripwire_findings: Vec::new(),
             tripwire_gate: None,
+            pushed_head: None,
             workspace_path: PathBuf::from("/tmp/ladder-ws"),
             lease_failures: 0,
             peek: None,
@@ -205,6 +211,9 @@ crate::stub_cube_client! { ScriptCube {
             gate.notified().await;
         }
         self.tripwire_findings.clone()
+    }
+    async fn pr_head_sha(&self, _repo_slug: &str, _pr_number: u64) -> Option<String> {
+        self.pushed_head.clone()
     }
     async fn release_workspace(&self, lease_id: &str) -> Result<()> {
         self.released.lock().await.push(lease_id.to_owned());
@@ -775,6 +784,7 @@ async fn attempt_rung0_hermetic(
         lease,
         resolvers: &hermetic_resolvers,
         base_ref: None,
+        refusal: WorkspaceRefusal::StopRemediation,
     };
     attempt_rung0_with(
         work_db,
@@ -1568,6 +1578,7 @@ async fn rung0_seeds_resolvers_from_the_remote_cube_rebased_onto() {
             lease: &lease,
             resolvers: &factory,
             base_ref,
+            refusal: WorkspaceRefusal::StopRemediation,
         };
         attempt_rung0_with(
             &db,

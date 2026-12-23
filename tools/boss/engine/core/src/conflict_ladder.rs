@@ -140,6 +140,7 @@ pub(crate) struct RungWorkspace<'a> {
     /// (its GitHub remote is not necessarily named `origin`). `None` falls
     /// back to `<base_branch>@origin`.
     pub(crate) base_ref: Option<String>,
+    pub(crate) refusal: WorkspaceRefusal,
 }
 
 /// The escalation-ladder rung a resolution was produced at, recorded in
@@ -370,6 +371,15 @@ pub(crate) fn rung2_eligible(residual_conflict_files: Option<usize>) -> bool {
     matches!(residual_conflict_files, Some(n) if n > 0 && n <= RUNG2_MAX_RESIDUAL_FILES)
 }
 
+/// What a rung does when Cube refuses to prepare its workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceRefusal {
+    /// Fail the attempt and surface a conflict stop: the PR needs the rebase.
+    StopRemediation,
+    /// Drop the attempt and leave the card as it is: the rebase was optional.
+    DropAttempt,
+}
+
 /// Attempt the mechanical rungs (rung 1 today) for a freshly-detected,
 /// live conflict attempt. Returns [`LadderOutcome::Retired`] when the
 /// conflict was resolved with no agent, or [`LadderOutcome::FellThrough`]
@@ -385,6 +395,20 @@ pub async fn try_mechanical_rungs(
     candidate: &PendingMergeCheck,
     attempt: &ConflictResolution,
 ) -> LadderOutcome {
+    let refusal = WorkspaceRefusal::StopRemediation;
+    try_mechanical_rungs_on_refusal(work_db, publisher, cube_client, candidate, attempt, refusal).await
+}
+
+/// [`try_mechanical_rungs`] with the caller's choice of what a refused
+/// workspace does to the card.
+pub(crate) async fn try_mechanical_rungs_on_refusal(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    cube_client: &dyn CubeClient,
+    candidate: &PendingMergeCheck,
+    attempt: &ConflictResolution,
+    refusal: WorkspaceRefusal,
+) -> LadderOutcome {
     let rules = load_conflict_rules(work_db);
     if !rules.is_empty() {
         tracing::info!(
@@ -394,10 +418,11 @@ pub async fn try_mechanical_rungs(
         );
     }
     let resolvers = |base_revision: &str| configured_resolvers(&rules, base_revision);
-    try_mechanical_rungs_with(work_db, publisher, cube_client, candidate, attempt, &resolvers).await
+    run_mechanical_rungs(work_db, publisher, cube_client, candidate, attempt, &resolvers, refusal).await
 }
 
 /// [`try_mechanical_rungs`] with an injectable rung-0 resolver registry.
+#[cfg(test)]
 pub(crate) async fn try_mechanical_rungs_with(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -405,6 +430,19 @@ pub(crate) async fn try_mechanical_rungs_with(
     candidate: &PendingMergeCheck,
     attempt: &ConflictResolution,
     resolvers: ResolverFactory<'_>,
+) -> LadderOutcome {
+    let refusal = WorkspaceRefusal::StopRemediation;
+    run_mechanical_rungs(work_db, publisher, cube_client, candidate, attempt, resolvers, refusal).await
+}
+
+async fn run_mechanical_rungs(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    cube_client: &dyn CubeClient,
+    candidate: &PendingMergeCheck,
+    attempt: &ConflictResolution,
+    resolvers: ResolverFactory<'_>,
+    refusal: WorkspaceRefusal,
 ) -> LadderOutcome {
     let Some(pr_number) = stored_pr_number(&candidate.pr_url).filter(|n| *n > 0) else {
         tracing::debug!(
@@ -593,7 +631,7 @@ pub(crate) async fn try_mechanical_rungs_with(
                     "skip",
                     "rung-1 lease kept failing; attempt failed with the last Cube error",
                 );
-                halt_workspace_failure(work_db, publisher, candidate, attempt, &err).await;
+                halt_workspace_failure(work_db, publisher, candidate, attempt, &err, refusal).await;
                 return LadderOutcome::WorkspacePreparationFailed;
             }
             log_routing_verdict(
@@ -644,6 +682,7 @@ pub(crate) async fn try_mechanical_rungs_with(
         lease: &lease,
         resolvers,
         base_ref: None,
+        refusal,
     };
     let outcome = run_rung1_in_lease_with(
         work_db,
@@ -759,7 +798,7 @@ pub(crate) async fn run_rung1_in_lease_with(
             }
         }
         if err.is::<boss_host_execution::cube::CubeCliError>() || crate::work::conflict_workspace_failed(attempt) {
-            halt_workspace_failure(work_db, publisher, candidate, attempt, &err).await;
+            halt_workspace_failure(work_db, publisher, candidate, attempt, &err, workspace.refusal).await;
             return LadderOutcome::WorkspacePreparationFailed;
         }
         tracing::warn!(
@@ -818,6 +857,8 @@ pub(crate) async fn run_rung1_in_lease_with(
             // both-parents deletion tripwire before auto-retiring.
             let deletions = verify_deletion_tripwire(work_db, cube_client, candidate, attempt, pr_number).await;
             if !deletions.is_empty() {
+                let head_before = attempt.head_sha_before.as_deref();
+                let pushed_head = pushed_head_after(work_db, cube_client, candidate, pr_number, head_before).await;
                 halt_attempt_for_deletion_signoff(
                     work_db,
                     publisher,
@@ -825,7 +866,10 @@ pub(crate) async fn run_rung1_in_lease_with(
                     attempt,
                     RUNG_ENGINE_DIRECT_REBASE,
                     &[],
-                    &deletions,
+                    FlaggedPush {
+                        deletions: &deletions,
+                        head: pushed_head.as_deref(),
+                    },
                 )
                 .await;
                 return LadderOutcome::HaltedForSignoff { had_conflicts: false };
@@ -930,6 +974,7 @@ pub(crate) async fn run_rung1_in_lease_with(
             lease: workspace.lease,
             resolvers: workspace.resolvers,
             base_ref: rebase.main_ref.clone().or_else(|| workspace.base_ref.clone()),
+            refusal: workspace.refusal,
         };
         let rung0_outcome = attempt_rung0_with(
             work_db,
@@ -1008,8 +1053,15 @@ async fn halt_workspace_failure(
     candidate: &PendingMergeCheck,
     attempt: &ConflictResolution,
     error: &anyhow::Error,
+    refusal: WorkspaceRefusal,
 ) {
     tracing::warn!(attempt_id = %attempt.id, error = %format!("{error:#}"), "conflict_ladder: workspace preparation refused; no worker spawned");
+    if refusal == WorkspaceRefusal::DropAttempt {
+        if let Err(err) = work_db.abandon_conflict_resolution_for_supersede(&attempt.id, "optional_rebase_refused") {
+            tracing::error!(attempt_id = %attempt.id, ?err, "conflict_ladder: failed to drop a refused optional rebase");
+        }
+        return;
+    }
     match work_db.fail_conflict_workspace(&attempt.id, &format!("{error:#}")) {
         Ok(Some(_)) => {
             publisher
@@ -1146,6 +1198,7 @@ pub(crate) async fn attempt_rung0(
         lease,
         resolvers: &builtin_resolvers,
         base_ref: None,
+        refusal: WorkspaceRefusal::StopRemediation,
     };
     attempt_rung0_with(
         work_db,
@@ -1324,6 +1377,8 @@ pub(crate) async fn attempt_rung0_with(
     // deletion tripwire before auto-retiring.
     let deletions = verify_deletion_tripwire(work_db, cube_client, candidate, attempt, pr_number).await;
     if !deletions.is_empty() {
+        let head_before = attempt.head_sha_before.as_deref();
+        let pushed_head = pushed_head_after(work_db, cube_client, candidate, pr_number, head_before).await;
         halt_attempt_for_deletion_signoff(
             work_db,
             publisher,
@@ -1331,7 +1386,10 @@ pub(crate) async fn attempt_rung0_with(
             attempt,
             RUNG_DETERMINISTIC_RESOLVER,
             residual_paths,
-            &deletions,
+            FlaggedPush {
+                deletions: &deletions,
+                head: pushed_head.as_deref(),
+            },
         )
         .await;
         return LadderOutcome::HaltedForSignoff { had_conflicts: true };
@@ -1600,6 +1658,13 @@ async fn verify_deletion_tripwire(
         .await
 }
 
+/// A pushed mechanical resolution the deletion tripwire rejected.
+struct FlaggedPush<'a> {
+    deletions: &'a [String],
+    /// The head it pushed, when GitHub reported it.
+    head: Option<&'a str>,
+}
+
 /// Halt a `conflict_resolutions` attempt a mechanical rung (0 or 1) pushed
 /// but the deletion tripwire rejected: stamp the attempt
 /// `succeeded` at `rung` (it did produce a mechanical resolution — the
@@ -1620,8 +1685,12 @@ async fn halt_attempt_for_deletion_signoff(
     attempt: &ConflictResolution,
     rung: i64,
     conflicted_files: &[String],
-    deletions: &[String],
+    flagged: FlaggedPush<'_>,
 ) {
+    let FlaggedPush {
+        deletions,
+        head: pushed_head,
+    } = flagged;
     // A clean CI-merge rebase (no conflicted files) is not a conflict-routing
     // decision; only log the verdict when a conflict was actually resolved.
     let had_conflicts = !conflicted_files.is_empty();
@@ -1644,6 +1713,7 @@ async fn halt_attempt_for_deletion_signoff(
         rung,
         deletions,
         had_conflicts,
+        pushed_head,
     ) {
         tracing::error!(attempt_id = %attempt.id, ?err, "could not persist atomic deletion-signoff halt");
         return;

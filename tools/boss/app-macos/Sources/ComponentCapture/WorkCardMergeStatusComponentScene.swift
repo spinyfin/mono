@@ -11,7 +11,7 @@ enum WorkCardMergeStatusComponentScene {
         states: [
             "resolving-conflict", "ci-fix", "stopped-fix", "not-requested",
             "unreported-conflict", "bounce-human-handback", "bounce-automatic-fixes-changed",
-            "no-status", "fixture",
+            "waiting-checks", "updating-base", "updated-base", "no-status", "fixture",
         ],
         makeView: { context in
             AnyView(try makeView(state: context.state ?? "resolving-conflict", fixtureFile: context.fixtureFile))
@@ -125,6 +125,34 @@ enum WorkCardMergeStatusComponentScene {
                 summary: "Merge: reviewing automatic fix",
                 detail: "Automatic fixes changed the reviewed head. Approval covered aaaaaaaa; the current head is bbbbbbbb.\nBoss is running an automatic AI review on the automatic fix before continuing the merge. You do not need to do anything yet.",
                 tone: "progress", nextActor: "boss", nextStep: "Waiting on Boss. Nothing is needed from you."
+            )
+        case "waiting-checks":
+            // The ordinary wait, for comparison with the base-update states.
+            task.prMergeableState = "mergeable"
+            task.ciRequiredState = "in_progress"
+            task.mergeIntent = WorkMergeIntent(status: "active")
+            task.mergePopoverStatus = WorkMergePopoverStatus(
+                summary: "Merge: waiting for checks",
+                detail: "Required checks are running. The merge will continue when its requirements are met.",
+                tone: "progress", nextActor: "external",
+                nextStep: "Waiting on required checks. Nothing is needed from you."
+            )
+        case "updating-base", "updated-base":
+            // The engine's sentences while a requested merge updates an old base.
+            let updating = state == "updating-base"
+            let detail = updating
+                ? "Updating to the latest main before queueing (base was 11 hours old)"
+                : "Updated to the latest main before queueing (base was 11 hours old); waiting for checks"
+            task.prMergeableState = "mergeable"
+            task.ciRequiredState = updating ? "success" : "in_progress"
+            task.mergeIntent = WorkMergeIntent(status: "active", detail: detail)
+            task.mergePopoverStatus = WorkMergePopoverStatus(
+                summary: updating ? "Merge: updating the pull request" : "Merge: waiting for checks",
+                detail: detail,
+                tone: "progress", nextActor: updating ? "boss" : "external",
+                nextStep: updating
+                    ? "Waiting on Boss. Nothing is needed from you."
+                    : "Waiting on required checks. Nothing is needed from you."
             )
         default:
             // A finished card: the engine sends no merge status for it.

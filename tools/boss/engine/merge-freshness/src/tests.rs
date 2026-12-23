@@ -28,6 +28,7 @@ struct FakeEngine {
     not_ready: AtomicBool,
     lookup_fails: AtomicBool,
     disabled: AtomicBool,
+    checks_pending: AtomicBool,
     /// Times the gate asked for the whole PR.
     full_reads: AtomicUsize,
     /// When set, the rebase waits here until released.
@@ -45,6 +46,12 @@ impl QueueHost for FakeEngine {
     async fn is_queueable(&self, _candidate: &PendingMergeCheck, head: &PrHead) -> bool {
         self.full_reads.fetch_add(1, Ordering::SeqCst);
         !self.not_ready.load(Ordering::SeqCst) && head.head_sha == *self.head.lock().unwrap()
+    }
+
+    async fn head_awaiting_checks(&self, _candidate: &PendingMergeCheck) -> Option<String> {
+        self.checks_pending
+            .load(Ordering::SeqCst)
+            .then(|| self.head.lock().unwrap().clone())
     }
 
     async fn update(&self, _candidate: &PendingMergeCheck, head_sha: &str) -> UpdateOutcome {
@@ -178,6 +185,21 @@ impl Fixture {
         assert_eq!(self.engine.updates.lock().unwrap().len(), count);
     }
 
+    /// Wait for the update of an earlier, superseded request to report back.
+    async fn update_finished(&self, intent_id: &str) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let record = self.db.merge_freshness_update(intent_id).unwrap();
+                if record.is_some_and(|record| record.result != MergeFreshnessResult::Updating) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the update finishes");
+    }
+
     /// Wait for the spawned rebase to report back.
     async fn finished(&self) -> MergeFreshnessUpdate {
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -277,6 +299,7 @@ async fn a_request_made_during_an_update_waits_for_it() {
     let stall = Arc::new(Notify::new());
     *f.engine.stall.lock().unwrap() = Some(stall.clone());
     assert!(f.hold("old-head").await);
+    let first = f.intent().id;
     f.db.record_waiting_merge_intent(&f.candidate.work_item_id, PR, "old-head")
         .unwrap();
     assert!(f.hold("old-head").await);
@@ -286,7 +309,38 @@ async fn a_request_made_during_an_update_waits_for_it() {
         Some("old-head")
     );
     f.updates_started(1).await;
+    assert_ne!(f.intent().id, first);
     stall.notify_one();
+    f.update_finished(&first).await;
+    // The new head is the engine's own work, so the newer request carries on
+    // to it instead of pausing as changed from outside.
+    let request = f.intent();
+    assert_eq!(request.approved_head_sha.as_deref(), Some("old-head"));
+    assert!(f.db.merge_intent_repaired_head(&request, "new-head").unwrap());
+    assert!(!f.db.merge_intent_repaired_head(&request, "someone-elses-head").unwrap());
+}
+
+#[tokio::test]
+async fn a_click_with_pending_checks_waits_whatever_the_age_of_its_base() {
+    let f = Fixture::new(3600);
+    f.engine.checks_pending.store(true, Ordering::SeqCst);
+    assert_eq!(
+        f.gate.defers(&f.candidate.work_item_id, PR).await.as_deref(),
+        Some("old-head")
+    );
+}
+
+#[tokio::test]
+async fn a_signoff_halt_is_recorded_with_the_pushed_head() {
+    let f = Fixture::new(ELEVEN_HOURS);
+    *f.engine.outcome.lock().unwrap() = Some(UpdateOutcome::HaltedForSignoff {
+        new_head_sha: Some("new-head".into()),
+    });
+    assert!(f.hold("old-head").await);
+    let record = f.finished().await;
+    assert_eq!(record.result, MergeFreshnessResult::HaltedForSignoff);
+    assert_eq!(record.new_head_sha.as_deref(), Some("new-head"));
+    assert!(record.new_base_sha.is_some());
 }
 
 #[tokio::test]

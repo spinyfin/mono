@@ -690,6 +690,7 @@ mod tests {
                 0,
                 &["gone.rs".to_owned()],
                 true,
+                None,
             )
             .unwrap()
             .expect("task should transition to deletion_signoff atomically");

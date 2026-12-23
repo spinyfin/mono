@@ -60,6 +60,9 @@ pub enum UpdateOutcome {
     Pushed { new_head_sha: Option<String> },
     /// The rebase conflicted and automatic resolution owns it now.
     Conflicted,
+    /// Rebased and pushed, but the new head is held for a person to sign off
+    /// deletions of merged work; the request has been paused.
+    HaltedForSignoff { new_head_sha: Option<String> },
     /// Nothing was pushed, for the given reason.
     NotUpdated(String),
 }
@@ -73,6 +76,9 @@ pub trait QueueHost: Send + Sync {
     /// not switched off for it. This reads the whole PR, so it is only asked
     /// about a head whose base is already known to be old.
     async fn is_queueable(&self, candidate: &PendingMergeCheck, head: &PrHead) -> bool;
+    /// The head of a PR that the queue would take once its pending required
+    /// checks pass, and that [`Self::is_queueable`] would accept then.
+    async fn head_awaiting_checks(&self, candidate: &PendingMergeCheck) -> Option<String>;
     /// Rebase `head_sha` onto the latest base with the engine's mechanical
     /// rebase.
     async fn update(&self, candidate: &PendingMergeCheck, head_sha: &str) -> UpdateOutcome;
@@ -113,10 +119,15 @@ impl FreshnessGate {
         }
         match self.work_db.running_merge_freshness_update_head(work_item_id, pr_url) {
             Ok(Some(head)) => Some(head),
-            Ok(None) => self
-                .stale_base(work_item_id, pr_url)
-                .await
-                .map(|stale| stale.head.head_sha),
+            Ok(None) => {
+                let candidate = self.candidate(work_item_id, pr_url)?;
+                // Arming auto-merge now would let GitHub queue the head once
+                // checks pass, without the base ever being looked at.
+                if let Some(head) = self.host.head_awaiting_checks(&candidate).await {
+                    return Some(head);
+                }
+                self.stale_base(&candidate).await.map(|stale| stale.head.head_sha)
+            }
             Err(err) => {
                 tracing::warn!(
                     work_item_id,
@@ -180,7 +191,10 @@ impl FreshnessGate {
             self.host.card_changed(candidate).await;
             return Ok(true);
         }
-        let stale = self.stale_base(work_item_id, pr_url).await;
+        let stale = match self.candidate(work_item_id, pr_url) {
+            Some(eligible) => self.stale_base(&eligible).await,
+            None => None,
+        };
         // The lookups took time; never submit for a request that ended meanwhile.
         if self
             .work_db
@@ -195,10 +209,9 @@ impl FreshnessGate {
         }
     }
 
-    /// `Some` when this PR goes through GitHub's native merge queue, its checks
-    /// passed, it is not urgent, and its base is older than the threshold while
-    /// the base branch has moved on.
-    async fn stale_base(&self, work_item_id: &str, pr_url: &str) -> Option<StaleBase> {
+    /// `Some` for a PR whose base is looked at before queueing: it merges
+    /// through GitHub's native merge queue and is not urgent.
+    fn candidate(&self, work_item_id: &str, pr_url: &str) -> Option<PendingMergeCheck> {
         let product_id = match self.work_db.get_work_item(work_item_id) {
             Ok(WorkItem::Task(task) | WorkItem::Chore(task)) => {
                 // Urgent merges go straight to the queue.
@@ -216,11 +229,17 @@ impl FreshnessGate {
         ) {
             return None;
         }
-        let candidate = PendingMergeCheck {
+        Some(PendingMergeCheck {
             work_item_id: work_item_id.to_owned(),
             product_id,
             pr_url: pr_url.to_owned(),
-        };
+        })
+    }
+
+    /// `Some` when the queue would take this PR now and its base is older than
+    /// the threshold while the base branch has moved on.
+    async fn stale_base(&self, candidate: &PendingMergeCheck) -> Option<StaleBase> {
+        let (work_item_id, pr_url) = (candidate.work_item_id.as_str(), candidate.pr_url.as_str());
         let (head, age) = match self.date_base(pr_url).await {
             Ok(dated) => dated,
             Err(err) => {
@@ -238,7 +257,7 @@ impl FreshnessGate {
             return None;
         }
         self.host
-            .is_queueable(&candidate, &head)
+            .is_queueable(candidate, &head)
             .await
             .then_some(StaleBase { head, age })
     }
@@ -288,6 +307,20 @@ impl FreshnessGate {
         Ok(true)
     }
 
+    /// The base commit the pushed head sits on.
+    async fn base_sha_of(
+        &self,
+        candidate: &PendingMergeCheck,
+        stale: &StaleBase,
+        head: Option<&str>,
+    ) -> Option<String> {
+        self.lookup
+            .base_age(&candidate.pr_url, &stale.head.base_branch, head?)
+            .await
+            .ok()
+            .map(|age| age.base_sha)
+    }
+
     async fn run_update(
         &self,
         candidate: PendingMergeCheck,
@@ -305,15 +338,7 @@ impl FreshnessGate {
         let conflicted = outcome == UpdateOutcome::Conflicted;
         let finish = match outcome {
             UpdateOutcome::Pushed { new_head_sha } => {
-                let new_base_sha = match &new_head_sha {
-                    Some(head) => self
-                        .lookup
-                        .base_age(&candidate.pr_url, &stale.head.base_branch, head)
-                        .await
-                        .ok()
-                        .map(|age| age.base_sha),
-                    None => None,
-                };
+                let new_base_sha = self.base_sha_of(&candidate, &stale, new_head_sha.as_deref()).await;
                 MergeFreshnessFinish {
                     result: MergeFreshnessResult::Updated,
                     new_head_sha,
@@ -321,6 +346,13 @@ impl FreshnessGate {
                     card_detail: Some(updated_card),
                 }
             }
+            UpdateOutcome::HaltedForSignoff { new_head_sha } => MergeFreshnessFinish {
+                result: MergeFreshnessResult::HaltedForSignoff,
+                new_base_sha: self.base_sha_of(&candidate, &stale, new_head_sha.as_deref()).await,
+                new_head_sha,
+                // The halt already ended the request with its own card text.
+                card_detail: None,
+            },
             UpdateOutcome::Conflicted => MergeFreshnessFinish {
                 result: MergeFreshnessResult::Conflict,
                 new_head_sha: None,

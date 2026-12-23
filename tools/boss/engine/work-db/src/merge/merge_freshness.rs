@@ -48,6 +48,9 @@ pub enum MergeFreshnessResult {
     Updated,
     /// The rebase conflicted and went to automatic conflict resolution.
     Conflict,
+    /// Rebased and pushed, but the new head deletes merged work and is held
+    /// until a person signs that off.
+    HaltedForSignoff,
     /// The rebase did not happen; the head is unchanged.
     Failed,
     /// The engine restarted while the rebase was running.
@@ -60,6 +63,7 @@ impl MergeFreshnessResult {
             Self::Updating => "updating",
             Self::Updated => "updated",
             Self::Conflict => "conflict",
+            Self::HaltedForSignoff => "halted_for_signoff",
             Self::Failed => "failed",
             Self::Interrupted => "interrupted",
         }
@@ -70,6 +74,7 @@ impl MergeFreshnessResult {
             "updating" => Self::Updating,
             "updated" => Self::Updated,
             "conflict" => Self::Conflict,
+            "halted_for_signoff" => Self::HaltedForSignoff,
             "failed" => Self::Failed,
             _ => Self::Interrupted,
         }
@@ -164,6 +169,28 @@ pub(crate) fn update_in_flight_on(conn: &Connection, intent: &MergeIntent) -> Re
         "SELECT EXISTS(SELECT 1 FROM merge_freshness_updates
           WHERE work_item_id = ?1 AND pr_url = ?2 AND result = 'updating' AND old_head_sha = ?3)",
         params![intent.work_item_id, intent.pr_url, intent.approved_head_sha],
+        |row| row.get(0),
+    )?)
+}
+
+/// Whether a finished base update turned the head `intent` approved into
+/// `head`, with no queue dequeue since. A request made while the update ran
+/// approved the old head, and the change under it is the engine's own.
+pub(crate) fn update_produced_head_in(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM merge_freshness_updates u
+          WHERE u.work_item_id = ?1 AND u.pr_url = ?2 AND u.result = 'updated'
+            AND u.old_head_sha = ?3 AND u.new_head_sha = ?4
+            AND NOT EXISTS (SELECT 1 FROM merge_intents mi WHERE mi.id = ?5
+              AND mi.last_dequeue_at IS NOT NULL
+              AND (u.finished_at IS NULL OR CAST(u.finished_at AS INTEGER) < mi.last_dequeue_at)))",
+        params![
+            intent.work_item_id,
+            intent.pr_url,
+            intent.approved_head_sha,
+            head,
+            intent.id
+        ],
         |row| row.get(0),
     )?)
 }
