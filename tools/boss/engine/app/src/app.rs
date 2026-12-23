@@ -154,6 +154,7 @@ mod metrics;
 #[cfg(test)]
 mod mod_order_test;
 mod native_boundary;
+mod non_blocking_review_routing;
 mod pane_delivery;
 mod pane_ops;
 mod pane_state;

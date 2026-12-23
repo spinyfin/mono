@@ -844,7 +844,13 @@ R::EvaluateEditorialRules { .. } => bulk_unreplayable(WorkerAccess::Coordinator,
 R::ExecutionTranscript { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::FeatureFlagCleanup { .. } => ordered_unreplayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
 R::FindWorkItemsByPr { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::FixNonBlockingReviewFindings { .. } => {
+            ordered_unreplayable_human_only(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+        }
 R::FocusWorkerPane { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::FollowUpNonBlockingReviewFindings { .. } => {
+            ordered_unreplayable_human_only(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+        }
 R::GatekeeperBossBug { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GenerateReviewGuide { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::GetAttentionGroup { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
@@ -899,6 +905,7 @@ R::GetGatekeeperPrFile { .. } => bulk_read(WorkerAccess::Coordinator, Progressio
 R::GetHost { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::GetIdea { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetMergeClickHistory { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetNonBlockingReviewFindings { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetOffsiteBackup => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::GetPrBody { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::GetPrChecks {

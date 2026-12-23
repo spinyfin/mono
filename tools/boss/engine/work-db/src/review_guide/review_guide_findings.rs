@@ -74,6 +74,7 @@ fn query_findings(conn: &Connection, root_id: &str, pr_url: &str) -> Result<Opti
     let mut text = FindingsText::default();
     for row in rows {
         let (payload, id, short_id, status, deleted_at, description, verdict_id, kind) = row?;
+        let has_structured_payload = payload.is_some();
         let findings: Vec<_> = if let Some(payload) = payload {
             let verdict = serde_json::from_str::<boss_protocol::ReviewVerdictProposalPayload>(&payload)
                 .and_then(|payload| serde_json::from_value::<boss_pr_review::SupervisorVerdict>(payload.verdict));
@@ -103,29 +104,53 @@ fn query_findings(conn: &Connection, root_id: &str, pr_url: &str) -> Result<Opti
         if findings.is_empty() {
             continue;
         }
-        // Only the friendly id is user-facing; never fall back to the row id.
-        let label = boss_protocol::short_id_label(short_id);
-        // Two separate facts. The live badge uses recorded outcomes (legacy
-        // findings use task status). "Resolved" is stricter: the revision
-        // completed successfully (not reopened) and the published guide's
-        // head actually contains the head it produced.
-        let resolved = match (&id, status.as_deref()) {
-            (Some(id), Some("in_review" | "done")) if deleted_at.is_none() => {
-                published_guide_contains_revision(conn, id, pr_url)?
-            }
-            _ => false,
-        };
-        let status = if deleted_at.is_some() {
-            None
-        } else if status.as_deref() == Some("in_review") && kind.as_deref() != Some("revision") {
-            // Follow-ups have their own PR and still need to finish before the finding is fixed.
-            Some("active")
-        } else {
-            status.as_deref()
-        };
+        let verdict_tracker = id.map(|task_id| FindingDestination {
+            id: task_id,
+            short_id,
+            status,
+            deleted_at,
+            kind,
+        });
+        let routed_destinations = routed_destinations_for_verdict(conn, &verdict_id)?;
         let outcomes = crate::review_outcomes::outcomes_on_pr(conn, &verdict_id, pr_url)?;
-        let is_followup = kind.as_deref() == Some("followup");
-        for (severity, title, finding_id) in findings {
+        let mut resolved_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        for (idx, (severity, title, finding_id)) in findings.into_iter().enumerate() {
+            let route_key = finding_id
+                .as_deref()
+                .map(str::to_owned)
+                .or_else(|| has_structured_payload.then(|| format!("legacy-{}", idx + 1)));
+            let tracker = route_key
+                .as_deref()
+                .and_then(|key| routed_destinations.get(key))
+                .or(verdict_tracker.as_ref());
+            // Only the friendly id is user-facing; never fall back to the row id.
+            let label = tracker.and_then(|t| boss_protocol::short_id_label(t.short_id));
+            // Two separate facts. The live badge uses recorded outcomes (legacy
+            // findings use task status). "Resolved" is stricter: the revision
+            // completed successfully (not reopened) and the published guide's
+            // head actually contains the head it produced.
+            let resolved = match tracker {
+                Some(t) if t.deleted_at.is_none() && matches!(t.status.as_deref(), Some("in_review" | "done")) => {
+                    if let Some(&cached) = resolved_cache.get(&t.id) {
+                        cached
+                    } else {
+                        let contained = published_guide_contains_revision(conn, &t.id, pr_url)?;
+                        resolved_cache.insert(t.id.clone(), contained);
+                        contained
+                    }
+                }
+                _ => false,
+            };
+            let status = match tracker {
+                Some(t) if t.deleted_at.is_some() => None,
+                Some(t) if t.status.as_deref() == Some("in_review") && t.kind.as_deref() != Some("revision") => {
+                    // Follow-ups have their own PR and still need to finish before the finding is fixed.
+                    Some("active")
+                }
+                Some(t) => t.status.as_deref(),
+                None => None,
+            };
+            let is_followup = tracker.and_then(|t| t.kind.as_deref()) == Some("followup");
             if let Some(finding_id) = finding_id {
                 let outcome = outcomes.iter().find(|outcome| outcome.finding_id == finding_id);
                 // Follow-ups carry their own PR, so a remediation outcome is
@@ -183,6 +208,44 @@ fn query_findings(conn: &Connection, root_id: &str, pr_url: &str) -> Result<Opti
         }
     }
     Ok(findings)
+}
+
+struct FindingDestination {
+    id: String,
+    short_id: Option<i64>,
+    status: Option<String>,
+    deleted_at: Option<String>,
+    kind: Option<String>,
+}
+
+fn routed_destinations_for_verdict(
+    conn: &Connection,
+    verdict_id: &str,
+) -> Result<std::collections::HashMap<String, FindingDestination>> {
+    let mut stmt = conn.prepare(
+        "SELECT r.finding_id, t.id, t.short_id, t.status, t.deleted_at, t.kind
+         FROM pr_review_finding_routes r
+         JOIN tasks t ON t.id = r.destination_task_id
+         WHERE r.verdict_id = ?1 AND t.deleted_at IS NULL",
+    )?;
+    let rows = stmt.query_map(params![verdict_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            FindingDestination {
+                id: row.get(1)?,
+                short_id: row.get(2)?,
+                status: row.get(3)?,
+                deleted_at: row.get(4)?,
+                kind: row.get(5)?,
+            },
+        ))
+    })?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let (finding_id, dest) = row?;
+        out.insert(finding_id, dest);
+    }
+    Ok(out)
 }
 
 /// True when the revision's head is the published guide's comparison head, or

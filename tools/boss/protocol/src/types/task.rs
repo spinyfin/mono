@@ -8,6 +8,7 @@ use super::common::{
     is_false, short_id_label,
 };
 use super::execution::ExecutionStatus;
+use super::non_blocking_review::NonBlockingReviewRoutingSummary;
 use super::project::ProjectDesignDocState;
 use super::review_section::ReviewSection;
 use super::work_item::WorkItemExternalRef;
@@ -83,6 +84,11 @@ pub struct AiReviewBadge {
     /// key off this instead of matching label copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_gate_outcome: Option<String>,
+    /// Persisted routing summary for completed non-blocking review findings
+    /// on the current head, carrying routed/remaining counts and destination
+    /// work items (revisions and queued follow-ups).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_blocking_routing: Option<NonBlockingReviewRoutingSummary>,
 }
 
 impl AiReviewBadge {

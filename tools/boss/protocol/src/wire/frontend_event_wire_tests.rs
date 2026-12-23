@@ -2193,6 +2193,54 @@ fn tag_cases_7() -> Vec<TagCase> {
             },
             expected_tag: "merge_when_ready_accepted",
         },
+        TagCase {
+            label: "NonBlockingReviewFindingsResult",
+            event: FrontendEvent::NonBlockingReviewFindingsResult {
+                work_item_id: "task_1".into(),
+                chain_root_id: "task_1".into(),
+                verdict_id: "rv_1".into(),
+                head_sha: "abc1234".into(),
+                pr_url: Some("https://example.test/pr/42".into()),
+                routing_enabled: true,
+                total_count: 1,
+                routed_count: 0,
+                remaining_count: 1,
+                findings: vec![],
+                destinations: vec![],
+            },
+            expected_tag: "non_blocking_review_findings_result",
+        },
+        TagCase {
+            label: "NonBlockingReviewFindingsRouted",
+            event: FrontendEvent::NonBlockingReviewFindingsRouted {
+                work_item_id: "task_1".into(),
+                chain_root_id: "task_1".into(),
+                verdict_id: "rv_1".into(),
+                head_sha: "abc1234".into(),
+                action: crate::NonBlockingFindingRouteAction::FixInPr,
+                routed_finding_ids: vec!["f1".into()],
+                already_routed_finding_ids: vec![],
+                destinations: vec![],
+                summary: crate::NonBlockingReviewRoutingSummary::builder()
+                    .verdict_id("rv_1")
+                    .head_sha("abc1234")
+                    .total_count(1)
+                    .routed_count(1)
+                    .remaining_count(0)
+                    .build(),
+            },
+            expected_tag: "non_blocking_review_findings_routed",
+        },
+        TagCase {
+            label: "NonBlockingReviewFindingsRoutingRejected",
+            event: FrontendEvent::NonBlockingReviewFindingsRoutingRejected {
+                work_item_id: "task_1".into(),
+                verdict_id: "rv_1".into(),
+                reason: crate::NonBlockingReviewRoutingRejectionReason::FeatureDisabled,
+                message: "disabled".into(),
+            },
+            expected_tag: "non_blocking_review_findings_routing_rejected",
+        },
         // --- Automations ---
         TagCase {
             label: "AutomationCreated",
@@ -2727,6 +2775,9 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::LiveWorkspaceTerminalReady { .. }
         | FrontendEvent::MergeConfirmationRequired { .. }
         | FrontendEvent::MergeWhenReadyAccepted { .. }
+        | FrontendEvent::NonBlockingReviewFindingsResult { .. }
+        | FrontendEvent::NonBlockingReviewFindingsRouted { .. }
+        | FrontendEvent::NonBlockingReviewFindingsRoutingRejected { .. }
         | FrontendEvent::AutomationCreated { .. }
         | FrontendEvent::AutomationsList { .. }
         | FrontendEvent::AutomationResult { .. }

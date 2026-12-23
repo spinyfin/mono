@@ -515,7 +515,13 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::ExecutionTranscript { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::FeatureFlagCleanup { .. } => ordered_unreplayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::FindWorkItemsByPr { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+        R::FixNonBlockingReviewFindings { .. } => {
+            ordered_unreplayable_human_only(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+        }
         R::FocusWorkerPane { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+        R::FollowUpNonBlockingReviewFindings { .. } => {
+            ordered_unreplayable_human_only(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+        }
         R::GatekeeperBossBug { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::GenerateReviewGuide { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::GetAttentionGroup { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
@@ -590,6 +596,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         // Merge click history is a read of app-recorded clicks and engine
         // merge receipts; the restricted `boss` session may read it.
         R::GetMergeClickHistory { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+        R::GetNonBlockingReviewFindings { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::GetOffsiteBackup => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::GetPrBody { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
         // Payload-dependent: a wait must not hold a bulk slot. Snapshot

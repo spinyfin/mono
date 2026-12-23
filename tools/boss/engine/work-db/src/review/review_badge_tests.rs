@@ -118,6 +118,8 @@ fn review_badge_labels_and_icons_cover_every_state() {
         current_outcome: None,
         driver_wait: None,
         driver_events: None,
+        verdict_id: None,
+        non_blocking_routing: None,
     };
     for (state, label, icon) in [
         ("not_reviewed", "Not reviewed: latest commit", "questionmark.circle"),
@@ -169,6 +171,8 @@ fn review_badge_head_moved_preserves_findings_and_revision_history() {
         current_outcome: None,
         driver_wait: None,
         driver_events: None,
+        verdict_id: None,
+        non_blocking_routing: None,
     };
     let badge = badge_presentation("not_reviewed", None, Some(&history), "card");
     assert_eq!(badge.label, "Not reviewed: latest commit");
@@ -251,6 +255,8 @@ fn review_badge_missing_history_is_explicit() {
         current_outcome: None,
         driver_wait: None,
         driver_events: None,
+        verdict_id: None,
+        non_blocking_routing: None,
     };
     assert!(
         badge_presentation("not_reviewed", None, Some(&history), "card")
@@ -422,6 +428,8 @@ fn review_badge_self_link_is_decided_per_card() {
         current_outcome: None,
         driver_wait: None,
         driver_events: None,
+        verdict_id: None,
+        non_blocking_routing: None,
     };
     let on_root = badge_presentation("reviewed_with_findings", None, Some(&history), "root");
     assert!(
@@ -709,6 +717,8 @@ fn review_badge_distinguishes_a_head_whose_reviewers_failed_to_start() {
         current_outcome: None,
         driver_wait: None,
         driver_events: None,
+        verdict_id: None,
+        non_blocking_routing: None,
     };
     for state in ["not_reviewed", "review_not_required"] {
         let badge = badge_presentation(state, None, Some(&history), "card");

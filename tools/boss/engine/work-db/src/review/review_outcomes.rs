@@ -74,6 +74,20 @@ fn assignment(conn: &Connection, execution_id: &str) -> Result<Option<Assignment
     if !remediates_review_findings(execution.kind) {
         return Ok(None);
     }
+    if let Some((verdict_id, finding_ids)) =
+        crate::review::non_blocking_finding_routing::routed_assignment_for_work_item(conn, &execution.work_item_id)?
+    {
+        if finding_ids.is_empty() {
+            return Ok(None);
+        }
+        let root = chain_root(conn, &execution.work_item_id)?;
+        let pr_url = query_task(conn, &root)?.and_then(|task| task.pr_url);
+        return Ok(Some(Assignment {
+            verdict_id,
+            finding_ids,
+            pr_url,
+        }));
+    }
     let mut stmt = conn.prepare(
         "SELECT v.id, p.payload_json FROM pr_review_verdicts v
          JOIN worker_proposals p ON p.id = v.proposal_id
@@ -353,11 +367,22 @@ fn latest_outcomes(conn: &Connection, verdict_id: &str, execution_id: Option<&st
 }
 
 pub(crate) fn outcomes_on_pr(conn: &Connection, verdict_id: &str, pr_url: &str) -> Result<Vec<ReviewFindingOutcome>> {
-    let Some(stored) = latest_outcomes(conn, verdict_id, None)? else {
-        return Ok(vec![]);
-    };
-    if stored.pr_url.as_deref() != Some(pr_url) {
-        return Ok(vec![]);
+    let mut stmt = conn.prepare(
+        "SELECT payload_json FROM worker_proposals
+         WHERE kind = 'review_outcomes' AND state = 'applied' AND applied_ref = ?1
+         ORDER BY created_at ASC, rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![verdict_id], |row| row.get::<_, String>(0))?;
+    let mut by_finding: std::collections::BTreeMap<String, ReviewFindingOutcome> = std::collections::BTreeMap::new();
+    for row in rows {
+        let raw = row?;
+        let stored: StoredOutcomes = serde_json::from_str(&raw)?;
+        if stored.pr_url.as_deref() != Some(pr_url) {
+            continue;
+        }
+        for outcome in stored.submission.outcomes {
+            by_finding.insert(outcome.finding_id.clone(), outcome);
+        }
     }
-    Ok(stored.submission.outcomes)
+    Ok(by_finding.into_values().collect())
 }

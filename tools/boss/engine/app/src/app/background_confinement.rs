@@ -147,6 +147,8 @@ impl ServerState {
                     || matches!(
                         request,
                         R::MergeWhenReady { .. }
+                            | R::FixNonBlockingReviewFindings { .. }
+                            | R::FollowUpNonBlockingReviewFindings { .. }
                             | R::SetDispatchPaused { .. }
                             | R::Shutdown { .. }
                             | R::UnpopulateProject { .. }

@@ -412,6 +412,8 @@ fn coordinator_human_only_fixtures() -> Vec<FrontendRequest> {
         req(json!({"type": "reject_candidate", "id": "cand_1"})),
         req(json!({"type": "restore_candidate", "id": "cand_1"})),
         req(json!({"type": "feature_flag_cleanup", "name": "ci_fix_standard_tier"})),
+        req(json!({"type": "fix_non_blocking_review_findings", "work_item_id": "task_1", "verdict_id": "rv_1"})),
+        req(json!({"type": "follow_up_non_blocking_review_findings", "work_item_id": "task_1", "verdict_id": "rv_1"})),
         req(json!({"type": "set_experiment_state", "name": "ci_fix_standard_tier", "state": "all"})),
         req(json!({
             "type": "set_driver_pacing_override",
