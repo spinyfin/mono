@@ -759,7 +759,7 @@ impl WorkerCompletionHandler {
         if !merged {
             // Keep the delivery future out of the Stop dispatch stack frame.
             match on_heap(|| {
-                self.conflict_delivery_decision_guarded(
+                self.conflict_delivery_decision_after_contribution(
                     &execution,
                     Some(&pr_url),
                     super::conflict_delivery_gate::ConflictDeliveryMode {

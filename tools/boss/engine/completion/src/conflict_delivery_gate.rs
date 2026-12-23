@@ -6,6 +6,8 @@ use super::*;
 use crate::recovery::RecoverySource;
 
 /// Mode flags for [`WorkerCompletionHandler::conflict_delivery_decision_with_mode`].
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub(super) struct ConflictDeliveryMode<'a> {
     pub(super) is_no_op: bool,
     pub(super) contribution: Option<&'a RevisionContributionReason>,
@@ -69,18 +71,20 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         pr_url: Option<&str>,
     ) -> ConflictDeliveryDecision {
-        on_heap(|| self.conflict_delivery_decision_with_mode(
-            execution,
-            pr_url,
-            ConflictDeliveryMode {
-                is_no_op: false,
-                contribution: None,
-                source: RecoverySource::BoundPr,
-                eligible: None,
-                at_stop: false,
-                recheck_authority: false,
-            },
-        ))
+        on_heap(|| {
+            self.conflict_delivery_decision_with_mode(
+                execution,
+                pr_url,
+                ConflictDeliveryMode {
+                    is_no_op: false,
+                    contribution: None,
+                    source: RecoverySource::BoundPr,
+                    eligible: None,
+                    at_stop: false,
+                    recheck_authority: false,
+                },
+            )
+        })
         .await
     }
 
@@ -89,23 +93,25 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         pr_url: Option<&str>,
     ) -> ConflictDeliveryDecision {
-        on_heap(|| self.conflict_delivery_decision_with_mode(
-            execution,
-            pr_url,
-            ConflictDeliveryMode {
-                is_no_op: true,
-                contribution: None,
-                source: RecoverySource::BoundPr,
-                eligible: None,
-                at_stop: false,
-                recheck_authority: false,
-            },
-        ))
+        on_heap(|| {
+            self.conflict_delivery_decision_with_mode(
+                execution,
+                pr_url,
+                ConflictDeliveryMode {
+                    is_no_op: true,
+                    contribution: None,
+                    source: RecoverySource::BoundPr,
+                    eligible: None,
+                    at_stop: false,
+                    recheck_authority: false,
+                },
+            )
+        })
         .await
     }
 
     /// Reuse accepted publication evidence on the Stop/recovery path.
-    pub(super) async fn conflict_delivery_decision_guarded(
+    pub(super) async fn conflict_delivery_decision_after_contribution(
         &self,
         execution: &crate::work::WorkExecution,
         pr_url: Option<&str>,
@@ -203,7 +209,7 @@ impl WorkerCompletionHandler {
             self.delivered_revision_head(execution, pr_url, observed_head.clone())
                 .await
         };
-        // Recheck only on the recovery/Stop funnel (`conflict_delivery_decision_guarded`).
+        // Recheck only on the recovery/Stop funnel (`conflict_delivery_decision_after_contribution`).
         // Declared delivery uses the unguarded entry points and must keep
         // writing after GitHub IO even when the worker is still live or the
         // run_done stamp is not yet visible to `completion_authority`.
