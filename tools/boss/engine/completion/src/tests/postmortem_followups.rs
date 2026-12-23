@@ -2,12 +2,12 @@ use super::*;
 use crate::structured_output::StructuredOutputKind::PostmortemFollowups as PostmortemKind;
 use crate::test_support::{create_test_product_named, open_db};
 use crate::work::CreateProjectInput;
-use boss_work_db::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 fn setup_postmortem(db: &WorkDb) -> (String, String, String) {
     let product = create_test_product_named(db, "Boss");
     let project = db
-        .create_project(
+        .fixture_project(
             CreateProjectInput::builder()
                 .product_id(product.id.clone())
                 .name("Alpha")
@@ -288,7 +288,7 @@ async fn candidate_intake_deduplicates_open_tasks() {
     let (dir, db) = open_db();
     let (product, project, postmortem) = setup_postmortem(&db);
     let flags = flags(dir.path(), true, true);
-    db.create_task(
+    db.fixture_task(
         CreateTaskInput::builder()
             .product_id(&product)
             .project_id(&project)

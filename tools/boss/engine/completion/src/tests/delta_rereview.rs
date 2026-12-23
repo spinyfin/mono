@@ -25,6 +25,7 @@ use boss_protocol::{
     ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus, ReviewClassification,
     ReviewLanguageBucket, ReviewProfile, ReviewReportProposalPayload, ReviewVerdictProposalPayload,
 };
+use boss_work_db_fixtures::WorkDbFixtures;
 
 const REPO: &str = "git@github.com:spinyfin/mono.git";
 
@@ -158,7 +159,7 @@ fn delta_flags(dir: &std::path::Path) -> Arc<FeatureFlagsStore> {
 fn create_chore_in_arm(db: &WorkDb, product_id: &str, pr_url: &str, treated: bool) -> String {
     for idx in 0..200 {
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(product_id.to_owned())
                     .name(format!("delta-rereview-{treated}-{idx}"))
@@ -415,7 +416,7 @@ async fn all_trigger_sites_agree_on_round_1_full_batch_and_round_2_delta_routing
 
     // 3. Trigger site A: `finalize_pr_transition` on a revision of the treated root.
     let rev1 = db
-        .create_revision(
+        .fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(treated_root.clone())
                 .description("Fix round 1 findings")
@@ -465,7 +466,7 @@ async fn all_trigger_sites_agree_on_round_1_full_batch_and_round_2_delta_routing
 
     // A former control family on round 2 also uses one delta reviewer.
     let ctrl_rev = db
-        .create_revision(
+        .fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(control_root.clone())
                 .description("Fix control round 1 findings")
@@ -527,7 +528,7 @@ async fn all_trigger_sites_agree_on_round_1_full_batch_and_round_2_delta_routing
 
     // 4. Trigger site B: `maybe_enqueue_declared_delivery_reviewer` (run_done path).
     let rev2 = db
-        .create_revision(
+        .fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(treated_root.clone())
                 .description("Second revision via run_done")
@@ -1214,7 +1215,7 @@ fn solo_delta_batch_reserves_one_pool_unit() {
     for idx in 0..4 {
         let pr_url = format!("https://github.com/spinyfin/mono/pull/{}", 4600 + idx);
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(product.id.clone())
                     .name(format!("solo-pool-{idx}"))
@@ -1245,7 +1246,7 @@ fn solo_delta_batch_reserves_one_pool_unit() {
 
     // The 5th solo batch must defer because all 4 pool units are reserved.
     let fifth_chore = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id)
                 .name("solo-pool-5")

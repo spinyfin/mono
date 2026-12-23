@@ -2366,7 +2366,7 @@ mod observation_seam_tests {
     use super::fixtures::{PR, lifecycle_probe};
     use super::*;
     use crate::test_support::*;
-    use boss_work_db::WorkDbTestCreators;
+    use boss_work_db_fixtures::WorkDbFixtures;
     use tokio::sync::{Mutex, Notify};
 
     struct PrefetchProbe {
@@ -2657,7 +2657,7 @@ mod observation_seam_tests {
         let (dir, db) = open_db_arc();
         let product = create_test_product(&db);
         let project = db
-            .create_project(boss_protocol::CreateProjectInput {
+            .fixture_project(boss_protocol::CreateProjectInput {
                 product_id: product.id.clone(),
                 name: "Editorial gate".into(),
                 description: None,
@@ -2855,7 +2855,7 @@ mod observation_seam_tests {
 
         for (index, &(source, origin, expected)) in cases.iter().enumerate() {
             let chore = db
-                .create_chore(
+                .fixture_chore(
                     crate::work::CreateChoreInput::builder()
                         .product_id(product.id.clone())
                         .name(format!("Case {index} ({source})"))

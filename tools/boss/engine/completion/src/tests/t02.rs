@@ -3,7 +3,7 @@
 //! in the parent [`super`] module (`completion/tests.rs`).
 
 use super::*;
-use boss_work_db::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 #[test]
 fn parse_repo_slug_handles_ssh_https_and_trailing_dotgit() {
@@ -1923,7 +1923,7 @@ async fn revision_with_no_bound_pr_parks_instead_of_nudging_create() {
     }
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let revision = db
-        .create_revision(
+        .fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(parent.id.clone())
                 .description("Fix conflict — no PR scenario")

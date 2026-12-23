@@ -1,5 +1,5 @@
 use super::helpers::*;
-use boss_work_db::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 #[tokio::test]
 async fn detection_flips_in_review_to_blocked_ci_failure() {
@@ -332,7 +332,7 @@ async fn pending_conflict_on_unknown_mergeability_still_defers() {
 
 fn attach_dead_conflict_revision(db: &WorkDb, chore: &str, attempt_id: &str) -> String {
     let revision = db
-        .create_revision(
+        .fixture_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(chore.to_owned())
                 .description("Resolve merge conflict against main")
@@ -508,7 +508,7 @@ async fn pending_conflict_with_queued_revision_preempts_ci() {
     let (product, chore) = make_in_review(&db, "C-queued-rev", pr);
     let attempt = insert_conflict_attempt(&db, &product, &chore, pr, 47, "base-1", "head-1");
     let revision = db
-        .create_revision(
+        .fixture_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(chore.clone())
                 .description("Resolve merge conflict against main")

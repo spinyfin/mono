@@ -70,6 +70,7 @@ tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+boss-work-db-fixtures = { path = "../work-db-fixtures" }
 boss-engine-live-worker-state = { path = "../live-worker-state", features = ["test-support"] }
 boss-engine-proposal-validation = { path = "../proposal-validation" }
 boss-engine-recovery-fixtures = { path = "../recovery-fixtures" }

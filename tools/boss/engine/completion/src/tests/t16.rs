@@ -8,7 +8,7 @@
 //! declaration bound it without the branch check.
 
 use super::*;
-use boss_work_db::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 const ORIGIN_PR: &str = "https://github.com/spinyfin/mono/pull/1757";
 const OWN_PR: &str = "https://github.com/spinyfin/mono/pull/1764";
@@ -42,7 +42,7 @@ fn followup_fixture(workspace_path: &Path) -> (TempDir, Arc<WorkDb>, String, Str
     let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let followup = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("Address post-merge review findings")

@@ -425,6 +425,7 @@ mod tests {
     use boss_observation_contracts::{
         OpenPrCiStatus, OpenPrMergeability, OpenPrStatus, PrLifecycleProbe, PrLifecycleState,
     };
+    use boss_work_db_fixtures::WorkDbFixtures;
 
     struct StubMainCiProbe {
         snapshot: std::sync::Mutex<Option<anyhow::Result<MainCheckSnapshot>>>,
@@ -544,7 +545,7 @@ mod tests {
             })
             .unwrap();
         let parent = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(&product.id)
                     .name("PR 1")
@@ -580,7 +581,7 @@ mod tests {
             .unwrap();
         let checker = FakePrStateChecker::always(PrOpenState::Open);
         let rev = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(&parent.id)
                     .description("Fix bazel-build-test")
@@ -669,7 +670,7 @@ mod tests {
 
         // Second unrelated PR fails the same red check.
         let pr2_task = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(&product_id)
                     .name("PR 2")
@@ -741,7 +742,7 @@ mod tests {
         let db = WorkDb::open_in_memory().unwrap();
         let (product_id, _parent1_id, _rev1_id) = seed_waiting_revision(&db);
         let pr2_task = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(&product_id)
                     .name("PR with real failure")
@@ -892,7 +893,7 @@ mod tests {
         let db = WorkDb::open_in_memory().unwrap();
         let (product_id, _parent1_id, _rev_id) = seed_waiting_revision(&db);
         let parent = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(&product_id)
                     .name("Held PR")

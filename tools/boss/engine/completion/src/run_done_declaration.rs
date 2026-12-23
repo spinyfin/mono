@@ -2249,7 +2249,7 @@ mod main_red_finalize_tests {
         BLOCKED_REASON_WAITING_MAIN_CI, CREATED_VIA_CI_FIX_PREFIX, CreateChoreInput, CreateExecutionInput,
         CreateProductInput, CreateRevisionInput, ExecutionKind, ExecutionStatus, ProposalKind, TaskStatus,
     };
-    use boss_work_db::WorkDbTestCreators;
+    use boss_work_db_fixtures::WorkDbFixtures;
 
     struct StubMainCiProbe {
         result: std::sync::Mutex<Option<anyhow::Result<MainCheckSnapshot>>>,
@@ -2295,7 +2295,7 @@ mod main_red_finalize_tests {
             })
             .unwrap();
         let parent = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(&product.id)
                     .name("Feature PR")
@@ -2331,7 +2331,7 @@ mod main_red_finalize_tests {
             .unwrap();
         let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open);
         let revision = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(&parent.id)
                     .description("Fix bazel-build-test")

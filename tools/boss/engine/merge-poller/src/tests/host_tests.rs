@@ -13,6 +13,7 @@ use boss_observation_contracts::DesignDetection;
 use boss_protocol::TaskKind;
 
 use super::*;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HostCall {
@@ -179,7 +180,7 @@ impl LoopPasses for RecordingHost {
 fn design_task_in_review(db: &WorkDb, pr: &str) -> (String, String, String) {
     let product = create_test_product_with_repo(db, "Product-design", Some("git@github.com:foo/bar.git"));
     let project = db
-        .create_project(CreateProjectInput {
+        .fixture_project(CreateProjectInput {
             product_id: product.id.clone(),
             name: "Project-design".into(),
             description: None,

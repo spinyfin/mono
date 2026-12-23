@@ -2,7 +2,7 @@ use super::run_done_backstop::{expire_silence, record_pr, recorded_pr_harness, s
 use super::*;
 use crate::work::{FakePrStateChecker, PrOpenState};
 use boss_protocol::WorkerEvent;
-use boss_work_db::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 const PR: &str = "https://github.com/spinyfin/mono/pull/7000";
 
@@ -206,7 +206,7 @@ async fn inherited_revision_pr_parks_and_does_not_retain_recurring_intent() {
     // Use the same inherited binding but no proposal from the revision run.
     db.mark_execution_redundant(&execution_id).unwrap();
     let revision = db
-        .create_revision(
+        .fixture_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(&chore)
                 .description("Review fixes")
@@ -268,7 +268,7 @@ async fn project_task_producer_closes_to_review() {
     let workspace = tempdir().unwrap();
     let (_dir, db, product, _, _) = fixture(workspace.path());
     let project = db
-        .create_project(
+        .fixture_project(
             boss_protocol::CreateProjectInput::builder()
                 .product_id(&product)
                 .name("Project")
@@ -276,7 +276,7 @@ async fn project_task_producer_closes_to_review() {
         )
         .unwrap();
     let task = db
-        .create_task(
+        .fixture_task(
             boss_protocol::CreateTaskInput::builder()
                 .product_id(&product)
                 .project_id(&project.id)

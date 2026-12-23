@@ -16,7 +16,7 @@
 //! `driver_teardown::test_hooks::{reset, count}`.
 
 use super::*;
-use boss_work_db::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 #[tokio::test]
 async fn finalize_pr_transition_tears_down_driver_workspace() {
@@ -213,7 +213,7 @@ async fn revision_review_finalizes_against_chain_root_pr() {
     )
     .unwrap();
     let revision = db
-        .create_revision(
+        .fixture_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(&root)
                 .description("Fix review findings")

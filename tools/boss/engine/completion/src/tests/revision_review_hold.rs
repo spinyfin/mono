@@ -14,6 +14,7 @@ use crate::run_done_declaration::maybe_enqueue_declared_delivery_reviewer;
 use crate::work::{ReviewBatchDispatch, WorkItemPatch};
 use boss_observation_contracts::OpenPrMergeability;
 use boss_protocol::TaskStatus;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 const PR: &str = "https://github.com/spinyfin/mono/pull/2070";
 /// The head the revision started from, already reviewed.
@@ -835,7 +836,7 @@ async fn a_stop_completion_settles_a_batch_decided_between_admission_and_the_wri
         let scene = scene(workspace.path());
         let later = scene
             .db
-            .create_revision(
+            .fixture_revision(
                 boss_protocol::CreateRevisionInput::builder()
                     .parent_task_id(scene.root_id())
                     .description("Queued behind the revision under test")
