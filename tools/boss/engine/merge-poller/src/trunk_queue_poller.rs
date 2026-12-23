@@ -74,7 +74,7 @@ use crate::trunk_merge::{
     TRUNK_INTENT_WITHDRAW, is_terminal_trunk_state, trunk_repo_ref,
 };
 use crate::work::{ActiveTrunkMergeIntent, PendingMergeCheck, WorkDb};
-use crate::{CommandMergeProbe, MergeProbe, PrLifecycleProbe, RequiredCheckFailure};
+use crate::{CommandMergeProbe, MergeProbe, PrLifecycleProbe, PrLifecycleState, RequiredCheckFailure};
 use boss_execution_contracts::ExecutionPublisher;
 
 // ── Metrics ───────────────────────────────────────────────────────────────
@@ -361,12 +361,53 @@ fn is_terminal_task_status(status: &str) -> bool {
     matches!(status, "done" | "archived")
 }
 
-/// An archived card's request was ended, but its Trunk submission is still
-/// live: it has to be cancelled remotely, not just forgotten locally.
+/// A finished or archived card's request was ended, but its Trunk submission
+/// is still live: it has to be cancelled remotely, not just forgotten locally.
 fn still_owes_withdrawal(ctx: &TrunkSweepContext<'_>, member: &ActiveTrunkMergeIntent) -> bool {
-    member.task_status == "archived"
+    is_terminal_task_status(&member.task_status)
         && is_withdrawing(member)
         && ctx.work_db.merge_request_end_withdraws_submission().unwrap_or(true)
+}
+
+/// Re-read `member`'s intent: the pass's snapshot is stale after any await,
+/// and the request may have ended or the intent been retired meanwhile. An
+/// unreadable row counts as ended, so the next pass decides instead.
+fn ended_since_snapshot(ctx: &TrunkSweepContext<'_>, member: &ActiveTrunkMergeIntent) -> bool {
+    match ctx.work_db.get_active_trunk_merge_intent(&member.intent.work_item_id) {
+        Ok(Some(current)) => {
+            current.id != member.intent.id || current.last_trunk_state.as_deref() == Some(TRUNK_INTENT_WITHDRAW)
+        }
+        Ok(None) => true,
+        Err(err) => {
+            tracing::warn!(
+                intent_id = %member.intent.id,
+                work_item_id = %member.intent.work_item_id,
+                ?err,
+                "trunk queue poller: failed to re-read merge intent; leaving it for the next cycle",
+            );
+            true
+        }
+    }
+}
+
+/// Whether someone can see `member`'s card on the board.
+fn is_visible_card(member: &ActiveTrunkMergeIntent) -> bool {
+    !member.task_deleted && member.task_status != "archived"
+}
+
+/// Whether `member` is a merge actually waiting on its queue, as opposed to an
+/// ended request that only still has to be cancelled.
+fn is_waiting_member(member: &ActiveTrunkMergeIntent) -> bool {
+    is_visible_card(member) && !is_terminal_task_status(&member.task_status) && !is_withdrawing(member)
+}
+
+/// The sentence a queue-level attention adds when cancels are stuck behind the
+/// same queue, so they are not hidden by the waiting count.
+fn owed_withdrawals_note(members: &[ActiveTrunkMergeIntent]) -> String {
+    match members.iter().filter(|member| is_withdrawing(member)).count() {
+        0 => String::new(),
+        owed => format!("\n\n{owed} ended merge request(s) still have to be cancelled in this queue."),
+    }
 }
 
 /// Backoff before the next `getQueue` after `consecutive_failures`
@@ -729,7 +770,7 @@ impl TrunkQueueProbe {
                     .await
                     .is_gone()
                 {
-                    retire_withdrawn_intent(ctx, member, outcome);
+                    retire_withdrawn_intent(ctx, evidence.as_ref(), member, outcome).await;
                 }
                 continue;
             }
@@ -954,7 +995,8 @@ impl TrunkQueueProbe {
         );
 
         if file_auth {
-            let waiting = members.len();
+            let waiting = members.iter().filter(|member| is_waiting_member(member)).count();
+            let owed = owed_withdrawals_note(members);
             file_queue_attention(
                 ctx,
                 members,
@@ -968,7 +1010,7 @@ impl TrunkQueueProbe {
                          until the token is replaced — run `boss engine trunk set-token`, then \
                          `boss engine trunk status` to confirm. Boss never falls back to \
                          `gh pr merge` for a `trunk_queue` product, so nothing is merging around \
-                         the queue in the meantime.",
+                         the queue in the meantime.{owed}",
                         key.repo, key.target_branch
                     ),
                 },
@@ -977,7 +1019,8 @@ impl TrunkQueueProbe {
             .await;
         }
         if file_unreachable {
-            let waiting = members.len();
+            let waiting = members.iter().filter(|member| is_waiting_member(member)).count();
+            let owed = owed_withdrawals_note(members);
             let minutes = UNREACHABLE_ATTENTION_AFTER.as_secs() / 60;
             file_queue_attention(
                 ctx,
@@ -991,7 +1034,7 @@ impl TrunkQueueProbe {
                          {waiting} merge(s) are being tracked on this queue; their Merging-lane state \
                          is frozen at the last successful observation until Trunk responds again. \
                          The poller keeps retrying on a capped {cap}-minute backoff — no action is \
-                         needed if this was a Trunk outage that has since recovered.",
+                         needed if this was a Trunk outage that has since recovered.{owed}",
                         key.repo,
                         key.target_branch,
                         cap = BACKOFF_CAP.as_secs() / 60,
@@ -1039,7 +1082,8 @@ impl TrunkQueueProbe {
         }
 
         let state = String::from(queue.state.clone());
-        let waiting = members.len();
+        let waiting = members.iter().filter(|member| is_waiting_member(member)).count();
+        let owed = owed_withdrawals_note(members);
         tracing::warn!(
             repo = %key.repo,
             target_branch = %key.target_branch,
@@ -1058,7 +1102,7 @@ impl TrunkQueueProbe {
                      not `RUNNING`, while {waiting} Boss-tracked merge(s) are enqueued.\n\n\
                      Queue administration lives in the Trunk web app, not in Boss — resume or drain \
                      the queue there. Tracked entries stay in the Merging lane and resume progressing \
-                     on their own once the queue is `RUNNING` again; no merge has been lost.",
+                     on their own once the queue is `RUNNING` again; no merge has been lost.{owed}",
                     key.repo, key.target_branch,
                 ),
             },
@@ -1079,6 +1123,9 @@ async fn write_live_entry(
     queue_state: &TrunkQueueState,
     outcome: &mut TrunkSweepOutcome,
 ) {
+    if ended_since_snapshot(ctx, member) {
+        return;
+    }
     let state = String::from(entry.state.clone());
     // Seed `section_order` from whatever the last renumbering pass settled
     // on rather than this probe's raw `position` — see
@@ -1398,6 +1445,9 @@ async fn resubmit_intent(
     target_branch: &str,
     outcome: &mut TrunkSweepOutcome,
 ) {
+    if ended_since_snapshot(ctx, member) {
+        return;
+    }
     let request = SubmitPullRequestRequest::builder()
         .repo(repo.clone())
         .pr(TrunkPrRef::new(member.intent.pr_number as u64))
@@ -1408,13 +1458,18 @@ async fn resubmit_intent(
     match ctx.api.submit_pull_request(&request).await {
         Ok(()) => {
             outcome.resubmits += 1;
-            if let Err(err) = ctx.work_db.record_trunk_merge_intent_resubmit(&member.intent.id) {
-                tracing::warn!(
+            match ctx.work_db.record_trunk_merge_intent_resubmit(&member.intent.id) {
+                Ok(Some(_)) => {}
+                // The request ended while the submit was in flight. Its
+                // withdraw mark stands, so the next pass cancels the new
+                // entry; the card must not go back to queued.
+                Ok(None) => return,
+                Err(err) => tracing::warn!(
                     intent_id = %member.intent.id,
                     work_item_id = %member.intent.work_item_id,
                     ?err,
                     "trunk queue poller: resubmit succeeded but failed to record submit_count",
-                );
+                ),
             }
             let detail = crate::trunk_merge::optimistic_pending_detail_json_for_task(
                 ctx.work_db,
@@ -1542,12 +1597,35 @@ async fn cancel_intent(
     }
 }
 
-fn retire_withdrawn_intent(
+/// Retire an intent whose entry has left the queue.
+///
+/// Nothing else watches the PR of a finished or archived card, so it is read
+/// here first: a merge that beat the cancel is recorded, as the GitHub disarm
+/// drain records it. A live card is watched by the merge poller, and a merge
+/// observation on a deleted card is a no-op.
+async fn retire_withdrawn_intent(
     ctx: &TrunkSweepContext<'_>,
+    evidence: &dyn TrunkEvictionEvidence,
     member: &ActiveTrunkMergeIntent,
     outcome: &mut TrunkSweepOutcome,
 ) {
-    match ctx.work_db.retire_trunk_merge_intent(&member.intent.id, "cancelled") {
+    let mut status = "cancelled";
+    if !member.task_deleted && is_terminal_task_status(&member.task_status) {
+        // Unreadable: keep the intent and ask again next cycle.
+        let Some(snapshot) = evidence.pr_snapshot(&member.intent.pr_url).await else {
+            return;
+        };
+        if matches!(snapshot.state, PrLifecycleState::Merged) {
+            let candidate = PendingMergeCheck {
+                work_item_id: member.intent.work_item_id.clone(),
+                product_id: member.product_id.clone(),
+                pr_url: member.intent.pr_url.clone(),
+            };
+            crate::sweep::mark_merged(ctx.work_db, ctx.publisher, None, &candidate, &snapshot).await;
+            status = "merged";
+        }
+    }
+    match ctx.work_db.retire_trunk_merge_intent(&member.intent.id, status) {
         Ok(true) => {
             outcome.intents_retired += 1;
         }
@@ -1584,6 +1662,9 @@ async fn apply_resolved_state(
     // covers the two routes that reach here without that check — the
     // `listPullRequests` reconciliation backstop and `resolve_missing_entry`.
     if is_superseded_by_conflict(member) || is_awaiting_resubmit(member) || is_withdrawing(member) {
+        return;
+    }
+    if ended_since_snapshot(ctx, member) {
         return;
     }
     // Per-episode dedup, computed before `record_observed_state` below:
@@ -2578,7 +2659,7 @@ struct QueueAttention {
 }
 
 /// File a queue-level attention item against the queue's anchor member —
-/// the oldest active intent on it (`list_active_trunk_merge_intents`
+/// the oldest waiting intent on it, else the oldest on a visible card (`list_active_trunk_merge_intents`
 /// orders by `created_at`, so the anchor is stable across sweeps).
 /// Attention items must attach to a work item or an execution, and a queue
 /// is neither.
@@ -2588,7 +2669,12 @@ async fn file_queue_attention(
     attention: QueueAttention,
     outcome: &mut TrunkSweepOutcome,
 ) {
-    let Some(anchor) = members.first() else {
+    let anchor = members
+        .iter()
+        .find(|member| is_waiting_member(member))
+        .or_else(|| members.iter().find(|member| is_visible_card(member)))
+        .or_else(|| members.first());
+    let Some(anchor) = anchor else {
         return;
     };
     file_attention(ctx, &anchor.product_id, &anchor.intent.work_item_id, attention, outcome).await;

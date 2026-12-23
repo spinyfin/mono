@@ -252,11 +252,42 @@ fn switched_off_archived_and_deleted_cards_are_not_drained() {
     }
 }
 
+fn mark_done(f: &Fixture) {
+    f.db.update_work_item(
+        &f.task,
+        WorkItemPatch {
+            status: Some("done".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
 #[test]
-fn a_finished_card_and_a_newer_request_keep_the_submission() {
-    let done = Fixture::queued_on_github();
-    done.execute("UPDATE tasks SET status = 'done' WHERE id = ?1");
-    assert_eq!(done.github_status(), "active");
+fn marking_a_card_done_by_hand_withdraws_the_submission() {
+    let github = Fixture::queued_on_github();
+    mark_done(&github);
+    assert_eq!(github.github_status(), "disarm_pending");
+    assert!(github.drain_lists_it());
+
+    let trunk = Fixture::submitted_to_trunk();
+    mark_done(&trunk);
+    assert_eq!(trunk.trunk_listing(), Some(Some(TRUNK_INTENT_WITHDRAW.to_owned())));
+}
+
+#[test]
+fn switched_off_a_finished_card_is_not_drained() {
+    let f = Fixture::queued_on_github();
+    f.db.set_merge_request_end_withdraws_submission(false).unwrap();
+    mark_done(&f);
+    assert!(!f.drain_lists_it());
+}
+
+#[test]
+fn a_confirmed_merge_and_a_newer_request_keep_the_submission() {
+    let merged = Fixture::queued_on_github();
+    merged.db.mark_chore_pr_merged(&merged.task, PR).unwrap();
+    assert_eq!(merged.github_status(), "active");
 
     let asked_again = Fixture::queued_on_github();
     asked_again

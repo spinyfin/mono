@@ -20,8 +20,10 @@ pub(crate) const ENABLED_SQL: &str =
 
 /// Endings that leave the submission alone: a newer request supersedes the
 /// old one and still wants the merge, `merged` has nothing left to withdraw,
-/// and a finished (`done`) card is one whose merge went through or was
-/// accepted. Automatic-origin requests have their own lifecycle trigger.
+/// and a confirmed merge of this PR (`pr_merge_evidence`) leaves nothing to
+/// withdraw either. A card's status says nothing about the PR: a card dragged
+/// to Done still has a live submission. Automatic-origin requests have their
+/// own lifecycle trigger.
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     if !table_exists(conn, "merge_intents")? || !table_exists(conn, "tasks")? {
         return Ok(());
@@ -34,8 +36,10 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
           AND NEW.status NOT IN ('active', 'superseded', 'merged')
           AND NEW.origin IS NOT 'automatic'
           AND {ENABLED_SQL}
-          AND NOT EXISTS (SELECT 1 FROM tasks
-                           WHERE id = NEW.work_item_id AND status = 'done' AND deleted_at IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM pr_merge_evidence
+                           WHERE root_task_id = NEW.work_item_id
+                             AND (lower(NEW.pr_url) = canonical_pr_url
+                                  OR lower(NEW.pr_url) GLOB canonical_pr_url || '[/?#]*'))
          BEGIN
              -- Drop the card's queue presentation while the submissions are
              -- still marked live. The sweep re-reads GitHub, so a PR that is

@@ -941,8 +941,8 @@ impl WorkDb {
     /// disarmed.
     pub fn list_pending_merge_disarms(&self) -> Result<Vec<PendingMergeCheck>> {
         let conn = self.connect()?;
-        // Deleting or archiving a card ends its merge request, so those cards
-        // are withdrawn too.
+        // Deleting, archiving or finishing a card ends its merge request, so
+        // those cards are withdrawn too.
         let ended_cards = crate::merge_end_withdrawal::ENABLED_SQL;
         let mut stmt = conn.prepare(&format!(
             "SELECT t.id, t.product_id, i.pr_url
@@ -950,7 +950,7 @@ impl WorkDb {
              INNER JOIN tasks t ON t.id = i.work_item_id
              WHERE i.status = ?1
                AND ((t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived'))
-                 OR ((t.deleted_at IS NOT NULL OR t.status = 'archived') AND {ended_cards}))
+                 OR ((t.deleted_at IS NOT NULL OR t.status IN ('done', 'archived')) AND {ended_cards}))
              ORDER BY i.created_at ASC"
         ))?;
         let rows = stmt.query_map([DISARM_PENDING], |row| {
