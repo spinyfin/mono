@@ -1,19 +1,18 @@
 import SwiftUI
 
 /// A "not yet" question (`yes_no_wait`), whose No creates a task only a
-/// person completes. "before" renders the same question as a plain Yes/No
-/// card, without the gate; "after" names the gate on the card and in Details.
+/// person completes. Capture before and after against the respective builds.
 @MainActor
 enum HumanGateQuestionComponentScene {
     static let scene = ComponentCaptureScene(
         name: "human-gate-question",
         summary: "Not-yet questions: No creates a named task for a person and the work waits",
         defaultSize: CGSize(width: 640, height: 820),
-        states: ["before-inline", "after-inline", "before-expanded", "after-expanded"],
+        states: ["inline", "expanded", "disabled-inline", "disabled-expanded"],
         makeView: { context in
-            let before = context.state?.hasPrefix("before") == true
+            let disabled = context.state?.hasPrefix("disabled") == true
             let expanded = context.state?.hasSuffix("expanded") == true
-            let question = question(gated: !before)
+            let question = question(gated: !disabled)
             return AnyView(VStack(alignment: .leading, spacing: 12) {
                 if expanded {
                     OperatorQuestionFullView(question: question, detailsExpanded: true)
@@ -40,7 +39,7 @@ enum HumanGateQuestionComponentScene {
             Yes:
             The worker turns the integration on now and opens the pull request.
             No:
-            A task for a person to get the contract signed is created; this work waits for it and does not start again until it is done.
+            \(gated ? "A task for a person to get the contract signed is created; this work waits for it and does not start again until it is done." : "Human confirmation tasks are disabled. No restarts the worker with your answer; it does not create a task or wait for a person.")
             Recommendation:
             I recommend No because the integration must not go live before the contract is signed.
             Details:
@@ -53,8 +52,7 @@ enum HumanGateQuestionComponentScene {
             prerequisiteTask: gated ? PrerequisiteTaskProposal(
                 name: "Sign the vendor contract",
                 brief: "Get legal to countersign the vendor contract, then mark this task done so the integration can go live.",
-                confirmedByPerson: true,
-                humanGate: true
+                confirmedByPerson: true
             ) : nil
         )
     }

@@ -10,11 +10,50 @@ pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
     Ok(value.as_deref() != Some("false"))
 }
 
+/// Project the effective answer policy without changing the durable question.
+pub(crate) fn present_task_question(conn: &Connection, task: &mut Task) -> Result<()> {
+    if let Some(view) = &mut task.operator_question
+        && matches!(view.answer_type, boss_protocol::OperatorAnswerType::YesNoWait { .. })
+        && !enabled(conn)?
+    {
+        view.answer_type = boss_protocol::OperatorAnswerType::YesNo;
+        let mut in_no = false;
+        let mut replaced = false;
+        let mut lines = Vec::new();
+        for line in view.explanation.lines() {
+            if line.trim() == "No:" && !replaced {
+                replaced = true;
+                lines.push(line);
+                lines.push("Human confirmation tasks are disabled. No restarts the worker with your answer; it does not create a task or wait for a person.");
+                in_no = true;
+            } else if in_no && line.trim() != "Recommendation:" {
+                continue;
+            } else {
+                in_no = false;
+                lines.push(line);
+            }
+        }
+        view.explanation = lines.join("\n");
+    }
+    Ok(())
+}
+
 impl WorkDb {
     /// Answer-time policy: toggling affects open questions, but never removes
     /// dependencies created by an earlier answer. OFF restores No -> restart.
     pub fn set_human_prerequisite_answers(&self, enabled: bool) -> Result<()> {
-        self.set_metadata(FLAG, &enabled.to_string())
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value != excluded.value",
+            params![FLAG, enabled.to_string()],
+        )?;
+        if changed != 0 {
+            tx.execute("INSERT INTO board_changes(source) VALUES ('metadata')", [])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -89,6 +128,30 @@ mod tests {
             .unwrap()
             .map(|id| query_task(&conn, &id.unwrap()).unwrap().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn open_card_tracks_policy_toggles_without_changing_the_stored_question() {
+        let (_dir, db, task, _) = fixture(&question());
+        for enabled in [false, true] {
+            db.set_human_prerequisite_answers(enabled).unwrap();
+            let item = db.get_work_item(&task.id).unwrap();
+            let boss_protocol::WorkItem::Task(projected) = item else {
+                panic!("expected task")
+            };
+            let question = projected.operator_question.unwrap();
+            if !enabled {
+                assert!(question.explanation.contains("No restarts the worker"));
+                assert!(!question.explanation.contains("No:\nWait for a person"));
+            }
+            let answer_type = question.answer_type;
+            assert_eq!(matches!(answer_type, OperatorAnswerType::YesNoWait { .. }), enabled);
+            let stored = query_task(&db.connect().unwrap(), &task.id).unwrap().unwrap();
+            assert!(matches!(
+                stored.operator_question.unwrap().answer_type,
+                OperatorAnswerType::YesNoWait { .. }
+            ));
+        }
     }
 
     #[test]

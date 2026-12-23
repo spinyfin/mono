@@ -168,6 +168,10 @@ fn coordinator_gate_parks_the_item_without_restart_until_a_person_finishes_it() 
     )
     .unwrap();
     let released = load_task(&db, &task.id);
+    assert!(released.description.contains(NAME));
+    assert!(released.description.contains(BRIEF));
+    assert!(released.description.contains("Turn the integration on now?"));
+    assert!(released.description.contains("condition has been confirmed"));
     assert_eq!(released.status, TaskStatus::Todo);
     assert!(released.blocked_reason.is_none());
     assert_eq!(
@@ -287,4 +291,63 @@ fn gate_is_refused_before_creation_when_the_question_must_be_kept() {
     assert!(human_gates(&db).is_empty());
     let edges = deps::prerequisites_of(&db.connect().unwrap(), &task.id, Some(RELATION_BLOCKS)).unwrap();
     assert!(edges.is_empty());
+}
+
+#[test]
+fn existing_gate_refuses_forward_and_raise_card() {
+    let (_dir, db) = open_db();
+    let (task, _, binding) = evaluating_project_task(&db);
+    db.apply_gatekeeper_mutation(&binding, gate_request(&binding.event_id, &task.id, NAME), |_| false)
+        .unwrap();
+    for resolution in [
+        GatekeeperResolution::Forward {
+            text: "Proceed now?".into(),
+            explanation: "Ask the owner".into(),
+            retry_ci_on_yes: None,
+        },
+        GatekeeperResolution::RaiseCard {
+            on_item: task.id.clone(),
+            question: Box::new(sample_question("Continue?")),
+            complete_item_on_yes: false,
+            retry_ci_on_yes: None,
+        },
+    ] {
+        assert_eq!(
+            refusal(db.resolve_gatekeeper_event(&binding, "Ask the owner", resolution)),
+            GatekeeperRefusal::InvalidResolution
+        );
+    }
+    assert_eq!(human_gates(&db).len(), 1);
+    db.resolve_gatekeeper_event(
+        &binding,
+        "Wait for confirmation",
+        GatekeeperResolution::Answer { answer: None },
+    )
+    .unwrap();
+}
+
+#[test]
+fn autonomy_limit_refuses_gate_before_any_mutation() {
+    let (_dir, db) = open_db();
+    let (task, _, binding) = evaluating_project_task(&db);
+    let conn = db.connect().unwrap();
+    for n in 0..crate::gatekeeper::MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS {
+        conn.execute(
+            "INSERT INTO gatekeeper_events (id, work_item_id, product_id, execution_id, trigger_kind, state, disposition, original_payload_json, created_at, task_snapshot_updated_at, task_description_sha256)
+             SELECT ?2, work_item_id, product_id, execution_id, trigger_kind, 'resolved', 'answered', original_payload_json, created_at, task_snapshot_updated_at, task_description_sha256 FROM gatekeeper_events WHERE id = ?1",
+            params![binding.event_id, format!("historical-{n}")],
+        ).unwrap();
+    }
+    drop(conn);
+    assert_eq!(
+        refusal(db.apply_gatekeeper_mutation(&binding, gate_request(&binding.event_id, &task.id, NAME), |_| false)),
+        GatekeeperRefusal::InvalidResolution
+    );
+    assert!(human_gates(&db).is_empty());
+    assert_eq!(load_task(&db, &task.id).description, task.description);
+    db.set_metadata(boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG, "false")
+        .unwrap();
+    db.apply_gatekeeper_mutation(&binding, gate_request(&binding.event_id, &task.id, NAME), |_| false)
+        .unwrap();
+    assert_eq!(human_gates(&db).len(), 1);
 }

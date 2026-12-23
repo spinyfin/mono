@@ -1610,6 +1610,12 @@ impl ServerState {
                 .is_enabled(boss_feature_flags::HUMAN_ANSWER_GUARDS_FLAG)
                 .to_string(),
         )?;
+        work_db.set_metadata(
+            boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG)
+                .to_string(),
+        )?;
         work_db.set_human_prerequisite_answers(
             feature_flags.is_enabled(boss_feature_flags::HUMAN_PREREQUISITE_ANSWERS_FLAG),
         )?;

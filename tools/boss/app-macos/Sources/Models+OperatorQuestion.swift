@@ -20,7 +20,7 @@ struct OperatorQuestion: Hashable {
         case yesNo = "yes_no"
         /// Yes proceeds now; No creates a task only a person completes
         /// (named on [[OperatorQuestion.prerequisiteTask]], marked
-        /// `humanGate` and `confirmedByPerson`) and the work waits for it.
+        /// `confirmedByPerson`) and the work waits for it.
         case yesNoWait = "yes_no_wait"
         /// One button per entry of [[OperatorQuestion.choices]]; the answer is
         /// the chosen string, verbatim.
@@ -71,8 +71,8 @@ struct OperatorQuestion: Hashable {
     /// The proposed or existing task, present when `answerType` is
     /// `.createPrerequisiteTask` or `.linkPrerequisiteTask`, which the card
     /// shows behind "Details"; or the condition a person confirms when the
-    /// answer to a `.yesNoWait` question is No (`humanGate`), which the card
-    /// names itself and shows behind Details as the task No creates.
+    /// answer to a `.yesNoWait` question is No (`confirmedByPerson`), which the card
+    /// names on the card and explains in the full question.
     var prerequisiteTask: PrerequisiteTaskProposal? = nil
     /// The options of a `.multipleChoice` or `.perItemChoice` question, in
     /// the engine's order; empty for every other answer type.
@@ -128,8 +128,7 @@ struct OperatorQuestion: Hashable {
             prerequisiteTask = PrerequisiteTaskProposal(
                 name: name,
                 brief: (answerTypeDict["brief"] as? String) ?? "",
-                confirmedByPerson: true,
-                humanGate: true
+                confirmedByPerson: true
             )
         }
         if answerType == .createPrerequisiteTask {
@@ -341,9 +340,6 @@ struct PrerequisiteTaskProposal: Hashable {
     /// `true` for the step a `.yesNoWait` question's No adds: a person
     /// confirms `name` (how is in `brief`) and the asking work waits for it.
     var confirmedByPerson: Bool = false
-    /// `true` for the gate a `.yesNoWait` No creates: a task only a person
-    /// completes, which the work waits for instead of restarting.
-    var humanGate: Bool = false
 }
 
 /// The user's answer, shaped by the question's `AnswerType`. Encodes to
@@ -473,8 +469,8 @@ struct OperatorQuestionPresentation: Equatable {
 
     /// The task a No creates for a person to finish, on a "not yet" question
     /// (`yes_no_wait`). The card names it next to the buttons.
-    var humanGate: PrerequisiteTaskProposal? {
-        guard let task = prerequisiteTask, task.humanGate else { return nil }
+    var personConfirmation: PrerequisiteTaskProposal? {
+        guard let task = prerequisiteTask, task.confirmedByPerson else { return nil }
         return task
     }
 }

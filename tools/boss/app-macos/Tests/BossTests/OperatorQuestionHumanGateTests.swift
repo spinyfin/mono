@@ -4,7 +4,7 @@ import XCTest
 @testable import Boss
 
 /// A "not yet" question (`yes_no_wait`): No creates a task only a person
-/// completes and the work waits for it. The card and the question's Details
+/// completes and the work waits for it. The card and the full question
 /// must say so and name that task before anyone clicks.
 @MainActor
 final class OperatorQuestionHumanGateTests: XCTestCase {
@@ -17,12 +17,12 @@ final class OperatorQuestionHumanGateTests: XCTestCase {
         XCTAssertEqual(question.answerType, .yesNoWait)
         XCTAssertEqual(
             question.prerequisiteTask,
-            PrerequisiteTaskProposal(name: gateName, brief: gateBrief, confirmedByPerson: true, humanGate: true)
+            PrerequisiteTaskProposal(name: gateName, brief: gateBrief, confirmedByPerson: true)
         )
         XCTAssertNil(question.optionLabels, "the explanation keeps its Yes:/No: sections")
 
         let projected = OperatorQuestionPresentation(question: question, answerInFlight: false, errorMessage: nil)
-        XCTAssertEqual(projected.humanGate?.name, gateName)
+        XCTAssertEqual(projected.personConfirmation?.name, gateName)
         // Answering is the ordinary yes/no wire object; the engine decides what No does.
         XCTAssertEqual(OperatorAnswer.yesNo(false).wirePayload["kind"] as? String, "yes_no")
     }
@@ -33,8 +33,8 @@ final class OperatorQuestionHumanGateTests: XCTestCase {
         XCTAssertNil(OperatorQuestion.parse(missingName), "an unnamed gate falls back to the plain blocked card")
 
         let proposal = try XCTUnwrap(OperatorQuestion.parse(wire(kind: "create_prerequisite_task")))
-        XCTAssertEqual(proposal.prerequisiteTask?.humanGate, false)
-        XCTAssertNil(OperatorQuestionPresentation(question: proposal, answerInFlight: false, errorMessage: nil).humanGate)
+        XCTAssertEqual(proposal.prerequisiteTask?.confirmedByPerson, false)
+        XCTAssertNil(OperatorQuestionPresentation(question: proposal, answerInFlight: false, errorMessage: nil).personConfirmation)
     }
 
     func testCardNamesTheGateAndMarksTheWaitingNoAsRecommended() throws {
@@ -42,9 +42,10 @@ final class OperatorQuestionHumanGateTests: XCTestCase {
         let plain = try presentation(kind: "yes_no")
         AccessibilityTestHelpers.withAccessibilityTree {
             let host = hosted(card(gated))
-            let note = AccessibilityTestHelpers.findIdentifier("operator-question-human-gate", in: host)
+            let note = AccessibilityTestHelpers.findIdentifier("operator-question-person-confirmation", in: host)
             XCTAssertNotNil(note, "the card must say that No creates a task for a person")
             let noteText = note.flatMap { AccessibilityTestHelpers.label(of: $0) } ?? ""
+            XCTAssertTrue(noteText.contains("No creates a task for a person"))
             XCTAssertTrue(noteText.contains(gateName), "the card must name the gate task: \(noteText)")
 
             let no = AccessibilityTestHelpers.findIdentifier("operator-question-no", in: host)
@@ -53,27 +54,32 @@ final class OperatorQuestionHumanGateTests: XCTestCase {
             XCTAssertTrue(noLabel.contains("Recommended"), "the recommendation still marks No: \(noLabel)")
 
             let plainHost = hosted(card(plain))
-            XCTAssertNil(AccessibilityTestHelpers.findIdentifier("operator-question-human-gate", in: plainHost))
+            XCTAssertNil(AccessibilityTestHelpers.findIdentifier("operator-question-person-confirmation", in: plainHost))
+            let plainNo = AccessibilityTestHelpers.findIdentifier("operator-question-no", in: plainHost)
+            let plainLabel = plainNo.flatMap { AccessibilityTestHelpers.label(of: $0) } ?? ""
+            XCTAssertFalse(plainLabel.contains("No, wait"))
             withExtendedLifetime((host, plainHost)) {}
         }
     }
 
-    func testDetailsNameTheGateAsCreatedOnNo() throws {
+    func testFullQuestionShowsConfirmationWithoutDuplicateDetails() throws {
         let gated = try presentation(kind: "yes_no_wait")
         var proposal = gated
-        proposal.prerequisiteTask?.humanGate = false
+        proposal.prerequisiteTask?.confirmedByPerson = false
         let size = CGSize(width: 560, height: 720)
-        let heading = "task created if you answer no"
+        let heading = "proposed task"
         AccessibilityTestHelpers.withAccessibilityTree {
             let host = hosted(OperatorQuestionFullView(question: gated, detailsExpanded: true), size: size)
             let gatedTexts = texts(in: host)
-            XCTAssertTrue(gatedTexts.contains { $0.lowercased() == heading }, "missing heading: \(gatedTexts)")
-            // An exact match is the Details value; the note only embeds the name in a sentence.
-            XCTAssertTrue(gatedTexts.contains(gateName), "Details must name the gate: \(gatedTexts)")
-            XCTAssertTrue(gatedTexts.contains { $0.contains(gateBrief) }, "Details must show the brief: \(gatedTexts)")
+            XCTAssertFalse(gatedTexts.contains { $0.lowercased() == heading })
+            XCTAssertFalse(gatedTexts.contains { $0.lowercased() == "task created if you answer no" })
+            XCTAssertFalse(gatedTexts.contains { $0.lowercased() == "what the person needs to do" })
+            // The confirmation embeds the name and keeps the brief outside Details.
+            XCTAssertTrue(gatedTexts.contains { $0.contains(gateName) }, "The confirmation must name the gate: \(gatedTexts)")
+            XCTAssertTrue(gatedTexts.contains { $0.contains(gateBrief) }, "The confirmation must show the brief: \(gatedTexts)")
 
             let proposalHost = hosted(OperatorQuestionFullView(question: proposal, detailsExpanded: true), size: size)
-            XCTAssertFalse(texts(in: proposalHost).contains { $0.lowercased() == heading })
+            XCTAssertTrue(texts(in: proposalHost).contains { $0.lowercased() == heading })
             withExtendedLifetime((host, proposalHost)) {}
         }
     }
@@ -125,15 +131,5 @@ final class OperatorQuestionHumanGateTests: XCTestCase {
         host.frame = NSRect(x: 0, y: 0, width: size?.width ?? width, height: size?.height ?? 600)
         host.layoutSubtreeIfNeeded()
         return host
-    }
-
-    private func render<Content: View>(_ view: Content, size: CGSize) throws -> NSBitmapImageRep {
-        let host = hosted(view.background(Color(nsColor: .windowBackgroundColor)), size: size)
-        host.appearance = NSAppearance(named: .aqua)
-        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
-            throw XCTSkip("bitmapImageRepForCachingDisplay returned nil")
-        }
-        host.cacheDisplay(in: host.bounds, to: rep)
-        return rep
     }
 }

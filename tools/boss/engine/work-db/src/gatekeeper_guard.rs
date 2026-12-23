@@ -37,6 +37,22 @@ pub(crate) fn refuse(reason: GatekeeperRefusal, message: impl Into<String>) -> a
     .into()
 }
 
+pub(crate) fn ensure_autonomous_resolution_allowed(
+    conn: &Connection,
+    event: &boss_protocol::GatekeeperEvent,
+) -> Result<()> {
+    if event.trigger_kind != boss_protocol::GatekeeperTriggerKind::FollowupProposals
+        && crate::gatekeeper::consecutive_autonomous_resolutions_in_tx(conn, &event.work_item_id)?
+            >= crate::gatekeeper::MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS
+    {
+        return Err(refuse(
+            GatekeeperRefusal::InvalidResolution,
+            "The autonomous resolution limit requires forwarding or raising a human card.",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn load_event(conn: &Connection, id: &str) -> Result<GatekeeperEvent> {
     if crate::fleet_episodes::is_fleet_event(id) {
         return crate::fleet_episodes::load(conn, id)?
