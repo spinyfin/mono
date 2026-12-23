@@ -51,7 +51,11 @@ class World:
         # How many further record writes store nothing.
         self.failing_writes = 0
         self.job_results = {}
+        self.sha = "c0ffee"
+        self.ancestors = []
+        self.history = {}
         self.annotation_styles = []
+        self.status_reads = []
         self.report_dir = Path(temp) / 'report'
         self.report_dir.mkdir()
 
@@ -69,7 +73,8 @@ class World:
                     package = Path(argv[-2]) / label[2:].split(':')[0]
                     package.mkdir(parents=True, exist_ok=True)
                     (package / 'BUILD.bazel').touch()
-            return done({'rev-parse': 'c0ffee\n', 'merge-base': 'ba5e\n',
+            return done({'rev-parse': self.sha + '\n', 'merge-base': 'ba5e\n',
+                         'rev-list': '\n'.join(self.ancestors),
                          'diff': ''.join(f'M\0{path}\0' for path in self.changed)}.get(command, ''))
         if program == 'bazel':
             if argv[-1] == 'shutdown':
@@ -91,8 +96,24 @@ class World:
         if program == 'gh':
             if 'gh' in self.broken:
                 return done(code=1)
+            if 'graphql' in argv:
+                query = next(value[len('query='):] for value in argv
+                             if value.startswith('query='))
+                variables = dict(value.split('=', 1) for flag, value in zip(argv, argv[1:])
+                                 if flag == '-F')
+                repository = {}
+                for alias, variable in re.findall(r'c(\d+): object\(oid: \$oid(\d+)\)', query):
+                    sha = variables['oid' + variable]
+                    statuses = self.statuses if sha == self.sha else self.history.get(sha, [])
+                    contexts = [dict(context=status['context']) for status in statuses]
+                    repository['c' + alias] = dict(
+                        status=dict(contexts=contexts) if contexts else None)
+                return done(json.dumps(dict(data=dict(repository=repository))))
             if '--paginate' in argv:
-                return done(''.join(json.dumps(s) + '\n' for s in reversed(self.statuses)))
+                sha = argv[3].split('/commits/')[1].split('/')[0]
+                self.status_reads.append(sha)
+                statuses = self.statuses if sha == self.sha else self.history.get(sha, [])
+                return done(''.join(json.dumps(s) + '\n' for s in reversed(statuses)))
             status = dict(value.split('=', 1) for flag, value in zip(argv, argv[1:]) if flag == '-f')
             if self.failing_writes and status['context'] != gate.MARKER_CONTEXT:
                 self.failing_writes -= 1
@@ -112,7 +133,7 @@ class World:
         return gate.arm(str(self.root), env, run=self.run, sleep=lambda seconds: None,
                         log=lambda message: None)
 
-    def build(self, env=PR_BUILD, **summaries):
+    def build(self, env=PR_BUILD, cached=None, **summaries):
         """Arm, then run the gate after tests with these `target=status` summaries."""
         # Each build is its own job, as on Buildkite.
         self.jobs = getattr(self, 'jobs', 0) + 1
@@ -125,6 +146,10 @@ class World:
         events = [dict(id=dict(testSummary=dict(label='//pkg:' + name)),
                        testSummary=dict(overallStatus=status))
                   for name, status in summaries.items()]
+        for name in summaries:
+            cache = (cached or {}).get(name, {})
+            events.append(dict(id=dict(testResult=dict(label='//pkg:' + name)),
+                               testResult=dict(status=summaries[name], **cache)))
         events.append(dict(finished={}))
         bep = self.report_dir / 'events.json'
         bep.write_text('\n'.join(map(json.dumps, events)))
@@ -280,12 +305,20 @@ class GateTest(unittest.TestCase):
         world.job_results['killed'] = dict(state='finished', exit_status=-1)
         self.assertEqual(world.build(t='PASSED'), 0)
 
+    def test_interrupted_job_does_not_query_cached_targets(self):
+        world = self.world(shell_test())
+        self.assertEqual(world.arm(dict(PR_BUILD, BUILDKITE_JOB_ID='killed')), 0)
+        world.job_results['killed'] = dict(state='finished', exit_status=-1)
+        with patch.object(gate, 'changed_targets',
+                          side_effect=AssertionError('cached targets were queried')):
+            self.assertEqual(world.build(t='PASSED', cached={'t': dict(cachedLocally=True)}), 0)
+
     def test_manual_retry_and_unknown_job_cannot_clear_a_failed_write(self):
         for result in (dict(state='finished', exit_status=1, retry_type='automatic',
                             retried_in_job_uuid='job'),
                        dict(state='canceled', exit_status=1),
                        dict(state='finished', exit_status=1, retry_type='manual',
-                            retried_in_job_uuid='job'), dict(state='running', exit_status=None), None):
+                            retried_in_job_uuid='job'), None):
             world = self.world(shell_test())
             self.assertEqual(world.arm(dict(PR_BUILD, BUILDKITE_JOB_ID='other')), 0)
             if result:
@@ -407,12 +440,111 @@ class GateTest(unittest.TestCase):
         env = dict(PR_BUILD, BUILDKITE_PULL_REQUEST='false', BUILDKITE_GITHUB_EVENT='push')
         self.assertEqual(world.build(env=env, t='FLAKY'), 1)
 
+    def test_first_push_error_follows_a_cached_commit_to_the_real_base(self):
+        world = self.world(shell_test(), changed=['pkg/t.sh'])
+        world.sha = 'a' * 40
+        first_push = dict(PR_BUILD, BUILDKITE_PULL_REQUEST='false', BUILDKITE_GITHUB_EVENT='push')
+        self.assertEqual(world.build(env=first_push, t='FLAKY'), 1)
+        self.assertEqual(world.records[-1]['state'], 'error')
+        world.history[world.sha] = world.statuses
+        world.ancestors = [world.sha]
+
+        # B changes only documentation on top of A, and Bazel serves A's
+        # passing retry from cache.
+        world.sha = 'b' * 40
+        world.statuses = []
+        world.changed = ['pkg/t.sh', 'docs/readme.md']
+        self.assertEqual(world.build(t='PASSED', cached={'t': dict(cachedLocally=True)}), 1)
+        self.assertIn('//pkg:t', world.annotations[-1])
+        self.assertEqual(world.records[-1]['state'], 'failure')
+
+        # The same cached replay is fine when the real pull request base
+        # already contains the test change, both before and after a pull
+        # request exists.
+        for pull_request in ('7', 'false'):
+            world = self.world(shell_test(), changed=['docs/readme.md'])
+            world.sha = 'c' * 40
+            world.ancestors = ['a' * 40]
+            world.history['a' * 40] = [
+                dict(context=gate.CONTEXT_PREFIX + '//pkg:t', state='error',
+                     description='Passed only on retry', target_url='https://example.test/a'),
+                dict(context=gate.MARKER_CONTEXT, state='success',
+                     description='Test results recorded', target_url='https://example.test/a'),
+            ]
+            env = dict(PR_BUILD, BUILDKITE_PULL_REQUEST=pull_request,
+                       BUILDKITE_PULL_REQUEST_BASE_BRANCH='parent')
+            self.assertEqual(world.build(env=env, t='PASSED',
+                                         cached={'t': dict(cachedLocally=True)}), 0)
+            self.assertEqual(world.records[-1]['state'], 'success')
+
+    def test_release_named_pull_request_is_gated(self):
+        for branch in ('release-tooling-fix', 'releases-page', 'release-1.2'):
+            world = self.world(shell_test(), changed=['pkg/t.sh'])
+            self.assertEqual(world.build(env=dict(PR_BUILD, BUILDKITE_BRANCH=branch), t='FLAKY'), 1)
+
+    def test_stacked_first_push_can_be_reclassified_with_its_real_base(self):
+        world = self.world(shell_test(), changed=['pkg/t.sh'])
+        self.assertEqual(world.build(env=dict(PR_BUILD, BUILDKITE_PULL_REQUEST='false'), t='FLAKY'), 1)
+        self.assertEqual(world.records[-1]['state'], 'error')
+        world.changed = ['docs/readme.md']
+        self.assertEqual(world.build(env=dict(PR_BUILD, BUILDKITE_PULL_REQUEST_BASE_BRANCH='parent'),
+                                     t='PASSED'), 0)
+        self.assertEqual(world.records[-1]['state'], 'success')
+
+    def test_ancestor_status_scan_skips_commits_without_flake_records(self):
+        world = self.world(shell_test(), changed=['pkg/t.sh'])
+        ancestor = 'a' * 40
+        world.history[ancestor] = [
+            dict(context=gate.MARKER_CONTEXT, state='success',
+                 description='Test results recorded', target_url='https://example.test/a'),
+        ]
+        world.ancestors = [ancestor]
+        world.sha = 'b' * 40
+        self.assertEqual(world.build(t='PASSED', cached={'t': dict(cachedLocally=True)}), 0)
+        self.assertNotIn(ancestor, world.status_reads)
+
+    def test_earlier_failure_survives_local_and_remote_cache_hits(self):
+        for cache in (dict(cachedLocally=True), dict(executionInfo=dict(cachedRemotely=True))):
+            world = self.world(shell_test(), changed=['pkg/t.sh'])
+            self.assertEqual(world.build(t='FLAKY'), 1)
+            world.history[world.sha] = world.statuses
+            world.ancestors = [world.sha]
+            world.sha, world.statuses = 'decaf', []
+            self.assertEqual(world.build(t='PASSED', cached={'t': cache}), 1)
+            self.assertIn('//pkg:t', world.annotations[-1])
+            # A real input change executes the test and can clear the historical failure.
+            self.assertEqual(world.build(t='PASSED'), 0)
+            self.assertEqual(world.build(t='PASSED', cached={'t': cache}), 0)
+            world.history[world.sha] = world.statuses
+            world.ancestors.insert(0, world.sha)
+            world.sha, world.statuses = 'abcdef', []
+            self.assertEqual(world.build(t='PASSED', cached={'t': cache}), 0)
+
+    def test_running_job_only_blocks_changed_cached_tests(self):
+        for changed, cached, expected in (([], {}, 0), (['pkg/t.sh'], {}, 0),
+                                          ([], {'t': dict(cachedLocally=True)}, 0),
+                                          (['pkg/t.sh'], {'t': dict(cachedLocally=True)}, 1)):
+            world = self.world(shell_test(), changed=changed)
+            self.assertEqual(world.arm(dict(PR_BUILD, BUILDKITE_JOB_ID='other')), 0)
+            world.job_results['other'] = dict(state='running', exit_status=None)
+            self.assertEqual(world.build(t='PASSED', cached=cached), expected)
+
+    def test_failed_unrelated_classification_write_does_not_leave_pending_marker(self):
+        world = self.world(shell_test())
+        world.broken.add('diff')
+        self.assertEqual(world.build(t='FLAKY'), 1)
+        world.broken.clear()
+        world.failing_writes = 3
+        self.assertEqual(world.build(t='PASSED'), 1)
+        self.assertEqual(world.statuses[-1]['state'], 'success')
+        self.assertEqual(world.statuses[-1]['context'], gate.MARKER_CONTEXT)
+        self.assertEqual(world.build(t='PASSED'), 0)
+
     def test_merge_queue_main_and_release_builds_are_left_alone(self):
         world = self.world(shell_test(), changed=['pkg/t.sh'])
         world.run = lambda *args, **kwargs: self.fail('the gate ran a command')
         for env in (dict(BUILDKITE_PULL_REQUEST='false', BUILDKITE_BRANCH='main'),
-                    dict(PR_BUILD, BUILDKITE_BRANCH='main'),
-                    dict(PR_BUILD, BUILDKITE_BRANCH='release-1.2'),
+                    dict(BUILDKITE_PULL_REQUEST='false', BUILDKITE_BRANCH='release-1.2'),
                     dict(PR_BUILD, BUILDKITE_TAG='v1.2'),
                     dict(PR_BUILD, BUILDKITE_BRANCH='trunk-merge/pr-7/abc'),
                     dict(PR_BUILD, BUILDKITE_BRANCH='gh-readonly-queue/main/pr-7-abc'),

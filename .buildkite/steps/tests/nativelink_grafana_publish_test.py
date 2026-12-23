@@ -384,6 +384,7 @@ class SelectTest(unittest.TestCase):
         skip_calls = [call for call in run.calls if call[0][0] == 'gh']
         self.assertEqual(1, len(skip_calls))
         self.assertIn('context=' + selector.SKIP_CONTEXT, skip_calls[0][0])
+        self.assertFalse(any(argument.startswith('target_url=') for argument in skip_calls[0][0]))
 
     def test_skip_status_failure_does_not_publish(self):
         run = FakeRun(gh_result=subprocess.CompletedProcess([], 1, b'', b'denied'))

@@ -28,6 +28,12 @@ import re
 import subprocess
 import sys
 
+_STEPS_DIR = str(Path(__file__).resolve().parent)
+if _STEPS_DIR not in sys.path:
+    sys.path.insert(0, _STEPS_DIR)
+
+from github_commit_status import CannotDecide, parse_repo_slug, repo_slug, write_commit_status
+
 PUBLISH_CONTEXT = 'buildkite/mono/publish-nativelink-grafana'
 SELECTION_CONTEXT = 'buildkite/mono/nativelink-grafana-selection'
 SKIP_CONTEXT = 'buildkite/mono/nativelink-grafana-skip'
@@ -44,9 +50,6 @@ HISTORY_LIMIT = 100
 STATUS_TIMEOUT_SECONDS = 60
 GIT_TIMEOUT_SECONDS = 60
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
-REPO_RE = re.compile(r'github\.com[:/](?P<owner>[^/]+)/(?P<name>[^/]+?)(?:\.git)?$')
-NAME_RE = re.compile(r'^[A-Za-z0-9_.-]+$')
-
 # Buildkite uses StatusContext for github_commit_status. Accept check runs too
 # so a future switch to github_check does not silently lose the base.
 CHECK_RUN_STATES = {
@@ -88,10 +91,6 @@ query($owner: String!, $name: String!, $oid: GitObjectID!, $limit: Int!) {
   }
 }
 '''
-
-
-class CannotDecide(Exception):
-    """The inputs needed for a decision could not be obtained."""
 
 
 class UploadFailed(Exception):
@@ -189,24 +188,6 @@ class Workspace:
 
 def touches_publication(path):
     return path.startswith(PUBLICATION_PREFIXES)
-
-
-def parse_repo_slug(url):
-    match = REPO_RE.search(url.strip())
-    if not match:
-        return None
-    owner, name = match.group('owner'), match.group('name')
-    if not NAME_RE.match(owner) or not NAME_RE.match(name):
-        return None
-    return owner, name
-
-
-def repo_slug(env, workspace):
-    url = env.get('BUILDKITE_REPO') or workspace.remote_url()
-    slug = parse_repo_slug(url)
-    if slug is None:
-        raise CannotDecide('cannot determine the GitHub repository from %r' % url)
-    return slug
 
 
 def parse_graphql(payload):
@@ -317,25 +298,8 @@ def fetch_statuses(slug, head, run=subprocess.run):
 
 def record_skip(slug, head, base, run=subprocess.run):
     """Record that this build proved its publication inputs are already live."""
-    owner, name = slug
     description = 'no publication changes since %s' % (base or 'unknown')
-    command = [
-        'gh', 'api', 'repos/%s/%s/statuses/%s' % (owner, name, head),
-        '-f', 'state=success',
-        '-f', 'context=' + SKIP_CONTEXT,
-        '-f', 'description=' + description,
-    ]
-    try:
-        result = run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                     timeout=STATUS_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        raise CannotDecide('recording the skip timed out')
-    except OSError as error:
-        raise CannotDecide('gh could not be started: %s' % error)
-    if result.returncode != 0:
-        tail = result.stderr.decode('utf-8', 'replace').strip().splitlines()[-10:]
-        raise CannotDecide('recording the skip failed with exit status %s:\n%s'
-                           % (result.returncode, '\n'.join(tail)))
+    write_commit_status(slug, head, SKIP_CONTEXT, 'success', description, '', run)
 
 
 def _is_passed_main_build(commit):
@@ -433,7 +397,7 @@ def select(root, env, workspace=None, commits=None, run=subprocess.run, log=prin
     slug = None
     if commits is None:
         try:
-            slug = repo_slug(env, workspace)
+            slug = repo_slug(env, workspace.remote_url)
             commits = fetch_statuses(slug, current_oid, run=run)
         except CannotDecide as error:
             decision = Decision(True, 'cannot read build statuses: %s' % error)
@@ -453,7 +417,7 @@ def select(root, env, workspace=None, commits=None, run=subprocess.run, log=prin
         # base: a publish decision may have been cancelled or failed.
         if slug is None:
             try:
-                slug = repo_slug(env, workspace)
+                slug = repo_slug(env, workspace.remote_url)
             except CannotDecide as error:
                 log('NativeLink Grafana publication: cannot record skip: %s' % error)
         if slug is not None:

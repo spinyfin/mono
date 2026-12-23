@@ -2,11 +2,13 @@
 """Fail a pull request's build when a test it adds or changes passed only on retry.
 
 bazel-build-test retries a failed test once, so a test that fails and then
-passes is FLAKY and the test command succeeds. This runs after it, in branch
-builds only (not main, a merge queue, a release branch or a tag), and fails the
-step when a FLAKY target is a test the pull request adds or changes. A target is
-changed when, compared with the merge base with the pull request's base branch
-(the default branch while there is no pull request yet):
+passes is FLAKY and the test command succeeds. This runs after it in branch
+builds only: not main, a merge queue or a tag, and not a release branch push
+unless it carries pull request metadata. A pull request from a release-named
+branch is gated. It fails the step when a FLAKY target is a test the pull
+request adds or changes. A target is changed when, compared with the merge base
+with the pull request's base branch (the default branch while there is no pull
+request yet):
 
 * a file it lists in `srcs` or `data` changed, directly or through a filegroup
   or alias, or the set of those files differs (one deleted, or dropped from a
@@ -20,7 +22,8 @@ changed when, compared with the merge base with the pull request's base branch
 
 The failure is recorded as a commit status, because Bazel caches the passing
 retry: a rebuild of the same commit reports the test PASSED, not FLAKY. Every
-later build of the commit reads those records and fails on them.
+later build of the commit reads those records and fails on them. Later commits
+also retain earlier failures when the target is served from cache.
 
 A record that cannot be stored would be lost for good, so `flaky_test_gate.py
 arm`, run before the tests, first writes a pending marker for the job. The gate
@@ -52,7 +55,7 @@ if _STEPS_DIR not in sys.path:
 import bep_test_events
 import mac_app_build_decision as decision
 from flaky_gate_interruptions import interrupted_job, warn_interrupted
-from nativelink_grafana_publish import parse_repo_slug
+from github_commit_status import gh_api as _gh, repo_slug, write_commit_status as write_status
 
 CannotDecide = decision.CannotDecide
 
@@ -63,8 +66,8 @@ CONTEXT_PREFIX = 'flaky-changed-test: '
 MARKER_CONTEXT = 'flaky-gate-run'
 DESCRIPTION_LIMIT = 140
 UNCHECKED_SUFFIX = ' (changed-test check failed)'
-# Merge-queue and release branches.
-UNGATED_BRANCH_PREFIXES = ('gh-readonly-queue/', 'trunk-merge/', 'trunk-temp/', 'release')
+# Merge-queue branches are never gated, even with pull request metadata.
+UNGATED_BRANCH_PREFIXES = ('gh-readonly-queue/', 'trunk-merge/', 'trunk-temp/')
 
 # Attributes naming files of the test itself, and attributes naming the target
 # whose compiled code the test runs.
@@ -77,8 +80,6 @@ GENERATED = 'generated file'
 IGNORED_ATTRIBUTES = ('generator_function', 'generator_location', 'generator_name', 'visibility')
 
 QUERY_TIMEOUT_SECS = 600
-GH_TIMEOUT_SECS = 60
-GH_RETRY_DELAYS_SECS = (5, 15)
 
 
 def is_branch_build(env):
@@ -92,7 +93,9 @@ def is_branch_build(env):
     return (env.get('BUILDKITE_GITHUB_EVENT') != 'merge_group'
             and not env.get('BUILDKITE_TAG')
             and not branch.startswith(UNGATED_BRANCH_PREFIXES)
-            and branch != (env.get('BUILDKITE_PIPELINE_DEFAULT_BRANCH') or 'main'))
+            and (env.get('BUILDKITE_PULL_REQUEST', '').isdigit()
+                 or (not branch.startswith('release')
+                     and branch != (env.get('BUILDKITE_PIPELINE_DEFAULT_BRANCH') or 'main'))))
 
 
 def flaky_targets(bep):
@@ -122,30 +125,6 @@ def flaky_targets(bep):
 # --- The records kept on the commit -----------------------------------------
 
 
-def _gh(run, arguments, sleep):
-    """Run `gh api`, retrying with backoff. A repeated status write is harmless."""
-    delays = list(GH_RETRY_DELAYS_SECS)
-    while True:
-        try:
-            return _gh_once(run, arguments)
-        except CannotDecide:
-            if not delays:
-                raise
-            sleep(delays.pop(0))
-
-
-def _gh_once(run, arguments):
-    try:
-        result = run(['gh', 'api'] + arguments, stdout=subprocess.PIPE,
-                     stderr=subprocess.PIPE, timeout=GH_TIMEOUT_SECS)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise CannotDecide('gh api could not run: %s' % error)
-    if result.returncode != 0:
-        tail = result.stderr.decode('utf-8', 'replace').strip().splitlines()[-5:]
-        raise CannotDecide('gh api failed with exit status %s:\n%s' % (result.returncode, '\n'.join(tail)))
-    return result.stdout.decode('utf-8', 'replace')
-
-
 def read_records(slug, sha, run, sleep):
     """What earlier jobs left on `sha`.
 
@@ -167,12 +146,61 @@ def read_records(slug, sha, run, sleep):
     return records, sorted(url for url, state in markers.items() if state == 'pending')
 
 
-def write_status(slug, sha, context, state, description, url, run, sleep):
-    _gh(run, ['repos/%s/%s/statuses/%s' % (slug + (sha,)),
-              '-f', 'state=' + state,
-              '-f', 'context=' + context,
-              '-f', 'description=' + description[:DESCRIPTION_LIMIT],
-              '-f', 'target_url=' + url], sleep)
+def commits_with_flake_records(slug, shas, run, sleep):
+    """Which of `shas` have a flaky-target commit status.
+
+    One GraphQL call covers a page of commits, avoiding one paginated REST
+    call per ancestor. Those commits are then read with `read_records`, which
+    keeps every status written to the commit; a combined status view may keep
+    only the newest status for a context.
+    """
+    found = set()
+    shas = list(dict.fromkeys(shas))
+    for start in range(0, len(shas), 50):
+        chunk = shas[start:start + 50]
+        declarations = []
+        aliases = []
+        arguments = ['graphql', '-f', '', '-F', 'owner=' + slug[0], '-F', 'name=' + slug[1]]
+        for index, sha in enumerate(chunk):
+            variable = 'oid%d' % index
+            declarations.append('$%s: GitObjectID!' % variable)
+            aliases.append('''c%d: object(oid: $%s) {
+      ... on Commit {
+        status { contexts { context } }
+      }
+    }''' % (index, variable))
+            arguments += ['-F', '%s=%s' % (variable, sha)]
+        query = '''query($owner: String!, $name: String!, %s) {
+  repository(owner: $owner, name: $name) {
+    %s
+  }
+}''' % (', '.join(declarations), '\n    '.join(aliases))
+        arguments[2] = 'query=' + query
+        output = _gh(run, arguments, sleep)
+        try:
+            payload = json.loads(output)
+        except ValueError as error:
+            raise CannotDecide('GitHub status query is not JSON: %s' % error)
+        if not isinstance(payload, dict) or payload.get('errors'):
+            raise CannotDecide('GitHub status query failed: %s' % (payload,))
+        repository = (payload.get('data') or {}).get('repository')
+        if not isinstance(repository, dict):
+            raise CannotDecide('GitHub status query has no repository: %r' % (payload,))
+        for index, sha in enumerate(chunk):
+            commit = repository.get('c%d' % index)
+            if not isinstance(commit, dict):
+                raise CannotDecide('GitHub status query did not return commit %s' % sha)
+            status = commit.get('status')
+            if status is None:
+                continue
+            contexts = status.get('contexts') if isinstance(status, dict) else None
+            if not isinstance(contexts, list):
+                raise CannotDecide('GitHub status query has no contexts for %s' % sha)
+            if any(isinstance(context, dict)
+                   and str(context.get('context', '')).startswith(CONTEXT_PREFIX)
+                   for context in contexts):
+                found.add(sha)
+    return found
 
 
 # --- Whether the pull request changes a target ------------------------------
@@ -199,40 +227,60 @@ def _labels(attribute):
     return [value for value in values if value and value.startswith('//')]
 
 
+def own_sources_many(workspace, targets):
+    """{target: (its rule, its own source files)} for all of `targets` at once.
+
+    One Bazel query per dependency depth covers every target, rather than one
+    per target per depth.
+    """
+    targets = list(dict.fromkeys(targets))
+    states = {target: dict(rule=None, files=set(), pending={(target, True)}, seen=set())
+              for target in targets}
+    active = set(targets)
+    while active:
+        labels = sorted({label for target in active for label, _ in states[target]['pending']})
+        found_targets = {}
+        for start in range(0, len(labels), 500):
+            found_targets.update(query_targets(workspace, labels[start:start + 500]))
+        following_active = set()
+        for target in sorted(active):
+            state = states[target]
+            pending = state['pending']
+            state['seen'] |= pending
+            following = set()
+            for label, is_code in pending:
+                if label not in found_targets:
+                    raise CannotDecide('bazel query did not report %s' % label)
+                found = found_targets[label]
+                if found is None:
+                    state['files'].add(label)
+                    continue
+                if found == GENERATED:
+                    continue
+                if label == target:
+                    state['rule'] = found
+                if not is_code and found['ruleClass'] not in GROUP_RULES:
+                    continue
+                for attribute in found.get('attribute', []):
+                    name = attribute['name']
+                    if name in FILE_ATTRIBUTES:
+                        following.update((value, False) for value in _labels(attribute))
+                    elif name in CODE_ATTRIBUTES:
+                        following.update((value, True) for value in _labels(attribute))
+                    elif name == 'actual' and found['ruleClass'] == 'alias':
+                        following.update((value, is_code) for value in _labels(attribute))
+            state['pending'] = following - state['seen']
+            if state['pending']:
+                following_active.add(target)
+            elif state['rule'] is None:
+                raise CannotDecide('%s is not a rule' % target)
+        active = following_active
+    return {target: (state['rule'], state['files']) for target, state in states.items()}
+
+
 def own_sources(workspace, target):
     """The rule of `target` in `workspace` and the source files that are its own."""
-    rule, files = None, set()
-    # (label, whether it is code the test runs rather than a file it lists)
-    pending, seen = {(target, True)}, set()
-    while pending:
-        seen |= pending
-        targets = query_targets(workspace, sorted({label for label, _ in pending}))
-        following = set()
-        for label, is_code in pending:
-            if label not in targets:
-                raise CannotDecide('bazel query did not report %s' % label)
-            found = targets[label]
-            if found is None:
-                files.add(label)
-                continue
-            if found == GENERATED:
-                continue
-            if label == target:
-                rule = found
-            if not is_code and found['ruleClass'] not in GROUP_RULES:
-                continue
-            for attribute in found.get('attribute', []):
-                name = attribute['name']
-                if name in FILE_ATTRIBUTES:
-                    following.update((value, False) for value in _labels(attribute))
-                elif name in CODE_ATTRIBUTES:
-                    following.update((value, True) for value in _labels(attribute))
-                elif name == 'actual' and found['ruleClass'] == 'alias':
-                    following.update((value, is_code) for value in _labels(attribute))
-        pending = following - seen
-    if rule is None:
-        raise CannotDecide('%s is not a rule' % target)
-    return rule, files
+    return own_sources_many(workspace, [target])[target]
 
 
 def rule_definition(rule):
@@ -264,9 +312,14 @@ def base_checkout(workspace, sha, bazel):
         workspace.git('worktree', 'prune')
 
 
-def changed_targets(workspace, base_branch, targets, base_bazel):
-    """{target: why the pull request adds or changes it}, omitting the others."""
-    base, changes = decision.changed_files(workspace, base_branch)
+def changed_targets(workspace, base_branch, targets, base_bazel, base_changes=None,
+                    first_only=False):
+    """{target: why the pull request adds or changes it}, omitting the others.
+
+    `base_changes` is a previous `decision.changed_files()` result to reuse. With
+    `first_only`, stop as soon as one changed target is known.
+    """
+    base, changes = base_changes or decision.changed_files(workspace, base_branch)
     changed_paths = sorted(change.path for change in changes)
 
     def touched(files):
@@ -277,10 +330,14 @@ def changed_targets(workspace, base_branch, targets, base_bazel):
         return 'it changes %s' % ', '.join(paths[:3])
 
     reasons, unmatched = {}, {}
+    sources = own_sources_many(workspace, targets)
     for target in targets:
-        rule, files = own_sources(workspace, target)
-        if touched(files):
-            reasons[target] = changes_reason(touched(files))
+        rule, files = sources[target]
+        paths = touched(files)
+        if paths:
+            reasons[target] = changes_reason(paths)
+            if first_only:
+                return reasons
         else:
             unmatched[target] = (rule, files)
     if not unmatched:
@@ -293,18 +350,25 @@ def changed_targets(workspace, base_branch, targets, base_bazel):
             package for package in packages
             if any(at_base.is_file(posixpath.join(package, name)) for name in decision.BUILD_FILE_NAMES))
         before = query_targets(at_base, ['//%s:*' % package for package in existing]) if existing else {}
+        base_targets = [target for target in unmatched if isinstance(before.get(target), dict)]
+        base_sources = own_sources_many(at_base, base_targets)
         for target, (rule, files) in unmatched.items():
             if not isinstance(before.get(target), dict):
                 reasons[target] = 'it adds this target'
+                if first_only:
+                    return reasons
                 continue
-            _, base_files = own_sources(at_base, target)
+            _, base_files = base_sources[target]
             differing = sorted(decision.label_path(label) for label in files ^ base_files)
-            if touched(base_files):
-                reasons[target] = changes_reason(touched(base_files))
+            base_touched = touched(base_files)
+            if base_touched:
+                reasons[target] = changes_reason(base_touched)
             elif differing:
                 reasons[target] = "it changes which files are this test's: %s" % ', '.join(differing[:3])
             elif rule_definition(before[target]) != rule_definition(rule):
                 reasons[target] = "it changes this target's rule"
+            if first_only and target in reasons:
+                return reasons
     return reasons
 
 
@@ -413,11 +477,7 @@ def _workspace(root, env, run, log):
 def _commit(workspace, env):
     """The GitHub repository and commit whose statuses hold the records."""
     sha = workspace.git('rev-parse', 'HEAD').decode('ascii').strip()
-    url = env.get('BUILDKITE_REPO') or workspace.git('remote', 'get-url', 'origin').decode().strip()
-    slug = parse_repo_slug(url)
-    if slug is None:
-        raise CannotDecide('cannot determine the GitHub repository from %r' % url)
-    return slug, sha
+    return repo_slug(env, lambda: workspace.git('remote', 'get-url', 'origin').decode().strip()), sha
 
 
 def _job_url(env):
@@ -467,19 +527,6 @@ def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
         records, unresolved = read_records(slug, sha, run, sleep)
     except (CannotDecide, ValueError, KeyError) as error:
         problems.append('cannot read what earlier builds of this commit recorded: %s' % error)
-    for other in unresolved:
-        if other != job_url:
-            try:
-                if interrupted_job(other, job_url, run):
-                    warn_interrupted(other, env, run, log)
-                    write_status(slug, sha, MARKER_CONTEXT, 'success',
-                                 'Infrastructure interruption; warning reported', other, run, sleep)
-                    continue
-            except CannotDecide as error:
-                problems.append(str(error))
-            problems.append('another job ran tests on this commit and has not recorded its result: %s. '
-                            'If it is still running, rebuild once it finishes. An ordinary failed '
-                            'record write requires a new commit.' % other)
     # Whether something this run's tests showed did not reach the commit.
     lost = False
     flaky = []
@@ -489,6 +536,93 @@ def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
             problems.append('the test events are incomplete: %s' % bep)
     except CannotDecide as error:
         problems.append(str(error))
+
+    cached = set()
+    base_branch = (env.get('BUILDKITE_PULL_REQUEST_BASE_BRANCH')
+                   or env.get('BUILDKITE_PIPELINE_DEFAULT_BRANCH') or 'main')
+    base_snapshot = None
+
+    def current_changes():
+        nonlocal base_snapshot
+        if base_snapshot is None:
+            base_snapshot = decision.changed_files(workspace, base_branch)
+        return base_snapshot
+
+    cached_changes = {}
+    cached_changes_checked = False
+    try:
+        events = bep_test_events.load_test_events(bep, allow_partial=True)
+        cached = {label for (label, _), attempts in events.results.items()
+                  if any(bep_test_events.is_cached(event['testResult']) for event in attempts)}
+        executed_passes = {label for (label, config), summary in events.summaries.items()
+                           if summary.get('overallStatus') == 'PASSED' and label not in cached
+                           and events.results.get((label, config))}
+        if cached or executed_passes:
+            base, _ = current_changes()
+            ancestors = [ancestor for ancestor in
+                         workspace.git('rev-list', '--topo-order', base + '..HEAD').decode().splitlines()
+                         if ancestor != sha]
+            try:
+                with_records = commits_with_flake_records(slug, ancestors, run, sleep)
+            except (CannotDecide, ValueError, KeyError) as error:
+                # Batching is an optimisation. If GraphQL cannot answer, the
+                # per-commit status reads below remain authoritative.
+                log('[flaky-gate] cannot batch ancestor status reads: %s' % error)
+                with_records = set(ancestors)
+            # A record on this commit is newer than any ancestor's, including
+            # an error awaiting classification. Do not replace it with an
+            # older commit's status.
+            decided = set(records)
+            for ancestor in ancestors:
+                if ancestor not in with_records:
+                    continue
+                earlier, _ = read_records(slug, ancestor, run, sleep)
+                for target, status in earlier.items():
+                    state = status['state']
+                    if target in decided or state not in ('failure', 'success', 'error'):
+                        continue
+                    decided.add(target)
+                    if state == 'success':
+                        continue
+                    if target in cached:
+                        # `error` is an unclassified first-push flake. Carry
+                        # it into the pending set so the real pull request
+                        # base can decide whether this target belongs here.
+                        records[target] = status
+                    elif target in executed_passes:
+                        write_status(slug, sha, CONTEXT_PREFIX + target, 'success',
+                                     'Passed after executing again', job_url, run, sleep)
+    except (CannotDecide, OSError, ValueError, KeyError) as error:
+        problems.append('cannot check cached test history: %s' % error)
+
+    for other in unresolved:
+        if other == job_url:
+            continue
+        try:
+            interrupted_result = interrupted_job(other, job_url, run)
+            if interrupted_result is None:
+                if cached and not cached_changes_checked:
+                    cached_changes_checked = True
+                    try:
+                        cached_changes = changed_targets(
+                            workspace, base_branch, sorted(cached),
+                            ['bazel'] + base_startup_flags(startup, root),
+                            base_changes=current_changes(), first_only=True)
+                    except (CannotDecide, OSError, ValueError, KeyError) as error:
+                        problems.append('cannot check cached test history: %s' % error)
+                if not cached_changes:
+                    log('[flaky-gate] warning: another job is still running: ' + other)
+                    continue
+            elif interrupted_result:
+                warn_interrupted(other, env, run, log)
+                write_status(slug, sha, MARKER_CONTEXT, 'success',
+                             'Infrastructure interruption; warning reported', other, run, sleep)
+                continue
+        except CannotDecide as error:
+            problems.append(str(error))
+        problems.append('another job ran tests on this commit and has not recorded its result: %s. '
+                        'If it is still running, rebuild once it finishes. An ordinary failed '
+                        'record write requires a new commit.' % other)
 
     failures = [{'target': target, 'why': record.get('description', ''), 'cases': [], 'logs': [],
                  'url': record.get('target_url', '')}
@@ -504,10 +638,9 @@ def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
     reasons, undetermined = {}, None
     if pending:
         try:
-            base_branch = (env.get('BUILDKITE_PULL_REQUEST_BASE_BRANCH')
-                           or env.get('BUILDKITE_PIPELINE_DEFAULT_BRANCH') or 'main')
             reasons = changed_targets(workspace, base_branch, pending,
-                                      ['bazel'] + base_startup_flags(startup, root))
+                                      ['bazel'] + base_startup_flags(startup, root),
+                                      base_changes=current_changes())
         except (CannotDecide, OSError, ValueError, KeyError) as error:
             undetermined = str(error)
             problems.append('cannot tell whether this pull request adds or changes %s, which '
@@ -518,9 +651,11 @@ def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
         try:
             write_status(slug, sha, CONTEXT_PREFIX + target, state, description, url, run, sleep)
         except CannotDecide as error:
-            lost = True
-            problems.append('could not record %s on the commit; later builds of it will fail: %s'
-                            % (target, error))
+            lost |= state != 'success'
+            consequence = ('classification will be retried' if state == 'success'
+                           else 'later builds of it will fail')
+            problems.append('could not record %s on the commit; %s: %s'
+                            % (target, consequence, error))
 
     for target in pending:
         cases, logs = flaky_details(report_dir, target)
@@ -534,7 +669,8 @@ def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
             record(target, 'error',
                    summary[:DESCRIPTION_LIMIT - len(UNCHECKED_SUFFIX)] + UNCHECKED_SUFFIX, url)
         elif target in reasons:
-            record(target, 'failure', summary, url)
+            record(target, 'failure' if env.get('BUILDKITE_PULL_REQUEST', '').isdigit() else 'error',
+                   summary, url)
             failures.append({'target': target, 'why': reasons[target], 'cases': cases,
                              'logs': logs, 'url': earlier_url})
         else:

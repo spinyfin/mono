@@ -21,6 +21,8 @@ sh_test(
     srcs = ["nativelink_grafana_publish_test.sh"],
     data = [
         "nativelink_grafana_publish_test.py",
+        "//.buildkite/steps:github_commit_status.py",
+        "//.buildkite/steps:mac_app_build_decision.py",
         "//.buildkite/steps:nativelink_grafana_publish.py",
     ],
 )
@@ -81,6 +83,7 @@ sh_test(
         "//.buildkite/steps:clippy-manual-targets.sh",
         "//.buildkite/steps:flaky_gate_interruptions.py",
         "//.buildkite/steps:flaky_test_gate.py",
+        "//.buildkite/steps:github_commit_status.py",
         "//.buildkite/steps:mac_app_build_decision.py",
         "//.buildkite/steps:nativelink_grafana_publish.py",
         "//.buildkite/steps:report-flaky-tests.py",

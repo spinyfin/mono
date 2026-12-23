@@ -27,6 +27,8 @@ def interrupted_job(url, current_url, run):
             raise CannotDecide('Buildkite job lookup failed with exit status %s' % result.returncode)
         jobs = json.loads(result.stdout)['records']
         job = next(job for job in jobs if job['id'] == parsed.fragment)
+        if job['state'] == 'running':
+            return None  # The caller checks whether cached results could depend on it.
         # Never exempt an ordinary gate failure, including a manual retry of it.
         # agent_stop can carry a different exit status; only the automatic retry
         # of that exact job is evidence that the infrastructure retry rule fired.
