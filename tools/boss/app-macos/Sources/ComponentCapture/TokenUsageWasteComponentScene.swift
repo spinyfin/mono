@@ -10,16 +10,21 @@ enum TokenUsageWasteComponentScene {
         name: "token-usage-waste",
         summary: "Token Usage window, Waste tab",
         defaultSize: defaultSize,
-        states: ["populated", "empty", "expanded"],
+        states: ["populated", "unpriced", "empty", "expanded"],
         makeView: { context in
             let model = ComponentCaptureContext.makeDisconnectedModel()
             let captureScene: TokenUsageCaptureScene
+            let unpriced = context.state == "unpriced"
             switch context.state {
             case "empty": captureScene = .wasteEmpty
             case "expanded": captureScene = .wasteExpanded
             default: captureScene = .waste
             }
-            model.tokenUsageStageBreakdown.report = TokenUsageWasteFixtures.report(empty: captureScene == .wasteEmpty)
+            BossDefaults.store.set(true, forKey: TokenUsageEstimatePreference.key)
+            model.tokenUsageStageBreakdown.report = TokenUsageWasteFixtures.report(
+                empty: captureScene == .wasteEmpty,
+                unpriced: unpriced
+            )
             model.tokenUsageStageBreakdown.receivedAt = Date()
             return AnyView(
                 TokenUsageWindow(chatModel: model, captureScene: captureScene)
@@ -34,8 +39,11 @@ enum TokenUsageWasteComponentScene {
 /// seven-day audit of real usage; the cards are invented.
 @MainActor
 enum TokenUsageWasteFixtures {
-    static func report(empty: Bool) -> TokenUsageStageBreakdownReport {
+    static func report(empty: Bool, unpriced: Bool = false) -> TokenUsageStageBreakdownReport {
         var report = TokenUsageByStageFixtures.report(empty ? .empty : .partial)
+        if unpriced {
+            report = TokenUsageUnpricedFixtures.apply(to: report)
+        }
         let windowTokens = report.overall.totalTokens
 
         func measurement(permille: Int64, runs: UInt32) -> CostMeasurement {

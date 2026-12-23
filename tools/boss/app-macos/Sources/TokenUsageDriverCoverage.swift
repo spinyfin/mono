@@ -152,7 +152,7 @@ struct TokenUsageDriverCoverageView: View {
 struct TokenUsageUnpricedNotice: View {
     let drivers: [DriverUsageCoverage]
 
-    static func lines(_ drivers: [DriverUsageCoverage]) -> [String] {
+    nonisolated static func lines(_ drivers: [DriverUsageCoverage]) -> [String] {
         drivers.flatMap { driver in
             (driver.unpricedModels ?? []).map { $0.line(driver: driver.driver) }
         }

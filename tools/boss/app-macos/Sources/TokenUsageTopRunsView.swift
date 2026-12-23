@@ -370,6 +370,9 @@ struct TokenUsageTopRunsView: View {
             Text(TokenUsageFormatter.topRunsHeadline(report))
                 .font(.callout.monospacedDigit())
                 .help("\(FriendlyDate.absolute(Date(timeIntervalSince1970: TimeInterval(report.sinceEpochS)))) to \(FriendlyDate.absolute(Date(timeIntervalSince1970: TimeInterval(report.untilEpochS))))")
+            if estimateUsd {
+                TokenUsageUnpricedNotice(drivers: report.driverCoverage)
+            }
             ForEach(TokenUsageFormatter.topRunsNotes(report, estimateRequested: estimateUsd), id: \.self) { note in
                 Text(note)
                     .font(.caption)

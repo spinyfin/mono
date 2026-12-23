@@ -832,6 +832,7 @@ pub fn build_top_cost_report(
     generated_at_epoch_s: i64,
 ) -> TopCostReport {
     let mut gaps: BTreeSet<String> = BTreeSet::new();
+    let mut driver_coverage = DriverCoverageFold::default();
     let mut excluded_unmeasured_count = 0u32;
     let mut excluded_credit_billed_count = 0u32;
     let mut credit_fold = CreditFold::default();
@@ -848,6 +849,16 @@ pub fn build_top_cost_report(
         if is_event_only_coordinator_record(record) {
             continue;
         }
+        driver_coverage.add(
+            &DriverRun::builder()
+                .maybe_driver(record_driver_slug(record))
+                .maybe_model(record_model(record))
+                .tokens(run_tokens(record))
+                .credit_billed(is_credit_billed(record))
+                .never_launched(is_never_launched(record))
+                .usd(price_cost_run(record))
+                .build(),
+        );
         if is_credit_billed(record) {
             excluded_credit_billed_count += 1;
             if let Some(credits) = wire_credits(record) {
@@ -985,6 +996,7 @@ pub fn build_top_cost_report(
         .generated_at_epoch_s(generated_at_epoch_s)
         .limit(limit)
         .pricing_gaps(gaps.into_iter().collect())
+        .driver_coverage(driver_coverage.finish())
         .since_epoch_s(since_epoch_s)
         .truncated(truncated)
         .until_epoch_s(until_epoch_s)
@@ -2043,6 +2055,30 @@ mod tests {
         assert_eq!(report.rows.len(), 1);
         assert_eq!(report.rows[0].driver.as_deref(), Some("agy"));
         assert_eq!(report.rows[0].model.as_deref(), Some("<synthetic>"));
+    }
+
+    #[test]
+    fn top_report_populates_driver_coverage_with_unpriced_models() {
+        let mut priced = measured(record("run_priced", "exec_1"), 300, 0, 0, 0);
+        priced.driver = Some("claude".to_owned());
+        priced.model = Some("claude-sonnet-4-6".to_owned());
+        let mut unpriced = measured(record("run_unpriced", "exec_2"), 100, 0, 0, 0);
+        unpriced.driver = Some("claude".to_owned());
+        unpriced.model = Some("claude-unknown-9".to_owned());
+
+        let report = build_top_cost_report(0, i64::MAX, 10, &[priced, unpriced], true, 0);
+        let claude = report
+            .driver_coverage
+            .iter()
+            .find(|c| c.driver == "claude")
+            .expect("claude driver coverage");
+        assert_eq!(claude.runs_measured, 2);
+        assert_eq!(claude.runs_priced, 1);
+        assert_eq!(claude.runs_unpriced, 1);
+        assert_eq!(claude.unpriced_models.len(), 1);
+        assert_eq!(claude.unpriced_models[0].model.as_deref(), Some("claude-unknown-9"));
+        assert_eq!(claude.unpriced_models[0].tokens, 100);
+        assert!((claude.unpriced_models[0].token_share.unwrap() - 0.25).abs() < 1e-6);
     }
 
     #[test]
