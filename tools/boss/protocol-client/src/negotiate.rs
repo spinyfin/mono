@@ -1,0 +1,44 @@
+//! Additive releases keep epoch 1. Capabilities advertise optional affordances.
+
+use crate::{Validate, ValidationError, v1};
+
+pub const WIRE_EPOCH: u32 = 1;
+pub const WIRE_EPOCH_METADATA: &str = "x-boss-wire-epoch";
+
+/// Negotiate this release's epoch. Capabilities come from the implemented server,
+/// never from a static promise that every schema RPC is already implemented.
+/// An incompatible peer gets a readable rejection before version-specific checks.
+pub fn handshake(
+    request: &v1::HandshakeRequest,
+    engine_version: &str,
+    server_capabilities: &[String],
+) -> Result<v1::HandshakeResponse, ValidationError> {
+    use v1::handshake_response::Outcome;
+    validate_range(request)?;
+    let outcome = if request.min_wire_epoch <= WIRE_EPOCH && request.max_wire_epoch >= WIRE_EPOCH {
+        request.validate()?;
+        Outcome::Accepted(v1::HandshakeAccepted {
+            wire_epoch: WIRE_EPOCH,
+            engine_version: engine_version.into(),
+            server_capabilities: server_capabilities.to_vec(),
+        })
+    } else {
+        Outcome::Rejected(v1::HandshakeReject {
+            min_supported_epoch: WIRE_EPOCH,
+            max_supported_epoch: WIRE_EPOCH,
+            engine_version: engine_version.into(),
+            upgrade_message: format!(
+                "Client supports wire epochs {}..={}; engine supports {WIRE_EPOCH}. Update the client or engine to compatible versions.",
+                request.min_wire_epoch, request.max_wire_epoch
+            ),
+        })
+    };
+    Ok(v1::HandshakeResponse { outcome: Some(outcome) })
+}
+
+pub(crate) fn validate_range(request: &v1::HandshakeRequest) -> Result<(), ValidationError> {
+    if request.min_wire_epoch == 0 || request.min_wire_epoch > request.max_wire_epoch {
+        return Err(ValidationError::Invalid("wire epoch range"));
+    }
+    Ok(())
+}

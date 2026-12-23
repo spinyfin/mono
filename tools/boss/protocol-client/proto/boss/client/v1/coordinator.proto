@@ -1,0 +1,231 @@
+syntax = "proto3";
+package boss.client.v1;
+
+import "boss/client/v1/common.proto";
+
+service CoordinatorService {
+  rpc ListInstances(ListInstancesRequest) returns (ListInstancesResponse);
+  rpc EnsureInstance(EnsureInstanceRequest) returns (CoordinatorInstance);
+  rpc WatchConversation(WatchConversationRequest) returns (stream ConversationFrame);
+  rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
+  rpc UploadChatImage(UploadChatImageRequest) returns (ChatImage);
+  rpc GetChatImage(GetChatImageRequest) returns (stream ChatImageChunk);
+  rpc AnswerPermission(AnswerPermissionRequest) returns (Empty);
+  rpc CancelTurn(CancelTurnRequest) returns (Empty);
+  rpc RecreateInstance(RecreateInstanceRequest) returns (CoordinatorInstance);
+  rpc ListHistory(ListHistoryRequest) returns (ListHistoryResponse);
+}
+
+message ListInstancesRequest {}
+message ListInstancesResponse { repeated CoordinatorInstance instances = 1; }
+message CoordinatorInstance {
+  string instance_id = 1; // main or device:<paired-device-id>.
+  string generation_id = 2;
+  string display_name = 3;
+  ConversationState state = 4;
+}
+message EnsureInstanceRequest { string instance_id = 1; }
+
+message WatchConversationRequest {
+  string instance_id = 1;
+  Cursor resume_cursor = 2; // Omit for a cold-start snapshot.
+}
+// Cold start: SNAPSHOT, CAUGHT_UP, live frames. Resume: replay, CAUGHT_UP, live.
+// An unavailable cursor yields an atomic SNAPSHOT reset, never a partial replay.
+// Cursor sequence increases for changes; CAUGHT_UP can repeat the last watermark.
+// Ignore unknown bodies without crashing; unknown ChatItem bodies render fallback rows.
+message ConversationFrame {
+  Cursor cursor = 1;
+  oneof body {
+    ConversationSnapshot snapshot = 2;
+    ChatItem item = 3; // Upsert by id; order by seq.
+    MessageDelta delta = 4;
+    ConversationState state = 5;
+    CaughtUp caught_up = 6;
+  }
+}
+message ConversationSnapshot {
+  repeated ChatItem items = 1;
+  ConversationState state = 2;
+  InProgressMessage in_progress = 3;
+  ResetReason reset_reason = 4;
+}
+enum ConversationPhase {
+  CONVERSATION_PHASE_UNSPECIFIED = 0;
+  CONVERSATION_PHASE_STARTING = 1;
+  CONVERSATION_PHASE_INITIALIZING = 2;
+  CONVERSATION_PHASE_IDLE = 3;
+  CONVERSATION_PHASE_WORKING = 4;
+  CONVERSATION_PHASE_WAITING_FOR_PERMISSION = 5;
+  CONVERSATION_PHASE_FAILED = 6;
+}
+message ConversationState {
+  ConversationPhase phase = 1;
+  string failure_message = 2;
+  bool cancel_requested = 3;
+  string model = 4;
+  string agent_name = 5;
+}
+enum MessageRole {
+  MESSAGE_ROLE_UNSPECIFIED = 0;
+  MESSAGE_ROLE_USER = 1;
+  MESSAGE_ROLE_COORDINATOR = 2;
+}
+message InProgressMessage {
+  string item_id = 1;
+  uint64 started_seq = 2;
+  uint64 updated_seq = 3; // Last durable item cursor for healing.
+  MessageRole role = 4;
+  string text = 5; // Redacted accumulated prefix.
+}
+message MessageDelta {
+  string item_id = 1;
+  uint64 offset = 2; // UTF-8 byte offset, not characters.
+  string text = 3; // Redacted append; seq is in the frame cursor.
+  // Offset mismatch: reopen from the last durable item cursor to heal.
+}
+message ChatItem {
+  string id = 1;
+  uint64 seq = 2;
+  uint64 updated_seq = 3;
+  uint64 timestamp_ms = 4;
+  oneof body {
+    ChatMessage message = 5;
+    ChatActivity activity = 6;
+    PermissionRequest permission = 7;
+    TurnBoundary turn_boundary = 8;
+  }
+}
+message ChatMessage {
+  MessageRole role = 1;
+  string text = 2;
+  optional string client_message_id = 3;
+  repeated ChatImage images = 4;
+}
+enum ActivityKind {
+  ACTIVITY_KIND_UNSPECIFIED = 0;
+  ACTIVITY_KIND_THOUGHT = 1;
+  ACTIVITY_KIND_TOOL_CALL = 2;
+  ACTIVITY_KIND_AGENT = 3;
+  ACTIVITY_KIND_NOTICE = 4;
+  ACTIVITY_KIND_USAGE = 5;
+}
+// Display projection for non-message activity; text is redacted by the engine.
+message ChatActivity {
+  ActivityKind kind = 1;
+  string title = 2;
+  string text = 3;
+  string status = 4;
+  optional string parent_item_id = 5;
+}
+message TurnBoundary {
+  string turn_id = 1;
+  optional string error = 2;
+  optional string stop_reason = 3;
+}
+enum PermissionOptionKind {
+  PERMISSION_OPTION_KIND_UNSPECIFIED = 0;
+  PERMISSION_OPTION_KIND_ALLOW_ONCE = 1;
+  PERMISSION_OPTION_KIND_ALLOW_ALWAYS = 2;
+  PERMISSION_OPTION_KIND_REJECT_ONCE = 3;
+  PERMISSION_OPTION_KIND_REJECT_ALWAYS = 4;
+}
+message PermissionOption {
+  string option_id = 1;
+  string name = 2;
+  PermissionOptionKind kind = 3;
+}
+enum PermissionResolution {
+  PERMISSION_RESOLUTION_UNSPECIFIED = 0;
+  PERMISSION_RESOLUTION_PENDING = 1;
+  PERMISSION_RESOLUTION_SELECTED = 2;
+  PERMISSION_RESOLUTION_CANCELLED = 3;
+}
+message PermissionRequest {
+  string request_id = 1;
+  string title = 2;
+  repeated PermissionOption options = 3;
+  PermissionResolution resolution = 4;
+  optional string selected_option_id = 5;
+  optional string input = 6;
+  optional string tool_call_id = 7;
+}
+
+message InlineChatImage {
+  bytes data = 1; // Actual image bytes, never a local path or URL.
+  string mime_type = 2;
+  optional string filename = 3; // Display only; never used as a path.
+}
+message ChatImageInput {
+  oneof source {
+    InlineChatImage inline_image = 1;
+    string uploaded_image_id = 2; // Scoped to the authenticated device/instance.
+  }
+}
+message ChatImage {
+  string image_id = 1; // Opaque server id, never a filesystem path.
+  string mime_type = 2;
+  optional string filename = 3;
+  uint64 byte_len = 4;
+  uint32 pixel_width = 5;
+  uint32 pixel_height = 6;
+}
+message SendMessageRequest {
+  string instance_id = 1;
+  // Persist before acknowledging. Retries with identical content return the same
+  // result; reuse with different content fails ALREADY_EXISTS. Scope: device/instance.
+  string client_message_id = 2;
+  string text = 3;
+  repeated ChatImageInput images = 4;
+}
+message SendMessageResponse {
+  string client_message_id = 1;
+  string message_id = 2;
+  string generation_id = 3;
+}
+message UploadChatImageRequest {
+  string instance_id = 1;
+  string client_upload_id = 2; // Idempotency key, same retry rules as SendMessage.
+  InlineChatImage image = 3;
+}
+message GetChatImageRequest {
+  string instance_id = 1;
+  string generation_id = 2;
+  string image_id = 3;
+}
+message ChatImageChunk {
+  ChatImage image = 1; // Metadata on the first chunk.
+  uint64 offset = 2; // Contiguous byte offset, starting at zero.
+  bytes data = 3;
+  bool eof = 4; // Final chunk; total must equal image.byte_len.
+}
+message AnswerPermissionRequest {
+  string instance_id = 1;
+  string generation_id = 2; // Prevent answering a reused id after recreation.
+  string request_id = 3;
+  string option_id = 4;
+  // Server applies first responder atomically; later answers fail FAILED_PRECONDITION.
+}
+message CancelTurnRequest {
+  string instance_id = 1;
+  string generation_id = 2;
+}
+message RecreateInstanceRequest {
+  string instance_id = 1;
+  string expected_generation_id = 2; // Compare-and-swap; stale calls cannot reset a new turn.
+}
+message ListHistoryRequest {
+  string instance_id = 1;
+  uint32 page_size = 2; // Zero selects the server default.
+  string page_token = 3; // Opaque, bound to instance and authenticated device.
+}
+message HistoryEntry {
+  string generation_id = 1;
+  uint64 started_at_ms = 2;
+  optional uint64 ended_at_ms = 3;
+  repeated ChatItem items = 4; // Page may contain part of a generation.
+}
+message ListHistoryResponse {
+  repeated HistoryEntry entries = 1; // Newest generations first, items in seq order.
+  string next_page_token = 2; // Empty means exhausted.
+}

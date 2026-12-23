@@ -1,0 +1,79 @@
+# Boss client protocol
+
+This crate owns the `boss.client.v1` protobuf contract for network clients.
+It depends on neither the engine nor the hub/spoke protocol. The schemas define
+three focused services: session/pairing, coordinator chat, and read-only board
+projections for Ready and Working. Every RPC is unary or server-streaming so
+future gRPC-Web clients can use the same contract.
+
+Bazel's `proto_library` and `rust_prost_library` generate messages and tonic
+client/server stubs using the registered
+`//third_party/prost:prost_toolchain`. The library re-exports them under `v1`.
+Cargo records dependencies only; there is no Cargo build script. Target
+visibility stays private until a concrete consumer is added.
+
+## Connection and request contract
+
+After pinned TLS pairing, authenticate with the paired-device bearer token.
+Call `SessionService.Handshake` and send the selected epoch in
+`x-boss-wire-epoch` metadata on subsequent calls. Epoch 1 survives all additive
+releases. The handshake returns actual server capabilities, allowing clients to
+hide optional affordances unavailable on an older server. No common epoch yields
+a typed rejection with an upgrade message. Bootstrap field tags 1–15, including
+reserved gaps, are frozen permanently across epochs.
+
+Call `Validate::validate` before using decoded requests. Validation checks
+required identities, epoch ranges, cursors, supported board filters, retry keys
+and image source structure. It deliberately does not authenticate, authorize,
+decode images, impose unmeasured quotas, or enforce storage transactions.
+The server must perform those checks, bind uploaded image ids to the caller and
+instance, sniff image contents, and never interpret display filenames as paths.
+
+Persist `SendMessage.client_message_id` before acknowledging a send. Identical
+retries within the device/instance scope return the original result, including
+across a generation change; reusing the key with different content returns
+`ALREADY_EXISTS`. Image uploads use the same rule with `client_upload_id`.
+Permission answers are first-responder-wins within a generation; stale or already
+answered requests return `FAILED_PRECONDITION`. Recreation compares the expected
+generation before replacing the instance.
+
+## Stream recovery
+
+A cursor consists of an opaque epoch id and a sequence. Chat uses generation id
+and journal sequence; board uses process projection epoch and product revision.
+A cold start emits an atomic snapshot, then a caught-up watermark, then live
+changes. A valid resume replays missing changes before caught-up. An expired
+cursor or changed epoch emits an authoritative replacement snapshot with a reset
+reason. Board cursors are bound to the exact product/section filter; changing
+the filter requires a cold start.
+
+Chat snapshots contain items, connection state and the redacted in-progress
+message. Catch-up must also supply current state and in-progress text (a snapshot
+is always a valid fallback). Items upsert by id and sort by creation sequence.
+Text deltas carry UTF-8 byte offsets; an offset mismatch reopens the stream from
+the last durable item cursor. Board deltas apply atomically only when
+`base_seq` matches the local revision. Removals include cards leaving the filter.
+Engine-status frames each replace the entire previous status.
+
+Unknown response enum numbers and oneof payloads are nonfatal. Render unknown
+chat items as unsupported activity rows; never interpret an absent handshake
+outcome as success. Prost skips unknown fields and does not preserve them through
+re-encoding; retain original bytes when a later reader needs them.
+
+## Evolution and verification
+
+Root `CHECKS.yaml` gates these schemas with `proto/breaking`. Never reuse tags,
+change existing field types/cardinality, or rename/remove messages or RPCs.
+Removed fields and enum values must reserve both their number and name.
+Enums start with an unspecified zero. Add optional fields and capability-gated
+operations without increasing the epoch.
+
+Run `bazel test //tools/boss/protocol-client/...`. Descriptor tests check proto3,
+versioned packages, enum defaults, bootstrap reservations and gRPC-Web-compatible
+RPC shapes. Wire tests exercise additive fields in both directions, unknown
+enum/oneof values, timestamp presence and epoch skew. Request tests cover
+malformed sends, image uploads, cursor recovery inputs and generation guards.
+
+This is a contract library and opens no network listener or background activity.
+Runtime services and authorization must be implemented by consumers before the
+contracts can serve client traffic.
