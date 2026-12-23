@@ -1,0 +1,85 @@
+load("@build_bazel_rules_apple//apple:ios.bzl", "ios_application")
+load("@build_bazel_rules_apple//apple:macos.bzl", "macos_unit_test")
+load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
+load("//tools/boss/installer:pkg.bzl", "boss_short_version_plist")
+load("//tools/test-sandbox:defs.bzl", "XCODE_TEST_ENV")
+
+package(
+    default_visibility = ["//visibility:private"],
+    features = ["swift.treat_warnings_as_errors"],
+)
+
+_SWIFT_6 = [
+    "-swift-version",
+    "6",
+    "-strict-concurrency=complete",
+]
+
+# Version keys for Info.plist. Unstamped developer and CI builds write 0.0.0 /
+# 0.0.0-dev-unstamped and do not read stable-status.txt, so a new boss-v* tag
+# does not rebuild the app. `--config=release` (`--stamp`) embeds
+# STABLE_BOSS_BASE_VERSION / STABLE_BOSS_VERSION.
+boss_short_version_plist(
+    name = "boss_version_plist",
+    out = "BossIOSVersion.plist",
+)
+
+# `@main` is compiled only on iOS (`#if os(iOS)` in BossIOSApp.swift) so the
+# same module links into macos_unit_test. The camera scanner is also iOS-only.
+swift_library(
+    name = "boss_ios_lib",
+    srcs = glob(["Sources/**/*.swift"]),
+    copts = _SWIFT_6,
+    module_name = "BossIOS",
+    target_compatible_with = select({
+        "@platforms//os:ios": [],
+        "@platforms//os:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        "//tools/boss/app-ios/ClientKit:boss_client_kit",
+        "//tools/boss/protocol-client:client_v1_swift_proto",
+        "@swiftpkg_grpc_swift_2//:GRPCCore",
+    ],
+)
+
+# CI builds this unsigned / ad-hoc with zero secrets. Physical-device signing
+# is `scripts/install-on-iphone.sh`, which re-signs the arm64 slice locally.
+ios_application(
+    name = "BossIOS",
+    bundle_id = "dev.spinyfin.bossios",
+    bundle_name = "Boss",
+    entitlements = "entitlements/BossIOS.entitlements",
+    families = ["iphone"],
+    infoplists = [
+        "Info.plist",
+        ":boss_version_plist",
+    ],
+    minimum_os_version = "18.0",
+    deps = [":boss_ios_lib"],
+)
+
+swift_library(
+    name = "boss_ios_app_tests_lib",
+    testonly = True,
+    srcs = glob(["Tests/**/*.swift"]),
+    copts = _SWIFT_6,
+    module_name = "BossIOSAppTests",
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":boss_ios_lib",
+        "//tools/boss/app-ios/ClientKit:boss_client_kit",
+        "//tools/boss/protocol-client:client_v1_swift_proto",
+        "@swiftpkg_grpc_swift_2//:GRPCCore",
+    ],
+)
+
+macos_unit_test(
+    name = "app_pairing_model_tests",
+    size = "small",
+    env = XCODE_TEST_ENV,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [":boss_ios_app_tests_lib"],
+)
