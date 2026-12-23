@@ -94,6 +94,10 @@ pub struct ServiceTuning {
     /// Whether queued thread filters are shown to the agent at dispatch.
     #[builder(default)]
     pub thread_filter_gate: ThreadFilterGate,
+    /// Refuse a reused `client_message_id` when the retry payload differs.
+    /// Default on; disable to restore accept-duplicate behaviour.
+    #[builder(default)]
+    pub strict_send_idempotency: crate::turns::RuntimeGate,
     /// Unattended sessions cannot wait for or accept human permission grants.
     #[builder(default)]
     pub deny_permissions: bool,
@@ -481,6 +485,7 @@ impl ChatService {
             intent,
             client_message_ids,
             cancelled_client_message_ids,
+            accepted_sends,
         } = load.await.map_err(io::Error::other)??;
 
         let (commands_tx, commands_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
@@ -498,6 +503,7 @@ impl ChatService {
                 .intent(intent)
                 .client_message_ids(client_message_ids)
                 .cancelled_client_message_ids(cancelled_client_message_ids)
+                .accepted_sends(accepted_sends)
                 .commands(commands_rx)
                 .pushes(pushes.clone())
                 .status(status_tx)
@@ -566,8 +572,29 @@ impl ChatService {
         client_message_id: String,
         sources: Vec<crate::ImageSource>,
     ) -> Result<(), ChatError> {
-        self.send_with_acceptance(text, client_message_id, sources, None, false, Box::new(|| {}))
+        self.send_operator_accepted(text, client_message_id, sources, String::new())
             .await
+            .map(|_| ())
+    }
+
+    /// Accepts a send scoped to `device_id` and returns the stable message id.
+    pub async fn send_operator_accepted(
+        &self,
+        text: String,
+        client_message_id: String,
+        sources: Vec<crate::ImageSource>,
+        device_id: String,
+    ) -> Result<String, ChatError> {
+        self.send_with_acceptance(
+            text,
+            client_message_id,
+            sources,
+            None,
+            false,
+            Box::new(|| {}),
+            device_id,
+        )
+        .await
     }
 
     /// Store one image under `client_upload_id` for a later send that names it.
@@ -577,21 +604,35 @@ impl ChatService {
         data: Vec<u8>,
         filename: Option<String>,
     ) -> Result<crate::PromptImageRef, ChatError> {
-        let generation = self.generation.clone();
-        tokio::task::spawn_blocking(move || crate::images::store_upload(&generation, &client_upload_id, data, filename))
+        self.upload_chat_image_for_device(String::new(), client_upload_id, data, filename)
             .await
-            .map_err(|error| ChatError::Storage(error.to_string()))?
-            .map_err(|error| match error {
-                crate::StoreUploadError::ContentConflict => {
-                    ChatError::AlreadyExists("uploaded image id already used with different content".to_owned())
-                }
-                crate::StoreUploadError::Rejected(reason) => {
-                    ChatError::AttachmentsRejected(vec![boss_protocol::CoordinatorChatAttachmentRejection {
-                        attachment_index: 0,
-                        reason,
-                    }])
-                }
-            })
+    }
+
+    /// Store one image scoped to the authenticated device.
+    pub async fn upload_chat_image_for_device(
+        &self,
+        device_id: String,
+        client_upload_id: String,
+        data: Vec<u8>,
+        filename: Option<String>,
+    ) -> Result<crate::PromptImageRef, ChatError> {
+        let generation = self.generation.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::images::store_upload_for_device(&generation, &device_id, &client_upload_id, data, filename)
+        })
+        .await
+        .map_err(|error| ChatError::Storage(error.to_string()))?
+        .map_err(|error| match error {
+            crate::StoreUploadError::ContentConflict => {
+                ChatError::AlreadyExists("uploaded image id already used with different content".to_owned())
+            }
+            crate::StoreUploadError::Rejected(reason) => {
+                ChatError::AttachmentsRejected(vec![boss_protocol::CoordinatorChatAttachmentRejection {
+                    attachment_index: 0,
+                    reason,
+                }])
+            }
+        })
     }
 
     /// Read a stored generation image by opaque id (never a filesystem path).
@@ -611,7 +652,8 @@ impl ChatService {
         thread_filter: Option<ActiveThreadFilter>,
         queue_only: bool,
         on_accept: Box<dyn FnOnce() + Send>,
-    ) -> Result<(), ChatError> {
+        device_id: String,
+    ) -> Result<String, ChatError> {
         self.ask(|reply| Command::SendOperator {
             queue_only,
             thread_filter,
@@ -619,6 +661,7 @@ impl ChatService {
             attachments,
             text,
             client_message_id,
+            device_id,
             reply,
         })
         .await?
@@ -871,10 +914,11 @@ impl ChatBackend for ChatService {
                 thread_filter,
                 queue_only,
                 on_accept,
+                String::new(),
             )
             .await
         {
-            Ok(()) => Ok(CoordinatorChatOutcome::Sent { client_message_id }),
+            Ok(_) => Ok(CoordinatorChatOutcome::Sent { client_message_id }),
             Err(ChatError::AttachmentsRejected(rejections)) => Ok(CoordinatorChatOutcome::AttachmentsRejected {
                 client_message_id,
                 rejections,
@@ -939,6 +983,7 @@ struct Loaded {
     intent: crate::intent::IntentLog,
     client_message_ids: HashSet<String>,
     cancelled_client_message_ids: HashSet<String>,
+    accepted_sends: HashMap<(String, String), crate::accepted_sends::AcceptedSend>,
 }
 
 fn load_generation(generation: &Generation, redactor: CredentialRedactor) -> io::Result<Loaded> {
@@ -976,11 +1021,26 @@ fn load_generation(generation: &Generation, redactor: CredentialRedactor) -> io:
         boss_protocol::CoordinatorChatItemKind::Message(message) => message.client_message_id.clone(),
         _ => None,
     }));
+    let mut accepted_sends = crate::accepted_sends::store_path(generation)
+        .map(|path| crate::accepted_sends::load(&path))
+        .transpose()?
+        .unwrap_or_default();
+    for client_message_id in &client_message_ids {
+        accepted_sends
+            .entry((String::new(), client_message_id.clone()))
+            .or_insert_with(|| crate::accepted_sends::AcceptedSend {
+                device_id: String::new(),
+                client_message_id: client_message_id.clone(),
+                digest: String::new(),
+                message_id: format!("queued:{client_message_id}"),
+            });
+    }
     Ok(Loaded {
         reducer: recovery.reducer,
         intent,
         client_message_ids,
         cancelled_client_message_ids,
+        accepted_sends,
     })
 }
 

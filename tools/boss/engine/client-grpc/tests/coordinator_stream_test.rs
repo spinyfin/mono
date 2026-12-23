@@ -4,7 +4,7 @@ use boss_client_grpc::coordinator_service::InstanceSnapshot;
 use boss_client_grpc::session_service::now_epoch_s;
 use boss_client_grpc::{ClientServer, CoordinatorRuntime, EngineHealth, EngineStatus, RunningServer};
 use boss_engine_coordinator_chat::{
-    ChatService, CredentialRedactor, GenerationStore, HostEndpoint, ServiceConfig, ServiceTuning,
+    ChatService, CredentialRedactor, GenerationStore, HostEndpoint, ServiceConfig, ServiceTuning, read_stored,
 };
 use boss_engine_coordinator_chat_mock_host::{MockHost, session_established_records};
 use boss_feature_flags::FeatureFlagsStore;
@@ -24,7 +24,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::json;
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, watch};
 use tonic::{
@@ -35,13 +37,18 @@ use tonic::{
 struct LiveChat {
     service: ChatService,
     _host: Arc<MockHost>,
-    _dir: tempfile::TempDir,
+}
+
+struct InstanceHome {
+    dir: tempfile::TempDir,
+    live: Option<LiveChat>,
 }
 
 struct TestRuntime {
-    instances: Mutex<HashMap<String, LiveChat>>,
+    instances: Mutex<HashMap<String, InstanceHome>>,
     stopped: Mutex<Vec<String>>,
     work_db: WorkDb,
+    remote_instances: AtomicBool,
 }
 
 impl TestRuntime {
@@ -50,7 +57,18 @@ impl TestRuntime {
             instances: Mutex::new(HashMap::new()),
             stopped: Mutex::new(Vec::new()),
             work_db,
+            remote_instances: AtomicBool::new(true),
         })
+    }
+
+    async fn host(&self, instance_id: &str) -> Arc<MockHost> {
+        self.instances
+            .lock()
+            .await
+            .get(instance_id)
+            .and_then(|home| home.live.as_ref())
+            .map(|live| live._host.clone())
+            .expect("live host")
     }
 
     async fn snapshot(instance_id: &str, service: &ChatService) -> InstanceSnapshot {
@@ -70,23 +88,68 @@ impl TestRuntime {
 
 #[async_trait::async_trait]
 impl CoordinatorRuntime for TestRuntime {
+    fn remote_instances_enabled(&self) -> bool {
+        self.remote_instances.load(Ordering::SeqCst)
+    }
+
+    fn route_remote_instance(&self, requested: &str) -> String {
+        if self.remote_instances_enabled() || requested == "main" {
+            requested.to_owned()
+        } else {
+            "main".to_owned()
+        }
+    }
+
+    async fn read_generation_image(
+        &self,
+        instance_id: &str,
+        generation_id: &str,
+        image_id: &str,
+    ) -> Result<(Vec<u8>, boss_engine_coordinator_chat::PromptImageRef), Box<Status>> {
+        let root = self
+            .instances
+            .lock()
+            .await
+            .get(instance_id)
+            .map(|home| home.dir.path().join("chat"))
+            .ok_or_else(|| Status::not_found("coordinator instance store is not configured"))?;
+        let generation_id = generation_id.to_owned();
+        let image_id = image_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let store = GenerationStore::new(root);
+            let generation = store
+                .open(&generation_id)
+                .map_err(|_| Status::not_found(format!("generation {generation_id} is not stored")))?;
+            read_stored(&generation, &image_id)
+                .map_err(|_| Status::not_found("chat image is not stored in this generation"))
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map_err(Box::new)
+    }
+
     async fn list_instances(&self) -> Result<Vec<InstanceSnapshot>, Box<Status>> {
         let instances = self.instances.lock().await;
         let mut snapshots = Vec::new();
-        for (id, live) in instances.iter() {
-            snapshots.push(Self::snapshot(id, &live.service).await);
+        for (id, home) in instances.iter() {
+            if let Some(live) = &home.live {
+                snapshots.push(Self::snapshot(id, &live.service).await);
+            }
         }
         Ok(snapshots)
     }
 
     async fn ensure_instance(&self, instance_id: &str) -> Result<InstanceSnapshot, Box<Status>> {
-        if let Some(live) = self.instances.lock().await.get(instance_id) {
-            return Ok(Self::snapshot(instance_id, &live.service).await);
+        let mut instances = self.instances.lock().await;
+        let home = instances.entry(instance_id.to_owned()).or_insert_with(|| InstanceHome {
+            dir: tempfile::tempdir().unwrap(),
+            live: None,
+        });
+        if home.live.is_none() {
+            home.live = Some(spawn_chat_in(home.dir.path()).await);
         }
-        let live = spawn_chat().await;
-        let snapshot = Self::snapshot(instance_id, &live.service).await;
-        self.instances.lock().await.insert(instance_id.to_owned(), live);
-        Ok(snapshot)
+        let live = home.live.as_ref().unwrap();
+        Ok(Self::snapshot(instance_id, &live.service).await)
     }
 
     async fn live_or_ensure(&self, instance_id: &str) -> Result<ChatService, Box<Status>> {
@@ -102,29 +165,34 @@ impl CoordinatorRuntime for TestRuntime {
             .lock()
             .await
             .get(instance_id)
-            .map(|live| live.service.clone()))
+            .and_then(|home| home.live.as_ref().map(|live| live.service.clone())))
     }
 
     async fn recreate(&self, instance_id: &str, expected_generation_id: &str) -> Result<InstanceSnapshot, Box<Status>> {
         let mut instances = self.instances.lock().await;
-        let current = instances
-            .get(instance_id)
+        let home = instances
+            .get_mut(instance_id)
+            .ok_or_else(|| Status::failed_precondition("expected_generation_id does not match the live instance"))?;
+        let current = home
+            .live
+            .as_ref()
             .map(|live| live.service.generation_id().to_owned())
             .unwrap_or_default();
         if current != expected_generation_id {
             return Err(Status::failed_precondition("expected_generation_id does not match the live instance").into());
         }
-        if let Some(live) = instances.remove(instance_id) {
+        if let Some(live) = home.live.take() {
             live.service.shutdown().await;
         }
-        let live = spawn_chat().await;
-        let snapshot = Self::snapshot(instance_id, &live.service).await;
-        instances.insert(instance_id.to_owned(), live);
-        Ok(snapshot)
+        home.live = Some(spawn_chat_in(home.dir.path()).await);
+        let live = home.live.as_ref().unwrap();
+        Ok(Self::snapshot(instance_id, &live.service).await)
     }
 
     async fn stop_instance(&self, instance_id: &str) -> Result<(), Box<Status>> {
-        if let Some(live) = self.instances.lock().await.remove(instance_id) {
+        if let Some(home) = self.instances.lock().await.get_mut(instance_id)
+            && let Some(live) = home.live.take()
+        {
             live.service.shutdown().await;
         }
         self.stopped.lock().await.push(instance_id.to_owned());
@@ -241,12 +309,11 @@ impl Fixture {
     }
 }
 
-async fn spawn_chat() -> LiveChat {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let generation = GenerationStore::new(dir.path().join("chat")).create().unwrap();
+async fn spawn_chat_in(store_root: &Path) -> LiveChat {
+    std::fs::set_permissions(store_root, std::fs::Permissions::from_mode(0o700)).ok();
+    let generation = GenerationStore::new(store_root.join("chat")).create().unwrap();
     let host = Arc::new(MockHost::start(
-        dir.path(),
+        generation.dir(),
         generation.wire_path(),
         session_established_records("sess-1"),
         true,
@@ -263,11 +330,7 @@ async fn spawn_chat() -> LiveChat {
     .await
     .unwrap();
     wait_live(&service).await;
-    LiveChat {
-        service,
-        _host: host,
-        _dir: dir,
-    }
+    LiveChat { service, _host: host }
 }
 
 async fn wait_live(service: &ChatService) {
@@ -311,6 +374,42 @@ async fn next_frame(stream: &mut tonic::Streaming<ConversationFrame>) -> Convers
         .expect("conversation stream stalled")
         .expect("stream closed")
         .expect("stream error")
+}
+
+async fn wait_item(stream: &mut tonic::Streaming<ConversationFrame>) -> ChatItem {
+    loop {
+        match next_frame(stream).await.body {
+            Some(conversation_frame::Body::Item(item)) => return item,
+            Some(
+                conversation_frame::Body::CaughtUp(_)
+                | conversation_frame::Body::Snapshot(_)
+                | conversation_frame::Body::State(_)
+                | conversation_frame::Body::Delta(_)
+                | conversation_frame::Body::InProgress(_),
+            ) => {}
+            None => panic!("empty frame"),
+        }
+    }
+}
+
+async fn wait_permission(stream: &mut tonic::Streaming<ConversationFrame>) -> PermissionRequest {
+    loop {
+        match wait_item(stream).await.body {
+            Some(chat_item::Body::Permission(permission)) => return permission,
+            _ => {}
+        }
+    }
+}
+
+async fn wait_stream_status(stream: &mut tonic::Streaming<ConversationFrame>) -> Status {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
+            Ok(Some(Err(status))) => return status,
+            Ok(Some(Ok(_))) => {}
+            Ok(None) => panic!("stream closed without a status"),
+            Err(_) => panic!("conversation stream stalled waiting for termination"),
+        }
+    }
 }
 
 fn persist_history(db: &WorkDb, instance_id: &str, session_id: &str, ts: i64, text: &str) {
@@ -408,6 +507,7 @@ async fn watch_send_and_concurrent_subscribers() {
         .unwrap()
         .into_inner();
     assert_eq!(sent.client_message_id, "cm-1");
+    assert!(!sent.message_id.is_empty());
     assert!(!sent.generation_id.is_empty());
 
     let again = fixture
@@ -425,6 +525,7 @@ async fn watch_send_and_concurrent_subscribers() {
         .unwrap()
         .into_inner();
     assert_eq!(again.generation_id, sent.generation_id);
+    assert_eq!(again.message_id, sent.message_id);
 
     let conflict = fixture
         .coordinator
@@ -609,15 +710,21 @@ async fn permission_first_responder_cancel_and_stop() {
         .unwrap()
         .into_inner();
     let generation = listed.instances[0].generation_id.clone();
-    let host = fixture
-        .runtime
-        .instances
-        .lock()
+    let mut watch = fixture
+        .coordinator
+        .watch_conversation(request(
+            WatchConversationRequest {
+                instance_id: "main".into(),
+                resume_cursor: None,
+            },
+            None,
+        ))
         .await
-        .get("main")
         .unwrap()
-        ._host
-        .clone();
+        .into_inner();
+    let _ = next_frame(&mut watch).await;
+    let _ = next_frame(&mut watch).await;
+    let host = fixture.runtime.host("main").await;
     host.set_auto_reply(false);
     fixture
         .coordinator
@@ -652,8 +759,36 @@ async fn permission_first_responder_cancel_and_stop() {
             ]
         }
     }));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let permission = wait_permission(&mut watch).await;
+    assert_eq!(permission.request_id, "0");
     fixture
+        .coordinator
+        .answer_permission(request(
+            AnswerPermissionRequest {
+                instance_id: "main".into(),
+                generation_id: generation.clone(),
+                request_id: permission.request_id.clone(),
+                option_id: "allow-once".into(),
+            },
+            None,
+        ))
+        .await
+        .expect("first responder must be accepted");
+    let second = fixture
+        .coordinator
+        .answer_permission(request(
+            AnswerPermissionRequest {
+                instance_id: "main".into(),
+                generation_id: generation.clone(),
+                request_id: permission.request_id,
+                option_id: "reject".into(),
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(second.code(), Code::AlreadyExists);
+    let queued = fixture
         .coordinator
         .send_message(request(
             SendMessageRequest {
@@ -665,7 +800,9 @@ async fn permission_first_responder_cancel_and_stop() {
             None,
         ))
         .await
-        .unwrap();
+        .unwrap()
+        .into_inner();
+    assert!(queued.message_id.starts_with("intent-"));
     let cancel = fixture
         .coordinator
         .cancel_turn(request(
@@ -678,19 +815,6 @@ async fn permission_first_responder_cancel_and_stop() {
         .await
         .unwrap_err();
     assert_eq!(cancel.code(), Code::FailedPrecondition);
-    let first = fixture
-        .coordinator
-        .answer_permission(request(
-            AnswerPermissionRequest {
-                instance_id: "main".into(),
-                generation_id: generation.clone(),
-                request_id: "0".into(),
-                option_id: "allow-once".into(),
-            },
-            None,
-        ))
-        .await;
-    assert!(first.is_ok() || first.as_ref().unwrap_err().code() == Code::FailedPrecondition);
     let stopped = fixture
         .coordinator
         .stop_turn(request(
@@ -703,7 +827,7 @@ async fn permission_first_responder_cancel_and_stop() {
         .await
         .unwrap()
         .into_inner();
-    assert!(!stopped.returned_to_composer.is_empty() || stopped.cancelled_turn || first.is_ok());
+    assert!(!stopped.returned_to_composer.is_empty() || stopped.cancelled_turn);
     fixture.server.shutdown().await;
 }
 
@@ -764,7 +888,6 @@ async fn revoke_paired_device_tears_down_device_instance() {
         ))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let stopped = fixture.runtime.stopped.lock().await.clone();
     assert!(
         stopped.iter().any(|id| id == &device_instance),
@@ -789,5 +912,320 @@ async fn remote_device_cannot_use_another_device_instance() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::PermissionDenied);
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn watch_emits_message_and_tool_call_that_share_a_seq() {
+    let mut fixture = Fixture::start().await;
+    let mut watch = fixture
+        .coordinator
+        .watch_conversation(request(
+            WatchConversationRequest {
+                instance_id: "main".into(),
+                resume_cursor: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let _ = next_frame(&mut watch).await;
+    let _ = next_frame(&mut watch).await;
+    let host = fixture.runtime.host("main").await;
+    host.set_auto_reply(false);
+    fixture
+        .coordinator
+        .send_message(request(
+            SendMessageRequest {
+                instance_id: "main".into(),
+                client_message_id: "cm-tool".into(),
+                text: "run a tool".into(),
+                images: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    host.wait_for_prompt_count(1).await;
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-1",
+                "content": {"type": "text", "text": "Working"}
+            }
+        }
+    }));
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-1",
+                "title": "touch x",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": {"command": "touch x"}
+            }
+        }
+    }));
+    let mut saw_tool = false;
+    let mut saw_message = false;
+    for _ in 0..12 {
+        match next_frame(&mut watch).await.body {
+            Some(conversation_frame::Body::Item(item)) => match item.body {
+                Some(chat_item::Body::Activity(activity)) if activity.kind == ActivityKind::ToolCall as i32 => {
+                    saw_tool = true;
+                }
+                Some(chat_item::Body::Message(_)) => saw_message = true,
+                _ => {}
+            },
+            _ => {}
+        }
+        if saw_tool && saw_message {
+            break;
+        }
+    }
+    assert!(saw_message, "flushed in-progress message must be forwarded");
+    assert!(saw_tool, "tool call that shares the journal seq must be forwarded");
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn watch_ends_unavailable_when_the_instance_is_recreated() {
+    let mut fixture = Fixture::start().await;
+    let listed = fixture
+        .coordinator
+        .list_instances(request(ListInstancesRequest {}, None))
+        .await
+        .unwrap()
+        .into_inner();
+    let generation = listed.instances[0].generation_id.clone();
+    let mut watch = fixture
+        .coordinator
+        .watch_conversation(request(
+            WatchConversationRequest {
+                instance_id: "main".into(),
+                resume_cursor: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let _ = next_frame(&mut watch).await;
+    let _ = next_frame(&mut watch).await;
+    fixture
+        .coordinator
+        .recreate_instance(request(
+            RecreateInstanceRequest {
+                instance_id: "main".into(),
+                expected_generation_id: generation,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let status = wait_stream_status(&mut watch).await;
+    assert_eq!(status.code(), Code::Unavailable);
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn send_retry_after_recreate_returns_the_original_message_id() {
+    let mut fixture = Fixture::start().await;
+    let sent = fixture
+        .coordinator
+        .send_message(request(
+            SendMessageRequest {
+                instance_id: "main".into(),
+                client_message_id: "cm-retry".into(),
+                text: "same payload".into(),
+                images: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!sent.message_id.is_empty());
+    let recreated = fixture
+        .coordinator
+        .recreate_instance(request(
+            RecreateInstanceRequest {
+                instance_id: "main".into(),
+                expected_generation_id: sent.generation_id.clone(),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(recreated.generation_id, sent.generation_id);
+    let retry = fixture
+        .coordinator
+        .send_message(request(
+            SendMessageRequest {
+                instance_id: "main".into(),
+                client_message_id: "cm-retry".into(),
+                text: "same payload".into(),
+                images: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(retry.message_id, sent.message_id);
+    let conflict = fixture
+        .coordinator
+        .send_message(request(
+            SendMessageRequest {
+                instance_id: "main".into(),
+                client_message_id: "cm-retry".into(),
+                text: "different payload".into(),
+                images: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code(), Code::AlreadyExists);
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn get_chat_image_reads_a_previous_generation_after_recreate() {
+    let mut fixture = Fixture::start().await;
+    let png = tiny_png();
+    let uploaded = fixture
+        .coordinator
+        .upload_chat_image(request(
+            UploadChatImageRequest {
+                instance_id: "main".into(),
+                client_upload_id: "chip-old".into(),
+                image: Some(InlineChatImage {
+                    data: png.clone(),
+                    mime_type: "image/png".into(),
+                    filename: Some("shot.png".into()),
+                }),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let sent = fixture
+        .coordinator
+        .send_message(request(
+            SendMessageRequest {
+                instance_id: "main".into(),
+                client_message_id: "cm-old-img".into(),
+                text: String::new(),
+                images: vec![ChatImageInput {
+                    source: Some(chat_image_input::Source::UploadedImageId(uploaded.image_id.clone())),
+                }],
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    fixture
+        .coordinator
+        .recreate_instance(request(
+            RecreateInstanceRequest {
+                instance_id: "main".into(),
+                expected_generation_id: sent.generation_id.clone(),
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let mut stream = fixture
+        .coordinator
+        .get_chat_image(request(
+            GetChatImageRequest {
+                instance_id: "main".into(),
+                generation_id: sent.generation_id,
+                image_id: uploaded.image_id,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.unwrap();
+        bytes.extend_from_slice(&chunk.data);
+        if chunk.eof {
+            break;
+        }
+    }
+    assert_eq!(bytes, png);
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn generation_bound_rpcs_do_not_spawn_a_stopped_session() {
+    let mut fixture = Fixture::start().await;
+    let listed = fixture
+        .coordinator
+        .list_instances(request(ListInstancesRequest {}, None))
+        .await
+        .unwrap()
+        .into_inner();
+    let generation = listed.instances[0].generation_id.clone();
+    fixture.runtime.stop_instance("main").await.unwrap();
+    let error = fixture
+        .coordinator
+        .answer_permission(request(
+            AnswerPermissionRequest {
+                instance_id: "main".into(),
+                generation_id: generation,
+                request_id: "0".into(),
+                option_id: "allow-once".into(),
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(fixture.runtime.live("main").await.unwrap().is_none());
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_instances_flag_off_routes_device_chat_to_main() {
+    let mut fixture = Fixture::start().await;
+    fixture.runtime.remote_instances.store(false, Ordering::SeqCst);
+    let paired = fixture.pair().await;
+    let listed = fixture
+        .remote_coordinator
+        .list_instances(request(ListInstancesRequest {}, Some(&paired.bearer_token)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.instances.len(), 1);
+    assert_eq!(listed.instances[0].instance_id, "main");
+    let ensured = fixture
+        .remote_coordinator
+        .ensure_instance(request(
+            EnsureInstanceRequest {
+                instance_id: format!("device:{}", paired.device_id),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ensured.instance_id, "main");
     fixture.server.shutdown().await;
 }

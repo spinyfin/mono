@@ -177,10 +177,6 @@ impl ServerState {
     /// Resolve the effective instance for a remote client request. When the
     /// default-on `remote_coordinator_instances` kill switch is turned off,
     /// remote requests route to `main` instead of spawning `device:<id>`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by client-grpc CoordinatorService in the next PR")
-    )]
     pub(super) fn resolve_remote_coordinator_instance(
         &self,
         requested: &CoordinatorInstanceId,
@@ -806,6 +802,10 @@ impl ServerState {
         ctx.service_tuning.codex_launch_mode_gate = boss_engine_coordinator_chat::CodexLaunchModeGate::new(move || {
             flags.is_enabled(boss_feature_flags::CODEX_CHILD_LAUNCH_MODE_FLAG)
         });
+        let flags = self.feature_flags.clone();
+        ctx.service_tuning.strict_send_idempotency = boss_engine_coordinator_chat::turns::RuntimeGate::new(move || {
+            flags.is_enabled(boss_feature_flags::COORDINATOR_SEND_IDEMPOTENCY_FLAG)
+        });
         ctx
     }
 
@@ -1393,6 +1393,51 @@ fn grpc_status(error: anyhow::Error) -> Box<boss_client_grpc::Status> {
 
 #[async_trait::async_trait]
 impl boss_client_grpc::CoordinatorRuntime for AppCoordinatorRuntime {
+    fn remote_instances_enabled(&self) -> bool {
+        self.state
+            .feature_flags
+            .is_enabled(boss_feature_flags::REMOTE_COORDINATOR_INSTANCES_FLAG)
+    }
+
+    fn route_remote_instance(&self, requested: &str) -> String {
+        match CoordinatorInstanceId::parse(requested) {
+            Ok(parsed) => self.state.resolve_remote_coordinator_instance(&parsed).as_id_string(),
+            Err(_) => requested.to_owned(),
+        }
+    }
+
+    async fn read_generation_image(
+        &self,
+        instance_id: &str,
+        generation_id: &str,
+        image_id: &str,
+    ) -> Result<(Vec<u8>, boss_engine_coordinator_chat::PromptImageRef), Box<boss_client_grpc::Status>> {
+        let root = self
+            .state
+            .coordinator_chat_store_root_for_instance(instance_id)
+            .ok_or_else(|| {
+                Box::new(boss_client_grpc::Status::failed_precondition(
+                    "coordinator instance store is not configured",
+                ))
+            })?;
+        let generation = instance_id.to_owned();
+        let generation_id = generation_id.to_owned();
+        let image_id = image_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let store = boss_engine_coordinator_chat::GenerationStore::new(root);
+            let generation = store.open(&generation_id).map_err(|_| {
+                boss_client_grpc::Status::not_found(format!(
+                    "generation {generation_id} is not stored for {generation}"
+                ))
+            })?;
+            boss_engine_coordinator_chat::read_stored(&generation, &image_id)
+                .map_err(|_| boss_client_grpc::Status::not_found("chat image is not stored in this generation"))
+        })
+        .await
+        .map_err(|error| boss_client_grpc::Status::internal(error.to_string()))?
+        .map_err(Box::new)
+    }
+
     async fn list_instances(&self) -> Result<Vec<boss_client_grpc::InstanceSnapshot>, Box<boss_client_grpc::Status>> {
         let summaries = self.state.list_coordinator_instances();
         let mut snapshots = Vec::with_capacity(summaries.len());
@@ -2512,6 +2557,63 @@ mod failure_publication_tests {
                 .all(|summary| summary.instance_id != instance_id),
             "successful teardown must tombstone instance metadata"
         );
+    }
+
+    #[tokio::test]
+    async fn app_coordinator_runtime_stop_instance_clears_slot_metadata_and_tmux_session() {
+        let tmux =
+            boss_tmux::Tmux::with_runner_and_socket("/usr/bin/tmux", Arc::new(SilentTmux), boss_tmux::TEST_SOCKET_PATH)
+                .unwrap();
+        let (state, _dir) =
+            test_server_state_with_overrides(ServerStateOverrides::builder().coordinator_tmux(tmux).build());
+        *state.tmux.preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown {
+            program: std::path::PathBuf::from("/usr/bin/tmux"),
+        };
+        let instance_id = "device:iphone-runtime-stop";
+        state
+            .work_db
+            .record_coordinator_tmux_spawn_intent_with_driver_for_instance(
+                instance_id,
+                "boss-coordinator-dev_runtime_stop",
+                "phone-token-runtime-stop",
+                ("opus", None),
+                (boss_work_db::CoordinatorDriver::Claude, None),
+                CoordinatorBackend::Chat,
+                (None, None, Some("first_creation")),
+            )
+            .unwrap();
+        {
+            let mut registry = state.coordinator.chat.lock().expect("coordinator_chat lock");
+            registry.slot_mut(instance_id).pane_pid = Some(4242);
+        }
+        assert!(
+            state
+                .list_coordinator_instances()
+                .iter()
+                .any(|summary| summary.instance_id == instance_id)
+        );
+        let runtime = AppCoordinatorRuntime { state: state.clone() };
+        boss_client_grpc::CoordinatorRuntime::stop_instance(&runtime, instance_id)
+            .await
+            .unwrap();
+        assert!(
+            state
+                .list_coordinator_instances()
+                .iter()
+                .all(|summary| summary.instance_id != instance_id),
+            "AppCoordinatorRuntime teardown must tombstone instance metadata"
+        );
+        assert!(
+            state
+                .coordinator
+                .chat
+                .lock()
+                .expect("coordinator_chat lock")
+                .slot(instance_id)
+                .is_none(),
+            "teardown must drop the registry slot"
+        );
+        assert!(state.live_coordinator_chat_service_for_instance(instance_id).is_none());
     }
 
     #[tokio::test]

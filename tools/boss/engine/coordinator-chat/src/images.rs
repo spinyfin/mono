@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use base64::Engine;
 use boss_acp_client::schema::{ContentBlock, ImageContent};
 use boss_engine_attachments::{HEADER_SCAN_BYTES, sniff};
-use boss_engine_utils::atomic_blob::write_blob_atomic_with_mode;
+use boss_engine_utils::atomic_blob::{write_blob_atomic_no_clobber, write_blob_atomic_with_mode};
 use boss_protocol::{
     CoordinatorChatAttachmentRejection, CoordinatorChatAttachmentRejectionReason as Rejection,
     CoordinatorChatMessageImage, CoordinatorChatSendAttachment,
@@ -168,6 +168,7 @@ pub fn store_sources(
         }]);
     }
     let mut stored = Vec::new();
+    let mut written = Vec::new();
     for (index, (bytes, mut image, already_stored)) in validated.into_iter().enumerate() {
         if already_stored {
             stored.push(image);
@@ -176,12 +177,13 @@ pub fn store_sources(
         let filename = format!("{intent_id}-{index}.image");
         image.path = format!("images/{filename}");
         if write_blob_atomic_with_mode(&generation.images_dir().join(filename), &bytes, 0o600).is_err() {
-            remove(generation, &stored);
+            remove(generation, &written);
             return Err(vec![CoordinatorChatAttachmentRejection {
                 attachment_index: index,
                 reason: Rejection::FileAccess,
             }]);
         }
+        written.push(image.clone());
         stored.push(image);
     }
     Ok(stored)
@@ -202,27 +204,66 @@ pub fn store_upload(
     data: Vec<u8>,
     filename: Option<String>,
 ) -> Result<PromptImageRef, StoreUploadError> {
+    store_upload_for_device(generation, "", client_upload_id, data, filename)
+}
+
+/// Persist an uploaded image scoped to the authenticated device (or local).
+pub fn store_upload_for_device(
+    generation: &Generation,
+    device_id: &str,
+    client_upload_id: &str,
+    data: Vec<u8>,
+    filename: Option<String>,
+) -> Result<PromptImageRef, StoreUploadError> {
     if !is_safe_image_id(client_upload_id) {
         return Err(StoreUploadError::Rejected(Rejection::FileAccess));
     }
-    let image_id = format!("upload-{client_upload_id}.image");
-    if let Ok((existing_bytes, existing)) = read_stored(generation, &image_id) {
-        if existing_bytes == data {
-            return Ok(existing);
-        }
-        return Err(StoreUploadError::ContentConflict);
+    if !device_id.is_empty() && !is_safe_image_id(device_id) {
+        return Err(StoreUploadError::Rejected(Rejection::FileAccess));
     }
+    let image_id = upload_image_id(device_id, client_upload_id);
+    let dest = generation.images_dir().join(&image_id);
     let (bytes, mut image) = validate_bytes(&data, filename.as_deref()).map_err(StoreUploadError::Rejected)?;
     image.path = format!("images/{image_id}");
-    write_blob_atomic_with_mode(&generation.images_dir().join(&image_id), &bytes, 0o600)
-        .map_err(|_| StoreUploadError::Rejected(Rejection::FileAccess))?;
-    Ok(image)
+    match write_blob_atomic_no_clobber(&dest, &bytes, 0o600) {
+        Ok(()) => {
+            write_upload_meta(
+                &generation.images_dir().join(format!("{image_id}.meta")),
+                filename.as_deref(),
+            )
+            .map_err(|_| StoreUploadError::Rejected(Rejection::FileAccess))?;
+            Ok(image)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let (existing_bytes, mut existing) =
+                read_stored(generation, &image_id).map_err(StoreUploadError::Rejected)?;
+            if existing_bytes != data {
+                return Err(StoreUploadError::ContentConflict);
+            }
+            if existing.filename.is_none() {
+                existing.filename = filename;
+            }
+            Ok(existing)
+        }
+        Err(_) => Err(StoreUploadError::Rejected(Rejection::FileAccess)),
+    }
+}
+
+pub fn upload_image_id(device_id: &str, client_upload_id: &str) -> String {
+    if device_id.is_empty() {
+        format!("upload-{client_upload_id}.image")
+    } else {
+        format!("upload-{device_id}-{client_upload_id}.image")
+    }
 }
 
 pub fn read_stored(generation: &Generation, image_id: &str) -> Result<(Vec<u8>, PromptImageRef), Rejection> {
     let rel = stored_relpath(image_id)?;
     let (bytes, mut image) = validate(&generation.dir().join(&rel))?;
     image.path = rel.to_string_lossy().into_owned();
+    if let Some(filename) = read_upload_meta(&generation.images_dir().join(format!("{image_id}.meta"))) {
+        image.filename = Some(filename);
+    }
     Ok((bytes, image))
 }
 
@@ -230,6 +271,39 @@ pub(crate) fn remove(generation: &Generation, images: &[PromptImageRef]) {
     for image in images {
         let _ = std::fs::remove_file(generation.dir().join(&image.path));
     }
+}
+
+/// Remove only files this send wrote (`{intent_id}-*.image`), never reused uploads.
+pub(crate) fn remove_intent_images(generation: &Generation, intent_id: u64) {
+    let prefix = format!("{intent_id}-");
+    let Ok(entries) = std::fs::read_dir(generation.images_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn write_upload_meta(path: &Path, filename: Option<&str>) -> io::Result<()> {
+    let Some(filename) = filename.filter(|name| !name.is_empty()) else {
+        return Ok(());
+    };
+    let payload = serde_json::json!({ "filename": filename });
+    write_blob_atomic_with_mode(path, payload.to_string().as_bytes(), 0o600)
+}
+
+fn read_upload_meta(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value
+        .get("filename")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
 }
 
 fn load_source(generation: &Generation, source: &ImageSource) -> Result<(Vec<u8>, PromptImageRef, bool), Rejection> {

@@ -211,12 +211,10 @@ pub fn returned_draft(draft: ReturnedDraft) -> ProtoDraft {
 }
 
 pub fn history_entries(page: CoordinatorChatHistoryPage) -> (Vec<HistoryEntry>, String) {
-    let mut by_session: Vec<(String, Vec<CoordinatorChatHistoricalItem>)> = Vec::new();
+    let mut by_session: std::collections::HashMap<String, Vec<CoordinatorChatHistoricalItem>> =
+        std::collections::HashMap::new();
     for item in page.items {
-        match by_session.last_mut() {
-            Some((session_id, items)) if *session_id == item.session_id => items.push(item),
-            _ => by_session.push((item.session_id.clone(), vec![item])),
-        }
+        by_session.entry(item.session_id.clone()).or_default().push(item);
     }
     let dividers: std::collections::HashMap<String, CoordinatorChatSessionDivider> = page
         .session_dividers
@@ -296,5 +294,73 @@ fn permission_resolution(resolution: &CoordinatorChatPermissionResolution) -> Pe
         CoordinatorChatPermissionResolution::Selected { .. } => PermissionResolution::Selected,
         CoordinatorChatPermissionResolution::Cancelled { .. } => PermissionResolution::Cancelled,
         CoordinatorChatPermissionResolution::Unknown => PermissionResolution::Unspecified,
+    }
+}
+
+#[cfg(test)]
+mod history_grouping_tests {
+    use super::*;
+    use boss_protocol::{
+        CoordinatorChatHistoricalItem, CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageItem,
+        CoordinatorChatMessageRole, CoordinatorChatSessionDivider,
+    };
+
+    fn historical(session_id: &str, item_id: &str, text: &str, created_at_ms: u64) -> CoordinatorChatHistoricalItem {
+        CoordinatorChatHistoricalItem::builder()
+            .item_uid(format!("{session_id}:{item_id}"))
+            .session_id(session_id)
+            .turn_uid(format!("{session_id}:turn"))
+            .created_at_ms(created_at_ms)
+            .item(CoordinatorChatItem {
+                id: item_id.to_owned(),
+                seq: 1,
+                updated_seq: 1,
+                ts_ms: created_at_ms,
+                kind: CoordinatorChatItemKind::Message(
+                    CoordinatorChatMessageItem::builder()
+                        .role(CoordinatorChatMessageRole::Operator)
+                        .text(text)
+                        .build(),
+                ),
+            })
+            .item_seq(1)
+            .build()
+    }
+
+    #[test]
+    fn interleaved_sessions_group_into_one_entry_each() {
+        let page = CoordinatorChatHistoryPage {
+            items: vec![
+                historical("s1", "a", "first", 1),
+                historical("s2", "b", "middle", 2),
+                historical("s1", "c", "later", 3),
+            ],
+            session_dividers: vec![
+                CoordinatorChatSessionDivider::builder()
+                    .session_id("s1")
+                    .driver("claude")
+                    .source_kind("chat_generation")
+                    .started_at_ms(10)
+                    .generation_id("g1")
+                    .build(),
+                CoordinatorChatSessionDivider::builder()
+                    .session_id("s2")
+                    .driver("claude")
+                    .source_kind("chat_generation")
+                    .started_at_ms(20)
+                    .generation_id("g2")
+                    .build(),
+            ],
+            next_cursor: None,
+            item_threads: vec![],
+        };
+        let (entries, _) = history_entries(page);
+        assert_eq!(entries.len(), 2);
+        let s1 = entries.iter().find(|entry| entry.session_id == "s1").unwrap();
+        let s2 = entries.iter().find(|entry| entry.session_id == "s2").unwrap();
+        assert_eq!(s1.items.len(), 2);
+        assert_eq!(s2.items.len(), 1);
+        assert_eq!(s1.generation_id, "g1");
+        assert_eq!(s2.generation_id, "g2");
     }
 }

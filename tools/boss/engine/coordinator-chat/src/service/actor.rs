@@ -76,7 +76,8 @@ pub(super) enum Command {
         attachments: Vec<crate::ImageSource>,
         text: String,
         client_message_id: String,
-        reply: oneshot::Sender<Result<(), ChatError>>,
+        device_id: String,
+        reply: oneshot::Sender<Result<String, ChatError>>,
     },
     QueueEngine {
         text: String,
@@ -191,6 +192,9 @@ struct Conversation {
     /// retried send is answered, not queued twice.
     client_message_ids: HashSet<String>,
     cancelled_client_message_ids: HashSet<String>,
+    /// Device-scoped accepted sends, including receipts that survive recreation.
+    #[builder(default)]
+    accepted_sends: HashMap<(String, String), crate::accepted_sends::AcceptedSend>,
     /// Permission requests this service has already written an answer for
     /// whose echo has not yet cleared them from the reducer, tagged with the
     /// connection epoch that wrote the answer.
@@ -292,6 +296,7 @@ pub(super) struct ActorInit {
     pub(super) intent: IntentLog,
     pub(super) client_message_ids: HashSet<String>,
     pub(super) cancelled_client_message_ids: HashSet<String>,
+    pub(super) accepted_sends: HashMap<(String, String), crate::accepted_sends::AcceptedSend>,
     pub(super) commands: mpsc::Receiver<Command>,
     pub(super) pushes: broadcast::Sender<ChatPush>,
     pub(super) status: watch::Sender<ConnectionStatus>,
@@ -315,6 +320,7 @@ impl Actor {
                 .intent(init.intent)
                 .client_message_ids(init.client_message_ids)
                 .cancelled_client_message_ids(init.cancelled_client_message_ids)
+                .accepted_sends(init.accepted_sends)
                 .build(),
             publish: Publishing {
                 pushes: init.pushes,
@@ -450,12 +456,14 @@ impl Actor {
                 attachments,
                 text,
                 client_message_id,
+                device_id,
                 reply,
             } => {
                 let _ = reply.send(
                     self.send_operator(
                         text,
                         client_message_id,
+                        device_id,
                         attachments,
                         thread_filter,
                         queue_only,
@@ -563,11 +571,12 @@ impl Actor {
         &mut self,
         text: String,
         client_message_id: String,
+        device_id: String,
         attachments: Vec<crate::ImageSource>,
         thread_filter: Option<ActiveThreadFilter>,
         queue_only: bool,
         on_accept: Box<dyn FnOnce() + Send>,
-    ) -> Result<(), ChatError> {
+    ) -> Result<String, ChatError> {
         if self.upkeep.frozen_for_upgrade {
             return Err(ChatError::Rejected(
                 "the coordinator is upgrading; please retry in a moment".to_owned(),
@@ -579,14 +588,24 @@ impl Actor {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(ChatError::Rejected("the message is empty".to_owned()));
         }
-        // A retry of a send that was already accepted.
-        if self.convo.client_message_ids.contains(&client_message_id) {
-            if !self.accepted_send_matches(&client_message_id, &text, attachments.len()) {
+        let digest =
+            crate::accepted_sends::payload_digest(&text, &attachments, &self.wiring.generation).unwrap_or_default();
+        let key = (device_id.clone(), client_message_id.clone());
+        if let Some(existing) = self.convo.accepted_sends.get(&key) {
+            if self.wiring.tuning.strict_send_idempotency.enabled()
+                && !existing.digest.is_empty()
+                && !digest.is_empty()
+                && existing.digest != digest
+            {
                 return Err(ChatError::AlreadyExists(
                     "client_message_id already used with different content".to_owned(),
                 ));
             }
-            return Ok(());
+            let message_id = existing.message_id.clone();
+            if let Some(path) = crate::accepted_sends::store_path(&self.wiring.generation) {
+                let _ = crate::accepted_sends::append(&path, existing);
+            }
+            return Ok(message_id);
         }
         let generation = self.wiring.generation.clone();
         let intent_id = self.convo.intent.next_intent_id();
@@ -608,14 +627,45 @@ impl Actor {
                 queue_only,
             )
             .map_err(|error| {
-                crate::images::remove(&self.wiring.generation, &images);
+                crate::images::remove_intent_images(&self.wiring.generation, intent_id);
                 self.storage_failed(&error)
             })?;
+        let message_id = format!("intent-{intent_id}");
+        let accepted = crate::accepted_sends::AcceptedSend {
+            device_id,
+            client_message_id: client_message_id.clone(),
+            digest,
+            message_id: message_id.clone(),
+        };
+        if let Some(path) = crate::accepted_sends::store_path(&self.wiring.generation)
+            && let Err(error) = crate::accepted_sends::append(&path, &accepted)
+        {
+            tracing::warn!(%error, "could not persist accepted send receipt");
+        }
+        self.convo.accepted_sends.insert(key, accepted);
         self.convo.client_message_ids.insert(client_message_id);
         on_accept();
         self.convo.reducer.apply_intent_record(&record);
         self.dispatch().await;
-        Ok(())
+        Ok(message_id)
+    }
+
+    fn release_accepted_sends(&mut self, client_message_id: &str) {
+        let keys: Vec<_> = self
+            .convo
+            .accepted_sends
+            .keys()
+            .filter(|(_, id)| id == client_message_id)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(mut existing) = self.convo.accepted_sends.remove(&key) {
+                existing.message_id.clear();
+                if let Some(path) = crate::accepted_sends::store_path(&self.wiring.generation) {
+                    let _ = crate::accepted_sends::append(&path, &existing);
+                }
+            }
+        }
     }
 
     async fn queue_engine(&mut self, text: String) -> Result<u64, ChatError> {
@@ -796,27 +846,6 @@ impl Actor {
         self.cancel(Initiator::ClientStop).await
     }
 
-    fn accepted_send_matches(&self, client_message_id: &str, text: &str, image_count: usize) -> bool {
-        for item in self.convo.reducer.items().iter().rev() {
-            if let CoordinatorChatItemKind::Message(message) = &item.kind
-                && message.client_message_id.as_deref() == Some(client_message_id)
-            {
-                return message.text == text && message.images.len() == image_count;
-            }
-        }
-        if let Some(inflight) = self.convo.reducer.queue().in_flight()
-            && inflight.prompt.client_message_id.as_deref() == Some(client_message_id)
-        {
-            return inflight.prompt.text() == text && inflight.prompt.images().len() == image_count;
-        }
-        for prompt in self.convo.reducer.queue().queued() {
-            if prompt.client_message_id.as_deref() == Some(client_message_id) {
-                return prompt.text() == text && prompt.images().len() == image_count;
-            }
-        }
-        true
-    }
-
     fn permission_was_answered(&self, request_id: &str) -> bool {
         self.convo.reducer.items().iter().rev().any(|item| {
             matches!(
@@ -850,6 +879,7 @@ impl Actor {
                     .any(|pending| pending == id)
                 {
                     self.convo.client_message_ids.remove(id);
+                    self.release_accepted_sends(id);
                 }
             }
             returned.push(ReturnedDraft {
@@ -1162,6 +1192,7 @@ impl Actor {
                     self.convo.reducer.apply_intent_record(&record);
                     if let Some(id) = &prompt.client_message_id {
                         self.convo.client_message_ids.remove(id);
+                        self.release_accepted_sends(id);
                     }
                     returned_to_composer.push(ReturnedDraft {
                         images: crate::images::project(prompt.images(), &self.wiring.redactor),

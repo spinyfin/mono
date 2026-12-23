@@ -246,8 +246,13 @@ fn upload_is_idempotent_for_identical_bytes_and_rejects_reuse_with_different_byt
     let first = png(10, 10);
     let stored = store_upload(&generation, "chip-1", first.clone(), Some("a.png".into())).unwrap();
     assert_eq!(opaque_image_id(&stored.path), "upload-chip-1.image");
-    let again = store_upload(&generation, "chip-1", first, None).unwrap();
+    assert_eq!(stored.filename.as_deref(), Some("a.png"));
+    let again = store_upload(&generation, "chip-1", first.clone(), None).unwrap();
     assert_eq!(again.path, stored.path);
+    assert_eq!(again.filename.as_deref(), Some("a.png"));
+    let (bytes, read) = read_stored(&generation, "upload-chip-1.image").unwrap();
+    assert_eq!(bytes, first);
+    assert_eq!(read.filename.as_deref(), Some("a.png"));
     assert_eq!(
         store_upload(&generation, "chip-1", png(11, 11), None).unwrap_err(),
         StoreUploadError::ContentConflict
@@ -278,4 +283,39 @@ fn stored_source_reuses_the_uploaded_file_without_copying() {
     assert_eq!(stored[0].path, "images/upload-pre.image");
     assert!(!generation.images_dir().join("3-0.image").exists());
     assert_eq!(read_stored(&generation, "upload-pre.image").unwrap().0, bytes);
+}
+
+#[test]
+fn upload_is_device_scoped_and_failure_does_not_delete_reused_uploads() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let bytes = png(4, 4);
+    let phone = store_upload_for_device(&generation, "phone", "chip-1", bytes.clone(), Some("a.png".into())).unwrap();
+    let tablet = store_upload_for_device(&generation, "tablet", "chip-1", png(5, 5), None).unwrap();
+    assert_eq!(opaque_image_id(&phone.path), "upload-phone-chip-1.image");
+    assert_eq!(opaque_image_id(&tablet.path), "upload-tablet-chip-1.image");
+    assert_ne!(phone.path, tablet.path);
+
+    let source = dir.path().join("picture.png");
+    std::fs::write(&source, png(6, 6)).unwrap();
+    std::fs::create_dir_all(generation.images_dir().join("9-1.image")).unwrap();
+    let rejected = store(
+        &generation,
+        9,
+        &[
+            CoordinatorChatSendAttachment {
+                path: source.to_string_lossy().into_owned(),
+            },
+            CoordinatorChatSendAttachment {
+                path: source.to_string_lossy().into_owned(),
+            },
+        ],
+        "",
+    )
+    .unwrap_err();
+    assert_eq!(rejected[0].attachment_index, 1);
+    assert!(generation.images_dir().join("upload-phone-chip-1.image").exists());
+    assert!(!generation.images_dir().join("9-0.image").exists());
 }
