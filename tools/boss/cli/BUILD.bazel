@@ -45,8 +45,10 @@ rust_library(
         ["src/**/*.rs"],
         exclude = ["src/main.rs"],
     ),
+    compile_data = ["//tools/capture-service:profiles/boss.json"],
     crate_name = "boss",
     crate_root = "src/lib.rs",
+    rustc_env = {"BOSS_CAPTURE_PROFILE": "$(execpath //tools/capture-service:profiles/boss.json)"},
     visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = [
         "//lib/rust/git_utils",
@@ -58,6 +60,7 @@ rust_library(
         "//tools/boss/engine/utils",
         "//tools/boss/github",
         "//tools/boss/protocol",
+        "//tools/capture-service/protocol",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -98,6 +101,7 @@ rust_test(
     compile_data = [
         "//tools/boss/app-macos:handoff_prompt_source",
         "//tools/boss/engine/core:handoff_reset_prompt_source",
+        "//tools/capture-service:profiles/boss.json",
     ],
     crate = ":boss_lib",
     # rustc_env $(execpath) expansion requires these as declared
@@ -106,6 +110,7 @@ rust_test(
     data = [
         "//tools/boss/app-macos:handoff_prompt_source",
         "//tools/boss/engine/core:handoff_reset_prompt_source",
+        "//tools/capture-service:profiles/boss.json",
         # The jj the rebase conflict-resolution tests drive; never from PATH.
         "@jj_test_tools//:jj",
     ],
@@ -113,6 +118,7 @@ rust_test(
     rustc_env = {
         "HANDOFF_SYSTEM_PROMPT": "$(execpath //tools/boss/app-macos:handoff_prompt_source)",
         "HANDOFF_RESET_PROMPT": "$(execpath //tools/boss/engine/core:handoff_reset_prompt_source)",
+        "BOSS_CAPTURE_PROFILE": "$(execpath //tools/capture-service:profiles/boss.json)",
     },
     visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = [
@@ -126,6 +132,7 @@ rust_test(
         "//tools/boss/engine/utils",
         "//tools/boss/github",
         "//tools/boss/protocol",
+        "//tools/capture-service/protocol",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -140,6 +147,52 @@ twin_test(
     size = "small",
     binary = ":boss_test",
     data = ["@jj_upgrade_test_tools//:jj"],
+    env = {"BOSS_JJ_BIN": "$(rootpath @jj_upgrade_test_tools//:jj)"},
+)
+
+# `boss capture` against an isolated engine, a scripted capture fleet and a real
+# jj workspace.
+rust_test(
+    name = "capture_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = [
+        "tests/capture.rs",
+        "tests/capture/runtime.rs",
+        "tests/capture/workspace.rs",
+    ],
+    crate_root = "tests/capture.rs",
+    data = [
+        ":boss",
+        "@jj_test_tools//:jj",
+    ],
+    edition = "2024",
+    env = {"BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)"},
+    deps = [
+        ":common",
+        ":harness",
+        "//tools/boss/client",
+        "//tools/boss/engine/core:engine_lib",
+        "//tools/boss/engine/test-git",
+        "//tools/boss/protocol",
+        "//tools/capture-service/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+# The snapshot encoding depends on jj's output; check the newest supported jj.
+twin_test(
+    name = "capture_jj_046_test",
+    size = "small",
+    timeout = "moderate",
+    binary = ":capture_test",
+    data = [
+        ":boss",
+        "@jj_upgrade_test_tools//:jj",
+    ],
     env = {"BOSS_JJ_BIN": "$(rootpath @jj_upgrade_test_tools//:jj)"},
 )
 

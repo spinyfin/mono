@@ -36,6 +36,9 @@ pub struct Finished {
     pub state: i32,
     pub cursor: u64,
     pub original_failure: String,
+    /// The phase the runner had reached when `original_failure` happened.
+    #[serde(default)]
+    pub failed_phase: String,
     pub cleanup_failure: String,
     pub cleanup_verified: bool,
     pub finished_unix_ms: u64,

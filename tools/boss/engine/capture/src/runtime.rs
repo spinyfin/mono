@@ -212,6 +212,12 @@ pub(crate) fn map_job(job: capture_protocol::v1::Job, fallback_eligible: bool) -
         .artifacts(artifacts)
         .maybe_cleanup_failure((!job.cleanup_failure.is_empty()).then_some("capture cleanup failed"))
         .maybe_original_failure((!job.original_failure.is_empty()).then_some("capture job failed"))
+        // Only the known phase names cross to a worker, never service text.
+        .maybe_phase(
+            ["preparing", "building", "capturing"]
+                .into_iter()
+                .find(|phase| *phase == job.failed_phase),
+        )
         .build()
 }
 

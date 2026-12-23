@@ -386,6 +386,8 @@ pub struct ServeOverrides {
     /// tests, replacing the background ambient `discover_local_capabilities`
     /// shell/network probe when `Some`.
     pub local_capabilities: Option<Vec<String>>,
+    /// Fake capture fleet for isolated-engine tests. `None` uses the configured router.
+    pub capture_runtime: Option<Arc<dyn super::capture::CaptureRuntime>>,
     /// Skip background ambient `observe_cli_admission` probes in isolated-engine
     /// tests so host CLI installations cannot race in-process `WorkDb` assertions.
     #[builder(default)]
@@ -647,6 +649,7 @@ async fn serve_scoped(
             merge_probe: overrides.merge_probe,
             worker_registry: overrides.worker_registry,
             tmux: overrides.tmux,
+            capture_runtime: overrides.capture_runtime,
             boss_event_stable_bin_dir: super::server_post_bind::boss_event_stable_bin_dir(isolation.is_test_fixture),
             ..Default::default()
         },

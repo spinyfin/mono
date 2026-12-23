@@ -212,6 +212,12 @@ pub(crate) enum Commands {
     ///
     /// See `tools/boss/docs/designs/worker-screenshot-evidence-attachments.md`.
     Attach(attach::AttachArgs),
+
+    /// Capture app screenshots on a remote Mac and download them into the
+    /// workspace.
+    ///
+    /// With no subcommand, submits a capture and waits for its results.
+    Capture(Box<crate::capture::CaptureArgs>),
     /// Print the sanitized one-call context bundle for this worker
     /// session: your own task + project + product, sibling tasks in the
     /// project (with dependency edges), edges touching your own task,

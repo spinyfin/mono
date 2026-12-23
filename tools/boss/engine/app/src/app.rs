@@ -231,6 +231,7 @@ mod worker_conversation;
 mod worker_events;
 
 // Re-export public items from server module for external callers.
+pub use capture::{CaptureRuntime, CaptureSubmitSpec, CaptureTransportError};
 pub use server::{
     BgCoordinatorOverrides, ServeDependencies, ServeOverrides, process_is_alive, run, serve_with_overrides,
 };

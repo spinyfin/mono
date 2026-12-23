@@ -2,7 +2,7 @@ use crate::{internal, invalid, validation::RequestIdentity};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use boss_protocol::{CaptureRefusal, CaptureSourceChunkAck, MAX_CAPTURE_CHUNK_BYTES};
 use capture_protocol::{
-    source::{decode_manifest, validate_entries},
+    source::{decode_manifest, jj_symlink_target, validate_entries},
     v1::{SourceManifest, source_entry::Change},
 };
 use std::{
@@ -15,7 +15,7 @@ use std::{
 pub(crate) mod tests;
 
 pub(crate) const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
-pub(crate) const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_UPLOAD_BYTES: u64 = capture_protocol::source::MAX_OVERLAY_BYTES;
 pub(crate) const MAX_PENDING_UPLOADS: usize = 8;
 const MAX_UPLOAD_CHUNKS: usize = 4096;
 pub(crate) const UPLOAD_TTL: Duration = Duration::from_secs(5 * 60);
@@ -443,24 +443,7 @@ pub(crate) fn verify_workspace(workspace: &Path, upload: &capture_client::Upload
                     "--",
                     &fileset,
                 ])?)?;
-                let mut in_hunk = false;
-                let mut actual = String::new();
-                for line in patch.split_inclusive('\n') {
-                    if line.starts_with("@@ ") {
-                        in_hunk = true;
-                        continue;
-                    }
-                    if !in_hunk {
-                        continue;
-                    }
-                    if let Some(added) = line.strip_prefix('+') {
-                        actual.push_str(added);
-                    } else if line.starts_with("\\ No newline at end of file") {
-                        actual.pop();
-                    } else {
-                        anyhow::bail!("unsupported symlink patch");
-                    }
-                }
+                let actual = jj_symlink_target(&patch)?;
                 ensure!(actual == *target, "symlink target differs from workspace");
             }
             _ => anyhow::bail!("unsupported workspace entry"),

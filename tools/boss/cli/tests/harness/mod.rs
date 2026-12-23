@@ -41,6 +41,12 @@ pub struct TestEngine {
 
 impl TestEngine {
     pub async fn spawn() -> Result<Self> {
+        Self::spawn_with(ServeOverrides::default()).await
+    }
+
+    /// Spawn with engine seams replaced. The worker registry is always the
+    /// harness's own.
+    pub async fn spawn_with(overrides: ServeOverrides) -> Result<Self> {
         let temp = tempfile::tempdir()?;
         let socket_path = temp.path().join("engine.sock");
         let db_path = temp.path().join("state.db");
@@ -66,7 +72,7 @@ impl TestEngine {
                 None,
                 ServeOverrides {
                     worker_registry: Some(registry_for_serve),
-                    ..Default::default()
+                    ..overrides
                 },
             )
             .await

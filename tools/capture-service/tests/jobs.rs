@@ -311,6 +311,7 @@ fn a_missing_or_oversized_image_fails_the_job() {
         let job = jobs.submit(CLIENT, request(1)).unwrap();
         let job = wait_for(&jobs, &by_id(&job), JobState::Failed);
         assert!(job.original_failure.contains("default.png"), "{job:?}");
+        assert_eq!(job.failed_phase, "capturing");
         assert!(job.cleanup_verified);
         let names: Vec<_> = job.manifest.unwrap().artifacts.into_iter().map(|a| a.name).collect();
         assert_eq!(names, ["capture.log"]);

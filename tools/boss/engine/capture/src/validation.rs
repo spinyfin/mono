@@ -2,7 +2,6 @@ use crate::{invalid, refusal};
 use boss_protocol::{CaptureRefusal, CaptureRefusalCode, CaptureSourceKind};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
     path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -101,29 +100,8 @@ pub(crate) fn effective_plan(json: &str, selected: &[String]) -> Result<Vec<u8>,
         tracing::debug!(error = %e, "invalid capture plan");
         invalid("invalid capture plan")
     })?;
-    if !selected.is_empty() {
-        let names: BTreeSet<_> = selected.iter().collect();
-        if names.len() != selected.len()
-            || names
-                .iter()
-                .any(|name| !plan.states.iter().any(|state| &state.name == *name))
-        {
-            return Err(invalid("selected capture states must exist and be unique"));
-        }
-        let mut previous_selected = false;
-        plan.states = plan
-            .states
-            .into_iter()
-            .filter_map(|mut state| {
-                let keep = names.contains(&state.name);
-                // A skipped predecessor did not launch an app. Start this state's
-                // declared command rather than silently capturing an extra state.
-                state.reuse_previous_app &= previous_selected;
-                previous_selected = keep;
-                keep.then_some(state)
-            })
-            .collect();
-    }
+    plan.select_states(selected)
+        .map_err(|_| invalid("selected capture states must exist and be unique"))?;
     plan.validate().map_err(|_| invalid("invalid effective capture plan"))?;
     serde_json::to_vec(&plan).map_err(crate::internal)
 }

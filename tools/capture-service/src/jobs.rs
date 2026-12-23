@@ -215,6 +215,19 @@ pub struct Jobs {
     fail_after_publish: std::sync::atomic::AtomicBool,
 }
 
+/// The last working phase a job entered, ignoring its later cleanup.
+fn reached_phase(steps: impl DoubleEndedIterator<Item = Step>) -> &'static str {
+    steps
+        .rev()
+        .find_map(|step| match step {
+            Step::Preparing => Some("preparing"),
+            Step::Building => Some("building"),
+            Step::Capturing => Some("capturing"),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 fn job_id(client: &str, uuid: &str) -> String {
     let mut id = sha256_hex(format!("{client}\0{uuid}").as_bytes());
     id.truncate(32);
@@ -759,6 +772,7 @@ impl Jobs {
             job.state = finished.state;
             job.cursor = finished.cursor;
             job.original_failure = finished.original_failure.clone();
+            job.failed_phase = finished.failed_phase.clone();
             job.cleanup_failure = finished.cleanup_failure.clone();
             job.cleanup_verified = finished.cleanup_verified;
             job.manifest = Some(ResultManifest {
@@ -901,10 +915,16 @@ impl Jobs {
         self.emit(record, &mut events, outcome)?;
         events.save()?;
         let now = now_ms();
+        let failed_phase = if original_failure.is_empty() {
+            String::new()
+        } else {
+            reached_phase(ledger.timeline.iter().map(|mark| mark.step)).to_owned()
+        };
         record.finished = Some(Finished {
             state: outcome.into(),
             cursor: events.latest(),
             original_failure,
+            failed_phase,
             cleanup_failure,
             // The runner records completion only after verifying cleanup.
             cleanup_verified: true,
@@ -932,6 +952,7 @@ impl Jobs {
             state: JobState::Failed.into(),
             cursor: 1,
             original_failure: failure,
+            failed_phase: String::new(),
             cleanup_failure: String::new(),
             cleanup_verified: true,
             finished_unix_ms: now,
@@ -1286,6 +1307,7 @@ mod tests {
             state: JobState::Failed.into(),
             cursor: 1,
             original_failure: "stale".into(),
+            failed_phase: String::new(),
             cleanup_failure: String::new(),
             cleanup_verified: true,
             finished_unix_ms: 0,

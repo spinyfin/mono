@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use crate::v1::{PinnedSource, SourceEntry, source_entry::Change};
 
 pub const MAX_SOURCE_ENTRIES: usize = 10_000;
+/// Largest total of changed file bytes one overlay may carry.
+pub const MAX_OVERLAY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LINK_BYTES: usize = 1024;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -165,6 +167,69 @@ pub fn link_destination(path: &str, target: &str) -> Option<String> {
 /// The longest file name the capture hosts' filesystems accept.
 const MAX_NAME_BYTES: usize = 255;
 
+/// Paths changed according to `jj diff --types`, with each path's before and
+/// after type codes. jj prints a rename or copy as one `prefix{old => new}suffix`
+/// line, which is expanded into the paths it changes; `present` says whether a
+/// path exists in the new tree.
+pub fn jj_changed_paths(output: &str, present: impl Fn(&str) -> bool) -> Result<BTreeMap<String, String>, SourceError> {
+    let mut changed = BTreeMap::new();
+    let mut moved_from = Vec::new();
+    for line in output.lines() {
+        require(line.len() > 3 && line.as_bytes()[2] == b' ', || {
+            format!("unsupported source path: {line:?}")
+        })?;
+        let (types, path) = (&line[..2], &line[3..]);
+        if types.ends_with('-') || present(path) {
+            changed.insert(path.to_owned(), types.to_owned());
+            continue;
+        }
+        let (old, new) = jj_rename(path)
+            .filter(|(_, new)| present(new))
+            .ok_or_else(|| SourceError(format!("unsupported source path: {path:?}")))?;
+        changed.insert(new, types.to_owned());
+        if !present(&old) {
+            moved_from.push((old, types.chars().take(1).chain(['-']).collect::<String>()));
+        }
+    }
+    for (path, types) in moved_from {
+        changed.entry(path).or_insert(types);
+    }
+    Ok(changed)
+}
+
+fn jj_rename(path: &str) -> Option<(String, String)> {
+    let arrow = path.find(" => ")?;
+    let open = path[..arrow].rfind('{')?;
+    let close = arrow + path[arrow..].find('}')?;
+    let join = |middle: &str| {
+        let joined = format!("{}{middle}{}", &path[..open], &path[close + 1..]);
+        let parts: Vec<_> = joined.split('/').filter(|part| !part.is_empty()).collect();
+        parts.join("/")
+    };
+    Some((join(&path[open + 1..arrow]), join(&path[arrow + 4..close])))
+}
+
+/// The target of a symlink, read from a `jj diff --git` patch that adds it.
+/// `jj file show` skips symlinks, and a patch never dereferences them.
+pub fn jj_symlink_target(patch: &str) -> Result<String, SourceError> {
+    let mut in_hunk = false;
+    let mut target = String::new();
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+        } else if !in_hunk {
+            continue;
+        } else if let Some(added) = line.strip_prefix('+') {
+            target.push_str(added);
+        } else if line.starts_with("\\ No newline at end of file") {
+            target.pop();
+        } else {
+            return Err(SourceError("unsupported symlink patch".into()));
+        }
+    }
+    Ok(target)
+}
+
 pub fn validate_entries(entries: &[SourceEntry]) -> Result<(), SourceError> {
     require(!entries.is_empty() && entries.len() <= MAX_SOURCE_ENTRIES, || {
         format!("expected 1..{MAX_SOURCE_ENTRIES} entries")
@@ -302,6 +367,37 @@ mod tests {
         validate_entries(&[link("d/a", "../x"), file("x")]).unwrap();
         validate_entries(&[entry("a", Change::Deleted(true)), file("a/b")]).unwrap();
         validate_entries(&[file("a"), entry("a/b", Change::Deleted(true))]).unwrap();
+    }
+
+    #[test]
+    fn expands_renames_and_copies_and_refuses_unexplained_paths() {
+        let present = |path: &str| ["a b", "dir/new/x", "top", "kept", "copy", "{a => b}"].contains(&path);
+        let changed = jj_changed_paths(
+            "F- gone\nFF {a => a b}\nFF dir/{ => new}/x\nFF {dir => }/top\nFF {kept => copy}\nFF {a => b}\n",
+            present,
+        )
+        .unwrap();
+        let expected = [
+            ("a", "F-"),
+            ("a b", "FF"),
+            ("copy", "FF"),
+            ("dir/new/x", "FF"),
+            ("dir/top", "F-"),
+            ("dir/x", "F-"),
+            ("gone", "F-"),
+            ("top", "FF"),
+            // A file literally named like a rename is still just that file.
+            ("{a => b}", "FF"),
+        ];
+        assert_eq!(
+            changed
+                .iter()
+                .map(|(p, t)| (p.as_str(), t.as_str()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(jj_changed_paths("FF missing\n", present).is_err());
+        assert!(jj_changed_paths("FF {a => missing}\n", present).is_err());
     }
 
     #[test]
