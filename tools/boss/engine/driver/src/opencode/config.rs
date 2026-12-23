@@ -142,10 +142,8 @@ pub(crate) fn permissions_in(home: &Path, input: &PermissionInput) -> anyhow::Re
         .context("opencode requires the materialized path guard")?;
     let mut guards = crate::hook_guards::guard_commands(&interception);
     guards.push(crate::hook_guards::Guard {
-        command: format!(
-            "python3 -c {}",
-            boss_ssh_transport::shell_quote(&crate::codex::codex_tool_surface_guard_script())
-        ),
+        name: "tool-surface",
+        command: crate::hook_guards::tool_surface_guard_command(input.feature_flags_path.as_deref()),
         matcher: "Bash",
         timeout_sec: None,
         run_once: false,
@@ -153,6 +151,7 @@ pub(crate) fn permissions_in(home: &Path, input: &PermissionInput) -> anyhow::Re
     // The same path parser protects secrets, plugin, config and journal, including
     // accesses through symlinks and shell wrappers, for root and task subagents.
     guards.push(crate::hook_guards::Guard {
+        name: "opencode-private-path",
         command: format!(
             "BOSS_DATA_DIR={} python3 {}",
             boss_ssh_transport::shell_quote(&home.display().to_string()),
@@ -168,19 +167,22 @@ pub(crate) fn permissions_in(home: &Path, input: &PermissionInput) -> anyhow::Re
         .into_iter()
         .map(|g| {
             json!({
-                "command": g.command, "matcher": g.matcher,
+                "name": g.name, "command": g.command, "matcher": g.matcher,
                 "timeout_sec": g.timeout_sec.unwrap_or(30), "run_once": g.run_once
             })
         })
         .collect();
-    crate::initial_prompt::write_private(&policy, &serde_json::to_vec(&json!({"guards": records}))?)?;
+    crate::initial_prompt::write_private(
+        &policy,
+        &serde_json::to_vec(&json!({"guards": records, "diagnostics": true}))?,
+    )?;
     let adapter = home.join("guard-adapter.py");
     crate::initial_prompt::write_private(&adapter, structural_guard().as_bytes())?;
     let path = home.join("guards.json");
     crate::initial_prompt::write_private(
         &path,
         &serde_json::to_vec(&json!([{
-            "argv": ["/usr/bin/env", "python3", adapter, policy], "matcher": "*", "timeout_sec": timeout_sec
+            "name": "opencode-structural", "argv": ["/usr/bin/env", "python3", adapter, policy], "matcher": "*", "timeout_sec": timeout_sec
         }]))?,
     )?;
     Ok(PermissionArtifacts {

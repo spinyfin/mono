@@ -254,16 +254,15 @@ fn authorization_guards(
 ) -> Vec<Guard> {
     let mut guards = guard_commands_with_path_env(interception, path_env);
     guards.push(Guard {
-        command: format!(
-            "python3 -c {}",
-            shell_quote(&crate::codex::codex_tool_surface_guard_script())
-        ),
+        name: "tool-surface",
+        command: crate::hook_guards::tool_surface_guard_command(interception.feature_flags_path.as_deref()),
         matcher: "*",
         timeout_sec: Some(30),
         run_once: false,
     });
     if matches!(worker_kind, WorkerKind::Reviewer | WorkerKind::Triage) {
         guards.push(Guard {
+            name: "reviewer-publish",
             command: format!(
                 "python3 -c {}",
                 shell_quote(&crate::codex::codex_reviewer_publish_guard_script())

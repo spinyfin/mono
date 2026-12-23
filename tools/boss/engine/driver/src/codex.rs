@@ -1623,7 +1623,7 @@ fn materialize_guards_for(
         name: "codex_tool_surface_guard",
         source: GuardSource::Inline(codex_tool_surface_guard_script()),
         matcher: ".*",
-        extra_env: Vec::new(),
+        extra_env: crate::github_repo_admin_guard::codex_extra_env(config.feature_flags_path.as_deref()),
     });
 
     // 4. PR redirect — Standard workers only.

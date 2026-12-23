@@ -13,6 +13,8 @@ use std::{
 use crate::*;
 
 mod config;
+#[cfg(test)]
+mod guard_replay_tests;
 pub mod home;
 #[cfg(test)]
 mod ingress_tests;

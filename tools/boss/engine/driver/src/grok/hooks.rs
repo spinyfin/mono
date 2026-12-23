@@ -206,6 +206,7 @@ pub fn write_hooks(
         guards.insert(
             0,
             crate::hook_guards::Guard {
+                name: "grok-reviewer",
                 command: format!("python3 {}", shell_quote(&reviewer_path.display().to_string())),
                 matcher: "*",
                 timeout_sec: None,
@@ -224,6 +225,7 @@ pub fn write_hooks(
         // the launch guard so the redirect below is not immediately refused.
         guards.retain(|guard| guard.command != crate::claude::BOSS_LAUNCH_GUARD_COMMAND);
         guards.push(crate::hook_guards::Guard {
+            name: "variable-boss-program",
             command: VARIABLE_BOSS_PROGRAM_GUARD_COMMAND.to_owned(),
             matcher: "Bash",
             timeout_sec: None,

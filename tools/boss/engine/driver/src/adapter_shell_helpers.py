@@ -726,6 +726,7 @@ def run_bounded(argv, new_session=True, **kwargs):
 
 
 def run_guards_shared(policy, canonical, on_deny, on_rewrite, new_session=True, rewrites=0, synthetic=False):
+    import time
     commands = []
     bodies = set()
     stripped = set()
@@ -762,7 +763,7 @@ def run_guards_shared(policy, canonical, on_deny, on_rewrite, new_session=True, 
     if not isinstance(guards, list) or not guards:
         fail_closed("authorization policy guards must be a nonempty array")
     canonical_name = canonical.get("tool_name")
-    for guard in guards:
+    for guard_index, guard in enumerate(guards):
         if not isinstance(guard, dict):
             fail_closed("malformed guard entry in authorization policy")
         # Run the push gate once with all inspected forms. This preserves
@@ -786,6 +787,19 @@ def run_guards_shared(policy, canonical, on_deny, on_rewrite, new_session=True, 
                 canonical["tool_input"],
                 command=" ; ".join(commands + [canonical["tool_input"]["command"]]),
             )
+        started = time.monotonic()
+        guard_name = guard.get("name", "guard-%s" % guard_index)
+
+        def denied(outcome, reason, callback=fail_closed):
+            if policy.get("diagnostics"):
+                # The plugin redacts credentials before forwarding this line.
+                sys.stderr.write("Boss PreToolUse denial " + json.dumps({
+                    "guard": guard_name, "outcome": outcome,
+                    "duration_ms": round((time.monotonic() - started) * 1000),
+                    "call_id": canonical.get("tool_use_id"), "reason": str(reason),
+                }) + "\n")
+            callback("%s: %s" % (guard_name, reason) if policy.get("diagnostics") else reason)
+
         try:
             result = run_bounded(
                 ["/bin/sh", "-c", command],
@@ -795,27 +809,40 @@ def run_guards_shared(policy, canonical, on_deny, on_rewrite, new_session=True, 
                 text=True,
                 timeout=guard.get("timeout_sec", 30),
             )
+        except subprocess.TimeoutExpired:
+            denied("timeout", "guard timed out after %s seconds" % guard.get("timeout_sec", 30))
         except Exception as exc:
-            fail_closed("failed to exec guard command: %r" % (exc,))
+            denied("crash", "guard failed to execute: %s" % type(exc).__name__)
         if result.stderr:
             sys.stderr.write(result.stderr)
+            if not result.stderr.endswith("\n"):
+                sys.stderr.write("\n")
         if result.returncode != 0:
-            fail_closed("guard exited nonzero or by signal: %s" % result.returncode)
+            reason = result.stderr.strip()
+            try:
+                failure = json.loads(result.stdout)
+                hook = failure.get("hookSpecificOutput", {})
+                reason = failure.get("reason") or hook.get("permissionDecisionReason") or failure.get("stopReason") or reason
+            except (ValueError, AttributeError):
+                pass
+            denied("crash" if result.returncode < 0 else "exit_code",
+                   "guard exited nonzero or by signal: %s%s" %
+                   (result.returncode, ": " + str(reason) if reason else " (no reason supplied)"))
         raw = result.stdout.strip()
         try:
             decision_obj = json.loads(raw) if raw else None
         except Exception:
-            fail_closed("guard produced non-JSON stdout (exit=%s): %r" % (result.returncode, raw[:500]))
+            denied("invalid_response", "guard produced non-JSON stdout (exit=%s): %r" % (result.returncode, raw[:500]))
         if not isinstance(decision_obj, dict):
-            fail_closed("guard produced no decision object (exit=%s)" % (result.returncode,))
+            denied("invalid_response", "guard produced no decision object (exit=%s)" % (result.returncode,))
         hook = decision_obj.get("hookSpecificOutput", {})
         if not isinstance(hook, dict):
-            fail_closed("guard hookSpecificOutput is not an object")
+            denied("invalid_response", "guard hookSpecificOutput is not an object")
         decision = decision_obj.get("decision", hook.get("permissionDecision"))
         rewrite = hook.get("updatedInput", decision_obj.get("updatedInput", decision_obj.get("overwrite")))
         reason = decision_obj.get("reason") or hook.get("permissionDecisionReason")
         if decision in ("block", "deny"):
-            on_deny(reason or "guard denied the tool call")
+            denied("structured_denial", reason or "guard denied the tool call without a reason", on_deny)
         if rewrite is not None:
             if decision in (None, "approve", "allow"):
                 decision = "approve"
@@ -826,7 +853,7 @@ def run_guards_shared(policy, canonical, on_deny, on_rewrite, new_session=True, 
                 if on_rewrite(policy, canonical, rewrite, reason, rewrites, synthetic):
                     return
             continue
-        fail_closed("guard emitted unrecognised decision %r (exit=%s)" % (decision, result.returncode))
+        denied("invalid_response", "guard emitted unrecognised decision %r (exit=%s)" % (decision, result.returncode))
 
 
 def single_simple_command(command):
