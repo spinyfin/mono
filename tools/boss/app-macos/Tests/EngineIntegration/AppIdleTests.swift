@@ -1,3 +1,4 @@
+import os
 import XCTest
 @testable import Boss
 
@@ -152,11 +153,41 @@ final class AppIdleTests: XCTestCase {
                 "\(line) counters: \(IdleCPUSample.counters(samples))")
         }
         if surface == .coordinator {
-            let typing = try await scenario.measureTyping()
+            // Opt-in reproduction inputs (see the app README). CI sets neither.
+            let environment = ProcessInfo.processInfo.environment
+            let forceQueued = environment["BOSS_IDLE_FORCE_QUEUED"] == "1"
+            let hogs = CPUHogs(count: environment["BOSS_IDLE_CPU_HOGS"].flatMap(Int.init) ?? 0)
+            defer { hogs.stop() }
+            print("APPIDLE_EXPERIMENT force_queued=\(forceQueued) cpu_hogs=\(hogs.count)")
+            let typing = try await scenario.measureTyping(forceQueued: forceQueued)
+            hogs.stop()
             print("IDLE_TYPING \(typing.metrics)")
             XCTAssertGreaterThanOrEqual(Double(typing.inputs), 20, typing.line)
             XCTAssertLessThanOrEqual(typing.p95Ms, IdleBudget.inputP95Milliseconds, typing.line)
             XCTAssertLessThanOrEqual(typing.maxMs, IdleBudget.inputMaxMilliseconds, typing.line)
         }
     }
+}
+
+/// Controlled CPU contention: spinning threads at the main thread's priority.
+private final class CPUHogs: Sendable {
+    let count: Int
+    private let stopped = OSAllocatedUnfairLock(initialState: false)
+
+    init(count: Int) {
+        self.count = count
+        for _ in 0..<count {
+            let thread = Thread { [stopped] in
+                var value: UInt64 = 1
+                while !stopped.withLock({ $0 }) {
+                    for _ in 0..<1_000_000 { value = value &* 6_364_136_223_846_793_005 &+ 1 }
+                }
+                withExtendedLifetime(value) {}
+            }
+            thread.qualityOfService = .userInteractive
+            thread.start()
+        }
+    }
+
+    func stop() { stopped.withLock { $0 = true } }
 }

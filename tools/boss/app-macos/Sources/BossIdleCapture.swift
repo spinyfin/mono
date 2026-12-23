@@ -122,7 +122,11 @@ final class BossIdleScenario {
         return result
     }
 
-    func measureTyping(seconds: Double = 5) async throws -> AppIdleTypingSample {
+    /// `forceQueued` is the reproduction case for a key that arrives together
+    /// with replayed traffic: the batch is emitted on the main thread as the key
+    /// is queued, and the key is inserted only after that batch has been
+    /// delivered and laid out. `scheduleMs` is then the wait behind both.
+    func measureTyping(seconds: Double = 5, forceQueued: Bool = false) async throws -> AppIdleTypingSample {
         guard let host = window.contentView,
               let input = CoordinatorChatPerformanceFixture.textView(in: host), input.isEditable,
               model.isConnected, model.coordinatorChat.isConnected else {
@@ -139,7 +143,7 @@ final class BossIdleScenario {
         var workCpuMs: [Double] = []
         let probe = try AppIdleMeasurement()
         let mainThread = AppIdleThreadCPU()
-        let producer = replay(changing: true, mainThread: mainThread) { sent, cpuSent in
+        let insert: @MainActor (UInt64, Double?) -> Void = { sent, cpuSent in
             let started = DispatchTime.now().uptimeNanoseconds
             let cpuBefore = try? mainThread.seconds()
             input.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -152,6 +156,16 @@ final class BossIdleScenario {
             workCpuMs.append(AppIdleThreadCPU.milliseconds(from: cpuBefore, to: cpuAfter))
             latencies.append(Double(ended - sent) / 1_000_000)
         }
+        var queuedKeys: UInt64 = 0
+        let insertBehindBatch: @MainActor (UInt64, Double?) -> Void = { sent, cpuSent in
+            queuedKeys += 1
+            Self.whenDelivered(deliveredBefore + queuedKeys * 3) {
+                host.layoutSubtreeIfNeeded()
+                insert(sent, cpuSent)
+            }
+        }
+        let producer = replay(changing: true, mainThread: mainThread, emitOnMain: forceQueued,
+                              input: forceQueued ? insertBehindBatch : insert)
         producer.start()
         try await Task.sleep(for: .seconds(seconds))
         let offered = await producer.stop()
@@ -185,9 +199,21 @@ final class BossIdleScenario {
         return sample
     }
 
-    private func replay(changing: Bool, mainThread: AppIdleThreadCPU? = nil,
+    private func replay(changing: Bool, mainThread: AppIdleThreadCPU? = nil, emitOnMain: Bool = false,
                         input: (@MainActor (UInt64, Double?) -> Void)? = nil) -> BossIdleReplay {
-        BossIdleReplay(engine: model.engine, batches: eventBatches(changing: changing), mainThread: mainThread, input: input)
+        BossIdleReplay(engine: model.engine, batches: eventBatches(changing: changing), mainThread: mainThread,
+            emitOnMain: emitOnMain, input: input)
+    }
+
+    /// Re-queues on the main thread until `count` events have been delivered,
+    /// because a long drain yields part way through a batch.
+    private static func whenDelivered(_ count: UInt64, _ body: @escaping @MainActor () -> Void) {
+        DispatchQueue.main.async {
+            guard UIUpdateCounters.shared.currentCounts().engineEventsMainActor >= count else {
+                return whenDelivered(count, body)
+            }
+            body()
+        }
     }
 
     private func waitForReplay(_ delivered: () -> Bool) async throws {
@@ -297,18 +323,26 @@ private final class BossIdleReplay: @unchecked Sendable {
     private var sent = 0
 
     init(engine: EngineClient, batches: [[EngineEvent]], mainThread: AppIdleThreadCPU?,
-         input: (@MainActor (UInt64, Double?) -> Void)?) {
+         emitOnMain: Bool, input: (@MainActor (UInt64, Double?) -> Void)?) {
         timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(200))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
+            let batch = batches[sent % batches.count]
+            sent += 1
             let cpuSent = try? mainThread?.seconds()
-            for event in batches[sent % batches.count] { engine.emitForTesting(event) }
+            if emitOnMain, let input {
+                DispatchQueue.main.async {
+                    for event in batch { engine.emitForTesting(event) }
+                    input(DispatchTime.now().uptimeNanoseconds, cpuSent)
+                }
+                return
+            }
+            for event in batch { engine.emitForTesting(event) }
             if let input {
                 let timestamp = DispatchTime.now().uptimeNanoseconds
                 DispatchQueue.main.async { input(timestamp, cpuSent) }
             }
-            sent += 1
         }
     }
 
