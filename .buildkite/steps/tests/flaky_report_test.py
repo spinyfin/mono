@@ -23,7 +23,7 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
 PR_BUILD = dict(BUILDKITE_PULL_REQUEST='7', BUILDKITE_BRANCH='feature', BUILDKITE_JOB_ID='job',
-                BUILDKITE_BUILD_URL='https://ci.example/builds/1',
+                BUILDKITE_BUILD_URL='https://buildkite.com/owner/pipeline/builds/1',
                 BUILDKITE_REPO='https://github.com/owner/repo.git')
 
 
@@ -50,6 +50,8 @@ class World:
         self.statuses, self.annotations, self.broken = [], [], set()
         # How many further record writes store nothing.
         self.failing_writes = 0
+        self.job_results = {}
+        self.annotation_styles = []
         self.report_dir = Path(temp) / 'report'
         self.report_dir.mkdir()
 
@@ -81,6 +83,11 @@ class World:
                 elif word in graph:
                     entries.append(graph[word])
             return done(''.join(json.dumps(entry) + '\n' for entry in entries))
+        if program == 'curl':
+            if 'curl' in self.broken:
+                return done(code=22)
+            return done(json.dumps(dict(records=[dict(id=job, **result)
+                                                for job, result in self.job_results.items()])))
         if program == 'gh':
             if 'gh' in self.broken:
                 return done(code=1)
@@ -94,6 +101,7 @@ class World:
             return done()
         assert program == 'buildkite-agent', argv
         self.annotations.append(argv[-1])
+        self.annotation_styles.append(argv[argv.index("--style") + 1])
         return done()
 
     @property
@@ -113,6 +121,7 @@ class World:
         armed = self.arm(env)
         if armed:
             return armed
+        self.job_results[env.get('BUILDKITE_JOB_ID', '')] = dict(state='finished', exit_status=1)
         events = [dict(id=dict(testSummary=dict(label='//pkg:' + name)),
                        testSummary=dict(overallStatus=status))
                   for name, status in summaries.items()]
@@ -151,7 +160,7 @@ class GateTest(unittest.TestCase):
         self.assertEqual([(s['state'], s['context']) for s in world.records],
                          [('failure', 'flaky-changed-test: //pkg:t')])
         self.assertEqual(world.records[0]['description'], 'Passed only on retry: case_one')
-        self.assertEqual(world.records[0]['target_url'], 'https://ci.example/builds/1#job')
+        self.assertEqual(world.records[0]['target_url'], 'https://buildkite.com/owner/pipeline/builds/1#job')
 
     def test_a_target_added_to_an_existing_package_is_new(self):
         world = self.world(shell_test(), base=[rule('//pkg:other')])
@@ -198,7 +207,7 @@ class GateTest(unittest.TestCase):
         # Bazel cached the passing retry, so the rebuild sees nothing flaky.
         self.assertEqual(world.build(t='PASSED'), 1)
         self.assertIn('Passed only on retry: case_one', world.annotations[-1])
-        self.assertIn('https://ci.example/builds/1#job', world.annotations[-1])
+        self.assertIn('https://buildkite.com/owner/pipeline/builds/1#job', world.annotations[-1])
         self.assertEqual(len(world.records), 1)
         # A replay that does still say FLAKY is one failure, not two.
         self.assertEqual(world.build(t='FLAKY'), 1)
@@ -245,7 +254,7 @@ class GateTest(unittest.TestCase):
         self.assertEqual(world.records, [])
         for _ in range(2):
             self.assertEqual(world.build(t='PASSED'), 1)
-            self.assertIn('has not recorded its result: https://ci.example/builds/1#job',
+            self.assertIn('has not recorded its result: https://buildkite.com/owner/pipeline/builds/1#job',
                           world.annotations[-1])
 
     def test_a_record_write_is_retried(self):
@@ -254,11 +263,65 @@ class GateTest(unittest.TestCase):
         self.assertEqual(world.build(t='FLAKY'), 1)
         self.assertEqual([s['state'] for s in world.records], ['failure'])
 
-    def test_a_job_that_never_reached_the_gate_keeps_the_commit_red(self):
+    def test_a_killed_armed_job_does_not_poison_its_automatic_retry(self):
+        for exit_status in (-1, 143):
+            world = self.world(shell_test())
+            self.assertEqual(world.arm(dict(PR_BUILD, BUILDKITE_JOB_ID='killed')), 0)
+            world.job_results['killed'] = dict(state='finished', exit_status=exit_status,
+                                               retry_type='automatic', retried_in_job_uuid='job')
+            self.assertEqual(world.build(env=dict(PR_BUILD, BUILDKITE_RETRY_COUNT='1'), t='PASSED'), 0)
+            self.assertIn('#killed', world.annotations[-1])
+            self.assertEqual(world.annotation_styles[-1], 'warning')
+            self.assertEqual(world.build(t='PASSED'), 0)
+
+    def test_infrastructure_fault_allows_a_plain_rebuild(self):
         world = self.world(shell_test())
         self.assertEqual(world.arm(dict(PR_BUILD, BUILDKITE_JOB_ID='killed')), 0)
+        world.job_results['killed'] = dict(state='finished', exit_status=-1)
+        self.assertEqual(world.build(t='PASSED'), 0)
+
+    def test_manual_retry_and_unknown_job_cannot_clear_a_failed_write(self):
+        for result in (dict(state='finished', exit_status=1, retry_type='automatic',
+                            retried_in_job_uuid='job'),
+                       dict(state='canceled', exit_status=1),
+                       dict(state='finished', exit_status=1, retry_type='manual',
+                            retried_in_job_uuid='job'), dict(state='running', exit_status=None), None):
+            world = self.world(shell_test())
+            self.assertEqual(world.arm(dict(PR_BUILD, BUILDKITE_JOB_ID='other')), 0)
+            if result:
+                world.job_results['other'] = result
+            self.assertEqual(world.build(env=dict(PR_BUILD, BUILDKITE_RETRY_COUNT='1'), t='PASSED'), 1)
+            self.assertIn('has not recorded its result', world.annotations[-1])
+
+    def test_unavailable_job_lookup_fails_closed(self):
+        world = self.world(shell_test())
+        self.assertEqual(world.arm(dict(PR_BUILD, BUILDKITE_JOB_ID='other')), 0)
+        world.broken.add('curl')
         self.assertEqual(world.build(t='PASSED'), 1)
-        self.assertIn('#killed', world.annotations[-1])
+        self.assertIn('lookup failed', world.annotations[-1])
+
+    def test_partial_events_record_flakes_and_allow_infrastructure_recovery(self):
+        for flaky in (False, True):
+            world = self.world(shell_test(), changed=['pkg/t.sh'])
+            self.assertEqual(world.arm(), 0)
+            bep = world.report_dir / 'events.json'
+            events = [dict(id=dict(testResult=dict(label='//pkg:t')),
+                           testResult=dict(status=status)) for status in ('FAILED', 'PASSED')] if flaky else []
+            bep.write_text(''.join(json.dumps(event) + '\n' for event in events) + '{"id":')
+            self.assertEqual(gate.gate(bep, world.report_dir, str(world.root), PR_BUILD,
+                                       run=world.run, sleep=lambda seconds: None,
+                                       log=lambda message: None, interrupted=True), int(flaky))
+            self.assertEqual(world.build(t='PASSED'), int(flaky))
+
+    def test_incomplete_normal_run_fails_but_does_not_poison_the_rebuild(self):
+        world = self.world(shell_test())
+        self.assertEqual(world.arm(), 0)
+        bep = world.report_dir / 'events.json'
+        bep.write_text('')
+        self.assertEqual(gate.gate(bep, world.report_dir, str(world.root), PR_BUILD,
+                                   run=world.run, sleep=lambda seconds: None,
+                                   log=lambda message: None), 1)
+        self.assertEqual(world.build(t='PASSED'), 0)
 
     def test_a_generated_file_in_data_does_not_block_classification(self):
         out = ('//pkg:out', dict(type='GENERATED_FILE', generatedFile=dict(name='//pkg:out')))
@@ -520,8 +583,17 @@ class ReportTest(unittest.TestCase):
             script.write_text(original)
             shutil.copyfile(root / '.buildkite/steps/clippy-manual-targets.sh',
                             folder / 'clippy-manual-targets.sh')
-            (folder / 'ci-env.sh').write_text('''bazel_verify_only() {
-  if [[ "$1" == "test" ]]; then return "$TEST_STATUS"; fi
+            ci_env = (root / '.buildkite/steps/ci-env.sh').read_text()
+            finalizer = ci_env[ci_env.index('_CI_STEP_EXIT_TRAP='):ci_env.index('_ci_remote_on_term()')]
+            (folder / 'ci-env.sh').write_text(finalizer + '''
+_ci_remote_cleanup_step_watchdog() { :; }
+_ci_execlog_print_summary() { :; }
+trap 'exit 143' TERM
+bazel_verify_only() {
+  if [[ "$1" == "test" ]]; then
+    if [[ "$TEST_STATUS" == term ]]; then kill -TERM "$$"; fi
+    return "$TEST_STATUS"
+  fi
 }
 ''')
             (folder / 'report-flaky-tests.py').write_text('''import os, pathlib, sys
@@ -553,6 +625,15 @@ sys.exit(int(os.environ['GATE_STATUS']))
                 result = subprocess.run(['bash', str(script)], env=env, capture_output=True)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 self.assertTrue(marker.exists())
+                self.assertTrue(gate_marker.exists())
+            # SIGTERM reaches the gate through the real CI finalizer, preserving
+            # 143 for an infrastructure retry unless recording itself failed.
+            for gate_status, expected in ((0, 143), (1, 1)):
+                gate_marker.unlink(missing_ok=True)
+                result = subprocess.run(['bash', str(script)],
+                                        env=dict(env, TEST_STATUS='term', GATE_STATUS=str(gate_status)),
+                                        capture_output=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
                 self.assertTrue(gate_marker.exists())
             # A commit that cannot be marked stops the step before any test.
             marker.unlink()

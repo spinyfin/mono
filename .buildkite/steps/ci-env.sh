@@ -286,6 +286,11 @@ _ci_on_exit() {
   fi
   _ci_remote_cleanup_step_watchdog
   _ci_execlog_print_summary
+  # A finalizer can make an infrastructure interruption a normal hard failure
+  # when retrying would hide a result it could not persist.
+  if [[ -n "${_CI_STEP_EXIT_STATUS:-}" ]]; then
+    exit "$_CI_STEP_EXIT_STATUS"
+  fi
   return "$rc"
 }
 

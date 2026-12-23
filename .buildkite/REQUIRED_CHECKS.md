@@ -125,11 +125,30 @@ retry: push a fix, not an empty commit.
 **Lost records.** Before the tests, the step writes a pending
 `flaky-gate-run` commit status for the job, and fails without testing if it
 cannot. The gate turns it to `success` only once it has stored everything the
-test run showed. A later build that finds another job's status still pending
-fails, because that job may have seen a failure that nothing records. This
-covers a failed status write, and also a job cancelled or lost with its agent
-after it marked the commit: push a new commit. If the other job is still
-running, rebuild once it finishes.
+test run showed. An EXIT handler also runs the gate after an interruption,
+including the remote-execution SIGTERM handler. It collects completed events
+from a partial BEP (ignoring a truncated final event), records known flaky
+results, and resolves the marker when those writes succeed. An incomplete BEP
+fails the original normal run but does not permanently poison a rebuild.
+
+For a hard agent loss, no handler can run. A later build checks the unresolved
+job in the public pipeline's Buildkite job data, including retried jobs
+(`/data/jobs.json?include_retried_jobs=true` beneath its build URL). A confirmed
+infrastructure interruption (agent loss, SIGTERM, cancellation, timeout, or the
+exact job automatically retried by the infrastructure retry rules) produces a
+warning annotation and resolves that job's marker. Its unrecorded results are
+unavailable; any flaky-test failures already recorded on the commit still apply.
+Both automatic retries and ordinary rebuilds can therefore recover from an
+infrastructure interruption without a new commit.
+
+An ordinary failed record write still blocks later builds, including manual
+retries. The EXIT handler changes an interruption to exit 1 if it cannot record
+the results, so it is not eligible for an infrastructure retry. An exit 1 is
+never exempted, even if Buildkite also reports cancellation or a retry. Running
+jobs, missing job data, unreadable responses, and unknown job outcomes remain
+blocking; rebuild once a running job finishes or the lookup recovers. The
+public job-data lookup needs no additional credential; a private pipeline
+would need an authenticated job lookup before using this recovery path.
 
 **When it cannot tell.** If the merge base, the changed files or Bazel's answer
 cannot be had, the step fails with the reason rather than passing. The affected

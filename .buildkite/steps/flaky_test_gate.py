@@ -25,8 +25,9 @@ later build of the commit reads those records and fails on them.
 A record that cannot be stored would be lost for good, so `flaky_test_gate.py
 arm`, run before the tests, first writes a pending marker for the job. The gate
 resolves it only once it has stored everything the test run showed. A build
-that finds another job's marker unresolved fails: that job may have seen a
-failure that nothing records.
+that finds another job's marker unresolved checks its Buildkite result. An
+infrastructure interruption warns and permits recovery; ordinary failures
+and unknown job results remain blocking.
 
 Anything this cannot determine fails the step.
 """
@@ -49,6 +50,7 @@ if _STEPS_DIR not in sys.path:
 
 import bep_test_events
 import mac_app_build_decision as decision
+from flaky_gate_interruptions import interrupted_job, warn_interrupted
 from nativelink_grafana_publish import parse_repo_slug
 
 CannotDecide = decision.CannotDecide
@@ -95,13 +97,17 @@ def is_branch_build(env):
 def flaky_targets(bep):
     """The labels Bazel marked FLAKY in this test run."""
     try:
-        events = bep_test_events.load_test_events(bep)
+        events = bep_test_events.load_test_events(bep, allow_partial=True)
     except (OSError, ValueError, KeyError) as error:
         raise CannotDecide('cannot read the test events: %s' % error)
-    if not events.finished:
-        raise CannotDecide('the test events are incomplete: %s' % bep)
-    return sorted({label for (label, _), summary in events.summaries.items()
-                   if summary.get('overallStatus') == 'FLAKY'})
+    flaky = {label for (label, _), summary in events.summaries.items()
+             if summary.get('overallStatus') == 'FLAKY'}
+    # The summary can be missing if Bazel died just after caching the retry.
+    for (label, _), attempts in events.results.items():
+        statuses = {event['testResult'].get('status') for event in attempts}
+        if 'FLAKY' in statuses or ('PASSED' in statuses and statuses - {'PASSED'}):
+            flaky.add(label)
+    return sorted(flaky), events.finished
 
 
 # --- The records kept on the commit -----------------------------------------
@@ -399,7 +405,7 @@ def arm(root, env, run=subprocess.run, sleep=time.sleep,
 
 
 def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
-         log=lambda message: print(message, flush=True)):
+         log=lambda message: print(message, flush=True), interrupted=False):
     """Return the step's exit status: 0 to leave it as it is, 1 to fail it."""
     if not is_branch_build(env):
         log('[flaky-gate] main, merge-queue, release or tag build: retried tests do not fail this step')
@@ -420,17 +426,29 @@ def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
         problems.append('cannot read what earlier builds of this commit recorded: %s' % error)
     for other in unresolved:
         if other != job_url:
+            try:
+                if interrupted_job(other, job_url, run):
+                    warn_interrupted(other, env, run, log)
+                    write_status(slug, sha, MARKER_CONTEXT, 'success',
+                                 'Infrastructure interruption; warning reported', other, run, sleep)
+                    continue
+            except CannotDecide as error:
+                problems.append(str(error))
             problems.append('another job ran tests on this commit and has not recorded its result: %s. '
-                            'If it is still running, rebuild once it finishes. Otherwise a failure it '
-                            'saw may be lost, and only a new commit is judged afresh.' % other)
+                            'If it is still running, rebuild once it finishes. An ordinary failed '
+                            'record write requires a new commit.' % other)
     # Whether something this run's tests showed did not reach the commit.
     lost = False
     flaky = []
     try:
-        flaky = flaky_targets(bep)
+        flaky, finished = flaky_targets(bep)
+        if not finished and not interrupted:
+            problems.append('the test events are incomplete: %s' % bep)
     except CannotDecide as error:
-        problems.append(str(error))
-        lost = True
+        if not interrupted:
+            problems.append(str(error))
+        else:
+            log('[flaky-gate] interrupted before readable test events: %s' % error)
 
     failures = [{'target': target, 'why': record.get('description', ''), 'cases': [], 'logs': [],
                  'url': record.get('target_url', '')}
@@ -501,4 +519,7 @@ def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
 if __name__ == '__main__':
     if sys.argv[1:] == ['arm']:
         sys.exit(arm(os.getcwd(), os.environ))
-    sys.exit(gate(Path(sys.argv[1]), Path(sys.argv[2]), os.getcwd(), os.environ))
+    interrupted = sys.argv[1:2] == ['--interrupted']
+    arguments = sys.argv[2:] if interrupted else sys.argv[1:]
+    sys.exit(gate(Path(arguments[0]), Path(arguments[1]), os.getcwd(), os.environ,
+                  interrupted=interrupted))
