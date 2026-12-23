@@ -200,4 +200,102 @@ final class ExperimentRegistryPickerTests: XCTestCase {
         let wire = Data(#"{"master_switch_on":true,"experiments":[{"key":"delta_rereview"}],"outcomes":{}}"#.utf8)
         XCTAssertNil(ExperimentOutcomesReport.parse(data: wire))
     }
+
+    func testTokenUsageExposesReviewFixEvidenceV1AndReviewFindingRevisionPrimaryStage() throws {
+        var report = try decodeWireReport(#"""
+        {
+          "master_switch_on": true,
+          "experiments": [
+            {"key":"review_fix_evidence_v1","state":"off","lane":"worker_prompt","splits":true,
+             "primary_stage":"review_finding_revision",
+             "description":"Treatment review-finding revisions start with compact findings anchors, affected diff hunks, and recorded test outcomes pinned to the reviewed commit; control revisions get today's prompt."}
+          ],
+          "outcomes": {"experiment":"review_fix_evidence_v1","primary_stage":"review_finding_revision","arms":[]}
+        }
+        """#)
+        report.outcomes.comparable = true
+        report.outcomes.arms = [
+            ArmOutcomes(
+                arm: "treatment",
+                outcomes: FamilyOutcomeMetrics(
+                    families: 20,
+                    mergedFamilies: 18,
+                    mergeRate: 0.9,
+                    firstAttemptCiPassRate: 0.85,
+                    revisionsPerFamily: 1.1,
+                    reviewFindingsPerPr: 1.4,
+                    tokensPerMergedFamily: 3_200_000,
+                    stageTokens: [
+                        StageTokens(
+                            stage: "review_finding_revision",
+                            totalTokens: 16_200_000,
+                            meanTokensPerMergedFamily: 900_000,
+                            medianTokensPerMergedFamily: 800_000
+                        )
+                    ]
+                ),
+                byDriver: []
+            ),
+            ArmOutcomes(
+                arm: "control",
+                outcomes: FamilyOutcomeMetrics(
+                    families: 20,
+                    mergedFamilies: 18,
+                    mergeRate: 0.9,
+                    firstAttemptCiPassRate: 0.83,
+                    revisionsPerFamily: 1.2,
+                    reviewFindingsPerPr: 1.5,
+                    tokensPerMergedFamily: 3_600_000,
+                    stageTokens: [
+                        StageTokens(
+                            stage: "review_finding_revision",
+                            totalTokens: 23_400_000,
+                            meanTokensPerMergedFamily: 1_300_000,
+                            medianTokensPerMergedFamily: 1_150_000
+                        )
+                    ]
+                ),
+                byDriver: []
+            ),
+        ]
+        report.outcomes.deltas = ExperimentOutcomeDeltas(
+            firstAttemptCiPassRate: 0.02,
+            medianTimeToMergeSecs: -120,
+            revisionsPerFamily: -0.1,
+            reviewFindingsPerPr: -0.1,
+            tokensPerMergedFamily: -400_000,
+            stageTokens: [
+                StageTokens(
+                    stage: "review_finding_revision",
+                    totalTokens: nil,
+                    meanTokensPerMergedFamily: -400_000,
+                    medianTokensPerMergedFamily: -350_000
+                )
+            ]
+        )
+
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let roundTripped = try XCTUnwrap(ExperimentOutcomesReport.parse(data: try encoder.encode(report)))
+
+        model.requestExperimentOutcomes(ExperimentOutcomesQuery(experiment: "review_fix_evidence_v1"))
+        let reqId = try lastRequestId()
+        model.receiveExperimentOutcomes(roundTripped, requestId: reqId)
+
+        let options = model.experimentPickerOptions(observed: [])
+        XCTAssertTrue(options.contains(where: { $0.label == "review_fix_evidence_v1 (off)" }))
+
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "review_fix_evidence_v1",
+            usageReport: nil,
+            outcomesReport: roundTripped,
+            registryEntries: model.experimentRegistry.entries,
+            masterSwitchOn: model.experimentRegistry.masterSwitchOn,
+            estimateUsd: false
+        )
+        XCTAssertEqual(snapshot.primaryStage, "review_finding_revision")
+        XCTAssertEqual(snapshot.stateLabel, "off · lane worker_prompt")
+        let stageRow = try XCTUnwrap(snapshot.outcomeRows.first(where: { $0.id == "outcome-stage-review_finding_revision" }))
+        XCTAssertEqual(stageRow.detail, "Primary stage; mean over fully measured merged families")
+    }
 }

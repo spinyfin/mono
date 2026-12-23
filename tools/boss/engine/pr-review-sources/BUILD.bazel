@@ -13,6 +13,7 @@ rust_library(
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
+        "//tools/boss/engine/review-fix-brief:__pkg__",
         "//tools/boss/engine/review-guide:__pkg__",
         "//tools/boss/engine/review-guide-workspace:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",

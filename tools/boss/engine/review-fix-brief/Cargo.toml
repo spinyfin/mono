@@ -1,0 +1,26 @@
+[package]
+name = "boss-review-fix-brief"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+bon = { workspace = true }
+boss-ci-log-reader = { path = "../ci-log-reader" }
+boss-conflict-diagnosis = { path = "../conflict-diagnosis" }
+boss-engine-unified-patch = { path = "../unified-patch" }
+boss-pr-review = { path = "../pr-review" }
+boss-pr-review-sources = { path = "../pr-review-sources" }
+boss-protocol = { path = "../../protocol" }
+boss-work-db = { path = "../work-db" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+boss-prose-vocabulary = { path = "../prose-vocabulary" }
+boss-work-db-test-support = { path = "../work-db-test-support" }
+rusqlite = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }

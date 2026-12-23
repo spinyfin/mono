@@ -2452,3 +2452,349 @@ async fn codex_reasoning_effort_applies_across_family_stages_records_arm_and_eff
         );
     }
 }
+
+#[tokio::test]
+async fn review_fix_evidence_v1_treats_only_review_finding_revisions_and_preserves_control_parity() {
+    use crate::feature_flags::{
+        FeatureFlagsStore, REVIEW_FIX_EVIDENCE_V1_AB_SPLIT_FLAG, REVIEW_FIX_EVIDENCE_V1_EXPERIMENT,
+        TOKEN_EXPERIMENTS_FLAG,
+    };
+    use crate::work::{
+        FakePrStateChecker, PrOpenState, PrSourceCaptureTrigger, ReviewBatchCreateInput, ReviewBatchMemberCreateInput,
+        SubmitWorkerProposalInput, TreatmentApplication,
+    };
+    use boss_pr_review::{
+        ConsolidatedFinding, ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingSeverity, ReviewOrigin,
+        SupervisorVerdict, render_revision_instructions,
+    };
+    use boss_pr_review_sources::{ChangeKind, SourceFile, SourceOmission, SourcePacket};
+    use boss_protocol::{
+        CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX,
+        CreateExecutionInput, CreateRevisionInput, ProposalKind, ReviewBatchMemberRole, ReviewBatchMemberStatus,
+        ReviewBatchPhase, ReviewClassification, ReviewProfile, ReviewVerdictProposalPayload,
+    };
+    use boss_work_db_test_support::WorkDbFixtures;
+
+    const BASE_SHA: &str = "1111111111111111111111111111111111111111";
+    const REVIEWED_SHA: &str = "2222222222222222222222222222222222222222";
+    const PR_URL: &str = "https://github.com/org/repo/pull/88";
+
+    let workspace = tempfile::tempdir().unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
+    let product_id = crate::test_support::create_product(&db);
+    let parent = crate::test_support::create_test_chore(&db, product_id.clone(), "parent task");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?2, pr_head_sha = ?3 WHERE id = ?1",
+            rusqlite::params![parent.id, PR_URL, REVIEWED_SHA],
+        )
+        .unwrap();
+
+    let reviewer_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(parent.id.clone())
+                .kind(ExecutionKind::PrReview)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .build(),
+        )
+        .unwrap();
+    let (batch, _members) = db
+        .create_review_batch(
+            ReviewBatchCreateInput::builder()
+                .cycle_root_id(parent.id.clone())
+                .pr_url(PR_URL)
+                .pr_number(88)
+                .phase(ReviewBatchPhase::PreMerge)
+                .target_sha(REVIEWED_SHA)
+                .base_sha(BASE_SHA)
+                .classification(
+                    ReviewClassification::builder()
+                        .changed_files(Vec::new())
+                        .complexity_flags(Vec::new())
+                        .has_production_code(true)
+                        .metadata_missing(Vec::new())
+                        .production_languages(Vec::new())
+                        .profile(ReviewProfile::Standard)
+                        .subsystem_buckets(Vec::new())
+                        .build(),
+                )
+                .build(),
+            &[ReviewBatchMemberCreateInput::builder()
+                .attempt(1)
+                .provider_effort("high")
+                .requested_driver("claude")
+                .resolved_model("claude-sonnet-4-6")
+                .role(ReviewBatchMemberRole::Supervisor)
+                .status(ReviewBatchMemberStatus::Reported)
+                .execution_id(reviewer_exec.id.clone())
+                .build()],
+        )
+        .unwrap();
+    let verdict = SupervisorVerdict::builder()
+        .batch_id(batch.id.clone())
+        .pr_url(PR_URL)
+        .target_sha(REVIEWED_SHA)
+        .phase(ReviewBatchPhase::PreMerge)
+        .summary("Fix boundary check.")
+        .revision_warranted(true)
+        .findings(vec![
+            ConsolidatedFinding::builder()
+                .id("C1")
+                .severity(ReviewFindingSeverity::High)
+                .category(ReviewFindingCategory::Correctness)
+                .confidence(ReviewFindingConfidence::High)
+                .file("src/lib.rs")
+                .location("L2")
+                .title("Off-by-one boundary check")
+                .detail("UNIQUE_SPAWN_DETAIL_BODY")
+                .sources(vec!["claude-1".into()])
+                .build(),
+        ])
+        .contradictions(Vec::new())
+        .build();
+    let proposal_json = serde_json::to_string(&ReviewVerdictProposalPayload {
+        batch_id: batch.id.clone(),
+        verdict: serde_json::to_value(&verdict).unwrap(),
+    })
+    .unwrap();
+    let submitted = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &reviewer_exec.id,
+            work_item_id: &parent.id,
+            idempotency_key: "verdict-88",
+            kind: ProposalKind::ReviewVerdict,
+            payload_json: &proposal_json,
+        })
+        .unwrap()
+        .unwrap();
+
+    let instructions = render_revision_instructions(&verdict.to_review_result(), ReviewOrigin { pr_number: Some(88) });
+    let revision = db
+        .fixture_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(parent.id.clone())
+                .description(instructions.clone())
+                .created_via(format!("{CREATED_VIA_PR_REVIEW_PREFIX}{}", submitted.proposal.id))
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO pr_review_verdicts (
+                id, execution_id, work_item_id, head_sha, findings_count,
+                revision_warranted, gate_outcome, revision_task_id, created_at,
+                batch_id, proposal_id
+             ) VALUES ('rvv_spawn_88', ?1, ?2, ?3, 1, 1, 'completed_with_findings', ?4, '100', ?5, ?6)",
+            rusqlite::params![
+                reviewer_exec.id,
+                parent.id,
+                REVIEWED_SHA,
+                revision.id,
+                batch.id,
+                submitted.proposal.id,
+            ],
+        )
+        .unwrap();
+    let packet = SourcePacket::builder()
+        .schema_version(4)
+        .canonical_pr_url(PR_URL)
+        .pr_number(88)
+        .title("Widget bounds")
+        .base_repository("org/repo")
+        .head_repository("org/repo")
+        .observed_base_sha(BASE_SHA)
+        .merge_base_sha(BASE_SHA)
+        .head_sha(REVIEWED_SHA)
+        .files(vec![SourceFile {
+            path: "src/lib.rs".into(),
+            previous_path: None,
+            change_kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 1,
+            patch: Some("@@ -1,3 +1,3 @@\n fn ok(n: usize) -> bool {\n-    n < 10\n+    n <= 10\n }".into()),
+            before: None,
+            after: None,
+        }])
+        .omissions(Vec::<SourceOmission>::new())
+        .build();
+    db.persist_pr_review_guide_source_capture(&parent.id, 1, PrSourceCaptureTrigger::Poller, &packet)
+        .unwrap();
+
+    let rev_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(revision.id.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .pr_url(PR_URL)
+                .build(),
+        )
+        .unwrap();
+
+    // 1. Flag OFF baseline vs Control arm -> byte-for-byte identical prompt.
+    let flags_dir = tempfile::tempdir().unwrap();
+    let flags = std::sync::Arc::new(FeatureFlagsStore::new(flags_dir.path().join("flags.toml")));
+    flags.load().unwrap();
+
+    let disabled = compose_worker_spawn(
+        &db,
+        "worker-rev-off",
+        &rev_exec,
+        &WorkItem::Task(revision.clone()),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .feature_flags(flags.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert!(!disabled.prompt_text.contains("## Pinned review-fix evidence"));
+
+    let mut control_arms = ExperimentArmSet::new();
+    control_arms.insert(REVIEW_FIX_EVIDENCE_V1_EXPERIMENT, ExperimentArm::Control);
+    let control = compose_worker_spawn(
+        &db,
+        "worker-rev-ctl",
+        &rev_exec,
+        &WorkItem::Task(revision.clone()),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .experiment_arms(control_arms)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        disabled.prompt_text, control.prompt_text,
+        "control arm must be byte-for-byte identical to flag-off baseline"
+    );
+    assert_eq!(
+        control.applications.get(REVIEW_FIX_EVIDENCE_V1_EXPERIMENT),
+        Some(&TreatmentApplication::not_applied("control"))
+    );
+
+    // 2. Treatment arm on review-finding revision -> renders pinned evidence and records Applied.
+    flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
+    flags.set(REVIEW_FIX_EVIDENCE_V1_EXPERIMENT, true).unwrap();
+    flags.set(REVIEW_FIX_EVIDENCE_V1_AB_SPLIT_FLAG, false).unwrap();
+    let treated = compose_worker_spawn(
+        &db,
+        "worker-rev-trt",
+        &rev_exec,
+        &WorkItem::Task(revision.clone()),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .feature_flags(flags.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert!(treated.prompt_text.contains("## Pinned review-fix evidence"));
+    assert!(treated.prompt_text.contains("`src/lib.rs` (findings: `C1`)"));
+    assert_eq!(treated.prompt_text.matches("UNIQUE_SPAWN_DETAIL_BODY").count(), 1);
+    assert_eq!(
+        treated.applications.get(REVIEW_FIX_EVIDENCE_V1_EXPERIMENT),
+        Some(&TreatmentApplication::applied(Some("prompt")))
+    );
+
+    // 3. Non-review-finding revisions (CI-fix, post-merge) record `not_review_finding_revision` and keep baseline prompt.
+    for other_via in [
+        format!("{CREATED_VIA_CI_FIX_PREFIX}crm_none"),
+        format!("{CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX}prp_post"),
+    ] {
+        let other_rev = db
+            .fixture_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(parent.id.clone())
+                    .description("Other revision work.")
+                    .created_via(other_via.clone())
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+        let other_exec = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(other_rev.id.clone())
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .repo_remote_url("git@github.com:org/repo.git")
+                    .pr_url(PR_URL)
+                    .build(),
+            )
+            .unwrap();
+        let other_composed = compose_worker_spawn(
+            &db,
+            "worker-rev-other",
+            &other_exec,
+            &WorkItem::Task(other_rev),
+            workspace.path(),
+            None,
+            WorkerSpawnOpts::builder()
+                .review_signal_checks(|_| &[])
+                .feature_flags(flags.clone())
+                .build(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !other_composed.prompt_text.contains("## Pinned review-fix evidence"),
+            "{other_via}"
+        );
+        assert_eq!(
+            other_composed.applications.get(REVIEW_FIX_EVIDENCE_V1_EXPERIMENT),
+            Some(&TreatmentApplication::not_applied("not_review_finding_revision")),
+            "{other_via}"
+        );
+    }
+
+    // 4. Missing verdict falls back cleanly to baseline prompt and records `missing_review_verdict`.
+    let unlinked_rev = db
+        .fixture_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(parent.id.clone())
+                .description(instructions)
+                .created_via(format!("{CREATED_VIA_PR_REVIEW_PREFIX}prp_nonexistent"))
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+    let unlinked_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(unlinked_rev.id.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .pr_url(PR_URL)
+                .build(),
+        )
+        .unwrap();
+    let fallback = compose_worker_spawn(
+        &db,
+        "worker-rev-fallback",
+        &unlinked_exec,
+        &WorkItem::Task(unlinked_rev),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .feature_flags(flags)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert!(!fallback.prompt_text.contains("## Pinned review-fix evidence"));
+    assert_eq!(
+        fallback.applications.get(REVIEW_FIX_EVIDENCE_V1_EXPERIMENT),
+        Some(&TreatmentApplication::not_applied("missing_review_verdict"))
+    );
+}

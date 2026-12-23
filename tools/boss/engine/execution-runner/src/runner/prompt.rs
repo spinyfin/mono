@@ -148,6 +148,12 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// the `ci_fix_detailed_brief` arm recorded at launch.
     #[builder(default)]
     ci_fix_detailed_brief: bool,
+    /// When true, a pre-merge review-finding revision prompt includes pinned
+    /// review-fix evidence from [`Self::review_fix_evidence`]. Set from the
+    /// `review_fix_evidence_v1` arm recorded at launch.
+    #[builder(default)]
+    review_fix_evidence_v1: bool,
+    review_fix_evidence: Option<&'a boss_review_fix_brief::ReviewFixEvidence>,
     #[builder(default)]
     review_finding_ids: Vec<String>,
 }
@@ -286,6 +292,8 @@ fn compose_execution_prompt_body(
         ci_build_decision,
         ci_as_checkleft,
         ci_fix_detailed_brief,
+        review_fix_evidence_v1,
+        review_fix_evidence,
         review_finding_ids,
     } = params;
     let bazel_workspace = if remote_workspace {
@@ -479,6 +487,8 @@ fn compose_execution_prompt_body(
                     .ci_as_build(ci_as_build)
                     .ci_as_checkleft(ci_as_checkleft)
                     .ci_fix_detailed_brief(ci_fix_detailed_brief)
+                    .review_fix_evidence_v1(review_fix_evidence_v1)
+                    .maybe_review_fix_evidence(review_fix_evidence)
                     .worker_terminal_protocol(worker_terminal_protocol)
                     .build(),
                 applications,
@@ -1336,7 +1346,7 @@ fn compose_investigation_directive() -> String {
 /// rendering from the bespoke composers is lifted into the shared revision
 /// directive rather than duplicated across three nearly-identical prompts.
 #[derive(bon::Builder)]
-struct RevisionDirectiveOpts {
+struct RevisionDirectiveOpts<'a> {
     #[builder(default)]
     append_fix_commits: bool,
     #[builder(default)]
@@ -1354,6 +1364,9 @@ struct RevisionDirectiveOpts {
     ci_as_build: bool,
     ci_as_checkleft: bool,
     ci_fix_detailed_brief: bool,
+    #[builder(default)]
+    review_fix_evidence_v1: bool,
+    review_fix_evidence: Option<&'a boss_review_fix_brief::ReviewFixEvidence>,
     worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol,
 }
 
@@ -1363,7 +1376,7 @@ fn compose_revision_directive(
     workspace_path: &Path,
     attempts: (Option<&ConflictResolution>, Option<&CiRemediation>),
     merge_order_preservation: &[String],
-    opts: RevisionDirectiveOpts,
+    opts: RevisionDirectiveOpts<'_>,
     applications: &mut crate::work::TreatmentApplications,
 ) -> String {
     let (conflict_attempt, ci_attempt) = attempts;
@@ -1381,6 +1394,8 @@ fn compose_revision_directive(
         ci_as_build,
         ci_as_checkleft,
         ci_fix_detailed_brief,
+        review_fix_evidence_v1,
+        review_fix_evidence,
         worker_terminal_protocol,
     } = opts;
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
@@ -1674,6 +1689,12 @@ fn compose_revision_directive(
                  Address this specific diagnosis before pushing — this is the PR's single coordinator-granted extra CI-repair attempt.\n"
             ));
         }
+    }
+    if review_fix_evidence_v1
+        && boss_review_fix_brief::is_review_finding_revision(&execution.kind, work_item)
+        && let Some(evidence) = review_fix_evidence
+    {
+        out.push_str(&boss_review_fix_brief::render_review_fix_evidence(evidence));
     }
     out
 }

@@ -55,5 +55,5 @@ pub use review_verdicts::{
     REVIEW_GATE_OUTCOME_DROPPED_DUPLICATE_HEAD, REVIEW_GATE_OUTCOME_GAVE_UP,
     REVIEW_GATE_OUTCOME_REVISION_CREATION_FAILED, REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
     REVIEW_GATE_OUTCOME_SKIPPED_NOOP, REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN, REVIEW_GATE_OUTCOME_STALE_HEAD,
-    ReviewVerdict, ReviewVerdictInput, is_informative_gate_outcome,
+    ReviewVerdict, ReviewVerdictInput, RevisionReviewVerdictRecord, is_informative_gate_outcome,
 };

@@ -38,6 +38,8 @@ mod reconcile_history;
 
 #[path = "compose_prompt_tests/proposal_guidance.rs"]
 mod proposal_guidance;
+#[path = "compose_prompt_tests/review_fix_evidence.rs"]
+mod review_fix_evidence;
 #[path = "compose_prompt_tests/revision_rebase.rs"]
 mod revision_rebase;
 #[path = "compose_prompt_tests/slim_worker_brief.rs"]

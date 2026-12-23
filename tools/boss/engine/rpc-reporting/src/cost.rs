@@ -1662,6 +1662,36 @@ mod tests {
                 .all(|entry| entry.key != "claude_lean_environment_v2"),
             "claude_lean_environment_v2 is retired and must not remain listed"
         );
+        let listed_review_fix = report
+            .experiments
+            .iter()
+            .find(|entry| entry.key == boss_feature_flags::REVIEW_FIX_EVIDENCE_V1_EXPERIMENT)
+            .expect("review_fix_evidence_v1 is listed");
+        assert_eq!(listed_review_fix.state, "off", "review_fix_evidence_v1 ships inert");
+        assert_eq!(
+            listed_review_fix.primary_stage.as_deref(),
+            Some("review_finding_revision")
+        );
+        let (_, review_fix_payload) = ask_experiment(
+            &state,
+            Some(boss_feature_flags::REVIEW_FIX_EVIDENCE_V1_EXPERIMENT),
+            "req-review-fix-evidence",
+        )
+        .await;
+        let FrontendEvent::ExperimentOutcomesReport {
+            report: review_fix_report,
+        } = review_fix_payload
+        else {
+            panic!("expected ExperimentOutcomesReport, got {review_fix_payload:?}");
+        };
+        assert_eq!(
+            review_fix_report.outcomes.experiment.as_deref(),
+            Some(boss_feature_flags::REVIEW_FIX_EVIDENCE_V1_EXPERIMENT)
+        );
+        assert_eq!(
+            review_fix_report.outcomes.primary_stage.as_deref(),
+            Some("review_finding_revision")
+        );
         let listed = report
             .experiments
             .iter()

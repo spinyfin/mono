@@ -127,6 +127,7 @@ members = [
   "tools/boss/engine/planner-validation",
   "tools/boss/engine/pr-review",
   "tools/boss/engine/pr-review-sources",
+  "tools/boss/engine/review-fix-brief",
   "tools/boss/engine/review-guide",
   "tools/boss/engine/review-guide-workspace",
   "tools/boss/engine/proposal-validation",

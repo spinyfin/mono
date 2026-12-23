@@ -14,5 +14,6 @@ pub use ci_failure_classifications::{CiFailureClassificationInsertInput, CiFailu
 pub use ci_main_red_wait::{CiMainRedWait, ResolvedMainRedWake};
 pub use ci_merge_rebase::CiMergeRebase;
 pub use ci_repair_outcomes::{
-    CiRepairBandaid, CiRepairCiResult, CiRepairExclusion, CiRepairOutcome, CiRepairOutcomeTotals, CiRepairPush,
+    CiHeadFirstObservation, CiRepairBandaid, CiRepairCiResult, CiRepairExclusion, CiRepairOutcome,
+    CiRepairOutcomeTotals, CiRepairPush, TaskHeadSnapshot,
 };

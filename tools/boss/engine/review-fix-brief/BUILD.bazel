@@ -1,0 +1,42 @@
+load("@mono_crates_rs//boss-review-fix-brief:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "review-fix-brief",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_review_fix_brief",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/execution-runner:__pkg__",
+    ],
+    deps = [
+        "//tools/boss/engine/ci-log-reader",
+        "//tools/boss/engine/conflict-diagnosis",
+        "//tools/boss/engine/pr-review",
+        "//tools/boss/engine/pr-review-sources",
+        "//tools/boss/engine/unified-patch",
+        "//tools/boss/engine/work-db",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "review-fix-brief_test",
+    size = "small",
+    crate = ":review-fix-brief",
+    edition = "2024",
+    deps = [
+        "//tools/boss/engine/prose-vocabulary",
+        "//tools/boss/engine/work-db-test-support",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

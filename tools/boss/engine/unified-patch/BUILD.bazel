@@ -12,6 +12,7 @@ rust_library(
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/merge-intent-review:__pkg__",
         "//tools/boss/engine/pr-diff:__pkg__",
+        "//tools/boss/engine/review-fix-brief:__pkg__",
     ],
 )
 

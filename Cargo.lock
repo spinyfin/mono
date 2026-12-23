@@ -2099,6 +2099,7 @@ dependencies = [
  "boss-progression-brief",
  "boss-prose-vocabulary",
  "boss-protocol",
+ "boss-review-fix-brief",
  "boss-review-guide",
  "boss-tmux",
  "boss-work-db",
@@ -2512,6 +2513,29 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "x509-parser",
+]
+
+[[package]]
+name = "boss-review-fix-brief"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bon",
+ "boss-ci-log-reader",
+ "boss-conflict-diagnosis",
+ "boss-engine-unified-patch",
+ "boss-pr-review",
+ "boss-pr-review-sources",
+ "boss-prose-vocabulary",
+ "boss-protocol",
+ "boss-work-db",
+ "boss-work-db-test-support",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tracing",
 ]
 
 [[package]]

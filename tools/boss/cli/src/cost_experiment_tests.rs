@@ -1440,3 +1440,52 @@ fn family_token_line_reports_token_side_credit_billed_families() {
         "expected token-side credit-billed count in token line: {text}"
     );
 }
+
+#[test]
+fn review_fix_evidence_v1_exposes_primary_stage_review_finding_revision_and_family_metrics() {
+    let mut report = experiment_report(Some("review_fix_evidence_v1"), true);
+    report.experiments = vec![
+        boss_protocol::ExperimentListEntry::builder()
+            .key("review_fix_evidence_v1")
+            .state("off")
+            .splits(true)
+            .lane("worker_prompt")
+            .primary_stage("review_finding_revision")
+            .description(
+                "Treatment review-finding revisions start with compact findings anchors, affected diff hunks, and recorded test outcomes pinned to the reviewed commit; control revisions get today's prompt.",
+            )
+            .build(),
+    ];
+    report.outcomes.primary_stage = Some("review_finding_revision".to_owned());
+    report.outcomes.comparable = true;
+    report.outcomes.not_comparable_reason = None;
+    report.outcomes.deltas = Some(
+        boss_protocol::ExperimentOutcomeDeltas::builder()
+            .estimated_usd_per_merged_family(-1.20)
+            .median_estimated_usd_per_merged_family(-0.90)
+            .tokens_per_merged_family(-450_000.0)
+            .median_tokens_per_merged_family(-380_000.0)
+            .first_attempt_ci_pass_rate(0.02)
+            .median_time_to_ready_secs(-120.0)
+            .revisions_per_family(-0.15)
+            .review_findings_per_pr(-0.20)
+            .stage_tokens(vec![boss_protocol::StageTokensDelta {
+                stage: "review_finding_revision".to_owned(),
+                mean_tokens_per_merged_family: Some(-400_000.0),
+                median_tokens_per_merged_family: Some(-350_000.0),
+                mean_estimated_usd_per_merged_family: Some(-1.10),
+                median_estimated_usd_per_merged_family: Some(-0.85),
+            }])
+            .build(),
+    );
+
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(text.contains("review_fix_evidence_v1"), "{text}");
+    assert!(text.contains("lane worker_prompt"), "{text}");
+    assert!(
+        text.contains(
+            "Primary stage review_finding_revision (treatment - control): estimated cost/merged family -$1.10 (median -$0.85); tokens/merged family -400,000 (median -350,000)"
+        ),
+        "{text}"
+    );
+}
