@@ -370,6 +370,14 @@ impl WorkDb {
         let conn = self.connect()?;
         let run_id = resolve_run_id_for_execution_hooks(&conn, execution_id)?;
         let before = crate::usage_generation::run_usage_fingerprint(&conn, execution_id, run_id.as_deref())?;
+        let is_bedrock = match run_id.as_deref() {
+            Some(id) => crate::bedrock_budget::is_bedrock_run(&conn, id)?,
+            None => false,
+        };
+        let prev_bedrock = match (is_bedrock, run_id.as_deref()) {
+            (true, Some(id)) => crate::bedrock_budget::read_run_snapshot(&conn, id)?,
+            _ => None,
+        };
         // Attempts retain usage even if they fail, are cancelled, or have no
         // work-run row yet. The execution binding keeps retries independent.
         let attempt_updated = {
@@ -481,6 +489,14 @@ impl WorkDb {
             boss_protocol::DEFAULT_NO_TOKEN_USAGE_REASON,
             usage_updated_at,
         ])?;
+        if is_bedrock && let Some(next_bedrock) = crate::bedrock_budget::read_run_snapshot(&conn, &run_id)? {
+            crate::bedrock_budget::record_snapshot_delta(
+                &conn,
+                prev_bedrock.as_ref(),
+                &next_bedrock,
+                usage_updated_at,
+            )?;
+        }
         if before != crate::usage_generation::run_usage_fingerprint(&conn, execution_id, Some(&run_id))? {
             self.note_usage_changed();
         }

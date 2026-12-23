@@ -559,6 +559,12 @@ enum DispatchAction {
         #[command(flatten)]
         args: traffic_split::PacingArgs,
     },
+    /// Show or set the monthly Bedrock dollar limit (whole US dollars; 0 blocks all new launches).
+    BedrockBudget {
+        /// Set the monthly limit in whole US dollars (`0` stops all new Bedrock launches; no unlimited value).
+        #[arg(long, value_name = "USD")]
+        set: Option<u32>,
+    },
     /// Items without live work, grouped by the reason they are waiting.
     Stuck {
         /// Only include items that entered their current stuck or parked state
@@ -1730,6 +1736,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Dispatch {
             action: DispatchAction::Pacing { args },
         } => traffic_split::run_pacing(&cli.socket_path, cli.json, args).await,
+        Command::Dispatch {
+            action: DispatchAction::BedrockBudget { set },
+        } => traffic_split::run_bedrock_budget(&cli.socket_path, cli.json, set).await,
         Command::Flags { action } => flags::run(&cli.socket_path, cli.json, action).await,
         Command::Devices { action } => devices::run(&cli.socket_path, cli.json, action).await,
         Command::Ci { action } => ci::run(&cli.socket_path, cli.json, action).await,

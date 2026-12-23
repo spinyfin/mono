@@ -759,7 +759,7 @@ struct DriverQuotaRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if case .notTracked = entry.outcome {
-                Text("Budget is enforced on AWS; no quota probe is available.")
+                Text("No provider quota probe is available; Boss enforces a local monthly dollar limit (estimate at list price, not the AWS bill).")
                     .font(.caption).foregroundStyle(.secondary)
             }
             DisclosureGroup("Details") {

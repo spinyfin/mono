@@ -398,6 +398,82 @@ struct BedrockMaxWorkersSetting: Equatable, Sendable {
     }
 }
 
+/// Monthly Bedrock dollar limit and estimated spend snapshot on
+/// `driver_traffic_split_result`. Figures are estimates at API list price,
+/// never the AWS bill.
+enum BedrockBudgetState: String, Equatable, Sendable {
+    case ok
+    case nearLimit = "near_limit"
+    case limitReached = "limit_reached"
+    case unavailable
+}
+
+struct BedrockMonthlyBudgetStatus: Equatable, Sendable {
+    var monthKey: String
+    var limitUsd: Int?
+    var spentMicrousd: Int?
+    var spendIncomplete: Bool = false
+    var state: BedrockBudgetState
+    var held: Bool
+    var reason: String? = nil
+    var resetsAtEpochS: Int
+    var unmeasuredRuns: Int = 0
+    var unpricedModels: [String] = []
+    var legacyAttributedRuns: Int = 0
+
+    static func formatMicrousd(_ microusd: Int) -> String {
+        let negative = microusd < 0
+        let absValue = abs(microusd)
+        let cents = (absValue + 9_999) / 10_000
+        let dollars = cents / 100
+        let rem = String(format: "%02d", cents % 100)
+        return negative ? "-$\(dollars).\(rem)" : "$\(dollars).\(rem)"
+    }
+
+    var summary: String {
+        let spend: String
+        if let spentMicrousd {
+            spend = spendIncomplete
+                ? "at least \(Self.formatMicrousd(spentMicrousd))"
+                : Self.formatMicrousd(spentMicrousd)
+        } else {
+            spend = "unavailable"
+        }
+        let limit = limitUsd.map { "$\($0).00" } ?? "unreadable"
+        let suffix: String
+        switch state {
+        case .ok: suffix = ""
+        case .nearLimit: suffix = " — near limit"
+        case .limitReached: suffix = " — held (limit reached)"
+        case .unavailable: suffix = " — held (spend unavailable)"
+        }
+        return "\(spend) / \(limit) in \(monthKey) (estimate at list price, not the AWS bill)\(suffix)"
+    }
+
+    static func decode(_ raw: [String: Any]) -> BedrockMonthlyBudgetStatus? {
+        guard let monthKey = raw["month_key"] as? String,
+              let stateRaw = raw["state"] as? String,
+              let state = BedrockBudgetState(rawValue: stateRaw),
+              let held = (raw["held"] as? NSNumber)?.boolValue,
+              let resetsAtEpochS = (raw["resets_at_epoch_s"] as? NSNumber)?.intValue else {
+            return nil
+        }
+        return BedrockMonthlyBudgetStatus(
+            monthKey: monthKey,
+            limitUsd: (raw["limit_usd"] as? NSNumber)?.intValue,
+            spentMicrousd: (raw["spent_microusd"] as? NSNumber)?.intValue,
+            spendIncomplete: (raw["spend_incomplete"] as? NSNumber)?.boolValue ?? false,
+            state: state,
+            held: held,
+            reason: raw["reason"] as? String,
+            resetsAtEpochS: resetsAtEpochS,
+            unmeasuredRuns: (raw["unmeasured_runs"] as? NSNumber)?.intValue ?? 0,
+            unpricedModels: raw["unpriced_models"] as? [String] ?? [],
+            legacyAttributedRuns: (raw["legacy_attributed_runs"] as? NSNumber)?.intValue ?? 0
+        )
+    }
+}
+
 /// Additive routing snapshot on `driver_traffic_split_result`. Older
 /// payloads omit these fields; `empty` is that decode.
 struct DriverEffectiveRouting: Equatable, Sendable {
@@ -407,6 +483,7 @@ struct DriverEffectiveRouting: Equatable, Sendable {
     var pacing: [DriverPacingStatus] = []
     var bedrockConcurrency: BedrockConcurrencyLimit? = nil
     var bedrockMaxWorkers: BedrockMaxWorkersSetting? = nil
+    var bedrockBudget: BedrockMonthlyBudgetStatus? = nil
 
     static let empty = DriverEffectiveRouting(effective: nil, exclusions: [], allUnavailable: false, pacing: [])
 
@@ -423,7 +500,9 @@ struct DriverEffectiveRouting: Equatable, Sendable {
             bedrockConcurrency: (payload["bedrock_concurrency"] as? [String: Any])
                 .flatMap(BedrockConcurrencyLimit.decode),
             bedrockMaxWorkers: (payload["bedrock_max_workers"] as? [String: Any])
-                .flatMap(BedrockMaxWorkersSetting.decode)
+                .flatMap(BedrockMaxWorkersSetting.decode),
+            bedrockBudget: (payload["bedrock_budget"] as? [String: Any])
+                .flatMap(BedrockMonthlyBudgetStatus.decode)
         )
     }
 }

@@ -114,14 +114,15 @@ pub(crate) fn refresh_execution_driver_decision_conn(
                 dispatch_wait_reason = NULL,
                 dispatch_wait_since = NULL
           WHERE id = ?1
-            AND (dispatch_not_before_source IN (?2, ?3, ?4, ?5)
-                 OR (dispatch_not_before_source IS NULL AND ?6 = 1))",
+            AND (dispatch_not_before_source IN (?2, ?3, ?4, ?5, ?6)
+                 OR (dispatch_not_before_source IS NULL AND ?7 = 1))",
         params![
             execution_id,
             boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA,
             boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
             boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_KIRO_CONCURRENCY,
             boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY,
+            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_BEDROCK_BUDGET,
             i32::from(previous.as_ref().is_some_and(|p| p.reason == REASON_ALLOCATION_WAIT)),
         ],
     )?;

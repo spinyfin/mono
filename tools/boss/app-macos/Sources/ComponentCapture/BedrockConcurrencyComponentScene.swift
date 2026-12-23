@@ -24,6 +24,9 @@ enum BedrockConcurrencyComponentScene {
         "cap-disabled",
         "older-engine",
         "levels",
+        "budget-near-limit",
+        "budget-limit-reached",
+        "budget-unavailable",
     ]
 
     static let scene = ComponentCaptureScene(
@@ -51,6 +54,15 @@ enum BedrockConcurrencyComponentScene {
             ]) { _, new in new }
         }
         var maximum: [String: Any] = ["max_workers": 2, "upper_bound": 8, "cap_enabled": true]
+        var budget: [String: Any] = [
+            "month_key": "2026-12",
+            "limit_usd": 200,
+            "spent_microusd": 42_150_000,
+            "spend_incomplete": false,
+            "state": "ok",
+            "held": false,
+            "resets_at_epoch_s": now + 86_400 * 8,
+        ]
         switch state {
         case "partial", "paused":
             limit["probe_active_secs"] = 1081
@@ -82,11 +94,27 @@ enum BedrockConcurrencyComponentScene {
         case "cap-disabled":
             maximum["cap_enabled"] = false
             payload["bedrock_max_workers"] = maximum
+            payload["bedrock_budget"] = budget
             return payload
         case "older-engine":
             limit["max_limit"] = 1
             payload["bedrock_concurrency"] = limit
             return payload
+        case "budget-near-limit":
+            budget["spent_microusd"] = 185_500_000
+            budget["state"] = "near_limit"
+            budget["reason"] = "Bedrock spend is at 92% of the monthly dollar limit ($185.50 / $200.00 estimate at list price, not the AWS bill); resets 2027-01-01 00:00 +01:00."
+        case "budget-limit-reached":
+            budget["spent_microusd"] = 204_250_000
+            budget["state"] = "limit_reached"
+            budget["held"] = true
+            budget["reason"] = "Bedrock monthly dollar limit reached ($204.25 / $200.00 estimate at list price, not the AWS bill); resets 2027-01-01 00:00 +01:00."
+        case "budget-unavailable":
+            budget["spent_microusd"] = NSNull()
+            budget["spend_incomplete"] = true
+            budget["state"] = "unavailable"
+            budget["held"] = true
+            budget["reason"] = "Cannot establish Bedrock monthly spend: Bedrock usage capture is off (bedrock_usage_capture=false), so monthly spend cannot be established."
         default:
             break
         }
@@ -95,6 +123,7 @@ enum BedrockConcurrencyComponentScene {
         }
         payload["bedrock_concurrency"] = limit
         payload["bedrock_max_workers"] = maximum
+        payload["bedrock_budget"] = budget
         return payload
     }
 
@@ -165,6 +194,7 @@ enum BedrockConcurrencyComponentScene {
                 } else {
                     DriverTrafficSplitRow()
                 }
+                BedrockMonthlyBudgetControl()
             }
             DriverQuotaSection()
         }

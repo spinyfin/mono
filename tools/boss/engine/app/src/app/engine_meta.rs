@@ -756,8 +756,15 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if (name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG
-                || name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
+            if name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG {
+                if let Err(err) = server_state.work_db.set_bedrock_usage_capture(enabled) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
+            if (name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
                 || name == boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG
                 || name == boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG
                 || name == boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG
@@ -1266,8 +1273,15 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if (name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG
-                || name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
+            if name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG {
+                if let Err(err) = server_state.work_db.set_bedrock_usage_capture(enabled) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
+            if (name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
                 || name == boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG
                 || name == boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG
                 || name == boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG
@@ -2193,6 +2207,44 @@ async fn reply_review_drivers(ctx: Dispatch, proposed: ReviewDrivers, result: an
         }
         Err(err) => {
             log_review_drivers(&proposed, Some(&err));
+            send_work_error(&sink, &request_id, err);
+        }
+    }
+}
+
+pub(super) async fn handle_set_bedrock_monthly_budget(ctx: Dispatch, req: FrontendRequest) {
+    let Dispatch {
+        server_state,
+        work_db,
+        sink,
+        request_id,
+        peer_pid,
+        ..
+    } = ctx;
+    let FrontendRequest::SetBedrockMonthlyBudget { limit_usd } = req else {
+        unreachable!()
+    };
+    let before = work_db.bedrock_monthly_budget_status().ok().and_then(|s| s.limit_usd);
+    match work_db.set_bedrock_monthly_budget_usd(limit_usd) {
+        Ok(status) => {
+            let caller_class = server_state.flag_change_caller_class(peer_pid, DEFAULT_FLAG_CHANGE_SOURCE);
+            boss_engine_runtime::audit::record_event(
+                "bedrock_monthly_budget_changed",
+                &serde_json::json!({
+                    "action": "set",
+                    "caller_class": caller_class,
+                    "setting": boss_work_db::METADATA_KEY_BEDROCK_MONTHLY_BUDGET_USD,
+                    "old_value": before,
+                    "new_value": status.limit_usd,
+                    "request_id": request_id,
+                }),
+            );
+            server_state.execution_coordinator.kick();
+            let event = server_state.publish_and_traffic_split_event().await;
+            send_response(&sink, &request_id, event);
+        }
+        Err(err) => {
+            tracing::warn!(limit_usd, %err, "bedrock_monthly_budget: rejected");
             send_work_error(&sink, &request_id, err);
         }
     }

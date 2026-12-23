@@ -112,6 +112,127 @@ pub struct BedrockConcurrencyLimit {
     pub last_signal: Option<String>,
 }
 
+/// Default monthly dollar limit for Bedrock, in whole US dollars.
+pub const DEFAULT_BEDROCK_MONTHLY_BUDGET_USD: u32 = 200;
+/// Percentage of the monthly dollar limit at which the near-limit condition fires.
+pub const BEDROCK_BUDGET_NEAR_LIMIT_PERCENT: u32 = 90;
+/// One US dollar expressed in integer microdollars (`1_000_000` microusd = `$1.00`).
+pub const MICROUSD_PER_USD: i64 = 1_000_000;
+
+/// Status of the monthly Bedrock dollar limit, evaluated from list-price estimates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BedrockBudgetState {
+    /// Estimated month-to-date spend is below 90% of the limit.
+    Ok,
+    /// Estimated month-to-date spend is at least 90% and below 100% of the limit.
+    NearLimit,
+    /// Estimated month-to-date spend has reached or exceeded the limit (including `$0`).
+    LimitReached,
+    /// Spend or limit cannot be established; new Bedrock launches fail closed.
+    Unavailable,
+}
+
+impl BedrockBudgetState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::NearLimit => "near_limit",
+            Self::LimitReached => "limit_reached",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Live monthly Bedrock dollar limit and estimated spend snapshot.
+///
+/// Spend is an **estimate at API list price**, never the AWS bill. Integer
+/// microdollars preserve exact `Eq` semantics and avoid floating-point drift
+/// when summing runs or comparing against the configured limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct BedrockMonthlyBudgetStatus {
+    /// Current calendar month in the host's local time zone (`YYYY-MM`).
+    pub month_key: String,
+    /// Configured monthly limit in whole US dollars (`0` blocks all new launches).
+    /// `None` only when the stored setting itself is unreadable (fails closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<u32>,
+    /// Month-to-date estimated spend in microdollars (ceil-rounded per entry).
+    /// `None` when no total can be computed (e.g. usage capture off or unreadable data).
+    /// When `spend_incomplete` is true alongside `Some`, this is a known lower bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_microusd: Option<i64>,
+    /// True when `spent_microusd` is missing or only a partial lower bound.
+    #[serde(default)]
+    #[builder(default)]
+    pub spend_incomplete: bool,
+    pub state: BedrockBudgetState,
+    /// True when new Bedrock launches are currently blocked (`limit_reached` or `unavailable`).
+    pub held: bool,
+    /// Operator-facing explanation when held or near the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Unix epoch seconds when the current local calendar month resets (00:00 on the 1st of next month).
+    pub resets_at_epoch_s: i64,
+    /// Current-month launched Bedrock runs missing complete token usage.
+    #[serde(default)]
+    #[builder(default)]
+    pub unmeasured_runs: u32,
+    /// Distinct current-month Bedrock model ids missing from the pricing table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub unpriced_models: Vec<String>,
+    /// Current-month Bedrock runs dated from `work_runs` timestamps because no
+    /// per-month `bedrock_monthly_usage` rows existed for them.
+    #[serde(default)]
+    #[builder(default)]
+    pub legacy_attributed_runs: u32,
+}
+
+impl BedrockMonthlyBudgetStatus {
+    /// Estimated month-to-date spend in USD, when known (possibly partial if `spend_incomplete`).
+    pub fn spent_usd(&self) -> Option<f64> {
+        self.spent_microusd.map(|micro| micro as f64 / MICROUSD_PER_USD as f64)
+    }
+
+    /// Format a whole or fractional dollar figure for display (`$12.34`).
+    pub fn format_microusd(microusd: i64) -> String {
+        let negative = microusd < 0;
+        let abs = microusd.unsigned_abs();
+        let cents = abs.div_ceil(10_000);
+        let dollars = cents / 100;
+        let rem = cents % 100;
+        if negative {
+            format!("-${dollars}.{rem:02}")
+        } else {
+            format!("${dollars}.{rem:02}")
+        }
+    }
+
+    /// One-line summary noting the list-price estimate disclaimer.
+    pub fn summary(&self) -> String {
+        let spend = match (self.spent_microusd, self.spend_incomplete) {
+            (Some(micro), true) => format!("at least {}", Self::format_microusd(micro)),
+            (Some(micro), false) => Self::format_microusd(micro),
+            (None, _) => "unavailable".to_owned(),
+        };
+        let limit = self
+            .limit_usd
+            .map_or_else(|| "unreadable".to_owned(), |usd| format!("${usd}.00"));
+        let state = match self.state {
+            BedrockBudgetState::Ok => "",
+            BedrockBudgetState::NearLimit => " — near limit",
+            BedrockBudgetState::LimitReached => " — held (limit reached)",
+            BedrockBudgetState::Unavailable => " — held (spend unavailable)",
+        };
+        format!(
+            "{spend} / {limit} in {} (estimate at list price, not the AWS bill){state}",
+            self.month_key
+        )
+    }
+}
+
 impl BedrockConcurrencyLimit {
     /// No free slot: unpinned work that hashes to Bedrock overflows to other
     /// eligible drivers, and pinned work waits.
@@ -173,6 +294,9 @@ pub struct DriverEffectiveRouting {
     /// Absent on payloads from engines that cannot set the maximum.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bedrock_max_workers: Option<BedrockMaxWorkersSetting>,
+    /// Monthly Bedrock dollar limit and list-price spend snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bedrock_budget: Option<BedrockMonthlyBudgetStatus>,
     /// Per-driver short-window concurrency pacing state and reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]

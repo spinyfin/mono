@@ -58,7 +58,9 @@ impl AvailabilityFingerprint {
                     match condition.kind {
                         boss_protocol::ConditionKind::CiInfrastructureFailure
                         | boss_protocol::ConditionKind::CiStalled
-                        | boss_protocol::ConditionKind::DriverCreditState => {}
+                        | boss_protocol::ConditionKind::DriverCreditState
+                        | boss_protocol::ConditionKind::BedrockBudgetNearLimit
+                        | boss_protocol::ConditionKind::BedrockBudgetHeld => {}
                         boss_protocol::ConditionKind::DriverQuotaNearLimit => {
                             condition.evidence = stabilize_near_limit_evidence(&condition.evidence);
                         }
@@ -343,7 +345,13 @@ impl ServerState {
             .filter(|p| p.cap == Some(0))
             .filter_map(|p| p.resume_at_epoch_s.or(p.resets_at_epoch_s))
             .filter(|until| *until > now);
-        match blocked_until.chain(pacing_until).min() {
+        let budget_until = availability
+            .bedrock_budget
+            .iter()
+            .filter(|b| b.held && b.state == boss_protocol::BedrockBudgetState::LimitReached && b.limit_usd != Some(0))
+            .map(|b| b.resets_at_epoch_s)
+            .filter(|until| *until > now);
+        match blocked_until.chain(pacing_until).chain(budget_until).min() {
             Some(until) => {
                 let delay = Duration::from_secs(u64::try_from(until.saturating_sub(now).max(0)).unwrap_or(0));
                 wheel.schedule_after(RESET_DEADLINE_ID, delay);

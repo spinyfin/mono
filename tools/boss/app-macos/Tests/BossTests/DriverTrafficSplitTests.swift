@@ -306,6 +306,45 @@ final class DriverTrafficSplitTests: XCTestCase {
         XCTAssertEqual(bedrock.limitNote, "Adaptive concurrency is off; the limit is fixed.")
     }
 
+    func testDecodesBedrockMonthlyBudgetAndFormatsEstimate() throws {
+        let routing = DriverEffectiveRouting.decode(from: [
+            "bedrock_budget": [
+                "month_key": "2026-12",
+                "limit_usd": 200,
+                "spent_microusd": 185_500_000,
+                "spend_incomplete": false,
+                "state": "near_limit",
+                "held": false,
+                "reason": "Bedrock spend is at 92% of the monthly dollar limit.",
+                "resets_at_epoch_s": 1_798_761_600,
+            ],
+        ])
+        let budget = try XCTUnwrap(routing.bedrockBudget)
+        XCTAssertEqual(budget.limitUsd, 200)
+        XCTAssertEqual(budget.state, .nearLimit)
+        XCTAssertFalse(budget.held)
+        XCTAssertEqual(
+            budget.summary,
+            "$185.50 / $200.00 in 2026-12 (estimate at list price, not the AWS bill) — near limit"
+        )
+
+        let unavailable = try XCTUnwrap(BedrockMonthlyBudgetStatus.decode([
+            "month_key": "2026-12",
+            "limit_usd": 200,
+            "spend_incomplete": true,
+            "state": "unavailable",
+            "held": true,
+            "reason": "Bedrock usage capture is off.",
+            "resets_at_epoch_s": 1_798_761_600,
+        ]))
+        XCTAssertTrue(unavailable.held)
+        XCTAssertEqual(
+            unavailable.summary,
+            "unavailable / $200.00 in 2026-12 (estimate at list price, not the AWS bill) — held (spend unavailable)"
+        )
+        XCTAssertNil(DriverEffectiveRouting.decode(from: [:]).bedrockBudget)
+    }
+
     @MainActor
     private func renderAndAssertStructure(
         split: DriverTrafficSplit,

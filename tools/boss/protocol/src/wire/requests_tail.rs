@@ -455,6 +455,14 @@ macro_rules! remaining_requests {
             /// replies with [`crate::FrontendEvent::DriverTrafficSplitResult`].
             SetBedrockMaxWorkers { max_workers: u32 },
 
+            /// Set the monthly Bedrock dollar limit in whole US dollars (`0` blocks
+            /// all new Bedrock launches; there is no unlimited value). Replies with
+            /// [`FrontendEvent::DriverTrafficSplitResult`] including the live
+            /// `bedrock_budget` snapshot.
+            SetBedrockMonthlyBudget {
+                limit_usd: u32,
+            },
+
             /// Set (or clear) a work item's per-PR `tasks.ci_attempt_budget`
             /// override. Pass `Some(n)` (clamped server-side to `0..=10`) or
             /// `None` (clear → product default applies). Backs

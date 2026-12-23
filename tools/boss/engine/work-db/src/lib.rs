@@ -808,6 +808,7 @@ mod auto_merge;
 mod auto_merge_migration;
 mod auto_stop_notice;
 mod automations;
+mod bedrock_budget;
 pub mod bg_coordinator;
 mod bg_cross_product_target;
 mod bg_repair_misfiled;
@@ -1036,6 +1037,10 @@ pub use auto_merge::{
     RecordAutoMergeDecisionInput,
 };
 pub use automations::AutomationFireRecord;
+pub use bedrock_budget::{
+    BEDROCK_BUDGET_UNAVAILABLE_RECHECK_SECS, BEDROCK_MONTHLY_USAGE_MIGRATION_ID,
+    METADATA_KEY_BEDROCK_MONTHLY_BUDGET_USD,
+};
 pub use board_patch::WorkRuntimePatch;
 pub use boothby::{BoothbyActionContext, BoothbyActionGuard};
 pub use candidate_review::enqueue_candidate_review_in_transaction;

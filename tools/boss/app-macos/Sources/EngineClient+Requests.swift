@@ -147,6 +147,16 @@ extension EngineClient {
         ], returnRetainedRequestId: true)
     }
 
+    /// Set the monthly Bedrock dollar limit in whole US dollars (`0` blocks
+    /// all new Bedrock launches; there is no unlimited value). Replies with
+    /// `driver_traffic_split_result`.
+    func sendSetBedrockMonthlyBudget(limitUsd: Int) {
+        sendLine([
+            "type": "set_bedrock_monthly_budget",
+            "limit_usd": limitUsd,
+        ])
+    }
+
     /// Ask the engine for the per-driver provider quota snapshot — what
     /// each driver's own provider reports the maintainer has consumed of the
     /// current subscription window.

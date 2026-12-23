@@ -56,6 +56,10 @@ extension ChatViewModel {
         engine.sendSetCodexSolPercentage(percentage)
     }
 
+    func setBedrockMonthlyBudget(limitUsd: Int) {
+        engine.sendSetBedrockMonthlyBudget(limitUsd: max(0, limitUsd))
+    }
+
     /// Ask the engine for the configured pre-merge reviewer pair and eligible
     /// review drivers.
     func refreshReviewDrivers() {

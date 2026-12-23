@@ -174,6 +174,7 @@ private struct EngineConfigPane: View {
                 } else {
                     DriverTrafficSplitRow()
                 }
+                BedrockMonthlyBudgetControl()
                 Stepper(value: Binding(
                     get: { chatModel.codexSolPercentage },
                     set: { chatModel.setCodexSolPercentage($0) }
@@ -513,6 +514,103 @@ struct BedrockConcurrencyNote: View {
         .foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// Monthly Bedrock dollar limit editor and live list-price spend summary,
+/// rendered beside the Bedrock concurrency status in Driver Traffic settings.
+struct BedrockMonthlyBudgetControl: View {
+    @EnvironmentObject private var chatModel: ChatViewModel
+    @State private var limitDraft = ""
+    @State private var error: String?
+    @State private var isEditing = false
+
+    private var budget: BedrockMonthlyBudgetStatus? {
+        chatModel.driverEffectiveRouting.bedrockBudget
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let budget {
+                Text("Bedrock monthly limit: \(budget.summary)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(statusColor(budget.state))
+                    .fixedSize(horizontal: false, vertical: true)
+                if let reason = budget.reason {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(statusColor(budget.state))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text("Bedrock monthly limit: unavailable from engine (estimate at list price, not the AWS bill)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Text("Monthly limit (USD)")
+                TextField("200", text: $limitDraft, onEditingChanged: { editing in
+                    isEditing = editing
+                })
+                .labelsHidden()
+                .accessibilityLabel("Bedrock monthly limit in USD")
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 96)
+                .monospacedDigit()
+                Button("Save") {
+                    save()
+                }
+                .disabled(parsedDraft == nil)
+            }
+            if let error {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            Text("Estimated spend at API list price, not the AWS bill. Resets at midnight on the 1st of each calendar month in the host's local time zone. Zero stops all new Bedrock launches; there is no unlimited value. Runs already in progress finish, so spend can overshoot by the work in flight.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 2)
+        .onAppear { syncDraft(from: budget?.limitUsd) }
+        .onChange(of: budget?.limitUsd) { _, newValue in
+            if !isEditing {
+                syncDraft(from: newValue)
+            }
+        }
+    }
+
+    private var parsedDraft: Int? {
+        let trimmed = limitDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.allSatisfy(\.isASCII), trimmed.allSatisfy(\.isNumber),
+              let value = Int(trimmed), value >= 0, value <= Int(UInt32.max) else {
+            return nil
+        }
+        return value
+    }
+
+    private func syncDraft(from limitUsd: Int?) {
+        limitDraft = limitUsd.map(String.init) ?? ""
+        error = nil
+    }
+
+    private func save() {
+        guard let value = parsedDraft else {
+            error = "Enter a non-negative whole dollar amount (0 stops all new Bedrock launches)."
+            return
+        }
+        error = nil
+        isEditing = false
+        chatModel.setBedrockMonthlyBudget(limitUsd: value)
+    }
+
+    private func statusColor(_ state: BedrockBudgetState) -> Color {
+        switch state {
+        case .ok: return .secondary
+        case .nearLimit: return .orange
+        case .limitReached, .unavailable: return .red
+        }
     }
 }
 
