@@ -1640,6 +1640,13 @@ impl ServerState {
             feature_flags.is_enabled(boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG),
         )?;
         work_db.set_metadata(
+            boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG)
+                .to_string(),
+        )?;
+        work_db.repair_terminal_run_rows()?;
+        work_db.set_metadata(
             boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG)

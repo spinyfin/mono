@@ -1308,6 +1308,13 @@ fn tombstone_orphaned_remediation_in_tx(tx: &rusqlite::Transaction<'_>, task_id:
         "UPDATE tasks SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
         params![task_id, now],
     )?;
+    let execution_ids = tx
+        .prepare(
+            "SELECT id FROM work_executions WHERE work_item_id = ?1
+         AND status IN ('queued', 'ready', 'waiting_dependency', 'claimed')",
+        )?
+        .query_map([task_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     tx.execute(
         "UPDATE work_executions
          SET status = 'cancelled',
@@ -1317,6 +1324,12 @@ fn tombstone_orphaned_remediation_in_tx(tx: &rusqlite::Transaction<'_>, task_id:
            AND status IN ('queued', 'ready', 'waiting_dependency', 'claimed')",
         params![task_id, now],
     )?;
+    if crate::terminal_run_closure::enabled(tx)? {
+        for id in execution_ids {
+            let execution = query_execution(tx, &id)?.context("cancelled remediation execution disappeared")?;
+            crate::terminal_run_closure::close_open_runs(tx, &execution)?;
+        }
+    }
     Ok(())
 }
 
@@ -1546,6 +1559,76 @@ mod test_support {
 mod scope_tombstone_tests {
     use super::*;
     use crate::test_support::{create_test_chore_manual, create_test_product, open_db};
+
+    #[test]
+    fn tombstoned_remediation_closes_prior_run_in_the_same_transaction() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let task = create_test_chore_manual(&db, product.id, "obsolete remediation");
+        let execution = crate::test_support::create_ready_chore_execution(&db, task.id.clone());
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO work_runs(id, execution_id, agent_id, status, created_at, started_at)
+            VALUES ('old-attempt', ?1, 'worker', 'active', '100', '100')",
+                [&execution.id],
+            )
+            .unwrap();
+        for commit in [false, true] {
+            let mut conn = db.connect().unwrap();
+            let tx = conn.transaction().unwrap();
+            tombstone_orphaned_remediation_in_tx(&tx, &task.id, "200").unwrap();
+            let run = crate::query_run(&tx, "old-attempt").unwrap().unwrap();
+            assert_eq!(run.status, "cancelled");
+            assert_eq!(run.finished_at.as_deref(), Some("200"));
+            assert_eq!(
+                crate::query_execution(&tx, &execution.id).unwrap().unwrap().finished_at,
+                run.finished_at
+            );
+            if commit {
+                tx.commit().unwrap();
+                drop(conn);
+                assert_eq!(
+                    db.list_runs(&execution.id).unwrap()[0].finished_at.as_deref(),
+                    Some("200")
+                );
+            } else {
+                tx.rollback().unwrap();
+                drop(conn);
+                assert_eq!(db.get_execution(&execution.id).unwrap().status, ExecutionStatus::Ready);
+                assert!(db.list_runs(&execution.id).unwrap()[0].finished_at.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_run_closure_disabled_tombstones_remediation_without_closing_prior_run() {
+        let (_dir, db) = open_db();
+        db.set_metadata(boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG, "false")
+            .unwrap();
+        let product = create_test_product(&db);
+        let task = create_test_chore_manual(&db, product.id, "obsolete remediation");
+        let execution = crate::test_support::create_ready_chore_execution(&db, task.id.clone());
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO work_runs(id, execution_id, agent_id, status, created_at, started_at)
+             VALUES ('old-attempt', ?1, 'worker', 'active', '100', '100')",
+                [&execution.id],
+            )
+            .unwrap();
+        let mut conn = db.connect().unwrap();
+        let tx = conn.transaction().unwrap();
+        tombstone_orphaned_remediation_in_tx(&tx, &task.id, "200").unwrap();
+        tx.commit().unwrap();
+        drop(conn);
+        let terminal = db.get_execution(&execution.id).unwrap();
+        assert_eq!(terminal.status, ExecutionStatus::Cancelled);
+        assert_eq!(terminal.finished_at.as_deref(), Some("200"));
+        let run = db.list_runs(&execution.id).unwrap().remove(0);
+        assert_eq!(run.status, "active");
+        assert!(run.finished_at.is_none());
+    }
 
     #[test]
     fn orphaned_scope_decision_removes_metrics_and_suppression() {

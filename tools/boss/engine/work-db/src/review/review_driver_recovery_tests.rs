@@ -289,8 +289,25 @@ fn completed_report_finishes_all_held_batch_and_retains_findings() {
         for driver in ["agy", "codex", "claude"] {
             hold(&db, driver, Some(4 * 86400));
         }
+        let held_execution = agy_slot(&db, &batch).execution_id.unwrap();
+        // A previous attempt can leave an active run behind while the execution
+        // is ready again. Cancelling the held reviewer must settle that history.
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO work_runs(id, execution_id, agent_id, status, created_at, started_at)
+             VALUES ('held-run', ?1, 'worker', 'active', '100', '100')",
+                [&held_execution],
+            )
+            .unwrap();
         db.set_review_driver_recovery(true).unwrap();
         db.reevaluate_review_batch_for_pool(&batch.id, 8).unwrap();
+        let run = db.list_runs(&held_execution).unwrap().remove(0);
+        let execution = db.get_execution(&held_execution).unwrap();
+        assert_eq!(execution.status, ExecutionStatus::Cancelled);
+        assert_eq!(run.status, "cancelled");
+        assert!(run.finished_at.is_some());
+        assert_eq!(run.finished_at, execution.finished_at);
         let finished = db.review_batch(&batch.id).unwrap().unwrap();
         assert_eq!(finished.status, ReviewBatchStatus::Applying);
         assert!(finished.quota_parked_reason.is_none());
@@ -456,7 +473,6 @@ fn explicit_cancel_with_a_completed_report_drops_the_member_and_finishes() {
     let batch = batch(&db);
     report(&db, &batch, serde_json::json!([]));
     let before = agy_slot(&db, &batch);
-    db.set_review_driver_recovery(true).unwrap();
     db.cancel_execution_with_provenance(
         before.execution_id.as_ref().unwrap(),
         crate::CancelExecutionOpts::builder().build(),
@@ -464,7 +480,19 @@ fn explicit_cancel_with_a_completed_report_drops_the_member_and_finishes() {
         Default::default(),
     )
     .unwrap();
-    db.reevaluate_review_batch_for_pool(&batch.id, 8).unwrap();
+    db.set_review_driver_recovery(true).unwrap();
+    let mut conn = db.connect().unwrap();
+    let tx = conn.transaction().unwrap();
+    let mut pending = crate::PendingEvents::new();
+    assert!(super::super::review_driver_completion::finish_if_all_held(&tx, &batch, &mut pending).unwrap());
+    assert!(
+        !pending
+            .into_events()
+            .iter()
+            .any(|event| matches!(event, boss_event_bus::Event::ExecutionTerminal { .. }))
+    );
+    tx.commit().unwrap();
+    drop(conn);
     let after = agy_slot(&db, &batch);
     assert_eq!(after.status, ReviewBatchMemberStatus::Failed);
     assert!(has_event(&db.connect().unwrap(), &after, "dropped").unwrap());
@@ -538,3 +566,45 @@ fn tooltip_hides_parked_reason_when_recovery_is_off() {
 
 #[path = "review_current_pair_tests.rs"]
 mod current_pair_tests;
+
+#[test]
+fn terminal_run_closure_disabled_cancels_held_reviewer_without_closing_run_or_terminal_event() {
+    let db = database();
+    db.set_metadata(boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG, "false")
+        .unwrap();
+    db.set_review_driver_recovery(false).unwrap();
+    let batch = batch(&db);
+    report(&db, &batch, serde_json::json!([]));
+    for driver in ["agy", "codex", "claude"] {
+        hold(&db, driver, Some(4 * 86400));
+    }
+    let execution_id = agy_slot(&db, &batch).execution_id.unwrap();
+    let mut conn = db.connect().unwrap();
+    conn.execute(
+        "INSERT INTO work_runs(id, execution_id, agent_id, status, created_at, started_at)
+         VALUES ('held-run', ?1, 'worker', 'active', '100', '100')",
+        [&execution_id],
+    )
+    .unwrap();
+    let tx = conn.transaction().unwrap();
+    let mut pending = crate::PendingEvents::new();
+    assert!(super::super::review_driver_completion::finish_if_all_held(&tx, &batch, &mut pending).unwrap());
+    assert!(
+        !pending
+            .into_events()
+            .iter()
+            .any(|event| matches!(event, boss_event_bus::Event::ExecutionTerminal { .. }))
+    );
+    tx.commit().unwrap();
+    drop(conn);
+    let execution = db.get_execution(&execution_id).unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Cancelled);
+    assert!(execution.finished_at.is_some());
+    let run = db.list_runs(&execution_id).unwrap().remove(0);
+    assert_eq!(run.status, "active");
+    assert!(run.finished_at.is_none());
+    assert_eq!(
+        db.review_batch(&batch.id).unwrap().unwrap().status,
+        ReviewBatchStatus::Applying
+    );
+}

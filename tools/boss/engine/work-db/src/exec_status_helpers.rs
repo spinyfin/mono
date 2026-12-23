@@ -124,20 +124,7 @@ pub(crate) fn stage_execution_terminal(
     task_id: &str,
 ) -> Result<()> {
     if let Some(execution) = query_execution(conn, execution_id)? {
-        // Every terminal path must settle detached worker runs, including PR
-        // delivery, no-op completion and cancellation. Preserve already closed
-        // attempts and any more specific outcome written by the terminalizer.
-        if execution.status.is_terminal() {
-            conn.execute(
-                "UPDATE work_runs SET status = ?2, finished_at = ?3
-                 WHERE execution_id = ?1 AND finished_at IS NULL",
-                params![
-                    execution_id,
-                    execution.status.as_str(),
-                    execution.finished_at.as_deref().unwrap_or(&now_string())
-                ],
-            )?;
-        }
+        crate::terminal_run_closure::close_open_runs(conn, &execution)?;
         crate::ci_repair_outcomes::record_terminal_execution(conn, &execution)?;
         crate::execution_guardrails::settle_active_waits_for_terminal_execution(conn, &execution)?;
         if execution.kind == ExecutionKind::PrReview {
@@ -201,26 +188,6 @@ pub(crate) fn stage_execution_status_changed(pending: &mut PendingEvents, execut
         task_id: execution.work_item_id.clone(),
         status: execution.status.to_string(),
     });
-}
-
-/// Publish an [`Event::ExecutionTerminal`] immediately — for the rarer
-/// terminal-write call sites that mutate `work_executions` through a plain
-/// (auto-committing) [`Connection`] rather than an explicit `Transaction`,
-/// so there is no commit to gate the publish on. Same field resolution as
-/// [`stage_execution_terminal`]; callers must invoke this only *after* the
-/// write that made the transition already succeeded.
-pub(crate) fn publish_execution_terminal(
-    bus: &EventBus,
-    conn: &Connection,
-    execution_id: &str,
-    task_id: &str,
-) -> Result<()> {
-    let mut pending = PendingEvents::new();
-    stage_execution_terminal(&mut pending, conn, execution_id, task_id)?;
-    for event in pending.into_events() {
-        bus.publish(event);
-    }
-    Ok(())
 }
 
 /// Demote a work item from `active` → `todo` only when it is still
