@@ -1676,6 +1676,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "boss-backoff",
  "boss-github",
  "boss-github-graphql-schema",
  "boss-observation-contracts",

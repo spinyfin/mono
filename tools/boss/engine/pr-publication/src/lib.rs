@@ -2,15 +2,17 @@
 //! time.
 //!
 //! [`DraftPrPublisher::reconcile`] takes a PR observation a caller already
-//! holds and does at most one `markPullRequestReadyForReview` mutation. It
-//! starts no loop and reads nothing from GitHub: retries happen when a caller
-//! next reconciles. Ownership, delivery, manual mode and retry state live in
+//! holds and does at most one `markPullRequestReadyForReview` mutation. Before
+//! mutating it reads the PR's current head and the base branch's required
+//! checks. It starts no loop: retries happen when a caller next reconciles.
+//! Ownership, delivery, manual mode and retry state live in
 //! [`WorkDb`], which callers update as PRs are created and delivered.
 //!
 //! It reads no creation setting, so turning draft creation off later does not
 //! strand drafts the engine already owns.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use boss_github::gh_runner::GhRunner;
@@ -20,12 +22,14 @@ use boss_work_db::{DraftAttemptFailure, DraftBlocker, DraftClaim, WorkDb};
 mod checks;
 mod github;
 
-pub use checks::{RequiredChecks, required_checks};
-pub use github::MARK_READY_MUTATION;
+pub use checks::{RequiredChecks, RequiredContexts, required_checks};
 use github::MarkReadyError;
+pub use github::{MARK_READY_MUTATION, PR_TARGET_QUERY};
 
 /// How long a claimed attempt holds off other callers.
 const CLAIM_LEASE_SECS: i64 = 300;
+/// How long the mutation may take, well inside the claim's lease.
+const MARK_READY_TIMEOUT: Duration = Duration::from_secs(120);
 const FIRST_RETRY_SECS: i64 = 60;
 const RATE_LIMIT_RETRY_SECS: i64 = 900;
 const MAX_RETRY_SECS: i64 = 3600;
@@ -63,8 +67,15 @@ impl DraftPrPublisher {
     }
 
     /// Reconcile the PR `probe` describes with its stored publication state.
-    /// `now` is in epoch seconds.
-    pub async fn reconcile(&self, probe: &PrLifecycleProbe, now: i64) -> Result<PublicationOutcome> {
+    /// `head_generation` is the owning item's
+    /// [`WorkDb::pr_head_observation_generation`], read before `probe` was
+    /// requested. `now` is in epoch seconds.
+    pub async fn reconcile(
+        &self,
+        probe: &PrLifecycleProbe,
+        head_generation: i64,
+        now: i64,
+    ) -> Result<PublicationOutcome> {
         let url = probe.url.as_str();
         let Some(row) = self.db.draft_publication(url)? else {
             return Ok(PublicationOutcome::NotOwned);
@@ -84,29 +95,56 @@ impl DraftPrPublisher {
             return Ok(PublicationOutcome::Closed);
         }
         if probe.is_draft.is_none() {
-            return self.waiting(url, "GitHub did not say whether the pull request is a draft");
+            return self.waiting(url, now, "GitHub did not say whether the pull request is a draft");
         }
         if row.manual {
-            return self.waiting(url, blocker_reason(DraftBlocker::Manual));
+            return self.waiting(url, now, blocker_reason(DraftBlocker::Manual));
         }
         let (Some(node_id), Some(head)) = (probe.node_id.as_deref(), head) else {
-            return self.waiting(url, "GitHub did not identify the pull request and its latest commit");
+            return self.waiting(
+                url,
+                now,
+                "GitHub did not identify the pull request and its latest commit",
+            );
         };
-        match required_checks(probe.ci_checks.as_ref()) {
+        // What the observation alone rules out costs nothing to answer.
+        match required_checks(probe.ci_checks.as_ref(), &RequiredContexts::Unknown) {
+            RequiredChecks::Pending => return self.waiting(url, now, "Required checks are still running"),
+            RequiredChecks::Failed => return self.waiting(url, now, "Required checks failed"),
+            _ => {}
+        }
+        if let Some(blocker) = self.db.draft_publication_blocker(url, head, head_generation, now)? {
+            return self.blocked(url, now, blocker);
+        }
+        let target = match github::publication_target(self.github.as_ref(), node_id).await {
+            Ok(target) => target,
+            Err(error) => {
+                tracing::warn!(pr_url = url, %error, "could not read the draft's publication target");
+                return self.waiting(url, now, "GitHub could not say which checks are required");
+            }
+        };
+        if target.head != head {
+            return self.waiting(url, now, blocker_reason(DraftBlocker::StaleObservation));
+        }
+        match required_checks(probe.ci_checks.as_ref(), &target.required) {
             RequiredChecks::NoneRequired | RequiredChecks::Passed => {}
-            RequiredChecks::Pending => return self.waiting(url, "Required checks are still running"),
-            RequiredChecks::Failed => return self.waiting(url, "Required checks failed"),
-            RequiredChecks::Unknown => return self.waiting(url, "The full check results are not known yet"),
+            RequiredChecks::Pending => return self.waiting(url, now, "Required checks are still running"),
+            RequiredChecks::Failed => return self.waiting(url, now, "Required checks failed"),
+            RequiredChecks::Unknown => return self.waiting(url, now, "The full check results are not known yet"),
         }
 
-        let attempt = match self
-            .db
-            .claim_draft_publication(url, head, now, now + CLAIM_LEASE_SECS)?
-        {
-            DraftClaim::Claimed { attempt } => attempt,
-            DraftClaim::Blocked(blocker) => return self.blocked(url, blocker),
-        };
-        match github::mark_ready(self.github.as_ref(), node_id).await {
+        let (attempt, token) =
+            match self
+                .db
+                .claim_draft_publication(url, head, head_generation, now, now + CLAIM_LEASE_SECS)?
+            {
+                DraftClaim::Claimed { attempt, token } => (attempt, token),
+                DraftClaim::Blocked(blocker) => return self.blocked(url, now, blocker),
+            };
+        let marked = tokio::time::timeout(MARK_READY_TIMEOUT, github::mark_ready(self.github.as_ref(), node_id))
+            .await
+            .unwrap_or_else(|_| Err(MarkReadyError::Transient("the request timed out".to_owned())));
+        match marked {
             Ok(()) => {
                 // A failure here leaves the claim in place; the next
                 // observation shows a published PR and records it above.
@@ -114,16 +152,16 @@ impl DraftPrPublisher {
                     .record_draft_pr_published(url, Some(head), "draft_publication_marked_ready")?;
                 Ok(PublicationOutcome::Published)
             }
-            Err(error) => self.failed(url, head, attempt, now, error),
+            Err(error) => self.failed(url, token, attempt, now, error),
         }
     }
 
-    fn waiting(&self, url: &str, reason: &str) -> Result<PublicationOutcome> {
-        self.db.set_draft_publication_reason(url, reason)?;
+    fn waiting(&self, url: &str, now: i64, reason: &str) -> Result<PublicationOutcome> {
+        self.db.set_draft_publication_reason(url, reason, now)?;
         Ok(PublicationOutcome::Waiting(reason.to_owned()))
     }
 
-    fn blocked(&self, url: &str, blocker: DraftBlocker) -> Result<PublicationOutcome> {
+    fn blocked(&self, url: &str, now: i64, blocker: DraftBlocker) -> Result<PublicationOutcome> {
         match blocker {
             DraftBlocker::NotOwned => Ok(PublicationOutcome::NotOwned),
             DraftBlocker::AlreadyPublished => Ok(PublicationOutcome::Published),
@@ -139,21 +177,25 @@ impl DraftPrPublisher {
                     _ => PublicationOutcome::RetryLater(reason),
                 })
             }
-            _ => self.waiting(url, blocker_reason(blocker)),
+            _ => self.waiting(url, now, blocker_reason(blocker)),
         }
     }
 
     fn failed(
         &self,
         url: &str,
-        head: &str,
+        token: i64,
         attempt: u32,
         now: i64,
         error: MarkReadyError,
     ) -> Result<PublicationOutcome> {
         let delay = |first: i64| {
-            let factor = 1_i64 << attempt.saturating_sub(1).min(10);
-            now + first.saturating_mul(factor).min(MAX_RETRY_SECS)
+            let delay = boss_backoff::exponential_delay(
+                Duration::from_secs(first.unsigned_abs()),
+                Duration::from_secs(MAX_RETRY_SECS.unsigned_abs()),
+                attempt.saturating_sub(1),
+            );
+            now + delay.as_secs() as i64
         };
         let (failure, reason) = match &error {
             MarkReadyError::Paused => (DraftAttemptFailure::NotSent, "GitHub traffic is paused".to_owned()),
@@ -177,7 +219,11 @@ impl DraftPrPublisher {
             ),
         };
         tracing::warn!(pr_url = url, attempt, ?failure, %reason, "draft publication attempt failed");
-        self.db.record_draft_publication_failure(url, head, failure, &reason)?;
+        if !self.db.record_draft_publication_failure(url, token, failure, &reason)? {
+            return Ok(PublicationOutcome::RetryLater(
+                "A newer attempt has replaced this one".to_owned(),
+            ));
+        }
         Ok(match failure {
             DraftAttemptFailure::Stop => PublicationOutcome::Stopped(reason),
             DraftAttemptFailure::RetryAt(_) | DraftAttemptFailure::NotSent => PublicationOutcome::RetryLater(reason),
@@ -192,6 +238,7 @@ fn blocker_reason(blocker: DraftBlocker) -> &'static str {
         DraftBlocker::Manual => "Left as a draft for a person to publish",
         DraftBlocker::NotDelivered => "The work has not been delivered yet",
         DraftBlocker::StaleHead => "The latest commit has not been delivered",
+        DraftBlocker::StaleObservation => "The pull request has newer commits than this observation",
         DraftBlocker::ProducerActive => "Another run is still working on this pull request",
         DraftBlocker::Stopped => "Publishing has stopped until new work is delivered",
         DraftBlocker::BackingOff => "Waiting before trying to publish again",

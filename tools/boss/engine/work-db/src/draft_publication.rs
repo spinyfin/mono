@@ -22,6 +22,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             delivered_execution_id TEXT,
             delivered_at TEXT,
             attempts INTEGER NOT NULL DEFAULT 0,
+            claim_token INTEGER NOT NULL DEFAULT 0,
             next_attempt_at INTEGER,
             stopped INTEGER NOT NULL DEFAULT 0,
             published_head TEXT,
@@ -66,6 +67,8 @@ pub enum DraftBlocker {
     Manual,
     NotDelivered,
     StaleHead,
+    /// A newer head has been observed since this observation was requested.
+    StaleObservation,
     ProducerActive,
     Stopped,
     BackingOff,
@@ -74,8 +77,10 @@ pub enum DraftBlocker {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DraftClaim {
     /// This caller holds attempt number `attempt` until the lease expires.
+    /// `token` is never reused, unlike `attempt`.
     Claimed {
         attempt: u32,
+        token: i64,
     },
     Blocked(DraftBlocker),
 }
@@ -127,21 +132,9 @@ fn audit(conn: &Connection, work_item_id: &str, property: &str, pr_url: &str, ba
 
 /// Whether an execution of this kind can push commits to the PR.
 fn pushes_commits(kind: &ExecutionKind) -> bool {
-    match kind {
-        ExecutionKind::ChoreImplementation
-        | ExecutionKind::CiRemediation
-        | ExecutionKind::ConflictResolution
-        | ExecutionKind::InvestigationImplementation
-        | ExecutionKind::ProductDesign
-        | ExecutionKind::ProjectDesign
-        | ExecutionKind::RevisionImplementation
-        | ExecutionKind::TaskImplementation => true,
-        ExecutionKind::AnswerAgent
-        | ExecutionKind::AutomationTriage
-        | ExecutionKind::PrReview
-        | ExecutionKind::PrReviewGuide
-        | ExecutionKind::Progression => false,
-    }
+    // Answer and triage agents are not reviewers of the branch, but they work
+    // read-only too, so they cannot move its head.
+    !kind.never_writes_pr_branch() && !matches!(kind, ExecutionKind::AnswerAgent | ExecutionKind::AutomationTriage)
 }
 
 /// Whether a producer other than the delivering execution is at work on the
@@ -153,24 +146,50 @@ fn other_producer_active(conn: &Connection, row: &DraftPublication) -> Result<bo
              UNION SELECT id FROM tasks WHERE pr_url = ?2
              UNION SELECT t.id FROM tasks t JOIN family f ON t.parent_task_id = f.id WHERE t.kind = 'revision'
          )
-         SELECT e.id FROM work_executions e JOIN family f ON e.work_item_id = f.id
+         SELECT e.id, e.kind FROM work_executions e JOIN family f ON e.work_item_id = f.id
          WHERE e.status IN ('claimed', 'running', 'waiting_human')",
     )?;
-    let ids = statement
-        .query_map(params![row.work_item_id, row.pr_url], |r| r.get::<_, String>(0))?
+    let active = statement
+        .query_map(params![row.work_item_id, row.pr_url], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in ids {
-        if row.delivered_execution_id.as_deref() == Some(id.as_str()) {
-            continue;
-        }
-        if query_execution(conn, &id)?.is_some_and(|execution| pushes_commits(&execution.kind)) {
+    for (id, kind) in active {
+        if row.delivered_execution_id.as_deref() != Some(id.as_str())
+            && pushes_commits(&kind.parse().map_err(anyhow::Error::msg)?)
+        {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn blocker(conn: &Connection, row: &DraftPublication, head: &str, now: i64) -> Result<Option<DraftBlocker>> {
+/// Whether the head-observation generation shows `head` was superseded: the
+/// owning item's head was written after `generation` was read, and differs.
+/// A stored head that merely lags does not count.
+fn observation_superseded(conn: &Connection, row: &DraftPublication, head: &str, generation: i64) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM tasks
+             WHERE id = ?1 AND deleted_at IS NULL
+               AND pr_head_observation_generation != ?2
+               AND COALESCE(pr_head_sha, '') NOT IN ('', ?3)
+               AND NOT EXISTS (SELECT 1 FROM metadata
+                               WHERE key = 'review_batch_head_freshness' AND value = 'false')",
+            params![row.work_item_id, generation, head],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn blocker(
+    conn: &Connection,
+    row: &DraftPublication,
+    head: &str,
+    generation: i64,
+    now: i64,
+) -> Result<Option<DraftBlocker>> {
     Ok(if row.published_at.is_some() {
         Some(DraftBlocker::AlreadyPublished)
     } else if row.manual {
@@ -179,6 +198,8 @@ fn blocker(conn: &Connection, row: &DraftPublication, head: &str, now: i64) -> R
         Some(DraftBlocker::NotDelivered)
     } else if row.delivered_head.as_deref() != Some(head) {
         Some(DraftBlocker::StaleHead)
+    } else if observation_superseded(conn, row, head, generation)? {
+        Some(DraftBlocker::StaleObservation)
     } else if other_producer_active(conn, row)? {
         Some(DraftBlocker::ProducerActive)
     } else if row.stopped {
@@ -243,7 +264,8 @@ impl WorkDb {
         tx.execute(
             "UPDATE pr_draft_publications
              SET delivered_head = ?2, delivered_execution_id = ?3, delivered_at = ?4,
-                 attempts = 0, next_attempt_at = NULL, stopped = 0, reason = NULL, updated_at = ?4
+                 attempts = 0, claim_token = claim_token + 1, next_attempt_at = NULL, stopped = 0,
+                 reason = NULL, updated_at = ?4
              WHERE pr_url = ?1 AND delivered_head IS NOT ?2",
             params![pr_url, head, execution_id, now_string()],
         )?;
@@ -251,57 +273,83 @@ impl WorkDb {
         Ok(true)
     }
 
+    /// Why an attempt for `head` could not start now, without claiming one.
+    pub fn draft_publication_blocker(
+        &self,
+        pr_url: &str,
+        head: &str,
+        head_generation: i64,
+        now: i64,
+    ) -> Result<Option<DraftBlocker>> {
+        let conn = self.connect()?;
+        let Some(row) = load(&conn, pr_url)? else {
+            return Ok(Some(DraftBlocker::NotOwned));
+        };
+        blocker(&conn, &row, head, head_generation, now)
+    }
+
     /// Start one publication attempt for `head` if stored state allows it.
-    /// The claim holds other callers off until `lease_until`, after which a
-    /// crashed attempt may be retried.
-    pub fn claim_draft_publication(&self, pr_url: &str, head: &str, now: i64, lease_until: i64) -> Result<DraftClaim> {
+    /// `head_generation` is the owning item's head-observation generation read
+    /// before the head was observed. The claim holds other callers off until
+    /// `lease_until`, after which a crashed attempt may be retried.
+    pub fn claim_draft_publication(
+        &self,
+        pr_url: &str,
+        head: &str,
+        head_generation: i64,
+        now: i64,
+        lease_until: i64,
+    ) -> Result<DraftClaim> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let Some(row) = load(&tx, pr_url)? else {
             return Ok(DraftClaim::Blocked(DraftBlocker::NotOwned));
         };
-        if let Some(blocker) = blocker(&tx, &row, head, now)? {
+        if let Some(blocker) = blocker(&tx, &row, head, head_generation, now)? {
             return Ok(DraftClaim::Blocked(blocker));
         }
         let attempt = row.attempts.saturating_add(1);
-        tx.execute(
-            "UPDATE pr_draft_publications SET attempts = ?2, next_attempt_at = ?3, updated_at = ?4
-             WHERE pr_url = ?1",
+        let token = tx.query_row(
+            "UPDATE pr_draft_publications
+             SET attempts = ?2, next_attempt_at = ?3, claim_token = claim_token + 1, updated_at = ?4
+             WHERE pr_url = ?1 RETURNING claim_token",
             params![pr_url, attempt, lease_until, now_string()],
+            |row| row.get(0),
         )?;
         tx.commit()?;
-        Ok(DraftClaim::Claimed { attempt })
+        Ok(DraftClaim::Claimed { attempt, token })
     }
 
-    /// Record a failed attempt. Ignored when a newer head has been delivered
-    /// since the claim, so a late failure cannot use up its retry budget.
+    /// Record the failure of the claim holding `token`. Returns false, changing
+    /// nothing, if a later claim or delivery has replaced it.
     pub fn record_draft_publication_failure(
         &self,
         pr_url: &str,
-        head: &str,
+        token: i64,
         failure: DraftAttemptFailure,
         reason: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (refund, next, stopped) = match failure {
             DraftAttemptFailure::NotSent => (1, None, false),
             DraftAttemptFailure::RetryAt(at) => (0, Some(at), false),
             DraftAttemptFailure::Stop => (0, None, true),
         };
-        self.connect()?.execute(
+        Ok(self.connect()?.execute(
             "UPDATE pr_draft_publications
              SET attempts = MAX(attempts - ?3, 0), next_attempt_at = ?4, stopped = ?5, reason = ?6, updated_at = ?7
-             WHERE pr_url = ?1 AND delivered_head = ?2 AND published_at IS NULL",
-            params![pr_url, head, refund, next, stopped, reason, now_string()],
-        )?;
-        Ok(())
+             WHERE pr_url = ?1 AND claim_token = ?2 AND published_at IS NULL",
+            params![pr_url, token, refund, next, stopped, reason, now_string()],
+        )? == 1)
     }
 
-    /// Record why an unpublished draft is waiting.
-    pub fn set_draft_publication_reason(&self, pr_url: &str, reason: &str) -> Result<()> {
+    /// Record why an unpublished draft is waiting. A stopped draft, or one
+    /// backing off, keeps the reason that put it there.
+    pub fn set_draft_publication_reason(&self, pr_url: &str, reason: &str, now: i64) -> Result<()> {
         self.connect()?.execute(
             "UPDATE pr_draft_publications SET reason = ?2, updated_at = ?3
-             WHERE pr_url = ?1 AND published_at IS NULL AND reason IS NOT ?2",
-            params![pr_url, reason, now_string()],
+             WHERE pr_url = ?1 AND published_at IS NULL AND reason IS NOT ?2
+               AND stopped = 0 AND (next_attempt_at IS NULL OR next_attempt_at <= ?4)",
+            params![pr_url, reason, now_string(), now],
         )?;
         Ok(())
     }
