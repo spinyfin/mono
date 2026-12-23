@@ -236,6 +236,37 @@ pub fn tmux_session_config_for(driver_name: &str) -> Option<&'static str> {
         .map(|_| codex::CODEX_TMUX_SESSION_CONFIG)
 }
 
+/// Headroom between a CI wait returning and the next model request, so that
+/// request still hits a prompt cache that expires. A 30-minute Bedrock wait
+/// missed by four seconds in production.
+pub const PROMPT_CACHE_CI_WAIT_MARGIN: Duration = Duration::from_secs(60);
+
+/// Provider prompt-cache lifetime for `driver_name`. `None` when the provider
+/// does not expire the cache on a timescale that should bound a CI wait.
+///
+/// Kept off [`DriverDescriptor`] for the same reason as
+/// [`tmux_session_config_for`]: one driver uses it today, and every descriptor
+/// literal would otherwise have to name a field.
+pub fn prompt_cache_retention_for(driver_name: &str) -> Option<Duration> {
+    match driver_name {
+        boss_protocol::DRIVER_SLUG_BEDROCK => Some(codex::BEDROCK_PROMPT_CACHE_RETENTION),
+        _ => None,
+    }
+}
+
+/// Seconds `boss pr checks --wait` may hold before returning so the next
+/// model request can refresh a prompt cache that expires.
+///
+/// `requested` is the caller timeout already clamped to the wait maximum.
+/// `None` retention leaves `requested` unchanged.
+pub fn prompt_cache_ci_wait_secs(requested: u64, retention: Option<Duration>) -> u64 {
+    let Some(retention) = retention else {
+        return requested;
+    };
+    let cap = retention.saturating_sub(PROMPT_CACHE_CI_WAIT_MARGIN).as_secs().max(1);
+    requested.min(cap)
+}
+
 /// Merge [`PermissionArtifacts::extra_args`] into a pane spawn command line.
 ///
 /// Permission args win over defaults already present on the command: each
@@ -2778,7 +2809,7 @@ pub use bedrock_credentials::{
 pub use boss_protocol::DriverRuntimeState;
 pub use bounded_command::abandon_in_flight_commands;
 pub use claude::ClaudeDriver;
-pub use codex::{CodexDriver, CodexProvider};
+pub use codex::{BEDROCK_PROMPT_CACHE_RETENTION, CodexDriver, CodexProvider};
 pub use grok::GrokDriver;
 pub use investigation_routing::InvestigationRouting;
 pub use kiro::KiroDriver;

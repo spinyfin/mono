@@ -153,7 +153,11 @@ async fn run_pr_checks_command(ctx: &RunContext, args: PrChecksArgs) -> Result<(
                         .to_owned()
                 }))),
                 PrChecksOutcome::NoPr => Err(CliError::application("no PR bound to this work item yet")),
-                PrChecksOutcome::Pending => Err(CliError::application("CI is still pending")),
+                PrChecksOutcome::Pending => {
+                    Err(CliError::application(checks.error.unwrap_or_else(|| {
+                        "CI is still running; run this command again".to_owned()
+                    })))
+                }
             }
         }
         FrontendEvent::ProposalRejected { error } => Err(render_proposal_rejection(None, error)),

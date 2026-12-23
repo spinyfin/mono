@@ -217,6 +217,7 @@ fn codex_descriptor_matches_design() {
     assert_eq!(d.agent_rules_filename, "AGENTS.md");
     assert_eq!(d.initial_prompt_filename, "initial-prompt.txt");
     assert_eq!(d.model_menu.engine_default, "gpt-6-astra");
+    assert_eq!(crate::prompt_cache_retention_for(d.name), None);
 }
 
 #[test]
@@ -2123,6 +2124,10 @@ fn bedrock_descriptor_is_ergo_only() {
     assert_eq!(
         driver.model_api_base_url(&|_| Some("https://example.invalid".into())),
         Some(BEDROCK_RUNTIME_BASE_URL.to_owned())
+    );
+    assert_eq!(
+        crate::prompt_cache_retention_for(d.name),
+        Some(BEDROCK_PROMPT_CACHE_RETENTION)
     );
 }
 

@@ -1580,3 +1580,31 @@ fn non_kiro_pane_text_preserves_composer_sensitive_bytes() {
         assert_eq!(driver.prepare_pane_text(text), text, "{}", driver.descriptor().name);
     }
 }
+
+#[test]
+fn prompt_cache_retention_is_bedrock_only() {
+    let registry = registry::DriverRegistry::default();
+    for slug in registry.slugs() {
+        let retention = prompt_cache_retention_for(slug);
+        if slug == boss_protocol::DRIVER_SLUG_BEDROCK {
+            assert_eq!(retention, Some(BEDROCK_PROMPT_CACHE_RETENTION));
+        } else {
+            assert_eq!(retention, None, "{slug} must not bound CI waits");
+        }
+    }
+    assert_eq!(prompt_cache_retention_for("unknown-driver"), None);
+}
+
+#[test]
+fn prompt_cache_ci_wait_caps_to_retention_minus_margin() {
+    let retention = Some(BEDROCK_PROMPT_CACHE_RETENTION);
+    let cap = BEDROCK_PROMPT_CACHE_RETENTION
+        .saturating_sub(PROMPT_CACHE_CI_WAIT_MARGIN)
+        .as_secs();
+    assert_eq!(prompt_cache_ci_wait_secs(2 * 60 * 60, retention), cap);
+    assert_eq!(prompt_cache_ci_wait_secs(cap, retention), cap);
+    assert_eq!(prompt_cache_ci_wait_secs(10, retention), 10);
+    assert_eq!(prompt_cache_ci_wait_secs(2 * 60 * 60, None), 2 * 60 * 60);
+    assert!(cap < BEDROCK_PROMPT_CACHE_RETENTION.as_secs());
+    assert!(cap + PROMPT_CACHE_CI_WAIT_MARGIN.as_secs() <= BEDROCK_PROMPT_CACHE_RETENTION.as_secs());
+}

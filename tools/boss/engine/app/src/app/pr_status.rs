@@ -785,13 +785,34 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
     };
 
     let waiting = wait || timeout_secs.is_some();
-    let timeout_secs = if waiting {
+    let requested_timeout_secs = if waiting {
         timeout_secs
             .unwrap_or(WAIT_MAX_DURATION_SECS)
             .clamp(1, WAIT_MAX_DURATION_SECS)
     } else {
         SNAPSHOT_FETCH_SECS
     };
+    let retention = if waiting
+        && server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::PROMPT_CACHE_CI_WAIT_CAP_FLAG)
+    {
+        match work_db.get_execution_driver_slug(&caller.execution_id) {
+            Ok(slug) => slug.as_deref().and_then(boss_engine_driver::prompt_cache_retention_for),
+            Err(err) => {
+                tracing::warn!(
+                    execution_id = %caller.execution_id,
+                    ?err,
+                    "get_pr_checks: driver slug unavailable; not capping wait for prompt cache"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let timeout_secs = boss_engine_driver::prompt_cache_ci_wait_secs(requested_timeout_secs, retention);
+    let yield_before_retention = waiting && timeout_secs < requested_timeout_secs;
 
     let mut interest = server_state.ci_observations.subscribe(&pr_url);
     let wait_guard = if waiting {
@@ -911,11 +932,7 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
                 &sink,
                 &request_id,
                 FrontendEvent::PrChecksResult {
-                    checks: if waiting {
-                        timeout_view(&pr_url, last_view)
-                    } else {
-                        last_view.unwrap_or_else(|| no_data_view(&pr_url))
-                    },
+                    checks: wait_deadline_view(&pr_url, last_view, waiting, yield_before_retention),
                 },
             );
         }
@@ -949,11 +966,7 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
                     &sink,
                     &request_id,
                     FrontendEvent::PrChecksResult {
-                        checks: if waiting {
-                            timeout_view(&pr_url, last_view)
-                        } else {
-                            last_view.unwrap_or_else(|| no_data_view(&pr_url))
-                        },
+                        checks: wait_deadline_view(&pr_url, last_view, waiting, yield_before_retention),
                     },
                 );
             }
@@ -1117,6 +1130,37 @@ fn no_data_view(pr_url: &str) -> PrChecksView {
         .outcome(PrChecksOutcome::NoData)
         .pr_url(pr_url)
         .build()
+}
+
+fn wait_deadline_view(
+    pr_url: &str,
+    last: Option<PrChecksView>,
+    waiting: bool,
+    yield_before_retention: bool,
+) -> PrChecksView {
+    if waiting {
+        if yield_before_retention {
+            still_running_view(pr_url, last)
+        } else {
+            timeout_view(pr_url, last)
+        }
+    } else {
+        last.unwrap_or_else(|| no_data_view(pr_url))
+    }
+}
+
+pub const CI_STILL_RUNNING_MESSAGE: &str = "CI is still running; run this command again";
+
+fn still_running_view(pr_url: &str, last: Option<PrChecksView>) -> PrChecksView {
+    let mut view = last.unwrap_or_else(|| no_data_view(pr_url));
+    view.outcome = PrChecksOutcome::Pending;
+    if view.pr_url.is_none() {
+        view.pr_url = Some(pr_url.to_owned());
+    }
+    if view.error.is_none() {
+        view.error = Some(CI_STILL_RUNNING_MESSAGE.to_owned());
+    }
+    view
 }
 
 fn timeout_view(pr_url: &str, last: Option<PrChecksView>) -> PrChecksView {
