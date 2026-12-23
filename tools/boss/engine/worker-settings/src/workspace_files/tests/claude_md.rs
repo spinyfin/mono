@@ -844,3 +844,54 @@ fn worker_rules_teach_effort_escalation_command_for_every_kind_and_driver() {
         }
     }
 }
+
+/// Implementation workers (every Standard execution kind, every driver, both
+/// checkleft-preamble variants) carry the shared-machine load rule. Read-only
+/// kinds omit it: they never run builds or contention tests.
+#[test]
+fn implementation_worker_rules_forbid_deliberate_host_overload() {
+    use super::super::worker_boss_invocation;
+    use boss_protocol::ExecutionKind;
+    let registry = crate::driver::DriverRegistry::default();
+    let rule = crate::prompt_fragments::shared_machine_load_rules();
+    let heading = crate::prompt_fragments::SHARED_MACHINE_LOAD_HEADING;
+    for slug in registry.slugs() {
+        let driver = registry.require(slug).expect("driver registered");
+        let config_dir = driver.descriptor().config_dir;
+        for pinned in [true, false] {
+            let preamble = driver.agent_rules_preamble(pinned);
+            for kind in ExecutionKind::ALL {
+                let worker_kind = worker_kind_for_execution(kind);
+                let mut input = sample_input();
+                input.execution_kind = kind.as_str().to_owned();
+                input.worker_kind = worker_kind.clone();
+                let boss = worker_boss_invocation(slug, &worker_kind);
+                let rendered = render_claude_md_with_invocation(&input, &preamble, config_dir, boss);
+                if worker_kind == WorkerKind::Standard {
+                    assert!(
+                        rendered.contains(rule),
+                        "driver={slug} pinned={pinned} kind={kind:?} must embed the shared-machine rule verbatim"
+                    );
+                } else {
+                    assert!(
+                        !rendered.contains(heading),
+                        "driver={slug} pinned={pinned} kind={kind:?} is not an implementation worker and must omit the shared-machine rule"
+                    );
+                }
+            }
+        }
+        for (is_supervisor, is_post_merge) in [(true, false), (false, true)] {
+            let mut input = sample_input();
+            input.worker_kind = WorkerKind::Reviewer;
+            input.is_review_supervisor = is_supervisor;
+            input.is_post_merge_reviewer = is_post_merge;
+            let preamble = driver.agent_rules_preamble(true);
+            let boss = worker_boss_invocation(slug, &WorkerKind::Reviewer);
+            let rendered = render_claude_md_with_invocation(&input, &preamble, config_dir, boss);
+            assert!(
+                !rendered.contains(heading),
+                "driver={slug} reviewer supervisor={is_supervisor} post_merge={is_post_merge} must omit the shared-machine rule"
+            );
+        }
+    }
+}

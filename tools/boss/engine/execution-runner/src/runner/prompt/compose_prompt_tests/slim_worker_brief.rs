@@ -354,6 +354,25 @@ fn every_shared_rule_appears_once_across_standard_kinds_and_drivers() {
                 );
             }
 
+            assert_eq!(
+                slim_rules
+                    .matches(crate::prompt_fragments::SHARED_MACHINE_LOAD_HEADING)
+                    .count(),
+                1,
+                "{ctx} shared-machine load rule must appear once in Standard rules"
+            );
+            assert!(
+                slim_rules.contains(crate::prompt_fragments::shared_machine_load_rules()),
+                "{ctx} shared-machine load rule must be embedded verbatim"
+            );
+            assert_eq!(
+                slim_brief
+                    .matches(crate::prompt_fragments::SHARED_MACHINE_LOAD_HEADING)
+                    .count(),
+                0,
+                "{ctx} shared-machine load rule must not repeat in the brief"
+            );
+
             // 4. PR `--body-file` / no inline `--body` rule: once in rules, pointer in revision step 5c.
             assert_eq!(
                 slim_rules

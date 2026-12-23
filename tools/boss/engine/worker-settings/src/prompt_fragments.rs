@@ -135,6 +135,18 @@ pub fn long_running_commands_pointer() -> &'static str {
     crate::turn_end_wording::LONG_COMMANDS_POINTER
 }
 
+/// Heading of the shared-machine load rule in Standard worker rules.
+pub const SHARED_MACHINE_LOAD_HEADING: &str = "## Do not overload the shared machine";
+
+/// Rule that implementation workers must not deliberately saturate the host
+/// they share with other workers. Standard-only: read-only kinds never run
+/// builds or contention tests.
+pub fn shared_machine_load_rules() -> &'static str {
+    "## Do not overload the shared machine\n\
+     \n\
+     Never deliberately saturate CPU, memory, disk, or network: no busy loops, stress tools, or test runs with parallelism raised to create contention. To prove a timing or race fix, make the bad ordering happen inside the test (inject a delay, use a controlled or fake clock, or gate on a signal). If real contention is the only way, use at most two busy processes, one round at a time, and stop them before the next round and on exit, including on failure; say in the PR that you did this and why. Normal builds, normal test runs, and repeating a test at the default parallelism remain allowed.\n"
+}
+
 /// Whether a Standard execution kind can touch enough files to hit the
 /// repository `change/file-count` limit (and thus needs the split-vs-bypass
 /// file-count protocol in its worker rules and done-declaration section).
@@ -275,6 +287,17 @@ mod tests {
         assert!(frag.starts_with("## Always use absolute paths"));
         assert!(frag.contains("never `cd`"));
         assert!(frag.contains("absolute path"));
+        assert!(frag.ends_with('\n'));
+    }
+
+    #[test]
+    fn shared_machine_load_rules_name_the_prohibition_and_the_exception() {
+        let frag = shared_machine_load_rules();
+        assert!(frag.starts_with(SHARED_MACHINE_LOAD_HEADING));
+        assert!(frag.contains("Never deliberately saturate CPU, memory, disk, or network"));
+        assert!(frag.contains("at most two busy processes"));
+        assert!(frag.contains("say in the PR that you did this and why"));
+        assert!(frag.contains("Normal builds, normal test runs"));
         assert!(frag.ends_with('\n'));
     }
 

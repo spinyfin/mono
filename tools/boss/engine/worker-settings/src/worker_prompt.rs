@@ -467,6 +467,7 @@ fn render_slim_standard_worker_rules(input: &WorkerSetupInput, preamble: &str, c
     } else {
         String::new()
     };
+    let shared_machine = crate::prompt_fragments::shared_machine_load_rules();
     let draft_directive = worker_rules_sections::draft_directive(input.draft_pr_mode, cube);
     let check_bypass = crate::prompt_fragments::check_bypass_prohibition_body();
     let absolute_paths = crate::prompt_fragments::absolute_paths_fragment();
@@ -551,6 +552,8 @@ fn render_slim_standard_worker_rules(input: &WorkerSetupInput, preamble: &str, c
          \n\
          {check_bypass}\
          {long_running_commands}\
+         \n\
+         {shared_machine}\
          \n\
          {telemetry}\
          {draft_directive}"
