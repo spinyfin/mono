@@ -182,6 +182,8 @@ fn spawn_ctx<'a>(
         auto_compact_window: None,
         backend: CoordinatorBackend::Terminal,
         chat: None,
+        engine_prompt_render: false,
+        direct_developer_mode: false,
     }
 }
 
@@ -791,6 +793,26 @@ async fn unprepared_working_directory_bails_before_new_session() {
 }
 
 #[tokio::test]
+async fn engine_prompt_render_prepares_missing_session_directory() {
+    let (db, tmux, server, dir) = fixture(FakeTmux::new(vec![], None, "0"));
+    let session = dir.path().join("unprepared-session");
+    assert!(!session.exists());
+    let mut spawn = spawn_ctx(&db, &tmux, &tmux, "opus", &session, &NoneProbe);
+    spawn.engine_prompt_render = true;
+    ensure_for_attach(&spawn).await.unwrap();
+    assert!(session.join("CLAUDE.md").is_file());
+    assert!(session.join("AGENTS.md").is_file());
+    assert!(session.join(".claude").join("settings.local.json").is_file());
+    assert!(
+        server
+            .calls()
+            .iter()
+            .any(|call| call.get(2).map(String::as_str) == Some("new-session")),
+        "prepared session must proceed to new-session"
+    );
+}
+
+#[tokio::test]
 async fn stale_confirmation_does_not_kill_current_session() {
     let (db, tmux, server, dir) = fixture(FakeTmux::new(vec![COORDINATOR_SESSION_NAME], Some("token"), "0"));
     db.record_coordinator_tmux_spawn_intent(COORDINATOR_SESSION_NAME, "token", "opus", None)
@@ -1239,4 +1261,32 @@ async fn operator_reset_brief_names_the_reset_and_an_unreadable_handoff() {
     assert!(brief.contains("HANDOFF UNREADABLE"), "{brief}");
     assert!(brief.contains("not valid JSON"), "{brief}");
     assert!(!brief.contains("NO HANDOFF AVAILABLE"), "{brief}");
+}
+
+#[tokio::test]
+async fn adopting_a_healthy_session_refreshes_stale_instructions_and_nudges() {
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let prompt = dir.path().join(RENDERED_PROMPT_FILENAME);
+    std::fs::write(&prompt, "prompt from the previous build").unwrap();
+    db.record_coordinator_tmux_spawn_intent(COORDINATOR_SESSION_NAME, "token", "opus", None)
+        .unwrap();
+    db.record_coordinator_tmux_session_created("token").unwrap();
+    let stale_hash = prompt_nudge::hash_rendered_prompt(dir.path()).unwrap();
+    db.set_metadata(PROMPT_NUDGE_HASH_KEY, &stale_hash).unwrap();
+
+    let (tmux, server) = tmux_for(FakeTmux::new(vec![COORDINATOR_SESSION_NAME], Some("token"), "0"));
+    let mut spawn = spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe);
+    spawn.engine_prompt_render = true;
+    ensure_for_attach(&spawn).await.unwrap();
+
+    assert!(std::fs::read_to_string(&prompt).unwrap().starts_with("# The Boss\n"));
+    assert!(dir.path().join(".claude/settings.local.json").is_file());
+    let calls = server.calls();
+    assert!(!send_keys_calls(&calls).is_empty(), "{calls:?}");
+    assert!(new_session_command(&calls).is_none(), "{calls:?}");
+    assert!(
+        !calls.iter().any(|call| call.iter().any(|arg| arg == "kill-session")),
+        "{calls:?}"
+    );
 }

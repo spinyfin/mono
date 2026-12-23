@@ -535,6 +535,12 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
                 .maybe_auto_compact_window(launch_experiments.auto_compact_window)
                 .backend(desired_backend)
                 .chat(&chat_ctx)
+                .engine_prompt_render(
+                    server_state
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::ENGINE_COORDINATOR_PROMPT_RENDER_FLAG),
+                )
+                .direct_developer_mode(server_state.settings.is_enabled("coordinator.direct_developer_mode"))
                 .build(),
         )
         .await
@@ -1581,6 +1587,12 @@ async fn replace_coordinator_through_handoff(
                 .maybe_auto_compact_window(launch_experiments.auto_compact_window)
                 .backend(initial_target.backend)
                 .chat(&preflight_chat_ctx)
+                .engine_prompt_render(
+                    server_state
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::ENGINE_COORDINATOR_PROMPT_RENDER_FLAG),
+                )
+                .direct_developer_mode(server_state.settings.is_enabled("coordinator.direct_developer_mode"))
                 .build(),
         )
         .await
@@ -1826,6 +1838,12 @@ async fn replace_coordinator_through_handoff(
             .maybe_auto_compact_window(launch_experiments.auto_compact_window)
             .backend(desired_backend)
             .chat(&chat_ctx)
+            .engine_prompt_render(
+                server_state
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::ENGINE_COORDINATOR_PROMPT_RENDER_FLAG),
+            )
+            .direct_developer_mode(server_state.settings.is_enabled("coordinator.direct_developer_mode"))
             .build(),
         expected_spawn_token,
         reason,

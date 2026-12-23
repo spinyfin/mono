@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate CoordinatorPermissionsPolicy.swift from coordinator_permissions.json.
 
-Keeps Claude's baseline permissions.allow list and Codex's project_doc_max_bytes
-budget tied to the single canonical JSON source read by codex_policy.rs.
+Keeps Claude's permissions.allow and autoMode.allow lists and Codex's
+project_doc_max_bytes budget tied to the single canonical JSON source read by codex_policy.rs.
 """
 import json
 import sys
@@ -46,6 +46,10 @@ def main() -> int:
         lines.append(f"        {swift_string_literal(rule)},")
     lines.extend(
         [
+            "    ]",
+            "",
+            "    static let claudeAutoModeAllow: [String] = [",
+            *(f"        {swift_string_literal(rule)}," for rule in data["claude_auto_mode_allow"]),
             "    ]",
             "}",
             "",

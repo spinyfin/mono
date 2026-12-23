@@ -4,7 +4,7 @@ The coordinator system prompt is generic across products, but product-specific c
 
 ## What the file is
 
-`BOSS_COORDINATOR.md` at the repo root holds coordinator-only operating rules for that product: its build and validation gates, deliberate design choices that must not be filed as defects, where its debugging docs live, how to investigate its own state. It binds the coordinator for work on that product, alongside the generic prompt.
+`BOSS_COORDINATOR.md` at the repo root holds coordinator-only operating rules for that product: its build and validation gates, deliberate design choices that must not be filed as defects, where its debugging docs live, how to investigate its own state. It binds the coordinator for work on that product, alongside the generic prompt (`tools/boss/engine/coordinator-prompt`).
 
 It is deliberately distinct from `AGENTS.md` / `CLAUDE.md`, which every worker reads. Coordinator vocabulary (work items, probes, engine state, dispatch) does not belong in a worker's context, so coordinator rules never go in those files, and worker rules never go here.
 
@@ -100,4 +100,4 @@ Human output per product: a header, the state line (`LOADED from spinyfin/mono @
 
 ## Adding or changing a rule
 
-A durable, product-specific coordinator lesson is landed by filing a chore against that product that quotes the rule verbatim and names `BOSS_COORDINATOR.md`. The generic prompt's "Durable lessons" section routes generic rules to the prompt source and product-specific ones here; neither goes into private memory or `AGENTS.md`.
+A durable, product-specific coordinator lesson is landed by filing a chore against that product that quotes the rule verbatim and names `BOSS_COORDINATOR.md`. The generic prompt's "Durable lessons" section (`tools/boss/engine/coordinator-prompt`) routes generic rules to that crate and product-specific ones here; neither goes into private memory or `AGENTS.md`.

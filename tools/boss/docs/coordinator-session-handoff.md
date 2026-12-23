@@ -19,7 +19,7 @@ Unannounced termination gives the outgoing session no chance to run anything. Ev
 
 ### What triggers the write: a rolling handoff, refreshed at boundaries
 
-A shutdown-only write cannot protect against unannounced termination. Instead the coordinator keeps a **rolling handoff** and rewrites it at natural boundaries: whenever the operator states a fact that changes the world (a host taken down or brought back, a flag or setting flipped, dispatch paused or resumed), makes a decision, or says not to do something; when an open thread starts or resolves; and before acknowledging a request to restart, update, or reset it. Each write replaces the whole handoff, carrying forward what is still true. The "Session handoff" section of the coordinator prompt (`bossSystemPrompt` in `tools/boss/app-macos/Sources/Ghostty/CoordinatorInstructions.swift`) is what binds the coordinator to this.
+A shutdown-only write cannot protect against unannounced termination. Instead the coordinator keeps a **rolling handoff** and rewrites it at natural boundaries: whenever the operator states a fact that changes the world (a host taken down or brought back, a flag or setting flipped, dispatch paused or resumed), makes a decision, or says not to do something; when an open thread starts or resolves; and before acknowledging a request to restart, update, or reset it. Each write replaces the whole handoff, carrying forward what is still true. The "Session handoff" section of the coordinator prompt (`tools/boss/engine/coordinator-prompt`; grep `bossSystemPrompt` for the Swift fallback) is what binds the coordinator to this.
 
 ### Delivery and the grace period
 

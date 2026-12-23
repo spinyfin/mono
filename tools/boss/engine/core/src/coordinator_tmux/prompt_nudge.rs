@@ -15,10 +15,12 @@ use crate::audit;
 use crate::work::{CoordinatorTmuxRecord, WorkDb};
 
 /// Filename of the coordinator's rendered instructions, written into
-/// `working_directory` by the app on every launch (see `bossSystemPrompt`
-/// in `CoordinatorInstructions.swift`). The re-read nudge hashes this file's
-/// *content* — never its mtime or size, since the app unconditionally
-/// rewrites it on every launch regardless of whether the content changed.
+/// `working_directory` on every launch by `boss_engine_coordinator_prompt`
+/// (or the Swift fallback in `CoordinatorInstructions.swift` when
+/// `engine_coordinator_prompt_render` is off). The re-read nudge hashes this
+/// file's *content* — never its mtime or size, since the renderer
+/// unconditionally rewrites it on every launch regardless of whether the
+/// content changed.
 pub(super) const RENDERED_PROMPT_FILENAME: &str = "CLAUDE.md";
 
 /// Metadata key for the content hash of the rendered prompt as of the last
@@ -32,11 +34,10 @@ pub(super) const PROMPT_NUDGE_HASH_KEY: &str = "coordinator.prompt_nudge_hash";
 /// Content hash of the rendered prompt the coordinator actually reads.
 /// Deliberately not mtime/size-based — see [`RENDERED_PROMPT_FILENAME`].
 ///
-/// The hash is only meaningful once the app has prepared the session
-/// directory for this launch (rewritten `CLAUDE.md` into
-/// `working_directory`). Engine attach hashes this file after app
-/// registration; coordinator creation already depends on that same
-/// ordering.
+/// The hash is only meaningful once the session directory has been
+/// prepared for this launch (rewritten `CLAUDE.md` into
+/// `working_directory`). Engine attach hashes this file after that
+/// write; coordinator creation already depends on the same ordering.
 pub(super) fn hash_rendered_prompt(working_directory: &Path) -> Result<String> {
     hash_prompt(working_directory, RENDERED_PROMPT_FILENAME)
 }

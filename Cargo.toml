@@ -52,6 +52,7 @@ members = [
   "tools/boss/engine/completion",
   "tools/boss/engine/conflict-diagnosis",
   "tools/boss/engine/coordinator-chat",
+  "tools/boss/engine/coordinator-prompt",
   "tools/boss/engine/coordinator-thread-classifier",
   "tools/boss/engine/coordinator-thread-reconciler",
   "tools/boss/engine/coordinator-usage",

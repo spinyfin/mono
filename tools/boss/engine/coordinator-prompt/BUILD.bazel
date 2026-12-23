@@ -1,0 +1,77 @@
+load("@mono_crates_rs//boss-engine-coordinator-prompt:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+# Canonical coordinator session-directory renderer: CLAUDE.md, AGENTS.md, and
+# the non-clobbering .claude/settings.local.json merge. Classification rules
+# and the permissions JSON stay in engine/core and are embedded here so this
+# crate never depends on core.
+rust_library(
+    name = "coordinator-prompt",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = [
+        "src/prompt_template.txt",
+        "//tools/boss/engine/core:coordinator_classification_rules_md",
+        "//tools/boss/engine/core:coordinator_permissions_json",
+    ],
+    crate_name = "boss_engine_coordinator_prompt",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_env = {
+        "COORDINATOR_CLASSIFICATION_RULES": "$(execpath //tools/boss/engine/core:coordinator_classification_rules_md)",
+        "COORDINATOR_PERMISSIONS_JSON": "$(execpath //tools/boss/engine/core:coordinator_permissions_json)",
+    },
+    visibility = [
+        "//tools/boss/engine/core:__pkg__",
+    ],
+    deps = [
+        "//tools/boss/engine/utils",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "coordinator-prompt_test",
+    size = "small",
+    compile_data = [
+        "src/prompt_template.txt",
+        "//tools/boss/engine/core:coordinator_classification_rules_md",
+        "//tools/boss/engine/core:coordinator_permissions_json",
+    ],
+    crate = ":coordinator-prompt",
+    data = [
+        "//tools/boss/engine/core:coordinator_classification_rules_md",
+        "//tools/boss/engine/core:coordinator_permissions_json",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "COORDINATOR_CLASSIFICATION_RULES": "$(execpath //tools/boss/engine/core:coordinator_classification_rules_md)",
+        "COORDINATOR_PERMISSIONS_JSON": "$(execpath //tools/boss/engine/core:coordinator_permissions_json)",
+    },
+    deps = [
+        "//tools/boss/engine/utils",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "parity_test",
+    size = "small",
+    srcs = ["tests/parity.rs"],
+    compile_data = glob(["testdata/**"]),
+    crate_root = "tests/parity.rs",
+    edition = "2024",
+    deps = [":coordinator-prompt"],
+)
+
+filegroup(
+    name = "testdata",
+    srcs = glob(["testdata/**"]),
+    visibility = ["//tools/boss/app-macos:__pkg__"],
+)

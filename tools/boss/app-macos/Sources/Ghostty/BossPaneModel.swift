@@ -31,15 +31,48 @@ final class BossPaneModel: ObservableObject {
     private static let baseBackoffSeconds: TimeInterval = 1
     private static let maxBackoffSeconds: TimeInterval = 30
     private let reattachBaseBackoffSeconds: TimeInterval
+    private let environment: [String: String]
+    private let sessionDirectory: URL
+    /// The `engine_coordinator_prompt_render` value last acted on.
+    private var engineRendersSessionDirectory = true
+    private var renderFlagWatch: Task<Void, Never>?
 
-    init(reattachBaseBackoffSeconds: TimeInterval = BossPaneModel.baseBackoffSeconds) {
+    init(
+        reattachBaseBackoffSeconds: TimeInterval = BossPaneModel.baseBackoffSeconds,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        renderFlagPollInterval: Duration = .seconds(1)
+    ) {
         CoordinatorStartupTrace.mark("pane_model_init")
         self.runtime = GhosttyRuntime.shared
         self.reattachBaseBackoffSeconds = reattachBaseBackoffSeconds
-        // The engine creates only after the app has registered. Preparing the
-        // isolated prompt directory here keeps that creation race-free while
-        // leaving this model a viewer rather than a lifecycle owner.
-        _ = Self.ensureBossWorkingDirectory()
+        self.environment = environment
+        self.sessionDirectory = Self.coordinatorSessionDirectory(environment: environment)
+        prepareSessionDirectory()
+        // `bossctl flags set` does not notify the app, and the engine can
+        // relaunch the coordinator without it, so watch the flag file.
+        renderFlagWatch = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: renderFlagPollInterval)
+                guard let self else { return }
+                let enabled = engineCoordinatorPromptRenderEnabled(environment: self.environment)
+                if enabled != self.engineRendersSessionDirectory {
+                    self.prepareSessionDirectory()
+                }
+            }
+        }
+    }
+
+    /// Writes the instruction files when `engine_coordinator_prompt_render` is
+    /// off. Call before any request that can make the engine launch the
+    /// coordinator.
+    ///
+    /// With the flag on this deliberately does not even create the directory:
+    /// the engine creates it when rendering, and a flag-off launch refuses a
+    /// missing directory rather than starting with no instructions.
+    func prepareSessionDirectory() {
+        engineRendersSessionDirectory = engineCoordinatorPromptRenderEnabled(environment: environment)
+        guard !engineRendersSessionDirectory else { return }
+        Self.renderSessionDirectory(at: sessionDirectory, directDeveloperMode: readDirectDeveloperMode())
     }
 
     /// Attach to the exact engine-verified singleton. Reusing the same token
@@ -150,19 +183,19 @@ final class BossPaneModel: ObservableObject {
         }
     }
 
-    private static func ensureBossWorkingDirectory() -> String {
-        let fm = FileManager.default
-        let appSupport = fm
+    private static func coordinatorSessionDirectory(environment: [String: String]) -> URL {
+        // A non-production engine launches the coordinator in a directory
+        // beside its own state; never touch the production session there.
+        if let isolated = BossEnginePaths.isolatedCoordinatorSessionDirectory(
+            socketPath: environment["BOSS_SOCKET_PATH"]
+        ) {
+            return isolated
+        }
+        let appSupport = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)
             .first ?? URL(fileURLWithPath: NSHomeDirectory())
                 .appendingPathComponent("Library/Application Support")
-        // A non-production engine launches the coordinator in a directory
-        // beside its own state; never touch the production session there.
-        let bossSession = BossEnginePaths.isolatedCoordinatorSessionDirectory(
-            socketPath: ProcessInfo.processInfo.environment["BOSS_SOCKET_PATH"]
-        ) ?? appSupport.appendingPathComponent("Boss/boss-session")
-        renderSessionDirectory(at: bossSession, directDeveloperMode: readDirectDeveloperMode())
-        return bossSession.path
+        return appSupport.appendingPathComponent("Boss/boss-session")
     }
 
     /// Writes the coordinator's Claude instructions (`CLAUDE.md`), Codex

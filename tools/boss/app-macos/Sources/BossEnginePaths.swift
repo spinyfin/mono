@@ -77,16 +77,22 @@ struct BossEnginePaths {
     /// `FeatureFlagsStore`, matching `db_path.parent()/feature-flags.toml`
     /// across both production and isolated fixture instances.
     var featureFlagsPath: String {
-        let env = ProcessInfo.processInfo.environment
+        Self.resolveFeatureFlagsPath(socketPath: socketPath, environment: ProcessInfo.processInfo.environment)
+    }
+
+    /// The resolution behind `featureFlagsPath`, for callers that hold a
+    /// socket path but no paths instance. An isolated engine (or a test)
+    /// never picks up an inherited production override.
+    static func resolveFeatureFlagsPath(socketPath: String, environment env: [String: String]) -> String {
         if let rawFlags = env["BOSS_FEATURE_FLAGS_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawFlags.isEmpty,
-           !((Self.isRunningInTestContext || !Self.isProductionPath(socketPath)) && Self.isProductionPath(rawFlags))
+           !((isRunningInTestContext || !isProductionPath(socketPath)) && isProductionPath(rawFlags))
         {
             return rawFlags
         }
         if let rawDB = env["BOSS_DB_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawDB.isEmpty,
-           !Self.isProductionPath(rawDB)
+           !isProductionPath(rawDB)
         {
             return URL(fileURLWithPath: rawDB)
                 .deletingLastPathComponent()

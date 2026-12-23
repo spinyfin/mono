@@ -1,6 +1,6 @@
 # Coordinator guidance for Boss (spinyfin/mono)
 
-This file is read by the Boss **coordinator** session only, for work on the Boss product. Workers never see it; their rules are in `AGENTS.md`, `CLAUDE.md`, and `.claude/CLAUDE.md`. Keep this file to rules that are specific to developing Boss with Boss and that a coordinator needs in order to file good briefs, review results, or investigate the product. Generic coordinator behaviour belongs in the generic prompt (`bossSystemPrompt` in `tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift`), not here.
+This file is read by the Boss **coordinator** session only, for work on the Boss product. Workers never see it; their rules are in `AGENTS.md`, `CLAUDE.md`, and `.claude/CLAUDE.md`. Keep this file to rules that are specific to developing Boss with Boss and that a coordinator needs in order to file good briefs, review results, or investigate the product. Generic coordinator behaviour belongs in the generic prompt (`tools/boss/engine/coordinator-prompt`; grep `bossSystemPrompt` for the Swift fallback), not here.
 
 ## Engine database: Boss-product work only, last resort, never the live DB
 

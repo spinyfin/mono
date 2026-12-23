@@ -255,6 +255,7 @@ extension ChatViewModel {
         coordinatorResetDeliveryFailureReason = nil
         coordinatorResetWaiting = true
         coordinatorChat.beginConfirmedReplacement()
+        coordinatorSessionPreparationHandler?()
         engine.sendRecreateCoordinator(
             expectedSpawnToken: token,
             reason: reason,
@@ -270,6 +271,7 @@ extension ChatViewModel {
         coordinatorResetDeliveryFailureReason = nil
         coordinatorResetWaiting = true
         coordinatorChat.beginConfirmedReplacement()
+        coordinatorSessionPreparationHandler?()
         engine.sendRecreateCoordinator(
             expectedSpawnToken: pending.token, reason: pending.reason, forceWithoutHandoff: true
         )

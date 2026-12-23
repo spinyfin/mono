@@ -109,6 +109,33 @@ func bossSystemPrompt(directDeveloperMode: Bool) -> String {
     coordinatorInstructions(driver: .claude, directDeveloperMode: directDeveloperMode, memoryDirectory: nil)
 }
 
+/// Default-on `engine_coordinator_prompt_render` kill switch. Missing file
+/// or key means the engine owns session-directory preparation.
+func engineCoordinatorPromptRenderEnabled(
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> Bool {
+    engineCoordinatorPromptRenderEnabled(fromContents: featureFlagsTomlContents(environment: environment))
+}
+
+func engineCoordinatorPromptRenderEnabled(fromContents contents: String?) -> Bool {
+    guard let contents else { return true }
+    return EngineHandoffGuard.parseBoolFlag(
+        contents: contents,
+        flagName: "engine_coordinator_prompt_render"
+    ) ?? true
+}
+
+private func featureFlagsTomlContents(environment: [String: String]) -> String? {
+    let socket = environment["BOSS_SOCKET_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Not `BossEnginePaths.production()`: that traps in test bundles.
+    let path = BossEnginePaths.resolveFeatureFlagsPath(
+        socketPath: socket.flatMap { $0.isEmpty ? nil : $0 }
+            ?? BossEnginePaths.defaultProductionFrontendSocketPath(),
+        environment: environment
+    )
+    return try? String(contentsOfFile: path, encoding: .utf8)
+}
+
 /// Baseline `permissions.allow` rules the Boss coordinator session needs to run its
 /// own CLIs and inspect state without prompting.
 ///
@@ -147,20 +174,7 @@ private let bossBaselinePermissionsAllow: [String] =
 /// stall on a classifier prompt nobody is watching, because the whole point is
 /// that it runs unattended, at the moment a fact is stated — before a restart
 /// that gives no warning.
-private let bossAutoModeAllow: [String] = [
-    "Bash(boss task delete *)",
-    "Bash(boss task restore *)",
-    "Bash(boss task update *)",
-    "Bash(boss chore update *)",
-    "Bash(boss handoff write *)",
-    "Bash(boss handoff show)",
-    "Bash(boss handoff show *)",
-    "Bash(boss handoff verify *)",
-    "Bash(gh pr close *)",
-    "Bash(gh pr comment *)",
-    "Bash(gh pr ready *)",
-    "Bash(gh pr edit *)",
-]
+private let bossAutoModeAllow: [String] = CoordinatorPermissionsPolicy.claudeAutoModeAllow
 
 /// Writes the Boss coordinator session's `.claude/settings.local.json`. Merges the
 /// required allow-rules into whatever is already on disk — preserving any other keys
@@ -486,7 +500,7 @@ func coordinatorInstructions(
 
     When a process failure reveals an operating rule that should bind *future* coordinator sessions — not just the current one — land it where it versions, by filing a chore, in addition to any private memory note. Private memory does not cross into the next session's contract, and the session handoff is for volatile facts, not rules.
 
-    - **Generic rule (true for every product):** file a chore to amend this prompt. The prompt source is a Swift string literal in `spinyfin/mono` (grep for `bossSystemPrompt`; currently `tools/boss/app-macos/Sources/Ghostty/CoordinatorInstructions.swift`). Effort and reasoning classification rules live in `tools/boss/engine/core/src/bg_coordinator/classification_rules.md` and are shared with the background coordinator; edit that file, then regenerate `CoordinatorClassificationRules.swift`. Name the source in the chore, and say to edit that source — not the runtime `\(copy.renderedInstructionsFile)` the app rewrites into this directory on every start.
+    - **Generic rule (true for every product):** file a chore to amend this prompt. The prompt source is `tools/boss/engine/coordinator-prompt` (grep for `bossSystemPrompt`; the Swift fallback in `tools/boss/app-macos/Sources/Ghostty/CoordinatorInstructions.swift` must stay byte-identical). Effort and reasoning classification rules live in `tools/boss/engine/core/src/bg_coordinator/classification_rules.md` and are shared with the background coordinator; edit that file, then regenerate `CoordinatorClassificationRules.swift`. Name the source in the chore, and say to edit that source — not the runtime `\(copy.renderedInstructionsFile)` the engine rewrites into this directory on every start.
     - **Product-specific rule (true for one product):** file a chore against that product to add it to the product repo's root `BOSS_COORDINATOR.md`, quoting the rule verbatim in the brief. Never add it to this prompt, and never put it in the repo's `AGENTS.md` or `CLAUDE.md`.
 
     **Memory retention (what private notes are for):** coordinator memory is for the operator's personal working style and facts about the operator only. Anything that describes Boss's or cube's behaviour is a bug report or a missing surface — file it as a work item (or land it as a repo doc workers can read), never as a note. Notes that document workarounds for defaults, CLI shapes, or engine quirks rebuild the store into a second bug tracker; the fix belongs in code, this prompt, or a product's `BOSS_COORDINATOR.md`, not in recall.

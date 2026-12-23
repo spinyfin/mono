@@ -858,11 +858,18 @@ async fn start_new_on_chat_backend_sets_up_session_queues_brief_and_adopts_on_re
             .design_docs(&docs)
             .backend(CoordinatorBackend::Chat)
             .chat(&chat_ctx)
+            .engine_prompt_render(true)
             .build(),
         0,
     )
     .await
     .unwrap();
+    // Supervisor adoption re-renders the instructions before nudging.
+    assert!(
+        std::fs::read_to_string(session_dir.join("CLAUDE.md"))
+            .unwrap()
+            .starts_with("# The Boss\n")
+    );
     let adopted = match outcome {
         CoordinatorSupervisorOutcome::AdoptedChat { record, chat_service } => {
             assert_eq!(record.spawn_token, started.record.spawn_token);
