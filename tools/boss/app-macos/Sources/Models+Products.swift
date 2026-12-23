@@ -402,8 +402,10 @@ struct ResolvedDesignDoc: Codable, Hashable {
     }
 
     /// The engine-keyed comment artifact (`pr_doc:<repo_remote_url>:<branch>:<path>`)
-    /// this resolved doc corresponds to. `nil` when any component is empty
-    /// (defensive; the engine should never send empty values in practice).
+    /// this resolved doc corresponds to. Uses the stored logical `branch`, never
+    /// `fetchRef`, so a later pointer change opens a different artifact.
+    /// `nil` when any component is empty (defensive; the engine should never
+    /// send empty values in practice).
     var commentArtifact: CommentArtifactRef? {
         guard !repoRemoteURL.isEmpty, !branch.isEmpty, !path.isEmpty else { return nil }
         return .prDoc(repoRemoteURL: repoRemoteURL, branch: branch, path: path)

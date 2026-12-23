@@ -361,6 +361,16 @@ viewer no longer opens). The successor design's reconciliation
 hooks (resolve-on-merge via `mark_chore_pr_merged`) cover the merge
 case; closed-without-merge remains an open gap tracked there.
 
+The project design-doc pointer's stored branch is the `pr_doc` key.
+While a plan is awaiting approval the stored pointer is often still
+the default branch, and `fetch_ref` overlays the reviewed SHA without
+changing that key. When the detector later writes the PR head branch,
+the same document resolves to a different artifact; comments left
+against the previous key stay there and do not appear on the in-review
+view. Merge writing the pointer back to the default branch reopens the
+original key. This is the existing identity rule, not overlay-specific
+behaviour.
+
 ### macOS app architecture
 
 The module is `tools/boss/app-macos/Sources/Comments/`. The shipped
