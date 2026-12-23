@@ -280,6 +280,7 @@ struct WorkCardStatusPopoverContent: View {
     let status: WorkCardStatus
     var onRequestMerge: (() -> Void)? = nil
     var repairReviewActions: MergeRepairReviewActions? = nil
+    var detailsExpanded: Bool = false
     var onFocusAgent: ((String) -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
@@ -302,7 +303,7 @@ struct WorkCardStatusPopoverContent: View {
                     )
                 }
             } else {
-                WorkCardStatusDetail(status: status, repairReviewActions: repairReviewActions)
+                WorkCardStatusDetail(status: status, detailsExpanded: detailsExpanded, repairReviewActions: repairReviewActions)
             }
             if status.id != .merge, status.mergeAction == nil, let nextStep = status.nextStep {
                 Text(nextStep)
@@ -400,7 +401,7 @@ struct WorkCardStatusPopoverContent: View {
             }
         }
         .padding(14)
-        .frame(width: 320, alignment: .leading)
+        .frame(width: status.findingDetails.isEmpty ? 320 : 420, alignment: .leading)
     }
 }
 
@@ -586,6 +587,13 @@ extension WorkCardStatus.CheckItem {
 struct WorkCardStatusDetail: View {
     let status: WorkCardStatus
     var repairReviewActions: MergeRepairReviewActions? = nil
+    @State private var showingDetails: Bool
+
+    init(status: WorkCardStatus, detailsExpanded: Bool = false, repairReviewActions: MergeRepairReviewActions? = nil) {
+        self.repairReviewActions = repairReviewActions
+        self.status = status
+        _showingDetails = State(initialValue: detailsExpanded)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -601,7 +609,9 @@ struct WorkCardStatusDetail: View {
                                 MergeGateFindingText(summary, textStyle: .callout)
                             }
                             ForEach(Array(status.findingDetails.enumerated()), id: \.offset) { _, line in
-                                MergeGateFindingDetailLine(line)
+                                MergeGateFindingText(line, textStyle: .caption)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
                         .padding(.top, 4)

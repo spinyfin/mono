@@ -1259,7 +1259,16 @@ fn resolve_with_admission_and_note(
                 "The pull request is not ready to merge. Open the pull request to inspect its requirements, then request the merge again."
             }
         };
-        let mut result = status("Merge: needs attention", explanation, "attention", if held_for_review_fix { ON_PULL_REQUEST } else { ASK_AGAIN });
+        let mut result = status(
+            "Merge: needs attention",
+            explanation,
+            "attention",
+            if held_for_review_fix {
+                ON_PULL_REQUEST
+            } else {
+                ASK_AGAIN
+            },
+        );
         result.details.push(blocking.status_line.clone());
         return result;
     }

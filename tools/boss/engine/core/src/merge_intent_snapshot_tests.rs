@@ -480,7 +480,8 @@ async fn disabling_recovery_during_backoff_restores_missing_snapshot_handback() 
     );
     assert!(f.github.merges().is_empty());
     let popover = ending_card(&f).merge_popover_status.unwrap();
-    assert!(popover.next_step.unwrap().contains("rebased PR"));
+    assert_eq!(popover.next_step.as_deref(), Some("Waiting on you."));
+    assert!(popover.detail.contains("rebased changes"));
     assert!(!popover.detail.contains("automatic fix"));
     capture_fixture(&f, "main-snapshot-flag-off");
 }
