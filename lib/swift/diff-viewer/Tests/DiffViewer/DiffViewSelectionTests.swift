@@ -30,6 +30,9 @@ final class DiffViewSelectionTests: XCTestCase {
         XCTAssertTrue(reported.isEmpty)
 
         wrapper.update(view, coordinator: coordinator)
+        // Also deliver it after the scroll, independently of executor order.
+        coordinator.reportVisibleFile(first, in: view)
+        XCTAssertTrue(reported.isEmpty)
         coordinator.reportVisibleFile(second, in: view)
         XCTAssertEqual(reported, [second])
 
