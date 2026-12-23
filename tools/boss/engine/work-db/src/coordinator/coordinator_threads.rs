@@ -14,6 +14,11 @@ mod status;
 mod followup;
 pub use followup::CoordinatorTurnExcerpt;
 
+#[path = "coordinator_thread_merge.rs"]
+pub(crate) mod merge;
+use merge::canonical_id;
+pub use merge::{CoordinatorThreadEvidence, CoordinatorThreadMerge, CoordinatorThreadTurn};
+
 #[path = "../coordinator_thread_reconciliation.rs"]
 pub(crate) mod reconciliation;
 
@@ -39,7 +44,7 @@ impl WorkDb {
     pub fn get_coordinator_thread(&self, id: &str) -> Result<Option<CoordinatorThreadSummary>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        read_thread(&tx, id)
+        read_thread(&tx, &canonical_id(&tx, id)?)
     }
 
     /// Change only lifecycle columns, preserving concurrent links and title edits.
@@ -51,6 +56,7 @@ impl WorkDb {
     ) -> Result<CoordinatorThreadSummary> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = canonical_id(&tx, id)?;
         let changed = tx.execute(
             "UPDATE coordinator_threads SET status=CASE WHEN ?2 THEN 'closed' ELSE 'active' END,
              updated_at=?3, closed_at=CASE WHEN ?2 THEN ?3 ELSE NULL END,
@@ -61,7 +67,7 @@ impl WorkDb {
             params![id, closed, now_ms],
         )?;
         anyhow::ensure!(changed > 0, "unknown thread: {id}");
-        let thread = read_thread(&tx, id)?.context("updated thread missing")?;
+        let thread = read_thread(&tx, &id)?.context("updated thread missing")?;
         tx.commit()?;
         Ok(thread)
     }
@@ -76,7 +82,8 @@ impl WorkDb {
     ) -> Result<Vec<CoordinatorThreadSummary>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(id) = id {
+        let id = id.map(|id| canonical_id(&tx, id)).transpose()?;
+        if let Some(id) = &id {
             anyhow::ensure!(read_thread(&tx, id)?.is_some(), "unknown thread: {id}");
         }
         let ids = tx
@@ -155,7 +162,7 @@ impl WorkDb {
         anyhow::ensure!(!selector.is_empty(), "thread selector must not be empty");
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        if let Some(thread) = read_thread(&tx, selector)? {
+        if let Some(thread) = read_thread(&tx, &canonical_id(&tx, selector)?)? {
             return Ok(thread);
         }
         let exact_ids = tx
@@ -212,6 +219,7 @@ impl WorkDb {
         }
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = &canonical_id(&tx, id)?;
         let changed = tx.execute(
             "UPDATE coordinator_threads
                 SET title=?2,
@@ -236,6 +244,7 @@ impl WorkDb {
     ) -> Result<CoordinatorThreadSummary> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = &canonical_id(&tx, id)?;
         let updated = link_target(&tx, id, link, now_ms)?;
         tx.commit()?;
         Ok(updated)
@@ -250,6 +259,7 @@ impl WorkDb {
     ) -> Result<CoordinatorThreadSummary> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = &canonical_id(&tx, id)?;
         let updated = unlink_target(&tx, id, link, now_ms)?;
         tx.commit()?;
         Ok(updated)
@@ -259,6 +269,7 @@ impl WorkDb {
     pub fn untag_coordinator_thread_turn(&self, thread_id: &str, turn_uid: &str) -> Result<usize> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let thread_id = &canonical_id(&tx, thread_id)?;
         let removed = untag_turn(&tx, thread_id, turn_uid)?;
         tx.commit()?;
         Ok(removed)
@@ -280,6 +291,7 @@ impl WorkDb {
         if let Some(thread) = new_thread {
             save_thread(&tx, thread)?;
         }
+        let thread_id = &canonical_id(&tx, thread_id)?;
         if let Some(link) = link {
             link_target(&tx, thread_id, link, now_ms)?;
         }
@@ -307,6 +319,7 @@ impl WorkDb {
     ) -> Result<(CoordinatorThreadSummary, usize, Vec<CoordinatorChatItemThreadTags>)> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let thread_id = &canonical_id(&tx, thread_id)?;
         if let Some(link) = link {
             unlink_target(&tx, thread_id, link, now_ms)?;
         }
@@ -384,7 +397,7 @@ impl WorkDb {
         let conn = self.connect()?;
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM coordinator_thread_items WHERE thread_id=?1",
-            [thread_id],
+            [canonical_id(&conn, thread_id)?],
             |row| row.get(0),
         )?;
         Ok(usize::try_from(count.max(0)).unwrap_or(0))
@@ -436,7 +449,8 @@ impl WorkDb {
     ) -> Result<usize> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tag_turn(&tx, thread_id, turn_uid, tag_source, now_ms)?;
+        let thread_id = canonical_id(&tx, thread_id)?;
+        let changed = tag_turn(&tx, &thread_id, turn_uid, tag_source, now_ms)?;
         tx.commit()?;
         Ok(changed)
     }
@@ -451,6 +465,7 @@ impl WorkDb {
     ) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let thread_id = canonical_id(&tx, thread_id)?;
         let turn: String = tx.query_row(
             "SELECT turn_uid FROM coordinator_history_items WHERE item_uid=?1",
             [item_uid],
@@ -466,9 +481,10 @@ impl WorkDb {
     }
 
     pub fn untag_coordinator_thread_item(&self, thread_id: &str, item_uid: &str) -> Result<bool> {
-        Ok(self.connect()?.execute(
+        let conn = self.connect()?;
+        Ok(conn.execute(
             "DELETE FROM coordinator_thread_items WHERE thread_id=?1 AND item_uid=?2",
-            params![thread_id, item_uid],
+            params![canonical_id(&conn, thread_id)?, item_uid],
         )? > 0)
     }
 
@@ -507,12 +523,14 @@ impl WorkDb {
     pub fn refresh_coordinator_thread_status_line(&self, id: &str, now_ms: i64) -> Result<String> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let thread = read_thread(&tx, id)?.context("unknown thread")?;
+        let id = canonical_id(&tx, id)?;
+        let thread = read_thread(&tx, &id)?.context("unknown thread")?;
         let line = status::project(&tx, &thread)?;
         tx.execute(
             "UPDATE coordinator_threads SET status_line=?2,updated_at=?3 WHERE id=?1",
             params![id, line, now_ms],
         )?;
+        reconciliation::resume_if_running(&tx, &id)?;
         tx.commit()?;
         Ok(line)
     }

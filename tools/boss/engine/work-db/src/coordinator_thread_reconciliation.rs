@@ -195,7 +195,12 @@ impl WorkDb {
         } else {
             None
         };
-        let mut thread = read_thread(&tx, canonical.as_deref().unwrap_or(&seed.id))?.unwrap_or_else(|| seed.clone());
+        // Replayed stable ids of a merged thread must reach its survivor.
+        let id = match canonical {
+            Some(id) => id,
+            None => canonical_id(&tx, &seed.id)?,
+        };
+        let mut thread = read_thread(&tx, &id)?.unwrap_or_else(|| seed.clone());
         let mut links = thread.links.clone();
         links.extend(seed.links.clone());
         let mut linked_products = BTreeSet::new();
@@ -305,6 +310,37 @@ impl WorkDb {
         conn.prepare("SELECT item_uid FROM coordinator_history_items WHERE turn_uid IN (SELECT value FROM json_each(?1)) ORDER BY item_uid")?
             .query_map([serde_json::to_string(turns)?], |r|r.get(0))?.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
+}
+
+/// Whether the thread still has work to wait for. An item that was only filed
+/// (never started, not set to start by itself) is none: it must not keep a
+/// finished agent's report from being shown.
+pub(super) fn has_open_work(conn: &Connection, thread_id: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM coordinator_thread_links l JOIN tasks t ON t.id=l.target_id
+            WHERE l.thread_id=?1 AND l.target_kind='work_item' AND t.status NOT IN ('done','archived')
+              AND NOT (t.status='todo' AND t.autostart=0) AND t.deleted_at IS NULL
+            UNION ALL SELECT 1 FROM coordinator_thread_links l JOIN projects p ON p.id=l.target_id
+            WHERE l.thread_id=?1 AND l.target_kind='project' AND p.status NOT IN ('done','archived'))",
+        [thread_id],
+        |r| r.get(0),
+    )
+    .map_err(Into::into)
+}
+
+/// A thread reported by one agent or item is running again as soon as another
+/// one is, and that one gets its own report.
+pub(super) fn resume_if_running(conn: &Connection, thread_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE coordinator_threads SET status='active',reported_at=NULL,unrelated_turns_since_report=0
+         WHERE id=?1 AND status='reported' AND (
+            EXISTS(SELECT 1 FROM coordinator_thread_agent_activity WHERE thread_id=?1 AND status_line!='')
+            OR EXISTS(SELECT 1 FROM coordinator_thread_links l JOIN tasks t ON t.id=l.target_id
+                WHERE l.thread_id=?1 AND l.target_kind='work_item' AND t.status='active' AND t.deleted_at IS NULL))",
+        [thread_id],
+    )?;
+    Ok(())
 }
 
 #[path = "coordinator_thread_notices.rs"]

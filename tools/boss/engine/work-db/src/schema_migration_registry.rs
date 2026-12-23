@@ -513,6 +513,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: schema_coordinator_history_instance::migrate,
         },
         Migration {
+            id: coordinator_threads::merge::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: coordinator_threads::merge::migrate,
+        },
+        Migration {
             id: coordinator_threads::reconciliation::MIGRATION_ID.into(),
             legacy_version: None,
             apply: coordinator_threads::reconciliation::migrate,

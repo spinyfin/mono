@@ -21,6 +21,7 @@ use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 
+use boss_coordinator_thread_reconciler::Changes;
 use boss_engine_coordinator_chat::{
     ConversationRedactor, CredentialRedactor, GenerationStore, ImportedHistorySession, ImportedHistoryTurn,
     claude_projects_dir, discover_and_import_chat_generations, discover_and_import_claude_transcripts,
@@ -313,9 +314,10 @@ impl LiveHistoryArchiver {
                 let snapshot = receiver.borrow_and_update().clone();
                 if let Some(snapshot) = snapshot {
                     let state = server_state.clone();
-                    let (next_progress, tags, threads) = tokio::task::spawn_blocking(move || {
+                    let (next_progress, changes) = tokio::task::spawn_blocking(move || {
                         let mut tags = Vec::new();
                         let mut threads = Vec::new();
+                        let mut removed = Vec::new();
                         if state
                             .feature_flags
                             .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
@@ -346,6 +348,9 @@ impl LiveHistoryArchiver {
                                     || progress.reconciled_items != archived_ids
                                     || progress.completion_enabled != completion_enabled)
                             {
+                                progress
+                                    .reconciler
+                                    .set_topic_grouping(super::coordinator_threads::topic_grouping_enabled(&state));
                                 match progress
                                     .reconciler
                                     .reconcile(
@@ -371,6 +376,7 @@ impl LiveHistoryArchiver {
                                         Ok(changes)
                                     }) {
                                     Ok(changes) => {
+                                        removed = changes.removed;
                                         progress.pending_followups = progress.followups.collect(
                                             &state,
                                             &snapshot.attribution,
@@ -390,14 +396,13 @@ impl LiveHistoryArchiver {
                         } else {
                             progress = ArchiveProgress::default();
                         }
-                        (progress, tags, threads)
+                        let changes = Changes { threads, tags, removed };
+                        (progress, changes)
                     })
                     .await
                     .unwrap_or_default();
                     progress = next_progress;
-                    if !tags.is_empty() || !threads.is_empty() {
-                        super::coordinator_threads::publish(&server_state, threads, tags).await;
-                    }
+                    super::coordinator_threads::publish_changes(&server_state, changes).await;
                     super::coordinator_thread_followup::spawn(
                         &server_state,
                         std::mem::take(&mut progress.pending_followups),
@@ -831,7 +836,7 @@ pub(super) async fn run_startup_history_import(
     };
 
     let flags = server_state.feature_flags.clone();
-    let (report, completed) = tokio::task::spawn_blocking(move || {
+    let (report, changes) = tokio::task::spawn_blocking(move || {
         let tag_threads = || flags.is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG);
         let report = import_sources_blocking(
             &work_db,
@@ -854,13 +859,32 @@ pub(super) async fn run_startup_history_import(
         } else {
             Vec::new()
         };
-        Ok::<_, anyhow::Error>((report, completed))
+        let mut changes = Changes {
+            threads: completed,
+            ..Changes::default()
+        };
+        // Repairs duplicates that were already open before this start.
+        if tag_threads()
+            && flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
+            && flags.is_enabled(boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)
+        {
+            let combined = boss_coordinator_thread_reconciler::combine_duplicate_threads(
+                &work_db,
+                super::coordinator_threads::now_ms(),
+            )?;
+            changes.threads.retain(|thread| {
+                !combined.removed.contains(&thread.id) && !combined.threads.iter().any(|t| t.id == thread.id)
+            });
+            changes.threads.extend(combined.threads);
+            changes.tags =
+                work_db.coordinator_chat_item_thread_tags(&combined.item_uids.into_iter().collect::<Vec<_>>())?;
+            changes.removed = combined.removed;
+        }
+        Ok::<_, anyhow::Error>((report, changes))
     })
     .await
     .context("joining coordinator history startup import task")??;
-    if !completed.is_empty() {
-        super::coordinator_threads::publish(server_state, completed, Vec::new()).await;
-    }
+    super::coordinator_threads::publish_changes(server_state, changes).await;
     Ok(report)
 }
 

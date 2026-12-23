@@ -15,6 +15,8 @@ use serde_json::json;
 use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod grouping;
+
 const BASE_MS: i64 = 1_800_000_000_000;
 
 /// Serves Anthropic-shaped message replies on loopback and records each request

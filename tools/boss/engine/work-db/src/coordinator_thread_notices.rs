@@ -168,6 +168,8 @@ impl WorkDb {
     ) -> Result<CoordinatorThreadSummary> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = canonical_id(&tx, id)?;
+        let id = id.as_str();
         let mut thread = read_thread(&tx, id)?.context("unknown thread")?;
         if let Some(line) = subagent_line {
             let line: String = line.chars().take(80).collect();
@@ -188,15 +190,19 @@ impl WorkDb {
             }
         }
         let line = status::project(&tx, &thread)?;
-        let open_work: bool = tx.query_row("SELECT EXISTS(
-            SELECT 1 FROM coordinator_thread_links l JOIN tasks t ON t.id=l.target_id
-            WHERE l.thread_id=?1 AND l.target_kind='work_item' AND t.status NOT IN ('done','archived') AND t.deleted_at IS NULL
-            UNION ALL SELECT 1 FROM coordinator_thread_links l JOIN projects p ON p.id=l.target_id
-            WHERE l.thread_id=?1 AND l.target_kind='project' AND p.status NOT IN ('done','archived'))", [id], |r| r.get(0))?;
-        tx.execute("UPDATE coordinator_threads SET status_line=?2,updated_at=MAX(updated_at,?3),
-            status=CASE WHEN ?4 AND ?3>=last_activity_at AND status='active' THEN 'reported' ELSE status END,
-            reported_at=CASE WHEN ?4 AND ?3>=last_activity_at AND status='active' THEN ?3 ELSE reported_at END WHERE id=?1",
-            params![id,line,now,reported && !open_work && thread.pending_notice_text.is_none()])?;
+        let open_work = has_open_work(&tx, id)?;
+        tx.execute(
+            "UPDATE coordinator_threads SET status_line=?2,updated_at=MAX(updated_at,?3),
+             status=CASE WHEN ?4 AND ?3>=last_activity_at AND status='active' THEN 'reported' ELSE status END,
+             reported_at=CASE WHEN ?4 AND ?3>=last_activity_at AND status='active' THEN ?3 ELSE reported_at END WHERE id=?1",
+            params![
+                id,
+                line,
+                now,
+                reported && !open_work && thread.pending_notice_text.is_none()
+            ],
+        )?;
+        resume_if_running(&tx, id)?;
         let result = read_thread(&tx, id)?.context("updated thread missing")?;
         tx.commit()?;
         Ok(result)

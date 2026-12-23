@@ -98,12 +98,13 @@ impl WorkDb {
         anyhow::ensure!(!title.trim().is_empty(), "refined thread title is required");
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = canonical_id(&tx, id)?;
         let changed = tx.execute(
             "UPDATE coordinator_threads SET title=?2, title_source='utility_refined', updated_at=MAX(updated_at,?3)
              WHERE id=?1 AND title_source='seed'",
             params![id, title, now_ms],
         )?;
-        let refined = if changed > 0 { read_thread(&tx, id)? } else { None };
+        let refined = if changed > 0 { read_thread(&tx, &id)? } else { None };
         tx.commit()?;
         Ok(refined)
     }

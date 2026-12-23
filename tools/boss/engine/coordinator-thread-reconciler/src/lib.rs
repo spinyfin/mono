@@ -1,7 +1,7 @@
 //! Deterministic thread attribution over pure chat snapshots and durable history.
 //! No model calls, timers, SQLite handles, or application dependencies.
 use anyhow::Result;
-use boss_engine_coordinator_chat::{AttributionSnapshot, ImportedHistoryTurn, SubagentSnapshot, TurnKind};
+use boss_engine_coordinator_chat::{AttributionSnapshot, ImportedHistoryTurn, TurnKind};
 use boss_protocol::{
     CoordinatorChatAgentLaunchMode as LaunchMode, CoordinatorChatAgentStatus as AgentStatus,
     CoordinatorChatItemThreadTags, CoordinatorChatTurnOrigin as Origin, CoordinatorThreadCreationTrigger as Trigger,
@@ -11,11 +11,13 @@ use boss_work_db::WorkDb;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod completion;
+mod grouping;
 mod memo;
 mod proof;
 mod selectors;
 mod work;
 pub use completion::reconcile_completed_agents;
+pub use grouping::{Combined, combine_duplicate_threads};
 pub use memo::Reconciler;
 pub use work::{reconcile_work, reconcile_work_with_notice_policy};
 
@@ -23,6 +25,8 @@ pub use work::{reconcile_work, reconcile_work_with_notice_policy};
 pub struct Changes {
     pub threads: Vec<Thread>,
     pub tags: Vec<CoordinatorChatItemThreadTags>,
+    /// Threads combined into another one of `threads`.
+    pub removed: Vec<String>,
 }
 
 impl Reconciler {
@@ -78,6 +82,9 @@ impl Reconciler {
                 .coordinator_turn_kickoff_thread_ids(&turn.turn_uid)?
                 .into_iter()
                 .collect();
+            // Threads the owner's own words put this turn in.
+            let mut mentioned = BTreeSet::new();
+            let mut latent = Vec::new();
             if span.kind == TurnKind::Operator {
                 for entity in selectors::owner_mentions(db, turn)? {
                     let candidates = db.coordinator_thread_candidates(&entity.link)?;
@@ -103,6 +110,7 @@ impl Reconciler {
                         // not inherit this one's other links.
                         seed.links = vec![entity.link.clone()];
                         let saved = db.reconcile_coordinator_thread(&seed, &anchors, "engine_selector", true)?;
+                        mentioned.insert(saved.id.clone());
                         attached.insert(saved.id.clone(), saved);
                     }
                 }
@@ -143,7 +151,6 @@ impl Reconciler {
                     .and_then(|(e, _, _)| e.project.clone())
                     .filter(|project| correlated.values().all(|(e, _, _)| e.project.as_ref() == Some(project)));
                 let batch = correlated.len() > 1 && shared_project.is_none();
-                let mut latent = Vec::new();
                 let preexisting: BTreeSet<String> = attached
                     .keys()
                     .filter(|id| !own_kickoffs.contains(*id))
@@ -256,6 +263,29 @@ impl Reconciler {
                 }
             }
 
+            // Filings that start nothing open no thread, but when the turn is
+            // already part of a conversation they belong to it. This runs after
+            // the turn's agents so the order they were recorded in is irrelevant.
+            if self.topic_grouping && !latent.is_empty() {
+                let mut topics = by_id(db.coordinator_turn_topic_threads(&turn.turn_uid)?);
+                topics.extend(
+                    attached
+                        .iter()
+                        .filter(|(id, _)| mentioned.contains(*id))
+                        .map(|(id, thread)| (id.clone(), thread.clone())),
+                );
+                for mut seed in topics.into_values() {
+                    seed.links = latent.iter().map(|id| work_item_link(id)).collect();
+                    let saved = db.reconcile_coordinator_thread(
+                        &seed,
+                        std::slice::from_ref(&turn.turn_uid),
+                        "engine_work_item",
+                        false,
+                    )?;
+                    attached.insert(saved.id.clone(), saved);
+                }
+            }
+
             // Autonomous peer reports may contain more than one sender. Include all
             // of them, and match notification metadata by token rather than substring.
             if matches!(span.origin, Some(Origin::TaskNotification | Origin::Peer)) {
@@ -295,25 +325,12 @@ impl Reconciler {
                 seed.links.clear();
                 let mut saved =
                     db.reconcile_coordinator_thread(&seed, std::slice::from_ref(&turn.turn_uid), "engine_turn", false)?;
-                let linked_agents = snapshot
-                    .subagents
-                    .iter()
-                    .filter(|a| {
-                        saved
-                            .links
-                            .iter()
-                            .any(|l| *l == subagent_link(generation, &a.session_id))
-                    })
-                    .collect::<Vec<_>>();
-                let running = linked_agents
-                    .iter()
-                    .filter(|a| matches!(a.status, AgentStatus::Running | AgentStatus::Unknown))
-                    .count();
+                let running = running_agents_line(generation, snapshot, &saved);
                 let reported = span.completed
                     && matches!(span.origin, Some(Origin::TaskNotification | Origin::Peer))
-                    && running == 0;
-                let line = if running > 0 {
-                    Some(running_agents_line(running, &linked_agents))
+                    && running.is_none();
+                let line = if running.is_some() {
+                    running
                 } else if reported {
                     Some("Result reported in chat".into())
                 } else {
@@ -324,6 +341,22 @@ impl Reconciler {
                 updated.insert(saved.id.clone(), saved);
                 item_ids.extend(turn.items.iter().map(|i| i.item_uid.clone()));
             }
+        }
+        let mut removed = Vec::new();
+        if self.topic_grouping && !updated.is_empty() {
+            let combined = combine_duplicate_threads(db, now)?;
+            for thread in combined.threads {
+                // Only the snapshot knows how many agents the result has.
+                let line = running_agents_line(generation, snapshot, &thread).unwrap_or_default();
+                let thread =
+                    db.refresh_coordinator_thread_activity(&thread.id, Some(&line), false, thread.last_activity_at)?;
+                updated.insert(thread.id.clone(), thread);
+            }
+            for id in &combined.removed {
+                updated.remove(id);
+            }
+            removed = combined.removed;
+            item_ids.extend(combined.item_uids);
         }
         // Include backfilled latent turns in the push, not just the current span.
         let mut tags = db.coordinator_chat_item_thread_tags(&item_ids.into_iter().collect::<Vec<_>>())?;
@@ -355,6 +388,7 @@ impl Reconciler {
         Ok(Changes {
             threads: updated.into_values().collect(),
             tags,
+            removed,
         })
     }
 }
@@ -374,19 +408,28 @@ fn shares_project(thread: &Thread, entity: &selectors::Entity) -> bool {
             .any(|link| link.target_kind == LinkKind::Project && link.target_id == *project)
 }
 
-fn running_agents_line(running: usize, agents: &[&SubagentSnapshot]) -> String {
-    if running == 1 {
-        let name = agents
-            .iter()
-            .find(|agent| matches!(agent.status, AgentStatus::Running | AgentStatus::Unknown))
-            .map(|agent| agent.name.trim())
-            .filter(|name| !name.is_empty());
-        return match name {
-            Some(name) => format!("Agent running · {name}"),
-            None => "Agent running".into(),
-        };
+/// Caption for the thread's running agents, or `None` when none is running.
+fn running_agents_line(generation: &str, snapshot: &AttributionSnapshot, thread: &Thread) -> Option<String> {
+    let running = snapshot
+        .subagents
+        .iter()
+        .filter(|agent| matches!(agent.status, AgentStatus::Running | AgentStatus::Unknown))
+        .filter(|agent| thread.links.contains(&subagent_link(generation, &agent.session_id)))
+        .collect::<Vec<_>>();
+    match running.as_slice() {
+        [] => None,
+        [agent] if agent.name.trim().is_empty() => Some("Agent running".into()),
+        [agent] => Some(format!("Agent running · {}", agent.name.trim())),
+        agents => Some(format!("{} agents running", agents.len())),
     }
-    format!("{running} agents running")
+}
+
+fn work_item_link(id: &str) -> Link {
+    Link {
+        target_kind: LinkKind::WorkItem,
+        target_id: id.into(),
+        product_id: None,
+    }
 }
 
 fn subagent_link(generation: &str, session: &str) -> Link {

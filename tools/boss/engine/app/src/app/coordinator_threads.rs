@@ -1,5 +1,6 @@
 //! WorkDb-backed thread RPCs and active-filter attribution over the shared chat.
 use super::*;
+use boss_coordinator_thread_reconciler::Changes;
 use boss_engine_coordinator_chat::{ActiveThreadFilter, ImportedHistoryTurn};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,11 +15,32 @@ pub(super) fn enabled(state: &ServerState) -> bool {
         .is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG)
 }
 
+/// Whether duplicate threads of one topic are combined.
+pub(super) fn topic_grouping_enabled(state: &ServerState) -> bool {
+    enabled(state)
+        && state
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)
+}
+
 pub(super) async fn publish(
     state: &ServerState,
-    upserted: Vec<CoordinatorThreadSummary>,
-    item_threads: Vec<CoordinatorChatItemThreadTags>,
+    threads: Vec<CoordinatorThreadSummary>,
+    tags: Vec<CoordinatorChatItemThreadTags>,
 ) {
+    let removed = Vec::new();
+    push(state, Changes { threads, tags, removed }).await;
+}
+
+/// Publish the result of a pass, which often changes nothing.
+pub(super) async fn publish_changes(state: &ServerState, changes: Changes) {
+    if !changes.threads.is_empty() || !changes.tags.is_empty() || !changes.removed.is_empty() {
+        push(state, changes).await;
+    }
+}
+
+/// An empty push still tells clients whether threads are enabled.
+async fn push(state: &ServerState, changes: Changes) {
     let threads_enabled = enabled(state);
     let generation = state
         .coordinator
@@ -33,9 +55,9 @@ pub(super) async fn publish(
         .publish_coordinator_chat_payload(TopicEventPayload::CoordinatorChat {
             generation,
             update: CoordinatorChatTopicUpdate::Threads {
-                upserted: if threads_enabled { upserted } else { Vec::new() },
-                removed_ids: Vec::new(),
-                item_threads: if threads_enabled { item_threads } else { Vec::new() },
+                upserted: if threads_enabled { changes.threads } else { Vec::new() },
+                removed_ids: if threads_enabled { changes.removed } else { Vec::new() },
+                item_threads: if threads_enabled { changes.tags } else { Vec::new() },
                 threads_enabled,
             },
         })
