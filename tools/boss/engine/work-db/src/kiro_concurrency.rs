@@ -640,12 +640,20 @@ pub(crate) fn bedrock_limit_status(conn: &Connection) -> Result<Option<BedrockCo
         return Ok(None);
     }
     let status = bedrock_status(conn)?;
+    let config = load_bedrock_config(conn)?;
     Ok(Some(
         BedrockConcurrencyLimit::builder()
             .limit(status.limit)
             .max_limit(status.max_limit)
             .occupancy(status.occupancy)
             .adaptive_enabled(status.adaptive_enabled)
+            .probe_active_secs(status.probe_active_secs)
+            .probe_admitted_requests(status.probe_admitted_requests)
+            .probe_throttled_attempts(status.probe_throttled_attempts)
+            .step_up_min_active_secs(config.step_up_min_active_secs)
+            .step_up_min_admitted_requests(config.step_up_min_admitted_requests)
+            .step_up_max_throttled_bps(config.step_up_max_throttled_bps)
+            .next_limit(status.limit.saturating_add(config.increase_step).min(status.max_limit))
             .maybe_last_signal_epoch_s(status.last_signal_epoch_s)
             .maybe_last_signal(status.last_signal)
             .build(),
@@ -1175,3 +1183,6 @@ mod aimd_tests {
 #[cfg(test)]
 #[path = "kiro_concurrency_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod progress_tests;

@@ -167,6 +167,9 @@ fn bedrock_concurrency_lines(cap: &BedrockConcurrencyLimit) -> Vec<String> {
     if !cap.adaptive_enabled {
         lines.push("Bedrock adaptive concurrency: off (limit fixed)".to_owned());
     }
+    if let Some(progress) = cap.progress_line() {
+        lines.push(progress);
+    }
     if let Some(signal) = &cap.last_signal {
         let at = cap
             .last_signal_epoch_s
@@ -768,6 +771,21 @@ mod tests {
         assert!(!text.contains("Last Bedrock throttle signal"), "{text}");
         let json: serde_json::Value = serde_json::from_str(&render(&view, true).unwrap()).unwrap();
         assert_eq!(json["bedrock_concurrency"]["overflowing"], false);
+
+        cap.max_limit = 2;
+        cap.probe_active_secs = Some(1081);
+        cap.probe_admitted_requests = Some(62);
+        cap.probe_throttled_attempts = Some(0);
+        cap.step_up_min_active_secs = Some(1800);
+        cap.step_up_min_admitted_requests = Some(100);
+        cap.step_up_max_throttled_bps = Some(500);
+        cap.next_limit = Some(2);
+        view.routing.bedrock_concurrency = Some(cap.clone());
+        let text = render(&view, false).unwrap();
+        assert!(
+            text.contains("Next increase, to 2: 12 more active minutes and 38 more requests"),
+            "{text}"
+        );
 
         cap.max_limit = 3;
         cap.occupancy = 2;

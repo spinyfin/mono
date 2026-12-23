@@ -23,11 +23,8 @@ struct BedrockWorkersState: Equatable, Sendable {
             if concurrency.limit < setting.maxWorkers {
                 notes.append("The current limit is \(concurrency.limit), below the maximum of \(setting.maxWorkers).")
             }
-            notes.append(
-                "The maximum is not the current limit. The limit starts at 1 and steps up only after "
-                    + "30 active minutes at the limit, with at least 100 admitted requests and under 5% throttled. "
-                    + "A throttling storm or a final HTTP 429 steps it down."
-            )
+            if let progress = concurrency.progressLine { notes.append(progress) }
+            notes.append(concurrency.ruleNote)
         }
         if concurrency.occupancy > concurrency.limit {
             notes.append("Running workers are not stopped; new ones wait until the active count is below the limit.")

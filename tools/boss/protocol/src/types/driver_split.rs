@@ -78,6 +78,27 @@ pub struct BedrockConcurrencyLimit {
     pub occupancy: u32,
     /// Whether `bedrock_adaptive_concurrency` is on. Off pins `limit` to 1.
     pub adaptive_enabled: bool,
+    /// Active seconds at the limit in the current window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_active_secs: Option<u64>,
+    /// Admitted requests in the current window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_admitted_requests: Option<u64>,
+    /// Throttled attempts in the current window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_throttled_attempts: Option<u64>,
+    /// Required active seconds before evaluating the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_min_active_secs: Option<u64>,
+    /// Required admitted requests before evaluating the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_min_admitted_requests: Option<u64>,
+    /// Strict upper bound on throttled share in basis points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_max_throttled_bps: Option<u32>,
+    /// Limit after the next successful window, clamped to the maximum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_limit: Option<u32>,
     /// Unix epoch seconds of the last throttling storm or terminal 429.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_signal_epoch_s: Option<i64>,

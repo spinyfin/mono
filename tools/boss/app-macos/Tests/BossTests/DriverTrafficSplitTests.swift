@@ -226,7 +226,10 @@ final class DriverTrafficSplitTests: XCTestCase {
     func testBedrockWorkersStateExplainsALimitBelowTheMaximum() {
         var state = BedrockWorkersState(
             setting: BedrockMaxWorkersSetting(maxWorkers: 2, upperBound: 8, capEnabled: true),
-            concurrency: BedrockConcurrencyLimit(limit: 1, maxLimit: 2, occupancy: 1, adaptiveEnabled: true)
+            concurrency: BedrockConcurrencyLimit(
+                limit: 1, maxLimit: 2, occupancy: 1, adaptiveEnabled: true,
+                stepUpMinActiveSecs: 1800, stepUpMinAdmittedRequests: 100, stepUpMaxThrottledBps: 500
+            )
         )
         XCTAssertTrue(state.isEditable)
         XCTAssertEqual(state.notes.first, "The current limit is 1, below the maximum of 2.")

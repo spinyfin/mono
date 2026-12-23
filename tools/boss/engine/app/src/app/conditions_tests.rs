@@ -1119,3 +1119,31 @@ async fn claude_credit_condition_replaces_plan_hold_and_rollback_restores_it() {
         assert_eq!(credit.evidence.contains("Credit-aware dispatch disabled"), !enabled);
     }
 }
+
+#[test]
+fn availability_fingerprint_detects_bedrock_progress_without_a_limit_change() {
+    use super::super::driver_availability::AvailabilityFingerprint;
+    let mut availability = boss_work_db::DriverAvailability::builder()
+        .configured(DriverTrafficSplit::default())
+        .bedrock_concurrency(
+            boss_protocol::BedrockConcurrencyLimit::builder()
+                .limit(1)
+                .max_limit(2)
+                .occupancy(1)
+                .adaptive_enabled(true)
+                .probe_active_secs(0)
+                .probe_admitted_requests(0)
+                .build(),
+        )
+        .build();
+    let before = AvailabilityFingerprint::of(&availability, &[], Vec::new(), 1000);
+    availability.bedrock_concurrency.as_mut().unwrap().probe_active_secs = Some(60);
+    let time = AvailabilityFingerprint::of(&availability, &[], Vec::new(), 1060);
+    assert_ne!(before, time);
+    availability
+        .bedrock_concurrency
+        .as_mut()
+        .unwrap()
+        .probe_admitted_requests = Some(10);
+    assert_ne!(time, AvailabilityFingerprint::of(&availability, &[], Vec::new(), 1060));
+}

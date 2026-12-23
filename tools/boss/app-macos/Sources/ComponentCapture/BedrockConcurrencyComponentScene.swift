@@ -10,6 +10,13 @@ enum BedrockConcurrencyComponentScene {
 
     static let supportedStates = [
         "idle",
+        "partial",
+        "time-met",
+        "requests-met",
+        "at-threshold",
+        "over-threshold",
+        "at-maximum",
+        "older-progress",
         "at-limit",
         "throttled",
         "adaptive-off",
@@ -35,8 +42,30 @@ enum BedrockConcurrencyComponentScene {
         var limit: [String: Any] = [
             "limit": 1, "max_limit": 2, "occupancy": 0, "adaptive_enabled": true,
         ]
+        if state != "older-engine" && state != "older-progress" {
+            limit.merge([
+                "probe_active_secs": 0, "probe_admitted_requests": 0, "probe_throttled_attempts": 0,
+                "step_up_min_active_secs": 1800, "step_up_min_admitted_requests": 100,
+                "step_up_max_throttled_bps": 500, "next_limit": 2,
+            ]) { _, new in new }
+        }
         var maximum: [String: Any] = ["max_workers": 2, "upper_bound": 8, "cap_enabled": true]
         switch state {
+        case "partial":
+            limit["probe_active_secs"] = 1081
+            limit["probe_admitted_requests"] = 62
+            limit["probe_throttled_attempts"] = 1
+        case "time-met":
+            limit["probe_active_secs"] = 1800
+            limit["probe_admitted_requests"] = 62
+        case "requests-met":
+            limit["probe_active_secs"] = 1799
+            limit["probe_admitted_requests"] = 100
+        case "at-threshold", "over-threshold":
+            limit["probe_admitted_requests"] = 95
+            limit["probe_throttled_attempts"] = state == "at-threshold" ? 5 : 6
+        case "at-maximum":
+            limit["limit"] = 2
         case "at-limit":
             limit["occupancy"] = 1
         case "throttled":
