@@ -339,6 +339,7 @@ rust_test(
 )
 
 _REVIEW_SERVICE_RPC_DEPS = [
+    ":app_test_support",
     "//tools/boss/credential-store",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/attachments",
@@ -367,6 +368,7 @@ _REVIEW_SERVICE_RPC_DEPS = [
 ]
 
 _POLICY_RPC_DEPS = [
+    ":app_test_support",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/completion:completion_test_support",
     "//tools/boss/engine/core:runtime_test_support",
