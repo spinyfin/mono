@@ -120,11 +120,14 @@ impl std::fmt::Debug for DeviceBearerToken {
     }
 }
 
+/// An omitted `ca` parameter requires system trust (operator override certificates).
 /// Decoded `boss-pair://v1?endpoint=<host:port>&ca=<base64url-der>&invite=<base64url-secret>&name=<engine-host>`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PairingUri {
     pub endpoint: String,
-    pub ca_der: Vec<u8>,
+    /// Explicit trust anchor, or system trust when absent. Clients must still
+    /// validate the endpoint hostname; absence never disables TLS verification.
+    pub ca_der: Option<Vec<u8>>,
     pub invite_secret: InviteSecret,
     pub engine_name: String,
 }
@@ -133,7 +136,7 @@ impl std::fmt::Debug for PairingUri {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PairingUri")
             .field("endpoint", &self.endpoint)
-            .field("ca_der_len", &self.ca_der.len())
+            .field("ca_der_len", &self.ca_der.as_ref().map(Vec::len))
             .field("invite_secret", &self.invite_secret)
             .field("engine_name", &self.engine_name)
             .finish()
@@ -145,7 +148,7 @@ impl PairingUri {
         if self.endpoint.trim().is_empty() {
             return Err(PairingError::InvalidParam("endpoint", "must not be empty".into()));
         }
-        if self.ca_der.is_empty() {
+        if self.ca_der.as_ref().is_some_and(Vec::is_empty) {
             return Err(PairingError::InvalidParam("ca", "must not be empty".into()));
         }
         if self.engine_name.trim().is_empty() {
@@ -155,9 +158,11 @@ impl PairingUri {
             .map_err(|err| PairingError::InvalidUri(err.to_string()))?;
         url.query_pairs_mut()
             .append_pair("endpoint", self.endpoint.trim())
-            .append_pair("ca", &URL_SAFE_NO_PAD.encode(&self.ca_der))
             .append_pair("invite", &self.invite_secret.encode())
             .append_pair("name", self.engine_name.trim());
+        if let Some(ca_der) = &self.ca_der {
+            url.query_pairs_mut().append_pair("ca", &URL_SAFE_NO_PAD.encode(ca_der));
+        }
         Ok(url.into())
     }
 
@@ -184,6 +189,7 @@ impl PairingUri {
                 return Err(PairingError::DuplicateParam(static_key));
             }
         }
+        let ca_raw = params.remove("ca");
         let mut take = |key: &'static str| -> Result<String, PairingError> {
             let val = params.remove(key).ok_or(PairingError::MissingParam(key))?;
             if val.trim().is_empty() {
@@ -192,16 +198,20 @@ impl PairingUri {
             Ok(val)
         };
         let endpoint = take("endpoint")?;
-        let ca_raw = take("ca")?;
         let invite_raw = take("invite")?;
         let engine_name = take("name")?;
 
-        let ca_der = URL_SAFE_NO_PAD
-            .decode(ca_raw.trim())
-            .map_err(|err| PairingError::InvalidParam("ca", err.to_string()))?;
-        if ca_der.is_empty() {
-            return Err(PairingError::InvalidParam("ca", "must not be empty".into()));
-        }
+        let ca_der = ca_raw
+            .map(|raw| {
+                let der = URL_SAFE_NO_PAD
+                    .decode(raw.trim())
+                    .map_err(|err| PairingError::InvalidParam("ca", err.to_string()))?;
+                if der.is_empty() {
+                    return Err(PairingError::InvalidParam("ca", "must not be empty".into()));
+                }
+                Ok(der)
+            })
+            .transpose()?;
         let invite_secret = InviteSecret::decode(&invite_raw)
             .ok_or_else(|| PairingError::InvalidParam("invite", "expected 32-byte base64url secret".into()))?;
 
@@ -234,10 +244,27 @@ mod tests {
     }
 
     #[test]
+    fn system_trust_round_trip_rejects_explicitly_empty_or_invalid_ca() {
+        let mut uri = PairingUri {
+            endpoint: "mac.tailnet.ts.net:9443".into(),
+            ca_der: None,
+            invite_secret: InviteSecret::generate(),
+            engine_name: "Mac".into(),
+        };
+        let encoded = uri.encode().unwrap();
+        assert_eq!(PairingUri::decode(&encoded).unwrap(), uri);
+        for suffix in ["&ca=", "&ca=!!!", "&ca=AA&ca=AA"] {
+            assert!(PairingUri::decode(&(encoded.clone() + suffix)).is_err());
+        }
+        uri.ca_der = Some(Vec::new());
+        assert!(uri.encode().is_err());
+    }
+
+    #[test]
     fn pairing_uri_round_trips_and_rejects_malformed_inputs() {
         let uri = PairingUri {
             endpoint: "100.64.0.1:9443".into(),
-            ca_der: vec![0x30, 0x82, 0x01, 0x0a],
+            ca_der: Some(vec![0x30, 0x82, 0x01, 0x0a]),
             invite_secret: InviteSecret::generate(),
             engine_name: "mac-studio".into(),
         };
@@ -257,7 +284,7 @@ mod tests {
         ));
         assert!(matches!(
             PairingUri::decode("boss-pair://v1?endpoint=100.64.0.1:9443"),
-            Err(PairingError::MissingParam("ca"))
+            Err(PairingError::MissingParam("invite"))
         ));
     }
 }
