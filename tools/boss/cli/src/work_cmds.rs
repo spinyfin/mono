@@ -29,6 +29,15 @@ pub(crate) struct TaskParkArgs {
     /// Optional free-text reason recorded with the park.
     #[arg(long)]
     pub(crate) reason: Option<String>,
+    /// Park until this date and time, then queue the item again. RFC 3339
+    /// (`2026-12-30T12:41:00+01:00`) or a local date and time
+    /// (`2026-12-30 12:41`). On an item already parked, sets or changes the
+    /// date.
+    #[arg(long, value_name = "DATE_TIME")]
+    pub(crate) until: Option<String>,
+    /// Remove a parked item's wake time and leave it parked.
+    #[arg(long, conflicts_with_all = ["until", "reason"])]
+    pub(crate) clear_until: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -902,6 +911,8 @@ pub(crate) async fn run_task_command(command: TaskCommand, ctx: &RunContext) -> 
                     id: args.id,
                     product: args.product,
                     reason: None,
+                    until: None,
+                    clear_until: false,
                 },
                 false,
             )
@@ -1073,6 +1084,8 @@ pub(crate) async fn run_chore_command(command: ChoreCommand, ctx: &RunContext) -
                     id: args.id,
                     product: args.product,
                     reason: None,
+                    until: None,
+                    clear_until: false,
                 },
                 false,
             )
@@ -2177,17 +2190,46 @@ pub(crate) async fn run_restore_leaf(
     })
 }
 
+/// Read `--until`: an RFC 3339 instant, or a date and time on this host's
+/// clock. Returns the instant as RFC 3339 UTC and refuses past times.
+pub(crate) fn parse_wake_time(value: &str, now: i64) -> Result<String, CliError> {
+    let at = boss_engine_utils::iso8601::parse_iso8601_lenient(value.trim())
+        .or_else(|| boss_engine_utils::format_local::parse_local_datetime(value))
+        .ok_or_else(|| {
+            CliError::usage(format!(
+                "`{value}` is not a date and time: use RFC 3339 or a local `YYYY-MM-DD HH:MM`"
+            ))
+        })?;
+    if at <= now {
+        return Err(CliError::usage(format!(
+            "cannot park until {}: that time has passed",
+            boss_engine_utils::format_local::format_local_epoch(at)
+        )));
+    }
+    boss_engine_utils::iso8601::try_format_epoch_iso8601(at)
+        .ok_or_else(|| CliError::usage(format!("`{value}` is out of range")))
+}
+
 pub(crate) async fn run_park_leaf(
     client: &mut BossClient,
     ctx: &RunContext,
     args: TaskParkArgs,
     parked: bool,
 ) -> Result<(), CliError> {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let wake = match &args.until {
+        Some(until) => Some(ParkWake::At(parse_wake_time(until, now)?)),
+        None => args.clear_until.then_some(ParkWake::Clear),
+    };
+    let verb = match (parked, &wake) {
+        (false, _) => "Unparked",
+        (true, Some(ParkWake::Clear)) => "Removed the wake time from",
+        (true, _) => "Parked",
+    };
     let resolved_id = resolve_selector_to_primary_id(client, ctx, &args.id, args.product).await?;
-    let item = park_work_item(client, &resolved_id, parked, args.reason).await?;
+    let item = park_work_item(client, &resolved_id, parked, args.reason, wake).await?;
     let (task, label) = expect_leaf_work_item(item)?;
     let task = with_display_status(task);
-    let verb = if parked { "Parked" } else { "Unparked" };
     print_entity(ctx, &serde_json::json!({ "item": task }), || {
         print_task_details(&format!("{verb} {}", label_titlecase(label)), &task, None, false);
     })
@@ -2203,7 +2245,7 @@ pub(crate) async fn run_park_project(
 ) -> Result<(), CliError> {
     let product = resolve_product_inferable(client, product, Some(&selector), ctx).await?;
     let project = resolve_project(client, &product.id, Some(selector), ctx).await?;
-    let item = park_work_item(client, &project.id, parked, reason).await?;
+    let item = park_work_item(client, &project.id, parked, reason, None).await?;
     let project = expect_project(item)?;
     let verb = if parked { "Parked" } else { "Unparked" };
     print_entity(ctx, &serde_json::json!({ "project": project }), || {

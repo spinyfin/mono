@@ -111,6 +111,20 @@ pub struct WorkItemExternalRef {
     pub unbound_at: Option<String>,
 }
 
+/// What a park request does to the item's wake date.
+///
+/// A parked item with a date is un-parked by the engine when that instant
+/// arrives. Leaving the date out of a request (`None`) keeps whatever date the
+/// item already has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParkWake {
+    /// Park until this RFC 3339 instant, or move an existing date to it.
+    At(String),
+    /// Remove the date and leave the item parked.
+    Clear,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct WorkItemPatch {
@@ -277,7 +291,8 @@ pub struct WorkItemPatch {
     /// project. `None` → leave unchanged. Only the human and boss caller
     /// tiers may set it; the engine refuses every other tier at the write
     /// boundary, the way it refuses a raise to `critical`. A parking patch
-    /// carries only `parked` / `parked_reason`: park and un-park are their
+    /// carries only `parked` / `parked_reason` / `parked_wake`: park and
+    /// un-park are their
     /// own request ([`crate::FrontendRequest::ParkWorkItem`] builds exactly
     /// this patch), so they never ride along with an unrelated edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,6 +302,11 @@ pub struct WorkItemPatch {
     /// `parked` is `Some(true)`; an empty string records no reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_reason: Option<String>,
+
+    /// Set, move or remove the wake date of a park. Ignored unless `parked`
+    /// is `Some(true)`; `None` leaves the date unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_wake: Option<ParkWake>,
 
     /// Move a leaf work item's project membership. `None` → leave
     /// unchanged. `Some("")` → move to the no-project state: a
@@ -362,17 +382,23 @@ pub struct WorkItemRevealChoice {
 }
 
 impl WorkItemPatch {
+    /// `true` when this patch asks anything of the item's park.
+    pub fn touches_park(&self) -> bool {
+        self.parked.is_some() || self.parked_reason.is_some() || self.parked_wake.is_some()
+    }
+
     /// `true` when this patch asks to park or un-park and changes nothing
     /// else. Compared against the serialized default patch rather than a
     /// field list, so a field added to the patch later is covered without
     /// anyone remembering to extend this check.
     pub fn is_parking_only(&self) -> bool {
-        if self.parked.is_none() && self.parked_reason.is_none() {
+        if !self.touches_park() {
             return false;
         }
         let mut rest = self.clone();
         rest.parked = None;
         rest.parked_reason = None;
+        rest.parked_wake = None;
         matches!(
             (serde_json::to_value(&rest), serde_json::to_value(WorkItemPatch::default())),
             (Ok(rest), Ok(empty)) if rest == empty

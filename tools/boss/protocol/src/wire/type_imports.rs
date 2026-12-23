@@ -75,6 +75,7 @@ pub(super) use crate::types::IdeaGraduationKind;
 pub(super) use crate::types::IdeaPatch;
 pub(super) use crate::types::LinkExternalRefInput;
 pub(super) use crate::types::ListDependenciesInput;
+pub(super) use crate::types::ParkWake;
 pub(super) use crate::types::PrBodyView;
 pub(super) use crate::types::PrChecksView;
 pub(super) use crate::types::PrStatusView;

@@ -2200,6 +2200,14 @@ async fn serve_scoped(
         server_state.publisher.clone(),
     );
 
+    // Un-parks items parked until a date when their time arrives, including
+    // any that came due while the engine was down.
+    let park_wake_wheel = server_state
+        .timer_wheel
+        .get_or_init(|| Arc::new(boss_timer_wheel::TimerWheel::spawn(server_state.event_bus.clone())))
+        .clone();
+    let _park_wake_handle = super::park_wake::spawn(server_state.clone(), park_wake_wheel);
+
     // Asynchronous review-verdict application: a supervisor submission
     // stays `proposed` so GitHub probes and remediation task creation do
     // not block the worker socket. This sweep is the crash-recovery path;

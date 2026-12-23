@@ -1,4 +1,4 @@
-//! Render an epoch timestamp in the process's local timezone.
+//! Convert between epoch timestamps and the process's local timezone.
 //!
 //! Storage is UTC epoch seconds or milliseconds; only display converts.
 //! Conversion goes through `localtime_r`, so each timestamp uses the offset
@@ -6,6 +6,8 @@
 //! stays correct). The workspace `chrono` dependency ships without the
 //! `clock` feature, so `chrono::Local` is unavailable; `localtime_r` is
 //! the in-process alternative and needs no subprocess.
+
+use chrono::{Datelike, Duration, NaiveDateTime, Timelike};
 
 fn offset_suffix(offset_s: i32) -> String {
     let sign = if offset_s < 0 { '-' } else { '+' };
@@ -57,6 +59,53 @@ pub fn format_local_epoch(epoch_s: i64) -> String {
         Some(s) => s,
         None => crate::iso8601::format_epoch_iso8601(epoch_s),
     }
+}
+
+/// Read a local `YYYY-MM-DD HH:MM[:SS]` (or `T`-separated) wall-clock time,
+/// with the offset in force on that date. `None` when it is not one.
+///
+/// The DST policy is [`crate::local_time::resolve_local_to_utc`]'s: a repeated
+/// time means its first occurrence, and a skipped one the first time after the
+/// gap.
+pub fn parse_local_datetime(value: &str) -> Option<i64> {
+    let value = value.trim().replacen('T', " ", 1);
+    let wall = NaiveDateTime::parse_from_str(&value, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| NaiveDateTime::parse_from_str(&value, "%Y-%m-%d %H:%M"))
+        .ok()?;
+    (0..=crate::local_time::MAX_GAP_ADVANCE_MINUTES).find_map(|minutes| {
+        let candidate = wall.checked_add_signed(Duration::minutes(minutes))?;
+        // `tm_isdst` names a side of a transition; try each and keep the
+        // readings that name exactly this wall time.
+        [-1, 0, 1]
+            .into_iter()
+            .filter_map(|isdst| mktime_exact(candidate, isdst))
+            .min()
+    })
+}
+
+fn mktime_exact(wall: NaiveDateTime, isdst: i32) -> Option<i64> {
+    // SAFETY: `tm` is plain integers/pointers; zeroed is valid.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = wall.year() - 1900;
+    tm.tm_mon = i32::try_from(wall.month0()).ok()?;
+    tm.tm_mday = i32::try_from(wall.day()).ok()?;
+    tm.tm_hour = i32::try_from(wall.hour()).ok()?;
+    tm.tm_min = i32::try_from(wall.minute()).ok()?;
+    tm.tm_sec = i32::try_from(wall.second()).ok()?;
+    tm.tm_isdst = isdst;
+    let asked = (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    // SAFETY: `tm` is a valid, exclusively borrowed struct.
+    let secs = unsafe { libc::mktime(&mut tm) } as i64;
+    let back = local_tm(secs)?;
+    let got = (
+        back.tm_year,
+        back.tm_mon,
+        back.tm_mday,
+        back.tm_hour,
+        back.tm_min,
+        back.tm_sec,
+    );
+    (got == asked).then_some(secs)
 }
 
 /// Days since a fixed origin for the local calendar date in `tm`, so that

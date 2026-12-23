@@ -89,6 +89,15 @@ fn parked_columns(row: &Row<'_>) -> rusqlite::Result<[Option<String>; 4]> {
     Ok([get(0)?, get(1)?, get(2)?, get(3)?])
 }
 
+/// The wake time of a dated park. Optional and read by name, like
+/// [`parked_columns`].
+fn parked_until_column(row: &Row<'_>) -> rusqlite::Result<Option<String>> {
+    match row.as_ref().column_index("parked_until") {
+        Ok(index) => row.get(index),
+        Err(_) => Ok(None),
+    }
+}
+
 pub(crate) fn map_project(row: &Row<'_>) -> rusqlite::Result<Project> {
     let status_raw: String = row.get(6)?;
     let [parked_at, parked_by, parked_reason, parked_via] = parked_columns(row)?;
@@ -301,6 +310,7 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         parked_by,
         parked_reason,
         parked_via,
+        parked_until: parked_until_column(row)?,
         repo_remote_url: row.get(18)?,
         effort_level,
         // Effort provenance is not part of the base 33-column SELECT;

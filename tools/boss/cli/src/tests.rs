@@ -9,6 +9,7 @@ use super::BindPrAction;
 use super::BulkCreateItem;
 use super::ChoreCommand;
 use super::Cli;
+use super::CliError;
 use super::Commands;
 use super::CommentCommand;
 use super::DependCommand;
@@ -43,6 +44,7 @@ use super::is_typed_work_item_id;
 use super::lint_summary_line;
 use super::parse_attention_group_selector;
 use super::parse_automation_selector;
+use super::parse_wake_time;
 use super::pick_by_index;
 use super::resolve_comments_artifact;
 use super::split_shake_report;
@@ -2955,4 +2957,34 @@ fn task_answer_outcome_succeeds_on_an_updated_item_and_fails_otherwise() {
     let failure = crate::work_cmds::answer_outcome(boss_protocol::FrontendEvent::WorkError { message: "nope".into() })
         .unwrap_err();
     assert_ne!(failure.exit_code(), std::process::ExitCode::SUCCESS);
+}
+
+#[test]
+fn wake_time_reads_rfc3339_and_local_input_and_refuses_the_past() {
+    let now = boss_engine_utils::iso8601::parse_iso8601_lenient("2026-12-23T12:00:00Z").unwrap();
+
+    assert_eq!(
+        parse_wake_time("2026-12-30T12:41:00+01:00", now).unwrap(),
+        "2026-12-30T11:41:00Z"
+    );
+    let local = parse_wake_time("2026-12-30 12:41", now).unwrap();
+    let at = boss_engine_utils::iso8601::parse_iso8601_lenient(&local).unwrap();
+    assert!(boss_engine_utils::format_local::format_local_epoch(at).starts_with("2026-12-30T12:41:00"));
+
+    for past in ["2026-12-23T12:00:00Z", "2026-12-01 09:00"] {
+        let err = parse_wake_time(past, now).unwrap_err();
+        assert!(matches!(err, CliError::Usage(ref message) if message.contains("has passed")));
+    }
+    assert!(parse_wake_time("next tuesday", now).is_err());
+}
+
+#[test]
+fn park_accepts_one_wake_time_change_at_a_time() {
+    assert!(Cli::try_parse_from(["boss", "task", "park", "task_1", "--until", "2026-12-30 12:41"]).is_ok());
+    assert!(Cli::try_parse_from(["boss", "chore", "park", "task_1", "--clear-until"]).is_ok());
+    for conflicting in [["--until", "2026-12-30 12:41"], ["--reason", "later"]] {
+        let mut argv = vec!["boss", "task", "park", "task_1", "--clear-until"];
+        argv.extend(conflicting);
+        assert!(Cli::try_parse_from(argv).is_err());
+    }
 }

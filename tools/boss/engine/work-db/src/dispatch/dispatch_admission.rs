@@ -590,7 +590,8 @@ fn has_open_execution_attention_of_kind_on(conn: &Connection, execution_id: &str
 /// run-done declaration: automatic review, triage and answer runs may be minted
 /// while the row is parked (the stalled-reviewer sweep only needs `active`) and
 /// must not erase the implementation run's signal. Automatic implementation
-/// mint paths honor the park before inserting a replacement.
+/// mint paths honor the park before inserting a replacement. A run settled by
+/// the end of a dated park ([`crate::park_wake`]) no longer counts.
 /// Takes `&Connection` so transactional callers need not re-lock the DB.
 pub fn work_item_is_deliberately_parked(conn: &Connection, work_item_id: &str) -> Result<bool> {
     // Compatibility only: new terminal failures move the task out of active
@@ -599,7 +600,7 @@ pub fn work_item_is_deliberately_parked(conn: &Connection, work_item_id: &str) -
         .query_row(
             &format!(
                 "SELECT id, run_done_outcome, status FROM work_executions
-                 WHERE id = {}",
+                 WHERE id = {} AND id NOT IN (SELECT execution_id FROM park_wake_superseded_executions)",
                 latest_execution_id_sql("?1")
             ),
             params![work_item_id],
@@ -669,7 +670,8 @@ pub(crate) fn deliberately_parked_among<S: AsRef<str>>(conn: &Connection, ids: &
                 EXISTS(SELECT 1 FROM work_attention_items a
                        WHERE a.execution_id = e.id AND a.status = 'open' AND a.kind IN ({kinds}))
          FROM json_each(?1) item
-         JOIN work_executions e ON e.id = {latest}",
+         JOIN work_executions e ON e.id = {latest}
+             AND e.id NOT IN (SELECT execution_id FROM park_wake_superseded_executions)",
         latest = latest_execution_id_sql("item.value"),
     );
     let mut stmt = conn.prepare(&sql)?;

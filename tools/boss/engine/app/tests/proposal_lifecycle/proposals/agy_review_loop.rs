@@ -286,7 +286,9 @@ fn extract_agy_finding_id_from_supervisor_prompt(prompt: &str) -> String {
 async fn wait_for_engine_socket(path: &Path, server: &tokio::task::JoinHandle<anyhow::Result<()>>) {
     let start = Instant::now();
     loop {
-        if path.exists() {
+        // Connect rather than test for the file: `bind` creates it before
+        // `listen`, and a connect in between is refused.
+        if tokio::net::UnixStream::connect(path).await.is_ok() {
             return;
         }
         if server.is_finished() {

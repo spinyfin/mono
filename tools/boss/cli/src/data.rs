@@ -814,6 +814,7 @@ pub(crate) async fn park_work_item(
     id: &str,
     parked: bool,
     reason: Option<String>,
+    wake: Option<ParkWake>,
 ) -> Result<WorkItem, CliError> {
     let label = if parked { "work item park" } else { "work item unpark" };
     rpc_call!(
@@ -822,6 +823,7 @@ pub(crate) async fn park_work_item(
             id: id.to_owned(),
             parked,
             reason,
+            wake,
         },
         label,
         FrontendEvent::WorkItemUpdated { item } => item,

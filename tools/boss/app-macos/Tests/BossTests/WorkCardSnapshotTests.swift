@@ -145,6 +145,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         "parkedAt",
         "parkedBy",
         "parkedReason",
+        "parkedUntil",
         "parkedVia",
         // Origin and creation time show in the card popover, which reads the task.
         "createdAt",
@@ -213,6 +214,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         base.parkedBy = nil
         base.parkedReason = nil
         base.parkedVia = nil
+        base.parkedUntil = nil
 
         var other = Self.makeTask(
             id: "task_shared",
@@ -246,6 +248,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         other.parkedBy = "human"
         other.parkedReason = "not now"
         other.parkedVia = "direct"
+        other.parkedUntil = "1800590000"
 
         let context = WorkCardSnapshotContext(column: .backlog)
         let a = WorkCardSnapshot.build(task: base, context: context)
@@ -353,6 +356,9 @@ final class WorkCardSnapshotTests: XCTestCase {
             }),
             ("parkedVia", { t in
                 var t = t; t.parkedVia = "project:proj_a"; return t
+            }),
+            ("parkedUntil", { t in
+                var t = t; t.parkedUntil = "1800590000"; return t
             }),
         ]
 

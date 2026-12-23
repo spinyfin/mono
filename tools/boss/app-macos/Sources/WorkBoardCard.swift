@@ -322,6 +322,19 @@ struct WorkBoardCardItem: View {
                     Button("Unpark") {
                         model.unpark(id: task.id)
                     }
+                    Button("Park until…") {
+                        model.requestParkUntil(task: task)
+                    }
+                case .dated(let wakeAt):
+                    Button("Start now") {
+                        model.unpark(id: task.id)
+                    }
+                    Button("Change date…") {
+                        model.requestChangeParkDate(task: task, current: wakeAt)
+                    }
+                    Button("Remove date") {
+                        model.removeParkDate(id: task.id)
+                    }
                 case .unparkDisabled(let reason):
                     Button("Unpark") {}
                         .disabled(true)
@@ -329,6 +342,9 @@ struct WorkBoardCardItem: View {
                 case .park:
                     Button("Park…") {
                         model.requestPark(task: task)
+                    }
+                    Button("Park until…") {
+                        model.requestParkUntil(task: task)
                     }
                 case .none:
                     EmptyView()

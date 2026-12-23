@@ -740,6 +740,13 @@ pub(crate) fn reconcile_work_item_execution_with_limit(
                 // doing, not a decision about the work, so the row is minted
                 // afresh exactly as one that had never had an execution.
                 insert_fresh(result, Some(&execution))?;
+            } else if execution.status.is_terminal()
+                && crate::park_wake::is_superseded(conn, &execution.id)?
+                && !work_item_has_in_flight_execution(conn, work_item_id)?
+            {
+                // The end of a dated park settled this attempt, so the item
+                // is queued again whatever that attempt's outcome was.
+                insert_fresh(result, Some(&execution))?;
             } else if execution.kind == kind
                 && abandoned_never_started(conn, &execution)?
                 && !work_item_has_in_flight_execution(conn, work_item_id)?
@@ -879,9 +886,9 @@ fn answered_repo_unresolved_continuation_sql(we: &str, t: &str) -> String {
 
 /// SQL true when latest main-pool row `{we}` for task `{t}` is a terminal
 /// the reconciler remints as absent: a never-started park cancel, a
-/// never-started abandon, or an answered `repo_unresolved` continuation.
-/// Failed and orphaned rows outside those arms stay with the orphan
-/// sweep. Aliases are compile-time identifiers.
+/// never-started abandon, an attempt settled by the end of a dated park, or an
+/// answered `repo_unresolved` continuation. Failed and orphaned rows outside
+/// those arms stay with the orphan sweep. Aliases are compile-time identifiers.
 pub(crate) fn mintable_overflow_terminal_sql(we: &str, t: &str) -> String {
     debug_assert!(
         we.chars().all(|c| c.is_ascii_alphabetic()),
@@ -894,10 +901,11 @@ pub(crate) fn mintable_overflow_terminal_sql(we: &str, t: &str) -> String {
     let cancelled = crate::parking_reconcile::cancelled_by_park_sql(we);
     let abandoned = abandoned_never_started_sql(we);
     let continuation = answered_repo_unresolved_continuation_sql(we, t);
+    let woken = crate::park_wake::superseded_sql(we);
     let in_flight = work_item_has_in_flight_execution_sql(&format!("{t}.id"));
     format!(
         "(({cancelled})
-          OR (NOT ({in_flight}) AND (({abandoned}) OR ({continuation}))))"
+          OR (NOT ({in_flight}) AND (({abandoned}) OR ({continuation}) OR ({woken}))))"
     )
 }
 

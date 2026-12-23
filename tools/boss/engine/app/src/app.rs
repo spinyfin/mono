@@ -161,6 +161,7 @@ mod pane_state;
 mod pane_viewers;
 mod panes;
 mod panic_hook;
+mod park_wake;
 mod parked_delivery;
 mod pid_file;
 mod planner_ops;
