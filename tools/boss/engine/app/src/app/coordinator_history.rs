@@ -278,12 +278,6 @@ pub struct LiveHistoryArchiver {
 }
 
 impl LiveHistoryArchiver {
-    #[cfg(any(test, feature = "test-support"))]
-    #[allow(dead_code)]
-    pub(super) fn new(server_state: Arc<ServerState>, generation_id: &str) -> (Self, tokio::task::JoinHandle<()>) {
-        Self::new_for_instance(server_state, boss_work_db::MAIN_COORDINATOR_INSTANCE_ID, generation_id)
-    }
-
     pub(super) fn new_for_instance(
         server_state: Arc<ServerState>,
         instance_id: &str,

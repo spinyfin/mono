@@ -69,6 +69,7 @@ boss-engine-codex-rollout = { path = "../../codex-rollout" }
 boss-engine-codex-rollout-retention = { path = "../../codex-rollout-retention" }
 boss-engine-completion = { path = "../../completion" }
 boss-engine-coordinator-chat = { path = "../../coordinator-chat" }
+boss-engine-coordinator-instances = { path = "../../coordinator-instances" }
 boss-engine-coordinator-prompt = { path = "../../coordinator-prompt" }
 boss-engine-dispatch = { path = "../../dispatch" }
 boss-engine-driver = { path = "../../driver" }

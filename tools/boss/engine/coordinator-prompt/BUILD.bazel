@@ -23,6 +23,7 @@ rust_library(
         "COORDINATOR_PERMISSIONS_JSON": "$(execpath //tools/boss/engine/core:coordinator_permissions_json)",
     },
     visibility = [
+        "//tools/boss/engine/coordinator-instances:__pkg__",
         "//tools/boss/engine/core:__pkg__",
     ],
     deps = [

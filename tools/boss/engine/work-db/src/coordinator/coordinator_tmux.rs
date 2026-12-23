@@ -10,8 +10,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::WorkDb;
 
-/// Canonical instance id of the primary desktop coordinator (`boss-coordinator`).
-pub const MAIN_COORDINATOR_INSTANCE_ID: &str = "main";
+pub use boss_protocol::MAIN_COORDINATOR_INSTANCE_ID;
 
 /// Metadata key prefix for secondary remote coordinator instances
 /// (`coordinator.instance.<instance_id>.<suffix>`).
@@ -19,6 +18,10 @@ const SECONDARY_METADATA_PREFIX: &str = "coordinator.instance.";
 
 const SESSION_NAME_SUFFIX: &str = "tmux_session_name";
 const HANDOFF_AUTHORIZATION_SUFFIX: &str = "handoff_authorization";
+/// Spawn token of the coordinator session whose main inbox (or session-start
+/// brief) is known to have received the handoff write credential. Empty when
+/// the live session has not: a session that outlived the authorization deploy
+/// or an engine restart is re-briefed from this marker, never by guessing.
 const HANDOFF_AUTHORIZATION_DELIVERED_SUFFIX: &str = "handoff_authorization_delivered_to";
 const HANDOFF_LAST_DELIVERED_SUFFIX: &str = "handoff_last_delivered";
 const SPAWN_TOKEN_SUFFIX: &str = "tmux_spawn_token";
@@ -29,14 +32,40 @@ const EFFORT_SOURCE_SUFFIX: &str = "tmux_effort_source";
 const CLAUDE_VERSION_SUFFIX: &str = "tmux_claude_version";
 const DRIVER_SUFFIX: &str = "driver";
 const RUNTIME_VERSION_SUFFIX: &str = "runtime_version";
+/// Unix epoch seconds at which the spawn intent for the current record was
+/// committed — i.e. when this coordinator session was started. Read back by
+/// the session-handoff brief (`crate::coordinator_handoff`) so an incoming
+/// session can be told when the session it replaces began, and whether that
+/// session ever wrote a handoff after starting.
 const SPAWNED_AT_SUFFIX: &str = "tmux_spawned_at";
+/// Stable tmux pane id assigned when the current session was created. Unlike
+/// a pane index, this remains useful after the session has disappeared.
 const PANE_ID_SUFFIX: &str = "tmux_pane_id";
+/// Epoch seconds of the last completed healthy liveness observation for the
+/// current spawn token. Bound to that token so a new session cannot inherit
+/// stale evidence about the one it replaced.
 const LIVENESS_PASSED_AT_SUFFIX: &str = "tmux_liveness_passed_at";
+/// Canonical experiment arm set in force when this session's spawn intent
+/// was committed (`boss_feature_flags::ExperimentArmSet::encode`). Empty
+/// when the spawn did not record arms; [`WorkDb::coordinator_tmux_record`]
+/// maps absent and empty values to `None` so pre-existing records stay
+/// indistinguishable from "not recorded".
 const EXPERIMENT_ARMS_SUFFIX: &str = "tmux_experiment_arms";
+/// Which backend owns the coordinator pane (`"terminal"` or `"chat"`). Absent
+/// on pre-chat records, which read back as [`CoordinatorBackend::Terminal`].
 const BACKEND_SUFFIX: &str = "backend";
+/// Generation directory id under `<state_root>/coordinator-chat` for a
+/// chat-backed coordinator session. Empty for terminal sessions.
 const CHAT_GENERATION_ID_SUFFIX: &str = "chat_generation_id";
+/// Spawn token of the last coordinator that actually ran, carried across
+/// unstarted (`intended`) intents so a preflight-failure retry still names
+/// the real predecessor in the session-start brief.
 const PREVIOUS_SPAWN_TOKEN_SUFFIX: &str = "tmux_previous_spawn_token";
+/// `spawned_at` of that predecessor, stored as epoch seconds.
 const PREVIOUS_SPAWNED_AT_SUFFIX: &str = "tmux_previous_spawned_at";
+/// Start-reason audit label of the in-flight launch, kept across unstarted
+/// intents so a supervisor retry does not rewrite FirstCreation as
+/// SessionMissing (or a confirmed reset as a missing session).
 const PENDING_START_REASON_SUFFIX: &str = "tmux_pending_start_reason";
 
 fn instance_metadata_key(instance_id: &str, suffix: &str) -> String {
@@ -171,6 +200,15 @@ impl CoordinatorTmuxRecord {
     }
 }
 
+/// Which launch a spawn intent records: the instance, its tmux session and the
+/// spawn token that identifies this launch of it.
+#[derive(Debug, Clone, Copy)]
+pub struct CoordinatorSpawnTarget<'a> {
+    pub instance_id: &'a str,
+    pub session_name: &'a str,
+    pub spawn_token: &'a str,
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn coordinator_handoff_authorization(&self) -> Result<Option<String>> {
@@ -270,7 +308,9 @@ impl WorkDb {
         );
         let prefix = format!("{SECONDARY_METADATA_PREFIX}{instance_id}.");
         let conn = self.connect()?;
-        conn.execute("DELETE FROM metadata WHERE key LIKE ?1", [format!("{prefix}%")])?;
+        // An exact prefix comparison: LIKE would treat `_` / `%` in the id as
+        // wildcards and match ASCII case-insensitively.
+        conn.execute("DELETE FROM metadata WHERE substr(key, 1, length(?1)) = ?1", [prefix])?;
         Ok(())
     }
 
@@ -558,9 +598,11 @@ impl WorkDb {
         chat: (Option<&str>, Option<&str>, Option<&str>),
     ) -> Result<()> {
         self.record_coordinator_tmux_spawn_intent_with_driver_for_instance(
-            MAIN_COORDINATOR_INSTANCE_ID,
-            session_name,
-            spawn_token,
+            CoordinatorSpawnTarget {
+                instance_id: MAIN_COORDINATOR_INSTANCE_ID,
+                session_name,
+                spawn_token,
+            },
             model_and_effort,
             runtime,
             backend,
@@ -570,17 +612,19 @@ impl WorkDb {
 
     /// Atomically bind the driver and runtime version to this spawn token for
     /// `instance_id`.
-    #[allow(clippy::too_many_arguments)]
     pub fn record_coordinator_tmux_spawn_intent_with_driver_for_instance(
         &self,
-        instance_id: &str,
-        session_name: &str,
-        spawn_token: &str,
+        target: CoordinatorSpawnTarget<'_>,
         model_and_effort: (&str, Option<&str>),
         runtime: (CoordinatorDriver, Option<&str>),
         backend: CoordinatorBackend,
         chat: (Option<&str>, Option<&str>, Option<&str>),
     ) -> Result<()> {
+        let CoordinatorSpawnTarget {
+            instance_id,
+            session_name,
+            spawn_token,
+        } = target;
         let (driver, runtime_version) = runtime;
         anyhow::ensure!(
             driver != CoordinatorDriver::Codex || backend == CoordinatorBackend::Chat,
@@ -1153,12 +1197,45 @@ mod tests {
     }
 
     #[test]
+    fn clearing_an_instance_leaves_look_alike_instance_ids_alone() {
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
+        // Each neighbor matches `device:a_b` under a LIKE prefix pattern.
+        let neighbors = ["device:aXb", "device:A_B"];
+        for (index, instance_id) in ["device:a_b"].into_iter().chain(neighbors).enumerate() {
+            db.record_coordinator_tmux_spawn_intent_with_driver_for_instance(
+                CoordinatorSpawnTarget {
+                    instance_id,
+                    session_name: "session",
+                    spawn_token: &format!("tok-{index}"),
+                },
+                ("opus", None),
+                (CoordinatorDriver::Claude, None),
+                CoordinatorBackend::Chat,
+                (None, None, None),
+            )
+            .unwrap();
+        }
+
+        db.clear_coordinator_instance_metadata("device:a_b").unwrap();
+
+        assert!(db.coordinator_tmux_record_for_instance("device:a_b").unwrap().is_none());
+        for instance_id in neighbors {
+            assert!(
+                db.coordinator_tmux_record_for_instance(instance_id).unwrap().is_some(),
+                "{instance_id} must survive"
+            );
+        }
+    }
+
+    #[test]
     fn secondary_instance_metadata_is_isolated_from_main() {
         let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent_with_driver_for_instance(
-            MAIN_COORDINATOR_INSTANCE_ID,
-            "boss-coordinator",
-            "tok-main",
+            CoordinatorSpawnTarget {
+                instance_id: MAIN_COORDINATOR_INSTANCE_ID,
+                session_name: "boss-coordinator",
+                spawn_token: "tok-main",
+            },
             ("opus", None),
             (CoordinatorDriver::Claude, None),
             CoordinatorBackend::Chat,
@@ -1166,9 +1243,11 @@ mod tests {
         )
         .unwrap();
         db.record_coordinator_tmux_spawn_intent_with_driver_for_instance(
-            "device:iphone-1",
-            "boss-coordinator-dev_abc",
-            "tok-phone",
+            CoordinatorSpawnTarget {
+                instance_id: "device:iphone-1",
+                session_name: "boss-coordinator-dev_abc",
+                spawn_token: "tok-phone",
+            },
             ("sonnet", Some("high")),
             (CoordinatorDriver::Claude, None),
             CoordinatorBackend::Chat,

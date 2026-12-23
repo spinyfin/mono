@@ -54,6 +54,30 @@ pub const CLAUDE_TRANSCRIPT_SOURCE: &str = "claude_transcript";
 
 const HOUR_SECS: i64 = 3_600;
 
+/// One secondary (`device:<id>`) coordinator instance's interactive transcript
+/// inputs. Captured into the same lane as the main instance.
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
+pub struct InteractiveUsageSource {
+    /// The instance's session working directory.
+    pub working_directory: PathBuf,
+    /// The instance's durable tmux record.
+    pub live_record: Option<CoordinatorTmuxRecord>,
+    /// The instance's chat generation store.
+    pub chat_store_root: Option<PathBuf>,
+}
+
+/// One directory contributing sessions to a lane.
+struct LaneSource<'a> {
+    working_directory: &'a Path,
+    record: Option<&'a CoordinatorTmuxRecord>,
+    record_is_active: bool,
+    /// The lane's own directory. Its absence leaves the listing unknown (no
+    /// pruning) and only its context reading is reported; a secondary instance
+    /// that has no transcripts yet is just empty.
+    primary: bool,
+}
+
 /// Inputs supplied to a [`CoordinatorUsageSource`] on each sync pass.
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
@@ -76,6 +100,10 @@ pub struct CoordinatorUsageContext {
     /// launch-time `experiment_arms`; a transcript with no matching launch
     /// stays unrecorded.
     pub live_record: Option<CoordinatorTmuxRecord>,
+    /// Secondary coordinator instances. One pass covers all of them so that
+    /// listing, cache retention and pruning see every interactive session.
+    #[builder(default)]
+    pub secondary_sources: Vec<InteractiveUsageSource>,
     /// Background coordinator working directory (`<state_root>/bg-coordinator`).
     /// When set, the same transcript pass also captures that directory as
     /// `"bg_coordinator"`.
@@ -771,19 +799,25 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
         }
         let mut collection = CoordinatorUsageCollection::default();
         let mut lanes = Vec::new();
-        if let Some(working_dir) = &context.working_directory {
-            let mut interactive = self
-                .collect_lane(
-                    COORDINATOR_USAGE_KIND,
-                    working_dir,
-                    context
-                        .live_record
-                        .as_ref()
-                        .filter(|r| r.driver == boss_work_db::CoordinatorDriver::Claude),
-                    true,
-                    context,
-                )
-                .await;
+        if context.working_directory.is_some() || !context.secondary_sources.is_empty() {
+            let claude = |record: &&CoordinatorTmuxRecord| record.driver == boss_work_db::CoordinatorDriver::Claude;
+            let sources: Vec<LaneSource<'_>> = context
+                .working_directory
+                .iter()
+                .map(|working_directory| LaneSource {
+                    working_directory,
+                    record: context.live_record.as_ref().filter(claude),
+                    record_is_active: true,
+                    primary: true,
+                })
+                .chain(context.secondary_sources.iter().map(|source| LaneSource {
+                    working_directory: &source.working_directory,
+                    record: source.live_record.as_ref().filter(claude),
+                    record_is_active: true,
+                    primary: false,
+                }))
+                .collect();
+            let mut interactive = self.collect_lane(COORDINATOR_USAGE_KIND, &sources, context).await;
             // Rollouts own Codex spend; ACP counters are presentation only.
             // Keep historical Claude sessions readable without assigning them
             // the current Codex launch's identity.
@@ -822,14 +856,17 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
             let mut bg = self
                 .collect_lane(
                     BG_COORDINATOR_USAGE_KIND,
-                    bg_dir,
-                    bg_record.filter(|record| {
-                        !owned_launch
-                            && !context.bg_session_spawn_tokens.iter().any(|(session, token)| {
-                                token == &record.spawn_token && context.bg_journal_sessions.contains(session)
-                            })
-                    }),
-                    bg_record_is_active,
+                    &[LaneSource {
+                        working_directory: bg_dir,
+                        record: bg_record.filter(|record| {
+                            !owned_launch
+                                && !context.bg_session_spawn_tokens.iter().any(|(session, token)| {
+                                    token == &record.spawn_token && context.bg_journal_sessions.contains(session)
+                                })
+                        }),
+                        record_is_active: bg_record_is_active,
+                        primary: true,
+                    }],
                     context,
                 )
                 .await;
@@ -870,103 +907,105 @@ impl ClaudeTranscriptCoordinatorUsageSource {
     async fn collect_lane(
         &self,
         kind: &str,
-        working_directory: &Path,
-        record: Option<&CoordinatorTmuxRecord>,
-        record_is_active: bool,
+        sources: &[LaneSource<'_>],
         context: &CoordinatorUsageContext,
     ) -> CoordinatorUsageCollection {
         let mut collection = CoordinatorUsageCollection::default();
-        let launched_model = record
-            .map(|r| r.model.trim())
-            .filter(|m| !m.is_empty())
-            .map(str::to_owned);
-        let (record_effort_value, record_effort_source) = record
-            .map(CoordinatorTmuxRecord::resolved_effort)
-            .unwrap_or((None, None));
-
-        let Some(config_dir) = context.resolved_claude_config_dir() else {
-            if let Some(rec) = record {
+        let placeholder = |collection: &mut CoordinatorUsageCollection, source: &LaneSource<'_>, reason: String| {
+            if let Some(rec) = source.record {
+                let launched_model = Some(rec.model.trim()).filter(|m| !m.is_empty());
                 emit_unmeasured_spawn_placeholder(
-                    &mut collection,
+                    collection,
                     rec,
                     kind,
-                    launched_model.as_deref(),
-                    record_is_active,
+                    launched_model,
+                    source.record_is_active,
                     context.now_epoch_s,
+                    reason,
+                );
+            }
+        };
+
+        let Some(config_dir) = context.resolved_claude_config_dir() else {
+            for source in sources {
+                placeholder(
+                    &mut collection,
+                    source,
                     "Claude config directory is unavailable".to_owned(),
                 );
             }
             return collection;
         };
 
-        let projects_dir = claude_projects_dir(&config_dir, working_directory);
-        let session_files = match list_session_transcripts(&projects_dir).await {
-            Ok(files) => files,
-            Err(ListSessionsError::NotFound) => {
-                if let Some(rec) = record {
-                    emit_unmeasured_spawn_placeholder(
+        // Every listed transcript with the source that owns its directory, plus
+        // the transcript each source's durable record matched.
+        let mut session_files: Vec<(&LaneSource<'_>, SessionTranscriptFile)> = Vec::new();
+        let mut matched: HashMap<PathBuf, &LaneSource<'_>> = HashMap::new();
+        let mut unmatched: Vec<(&LaneSource<'_>, PathBuf)> = Vec::new();
+        let mut listing_complete = true;
+        for source in sources {
+            let projects_dir = claude_projects_dir(&config_dir, source.working_directory);
+            let files = match list_session_transcripts(&projects_dir).await {
+                Ok(files) => files,
+                Err(ListSessionsError::NotFound) => {
+                    listing_complete &= !source.primary;
+                    placeholder(
                         &mut collection,
-                        rec,
-                        kind,
-                        launched_model.as_deref(),
-                        record_is_active,
-                        context.now_epoch_s,
+                        source,
                         format!(
                             "Coordinator transcript directory not found ({})",
                             projects_dir.display()
                         ),
                     );
+                    continue;
                 }
-                return collection;
-            }
-            Err(ListSessionsError::Unreadable(reason)) => {
-                if let Some(rec) = record {
-                    emit_unmeasured_spawn_placeholder(
-                        &mut collection,
-                        rec,
-                        kind,
-                        launched_model.as_deref(),
-                        record_is_active,
-                        context.now_epoch_s,
-                        reason,
-                    );
+                Err(ListSessionsError::Unreadable(reason)) => {
+                    listing_complete = false;
+                    placeholder(&mut collection, source, reason);
+                    continue;
                 }
-                return collection;
-            }
-        };
+            };
 
-        // Pick which transcript (if any) belongs to the stored coordinator
-        // generation: the newest one created at or after that generation's
-        // launch. Creation time, not modification time, so the outgoing
-        // session of a handoff (which can still be flushing its last lines
-        // when the replacement is spawned) is never mistaken for the new one.
-        let matched_transcript_path = record.and_then(|rec| {
-            let spawned_at = rec.spawned_at.unwrap_or(0);
-            session_files
-                .iter()
-                .filter(|entry| match entry.created_epoch_s {
-                    Some(created) => created >= spawned_at.saturating_sub(2),
-                    None => entry.mtime_epoch_s.unwrap_or(0) >= spawned_at,
-                })
-                .max_by(|a, b| a.mtime_epoch_s.cmp(&b.mtime_epoch_s).then_with(|| a.path.cmp(&b.path)))
-                .map(|entry| entry.path.clone())
-        });
+            // Pick which transcript (if any) belongs to the stored coordinator
+            // generation: the newest one created at or after that generation's
+            // launch. Creation time, not modification time, so the outgoing
+            // session of a handoff (which can still be flushing its last lines
+            // when the replacement is spawned) is never mistaken for the new one.
+            if let Some(rec) = source.record {
+                let spawned_at = rec.spawned_at.unwrap_or(0);
+                let found = files
+                    .iter()
+                    .filter(|entry| match entry.created_epoch_s {
+                        Some(created) => created >= spawned_at.saturating_sub(2),
+                        None => entry.mtime_epoch_s.unwrap_or(0) >= spawned_at,
+                    })
+                    .max_by(|a, b| a.mtime_epoch_s.cmp(&b.mtime_epoch_s).then_with(|| a.path.cmp(&b.path)));
+                match found {
+                    Some(entry) => {
+                        matched.insert(entry.path.clone(), source);
+                    }
+                    None => unmatched.push((source, projects_dir.clone())),
+                }
+            }
+            session_files.extend(files.into_iter().map(|entry| (source, entry)));
+        }
 
         let mut state = self.state.lock().await;
         let present: HashSet<String> = session_files
             .iter()
-            .filter_map(|entry| entry.path.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+            .filter_map(|(_, entry)| entry.path.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
             .collect();
-        collection.listed_session_ids = Some(present.iter().cloned().collect());
-        let kind_prefix = format!("{kind}:");
-        state.sessions.retain(|key, _| {
-            key.strip_prefix(&kind_prefix)
-                .is_none_or(|session_id| present.contains(session_id))
-        });
-        let mut record_covered = false;
+        if listing_complete {
+            collection.listed_session_ids = Some(present.iter().cloned().collect());
+            let kind_prefix = format!("{kind}:");
+            state.sessions.retain(|key, _| {
+                key.strip_prefix(&kind_prefix)
+                    .is_none_or(|session_id| present.contains(session_id))
+            });
+        }
 
         let is_bg_lane = kind == BG_COORDINATOR_USAGE_KIND;
-        for entry in &session_files {
+        for (source, entry) in &session_files {
             let Some(session_id) = entry
                 .path
                 .file_stem()
@@ -980,8 +1019,9 @@ impl ClaudeTranscriptCoordinatorUsageSource {
                 continue;
             }
             let capture_key = session_capture_key(kind, session_id);
-            let is_matched_record = matched_transcript_path.as_deref() == Some(entry.path.as_path());
-            let is_active = is_matched_record && record_is_active;
+            let record = matched.get(&entry.path).and_then(|source| source.record);
+            let is_matched_record = record.is_some();
+            let is_active = is_matched_record && source.record_is_active;
             let status = if is_active { "active" } else { "completed" }.to_owned();
             let spawn_token = is_matched_record
                 .then(|| record.map(|r| r.spawn_token.clone()))
@@ -991,22 +1031,18 @@ impl ClaudeTranscriptCoordinatorUsageSource {
                         .then(|| context.bg_session_spawn_tokens.get(session_id).cloned())
                         .flatten()
                 });
-            let session_launched_model = if is_matched_record {
-                launched_model.clone()
-            } else {
-                None
-            };
-            let (session_effort_value, session_effort_source) = if is_matched_record {
-                (record_effort_value.clone(), record_effort_source.clone())
-            } else {
-                (None, None)
-            };
+            let session_launched_model = record
+                .map(|r| r.model.trim())
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned);
+            let (session_effort_value, session_effort_source) = record
+                .map(CoordinatorTmuxRecord::resolved_effort)
+                .unwrap_or((None, None));
             if is_active {
                 collection.active_session_ids.push(session_id.to_owned());
             }
             if is_matched_record && let Some(token) = &spawn_token {
                 collection.covered_spawn_tokens.push(token.clone());
-                record_covered = true;
             }
 
             let (subagent_paths, subagent_dir_error) = match enumerate_subagent_transcripts(&entry.path).await {
@@ -1044,6 +1080,7 @@ impl ClaudeTranscriptCoordinatorUsageSource {
 
             if is_active
                 && !is_bg_lane
+                && source.primary
                 && let Some(token) = spawn_token.as_ref()
                 && let Some(observed_context_tokens) = capture.acc.latest_observed_context_tokens()
             {
@@ -1078,11 +1115,7 @@ impl ClaudeTranscriptCoordinatorUsageSource {
                         .maybe_effort_source(session_effort_source.as_deref())
                         .fallback_ts(fallback_ts)
                         .maybe_gap(gap.as_deref())
-                        .maybe_experiment_arms(
-                            is_matched_record
-                                .then(|| record.and_then(|r| r.experiment_arms.clone()))
-                                .flatten(),
-                        )
+                        .maybe_experiment_arms(record.and_then(|r| r.experiment_arms.clone()))
                         .inbound_turns_measured(inbound_turns_measured)
                         .build(),
                     &capture.acc,
@@ -1096,16 +1129,10 @@ impl ClaudeTranscriptCoordinatorUsageSource {
             state.sessions.insert(capture_key, capture);
         }
 
-        if let Some(rec) = record
-            && !record_covered
-        {
-            emit_unmeasured_spawn_placeholder(
+        for (source, projects_dir) in unmatched {
+            placeholder(
                 &mut collection,
-                rec,
-                kind,
-                launched_model.as_deref(),
-                record_is_active,
-                context.now_epoch_s,
+                source,
                 format!("Coordinator transcript not found in {}", projects_dir.display()),
             );
         }

@@ -4,6 +4,7 @@
 //! recovery. See [`super::Dispatch`] for the per-request context.
 
 use super::coordinator_state::CoordinatorInstalledVersionCacheEntry;
+use super::tmux_state::PreflightTmuxError;
 use super::*;
 use boss_engine_runtime::coordinator_tmux::ClaudeVersionProbe;
 
@@ -471,24 +472,14 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
         .installed_version_cache
         .lock()
         .expect("coordinator installed-version cache mutex poisoned") = None;
-    let program = match server_state.tmux.preflight.read() {
-        Ok(guard) => match &*guard {
-            boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready { program, .. }
-            | boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown { program } => program.clone(),
-            boss_engine_runtime::tmux_preflight::TmuxPreflight::Unavailable { reason } => {
-                tracing::warn!(%reason, "coordinator tmux attach skipped: tmux preflight is unavailable");
-                return;
-            }
-        },
-        Err(_) => {
-            tracing::error!("coordinator tmux attach skipped: preflight lock poisoned");
+    let tmux = match server_state.preflight_tmux() {
+        Ok(tmux) => tmux,
+        Err(error @ PreflightTmuxError::Unavailable { .. }) => {
+            tracing::warn!(%error, "coordinator tmux attach skipped");
             return;
         }
-    };
-    let tmux = match server_state.tmux_from_program(program) {
-        Ok(tmux) => tmux,
         Err(error) => {
-            tracing::error!(%error, "coordinator tmux attach skipped: resolved tmux path is invalid");
+            tracing::error!(%error, "coordinator tmux attach skipped");
             return;
         }
     };
@@ -1140,40 +1131,14 @@ pub(super) async fn handle_recreate_coordinator(ctx: Dispatch, req: FrontendRequ
         );
         return;
     }
-    let program = match server_state.tmux.preflight.read() {
-        Ok(guard) => match &*guard {
-            boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready { program, .. }
-            | boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown { program } => program.clone(),
-            boss_engine_runtime::tmux_preflight::TmuxPreflight::Unavailable { reason } => {
-                send_response(
-                    &sink,
-                    &request_id,
-                    FrontendEvent::Error {
-                        message: format!("recreate_coordinator: tmux is unavailable: {reason}"),
-                    },
-                );
-                return;
-            }
-        },
-        Err(_) => {
-            send_response(
-                &sink,
-                &request_id,
-                FrontendEvent::Error {
-                    message: "recreate_coordinator: tmux preflight lock is unavailable".to_owned(),
-                },
-            );
-            return;
-        }
-    };
-    let tmux = match server_state.tmux_from_program(program) {
+    let tmux = match server_state.preflight_tmux() {
         Ok(tmux) => tmux,
         Err(error) => {
             send_response(
                 &sink,
                 &request_id,
                 FrontendEvent::Error {
-                    message: format!("recreate_coordinator: invalid tmux path: {error}"),
+                    message: format!("recreate_coordinator: {error}"),
                 },
             );
             return;

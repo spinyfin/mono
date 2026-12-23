@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 fn default_writer_instance_id() -> String {
-    "main".to_owned()
+    crate::MAIN_COORDINATOR_INSTANCE_ID.to_owned()
 }
 
 /// The stored coordinator handoff as the engine will hand it to a

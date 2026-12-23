@@ -1,6 +1,7 @@
 //! Startup and supervisor attention publication.
 
 use super::*;
+use crate::app::tmux_state::PreflightTmuxError;
 
 /// Spawn the background coordinator supervisor task that watches the singleton
 /// coordinator session, adopts a surviving chat session after an engine
@@ -14,23 +15,16 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
         let mut delay = Duration::from_millis(500);
         loop {
             tokio::time::sleep(delay).await;
-            let program = match coordinator_supervisor_state.tmux.preflight.read() {
-                Ok(guard) => match &*guard {
-                    boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready { program, .. }
-                    | boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown { program } => program.clone(),
-                    boss_engine_runtime::tmux_preflight::TmuxPreflight::Unavailable { .. } => {
-                        delay = boss_engine_runtime::coordinator_tmux::CoordinatorRestartFailures::BACKOFF_CAP;
-                        continue;
-                    }
-                },
-                Err(_) => {
-                    tracing::error!("coordinator tmux supervisor stopped: preflight lock poisoned");
+            let tmux = match coordinator_supervisor_state.preflight_tmux() {
+                Ok(tmux) => tmux,
+                Err(PreflightTmuxError::Unavailable { .. }) => {
+                    delay = boss_engine_runtime::coordinator_tmux::CoordinatorRestartFailures::BACKOFF_CAP;
+                    continue;
+                }
+                Err(error) => {
+                    tracing::error!(%error, "coordinator tmux supervisor stopped");
                     return;
                 }
-            };
-            let Ok(tmux) = coordinator_supervisor_state.tmux_from_program(program) else {
-                tracing::error!("coordinator tmux supervisor stopped: preflight supplied an invalid path");
-                return;
             };
             let legacy_tmux = boss_tmux::Tmux::for_legacy_label_server(tmux.program().to_path_buf()).ok();
             let desired_backend = coordinator_supervisor_state.coordinator_desired_backend();

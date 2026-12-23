@@ -351,6 +351,7 @@ def runtime_libraries():
             "//tools/boss/engine/cost-pricing",
             "//tools/boss/engine/cost-report",
             "//tools/boss/engine/coordinator-chat",
+            "//tools/boss/engine/coordinator-instances",
             "//tools/boss/engine/coordinator-prompt",
             "//tools/boss/engine/coordinator-usage",
             "//tools/boss/engine/day-rotated-log",

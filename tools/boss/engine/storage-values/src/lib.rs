@@ -250,11 +250,11 @@ pub enum RunReconcileVerdict {
 }
 
 fn default_writer_instance_id() -> String {
-    "main".to_owned()
+    boss_protocol::MAIN_COORDINATOR_INSTANCE_ID.to_owned()
 }
 
 fn is_main_writer_instance_id(instance_id: &str) -> bool {
-    instance_id == "main"
+    instance_id == boss_protocol::MAIN_COORDINATOR_INSTANCE_ID
 }
 
 /// The stored handoff record.

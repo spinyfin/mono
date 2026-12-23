@@ -124,6 +124,13 @@ pub(super) fn seed_prompt_nudge_baseline_for_instance(work_db: &WorkDb, instance
     }
 }
 
+/// Nudge an *adopted* coordinator session to re-read its instructions when the
+/// rendered prompt changed. Best-effort and non-fatal; failure before acceptance
+/// leaves the stored hash unchanged so the next restart retries. Terminal `send_keys` only
+/// proves pty acceptance (`"sent"`); chat acceptance proves a durable intent
+/// (`"queued"`), with wire confirmation audited separately. The hash advances
+/// at acceptance, so a later chat send failure does not trigger another nudge
+/// on attach. Restart recovery replays still-pending durable intents instead.
 pub(super) async fn maybe_nudge_prompt_change_with_chat_for_instance(
     work_db: &WorkDb,
     instance_id: &str,

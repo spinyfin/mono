@@ -66,9 +66,11 @@ pub(super) async fn start_new(
     let spawn_token = generate_token();
     if backend == CoordinatorBackend::Chat {
         work_db.record_coordinator_tmux_spawn_intent_with_driver_for_instance(
-            instance_id,
-            session_name,
-            &spawn_token,
+            crate::work::CoordinatorSpawnTarget {
+                instance_id,
+                session_name,
+                spawn_token: &spawn_token,
+            },
             (model, effort),
             (driver, None),
             backend,
@@ -90,9 +92,11 @@ pub(super) async fn start_new(
         .flatten();
     let chat_generation_id = chat_plan.as_ref().map(|plan| plan.generation.id().to_owned());
     work_db.record_coordinator_tmux_spawn_intent_with_driver_for_instance(
-        instance_id,
-        session_name,
-        &spawn_token,
+        crate::work::CoordinatorSpawnTarget {
+            instance_id,
+            session_name,
+            spawn_token: &spawn_token,
+        },
         (model, effort),
         (driver, runtime_version.as_deref()),
         backend,
@@ -117,8 +121,10 @@ pub(super) async fn start_new(
         working_directory,
         previous.as_ref(),
         reason,
-        &guidance,
-        guidance_error.as_deref(),
+        SessionStartGuidance {
+            views: &guidance,
+            error: guidance_error.as_deref(),
+        },
         BriefCredential {
             spawn_token: &spawn_token,
             codex_inline_handoff_write: chat.is_some_and(|ctx| ctx.codex_inline_handoff_write),
@@ -214,11 +220,13 @@ pub(super) async fn start_new(
             chat_backend::complete_chat_launch(
                 work_db,
                 tmux,
-                instance_id,
-                session_name,
-                &spawn_token,
-                model,
-                working_directory,
+                chat_backend::ChatLaunchTarget {
+                    instance_id,
+                    session_name,
+                    spawn_token: &spawn_token,
+                    model,
+                    working_directory,
+                },
                 effective_chat,
                 plan,
             )
@@ -264,6 +272,13 @@ pub(super) async fn start_new(
     })
 }
 
+/// Product guidance loaded for a session-start brief, with the load failure
+/// (if any) that the brief has to report.
+pub(super) struct SessionStartGuidance<'a> {
+    pub(super) views: &'a [boss_protocol::CoordinatorGuidanceView],
+    pub(super) error: Option<&'a str>,
+}
+
 /// Who the brief's handoff credential is for and how it may be used.
 pub(super) struct BriefCredential<'a> {
     /// Spawn token of the session receiving the brief.
@@ -301,23 +316,27 @@ pub(super) fn prepare_session_start_brief(
         working_directory,
         previous,
         reason,
-        guidance,
-        guidance_error,
+        SessionStartGuidance {
+            views: guidance,
+            error: guidance_error,
+        },
         credential,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_session_start_brief_for_instance(
     work_db: &WorkDb,
     instance_id: &str,
     working_directory: &Path,
     previous: Option<&PreviousSession>,
     reason: CoordinatorStartReason,
-    guidance: &[boss_protocol::CoordinatorGuidanceView],
-    guidance_error: Option<&str>,
+    guidance: SessionStartGuidance<'_>,
     credential: BriefCredential<'_>,
 ) -> String {
+    let SessionStartGuidance {
+        views: guidance,
+        error: guidance_error,
+    } = guidance;
     let BriefCredential {
         spawn_token,
         codex_inline_handoff_write,

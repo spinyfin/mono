@@ -1,0 +1,36 @@
+load("@mono_crates_rs//boss-engine-coordinator-instances:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+# Identity, isolated directory layout, shared operator memory linking and the
+# in-memory registry for multi-instance coordinators. Never depends on core.
+rust_library(
+    name = "coordinator-instances",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_engine_coordinator_instances",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/core:__pkg__",
+    ],
+    deps = [
+        "//tools/boss/engine/coordinator-prompt",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "coordinator-instances_test",
+    size = "small",
+    crate = ":coordinator-instances",
+    edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

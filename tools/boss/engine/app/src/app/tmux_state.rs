@@ -6,6 +6,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::ServerState;
+
 /// Tmux-owned runtime state previously inlined on [`super::ServerState`].
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
@@ -64,5 +66,52 @@ impl TmuxState {
             return Ok(tmux);
         }
         boss_tmux::Tmux::from_path_with_socket(program, self.socket_path.clone())
+    }
+}
+
+/// Why [`ServerState::preflight_tmux`] has no tmux controller to hand out.
+#[derive(Debug)]
+pub(super) enum PreflightTmuxError {
+    /// The startup preflight found no usable tmux.
+    Unavailable {
+        reason: String,
+    },
+    LockPoisoned,
+    InvalidProgram(anyhow::Error),
+}
+
+impl std::fmt::Display for PreflightTmuxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable { reason } => write!(f, "tmux is unavailable: {reason}"),
+            Self::LockPoisoned => f.write_str("tmux preflight lock poisoned"),
+            Self::InvalidProgram(error) => write!(f, "resolved tmux path is invalid: {error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for PreflightTmuxError {}
+
+impl ServerState {
+    /// The tmux program the preflight resolved.
+    pub(super) fn preflight_tmux_program(&self) -> Result<PathBuf, PreflightTmuxError> {
+        use boss_engine_runtime::tmux_preflight::TmuxPreflight;
+        match &*self
+            .tmux
+            .preflight
+            .read()
+            .map_err(|_| PreflightTmuxError::LockPoisoned)?
+        {
+            TmuxPreflight::Ready { program, .. } | TmuxPreflight::ReadyUnknown { program } => Ok(program.clone()),
+            TmuxPreflight::Unavailable { reason } => Err(PreflightTmuxError::Unavailable { reason: reason.clone() }),
+        }
+    }
+
+    /// A controller on the engine's tmux socket, built from the preflighted
+    /// program.
+    pub(super) fn preflight_tmux(&self) -> Result<boss_tmux::Tmux, PreflightTmuxError> {
+        let program = self.preflight_tmux_program()?;
+        self.tmux_from_program(program)
+            .map_err(PreflightTmuxError::InvalidProgram)
     }
 }

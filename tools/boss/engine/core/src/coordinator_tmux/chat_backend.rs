@@ -1644,21 +1644,32 @@ pub(super) async fn prepare_chat_launch(
     })
 }
 
+/// The newly created pane a chat launch is completing.
+pub(super) struct ChatLaunchTarget<'a> {
+    pub(super) instance_id: &'a str,
+    pub(super) session_name: &'a str,
+    pub(super) spawn_token: &'a str,
+    pub(super) model: &'a str,
+    pub(super) working_directory: &'a Path,
+}
+
 /// Complete ACP session initialization, start [`ChatService`], and queue the
 /// private session-start brief for a newly launched `boss-agent-host` pane.
 /// Kills the newly created tmux session by token if any step fails.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn complete_chat_launch(
     work_db: &WorkDb,
     tmux: &Tmux,
-    instance_id: &str,
-    session_name: &str,
-    spawn_token: &str,
-    model: &str,
-    working_directory: &Path,
+    target: ChatLaunchTarget<'_>,
     chat_ctx: Option<&ChatLaunchContext>,
     prepared: PreparedChatLaunch,
 ) -> Result<ChatService> {
+    let ChatLaunchTarget {
+        instance_id,
+        session_name,
+        spawn_token,
+        model,
+        working_directory,
+    } = target;
     let setup_result: Result<ChatService> = async {
         let raw_pid = tmux
             .display_message(session_name, boss_tmux::DisplayField::PanePid)

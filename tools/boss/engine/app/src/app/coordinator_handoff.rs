@@ -407,19 +407,7 @@ pub(super) async fn deliver_authorization_for_instance(
         },
     }
     let accepted: anyhow::Result<AcceptedAuthorization> = async {
-        let program = match &*state
-            .tmux
-            .preflight
-            .read()
-            .map_err(|_| anyhow::anyhow!("tmux preflight lock poisoned"))?
-        {
-            boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready { program, .. }
-            | boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown { program } => program.clone(),
-            boss_engine_runtime::tmux_preflight::TmuxPreflight::Unavailable { reason } => {
-                anyhow::bail!("tmux is unavailable: {reason}")
-            }
-        };
-        let tmux = state.tmux_from_program(program)?;
+        let tmux = state.preflight_tmux()?;
         let legacy = if instance_id == boss_work_db::MAIN_COORDINATOR_INSTANCE_ID {
             boss_tmux::Tmux::for_legacy_label_server(tmux.program().to_path_buf()).ok()
         } else {
@@ -834,7 +822,7 @@ async fn broadcast_handoff_delta(
         }
     };
     let delta = boss_engine_runtime::coordinator_handoff::compose_sibling_handoff_delta(handoff, now_epoch_secs);
-    let tmux = resolve_tmux_for_handoff_broadcast(&server_state);
+    let tmux = server_state.preflight_tmux().ok();
     for sibling_id in sibling_ids {
         if sibling_id == handoff.writer_instance_id {
             continue;
@@ -894,15 +882,6 @@ async fn broadcast_handoff_delta(
             }
         }
     }
-}
-
-fn resolve_tmux_for_handoff_broadcast(server_state: &ServerState) -> Option<boss_tmux::Tmux> {
-    let program = match &*server_state.tmux.preflight.read().ok()? {
-        boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready { program, .. }
-        | boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown { program } => program.clone(),
-        boss_engine_runtime::tmux_preflight::TmuxPreflight::Unavailable { .. } => return None,
-    };
-    server_state.tmux_from_program(program).ok()
 }
 
 async fn enqueue_chat_sibling_handoff_delta(
