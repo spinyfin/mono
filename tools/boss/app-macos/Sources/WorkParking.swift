@@ -263,10 +263,19 @@ struct ParkWorkItemSheet: View {
                     displayedComponents: [.date, .hourAndMinute]
                 )
                 .datePickerStyle(.compact)
-                Text("Resumes \(FriendlyDate.format(wakeAt, includeTodayLabel: true)), \(FriendlyDate.relative(wakeAt))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .help(FriendlyDate.absolute(wakeAt))
+                // Ticks so a sheet left open notices its time passing.
+                TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                    if Self.hasPassed(wakeAt, now: timeline.date) {
+                        Text("That time has passed. Pick a later one.")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    } else {
+                        Text("Resumes \(FriendlyDate.format(wakeAt, includeTodayLabel: true)), \(FriendlyDate.relative(wakeAt))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .help(FriendlyDate.absolute(wakeAt))
+                    }
+                }
             }
             if !isChange {
                 TextField("Reason (optional)", text: $reason, axis: .vertical)
@@ -278,15 +287,26 @@ struct ParkWorkItemSheet: View {
                 Spacer()
                 Button("Cancel", role: .cancel, action: onCancel)
                     .keyboardShortcut(.cancelAction)
-                Button(confirmTitle, action: park)
-                    .keyboardShortcut(.defaultAction)
+                TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                    Button(confirmTitle, action: park)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!canSubmit(now: timeline.date))
+                }
             }
         }
         .padding(20)
         .frame(width: 420)
     }
 
+    static func hasPassed(_ wakeAt: Date, now: Date) -> Bool { wakeAt <= now }
+
+    /// An undated park can always be sent; a dated one only for a future time,
+    /// which the engine would otherwise refuse after the sheet had closed.
+    func canSubmit(now: Date) -> Bool { !isDated || !Self.hasPassed(wakeAt, now: now) }
+
     private func park() {
+        // Also reached by Return in the reason field, and between two ticks.
+        guard canSubmit(now: Date()) else { return }
         let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
         onPark(ParkSubmission(reason: trimmed.isEmpty ? nil : trimmed, wakeAt: isDated ? wakeAt : nil))
     }

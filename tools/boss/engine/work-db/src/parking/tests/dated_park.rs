@@ -1,9 +1,12 @@
 //! Parks with a wake time (`crate::park_wake`).
 
 use super::*;
+use crate::test_support::seed_review_guide_series;
 use boss_engine_utils::epoch_time::now_epoch_secs;
 use boss_engine_utils::iso8601::format_epoch_iso8601;
-use boss_protocol::{AddDependencyInput, ParkWake};
+use boss_protocol::{
+    AddDependencyInput, ParkWake, ReviewBatchPhase, ReviewClassification, ReviewLanguageBucket, ReviewProfile,
+};
 
 const REASON: &str = "needs seven days of builds";
 
@@ -279,5 +282,188 @@ fn a_past_wake_time_is_refused_without_parking() {
         .unwrap_err();
 
     assert!(format!("{error:#}").contains("that time has passed"), "{error:#}");
+    assert!(!get_task(&db, &chore).is_parked());
+}
+
+fn set_status(db: &WorkDb, execution_id: &str, status: &str) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = ?2 WHERE id = ?1",
+            [execution_id, status],
+        )
+        .unwrap();
+}
+
+fn status_of(db: &WorkDb, execution_id: &str) -> ExecutionStatus {
+    query_execution(&db.connect().unwrap(), execution_id)
+        .unwrap()
+        .unwrap()
+        .status
+}
+
+fn member_execution_ids(db: &WorkDb, batch_id: &str) -> Vec<String> {
+    db.review_batch_members(batch_id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|member| member.execution_id)
+        .collect()
+}
+
+#[test]
+fn parking_releases_a_running_review_and_the_wake_restarts_it() {
+    let (_dir, db, product) = fixture();
+    let chore = create_test_chore_manual(&db, &product, "under review").id;
+    let input = ReviewBatchCreateInput::builder()
+        .cycle_root_id(chore.clone())
+        .base_sha("base-sha")
+        .classification(
+            ReviewClassification::builder()
+                .changed_files(vec!["src/lib.rs".to_owned()])
+                .complexity_flags(vec![])
+                .has_production_code(true)
+                .metadata_missing(vec![])
+                .production_languages(vec![ReviewLanguageBucket::Rust])
+                .profile(ReviewProfile::Light)
+                .subsystem_buckets(vec![])
+                .additions(1)
+                .deletions(0)
+                .build(),
+        )
+        .phase(ReviewBatchPhase::PreMerge)
+        .pr_number(42)
+        .pr_url("https://github.com/example/repo/pull/42")
+        .target_sha("head-sha")
+        .build();
+    let ReviewBatchDispatch::Created { batch, executions } = db
+        .create_pre_merge_review_batch(input, "https://github.com/example/repo")
+        .unwrap()
+    else {
+        panic!("expected a new review batch")
+    };
+    let review = executions[0].id.clone();
+    set_status(&db, &review, "running");
+    let members_before = db.review_batch_members(&batch.id).unwrap().len();
+    let wake = next_week();
+
+    let outcome = park_until(&db, &chore, wake);
+
+    assert!(outcome.released_executions.contains(&review));
+    assert!(
+        member_execution_ids(&db, &batch.id)
+            .iter()
+            .all(|id| status_of(&db, id) == ExecutionStatus::Cancelled)
+    );
+    // While parked, neither re-admission nor the stale reaper touches it.
+    db.reconcile_review_batches_for_quota().unwrap();
+    assert!(db.reap_inert_review_batches(0).unwrap().is_empty());
+    let held = db.review_batch(&batch.id).unwrap().unwrap();
+    assert!(held.quota_parked_reason.is_some());
+
+    assert_eq!(woken_ids(&db, wake), std::slice::from_ref(&chore));
+    db.reconcile_review_batches_for_quota().unwrap();
+
+    let members = db.review_batch_members(&batch.id).unwrap();
+    assert_eq!(members.len(), members_before);
+    assert!(
+        member_execution_ids(&db, &batch.id)
+            .iter()
+            .all(|id| status_of(&db, id) == ExecutionStatus::Ready)
+    );
+    assert!(
+        db.review_batch(&batch.id)
+            .unwrap()
+            .unwrap()
+            .quota_parked_reason
+            .is_none()
+    );
+}
+
+#[test]
+fn parking_releases_a_running_review_guide_and_unparking_requeues_it() {
+    let (_dir, db, product) = fixture();
+    let chore = create_test_chore_manual(&db, &product, "guided").id;
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET repo_remote_url = 'https://github.com/acme/widget.git' WHERE id = ?1",
+            [&chore],
+        )
+        .unwrap();
+    seed_review_guide_series(&db, &chore);
+    let RetryReviewGuideOutcome::Created(attempt) = db.retry_pr_review_guide(&chore, None, "review-guide-v1").unwrap()
+    else {
+        panic!("must create")
+    };
+    let guide = attempt.execution_id.unwrap();
+    set_status(&db, &guide, "running");
+
+    let outcome = park_until(&db, &chore, next_week());
+
+    assert_eq!(outcome.released_executions, std::slice::from_ref(&guide));
+    assert_eq!(status_of(&db, &guide), ExecutionStatus::Cancelled);
+    db.reconcile_pr_review_guide_attempts_with_live_runs(&HashSet::new(), &|_| false)
+        .unwrap();
+    let attempt_row = |db: &WorkDb| -> (String, Option<String>) {
+        db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT status, execution_id FROM pr_review_guide_attempts WHERE id = ?1",
+                [&attempt.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(attempt_row(&db).0, "cancelled");
+
+    unpark(&db, &chore).unwrap();
+    assert_eq!(attempt_row(&db), ("queued".to_owned(), None));
+}
+
+#[test]
+fn a_new_undated_park_does_not_inherit_an_earlier_dated_one() {
+    let (_dir, db, product) = fixture();
+    let (id, _) = running_chore(&db, &product);
+    park_until(&db, &id, next_week());
+    unpark(&db, &id).unwrap();
+    db.park_work_item_with_wake(&id, true, None, None, LAST_STATUS_ACTOR_HUMAN)
+        .unwrap();
+    unpark(&db, &id).unwrap();
+
+    assert_eq!(wake_events(&db, &id), ["scheduled", "started_early"]);
+}
+
+#[test]
+fn a_wake_under_a_parked_project_hands_the_hold_to_the_project() {
+    let (_dir, db, product) = fixture();
+    let project = db
+        .create_project(
+            boss_protocol::CreateProjectInput::builder()
+                .product_id(product.clone())
+                .name("measurements")
+                .no_design_task(true)
+                .build(),
+        )
+        .unwrap()
+        .id;
+    let chore = create_test_chore_manual(&db, &product, "measure").id;
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET project_id = ?2 WHERE id = ?1", [&chore, &project])
+        .unwrap();
+    let wake = next_week();
+    park_until(&db, &chore, wake);
+    db.park_work_item_with_wake(&project, true, None, None, LAST_STATUS_ACTOR_HUMAN)
+        .unwrap();
+
+    assert_eq!(woken_ids(&db, wake), std::slice::from_ref(&chore));
+
+    let held = get_task(&db, &chore);
+    assert!(held.is_parked());
+    assert_eq!(held.parked_until, None);
+    assert_eq!(held.parked_via, Some(boss_protocol::parked_via_project(&project)));
+    assert_eq!(wake_events(&db, &chore), ["scheduled", "held_by_project"]);
+
+    unpark(&db, &project).unwrap();
     assert!(!get_task(&db, &chore).is_parked());
 }

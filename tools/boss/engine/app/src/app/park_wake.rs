@@ -97,3 +97,49 @@ pub(super) fn release_workers(server_state: &ServerState, execution_ids: Vec<Str
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use boss_engine_utils::epoch_time::now_epoch_secs;
+    use boss_engine_utils::iso8601::format_epoch_iso8601;
+    use boss_protocol::{CreateChoreInput, CreateProductInput, LAST_STATUS_ACTOR_HUMAN};
+    use boss_work_db::WorkDbTestCreators as _;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn switched_off_refuses_new_dates_and_wakes_nothing() {
+        let (server_state, _dir) = super::super::tests::test_server_state();
+        let db = &server_state.work_db;
+        let product = db
+            .create_product(
+                CreateProductInput::builder()
+                    .name("Boss")
+                    .repo_remote_url("git@github.com:spinyfin/mono.git")
+                    .build(),
+            )
+            .unwrap();
+        let chore = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product.id)
+                    .name("measure")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let due = now_epoch_secs() + 86_400;
+        let wake = ParkWake::At(format_epoch_iso8601(due));
+        db.park_work_item_with_wake(&chore.id, true, None, Some(&wake), LAST_STATUS_ACTOR_HUMAN)
+            .unwrap();
+        let source = ParkWakeSource(server_state.clone());
+        assert_eq!(source.next_due(), Some(due));
+
+        server_state.feature_flags.set(PARK_UNTIL_WAKE_FLAG, false).unwrap();
+
+        assert_eq!(source.next_due(), None);
+        assert!(admit_wake(&server_state, Some(&wake)).is_err());
+        admit_wake(&server_state, Some(&ParkWake::Clear)).unwrap();
+        admit_wake(&server_state, None).unwrap();
+    }
+}

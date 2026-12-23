@@ -7,18 +7,23 @@ enum ParkUntilComponentScene {
         name: "park-until",
         summary: "Work card parked until a date, and the Park until sheet",
         defaultSize: CGSize(width: 440, height: 400),
-        states: ["card", "sheet"],
+        states: ["card", "sheet", "sheet-expired"],
         makeView: { context in
-            AnyView(context.state == "sheet" ? AnyView(makeSheet()) : AnyView(makeCard()))
+            switch context.state {
+            case "sheet": AnyView(makeSheet(now: Date()))
+            // A sheet left open for two days: the offered time has passed.
+            case "sheet-expired": AnyView(makeSheet(now: Date().addingTimeInterval(-2 * 86400)))
+            default: AnyView(makeCard())
+            }
         }
     )
 
-    private static func makeSheet() -> some View {
+    private static func makeSheet(now: Date) -> some View {
         ParkWorkItemSheet(
             request: ParkRequest(
                 id: "park-fixture", name: "Measure CI speed after the cache change", isProject: false, mode: .parkUntil
             ),
-            onCancel: {}, onPark: { _ in }
+            onCancel: {}, onPark: { _ in }, now: now
         )
         .background(Color(nsColor: .windowBackgroundColor))
     }

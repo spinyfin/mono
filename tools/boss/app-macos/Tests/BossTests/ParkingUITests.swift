@@ -246,6 +246,20 @@ final class ParkingUITests: XCTestCase {
 
     // MARK: - Sidebar
 
+    func testParkSheetRefusesAWakeTimeThatHasPassed() {
+        let now = Date()
+        func sheet(_ mode: ParkRequest.Mode, openedAt: Date) -> ParkWorkItemSheet {
+            ParkWorkItemSheet(
+                request: ParkRequest(id: "task", name: "Measure", isProject: false, mode: mode),
+                onCancel: {}, onPark: { _ in }, now: openedAt)
+        }
+        let longAgo = now.addingTimeInterval(-2 * 86400)
+
+        XCTAssertTrue(sheet(.parkUntil, openedAt: now).canSubmit(now: now))
+        XCTAssertFalse(sheet(.parkUntil, openedAt: longAgo).canSubmit(now: now))
+        XCTAssertTrue(sheet(.park, openedAt: longAgo).canSubmit(now: now))
+    }
+
     func testSidebarSubtitleAndImageForParkedProject() {
         var project = makeProject("p")
         project.shortID = nil

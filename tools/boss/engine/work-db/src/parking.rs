@@ -871,6 +871,7 @@ pub(crate) fn set_task_parked(
            AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
         params![id, now, PARKED_VIA_DIRECT],
     )?;
+    crate::park_wake::resume_held_reviews(tx, pending, now)?;
     Ok(report)
 }
 
@@ -1066,6 +1067,7 @@ fn set_project_parked(
          WHERE parked_via = ?1",
         params![via, now],
     )?;
+    crate::park_wake::resume_held_reviews(tx, pending, now)?;
     Ok(report)
 }
 

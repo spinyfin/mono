@@ -7,7 +7,9 @@
 //! It has nothing to do with `work_executions.dispatch_not_before`, the
 //! engine's retry backoff. Only tasks and chores take a date.
 //!
-//! A dated park releases the item's running worker. A wake (or an early start)
+//! A dated park releases every worker slot the item and its revisions hold,
+//! reviews and review guides included ([`resume_held_reviews`] restarts those
+//! when the park ends). A wake (or an early start)
 //! is a resume: unlike a plain un-park it settles what the previous attempt
 //! left behind (holds, unanswered questions, the ended execution) so the
 //! ordinary reconcile starts a new run, subject to every admission rule.
@@ -32,6 +34,17 @@ const EVENT_HELD_BY_PROJECT: &str = "held_by_project";
 
 /// The `property` under which wake events join the work item history.
 const HISTORY_PROPERTY: &str = "park_schedule";
+
+/// `cancel_reason` of every execution a dated park stops. It is how the end of
+/// the park finds the review work to restart.
+const PARK_CANCEL_REASON: &str = "the owner parked the item until a date";
+/// A review batch whose reviewer a park stopped. Any `quota_parked_reason`
+/// releases the batch's pool reservation and keeps it from being claimed or
+/// reaped, and it is not re-admitted while its root is parked.
+const BATCH_HELD_BY_PARK: &str = "Review stopped while the item is parked";
+/// The same batch once the park ended: ordinary re-admission picks it up when
+/// the review pool has room.
+const BATCH_AWAITING_SLOT: &str = "Waiting for a review slot after un-park";
 
 /// Rows whose wake is still pending.
 const PENDING_WAKE: &str =
@@ -169,17 +182,18 @@ fn wake_at(task: &Task) -> Option<i64> {
     task.parked_until.as_deref().and_then(|at| at.parse().ok())
 }
 
-/// Whether the current park ever had a wake time. Such a park stopped the
+/// Whether the current park has, or had, a wake time. Such a park stopped the
 /// item's worker, so ending it has to be a resume even after the date was
-/// removed.
+/// removed. Only the latest event counts: an earlier park's `scheduled` was
+/// since ended by `woken`, `started_early`, `held_by_project` or `cancelled`.
 fn was_dated(tx: &Connection, task: &Task) -> Result<bool> {
     let Some(parked_at) = task.parked_at.as_deref() else {
         return Ok(false);
     };
     Ok(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM park_schedule_events
-          WHERE work_item_id = ?1 AND event = ?2 AND CAST(changed_at AS INTEGER) >= CAST(?3 AS INTEGER))",
-        params![task.id, EVENT_SCHEDULED, parked_at],
+        "SELECT COALESCE((SELECT event IN (?2, ?3, ?4) AND CAST(changed_at AS INTEGER) >= CAST(?5 AS INTEGER)
+           FROM park_schedule_events WHERE work_item_id = ?1 ORDER BY id DESC LIMIT 1), 0)",
+        params![task.id, EVENT_SCHEDULED, EVENT_CHANGED, EVENT_REMOVED, parked_at],
         |row| row.get(0),
     )?)
 }
@@ -200,7 +214,10 @@ fn schedule(
         format_epoch_iso8601(wake)
     );
     let previous = wake_at(&query_task(tx, id).require("task", id)?);
-    // Refuses deleted, finished and revision rows before anything is written.
+    // Before the park itself, which would cancel a queued review without the
+    // reason its restart is found by. A refused park rolls this back.
+    let mut released = interrupt_reviews(tx, pending, id, now)?;
+    // Refuses deleted, finished and revision rows.
     let report = set_task_parked(tx, pending, id, true, reason, actor, now)?;
     if previous != Some(wake) {
         set_wake(tx, id, Some(wake), now)?;
@@ -213,7 +230,7 @@ fn schedule(
         record(tx, &task, event, Some(wake), actor, now)?;
         stage_task_board_change(pending, tx, id)?;
     }
-    let released = release_workers(tx, pending, id)?;
+    released.extend(release_workers(tx, pending, id)?);
     Ok((report, released))
 }
 
@@ -234,34 +251,162 @@ fn record(tx: &Connection, task: &Task, event: &str, wake: Option<i64>, actor: &
     Ok(())
 }
 
-/// Cancel the claimed and running executions of the item and its revisions.
-/// Read-only runs (a review in flight, a doc-comment answer) are left to
-/// finish: they do not hold a worker slot, and cancelling one loses its
-/// verdict.
-fn release_workers(tx: &Connection, pending: &mut PendingEvents, id: &str) -> Result<Vec<String>> {
+fn item_and_revision_ids(tx: &Connection, id: &str) -> Result<Vec<String>> {
     let mut items = vec![id.to_owned()];
     items.extend(open_revision_ids(tx, id)?);
+    Ok(items)
+}
+
+fn cancel_for_park(tx: &Connection, pending: &mut PendingEvents, execution_id: &str) -> Result<()> {
+    crate::executions_runs::cancel_execution_in_tx(
+        tx,
+        pending,
+        execution_id,
+        CancelExecutionOpts {
+            reason: Some(PARK_CANCEL_REASON.to_owned()),
+            ..CancelExecutionOpts::default()
+        },
+    )?;
+    Ok(())
+}
+
+/// Stop the reviews and review guides of the item and its revisions, keeping
+/// what they already produced. A review batch keeps its submitted reports and
+/// is held; a review guide attempt ends as cancelled. [`resume_held_reviews`]
+/// restarts both. Returns the cancelled executions.
+fn interrupt_reviews(tx: &Connection, pending: &mut PendingEvents, id: &str, now: &str) -> Result<Vec<String>> {
+    let sql = format!(
+        "SELECT id FROM work_executions
+         WHERE id IN ({}) AND kind IN ('pr_review', 'pr_review_guide')
+           AND status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
+         ORDER BY created_at, id",
+        crate::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1")
+    );
+    let mut stopped = Vec::new();
+    for item in item_and_revision_ids(tx, id)? {
+        let executions: Vec<String> = tx
+            .prepare(&sql)?
+            .query_map([&item], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for execution_id in executions {
+            cancel_for_park(tx, pending, &execution_id)?;
+            tx.execute(
+                "UPDATE pr_review_batches SET quota_parked_reason = ?2, quota_parked_until = NULL, updated_at = ?3
+                 WHERE status NOT IN ('completed', 'failed') AND id IN (
+                     SELECT batch_id FROM pr_review_batch_members
+                     WHERE execution_id = ?1 AND status IN ('pending', 'running'))",
+                params![execution_id, BATCH_HELD_BY_PARK, now],
+            )?;
+            stopped.push(execution_id);
+        }
+        // Queued attempts hold no slot yet, but would be dispatched into one.
+        tx.execute(
+            "UPDATE pr_review_guide_attempts SET status = 'cancelled', error = ?2, finished_at = ?3
+             WHERE series_id IN (SELECT id FROM pr_review_guide_source_series WHERE root_task_id = ?1)
+               AND (status = 'queued' OR (status = 'running' AND execution_id IN
+                    (SELECT id FROM work_executions WHERE cancel_reason = ?2)))",
+            params![item, PARK_CANCEL_REASON, now],
+        )?;
+    }
+    Ok(stopped)
+}
+
+/// Restart the review work that dated parks stopped, for every item that is no
+/// longer parked. Each un-park path calls this after clearing the park.
+pub(crate) fn resume_held_reviews(tx: &Connection, pending: &mut PendingEvents, now: &str) -> Result<()> {
+    let batches: Vec<(String, String)> = tx
+        .prepare(
+            "SELECT id, cycle_root_id FROM pr_review_batches
+             WHERE quota_parked_reason = ?1 AND status NOT IN ('completed', 'failed')",
+        )?
+        .query_map([BATCH_HELD_BY_PARK], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (batch_id, cycle_root_id) in batches {
+        if crate::parking::is_parked(tx, &cycle_root_id)? {
+            continue;
+        }
+        let members: Vec<(String, String, String)> = tx
+            .prepare(
+                "SELECT m.id, we.work_item_id, we.repo_remote_url
+                 FROM pr_review_batch_members m JOIN work_executions we ON we.id = m.execution_id
+                 WHERE m.batch_id = ?1 AND m.status IN ('pending', 'running') AND we.cancel_reason = ?2",
+            )?
+            .query_map([&batch_id, PARK_CANCEL_REASON], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        // The same attempt on a new execution: a park spends no retry.
+        for (member_id, work_item_id, repo_remote_url) in members {
+            let execution = insert_execution(
+                tx,
+                CreateExecutionInput::builder()
+                    .work_item_id(work_item_id)
+                    .kind(ExecutionKind::PrReview)
+                    .status(ExecutionStatus::Ready)
+                    .repo_remote_url(repo_remote_url)
+                    .build(),
+            )?;
+            tx.execute(
+                "UPDATE pr_review_batch_members SET execution_id = ?2, status = 'pending', updated_at = ?3
+                 WHERE id = ?1",
+                params![member_id, execution.id, now],
+            )?;
+            stage_execution_status_changed(pending, &execution);
+        }
+        tx.execute(
+            "UPDATE pr_review_batches SET quota_parked_reason = ?2, updated_at = ?3 WHERE id = ?1",
+            params![batch_id, BATCH_AWAITING_SLOT, now],
+        )?;
+    }
+
+    // Requeue the latest attempt of each series; the guide reconciler
+    // dispatches it.
+    let attempts: Vec<(String, String, String)> = tx
+        .prepare(
+            "SELECT a.id, a.series_id, s.root_task_id
+             FROM pr_review_guide_attempts a
+             JOIN pr_review_guide_source_series s ON s.id = a.series_id
+             WHERE a.status = 'cancelled' AND a.error = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM pr_review_guide_attempts other
+                   WHERE other.series_id = a.series_id AND other.id <> a.id
+                     AND (other.request_epoch > a.request_epoch OR other.status IN ('queued', 'running')))",
+        )?
+        .query_map([PARK_CANCEL_REASON], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (attempt_id, series_id, root_task_id) in attempts {
+        if crate::parking::is_parked(tx, &root_task_id)? {
+            continue;
+        }
+        tx.execute(
+            "UPDATE pr_review_guide_attempts
+             SET status = 'queued', execution_id = NULL, error = NULL, started_at = NULL, finished_at = NULL
+             WHERE id = ?1",
+            [&attempt_id],
+        )?;
+        tx.execute(
+            "UPDATE pr_review_guide_source_series SET guide_lifecycle = 'queued', updated_at = ?2 WHERE id = ?1",
+            params![series_id, now],
+        )?;
+    }
+    Ok(())
+}
+
+/// Cancel every other execution of the item and its revisions that holds a
+/// worker.
+fn release_workers(tx: &Connection, pending: &mut PendingEvents, id: &str) -> Result<Vec<String>> {
     let mut released = Vec::new();
-    for item in &items {
+    for item in item_and_revision_ids(tx, id)? {
         let executions: Vec<String> = tx
             .prepare(
                 "SELECT id FROM work_executions
                  WHERE work_item_id = ?1 AND status IN ('claimed', 'running', 'waiting_human')
-                   AND kind NOT IN ('pr_review', 'pr_review_guide', 'automation_triage', 'answer_agent')
                  ORDER BY created_at, id",
             )?
             .query_map([item], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for execution_id in executions {
-            crate::executions_runs::cancel_execution_in_tx(
-                tx,
-                pending,
-                &execution_id,
-                CancelExecutionOpts {
-                    reason: Some("the owner parked the item until a date".to_owned()),
-                    ..CancelExecutionOpts::default()
-                },
-            )?;
+            cancel_for_park(tx, pending, &execution_id)?;
             released.push(execution_id);
         }
     }
