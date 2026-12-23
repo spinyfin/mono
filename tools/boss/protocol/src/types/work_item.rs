@@ -303,8 +303,9 @@ pub struct WorkItemPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_reason: Option<String>,
 
-    /// Set, move or remove the wake date of a park. Ignored unless `parked`
-    /// is `Some(true)`; `None` leaves the date unchanged.
+    /// Set, move or remove the wake date of a park. Only valid when `parked`
+    /// is `Some(true)`; any other combination is refused. `None` leaves the
+    /// date unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_wake: Option<ParkWake>,
 

@@ -478,6 +478,12 @@ fn try_readmit_parked_batch_in_tx(
     capacity: i64,
     pending: &mut PendingEvents,
 ) -> Result<bool> {
+    // A dated park cancels reviewer executions without an explicit cancel
+    // source. Recovery would treat those as dangling and mint Ready
+    // replacements, which the park-wake resume path then cannot find.
+    if crate::parking::is_parked(tx, &batch.cycle_root_id)? {
+        return Ok(false);
+    }
     if super::review_driver_recovery::reconcile(tx, batch, pending)? {
         return Ok(true);
     }
@@ -505,7 +511,7 @@ fn try_readmit_parked_batch_in_tx(
         return Ok(false);
     }
     if batch.phase == ReviewBatchPhase::PreMerge {
-        if root.status.is_terminal() || crate::parking::is_parked(tx, &batch.cycle_root_id)? {
+        if root.status.is_terminal() {
             return Ok(false);
         }
         if !batch.explicit

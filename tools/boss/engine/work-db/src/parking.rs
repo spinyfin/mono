@@ -710,7 +710,9 @@ impl WorkDb {
             "`parked` cannot be combined with other fields in one update: send park and un-park as their own request"
         );
         let Some(parked) = patch.parked else {
-            bail!("`parked_reason` needs `parked`: pass `parked = true` to park with a reason");
+            bail!(
+                "`parked_reason` and `parked_wake` need `parked`: pass `parked = true` to park with a reason or a date"
+            );
         };
         self.park_work_item_with_wake(
             id,
@@ -1137,7 +1139,8 @@ mod tests {
     use super::*;
     use crate::test_support::*;
     use boss_protocol::{
-        CreateExecutionInput, CreateProjectInput, CreateTaskInput, ExecutionKind, ExecutionStatus, StuckBucket,
+        CreateExecutionInput, CreateProjectInput, CreateTaskInput, ExecutionKind, ExecutionStatus, ParkWake,
+        StuckBucket,
     };
 
     #[path = "dated_park.rs"]
@@ -1379,6 +1382,13 @@ mod tests {
             db.update_work_item_as_actor(&chore.id, reason_only, LAST_STATUS_ACTOR_HUMAN)
                 .is_err()
         );
+        let wake_only = WorkItemPatch::builder()
+            .parked_wake(ParkWake::At("2027-01-01T09:00:00Z".to_owned()))
+            .build();
+        let wake_error = db
+            .update_work_item_as_actor(&chore.id, wake_only, LAST_STATUS_ACTOR_HUMAN)
+            .unwrap_err();
+        assert!(format!("{wake_error:#}").contains("need `parked`"), "{wake_error:#}");
         let task = get_task(&db, &chore.id);
         assert!(!task.is_parked(), "a refused patch applies nothing");
         assert_eq!(task.name, "Pure patch");

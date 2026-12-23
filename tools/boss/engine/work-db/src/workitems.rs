@@ -973,7 +973,7 @@ impl WorkDb {
     ) -> Result<WorkItem> {
         // Park and un-park are the owner's decision with their own cascade, so
         // they never ride along with an unrelated edit: see `parking`.
-        if patch.parked.is_some() || patch.parked_reason.is_some() {
+        if patch.touches_park() {
             return self.apply_parking_patch(id, &patch, actor);
         }
         match classify_id(id)? {

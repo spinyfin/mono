@@ -59,19 +59,6 @@ fn rejection(event_id: Option<String>, reason: GatekeeperRefusal, message: &str)
     }
 }
 
-fn release_executions(ctx: &Dispatch, execution_ids: Vec<String>) {
-    for id in execution_ids {
-        let runs = ctx.work_db.active_run_ids_for_execution(&id).unwrap_or_default();
-        let handler = ctx.server_state.completion_handler.clone();
-        boss_task_scope::spawn(async move {
-            for run in runs {
-                handler.force_release(&run).await;
-            }
-            handler.force_release(&id).await;
-        });
-    }
-}
-
 pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
     let peer = ctx.server_state.classify_peer(ctx.peer_pid);
     if peer.is_agent() || ctx.peer_pid.is_none() {
@@ -346,7 +333,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 if let Ok(ref effects) = resolved {
                     deliver_project_plan_review_feedback(&ctx, &effects.detail);
                     if !effects.release_execution_ids.is_empty() {
-                        release_executions(&ctx, effects.release_execution_ids.clone());
+                        handler_helpers::release_executions(&ctx.server_state, effects.release_execution_ids.clone());
                     }
                     if is_retry_workspace || effects.kick_scheduler {
                         ctx.server_state.execution_coordinator.kick();
@@ -436,7 +423,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 ctx.server_state.live_worker_states.is_run_live(id)
             })
             .map(|result| {
-                release_executions(&ctx, result.release_execution_ids);
+                handler_helpers::release_executions(&ctx.server_state, result.release_execution_ids);
                 result.response
             }),
     };
