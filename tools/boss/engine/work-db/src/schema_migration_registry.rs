@@ -1115,6 +1115,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::origin_gaps::migrate,
         },
         Migration {
+            id: crate::owed_nudges::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::owed_nudges::migrate,
+        },
+        Migration {
             id: crate::paired_clients::MIGRATION_ID.into(),
             legacy_version: None,
             apply: crate::paired_clients::migrate,

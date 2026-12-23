@@ -103,7 +103,10 @@ async fn no_op_declaration_requires_a_fresh_declaration_on_a_later_clean_turn_af
     );
     assert_eq!(
         probes.snapshot(),
-        [(execution_id.clone(), NO_OP_DECLARATION_REFUSED_PROBE.to_owned())],
+        [(
+            execution_id.clone(),
+            refused_no_op_probe("a command in this run has no confirmed result")
+        )],
         "turn N must explain that the declaration was discarded",
     );
 

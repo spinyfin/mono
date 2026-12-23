@@ -448,7 +448,7 @@ impl WorkerCompletionHandler {
                 "description-only follow-up: failed to consume the refused declaration"
             );
         }
-        on_heap(|| self.nudge_or_park(execution, probe.0, probe.1, None, StopOutcome::AwaitingInput)).await
+        on_heap(|| self.nudge_refused_declaration(execution, probe.0, probe.1)).await
     }
 
     async fn verify_origin_pr_metadata_edit(&self, execution: &crate::work::WorkExecution) -> OriginTextVerdict {

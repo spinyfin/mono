@@ -57,6 +57,7 @@ impl WorkerCompletionHandler {
             build_wait_horizon_secs: DEFAULT_BUILD_WAIT_HORIZON_SECS,
             background_activity_probe: Arc::new(crate::background_children::NoopBackgroundActivityProbe),
             background_children_tracker: Arc::new(BackgroundNudgeTracker::new(Arc::new(BuildWaitTracker::new()))),
+            owed_nudge_deliveries: Default::default(),
             background_children_horizon_secs: crate::background_children::DEFAULT_BACKGROUND_CHILDREN_HORIZON_SECS,
             run_done_silence_tracker: Arc::new(BuildWaitTracker::new()),
             stuck_asks: Default::default(),

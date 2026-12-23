@@ -17,10 +17,11 @@
 //! that is genuinely unproductive on every nudge, not one legitimately
 //! blocked on a multi-minute-to-hour build under host contention.
 //!
-//! State is in-memory only, mirroring [`crate::nudge_breaker::NudgeBreaker`]:
-//! an engine restart resets the whole tracker, which is fine — a restarted
-//! engine has no memory of how long a worker has been waiting anyway, and
-//! the worker's own next Stop re-establishes a fresh baseline.
+//! The tracker itself is in-memory, mirroring
+//! [`crate::nudge_breaker::NudgeBreaker`]. An idle worker has no next Stop to
+//! re-establish a wait after an engine restart, so the handler also records a
+//! build wait in the database and restores its first sighting here with
+//! [`BuildWaitTracker::restore`].
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -88,6 +89,16 @@ impl BuildWaitTracker {
     /// progress, or the execution being finalized) starts a fresh cycle.
     pub fn record(&self, execution_id: &str, now_epoch_secs: i64, horizon_secs: i64) -> BuildWaitDecision {
         self.record_since(execution_id, now_epoch_secs, horizon_secs, None)
+    }
+
+    /// Re-establish a wait first seen at `first_seen_epoch`, for a tracker
+    /// that has no record of it (an engine restart).
+    pub fn restore(&self, execution_id: &str, first_seen_epoch: i64) {
+        self.inner
+            .lock()
+            .expect("BuildWaitTracker mutex poisoned")
+            .entry(execution_id.to_owned())
+            .or_insert(BuildWaitRecord { first_seen_epoch });
     }
 
     /// Measure a quiet stretch, advancing its start when new worker activity
