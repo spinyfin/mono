@@ -225,6 +225,13 @@ pub(crate) fn bundled_component_triggers(check_name: &str) -> &'static [&'static
     }
 }
 
+/// Preinstalled checks that read the files their changed files import. For
+/// these the host confines declared files to the check's configured scope,
+/// follows declarations until none are new, and supplies their base content.
+pub(crate) fn bundled_component_confines_declared_files(check_name: &str) -> bool {
+    check_name == "proto/breaking"
+}
+
 /// Names of all bundled definitions (for diagnostics / `--list`-style output).
 pub fn bundled_check_names() -> impl Iterator<Item = &'static str> {
     BUNDLED_CHECK_DEFS

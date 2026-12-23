@@ -122,6 +122,7 @@ fn base_input_preparation_does_not_consume_guest_deadline() {
                 source_tree: &tree,
                 config: &config,
                 config_dir: Path::new(""),
+                import_scope: None,
             },
         )
         .expect("host input reads must not exhaust the guest budget");
@@ -162,6 +163,7 @@ fn base_input_preparation_does_not_consume_guest_deadline() {
                 source_tree: &tree,
                 config: &config,
                 config_dir: Path::new(""),
+                import_scope: None,
             },
         )
         .expect_err("an exhausted guest budget must still interrupt execution");
@@ -1290,6 +1292,7 @@ fn bundled_check_triggers_match_what_the_checks_report_on() {
                 source_tree: &tree,
                 config: &config,
                 config_dir: std::path::Path::new(""),
+                import_scope: None,
             },
         )
         .expect("run md/link-integrity")

@@ -27,6 +27,7 @@ const NEW_PACKAGE_REMEDIATION: &str = "Peers are routinely different builds; an 
 /// Compare `old` with `new` and return every violation, ordered by line.
 pub fn compare(old: &Schema, new: &Schema) -> Vec<Violation> {
     let mut out = Vec::new();
+    let types = Types { old, new };
 
     if old.syntax != new.syntax {
         out.push(Violation {
@@ -49,7 +50,7 @@ pub fn compare(old: &Schema, new: &Schema) -> Vec<Violation> {
 
     for (name, old_message) in &old.messages {
         match new.messages.get(name) {
-            Some(new_message) => compare_message(name, old_message, new_message, &mut out),
+            Some(new_message) => compare_message(name, old_message, new_message, &types, &mut out),
             None if old_message.map_entry => {}
             None => out.push(Violation {
                 line: line_of_container(new, name),
@@ -70,7 +71,7 @@ pub fn compare(old: &Schema, new: &Schema) -> Vec<Violation> {
     }
     for (name, old_service) in &old.services {
         match new.services.get(name) {
-            Some(new_service) => compare_service(name, old_service, new_service, &mut out),
+            Some(new_service) => compare_service(name, old_service, new_service, &types, &mut out),
             None => out.push(Violation {
                 line: new.package_line,
                 message: format!("service `{name}` was removed or renamed"),
@@ -98,7 +99,34 @@ fn line_of_container(new: &Schema, name: &str) -> u32 {
     }
 }
 
-fn compare_message(name: &str, old: &Message, new: &Message, out: &mut Vec<Violation>) {
+/// The two schemas' view of where referenced types are declared.
+struct Types<'a> {
+    old: &'a Schema,
+    new: &'a Schema,
+}
+
+impl Types<'_> {
+    /// How a reference changed from `old` to `new`, as the two descriptions to
+    /// report. A type keeps its identity only if both its canonical name and
+    /// its declaring file are unchanged.
+    fn change(&self, old: &str, new: &str) -> Option<(String, String)> {
+        let old_file = self.old.external.get(old);
+        let new_file = self.new.external.get(new);
+        if old != new {
+            return Some((format!("`{old}`"), format!("`{new}`")));
+        }
+        if old_file == new_file {
+            return None;
+        }
+        let declared = |name: &str, file: Option<&String>| match file {
+            Some(file) => format!("`{name}` declared in `{file}`"),
+            None => format!("`{name}` declared in this file"),
+        };
+        Some((declared(old, old_file), declared(new, new_file)))
+    }
+}
+
+fn compare_message(name: &str, old: &Message, new: &Message, types: &Types<'_>, out: &mut Vec<Violation>) {
     for (number, old_field) in &old.fields {
         match new.fields.get(number) {
             None => {
@@ -132,12 +160,12 @@ fn compare_message(name: &str, old: &Message, new: &Message, out: &mut Vec<Viola
                         remediation: NEW_FIELD_REMEDIATION.to_owned(),
                     });
                 }
-                if old_field.type_text != new_field.type_text {
+                if let Some((from, to)) = types.change(&old_field.type_text, &new_field.type_text) {
                     out.push(Violation {
                         line: new_field.line,
                         message: format!(
-                            "field `{}` ({number}) of message `{name}` changed type from `{}` to `{}`",
-                            new_field.name, old_field.type_text, new_field.type_text
+                            "field `{}` ({number}) of message `{name}` changed type from {from} to {to}",
+                            new_field.name
                         ),
                         remediation: NEW_FIELD_REMEDIATION.to_owned(),
                     });
@@ -308,7 +336,7 @@ fn compare_enum(name: &str, old: &Enum, new: &Enum, out: &mut Vec<Violation>) {
     );
 }
 
-fn compare_service(name: &str, old: &Service, new: &Service, out: &mut Vec<Violation>) {
+fn compare_service(name: &str, old: &Service, new: &Service, types: &Types<'_>, out: &mut Vec<Violation>) {
     for (method_name, old_method) in &old.methods {
         let Some(new_method) = new.methods.get(method_name) else {
             out.push(Violation {
@@ -320,22 +348,20 @@ fn compare_service(name: &str, old: &Service, new: &Service, out: &mut Vec<Viola
             });
             continue;
         };
-        if old_method.input != new_method.input {
+        if let Some((from, to)) = types.change(&old_method.input, &new_method.input) {
             out.push(Violation {
                 line: new_method.line,
                 message: format!(
-                    "rpc `{method_name}` of service `{name}` changed its request type from `{}` to `{}`",
-                    old_method.input, new_method.input
+                    "rpc `{method_name}` of service `{name}` changed its request type from {from} to {to}"
                 ),
                 remediation: "Add fields to the existing request message instead, or add a new RPC.".to_owned(),
             });
         }
-        if old_method.output != new_method.output {
+        if let Some((from, to)) = types.change(&old_method.output, &new_method.output) {
             out.push(Violation {
                 line: new_method.line,
                 message: format!(
-                    "rpc `{method_name}` of service `{name}` changed its response type from `{}` to `{}`",
-                    old_method.output, new_method.output
+                    "rpc `{method_name}` of service `{name}` changed its response type from {from} to {to}"
                 ),
                 remediation: "Add fields to the existing response message instead, or add a new RPC.".to_owned(),
             });

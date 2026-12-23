@@ -6,7 +6,7 @@
 use checkleft_check_sdk::{BaseFile, ChangeKind, ChangeSet, ChangedFile, CheckInput, Finding, Severity};
 
 use crate::compare::Violation;
-use crate::{check_file, compare, proto_breaking_check, schema};
+use crate::{Revisions, check_file, compare, proto_breaking_check, schema};
 
 use crate::fixtures::{BREAKING, COMPATIBLE, UNPARSEABLE, pair};
 
@@ -532,6 +532,16 @@ fn changed(path: &str, kind: ChangeKind, old_path: Option<&str>) -> ChangedFile 
     }
 }
 
+fn check_alone(file: &ChangedFile, base: &str, new: &str) -> Vec<Finding> {
+    let nothing = |_: &str| None;
+    let revisions = Revisions {
+        base: &nothing,
+        current: &nothing,
+        renames: Default::default(),
+    };
+    check_file(file, base, new, &revisions)
+}
+
 fn input(files: Vec<ChangedFile>, base_files: Vec<(&str, &str)>, whole_repo: bool) -> CheckInput {
     CheckInput::__from_parts(
         ChangeSet {
@@ -559,7 +569,7 @@ fn input(files: Vec<ChangedFile>, base_files: Vec<(&str, &str)>, whole_repo: boo
 fn unparseable_new_file_is_one_error_finding_at_the_error_line() {
     let (old, new) = fixture("new-file-unparseable");
     let file = changed("api/x.proto", ChangeKind::Modified, None);
-    let findings = check_file(&file, &old, &new);
+    let findings = check_alone(&file, &old, &new);
     assert_eq!(findings.len(), 1, "{findings:#?}");
     let finding = &findings[0];
     assert_eq!(finding.severity, Severity::Error);
@@ -579,7 +589,7 @@ fn unparseable_base_is_one_error_finding_on_line_one() {
     let (_, broken) = fixture("new-file-unparseable");
     let (_, fine) = fixture("compatible-identical");
     let file = changed("api/x.proto", ChangeKind::Modified, None);
-    let findings = check_file(&file, &broken, &fine);
+    let findings = check_alone(&file, &broken, &fine);
     assert_eq!(findings.len(), 1, "{findings:#?}");
     assert!(
         findings[0]
@@ -593,7 +603,7 @@ fn unparseable_base_is_one_error_finding_on_line_one() {
 fn check_file_findings_carry_the_new_path_and_a_remediation() {
     let (old, new) = fixture("field-type-change");
     let file = changed("api/x.proto", ChangeKind::Modified, None);
-    let findings = check_file(&file, &old, &new);
+    let findings = check_alone(&file, &old, &new);
     assert_eq!(findings.len(), 1);
     let finding: &Finding = &findings[0];
     assert_eq!(finding.severity, Severity::Error);
@@ -668,7 +678,7 @@ fn renamed_file_is_compared_with_the_content_of_its_old_path() {
     let base = changeset
         .base_content_for(&file)
         .expect("base found under the old path");
-    let findings = check_file(&file, base, &new);
+    let findings = check_alone(&file, base, &new);
     assert_eq!(findings.len(), 1, "{findings:#?}");
     assert!(
         findings[0].message.contains("changed type from `int64` to `string`"),

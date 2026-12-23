@@ -33,6 +33,7 @@ use super::{
 
 mod cwasm_cache;
 pub use cwasm_cache::{ComponentAotCache, cache_file_name, precompile_into_cache_dir};
+mod scoped_imports;
 
 /// Default memory cap for component-v1 checks (256 MiB).
 pub(crate) const DEFAULT_COMPONENT_MAX_MEMORY_MB: u64 = 256;
@@ -457,11 +458,15 @@ impl DefaultExternalCheckExecutor {
         &self,
         package: &ExternalCheckPackage,
         component: &ExternalCheckComponentPackage,
-        changeset: &ChangeSet,
+        scoped: ScopedChangeSet<'_>,
         source_tree: &dyn SourceTree,
         config: &toml::Value,
         config_dir: &Path,
     ) -> Result<CheckResult> {
+        // The host lowers a scope-filtered changeset so the guest never sees an
+        // out-of-scope (excluded, or outside `applies_to`) path and cannot
+        // target it.
+        let changeset = &scoped.path_scope.filter_changeset(scoped.changeset);
         if !self.ticker.is_alive() {
             anyhow::bail!(
                 "epoch ticker thread has died; cannot enforce execution timeout for check `{}`",
@@ -501,6 +506,9 @@ impl DefaultExternalCheckExecutor {
                 source_tree,
                 config,
                 config_dir,
+                import_scope: (component.artifact_bytes.is_some()
+                    && super::bundled::bundled_component_confines_declared_files(&component.check_name))
+                .then_some(scoped.path_scope),
             },
         )
     }
@@ -674,11 +682,8 @@ impl ExternalCheckExecutor for DefaultExternalCheckExecutor {
     ) -> Result<CheckResult> {
         match &package.implementation {
             ExternalCheckPackageImplementation::Component(component) => {
-                // The host lowers a scope-filtered changeset so the guest never sees
-                // an out-of-scope (excluded, or outside `applies_to`) path and cannot
-                // target it.
-                let filtered = path_scope.filter_changeset(changeset);
-                self.execute_component_check(package, component, &filtered, source_tree, config, config_dir)
+                let scoped = ScopedChangeSet { changeset, path_scope };
+                self.execute_component_check(package, component, scoped, source_tree, config, config_dir)
             }
             ExternalCheckPackageImplementation::Declarative(declarative) => {
                 if package.runtime != EXTERNAL_CHECK_DECLARATIVE_RUNTIME_V1 {
@@ -719,11 +724,8 @@ impl ExternalCheckExecutor for DefaultExternalCheckExecutor {
         match &package.implementation {
             ExternalCheckPackageImplementation::Component(component) => {
                 // Component checks are opaque wasm calls — no per-file granularity.
-                // The host lowers a scope-filtered changeset so the guest never sees
-                // an out-of-scope (excluded, or outside `applies_to`) path and cannot
-                // target it.
-                let filtered = path_scope.filter_changeset(changeset);
-                self.execute_component_check(package, component, &filtered, source_tree, config, config_dir)
+                let scoped = ScopedChangeSet { changeset, path_scope };
+                self.execute_component_check(package, component, scoped, source_tree, config, config_dir)
             }
             ExternalCheckPackageImplementation::Declarative(declarative) => {
                 if package.runtime != EXTERNAL_CHECK_DECLARATIVE_RUNTIME_V1 {
@@ -973,23 +975,58 @@ fn resolve_access_scope(
         return Ok((static_scope, None));
     }
 
-    // Only `declared-files` reaches here. Expose only the changeset files so
-    // the check can read them to discover its required file set (e.g. ThenChange
+    // Only `declared-files` reaches here. Expose the changeset files so the
+    // check can read them to discover its required file set (e.g. ThenChange
     // targets), then use the returned paths to build an ExplicitFiles scope for
     // the real run-check filesystem.
-    let discovery_fs = prepare_check_filesystem(run.changeset, AccessScope::ModifiedOnly, run.source_tree, ceiling)
-        .with_context(|| {
+    //
+    // Base-version reads can invoke VCS subprocesses. Prepare host inputs before
+    // starting the guest deadline, including for declared-files discovery.
+    let config_json =
+        serde_json::to_string(run.config).context("failed to serialize config for declare-required-files")?;
+    let mut wit_changeset = lower_changeset(run.changeset, run.source_tree, descriptor.needs_base_files);
+    let declare = |files: &[PathBuf], wit_changeset: &wit_types::ChangeSet| {
+        declare_required_files(
+            engine,
+            linker,
+            ceiling,
+            run,
+            AccessScope::ExplicitFiles(files.to_vec()),
+            wit_changeset,
+            &config_json,
+            max_memory_bytes,
+            timeout_ticks,
+        )
+    };
+    let explicit_paths = match run.import_scope {
+        Some(scope) => scoped_imports::resolve(scope, run.source_tree, &mut wit_changeset, declare)?,
+        None => declare(&[], &wit_changeset)?.into_iter().map(PathBuf::from).collect(),
+    };
+    Ok((AccessScope::ExplicitFiles(explicit_paths), Some(wit_changeset)))
+}
+
+/// One `declare-required-files` call, in a sandbox holding the changeset files
+/// plus `access_scope`.
+#[allow(clippy::too_many_arguments)]
+fn declare_required_files(
+    engine: &Engine,
+    linker: &Linker<HostState>,
+    ceiling: &HostCeiling,
+    run: &ComponentRun<'_>,
+    access_scope: AccessScope,
+    wit_changeset: &wit_types::ChangeSet,
+    config_json: &str,
+    max_memory_bytes: usize,
+    timeout_ticks: u64,
+) -> Result<Vec<String>> {
+    let discovery_fs =
+        prepare_check_filesystem(run.changeset, access_scope, run.source_tree, ceiling).with_context(|| {
             format!(
                 "failed to build temporary sandbox for declare-required-files in check `{}`",
                 run.package.id
             )
         })?;
 
-    // Base-version reads can invoke VCS subprocesses. Prepare host inputs before
-    // starting the guest deadline, including for declared-files discovery.
-    let config_json =
-        serde_json::to_string(run.config).context("failed to serialize config for declare-required-files")?;
-    let wit_changeset = lower_changeset(run.changeset, run.source_tree, descriptor.needs_base_files);
     let (host_state, temp_sandbox) = HostState::for_check(discovery_fs, max_memory_bytes).with_context(|| {
         format!(
             "failed to configure WASI context for declare-required-files in check `{}`",
@@ -1018,7 +1055,7 @@ fn resolve_access_scope(
     })?;
 
     let declared =
-        wasmtime(bindings.call_declare_required_files(&mut store, run.check_name, &wit_changeset, &config_json))
+        wasmtime(bindings.call_declare_required_files(&mut store, run.check_name, wit_changeset, config_json))
             .map_err(|err| {
                 if is_interrupt_error(&err) {
                     anyhow::anyhow!(
@@ -1041,8 +1078,7 @@ fn resolve_access_scope(
     drop(store);
     remove_sandbox(temp_sandbox, &run.package.id);
 
-    let explicit_paths: Vec<PathBuf> = declared.into_iter().map(PathBuf::from).collect();
-    Ok((AccessScope::ExplicitFiles(explicit_paths), Some(wit_changeset)))
+    Ok(declared)
 }
 
 fn list_check_descriptor(
@@ -1080,6 +1116,12 @@ fn compile_component(engine: &Engine, package_id: &str, component_bytes: &[u8]) 
         .with_context(|| format!("failed to compile component for `{package_id}`"))
 }
 
+/// A run's changeset together with the scope that limits what a component sees.
+struct ScopedChangeSet<'a> {
+    changeset: &'a ChangeSet,
+    path_scope: &'a PathScope,
+}
+
 /// Instantiate a component from raw bytes and execute the named check via the
 /// `list-checks` / `run-check` WIT interface.
 struct ComponentRun<'a> {
@@ -1092,6 +1134,9 @@ struct ComponentRun<'a> {
     config: &'a toml::Value,
     /// Repo-root-relative directory of the CHECKS file that configures this check.
     config_dir: &'a Path,
+    /// Set for checks whose declared files are confined to their configured
+    /// scope and supplied with base content; see [`scoped_imports`].
+    import_scope: Option<&'a PathScope>,
 }
 
 fn run_component_check(engine: &Engine, root: &Path, run: ComponentRun) -> Result<CheckResult> {
@@ -1130,6 +1175,7 @@ fn run_component_check(engine: &Engine, root: &Path, run: ComponentRun) -> Resul
         source_tree,
         config,
         config_dir,
+        import_scope: _,
     } = run;
 
     let fs_kind = match &access_scope {
