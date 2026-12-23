@@ -223,3 +223,69 @@ fn authenticated_snapshot_rejects_forged_bytes_mode_links_deletions_and_omission
         );
     }
 }
+
+fn moved_workspace(root: &Path, copy: bool) -> (PathBuf, RequestIdentity, AssembledOverlay) {
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    jj(&workspace, &["git", "init"]);
+    let bytes = b"moved contents\n".to_vec();
+    std::fs::write(workspace.join("old.txt"), &bytes).unwrap();
+    jj(&workspace, &["commit", "-m", "Base source"]);
+    let base = String::from_utf8(jj(&workspace, &["log", "-r", "@-", "--no-graph", "-T", "commit_id"])).unwrap();
+    if copy {
+        std::fs::copy(workspace.join("old.txt"), workspace.join("new.txt")).unwrap();
+    } else {
+        std::fs::rename(workspace.join("old.txt"), workspace.join("new.txt")).unwrap();
+    }
+    let file = SourceEntry {
+        path: "new.txt".into(),
+        change: Some(Change::File(RegularFile {
+            size: bytes.len() as u64,
+            sha256: capture_protocol::sha256_hex(&bytes),
+            executable: false,
+        })),
+    };
+    let entries = if copy {
+        vec![file]
+    } else {
+        vec![
+            file,
+            SourceEntry {
+                path: "old.txt".into(),
+                change: Some(Change::Deleted(true)),
+            },
+        ]
+    };
+    let base = PinnedSource {
+        repository: "spinyfin/mono".into(),
+        commit_sha: base,
+        ..Default::default()
+    };
+    let digest = content_digest(&base, &entries);
+    let mut identity = identity(&workspace);
+    identity.commit_sha = base.commit_sha.clone();
+    identity.source = boss_protocol::CaptureSourceKind::Workspace;
+    identity.tree_digest = Some(digest.clone());
+    (
+        workspace,
+        identity,
+        AssembledOverlay {
+            manifest: SourceManifest {
+                base: Some(base),
+                entries,
+                content_digest: digest,
+            },
+            bytes,
+        },
+    )
+}
+
+#[test]
+fn renamed_and_copied_workspace_entries_are_verified_as_delete_add() {
+    for copy in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (workspace, identity, overlay) = moved_workspace(root.path(), copy);
+        let frozen = build_upload(&identity, overlay).unwrap();
+        verify_workspace(&workspace, &frozen.upload).unwrap();
+    }
+}

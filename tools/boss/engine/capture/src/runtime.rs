@@ -11,11 +11,18 @@ use tokio::time::{Duration, Instant};
 pub enum CaptureTransportError {
     Busy,
     Disabled,
+    Incompatible,
     Invalid(String),
     NotConfigured,
-    OutcomeUnknown { request_id: String },
+    NotSubmitted,
+    OutcomeUnknown {
+        request_id: String,
+    },
     RemoteUnavailable,
     Unauthorized,
+    /// Pre-acceptance failure where the fleet may still be reachable; unlike
+    /// `RemoteUnavailable`, this never authorizes local fallback.
+    Unavailable,
 }
 
 #[derive(bon::Builder)]
@@ -29,6 +36,9 @@ pub struct CaptureSubmitSpec {
 pub trait CaptureRuntime: Send + Sync {
     fn configured(&self) -> bool;
     fn set_admissions_enabled(&self, enabled: bool);
+    fn request_journaled(&self, _request_id: &str) -> bool {
+        false
+    }
     async fn submit(&self, spec: CaptureSubmitSpec) -> Result<CaptureJobView, CaptureTransportError>;
     async fn status(&self, request_id: &str) -> Result<CaptureJobView, CaptureTransportError>;
     async fn cancel(&self, request_id: &str) -> Result<CaptureJobView, CaptureTransportError>;
@@ -119,10 +129,12 @@ pub(crate) fn map_router_error(err: anyhow::Error) -> CaptureTransportError {
             capture_client::AdmissionFailure::Busy => CaptureTransportError::Busy,
             capture_client::AdmissionFailure::Unauthorized => CaptureTransportError::Unauthorized,
             capture_client::AdmissionFailure::Unreachable => CaptureTransportError::RemoteUnavailable,
-            capture_client::AdmissionFailure::Incompatible | capture_client::AdmissionFailure::Ambiguous => {
-                CaptureTransportError::Invalid("capture fleet could not admit the request".into())
-            }
+            capture_client::AdmissionFailure::Incompatible => CaptureTransportError::Incompatible,
+            capture_client::AdmissionFailure::Ambiguous => CaptureTransportError::Unavailable,
         };
+    }
+    if err.downcast_ref::<capture_client::NotSubmitted>().is_some() {
+        return CaptureTransportError::NotSubmitted;
     }
     if let Some(status) = err.downcast_ref::<tonic::Status>() {
         return match status.code() {
@@ -205,6 +217,9 @@ impl CaptureRuntime for RouterRuntime {
     }
     fn set_admissions_enabled(&self, enabled: bool) {
         self.router.admission_switch().store(enabled, Ordering::Release);
+    }
+    fn request_journaled(&self, request_id: &str) -> bool {
+        self.router.request_journaled(request_id).unwrap_or(true)
     }
     async fn submit(&self, spec: CaptureSubmitSpec) -> Result<CaptureJobView, CaptureTransportError> {
         let deadline = Instant::now() + spec.wait_timeout;

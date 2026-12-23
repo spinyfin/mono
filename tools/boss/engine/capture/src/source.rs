@@ -156,6 +156,7 @@ impl Uploads {
             .build())
     }
 
+    #[cfg(test)]
     pub fn take(
         &mut self,
         execution: &str,
@@ -163,6 +164,32 @@ impl Uploads {
         upload_id: &str,
     ) -> Result<AssembledOverlay, CaptureRefusal> {
         self.evict();
+        let assembled = self.assemble(execution, request_id, upload_id)?;
+        self.0.remove(&(execution.to_owned(), upload_id.to_owned()));
+        Ok(assembled)
+    }
+
+    /// Assemble the pending overlay without consuming it. Submission removes
+    /// the upload only after the router has accepted the request, so a retry
+    /// after a pre-acceptance failure can still use the same upload.
+    pub fn peek(
+        &mut self,
+        execution: &str,
+        request_id: &str,
+        upload_id: &str,
+    ) -> Result<AssembledOverlay, CaptureRefusal> {
+        self.evict();
+        self.assemble(execution, request_id, upload_id)
+    }
+
+    pub fn consume(&mut self, execution: &str, request_id: &str, upload_id: &str) {
+        let key = (execution.to_owned(), upload_id.to_owned());
+        if self.0.get(&key).is_some_and(|pending| pending.request_id == request_id) {
+            self.0.remove(&key);
+        }
+    }
+
+    fn assemble(&self, execution: &str, request_id: &str, upload_id: &str) -> Result<AssembledOverlay, CaptureRefusal> {
         let key = (execution.to_owned(), upload_id.to_owned());
         let pending = self
             .0
@@ -194,7 +221,6 @@ impl Uploads {
             tracing::debug!(error = %e, "invalid capture overlay");
             invalid("invalid workspace overlay manifest")
         })?;
-        self.0.remove(&key);
         Ok(AssembledOverlay { manifest, bytes })
     }
 }
@@ -269,6 +295,16 @@ pub(crate) fn build_upload(
     })
 }
 
+fn git_tree_type(mode: &str) -> u8 {
+    match mode {
+        "000000" => b'-',
+        "100644" | "100755" => b'F',
+        "120000" => b'L',
+        "160000" => b'G',
+        _ => b'?',
+    }
+}
+
 /// Freeze once, compare the complete changed-path set and read bytes/modes from
 /// that immutable revision rather than racing the working directory.
 pub(crate) fn verify_workspace(workspace: &Path, upload: &capture_client::Upload) -> anyhow::Result<()> {
@@ -303,22 +339,42 @@ pub(crate) fn verify_workspace(workspace: &Path, upload: &capture_client::Upload
         "workspace snapshot must name one commit"
     );
     let base = upload.manifest.base.as_ref().expect("validated base");
-    let diff = String::from_utf8(run(&[
-        "--ignore-working-copy",
-        "diff",
-        "--from",
-        &base.commit_sha,
-        "--to",
-        &frozen,
-        "--types",
-    ])?)?;
-    let changed: BTreeMap<_, _> = diff
-        .lines()
-        .map(|line| {
-            ensure!(line.len() > 3 && line.as_bytes()[2] == b' ', "unsupported source path");
-            Ok((line[3..].to_owned(), line[..2].to_owned()))
-        })
-        .collect::<anyhow::Result<_>>()?;
+    let git_dir = boss_conflict_diagnosis::resolve_git_dir(workspace)?;
+    let mut command = std::process::Command::new("git");
+    command
+        .arg("--git-dir")
+        .arg(&git_dir)
+        .args(["diff-tree", "-r", "-z", "--no-renames", &base.commit_sha, &frozen]);
+    let diff = boss_command_runner::output_blocking_timeout(&mut command, Duration::from_secs(60))?;
+    ensure!(
+        diff.status.success(),
+        "workspace snapshot diff failed: {}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let diff = String::from_utf8(diff.stdout)?;
+    let mut fields = diff.split('\0');
+    let mut changed: BTreeMap<String, [u8; 2]> = BTreeMap::new();
+    while let Some(header) = fields.next() {
+        if header.is_empty() {
+            continue;
+        }
+        let path = fields
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("malformed workspace diff"))?;
+        let mut columns = header.split(' ');
+        let old_mode = columns
+            .next()
+            .and_then(|mode| mode.strip_prefix(':'))
+            .ok_or_else(|| anyhow::anyhow!("malformed workspace diff header"))?;
+        let new_mode = columns
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("malformed workspace diff header"))?;
+        ensure!(
+            columns.next().is_some() && columns.next().is_some() && columns.next().is_some(),
+            "malformed workspace diff header"
+        );
+        changed.insert(path.to_owned(), [git_tree_type(old_mode), git_tree_type(new_mode)]);
+    }
     ensure!(
         changed.len() == upload.manifest.entries.len(),
         "manifest does not include every workspace change"
@@ -346,12 +402,12 @@ pub(crate) fn verify_workspace(workspace: &Path, upload: &capture_client::Upload
             .get(&entry.path)
             .ok_or_else(|| anyhow::anyhow!("manifest path is not a workspace change"))?;
         ensure!(
-            !types.contains(['C', 'G']),
+            !types.contains(&b'C') && !types.contains(&b'G'),
             "conflicts and submodules cannot be captured"
         );
         match entry.change.as_ref().expect("validated entry") {
             Change::Deleted(true) => ensure!(
-                types.ends_with('-') && !metadata.contains_key(entry.path.as_str()),
+                types[1] == b'-' && !metadata.contains_key(entry.path.as_str()),
                 "deletion differs from workspace"
             ),
             Change::File(expected) => {

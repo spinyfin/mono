@@ -92,6 +92,7 @@ pub enum CaptureRefusalCode {
     Busy,
     Confinement,
     Disabled,
+    Incompatible,
     Invalid,
     NotConfigured,
     NotEligible,

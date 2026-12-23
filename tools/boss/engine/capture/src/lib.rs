@@ -21,6 +21,14 @@ pub use validation::canonical_slug;
 use boss_protocol::{CaptureJobState, CaptureJobView, CaptureRefusal, CaptureRefusalCode, FrontendEvent};
 use std::path::PathBuf;
 
+/// A worker-facing capture reply plus whether a submit replayed an existing
+/// request id. Replay accounting must not depend on parsing the event.
+#[derive(Debug)]
+pub struct CaptureReply {
+    pub event: FrontendEvent,
+    pub replayed: bool,
+}
+
 /// Derived by the engine from the authenticated connection, never worker input.
 #[derive(Clone, Debug)]
 pub struct CaptureCaller {
@@ -62,7 +70,17 @@ fn transport_refusal(error: CaptureTransportError, request_id: &str) -> CaptureR
     let (code, eligible, message) = match error {
         E::Busy => (CaptureRefusalCode::Busy, false, "no capture host is free"),
         E::Disabled => (CaptureRefusalCode::Disabled, false, "remote capture is disabled"),
+        E::Incompatible => (
+            CaptureRefusalCode::Incompatible,
+            false,
+            "capture fleet is incompatible with this request",
+        ),
         E::Invalid(_) => (
+            CaptureRefusalCode::Invalid,
+            false,
+            "capture request could not be completed",
+        ),
+        E::NotSubmitted => (
             CaptureRefusalCode::Invalid,
             false,
             "capture request could not be completed",
@@ -86,6 +104,11 @@ fn transport_refusal(error: CaptureTransportError, request_id: &str) -> CaptureR
             CaptureRefusalCode::Unauthorized,
             false,
             "capture request is not authorized",
+        ),
+        E::Unavailable => (
+            CaptureRefusalCode::RemoteUnavailable,
+            false,
+            "capture hosts are unavailable",
         ),
     };
     CaptureRefusal::builder()

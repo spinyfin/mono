@@ -1166,6 +1166,7 @@ dependencies = [
  "base64 0.22.1",
  "bon",
  "boss-command-runner",
+ "boss-conflict-diagnosis",
  "boss-github",
  "boss-protocol",
  "capture-client",

@@ -199,6 +199,18 @@ fn tonic_codes_and_ambiguous_deadlines_fail_closed() {
         crate::runtime::map_router_error(anyhow::anyhow!("no eligible capture host before queue deadline")),
         CaptureTransportError::Invalid(_)
     ));
+    assert!(matches!(
+        crate::runtime::map_router_error(capture_client::NotSubmitted.into()),
+        CaptureTransportError::NotSubmitted
+    ));
+    assert!(matches!(
+        crate::runtime::map_router_error(capture_client::AdmissionFailure::Ambiguous.into()),
+        CaptureTransportError::Unavailable
+    ));
+    assert!(matches!(
+        crate::runtime::map_router_error(capture_client::AdmissionFailure::Incompatible.into()),
+        CaptureTransportError::Incompatible
+    ));
 }
 
 #[test]

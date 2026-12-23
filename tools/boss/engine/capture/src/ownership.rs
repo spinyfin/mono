@@ -25,32 +25,16 @@ pub(crate) struct OwnershipStore(Mutex<Connection>);
 impl OwnershipStore {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let conn = Connection::open(path)?;
-        // Keep the original ownership columns so an engine upgrade retains
-        // status/cancel access to requests created by the earlier adapter.
         conn.execute_batch(
             "PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS capture_jobs (
                 request_id TEXT PRIMARY KEY, execution_id TEXT NOT NULL, work_item_id TEXT NOT NULL,
-                workspace TEXT NOT NULL, repository TEXT NOT NULL, commit_sha TEXT NOT NULL,
-                source_kind TEXT NOT NULL, tree_digest TEXT, plan_sha256 TEXT NOT NULL,
-                output_dir TEXT NOT NULL, outcome TEXT NOT NULL, fallback_eligible INTEGER NOT NULL DEFAULT 0,
-                content_hash TEXT NOT NULL
+                workspace TEXT NOT NULL, identity_json TEXT NOT NULL DEFAULT '',
+                absolute_unix_ms INTEGER NOT NULL DEFAULT 0, outcome TEXT NOT NULL,
+                fallback_eligible INTEGER NOT NULL DEFAULT 0,
+                recorded_at_ms INTEGER NOT NULL DEFAULT 0
             );",
         )?;
-        for (name, definition) in [
-            ("identity_json", "TEXT NOT NULL DEFAULT ''"),
-            ("absolute_unix_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("recorded_at_ms", "INTEGER NOT NULL DEFAULT 0"),
-        ] {
-            let exists: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('capture_jobs') WHERE name = ?1)",
-                [name],
-                |r| r.get(0),
-            )?;
-            if !exists {
-                conn.execute_batch(&format!("ALTER TABLE capture_jobs ADD COLUMN {name} {definition}"))?;
-            }
-        }
         Ok(Self(Mutex::new(conn)))
     }
 
@@ -103,11 +87,9 @@ impl OwnershipStore {
     ) -> anyhow::Result<bool> {
         let conn = self.0.lock().expect("capture ownership lock");
         let json = serde_json::to_string(identity)?;
-        Ok(conn.execute("INSERT OR IGNORE INTO capture_jobs (request_id, execution_id, work_item_id, workspace, repository, commit_sha, source_kind, tree_digest, plan_sha256, output_dir, outcome, fallback_eligible, content_hash, identity_json, absolute_unix_ms, recorded_at_ms)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'outcome_unknown',0,?11,?12,?13,?14)",
-            params![id, caller.execution_id, caller.work_item_id, caller.workspace.to_string_lossy(), identity.repository, identity.commit_sha,
-                if identity.source == boss_protocol::CaptureSourceKind::Workspace { "workspace" } else { "remote" }, identity.tree_digest,
-                capture_protocol::sha256_hex(&identity.plan_json), identity.output_dir.to_string_lossy(), capture_protocol::sha256_hex(json.as_bytes()), json, absolute, unix_ms()])? == 1)
+        Ok(conn.execute("INSERT OR IGNORE INTO capture_jobs (request_id, execution_id, work_item_id, workspace, identity_json, absolute_unix_ms, outcome, fallback_eligible, recorded_at_ms)
+            VALUES (?1,?2,?3,?4,?5,?6,'outcome_unknown',0,?7)",
+            params![id, caller.execution_id, caller.work_item_id, caller.workspace.to_string_lossy(), json, absolute, unix_ms()])? == 1)
     }
 
     pub fn update(&self, id: &str, state: CaptureJobState, eligible: bool) -> anyhow::Result<()> {

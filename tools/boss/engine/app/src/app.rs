@@ -2143,11 +2143,15 @@ impl ServerState {
             spoke_installation::prepare(work_db.as_ref().clone(), &cfg.work.hub)?
         };
         let hub_stream = spoke_installation.as_ref().map(|prepared| prepared.stream());
-        let capture_for_state = capture::CaptureService::open(
-            &state_root,
-            capture_runtime_override,
-            feature_flags.is_enabled(boss_feature_flags::REMOTE_SCREENSHOT_CAPTURE_FLAG),
-        )?;
+        let capture_enabled = feature_flags.is_enabled(boss_feature_flags::REMOTE_SCREENSHOT_CAPTURE_FLAG);
+        let capture_for_state = capture::CaptureService::open(&state_root, capture_runtime_override, capture_enabled)
+            .unwrap_or_else(|error| {
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    "capture service initialization failed; engine will start with capture unavailable"
+                );
+                capture::CaptureService::unavailable(capture_enabled)
+            });
         let server_state = Arc::new_cyclic(move |weak_self: &Weak<ServerState>| {
             let mut execution_coordinator_inner = ExecutionCoordinator::with_host_adapter_and_publisher(
                 work_db.clone(),

@@ -9,6 +9,7 @@ async-trait.workspace = true
 base64.workspace = true
 bon.workspace = true
 boss-command-runner = { path = "../../command-runner" }
+boss-conflict-diagnosis = { path = "../conflict-diagnosis" }
 boss-github = { path = "../../github" }
 boss-protocol = { path = "../../protocol" }
 capture-client = { path = "../../capture-client" }

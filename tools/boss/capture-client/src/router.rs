@@ -21,6 +21,19 @@ use crate::{
     request_uuid,
 };
 
+/// Marks a failure that happened before the router journaled the request, so
+/// no host can have accepted it. Callers may safely clear local reservations.
+#[derive(Debug, thiserror::Error)]
+#[error("capture request was not submitted")]
+pub struct NotSubmitted;
+
+fn not_submitted(error: anyhow::Error) -> anyhow::Error {
+    // Preserve the original diagnostic as the outer context while keeping a
+    // typed marker in the chain for the engine's admission classifier.
+    let message = format!("{error:#}");
+    error.context(NotSubmitted).context(message)
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error(
     "OUTCOME_UNKNOWN: request {request_id} remains pinned to {host}; query that request before starting another attempt"
@@ -133,6 +146,12 @@ impl Router {
         Ok(Self::with_journal(config, Journal::open(journal_directory)?))
     }
 
+    /// Whether this router has journaled a request id. Used to decide if a
+    /// cancelled submission may release its local ownership reservation.
+    pub fn request_journaled(&self, request_id: &str) -> Result<bool> {
+        Ok(self.journal.get(request_id)?.is_some())
+    }
+
     /// Record standalone completions, or inspect read-only when a live consumer
     /// already owns the journal. Only lock contention permits the fallback.
     pub fn open_diagnostic(config: ConfigFiles, journal_directory: &Path) -> Result<Self> {
@@ -234,6 +253,29 @@ impl Router {
     /// disappeared from inventory. A missing response is not proof of rejection:
     /// the server can still be committing after the transport was cancelled.
     pub async fn submit(
+        &self,
+        mut request: SubmitJobRequest,
+        upload: Option<&Upload>,
+        deadline: Instant,
+    ) -> Result<Job> {
+        if let Err(error) = self.journal.writable() {
+            return Err(not_submitted(error));
+        }
+        let request_id = match request_uuid(&request.request_uuid) {
+            Ok(id) => id,
+            Err(error) => return Err(not_submitted(error)),
+        };
+        request.request_uuid = request_id.clone();
+        let result = self.submit_inner(request, upload, deadline).await;
+        if result.as_ref().err().is_some_and(|error| {
+            error.downcast_ref::<AdmissionFailure>().is_none() && matches!(self.journal.get(&request_id), Ok(None))
+        }) {
+            return result.map_err(not_submitted);
+        }
+        result
+    }
+
+    async fn submit_inner(
         &self,
         mut request: SubmitJobRequest,
         upload: Option<&Upload>,
@@ -748,5 +790,12 @@ mod tests {
         assert_eq!(try_another_host(&busy), Some(std::time::Duration::from_millis(15_000)));
         let busy_without_header = status_error(Code::ResourceExhausted, "one job holds the host slot", None, None);
         assert_eq!(try_another_host(&busy_without_header), Some(DEFAULT_BUSY_PUSHBACK));
+    }
+
+    #[test]
+    fn pre_acceptance_marker_keeps_the_original_diagnostic() {
+        let error = not_submitted(anyhow::anyhow!("capture journal is read-only"));
+        assert!(error.downcast_ref::<NotSubmitted>().is_some());
+        assert_eq!(error.to_string(), "capture journal is read-only");
     }
 }
