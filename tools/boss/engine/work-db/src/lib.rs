@@ -818,6 +818,7 @@ pub mod candidate_tasks;
 mod chain_helpers;
 mod churn_split_exemption;
 mod ci;
+mod ci_rerun_binding;
 mod comment_thread_entries;
 mod comments;
 mod conflict;

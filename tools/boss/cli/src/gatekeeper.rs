@@ -304,7 +304,8 @@ pub(crate) struct ResolveArgs {
     /// Owner Yes completes a PR-less chore with no unfinished executions, without starting a worker.
     #[arg(long)]
     complete_on_yes: bool,
-    /// Owner Yes re-runs this specific failed CI check directly in the engine (requires `--retry-ci-head`).
+    /// Owner Yes (or, with `--outcome forward`, a multiple-choice card's only `retry_ci` option)
+    /// re-runs this specific failed CI check directly in the engine (requires `--retry-ci-head`).
     #[arg(long)]
     retry_ci_job: Option<String>,
     /// Exact PR head commit SHA bounding `--retry-ci-job` (requires `--retry-ci-job`).

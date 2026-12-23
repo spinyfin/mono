@@ -1681,14 +1681,16 @@ impl WorkDb {
                     let rewrites_enabled = crate::forwarded_question::rewrites_enabled(tx)?;
                     let mut answer_type = record.question.answer_type.clone();
                     let validated_ci_rerun = if let Some(spec) = retry_ci_on_yes {
-                        if answer_type != OperatorAnswerType::YesNo
-                            || record.complete_item_on_yes
+                        let bound = bound_proposal_answer_actions(tx, event)?;
+                        if record.complete_item_on_yes
                             || answer_type.file_count_bypass().is_some()
-                            || has_bound_proposal_answer_actions(tx, event)?
+                            || !crate::ci_rerun_binding::can_bind_on_forward(tx, &answer_type, &bound)?
                         {
                             return Err(refuse(
                                 Refusal::InvalidResolution,
-                                "Retry-CI-on-yes can only be bound to an unbound yes/no decision card.",
+                                "Retry-CI-on-yes can only be bound to an unbound yes/no decision card, or to a \
+                                 multiple-choice card with exactly one `retry_ci` option that has no bound action \
+                                 (`multiple_choice_ci_rerun` must be on).",
                             ));
                         }
                         Some(validate_ci_rerun_on_yes_in_tx(tx, event, &event.work_item_id, spec)?)

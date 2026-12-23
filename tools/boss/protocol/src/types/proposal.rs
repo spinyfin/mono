@@ -2319,6 +2319,32 @@ impl OperatorAnswerType {
         self.choice_option(choice).map(|option| option.disposition)
     }
 
+    /// The multiple-choice option that a bound [`CiRerunOnYes`] runs on: the
+    /// card's only `retry_ci` choice. `None` for other card types, and when
+    /// none or several options are `retry_ci`.
+    pub fn ci_rerun_choice(&self) -> Option<&str> {
+        let Self::MultipleChoice { options, .. } = self else {
+            return None;
+        };
+        let mut retries = options
+            .iter()
+            .filter(|option| option.disposition == ChoiceDisposition::RetryCi);
+        let first = retries.next()?;
+        retries.next().is_none().then_some(first.label.as_str())
+    }
+
+    /// Whether `answer` approves a bound [`CiRerunOnYes`]: Yes on a Yes/No
+    /// card, or [`Self::ci_rerun_choice`] on a multiple-choice one.
+    pub fn answer_approves_ci_rerun(&self, answer: &OperatorAnswer) -> bool {
+        match (self, answer) {
+            (Self::YesNo | Self::YesNoWait { .. }, OperatorAnswer::YesNo { value }) => *value,
+            (Self::MultipleChoice { .. }, OperatorAnswer::MultipleChoice { value }) => {
+                self.ci_rerun_choice() == Some(value.as_str())
+            }
+            _ => false,
+        }
+    }
+
     /// Validate structured multiple-choice options: count, labels, and that
     /// every option's disposition + addendum combination is executable.
     pub fn validate_options(options: &[OperatorChoiceOption]) -> Result<(), String> {
@@ -2810,13 +2836,14 @@ pub struct SupersedeCloseAuthorization {
     pub superseding_pr: String,
 }
 
-/// Structured CI check re-run action bound to a Yes/No owner card.
+/// Structured CI check re-run action bound to an owner card.
 ///
 /// Bounded to one specific failed check (`job`) on one specific PR (`pr_url`)
-/// and head commit (`head_sha`). When the repo owner answers Yes, the engine
-/// executes the re-run itself through its CI retry path, records it on the
-/// card and in the gatekeeper audit timeline, and returns the PR to review
-/// without dispatching a worker.
+/// and head commit (`head_sha`). When the repo owner answers Yes (or picks the
+/// `retry_ci` option of a multiple-choice card), the engine executes the re-run
+/// itself through its CI retry path, records it on the card and in the
+/// gatekeeper audit timeline, and returns the PR to review without dispatching
+/// a worker. See [`OperatorAnswerType::answer_approves_ci_rerun`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CiRerunOnYes {

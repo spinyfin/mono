@@ -975,7 +975,7 @@ fn find_unused_owner_ci_rerun_approval_in_tx(
 ) -> Result<Option<OwnerCiRerunApproval>> {
     let root_id = crate::chain_helpers::chain_root(conn, work_item_id)?;
     let mut stmt = conn.prepare(
-        "SELECT oq.id, oq.answer_json, oq.ci_rerun_json
+        "SELECT oq.id, oq.answer_json, oq.ci_rerun_json, oq.question_json
            FROM operator_questions oq
            JOIN tasks t ON t.id = oq.work_item_id
           WHERE oq.status = 'answered'
@@ -985,16 +985,21 @@ fn find_unused_owner_ci_rerun_approval_in_tx(
             AND (t.id = ?2 OR t.id = ?3 OR t.parent_task_id = ?3)
           ORDER BY CAST(COALESCE(oq.answered_at, '0') AS INTEGER) DESC, oq.id DESC",
     )?;
-    let rows: Vec<(String, Option<String>, String)> = collect_rows(stmt.query_map(
+    let rows: Vec<(String, Option<String>, String, String)> = collect_rows(stmt.query_map(
         params![boss_protocol::LAST_STATUS_ACTOR_HUMAN, work_item_id, root_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?)?;
-    for (question_id, answer_json, ci_rerun_json) in rows {
-        let approved = answer_json
+    for (question_id, answer_json, ci_rerun_json, question_json) in rows {
+        let Some(answer) = answer_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<boss_protocol::OperatorAnswer>(raw).ok())
-            == Some(boss_protocol::OperatorAnswer::YesNo { value: true });
-        if !approved {
+        else {
+            continue;
+        };
+        let Ok(question) = serde_json::from_str::<boss_protocol::OperatorQuestion>(&question_json) else {
+            continue;
+        };
+        if !crate::ci_rerun_binding::answer_approves(conn, &question.answer_type, &answer)? {
             continue;
         }
         let Ok(spec) = serde_json::from_str::<boss_protocol::CiRerunOnYes>(&ci_rerun_json) else {

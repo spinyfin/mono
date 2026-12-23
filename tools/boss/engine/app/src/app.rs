@@ -1820,6 +1820,9 @@ impl ServerState {
         )?;
         work_db
             .set_owner_approved_ci_rerun(feature_flags.is_enabled(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG))?;
+        work_db.set_multiple_choice_ci_rerun(
+            feature_flags.is_enabled(boss_feature_flags::MULTIPLE_CHOICE_CI_RERUN_FLAG),
+        )?;
         work_db.set_gatekeeper_over_limit_split_guard(
             feature_flags.is_enabled(boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG),
         )?;

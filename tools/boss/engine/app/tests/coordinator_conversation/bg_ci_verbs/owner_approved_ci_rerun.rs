@@ -912,3 +912,230 @@ async fn owner_approved_ci_rerun_satisfies_already_running_check_and_ignores_inf
     assert_eq!(fx_in_flight.retry_calls.load(Ordering::SeqCst), 1);
     assert_eq!(*fx_in_flight.retried_job_ids.lock().unwrap(), vec!["job-mac-flake"]);
 }
+
+const RETRY_OPTION: &str = "Retry the macOS check now";
+const UNDEPEND_OPTION: &str = "Remove the backwards dependency on the investigation chore";
+const PARK_OPTION: &str = "Park this change for now";
+
+fn worker_choice_answer_type() -> boss_protocol::OperatorAnswerType {
+    serde_json::from_value(json!({
+        "kind": "multiple_choice",
+        "choices": [UNDEPEND_OPTION, RETRY_OPTION, PARK_OPTION],
+        "options": [
+            {"label": UNDEPEND_OPTION, "disposition": "resume"},
+            {"label": RETRY_OPTION, "disposition": "retry_ci"},
+            {"label": PARK_OPTION, "disposition": "park"}
+        ]
+    }))
+    .unwrap()
+}
+
+fn worker_choice_question() -> boss_protocol::OperatorQuestion {
+    boss_protocol::OperatorQuestion {
+        text: "How should the failed macOS check on pull request 42 be handled?".into(),
+        explanation: format!(
+            "Context:\nThe macOS check failed and the item still lists a backwards dependency.\n\
+             {UNDEPEND_OPTION}:\nWork starts again without that dependency.\n\
+             {RETRY_OPTION}:\nOnly the failed macOS check runs again.\n\
+             {PARK_OPTION}:\nNothing runs until the change is resumed.\n\
+             Recommendation:\nI recommend retrying because the failure looks unrelated."
+        ),
+        answer_type: worker_choice_answer_type(),
+    }
+}
+
+/// Seed a worker's multiple-choice card awaiting the gatekeeper, with an
+/// `undepend` action bound to `bound_option`.
+fn seed_pending_worker_choice_card(fx: &BgCiFixture, bound_option: &str) {
+    set_probe_head_sha(fx, OWNER_CI_HEAD_SHA);
+    let conn = fx.state.work_db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1 AND status = 'ready'",
+        [&fx.item.id],
+    )
+    .unwrap();
+    let execution_id: String = conn
+        .query_row(
+            "SELECT execution_id FROM gatekeeper_events WHERE id = 'gk_ci'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let payload = json!({
+        "answer_actions": [{
+            "answer": bound_option,
+            "action": {"kind": "undepend", "dependent": fx.item.id, "prerequisite": fx.item.parent_task_id}
+        }]
+    });
+    conn.execute(
+        "INSERT INTO worker_proposals (id, execution_id, work_item_id, kind, payload_json, idempotency_key, created_at)
+         VALUES ('prop_choice', ?1, ?2, 'done', ?3, 'choice', strftime('%s', 'now'))",
+        params![execution_id, fx.item.id, payload.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status,
+         created_at, gatekeeper_event_id, complete_item_on_yes)
+         VALUES ('oq_choice', ?1, ?2, 'prop_choice', ?3, 'pending_gatekeeper', strftime('%s', 'now'), 'gk_ci', 0)",
+        params![
+            fx.item.id,
+            execution_id,
+            serde_json::to_string(&worker_choice_question()).unwrap()
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE gatekeeper_events SET trigger_kind = 'operator_question', proposal_id = 'prop_choice', \
+         operator_question_id = 'oq_choice' WHERE id = 'gk_ci'",
+        [],
+    )
+    .unwrap();
+}
+
+async fn forward_with_ci_rerun(fx: &BgCiFixture) -> Value {
+    let question = worker_choice_question();
+    fx.send(json!({
+        "type": "resolve_gatekeeper_event",
+        "event_id": "gk_ci",
+        "outcome": placeholder_outcome("Forward the worker card with the re-run bound"),
+        "resolution": {
+            "outcome": "forward",
+            "text": question.text,
+            "explanation": question.explanation,
+            "retry_ci_on_yes": {
+                "pr_url": "mono#42",
+                "head_sha": OWNER_CI_HEAD_SHA,
+                "job": "buildkite/mono/mac-app-build"
+            }
+        }
+    }))
+    .await
+}
+
+async fn choose(fx: &BgCiFixture, option: &str) -> Value {
+    fx.state.set_bg_coordinator_pid(None);
+    fx.send(json!({
+        "type": "answer_operator_question",
+        "id": "oq_choice",
+        "answer": {"kind": "multiple_choice", "value": option}
+    }))
+    .await
+}
+
+fn mac_flake_fixture() -> BgCiFixture {
+    BgCiFixture::new(
+        DETERMINISTIC_TEST_LOG,
+        vec![bk_failure("buildkite/mono/mac-app-build", "job-mac-flake")],
+        vec![bk_job("job-mac-flake", "mac-app-build", "empiricist", 1)],
+    )
+}
+
+#[tokio::test]
+async fn forwarded_multiple_choice_card_binds_ci_rerun_to_its_retry_option_and_the_engine_executes_it() {
+    let fx = mac_flake_fixture();
+    seed_pending_worker_choice_card(&fx, UNDEPEND_OPTION);
+
+    let forwarded = forward_with_ci_rerun(&fx).await;
+    assert_eq!(forwarded["type"], "gatekeeper_event", "{forwarded}");
+    let card = fx.state.work_db.list_operator_questions(&fx.item.id).unwrap().remove(0);
+    assert_eq!(card.status, boss_protocol::OperatorQuestionStatus::Open);
+    assert_eq!(
+        card.ci_rerun_on_yes.as_ref().map(|spec| spec.head_sha.as_str()),
+        Some(OWNER_CI_HEAD_SHA)
+    );
+
+    let executions_before = fx.state.work_db.list_executions(Some(&fx.item.id)).unwrap().len();
+    let answered = choose(&fx, RETRY_OPTION).await;
+    assert_eq!(answered["type"], "work_item_updated", "{answered}");
+
+    assert_eq!(*fx.retried_job_ids.lock().unwrap(), vec!["job-mac-flake"]);
+    assert_eq!(
+        fx.state.work_db.list_executions(Some(&fx.item.id)).unwrap().len(),
+        executions_before,
+        "an engine-executed re-run must not dispatch a worker"
+    );
+    let boss_protocol::WorkItem::Task(item) = fx.state.work_db.get_work_item(&fx.item.id).unwrap() else {
+        panic!("expected task/revision");
+    };
+    assert_eq!(item.status, boss_protocol::TaskStatus::InReview);
+    assert_eq!(item.blocked_reason, None);
+    assert!(item.description.contains(RETRY_OPTION), "{}", item.description);
+}
+
+#[tokio::test]
+async fn multiple_choice_ci_rerun_is_refused_when_the_retry_option_has_its_own_action_or_the_flag_is_off() {
+    let bound_retry = mac_flake_fixture();
+    seed_pending_worker_choice_card(&bound_retry, RETRY_OPTION);
+    let refused = forward_with_ci_rerun(&bound_retry).await;
+    assert_eq!(refused["type"], "gatekeeper_rejected", "{refused}");
+    assert_eq!(refused["reason"], "invalid_resolution", "{refused}");
+
+    let off = mac_flake_fixture();
+    seed_pending_worker_choice_card(&off, UNDEPEND_OPTION);
+    off.state
+        .feature_flags
+        .set(boss_feature_flags::MULTIPLE_CHOICE_CI_RERUN_FLAG, false)
+        .unwrap();
+    off.state.work_db.set_multiple_choice_ci_rerun(false).unwrap();
+    let refused = forward_with_ci_rerun(&off).await;
+    assert_eq!(refused["type"], "gatekeeper_rejected", "{refused}");
+    assert_eq!(refused["reason"], "invalid_resolution", "{refused}");
+
+    // A card bound while the flag was on stops calling the provider once it is off.
+    let already_bound = mac_flake_fixture();
+    seed_pending_worker_choice_card(&already_bound, UNDEPEND_OPTION);
+    let forwarded = forward_with_ci_rerun(&already_bound).await;
+    assert_eq!(forwarded["type"], "gatekeeper_event", "{forwarded}");
+    already_bound.state.work_db.set_multiple_choice_ci_rerun(false).unwrap();
+    let answered = choose(&already_bound, RETRY_OPTION).await;
+    assert_eq!(answered["type"], "work_item_updated", "{answered}");
+    assert_eq!(already_bound.retry_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn owner_retry_choice_counts_as_a_single_use_ci_rerun_approval() {
+    let fx = mac_flake_fixture();
+    set_probe_head_sha(&fx, OWNER_CI_HEAD_SHA);
+    let spec = boss_protocol::CiRerunOnYes {
+        pr_url: fx.pr_url.clone(),
+        head_sha: OWNER_CI_HEAD_SHA.into(),
+        job: "buildkite/mono/mac-app-build".into(),
+        reason: None,
+    };
+    let approval = |chosen: &str| {
+        fx.state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO operator_questions (id, work_item_id, execution_id, proposal_id,
+                 question_json, status, answer_json, answered_by, answered_at, created_at, gatekeeper_event_id,
+                 complete_item_on_yes, ci_rerun_json)
+                 VALUES ('oq_choice', ?1, NULL, NULL, ?2, 'answered', ?3, 'human', strftime('%s', 'now'),
+                 strftime('%s', 'now'), 'gk_ci', 0, ?4)",
+                params![
+                    fx.item.id,
+                    serde_json::to_string(&worker_choice_question()).unwrap(),
+                    serde_json::to_string(&boss_protocol::OperatorAnswer::MultipleChoice { value: chosen.into() })
+                        .unwrap(),
+                    serde_json::to_string(&spec).unwrap(),
+                ],
+            )
+            .unwrap();
+    };
+    let retry = json!({
+        "type": "retry_ci_job",
+        "pr": "mono#42",
+        "job": "buildkite/mono/mac-app-build",
+        "reason": "Executing the owner's choice"
+    });
+
+    approval(PARK_OPTION);
+    let parked = fx.send(retry.clone()).await;
+    assert_eq!(parked["reason"], "non_infra_failure", "{parked}");
+
+    approval(RETRY_OPTION);
+    let retried = fx.send(retry).await;
+    assert_eq!(retried["type"], "ci_job_retried", "{retried}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+}
