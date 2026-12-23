@@ -486,7 +486,7 @@ pub(crate) enum ProjectCommand {
     LintDesignDocs(ProjectLintDesignDocsArgs),
     /// Materialise a submitted project plan, or request a design worker
     /// to submit one when no plan exists.
-    /// Reuses an approved stored plan without invoking the planner, including
+    /// Materialises an approved submitted plan deterministically, including
     /// recovery after a pre-seeded-project skip. Existing tasks are preserved
     /// and matching plan rows are deduplicated by name.
     /// `--dry-run` previews the proposal without creating anything.

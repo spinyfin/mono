@@ -42,6 +42,13 @@ async fn missing_plan_merge_and_preview_create_no_work() {
             .contains("boss propose project-plan")
     );
     let runs = db.list_planner_runs_for_project(&project).unwrap();
+    assert!(
+        publisher
+            .events
+            .lock()
+            .await
+            .contains(&(product.clone(), project.clone(), "planner_run_changed".into()))
+    );
     assert_eq!(runs[0].outcome, PLANNER_OUTCOME_PLANNER_FAILED);
     assert!(runs[0].model.is_none());
     assert!(db.live_planner_run_for_project(&project).unwrap().is_none());
@@ -83,6 +90,12 @@ async fn operator_reuses_unfinished_design_and_kill_switch_reports_missing_plan(
     .await
     .unwrap();
     assert_eq!(outcome, PopulateOutcome::MissingPlan);
+    let run = db.list_planner_runs_for_project(&project).unwrap().remove(0);
+    assert!(
+        run.result_summary
+            .unwrap()
+            .contains("Automatic recovery task creation is disabled")
+    );
     assert_eq!(db.list_tasks(&product, Some(&project), None, false).unwrap().len(), 1);
 }
 
@@ -140,6 +153,10 @@ async fn operator_recovers_finished_design_once_then_consumes_its_submitted_plan
         "{outcome:?}"
     );
     let runs = db.list_planner_runs_for_project(&project).unwrap();
+    assert_eq!(runs[0].caller, CALLER_OPERATOR);
+    assert!(
+        matches!(Populator::preview(&db, &policy, &project, DEFAULT_MAX_TASKS, false).await.unwrap(), PreviewOutcome::AlreadyPopulated { outcome } if outcome == PLANNER_OUTCOME_STAGED)
+    );
     assert_eq!(runs[0].design_task_id.as_deref(), Some(task_id.as_str()));
     assert_eq!(runs[0].model.as_deref(), Some(PLANNER_MODEL_PROJECT_PLAN));
     assert_eq!(project_task_count(&db, &product, &project), 1);
@@ -149,6 +166,10 @@ async fn operator_recovers_finished_design_once_then_consumes_its_submitted_plan
 async fn missing_plan_with_existing_tasks_never_guesses_an_implementation_batch() {
     let db = open();
     let (product, project, design) = seed(&db);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&design])
+        .unwrap();
     let task = db
         .create_task(
             CreateTaskInput::builder()
@@ -178,13 +199,59 @@ async fn missing_plan_with_existing_tasks_never_guesses_an_implementation_batch(
         let outcome = Populator::run_operator(&db, &policy, &project, DEFAULT_MAX_TASKS, force, &publisher)
             .await
             .unwrap();
-        assert_eq!(
-            outcome,
-            PopulateOutcome::DesignRequested {
-                task_id: design.clone()
-            }
-        );
+        if force {
+            let PopulateOutcome::DesignRequested { task_id } = outcome else {
+                panic!("expected recovery: {outcome:?}")
+            };
+            assert_ne!(task_id, design);
+            assert_eq!(db.list_tasks(&product, Some(&project), None, false).unwrap().len(), 3);
+        } else {
+            assert!(matches!(outcome, PopulateOutcome::SkippedPreSeeded { existing: 1, .. }));
+            assert_eq!(db.list_tasks(&product, Some(&project), None, false).unwrap().len(), 2);
+        }
         assert_eq!(project_task_count(&db, &product, &project), 1);
         assert!(db.get_work_item(&task.id).is_ok());
     }
+}
+
+#[tokio::test]
+async fn design_revision_alone_does_not_count_as_pre_seeded() {
+    let db = open();
+    let (product, project, _) = seed(&db);
+    let revision = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(&product)
+                .project_id(&project)
+                .name("Review design")
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET kind = 'revision' WHERE id = ?1", [&revision.id])
+        .unwrap();
+    let policy = Policy { recover: false };
+    assert!(matches!(
+        Populator::preview(&db, &policy, &project, DEFAULT_MAX_TASKS, false)
+            .await
+            .unwrap(),
+        PreviewOutcome::Terminal {
+            outcome: PopulateOutcome::MissingPlan,
+            ..
+        }
+    ));
+    assert_eq!(
+        Populator::run_operator(
+            &db,
+            &policy,
+            &project,
+            DEFAULT_MAX_TASKS,
+            false,
+            &RecordingPublisher::default()
+        )
+        .await
+        .unwrap(),
+        PopulateOutcome::MissingPlan
+    );
 }

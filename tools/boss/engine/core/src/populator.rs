@@ -311,9 +311,8 @@ impl Populator {
         };
         let run_id = run.id.clone();
 
-        // From here every early return either records a terminal outcome on the
-        // claimed row or, when GitHub traffic is paused, deletes the claim.
-        // Both release the idempotency gate for a later re-plan.
+        // From here every early return records a terminal outcome on the
+        // claimed row. Terminal failures release the idempotency gate for a later re-plan.
         match Self::run_claimed(db, steps, ctx, &run, max_tasks, force, publisher).await {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -374,7 +373,12 @@ impl Populator {
         force: bool,
         publisher: &dyn ExecutionPublisher,
     ) -> anyhow::Result<PopulateOutcome> {
-        if steps.project_plan_worker_recovery_enabled()
+        let has_existing_tasks = db
+            .list_project_task_briefs(project_id)?
+            .iter()
+            .any(|(_, _, kind)| Self::is_pre_seed_kind(kind));
+        if (force || !has_existing_tasks)
+            && steps.project_plan_worker_recovery_enabled()
             && db.live_planner_run_for_project(project_id)?.is_none()
             && db.project_plan_for_project(project_id)?.is_none()
             && let Some(task) = db.request_project_plan_worker(project_id)?
@@ -565,7 +569,7 @@ impl Populator {
             );
         }
 
-        let message = "No submitted project plan exists for this design. No implementation tasks were created. Run `boss project plan <project>` to request a design worker that submits a plan with `boss propose project-plan`.";
+        let message = missing_plan_message(steps.project_plan_worker_recovery_enabled());
         Ok(PlanAttempt::Terminal {
             outcome: PopulateOutcome::MissingPlan,
             patch: PlannerRunPatch::builder()
@@ -797,10 +801,7 @@ impl Populator {
             .await;
     }
 
-    /// Surface a merge-triggered populate that could not read its design doc
-    /// because GitHub traffic is paused. The claim row is already released;
-    /// this attention is the only notice of the deferral, so it carries the exact
-    /// manual recovery command rather than promising an automatic retry.
+    /// Settle the run, invalidate the product work topic, and surface attention.
     async fn finish(
         db: &WorkDb,
         ctx: &PopulateContext,
@@ -837,6 +838,15 @@ impl Populator {
                 tracing::warn!(project_id = %ctx.project_id, ?err, "populator: failed to raise attention");
             }
         }
+    }
+}
+
+/// Explain missing-plan recovery using the current runtime policy.
+pub fn missing_plan_message(recovery_enabled: bool) -> &'static str {
+    if recovery_enabled {
+        "No submitted project plan exists for this design. No implementation tasks were created. Run `boss project plan <project>` to request a design worker that submits a plan with `boss propose project-plan`."
+    } else {
+        "No submitted project plan exists for this design. No implementation tasks were created. Automatic recovery task creation is disabled by project_plan_worker_recovery. A design worker must submit a plan with `boss propose project-plan` before population can proceed."
     }
 }
 

@@ -121,7 +121,7 @@ pub(super) async fn handle_plan_project(ctx: Dispatch, req: FrontendRequest) {
             } else {
                 None
             };
-            let (tag, message) = describe_populate_outcome(&outcome);
+            let (tag, message) = describe_populate_outcome(&outcome, steps.project_plan_worker_recovery_enabled);
             let event = FrontendEvent::PlanProjectResult {
                 project_id: project_id.clone(),
                 outcome: tag,
@@ -420,7 +420,7 @@ fn task_name_for_id(work_db: &WorkDb, task_id: &str) -> String {
 /// [`PopulateOutcome`] — used by [`handle_plan_project`]'s real (non-dry-run)
 /// path. Mirrors the attention-item text [`boss_engine_runtime::populator::Populator`]
 /// raises, condensed for a CLI response.
-fn describe_populate_outcome(outcome: &PopulateOutcome) -> (String, String) {
+fn describe_populate_outcome(outcome: &PopulateOutcome, recovery_enabled: bool) -> (String, String) {
     match outcome {
         PopulateOutcome::SkippedAlreadyPopulated => (
             outcome.tag().to_owned(),
@@ -470,7 +470,7 @@ fn describe_populate_outcome(outcome: &PopulateOutcome) -> (String, String) {
         ),
         PopulateOutcome::MissingPlan => (
             outcome.tag().to_owned(),
-            "No submitted project plan exists for this design. No implementation tasks were created. Run `boss project plan <project>` to request a design worker that submits a plan with `boss propose project-plan`.".to_owned(),
+            boss_engine_runtime::populator::missing_plan_message(recovery_enabled).to_owned(),
         ),
         PopulateOutcome::PlannerFailed { detail } => (outcome.tag().to_owned(), detail.clone()),
         PopulateOutcome::Staged {
@@ -631,6 +631,17 @@ mod tests {
             } => (project_id, outcome, message, created, edges, skipped, run_id, proposal),
             other => panic!("expected PlanProjectResult, got {other:?}"),
         }
+    }
+
+    fn describe_populate_outcome(outcome: &PopulateOutcome) -> (String, String) {
+        super::describe_populate_outcome(outcome, true)
+    }
+
+    #[test]
+    fn missing_plan_response_explains_disabled_recovery() {
+        let (_, message) = super::describe_populate_outcome(&PopulateOutcome::MissingPlan, false);
+        assert!(message.contains("Automatic recovery task creation is disabled"));
+        assert!(!message.contains("Run `boss project plan"));
     }
 
     // --- describe_populate_outcome: tag contract --------------------------
