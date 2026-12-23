@@ -303,6 +303,7 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
             productSlugs: ["prod_a": "cache"]
         )
         model.loadFixture(items: [])
+        model.notePanelMounted(true)
         model.selectThreadFilter("thr_done")
         XCTAssertTrue(seen.isEmpty, "empty/loading filtered view must not mark seen")
 
@@ -321,7 +322,7 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
     }
 
     func testThreadsPushFlippingToReportedWhileViewingMarksSeen() {
-        let (model, _) = connectedModel()
+        let (model, recorder) = connectedModel()
         var seen: [(String?, UInt64)] = []
         model.threads.markThreadSeen = { id, ts in
             seen.append((id, ts))
@@ -329,7 +330,12 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         }
         model.threads.nowMs = { 12_000 }
         loadTaggedChat(model)
+        model.notePanelMounted(true)
         model.selectThreadFilter("thr_cache")
+        model.apply(
+            .history(CoordinatorChatHistoryPage(items: [], sessionDividers: [], nextCursor: nil)),
+            requestId: "hist-\(recorder.counter)"
+        )
         model.noteViewportFollowing(true)
 
         let reported = thread("thr_cache", title: "Cache migration", status: .reported, reportedAt: 11_000, lastSeenAt: nil)

@@ -21,6 +21,11 @@ struct CoordinatorChatUnfilteredScrollSnapshot: Equatable, Sendable {
 /// pages come from `FetchHistory { thread_id }` into a second store. Live
 /// items are matched through `item_threads` (and a short optimistic overlay
 /// for the in-flight send) using `gen:<generation>:<item.id>`.
+enum CoordinatorChatFilteredHistoryPlaceholder: Equatable {
+    case loading
+    case empty
+}
+
 extension CoordinatorChatModel {
     /// Thread id sent on `FetchHistory` while a filter is active.
     var historyFetchThreadId: String? { activeFilterThreadID }
@@ -101,12 +106,11 @@ extension CoordinatorChatModel {
     /// Timeline id of a pending permission card outside the active filter.
     var offFilterPendingPermissionEntryID: String? {
         guard activeFilterThreadID != nil else { return nil }
-        let liveSessionId = generation.flatMap { $0.isEmpty ? nil : "gen:\($0)" } ?? ""
         for item in items {
             guard case let .permissionRequest(request) = item.kind,
                   request.resolution == .pending
             else { continue }
-            let uid = liveSessionId.isEmpty ? item.id : "\(liveSessionId):\(item.id)"
+            let uid = liveItemUid(forItemId: item.id)
             if !itemPassesFilter(uid, isPermissionRequest: true) { return uid }
         }
         return nil
@@ -281,8 +285,9 @@ extension CoordinatorChatModel {
     }
 
     /// Locally tag an echoed operator message under its originating send's
-    /// thread so it cannot vanish from the filter before `item_threads` arrives.
-    /// Never tags unrelated live items, queued/failed sends, or permissions.
+    /// thread, and the live rows of the turn it started, so none of them vanish
+    /// from the filter before `item_threads` arrives. Never tags other operator
+    /// messages, queued/failed sends, permissions, or already-tagged items.
     func noteOptimisticFilterTag(for item: CoordinatorChatItem) {
         if case .turnBoundary = item.kind,
            let turn = optimisticStreamingTurn,
@@ -290,21 +295,31 @@ extension CoordinatorChatModel {
         {
             optimisticStreamingTurn = nil
         }
-        guard case let .message(message) = item.kind,
-              message.role == .operator,
-              let clientId = message.clientMessageId,
-              let matched = outgoing.first(where: { $0.clientMessageId == clientId }),
-              let threadId = matched.threadId
-        else { return }
-        let uid = liveItemUid(forItemId: item.id)
-        optimisticFilterItemUidsByThread[threadId, default: []].insert(uid)
-        optimisticStreamingTurn = (threadId: threadId, afterSeq: item.seq)
+        if case .permissionRequest = item.kind { return }
+        if case let .message(message) = item.kind, message.role == .operator {
+            guard let clientId = message.clientMessageId,
+                  let matched = outgoing.first(where: { $0.clientMessageId == clientId }),
+                  let threadId = matched.threadId
+            else { return }
+            addOptimisticFilterTag(itemId: item.id, threadId: threadId)
+            optimisticStreamingTurn = (threadId: threadId, afterSeq: item.seq)
+        } else if let turn = optimisticStreamingTurn, item.seq >= turn.afterSeq {
+            addOptimisticFilterTag(itemId: item.id, threadId: turn.threadId)
+        }
+    }
+
+    private func addOptimisticFilterTag(itemId: String, threadId: String) {
+        let uid = liveItemUid(forItemId: itemId)
+        // Authoritative tags win, including over a later update of the item.
+        guard threads.threadIds(forItemUid: uid).isEmpty else { return }
+        if optimisticFilterItemUidsByThread[threadId, default: []].insert(uid).inserted {
+            invalidateTimelineProjectionCaches()
+        }
     }
 
     /// Remove optimistic tags once authoritative `item_threads` arrive for them.
     func retireOptimisticFilterTags(for tags: [CoordinatorChatItemThreadTags]) {
         guard !tags.isEmpty else { return }
-        let streamingUid = streamingDisplay.map { liveItemUid(forItemId: $0.itemId) }
         for tag in tags {
             for threadId in Array(optimisticFilterItemUidsByThread.keys) {
                 if optimisticFilterItemUidsByThread[threadId]?.remove(tag.itemUid) != nil,
@@ -313,16 +328,49 @@ extension CoordinatorChatModel {
                     optimisticFilterItemUidsByThread.removeValue(forKey: threadId)
                 }
             }
-            if tag.itemUid == streamingUid {
-                optimisticStreamingTurn = nil
-            }
         }
+    }
+
+    func notePanelMounted(_ mounted: Bool) {
+        isPanelMounted = mounted
+        if mounted {
+            markSeenIfViewingFilteredThread()
+        }
+    }
+
+    /// A mounted panel can still be hidden, e.g. behind the Agents view.
+    func notePanelSurfaceVisible(_ visible: Bool) {
+        isPanelSurfaceVisible = visible
+        if visible {
+            markSeenIfViewingFilteredThread()
+        }
+    }
+
+    var isFilteredInitialHistoryPending: Bool {
+        activeFilterThreadID != nil && pendingHistoryFetch?.kind == .initial
+    }
+
+    /// What to say about a filtered transcript whose history is not on screen.
+    var filteredHistoryPlaceholder: CoordinatorChatFilteredHistoryPlaceholder? {
+        guard activeFilterThreadID != nil else { return nil }
+        if isFilteredInitialHistoryPending { return .loading }
+        guard filteredHistory.hasCompletedInitialFetch,
+              historyLoadError == nil,
+              !isLoadingOlderHistory,
+              !hasMoreHistory,
+              timelineEntries.isEmpty,
+              visibleStreamingDisplay == nil,
+              visibleOutgoing.isEmpty
+        else { return nil }
+        return .empty
     }
 
     /// Mark the filtered thread's latest report seen only when the user is
     /// actually viewing non-empty, settled content at the bottom.
     func markSeenIfViewingFilteredThread() {
         guard let thread = activeThreadFilter, thread.hasUnreadReport else { return }
+        guard isPanelMounted, isPanelSurfaceVisible else { return }
+        guard filteredHistory.hasCompletedInitialFetch, !isFilteredInitialHistoryPending else { return }
         guard isViewportFollowing,
               !isLoadingOlderHistory,
               historyLoadError == nil,

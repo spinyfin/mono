@@ -169,6 +169,9 @@ final class CoordinatorChatModel: ObservableObject {
     var seekingFullChatEntryID: String?
     var fullChatSeekPagesRemaining = 0
     var isViewportFollowing = true
+    /// Set by the hosting view; a collapsed panel is not mounted.
+    var isPanelMounted = false
+    var isPanelSurfaceVisible = true
 
     var hasMoreHistory: Bool { displayedHistoryNextCursor != nil }
     var canLoadOlderHistory: Bool {
@@ -2114,6 +2117,8 @@ final class CoordinatorChatModel: ObservableObject {
         guard let oldGeneration = generation, !oldGeneration.isEmpty, oldGeneration != newGeneration else {
             return
         }
+        // Item seqs restart with the generation; a turn cannot span one.
+        optimisticStreamingTurn = nil
         let oldSessionId = "gen:\(oldGeneration)"
         let liveToArchive = items.filter { item in
             if case .usage = item.kind { return false }
@@ -2541,6 +2546,10 @@ final class CoordinatorChatModel: ObservableObject {
                 byId[incoming.id] = incoming
             }
             items = byId.values.sorted(by: Self.itemOrder)
+        }
+        // Before reconciling: the overlay matches echoes against `outgoing`.
+        for item in snapshot.items.sorted(by: Self.itemOrder) {
+            noteOptimisticFilterTag(for: item)
         }
         reconcileDeliveredSends()
         reconcilePermissionAnswers()

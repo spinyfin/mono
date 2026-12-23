@@ -1059,6 +1059,9 @@ private struct WorkBossPanelBody: View, @MainActor Equatable {
                 HostedCoordinatorChatPanel(model: coordinatorChat)
                     .frame(width: expandedWidth)
                     .frame(maxHeight: .infinity, alignment: .topLeading)
+                    .onChange(of: isSurfaceVisible, initial: true) { _, visible in
+                        coordinatorChat.notePanelSurfaceVisible(visible)
+                    }
             }
         } else {
             // The boss terminal is always mounted, even while the panel is
@@ -1162,7 +1165,11 @@ struct HostedCoordinatorChatPanel: View {
             isEnabled: isEnabled, detailsExpanded: detailsExpanded, renderProbe: renderProbe)
     }
 
-    var body: some View { ParentSizedPanel(content: content) }
+    var body: some View {
+        ParentSizedPanel(content: content)
+            .onAppear { model.notePanelMounted(true) }
+            .onDisappear { model.notePanelMounted(false) }
+    }
 }
 
 /// A parent-sized surface owns its layout graph. Reuse the chat isolation

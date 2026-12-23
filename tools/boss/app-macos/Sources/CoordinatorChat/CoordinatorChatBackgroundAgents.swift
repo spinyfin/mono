@@ -87,7 +87,11 @@ struct CoordinatorChatBackgroundAgentsSnapshot: Equatable, Sendable {
     var isEmpty: Bool { running.isEmpty && recent.isEmpty }
 
     /// Lists the agents the status row counts (`isBackgroundListed`).
-    static func make(items: [CoordinatorChatItem], nowMs: UInt64, liveSessionId: String? = nil) -> Self {
+    static func make(
+        items: [CoordinatorChatItem],
+        nowMs: UInt64,
+        itemUid: (String) -> String? = { _ in nil }
+    ) -> Self {
         var running: [CoordinatorChatBackgroundAgentEntry] = []
         var recent: [CoordinatorChatBackgroundAgentEntry] = []
         for item in items {
@@ -113,7 +117,7 @@ struct CoordinatorChatBackgroundAgentsSnapshot: Equatable, Sendable {
                     ?? CoordinatorChatAgentItem.latestToolTitle(
                         in: CoordinatorChatAgentItem.descendants(of: item, in: items)
                     ),
-                itemUid: liveSessionId.map { "\($0):\(item.id)" }
+                itemUid: itemUid(item.id)
             )
             if isFinished { recent.append(entry) } else { running.append(entry) }
         }
@@ -125,11 +129,12 @@ struct CoordinatorChatBackgroundAgentsSnapshot: Equatable, Sendable {
 
 extension CoordinatorChatModel {
     func backgroundAgentsSnapshot(now: Date = .now) -> CoordinatorChatBackgroundAgentsSnapshot {
-        let liveSessionId = generation.flatMap { $0.isEmpty ? nil : "gen:\($0)" }
+        // Without a generation there is no durable id to tag or badge.
+        let hasGeneration = !(generation ?? "").isEmpty
         return .make(
             items: items,
             nowMs: UInt64(max(0, now.timeIntervalSince1970 * 1_000)),
-            liveSessionId: liveSessionId
+            itemUid: { hasGeneration ? liveItemUid(forItemId: $0) : nil }
         )
     }
 }
