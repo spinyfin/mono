@@ -381,7 +381,7 @@ This pick is used for start, background and finish work, including when `router_
 
 **Why this paces a burst.** Start work is admitted only up to the sustainable figure, so spend runs roughly level to the reset whatever the shape of arrivals. A burst beyond that queues, with a named wait reason. Finish work is exempt until the reserve, and it is spread toward whichever driver has room. If finish work alone exceeds every candidate's capacity, the fleet is oversubscribed and no routing fixes that. The router raises a condition that says so before it happens (section 8).
 
-**Concurrency holds already exist.** `router-fleet::project_concurrency` projects Kiro's adaptive cap and Bedrock's enabled adaptive cap into `DriverState.concurrency`, including occupancy and cooldown. A cap blocks admission independently of quota bands and releases when capacity is available; it must survive router flag transitions.
+**Concurrency holds already exist.** `router-fleet::load_fleet_snapshot` projects Kiro's adaptive cap and Bedrock's enabled adaptive cap into `DriverState.concurrency`, including occupancy and cooldown. A cap blocks admission independently of quota bands and releases when capacity is available; it must survive router flag transitions.
 
 **Rate limits and concurrency slots.** A provider rate-limit response already requeues the launch without charging its retry budget. Under the router, the allowance is treated as held until the provider's stated retry time and the requeued launch may go to another candidate. Slot pools are unchanged. The router decides before a slot is claimed and does not move work between pools.
 
