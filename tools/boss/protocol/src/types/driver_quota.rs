@@ -222,6 +222,47 @@ impl DriverQuotaLimit {
             && self.used_percent >= 100.0
             && self.resets_at_epoch_s.is_none_or(|reset| reset > now)
     }
+
+    pub fn reset_marks(&self) -> QuotaResetMarks<'_> {
+        QuotaResetMarks {
+            resets_at_epoch_s: self.resets_at_epoch_s,
+            resets_at_text: self.resets_at_text.as_deref(),
+            used_percent: self.used_percent,
+        }
+    }
+}
+
+/// The figures of one stored reading of an allowance that show whether it reset.
+#[derive(Debug, Clone, Copy)]
+pub struct QuotaResetMarks<'a> {
+    pub resets_at_epoch_s: Option<i64>,
+    pub resets_at_text: Option<&'a str>,
+    pub used_percent: f64,
+}
+
+impl QuotaResetMarks<'_> {
+    /// Whether the interval from this reading to `end` spans a reset: this
+    /// reading's reset instant is no later than `end_observed_at`, the reported
+    /// instant or text changed, or, with no instant on either side, usage fell.
+    /// An epoch of zero or less is no reset instant.
+    pub fn crossed_reset(self, end: Self, end_observed_at: i64) -> bool {
+        let start_reset = self.resets_at_epoch_s.filter(|epoch| *epoch > 0);
+        let end_reset = end.resets_at_epoch_s.filter(|epoch| *epoch > 0);
+        if start_reset.is_some_and(|reset| reset <= end_observed_at) {
+            return true;
+        }
+        if let (Some(left), Some(right)) = (start_reset, end_reset)
+            && left != right
+        {
+            return true;
+        }
+        if let (Some(left), Some(right)) = (self.resets_at_text, end.resets_at_text)
+            && left != right
+        {
+            return true;
+        }
+        start_reset.is_none() && end_reset.is_none() && end.used_percent < self.used_percent
+    }
 }
 
 impl DriverQuotaReading {

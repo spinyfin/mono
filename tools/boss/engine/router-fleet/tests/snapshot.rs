@@ -10,7 +10,7 @@ use boss_protocol::{
     DriverQuotaLimit, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaSnapshot, DriverQuotaWindow,
     DriverTrafficSplit, ExecutionKind, ExecutionStatus,
 };
-use boss_work_db::{CLI_ADMISSION_RETRY_SECS, FLEET_DRIVERS, WorkDb};
+use boss_work_db::{CLI_ADMISSION_RETRY_SECS, WorkDb};
 use boss_work_db_fixtures::WorkDbFixtures;
 
 fn now() -> i64 {
@@ -176,7 +176,7 @@ fn empty_store_lists_every_fleet_driver_without_windows_or_holds() {
     let db = open_db();
     let now = now();
     let fleet = load_fleet_snapshot(&db, now).unwrap();
-    for slug in FLEET_DRIVERS {
+    for slug in &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
         let state = &fleet.drivers[*slug];
         assert!(state.enabled, "{slug}");
         assert!(state.windows.is_empty(), "{slug}");
@@ -230,7 +230,7 @@ fn kiro_keeps_the_last_usable_plan_reading_after_a_later_failure() {
 }
 
 #[test]
-fn a_failed_latest_sample_clears_windows_for_non_kiro_drivers() {
+fn a_failed_latest_sample_keeps_unreset_windows_as_stale_for_non_kiro_drivers() {
     let db = open_db();
     let now = now();
     insert(
@@ -238,12 +238,81 @@ fn a_failed_latest_sample_clears_windows_for_non_kiro_drivers() {
         reading(
             DRIVER_SLUG_CLAUDE,
             now - 120,
-            vec![percent_window("weekly", 12.0, Some(now + 3_600), true)],
+            vec![
+                percent_window("weekly", 97.0, Some(now + 3_600), true),
+                percent_window("elapsed", 40.0, Some(now - 60), true),
+            ],
         ),
     );
     insert(&db, unavailable(DRIVER_SLUG_CLAUDE, now - 10));
     let fleet = load_fleet_snapshot(&db, now).unwrap();
-    assert!(fleet.drivers[DRIVER_SLUG_CLAUDE].windows.is_empty());
+    let windows = &fleet.drivers[DRIVER_SLUG_CLAUDE].windows;
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    assert_eq!(windows[0].id, "weekly");
+    assert_eq!(windows[0].used_bps, 9_700);
+    assert_eq!(windows[0].status, SampleStatus::Stale);
+
+    let later = load_fleet_snapshot(&db, now + 3_600).unwrap();
+    assert!(later.drivers[DRIVER_SLUG_CLAUDE].windows.is_empty());
+}
+
+#[test]
+fn a_carried_over_window_without_a_reset_expires_after_its_length() {
+    let db = open_db();
+    let now = now();
+    insert(
+        &db,
+        reading(
+            DRIVER_SLUG_CODEX,
+            now - 120,
+            vec![percent_window("five-hour", 100.0, None, true)],
+        ),
+    );
+    insert(&db, unavailable(DRIVER_SLUG_CODEX, now - 10));
+    let fleet = load_fleet_snapshot(&db, now).unwrap();
+    assert_eq!(fleet.drivers[DRIVER_SLUG_CODEX].windows.len(), 1);
+    let later = load_fleet_snapshot(&db, now + 300 * 60).unwrap();
+    assert!(later.drivers[DRIVER_SLUG_CODEX].windows.is_empty());
+}
+
+#[test]
+fn burn_intervals_flag_an_elapsed_reset_and_an_unexplained_drop() {
+    let db = open_db();
+    let now = now();
+    for (driver, reset) in [(DRIVER_SLUG_CLAUDE, Some(now - 600)), (DRIVER_SLUG_GROK, None)] {
+        for (at, used) in [(now - 120, 92.0), (now - 30, 3.0)] {
+            insert(
+                &db,
+                reading(driver, at, vec![percent_window("weekly", used, reset, true)]),
+            );
+        }
+    }
+    let fleet = load_fleet_snapshot(&db, now).unwrap();
+    assert_eq!(fleet.burn_intervals.len(), 2);
+    assert!(fleet.burn_intervals.iter().all(|interval| interval.crossed_reset));
+}
+
+#[test]
+fn waiting_human_launches_count_as_running_and_accrue_worker_seconds() {
+    let db = open_db();
+    let now = now();
+    insert(
+        &db,
+        reading(
+            DRIVER_SLUG_CLAUDE,
+            now - 300,
+            vec![percent_window("weekly", 10.0, Some(now + 3_600), true)],
+        ),
+    );
+    let id = live_execution(&db, "waiting", DRIVER_SLUG_CLAUDE, now - 600);
+    sql(
+        &db,
+        &format!("UPDATE work_executions SET status='waiting_human' WHERE id='{id}'"),
+    );
+    let fleet = load_fleet_snapshot(&db, now).unwrap();
+    let claude = &fleet.drivers[DRIVER_SLUG_CLAUDE];
+    assert_eq!(claude.running, 1);
+    assert_eq!(claude.worker_seconds_since_reading, 300);
 }
 
 #[test]

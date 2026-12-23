@@ -19,7 +19,7 @@ pub use driver_credentials::*;
 pub use driver_exhaustion::*;
 pub use driver_pacing::{DRIVER_SHORT_WINDOW_PACING_FLAG, DriverPacingSlotWait};
 pub use driver_quota_history::{DRIVER_QUOTA_RETENTION_DAYS, DRIVER_QUOTA_SAMPLE_INTERVAL};
-pub use fleet_inputs::{FLEET_DRIVERS, RouterFleetFinished, RouterFleetInputs, RouterFleetLive, RouterFleetQueued};
+pub use fleet_inputs::{RouterFleetFinished, RouterFleetInputs, RouterFleetLive, RouterFleetQueued};
 
 #[cfg(test)]
 mod driver_credentials_tests;

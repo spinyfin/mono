@@ -8,23 +8,32 @@ pub(crate) struct LiveExecutionRow {
     pub(crate) started_at: Option<i64>,
 }
 
-/// Pacing seeks active rows through the ready index. Fleet snapshots also
-/// include waiting-human launches, which are outside that partial index.
-pub(crate) fn query_live_executions(conn: &Connection, include_waiting: bool) -> Result<Vec<LiveExecutionRow>> {
-    let sql = "SELECT we.id,
+/// Pacing seeks active rows through the ready index.
+const ACTIVE_EXECUTIONS_SQL: &str = "SELECT we.id,
                 COALESCE(we.driver, edd.driver),
                 COALESCE(we.model, edd.model, (SELECT t.model_override FROM tasks t WHERE t.id = +we.work_item_id)),
                 CAST(we.started_at AS INTEGER)
            FROM work_executions we INDEXED BY work_executions_ready_idx
            LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
           WHERE we.status IN ('claimed', 'running')";
+
+/// Fleet snapshots also include waiting-human launches, which are outside that
+/// partial index.
+const LIVE_EXECUTIONS_SQL: &str = "SELECT we.id,
+                COALESCE(we.driver, edd.driver),
+                COALESCE(we.model, edd.model, (SELECT t.model_override FROM tasks t WHERE t.id = +we.work_item_id)),
+                CAST(we.started_at AS INTEGER)
+           FROM work_executions we
+           LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
+          WHERE we.status IN ('claimed', 'running', 'waiting_human')";
+
+pub(crate) fn query_live_executions(conn: &Connection, include_waiting: bool) -> Result<Vec<LiveExecutionRow>> {
     let sql = if include_waiting {
-        sql.replace("('claimed', 'running')", "('claimed', 'running', 'waiting_human')")
-            .replace(" INDEXED BY work_executions_ready_idx", "")
+        LIVE_EXECUTIONS_SQL
     } else {
-        sql.to_owned()
+        ACTIVE_EXECUTIONS_SQL
     };
-    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,

@@ -6,24 +6,12 @@
 use std::collections::BTreeMap;
 
 use boss_protocol::{
-    BedrockConcurrencyLimit, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE,
-    DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO, DriverQuotaEntry, DriverTrafficSplit, KiroConcurrencyLimit,
+    BedrockConcurrencyLimit, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DriverQuotaEntry, DriverTrafficSplit,
+    KiroConcurrencyLimit,
 };
 use rusqlite::Connection;
 
 use crate::*;
-
-/// Drivers the fleet snapshot always includes. A missing map entry is
-/// unavailable; a zero share is present and disabled.
-pub const FLEET_DRIVERS: &[&str] = &[
-    DRIVER_SLUG_CLAUDE,
-    DRIVER_SLUG_CODEX,
-    DRIVER_SLUG_GROK,
-    DRIVER_SLUG_AGY,
-    DRIVER_SLUG_AGY_3P,
-    DRIVER_SLUG_KIRO,
-    DRIVER_SLUG_BEDROCK,
-];
 
 /// Stored engine state for one fleet snapshot. Loaded inside one deferred
 /// transaction.
@@ -100,7 +88,7 @@ pub(crate) fn load_router_fleet_inputs_conn(conn: &Connection, now_epoch_s: i64)
     });
     let stored_credentials = super::driver_credentials::active(conn)?;
     let mut credential_failures = BTreeMap::new();
-    for driver in FLEET_DRIVERS {
+    for driver in &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
         if let Some(failure) = stored_credentials.get(super::driver_credentials::credential_owner(driver)) {
             credential_failures.insert((*driver).to_owned(), failure.clone());
         }

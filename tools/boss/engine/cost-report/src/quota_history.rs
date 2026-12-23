@@ -1,7 +1,7 @@
 //! Quota intervals measured against immutable, sparse boundary counters.
 use super::*;
 use boss_engine_storage_values::{QuotaRunCounterSnapshot, QuotaSampleRow};
-use boss_protocol::{DriverQuotaLimit, DriverQuotaReading};
+use boss_protocol::{DriverQuotaLimit, DriverQuotaReading, QuotaResetMarks};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum QuotaSeriesKey {
@@ -46,6 +46,14 @@ impl<'a> WindowPoint<'a> {
         match self {
             Self::Limit(limit) => limit.resets_at_text.as_deref(),
             Self::Summary(reading) => reading.resets_at_text.as_deref(),
+        }
+    }
+
+    fn reset_marks(self) -> QuotaResetMarks<'a> {
+        QuotaResetMarks {
+            resets_at_epoch_s: self.resets_at_epoch_s(),
+            resets_at_text: self.resets_at_text(),
+            used_percent: self.used_percent(),
         }
     }
 
@@ -153,7 +161,11 @@ pub fn build_quota_history(
                         .maybe_model_group(point.model_group())
                         .covers_all_models(point.covers_all_models())
                         .tokens_unknown(tokens_unknown)
-                        .crossed_reset(crossed_reset(start_point, point, sample.observed_at_epoch_s))
+                        .crossed_reset(
+                            start_point
+                                .reset_marks()
+                                .crossed_reset(point.reset_marks(), sample.observed_at_epoch_s),
+                        )
                         .by_model(finish_buckets(by_model))
                         .end_epoch_s(sample.observed_at_epoch_s)
                         .end_used_percent(point.used_percent())
@@ -171,29 +183,6 @@ pub fn build_quota_history(
         intervals,
         samples: samples.iter().map(|row| row.entry.clone()).collect(),
     }
-}
-
-fn crossed_reset(start: WindowPoint<'_>, end: WindowPoint<'_>, end_observed_at: i64) -> bool {
-    if start.resets_at_epoch_s().is_some_and(|reset| reset <= end_observed_at) {
-        return true;
-    }
-    if let (Some(start_reset), Some(end_reset)) = (start.resets_at_epoch_s(), end.resets_at_epoch_s())
-        && start_reset != end_reset
-    {
-        return true;
-    }
-    if let (Some(start_text), Some(end_text)) = (start.resets_at_text(), end.resets_at_text())
-        && start_text != end_text
-    {
-        return true;
-    }
-    if start.resets_at_epoch_s().is_none()
-        && end.resets_at_epoch_s().is_none()
-        && end.used_percent() < start.used_percent()
-    {
-        return true;
-    }
-    false
 }
 
 struct QuotaCounterDelta {
