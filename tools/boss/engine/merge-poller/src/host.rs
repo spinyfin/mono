@@ -182,7 +182,7 @@ pub struct PopulationRequest {
 
 /// Auto-population of a project's implementation tasks from a merged design doc.
 pub trait PopulationRequests: Send + Sync {
-    /// Enqueue the Populator for `request`. Cheap and synchronous: the planner call
+    /// Enqueue the Populator for `request`. Cheap and synchronous: materialisation
     /// runs on a background task so the poller loop never blocks on it.
     fn enqueue_from_merge(&self, work_db: &WorkDb, request: PopulationRequest);
 }

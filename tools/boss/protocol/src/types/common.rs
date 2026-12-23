@@ -429,6 +429,9 @@ pub const CREATED_VIA_MAC_APP: &str = "mac_app";
 /// experiment key, used to recognize an open cleanup after title edits.
 pub const CREATED_VIA_FLAG_CLEANUP_PREFIX: &str = "feature-flag-cleanup:";
 pub const CREATED_VIA_ENGINE_AUTO: &str = "engine_auto";
+/// A design task seeded by `boss project plan` to recover a missing project
+/// plan. It dispatches on its own, outside the project's ordinal chain.
+pub const CREATED_VIA_PLAN_RECOVERY: &str = "project_plan_recovery";
 pub const CREATED_VIA_EXTERNAL_TRACKER_SYNC: &str = "external_tracker_sync";
 pub const CREATED_VIA_UNKNOWN: &str = "unknown";
 /// Prefix for engine-triggered revisions spawned by the merge-conflict
@@ -545,6 +548,7 @@ pub const KNOWN_CREATED_VIA: &[&str] = &[
     CREATED_VIA_BOSSCTL,
     CREATED_VIA_MAC_APP,
     CREATED_VIA_ENGINE_AUTO,
+    CREATED_VIA_PLAN_RECOVERY,
     CREATED_VIA_EXTERNAL_TRACKER_SYNC,
     CREATED_VIA_ATTENTION,
     CREATED_VIA_BG_COORDINATOR,

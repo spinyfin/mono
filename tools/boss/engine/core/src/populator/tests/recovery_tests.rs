@@ -76,7 +76,8 @@ async fn operator_reuses_unfinished_design_and_kill_switch_reports_missing_plan(
     assert_eq!(
         outcome,
         PopulateOutcome::DesignRequested {
-            task_id: design.clone()
+            task_id: design.clone(),
+            hold: None
         }
     );
     let outcome = Populator::run_operator(
@@ -112,7 +113,7 @@ async fn operator_recovers_finished_design_once_then_consumes_its_submitted_plan
     let first = Populator::run_operator(&db, &policy, &project, DEFAULT_MAX_TASKS, false, &publisher)
         .await
         .unwrap();
-    let PopulateOutcome::DesignRequested { task_id } = first else {
+    let PopulateOutcome::DesignRequested { task_id, .. } = first else {
         panic!("expected a design request: {first:?}");
     };
     assert_ne!(task_id, design);
@@ -129,7 +130,8 @@ async fn operator_recovers_finished_design_once_then_consumes_its_submitted_plan
     assert_eq!(
         second,
         PopulateOutcome::DesignRequested {
-            task_id: task_id.clone()
+            task_id: task_id.clone(),
+            hold: None
         }
     );
     assert_eq!(db.list_tasks(&product, Some(&project), None, false).unwrap().len(), 2);
@@ -200,7 +202,7 @@ async fn missing_plan_with_existing_tasks_never_guesses_an_implementation_batch(
             .await
             .unwrap();
         if force {
-            let PopulateOutcome::DesignRequested { task_id } = outcome else {
+            let PopulateOutcome::DesignRequested { task_id, .. } = outcome else {
                 panic!("expected recovery: {outcome:?}")
             };
             assert_ne!(task_id, design);
@@ -254,4 +256,109 @@ async fn design_revision_alone_does_not_count_as_pre_seeded() {
         .unwrap(),
         PopulateOutcome::MissingPlan
     );
+}
+
+/// A finished design plus one queued implementation task, then a forced request.
+async fn force_recovery_with_existing_task(db: &WorkDb) -> (String, String, String, String) {
+    let (product, project, design) = seed(db);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&design])
+        .unwrap();
+    let existing = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(&product)
+                .project_id(&project)
+                .name("Existing implementation")
+                .build(),
+        )
+        .unwrap();
+    let outcome = Populator::run_operator(
+        db,
+        &Policy { recover: true },
+        &project,
+        DEFAULT_MAX_TASKS,
+        true,
+        &RecordingPublisher::default(),
+    )
+    .await
+    .unwrap();
+    let PopulateOutcome::DesignRequested { task_id, hold: None } = outcome else {
+        panic!("expected a dispatchable recovery: {outcome:?}");
+    };
+    (product, project, existing.id, task_id)
+}
+
+#[tokio::test]
+async fn forced_recovery_plan_is_added_to_existing_tasks_at_design_merge() {
+    let db = open();
+    let (product, project, _, recovery) = force_recovery_with_existing_task(&db).await;
+    stored_plan_tests::store_project_plan_with_review(
+        &db,
+        &recovery,
+        boss_protocol::ProjectPlan {
+            entries: vec![stored_plan_tests::plan_entry("Implement recovered design")],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: Confidence::High,
+            notes: "Recovered from the design.".into(),
+        },
+        false,
+    );
+    let outcome = Populator::run(
+        &db,
+        &Policy { recover: true },
+        &ctx(&product, &project, &recovery),
+        DEFAULT_MAX_TASKS,
+        &RecordingPublisher::default(),
+    )
+    .await;
+    assert!(
+        matches!(outcome, PopulateOutcome::Staged { created: 1, .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(project_task_count(&db, &product, &project), 2);
+}
+
+#[tokio::test]
+async fn recovery_design_dispatches_without_holding_the_project_chain() {
+    let db = open();
+    let (_, _, existing, recovery) = force_recovery_with_existing_task(&db).await;
+    db.reconcile_item_execution(&existing).unwrap();
+    for id in [&existing, &recovery] {
+        let executions = db.list_executions(Some(id)).unwrap();
+        assert_eq!(executions.len(), 1, "{id}: {executions:?}");
+        assert_eq!(executions[0].status, boss_protocol::ExecutionStatus::Ready, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn reused_design_that_cannot_run_says_what_has_to_happen() {
+    let db = open();
+    let (_, project, design) = seed(&db);
+    for (update, expected) in [
+        ("status = 'in_review'", "merge its open design PR"),
+        ("status = 'todo', autostart = 0", "start it"),
+        ("status = 'blocked', blocked_reason = 'worker_failed'", "unblock it"),
+    ] {
+        db.connect()
+            .unwrap()
+            .execute(&format!("UPDATE tasks SET {update} WHERE id = ?1"), [&design])
+            .unwrap();
+        let outcome = Populator::run_operator(
+            &db,
+            &Policy { recover: true },
+            &project,
+            DEFAULT_MAX_TASKS,
+            false,
+            &RecordingPublisher::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(&outcome, PopulateOutcome::DesignRequested { task_id, hold: Some(hold) } if *task_id == design && hold.contains(expected)),
+            "{update}: {outcome:?}"
+        );
+    }
 }

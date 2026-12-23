@@ -187,6 +187,7 @@ pub use boss_protocol::CREATED_VIA_ENGINE_AUTO;
 pub use boss_protocol::CREATED_VIA_GUIDE_COMMENT_PREFIX;
 pub use boss_protocol::CREATED_VIA_IDEA_GRADUATION_PREFIX;
 pub use boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX;
+pub use boss_protocol::CREATED_VIA_PLAN_RECOVERY;
 pub use boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX;
 pub use boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX;
 pub use boss_protocol::CREATED_VIA_UNKNOWN;
@@ -1148,6 +1149,7 @@ pub use products_design::{
     parse_pr_doc_artifact_id, project_for_work_item_updated,
 };
 pub use progression::*;
+pub use project_plan_recovery::ProjectPlanRecovery;
 pub use project_plans::ProjectPlanMissing;
 pub use proposal_apply::*;
 pub use proposals::AppliedEffortEscalation;

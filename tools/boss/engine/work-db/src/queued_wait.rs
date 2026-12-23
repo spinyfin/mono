@@ -583,11 +583,13 @@ fn collect_dispatch_failures(conn: &Connection, execution: &WorkExecution) -> Re
 ///
 /// Mirrors `reconcile_tasks`: the project's `project_task` / `design` rows
 /// in `(ordinal, created_at, id)` order, where only the first one that still
-/// accepts an execution is `ready`. A task that is already `active`, or that
+/// accepts an execution is `ready`. Plan-recovery designs sit outside the
+/// chain. A task that is already `active`, or that
 /// does not accept an execution itself, is not held by the chain.
 pub(crate) fn project_order_head(conn: &Connection, task: &Task) -> Result<Option<String>> {
     if !matches!(task.kind, TaskKind::ProjectTask | TaskKind::Design)
         || task.status == TaskStatus::Active
+        || task.created_via == boss_protocol::CREATED_VIA_PLAN_RECOVERY
         || !task_accepts_execution(task)
     {
         return Ok(None);
@@ -602,10 +604,13 @@ pub(crate) fn project_order_head(conn: &Connection, task: &Task) -> Result<Optio
          WHERE project_id = ?1 AND deleted_at IS NULL
            AND kind IN ('project_task', 'design')
            AND status NOT IN ('done', 'archived', 'in_review')
+           AND created_via != ?2
          ORDER BY ordinal IS NULL, ordinal ASC, created_at ASC, id ASC",
     )?;
     let ids = stmt
-        .query_map([project_id], |row| row.get::<_, String>(0))?
+        .query_map([project_id, boss_protocol::CREATED_VIA_PLAN_RECOVERY], |row| {
+            row.get::<_, String>(0)
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in ids {
         if id == task.id {

@@ -2740,6 +2740,20 @@ pub(crate) fn reconcile_tasks(
                     reconcile_revision_execution_with_limit(pending, tx, result, &task, admission_limit)?;
                 }
             }
+            // A plan-recovery design dispatches on its own: in the ordinal chain
+            // it would hold, or be held by, the project's other tasks.
+            TaskKind::Design if task.created_via == CREATED_VIA_PLAN_RECOVERY => {
+                if task_accepts_execution(&task) {
+                    reconcile_work_item_execution_with_limit(
+                        tx,
+                        result,
+                        &task.id,
+                        ExecutionKind::ProjectDesign,
+                        ExecutionStatus::Ready,
+                        admission_limit,
+                    )?;
+                }
+            }
             TaskKind::ProjectTask | TaskKind::Design => {
                 if let Some(project_id) = &task.project_id {
                     project_tasks.entry(project_id.clone()).or_default().push(task);
