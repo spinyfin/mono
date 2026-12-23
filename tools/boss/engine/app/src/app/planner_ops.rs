@@ -263,6 +263,7 @@ pub(super) async fn handle_unpopulate_project(ctx: Dispatch, req: FrontendReques
         sink,
         session_id,
         request_id,
+        peer_pid,
         ..
     } = ctx;
     let FrontendRequest::UnpopulateProject { project_id, run_id } = req else {
@@ -305,6 +306,14 @@ pub(super) async fn handle_unpopulate_project(ctx: Dispatch, req: FrontendReques
         }
     };
 
+    // Worker panes do not descend from `boss_pid`, so `resolve_status_actor`
+    // would report them as `human`; classify them as `engine` explicitly.
+    let status_actor = if server_state.classify_peer(peer_pid).is_worker() {
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE
+    } else {
+        resolve_status_actor(&server_state, peer_pid)
+    };
+
     let mut deleted = Vec::new();
     let mut preserved = Vec::new();
     for task_id in &task_ids {
@@ -330,14 +339,14 @@ pub(super) async fn handle_unpopulate_project(ctx: Dispatch, req: FrontendReques
             });
             continue;
         }
-        match work_db.delete_work_item_as_actor(task_id, boss_protocol::LAST_STATUS_ACTOR_ENGINE) {
+        match work_db.delete_work_item_as_actor(task_id, status_actor) {
             Ok(tombstoned_ids) => {
                 boss_engine_runtime::audit::record_event(
                     "work_item_deleted",
                     &serde_json::json!({
                         "work_item_id": task_id,
                         "cascade_deleted_ids": tombstoned_ids.iter().filter(|tid| *tid != task_id).collect::<Vec<_>>(),
-                        "actor": "engine",
+                        "actor": status_actor,
                         "reason": "unpopulate_project",
                     }),
                 );

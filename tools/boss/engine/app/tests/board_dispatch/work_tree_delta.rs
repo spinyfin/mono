@@ -324,6 +324,106 @@ async fn release_and_unpopulate_invalidate_the_product_work_topic() {
     assert_eq!(next_invalidation_reason().await, "project_unpopulated");
 }
 
+#[tokio::test]
+async fn unpopulate_project_records_resolved_actor() {
+    let (state, _dir) = test_server_state();
+    let db = state.work_db.clone();
+    let self_pid = std::process::id() as libc::pid_t;
+    let product = boss_engine_runtime::test_support::create_test_product_named(&db, "unpopulate actor");
+    let project = db
+        .create_project(
+            boss_protocol::CreateProjectInput::builder()
+                .product_id(product.id.clone())
+                .name("Planned")
+                .goal("plan it")
+                .build(),
+        )
+        .unwrap();
+    let sink = make_session_sink();
+
+    let stage_task = |run_name: &str, task_name: &str| {
+        let run = claim_planner_run(&db, &product.id, &project.id);
+        settle_planner_run(&db, &run.id, boss_protocol::PLANNER_OUTCOME_STAGED);
+        let task = db
+            .create_chore(
+                boss_protocol::CreateChoreInput::builder()
+                    .product_id(product.id.clone())
+                    .name(format!("{run_name}: {task_name}"))
+                    .build(),
+            )
+            .expect("create chore");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET project_id = ?1, planner_run_id = ?2 WHERE id = ?3",
+                rusqlite::params![project.id, run.id, task.id],
+            )
+            .expect("tag task with planner run");
+        (run, task)
+    };
+
+    // 1. Coordinator peer is recorded as "boss".
+    state.set_boss_pid(self_pid);
+    let (boss_run, boss_task) = stage_task("boss", "Unpopulated by coordinator");
+    let mut ctx = state.dispatch_ctx(&sink, "s1", "unpopulate-boss");
+    ctx.work_db = db.clone();
+    ctx.peer_pid = Some(self_pid);
+    route(
+        ctx,
+        FrontendRequest::UnpopulateProject {
+            project_id: project.id.clone(),
+            run_id: boss_run.id.clone(),
+        },
+    )
+    .await;
+    let deleted = db
+        .get_task_including_deleted(&boss_task.id)
+        .unwrap()
+        .expect("deleted task");
+    assert_eq!(deleted.last_status_actor, boss_protocol::LAST_STATUS_ACTOR_BOSS);
+
+    // 2. Worker peer is recorded as "engine", not "human".
+    state.worker_registry.register(self_pid, "exec_unpopulate_worker");
+    let (worker_run, worker_task) = stage_task("worker", "Unpopulated by worker");
+    let mut ctx = state.dispatch_ctx(&sink, "s1", "unpopulate-worker");
+    ctx.work_db = db.clone();
+    ctx.peer_pid = Some(self_pid);
+    route(
+        ctx,
+        FrontendRequest::UnpopulateProject {
+            project_id: project.id.clone(),
+            run_id: worker_run.id.clone(),
+        },
+    )
+    .await;
+    let deleted = db
+        .get_task_including_deleted(&worker_task.id)
+        .unwrap()
+        .expect("deleted task");
+    assert_eq!(deleted.last_status_actor, boss_protocol::LAST_STATUS_ACTOR_ENGINE);
+
+    // 3. Unregistered peer without boss ancestry is recorded as "human".
+    state.worker_registry.unregister(self_pid);
+    state.set_boss_pid(999_999);
+    let (human_run, human_task) = stage_task("human", "Unpopulated by owner");
+    let mut ctx = state.dispatch_ctx(&sink, "s1", "unpopulate-human");
+    ctx.work_db = db.clone();
+    ctx.peer_pid = Some(self_pid);
+    route(
+        ctx,
+        FrontendRequest::UnpopulateProject {
+            project_id: project.id.clone(),
+            run_id: human_run.id.clone(),
+        },
+    )
+    .await;
+    let deleted = db
+        .get_task_including_deleted(&human_task.id)
+        .unwrap()
+        .expect("deleted task");
+    assert_eq!(deleted.last_status_actor, boss_protocol::LAST_STATUS_ACTOR_HUMAN);
+}
+
 #[test]
 fn same_product_reads_preserve_freshness_and_delta_sequence() {
     overlapping_reads(false);
