@@ -417,3 +417,110 @@ async fn missing_rollout_and_transient_listing_errors_only_dirty_on_change() {
     let steady = source.collect(&context).await;
     assert!(steady.snapshots.is_empty());
 }
+
+#[tokio::test]
+async fn collect_captures_main_and_secondary_pins_context_to_main_and_tags_secondary_placeholder() {
+    let (temp, main_generation, mut context) = fixture();
+    let main_root = rollout(&main_generation, "root", "gpt-6.2-sol");
+    append(&main_root, usage("2026-11-25T10:01:00Z", 120, 60, 10, 120));
+
+    let sec_root_dir = temp.path().join("secondary-chat");
+    let sec_generation = GenerationStore::new(&sec_root_dir).create().unwrap();
+    for (seq, dir, rpc) in [
+        (1, Direction::ToAgent, json!({"id":2,"method":"session/new"})),
+        (
+            2,
+            Direction::FromAgent,
+            json!({"id":2,"result":{"sessionId":"sec-root"}}),
+        ),
+    ] {
+        append(
+            &sec_generation.wire_path(),
+            serde_json::to_value(WireRecord {
+                seq,
+                ts_ms: 1_795_600_801_000,
+                dir,
+                line: rpc.to_string(),
+                invalid: None,
+            })
+            .unwrap(),
+        );
+    }
+    let sec_rollout = rollout(&sec_generation, "sec-root", "gpt-6.2-sol");
+    append(&sec_rollout, usage("2026-11-25T10:02:00Z", 450, 200, 30, 450));
+
+    let sec_record = CoordinatorTmuxRecord::builder()
+        .driver(CoordinatorDriver::Codex)
+        .session_name("boss-coordinator-dev_sec")
+        .spawn_token("codex-secondary-launch")
+        .spawn_state("created")
+        .model("gpt-6.2-sol")
+        .chat_generation_id(sec_generation.id())
+        .spawned_at(1_795_600_800)
+        .build();
+    context.secondary_sources.push(
+        InteractiveUsageSource::builder()
+            .working_directory(temp.path().join("secondary-work"))
+            .chat_store_root(sec_root_dir.clone())
+            .live_record(sec_record.clone())
+            .build(),
+    );
+
+    let source = CodexSource::default();
+    let both = source.collect(&context).await;
+    let main_id = format!("codex:{}", main_generation.id());
+    let sec_id = format!("codex:{}", sec_generation.id());
+    assert!(both.snapshots.iter().any(|s| s.session_id == main_id));
+    assert!(both.snapshots.iter().any(|s| s.session_id == sec_id));
+    assert!(
+        both.listed_session_ids
+            .as_deref()
+            .is_some_and(|ids| ids.contains(&main_id) && ids.contains(&sec_id)),
+        "complete listing must include both main and secondary sessions"
+    );
+    let live_ctx = both.live_context.expect("main live context must be reported");
+    assert_eq!(live_ctx.spawn_token, "codex-launch");
+    assert_eq!(live_ctx.observed_context_tokens, 120);
+
+    // Replace the secondary store root with a regular file so listing its
+    // generations fails while main emits a fresh snapshot in the same call.
+    append(&main_root, usage("2026-11-25T10:03:00Z", 200, 100, 20, 80));
+    std::fs::remove_dir_all(&sec_root_dir).unwrap();
+    std::fs::write(&sec_root_dir, "not a directory").unwrap();
+
+    let degraded = source.collect(&context).await;
+    assert_eq!(
+        degraded.listed_session_ids, None,
+        "a failed secondary generation listing must mark listing incomplete"
+    );
+    let main_snap = degraded
+        .snapshots
+        .iter()
+        .find(|s| s.session_id == main_id)
+        .expect("main snapshot must still be emitted");
+    assert_eq!(
+        main_snap.spawn_token.as_deref(),
+        Some("codex-launch"),
+        "main snapshot must not be altered by the secondary placeholder"
+    );
+    assert!(
+        main_snap.facts.as_ref().is_some_and(|facts| !facts.is_empty()),
+        "main snapshot facts must remain intact"
+    );
+    let placeholder = degraded
+        .snapshots
+        .iter()
+        .find(|s| s.spawn_token.as_deref() == Some("codex-secondary-launch"))
+        .expect("unlistable secondary must emit an unmeasured placeholder");
+    assert_eq!(placeholder.slices.len(), 1);
+    assert_eq!(placeholder.slices[0].driver.as_deref(), Some("codex"));
+    assert_eq!(placeholder.slices[0].source, SOURCE);
+    assert!(
+        placeholder.slices[0]
+            .usage_unavailable
+            .as_deref()
+            .is_some_and(|msg| msg.contains("Codex generations could not be listed")),
+        "unexpected unavailable reason: {:?}",
+        placeholder.slices[0].usage_unavailable
+    );
+}

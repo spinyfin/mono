@@ -409,7 +409,7 @@ impl ServerState {
     /// revoked): shuts down its `ChatService`, clears its registered PID, and
     /// kills its verified tmux session.
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "test-support")),
         expect(dead_code, reason = "no caller until the client-grpc CoordinatorService uses it")
     )]
     pub(super) async fn stop_coordinator_instance(&self, instance_id: &CoordinatorInstanceId) -> anyhow::Result<()> {
@@ -427,6 +427,10 @@ impl ServerState {
         tmux.kill_session_verified(&record.session_name, &record.spawn_token)
             .await
             .map_err(|err| anyhow::anyhow!("cannot kill coordinator instance {id_str} tmux session: {err}"))?;
+        // Capture the outgoing instance's final turns before clearing its
+        // metadata and registry slot, so usage written since the last refresh
+        // is not lost.
+        self.sync_coordinator_usage_best_effort(None).await;
         if !instance_id.is_main() {
             self.work_db
                 .clear_coordinator_instance_metadata(&id_str)

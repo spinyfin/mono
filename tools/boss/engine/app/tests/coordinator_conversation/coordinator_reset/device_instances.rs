@@ -150,12 +150,57 @@ async fn refresh_restores_the_pid_after_restart_and_drops_dead_or_missing_instan
     restarted.refresh_secondary_coordinator_pids(&tmux).await;
     assert_eq!(registered(&restarted), None, "a dead pane must lose its trust root");
 
-    // The server that spawned it still holds the PID in memory.
     f.runner.faults.lock().unwrap().pane_dead = false;
+    f.runner.faults.lock().unwrap().pane_dead_value = Some("maybe".to_owned());
+    restarted.refresh_secondary_coordinator_pids(&tmux).await;
+    assert_eq!(
+        registered(&restarted),
+        None,
+        "an unexpected pane_dead value must fail closed and drop the trust root"
+    );
+
+    f.runner.faults.lock().unwrap().pane_dead_value = None;
+    let original_token = std::mem::replace(&mut *f.runner.token.lock().unwrap(), "foreign-token".to_owned());
+    restarted.refresh_secondary_coordinator_pids(&tmux).await;
+    assert_eq!(
+        registered(&restarted),
+        None,
+        "a mismatched spawn token must fail closed and drop the trust root"
+    );
+    *f.runner.token.lock().unwrap() = original_token;
+
+    // The server that spawned it still holds the PID in memory.
     assert_eq!(registered(&f.state).as_deref(), Some(DEVICE));
     f.state.work_db.clear_coordinator_instance_metadata(DEVICE).unwrap();
     f.state.refresh_secondary_coordinator_pids(&tmux).await;
     assert_eq!(registered(&f.state), None, "a missing record must clear the PID");
+}
+
+#[tokio::test]
+async fn stopping_a_device_instance_captures_unflushed_usage() {
+    let f = spawned_device().await;
+    let paths = f.paths();
+    let config_dir = boss_engine_utils::claude_config_dir().expect("test environment must set HOME");
+    let projects_dir = boss_engine_utils::claude_projects_dir(&config_dir, &paths.working_directory);
+    std::fs::create_dir_all(&projects_dir).unwrap();
+    let transcript = concat!(
+        r#"{"type":"assistant","timestamp":"2026-11-25T10:15:00Z","message":{"id":"m-device-stop-1","model":"claude-opus-4-6","usage":{"input_tokens":80,"output_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+        "\n",
+    );
+    std::fs::write(projects_dir.join("sess-device-stop-usage.jsonl"), transcript).unwrap();
+
+    let instance = CoordinatorInstanceId::parse(DEVICE).unwrap();
+    f.state.stop_coordinator_instance(&instance).await.unwrap();
+    let _ = std::fs::remove_dir_all(&projects_dir);
+
+    let usage = f.state.work_db.usage_records_for_window(0, i64::MAX).unwrap();
+    assert!(
+        usage
+            .runs
+            .iter()
+            .any(|run| run.execution_id.ends_with("sess-device-stop-usage")),
+        "stopping a device instance must sync its unflushed usage before clearing metadata"
+    );
 }
 
 #[tokio::test]

@@ -119,6 +119,13 @@ impl TestServer {
         self.inner.refresh_secondary_coordinator_pids(tmux).await;
     }
 
+    pub async fn stop_coordinator_instance(
+        &self,
+        instance_id: &boss_engine_runtime::coordinator_tmux::CoordinatorInstanceId,
+    ) -> Result<()> {
+        self.inner.stop_coordinator_instance(instance_id).await
+    }
+
     pub fn coordinator_instance_for_pid(&self, pid: libc::pid_t) -> Option<String> {
         self.inner.coordinator_instance_for_pid(Some(pid))
     }

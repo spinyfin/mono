@@ -55,6 +55,8 @@ struct DeliveryFaults {
     legacy_absent: bool,
     /// Every pane reports as exited, the way `remain-on-exit` leaves it.
     pane_dead: bool,
+    /// Override the raw `#{pane_dead}` output (e.g. to simulate an unexpected value).
+    pane_dead_value: Option<String>,
     socket_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
@@ -106,7 +108,16 @@ impl CommandRunner for LiveCoordinatorRunner {
             Some("display-message") => match args.last().map(String::as_str) {
                 Some("#{pane_pid}") => self.pane_pid.lock().unwrap().clone(),
                 Some("#{pane_id}") => "%7\n".to_owned(),
-                Some("#{pane_dead}") if self.faults.lock().unwrap().pane_dead => "1\n".to_owned(),
+                Some("#{pane_dead}") => {
+                    let faults = self.faults.lock().unwrap();
+                    if let Some(value) = faults.pane_dead_value.clone() {
+                        format!("{value}\n")
+                    } else if faults.pane_dead {
+                        "1\n".to_owned()
+                    } else {
+                        "0\n".to_owned()
+                    }
+                }
                 _ => "0\n".to_owned(),
             },
             Some("new-session") => {

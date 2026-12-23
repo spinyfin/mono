@@ -1001,17 +1001,28 @@ pub async fn pane_pid(tmux: &Tmux, record: &CoordinatorTmuxRecord) -> Result<lib
     Ok(pid)
 }
 
-/// [`pane_pid`], refusing a dead pane. Secondary panes run with
-/// `remain-on-exit`, so a pane whose process exited still reports that PID,
-/// which the OS may since have given to an unrelated process.
+/// [`pane_pid`], refusing any pane that fails the token-verified liveness
+/// probe. Secondary panes run with `remain-on-exit`, so a pane whose process
+/// exited still reports that PID, which the OS may since have given to an
+/// unrelated process.
 pub async fn live_pane_pid(tmux: &Tmux, record: &CoordinatorTmuxRecord) -> Result<libc::pid_t> {
-    let dead = tmux
-        .display_message(&record.session_name, DisplayField::PaneDead)
-        .await?;
-    if dead.trim() == "1" {
-        anyhow::bail!("coordinator pane {} is dead", record.session_name);
+    match boss_tmux::probe_pane(tmux, &record.session_name, &record.spawn_token).await {
+        boss_tmux::PaneProbe::Alive => pane_pid(tmux, record).await,
+        boss_tmux::PaneProbe::Absent => bail!("coordinator pane {} is absent", record.session_name),
+        boss_tmux::PaneProbe::ForeignToken => {
+            bail!("coordinator pane {} carries a foreign spawn token", record.session_name)
+        }
+        boss_tmux::PaneProbe::Dead { status } => {
+            bail!(
+                "coordinator pane {} is dead (status: {})",
+                record.session_name,
+                status.as_deref().unwrap_or("none")
+            )
+        }
+        boss_tmux::PaneProbe::Unreadable { stage, error } => {
+            Err(error).with_context(|| format!("probing coordinator pane {} ({stage})", record.session_name))
+        }
     }
-    pane_pid(tmux, record).await
 }
 
 async fn confirm_existing_intent(
