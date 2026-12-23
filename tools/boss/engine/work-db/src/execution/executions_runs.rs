@@ -2246,12 +2246,13 @@ impl WorkDb {
             params![execution_id, cube_repo_id, now, normalized_error],
         )?;
 
+        crate::provider_never_reached::mark_unfinished_runs_in_tx(&tx, execution_id)?;
         let run_id = next_id("run");
         tx.execute(
             "INSERT INTO work_runs (
                 id, execution_id, agent_id, status, error_text, result_summary, transcript_path,
-                artifacts_path, created_at, started_at, finished_at
-             ) VALUES (?1, ?2, ?3, 'failed', ?4, NULL, NULL, NULL, ?5, ?5, ?5)",
+                artifacts_path, created_at, started_at, finished_at, provider_never_reached
+             ) VALUES (?1, ?2, ?3, 'failed', ?4, NULL, NULL, NULL, ?5, ?5, ?5, 1)",
             params![run_id, execution_id, agent_id, normalized_error, now],
         )?;
 

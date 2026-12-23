@@ -2779,5 +2779,52 @@ fn actual_driver_spawn_prefix_pins_boss_and_cube_before_path_decoys() {
     }
 }
 
+#[tokio::test]
+async fn missing_lease_before_start_worker_marks_the_unfinished_run() {
+    let workspace = TempDir::new().unwrap();
+    let (spawner, weak, cfg, work_db) = spawn_test_env(&workspace);
+    let product = create_test_product_with_repo(&work_db, "Boss", Some("git@example.com:foo.git"));
+    let chore = create_test_chore(&work_db, product.id.clone(), "Missing lease");
+    let ready = create_ready_chore_execution(&work_db, chore.id.clone());
+    let (mut execution, run) = work_db
+        .start_execution_run(
+            &ready.id,
+            "worker-1",
+            "foo",
+            "lease-1",
+            "foo-agent-001",
+            workspace.path().to_str().unwrap(),
+        )
+        .unwrap();
+    execution.cube_lease_id = None;
+
+    let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+        workspace.path().join("feature-flags.toml"),
+    ));
+    let runner = PaneSpawnRunner::new(cfg, work_db.clone(), flags);
+    bind_runner(&runner, weak, &spawner);
+    let chore_item = work_db.get_work_item(&chore.id).unwrap();
+    let err = runner
+        .run_execution("worker-1", &execution, &chore_item, workspace.path(), Some("change-1"))
+        .await
+        .expect_err("a leased kind without a lease must fail before start_worker");
+    assert!(err.to_string().contains("missing cube_lease_id"), "got {err:#}");
+    work_db
+        .finish_execution_run(
+            boss_protocol::FinishExecutionRunInput::builder()
+                .execution_id(&execution.id)
+                .run_id(&run.id)
+                .execution_status(ExecutionStatus::Failed)
+                .run_status("failed")
+                .error_text(format!("{err:#}"))
+                .build(),
+        )
+        .unwrap();
+    assert!(
+        work_db.run_provider_never_reached(&run.id).unwrap(),
+        "failing before the spawner is asked to start is confirmed never-reached evidence"
+    );
+}
+
 #[path = "spawn_confirmation_tests.rs"]
 mod spawn_confirmation_tests;

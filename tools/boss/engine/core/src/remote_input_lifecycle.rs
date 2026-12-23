@@ -84,6 +84,9 @@ where
         Err(error) => {
             work_db.mark_remote_input_safe(&mut item)?;
             discard(exec, work_db, &item).await;
+            if let Err(mark_err) = work_db.mark_unfinished_run_provider_never_reached(execution_id) {
+                tracing::warn!(execution_id, ?mark_err, "failed to mark run as provider never reached");
+            }
             return Err(error);
         }
     };

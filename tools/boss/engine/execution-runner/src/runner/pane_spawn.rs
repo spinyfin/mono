@@ -604,6 +604,42 @@ pub fn launch_experiment_directives(
 #[path = "pane_spawn/launch_options_tests.rs"]
 mod launch_options_tests;
 
+/// Marks the unfinished run if spawn returns before the host is asked to start.
+struct ProviderNeverReachedOnDrop<'a> {
+    db: &'a WorkDb,
+    execution_id: &'a str,
+    armed: bool,
+}
+
+impl<'a> ProviderNeverReachedOnDrop<'a> {
+    fn new(db: &'a WorkDb, execution_id: &'a str) -> Self {
+        Self {
+            db,
+            execution_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProviderNeverReachedOnDrop<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Err(err) = self.db.mark_unfinished_run_provider_never_reached(self.execution_id) {
+            tracing::warn!(
+                execution_id = %self.execution_id,
+                ?err,
+                "failed to mark run as provider never reached"
+            );
+        }
+    }
+}
+
 /// `ExecutionRunner` that writes per-lease configuration, starts a detached
 /// tmux worker, and registers its pid for hook-event correlation. The macOS
 /// app may attach a viewer after the worker starts.
@@ -1110,6 +1146,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         // "pane spawned for execution", so a slow spawn names its step.
         let spawn_began = std::time::Instant::now();
         let mut pre_pane = PrePaneTimings::default();
+        let mut never_reached = ProviderNeverReachedOnDrop::new(&self.work_db, &execution.id);
         let factory = self
             .server_state
             .get()
@@ -1249,6 +1286,7 @@ impl ExecutionRunner for PaneSpawnRunner {
                 reason = %reason,
                 "pr_review execution deferred before spawn"
             );
+            never_reached.disarm();
             return Ok(RunOutcome {
                 wait_state: RunWaitState::Deferred,
                 result_summary: Some(format!("Review deferred: {reason}")),
@@ -1723,6 +1761,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         )?;
         self.work_db.begin_prompt_confirmation(&execution.id)?;
         let pane_start_began = std::time::Instant::now();
+        never_reached.disarm();
         let started = spawner
             .start_worker(
                 StartWorkerInput::builder()

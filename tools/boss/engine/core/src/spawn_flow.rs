@@ -392,9 +392,9 @@ async fn start_tmux_worker(
             &spawn_token,
         )
         .context("recording tmux spawn intent")
-        .map_err(StartWorkerError::Tmux)?;
+        .map_err(StartWorkerError::TmuxNotStarted)?;
     if !intent_recorded {
-        return Err(StartWorkerError::Tmux(anyhow!(
+        return Err(StartWorkerError::TmuxNotStarted(anyhow!(
             "no active run accepted tmux spawn intent for execution {execution_id}"
         )));
     }
@@ -414,8 +414,9 @@ async fn start_tmux_worker(
     crate::tmux_session_options::prepare_server(host.tmux())
         .await
         .context("preparing Boss tmux server before creating worker session")
-        .map_err(StartWorkerError::Tmux)?;
-    host.tmux()
+        .map_err(StartWorkerError::TmuxNotStarted)?;
+    if let Err(err) = host
+        .tmux()
         .new_session(&NewSession {
             name: host.session_name().to_owned(),
             environment,
@@ -423,8 +424,9 @@ async fn start_tmux_worker(
             command: pane_launch.tmux_command(command),
         })
         .await
-        .context("creating detached tmux session")
-        .map_err(StartWorkerError::Tmux)?;
+    {
+        return Err(tmux_new_session_failure(host, err).await);
+    }
     crate::tmux_session_options::apply(host.tmux(), host.session_name())
         .await
         .context("applying Boss worker tmux session options")
@@ -496,6 +498,19 @@ async fn start_tmux_worker(
     Ok(pane_pid)
 }
 
+/// A failed `new_session` is `TmuxNotStarted` only when the session is
+/// confirmed absent. An existing session, or a list-sessions error, leaves
+/// the worker possibly live.
+async fn tmux_new_session_failure(host: &TmuxWorkerHost, err: anyhow::Error) -> StartWorkerError {
+    let err = err.context("creating detached tmux session");
+    match host.tmux().list_sessions().await {
+        Ok(sessions) if sessions.iter().all(|session| session.name != host.session_name()) => {
+            StartWorkerError::TmuxNotStarted(err)
+        }
+        _ => StartWorkerError::Tmux(err),
+    }
+}
+
 pub use boss_execution_runner::host::{StartWorkerInput, StartWorkerTimings, StartedWorker};
 
 #[derive(Debug, Error)]
@@ -514,6 +529,8 @@ pub enum StartWorkerError {
     ProgressIngress(String),
     #[error("tmux-hosted worker spawn: {0:#}")]
     Tmux(#[source] anyhow::Error),
+    #[error("tmux-hosted worker spawn never started: {0:#}")]
+    TmuxNotStarted(#[source] anyhow::Error),
     #[error("ACP worker session setup: {0}")]
     AcpWorker(String),
     #[error("ACP worker session setup: {error}; process teardown unconfirmed: {reason}")]
@@ -570,7 +587,18 @@ impl StartWorkerError {
             Self::AcpWorker(_) => "acp_worker",
             Self::AcpWorkerAbortFailed { .. } => "acp_worker_abort_failed",
             Self::Tmux(_) => "tmux_host",
+            Self::TmuxNotStarted(_) => "tmux_not_started",
         }
+    }
+
+    /// Confirmed that this refusal happened before a worker process could
+    /// reach a model provider. Unconfirmed aborts and post-session tmux
+    /// failures stay unmarked.
+    pub fn provider_never_reached(&self) -> bool {
+        matches!(
+            self,
+            Self::WriteFiles(_) | Self::ProgressIngress(_) | Self::ProgressFidelity(_) | Self::TmuxNotStarted(_)
+        )
     }
 
     /// The specific thing this step rejected, with the generic wrapper
@@ -759,7 +787,16 @@ pub async fn start_worker<S: WorkerSpawner + ?Sized>(
             run_id: input.run_id.clone(),
         }
     });
-    start_worker_armed(spawner, input, spawn_timeout).await
+    let run_id = input.run_id.clone();
+    let result = start_worker_armed(spawner, input, spawn_timeout).await;
+    if let Err(err) = &result
+        && err.provider_never_reached()
+        && let Some(db) = spawner.work_db()
+        && let Err(mark_err) = db.mark_unfinished_run_provider_never_reached(&run_id)
+    {
+        tracing::warn!(run_id, ?mark_err, "failed to mark run as provider never reached");
+    }
+    result
 }
 
 /// Disarms a run's pre-registration hook buffer on drop.
@@ -960,7 +997,7 @@ async fn start_worker_armed<S: WorkerSpawner + ?Sized>(
     let tmux_socket_path = tmux_host
         .socket_path()
         .ok_or_else(|| {
-            StartWorkerError::Tmux(anyhow!(
+            StartWorkerError::TmuxNotStarted(anyhow!(
                 "tmux host for {} has no socket path; cannot attach a viewer",
                 input.run_id
             ))
