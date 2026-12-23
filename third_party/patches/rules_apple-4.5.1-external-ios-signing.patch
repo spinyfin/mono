@@ -1,0 +1,16 @@
+diff --git a/apple/internal/ios_rules.bzl b/apple/internal/ios_rules.bzl
+--- a/apple/internal/ios_rules.bzl
++++ b/apple/internal/ios_rules.bzl
+@@ -438,7 +438,11 @@
+         ),
+     )
+ 
+-    if platform_prerequisites.platform.is_device:
++    # External signing embeds the local profile after Bazel produces the bundle.
++    if platform_prerequisites.platform.is_device and (
++        provisioning_profile or
++        "disable_legacy_signing" not in features
++    ):
+         processor_partials.append(
+             partials.provisioning_profile_partial(
+                 actions = actions,

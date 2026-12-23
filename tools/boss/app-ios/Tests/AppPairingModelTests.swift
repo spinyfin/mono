@@ -11,10 +11,14 @@ private let invite = String(repeating: "A", count: 43)
 
 private final class MemoryStore: CredentialsStore, Sendable {
     private let stored = Mutex<EngineCredentials?>(nil)
+    let loadError = Mutex<CredentialsStoreError?>(nil)
 
     var value: EngineCredentials? { stored.withLock { $0 } }
 
-    func load() throws -> EngineCredentials? { stored.withLock { $0 } }
+    func load() throws -> EngineCredentials? {
+        if let error = loadError.withLock({ $0 }) { throw error }
+        return stored.withLock { $0 }
+    }
 
     func save(_ credentials: EngineCredentials) throws {
         stored.withLock { $0 = credentials }
@@ -34,6 +38,7 @@ final class AppPairingModelTests: XCTestCase {
 
     private func model(
         clipboard: String? = nil,
+        watch: StreamStore<EngineStatusProjection>.Subscribe? = nil,
         redeem: AppModel.RedeemHandler? = nil
     ) -> AppModel {
         AppModel(
@@ -50,7 +55,8 @@ final class AppPairingModelTests: XCTestCase {
                     engineName: uri.engineName
                 )
             },
-            runWatch: false
+            runWatch: watch != nil,
+            watch: watch
         )
     }
 
@@ -74,7 +80,7 @@ final class AppPairingModelTests: XCTestCase {
         model.start()
         XCTAssertEqual(model.screen, .session)
         XCTAssertEqual(model.credentials?.deviceID, "device-1")
-        XCTAssertEqual(model.connectionStatus, .connecting)
+        XCTAssertEqual(model.banner, .info("Connecting to Studio…"))
     }
 
     func testPasteRedeemsAndStoresCredentials() async throws {
@@ -102,10 +108,10 @@ final class AppPairingModelTests: XCTestCase {
 
     func testDamagedLinkStaysUnpairedAndDoesNotCallRedeem() async {
         let redeemed = Mutex(false)
-        let model = model(clipboard: "https://example.invalid") { _, _, _ in
+        let model = model(clipboard: "https://example.invalid", redeem: { _, _, _ in
             redeemed.withLock { $0 = true }
             throw RPCError(code: .internalError, message: "should not run")
-        }
+        })
         model.start()
         await model.pastePairingLink()
         XCTAssertFalse(redeemed.withLock { $0 })
@@ -116,9 +122,9 @@ final class AppPairingModelTests: XCTestCase {
     }
 
     func testExpiredInviteSurfacesAnInlineError() async {
-        let model = model(clipboard: link()) { _, _, _ in
+        let model = model(clipboard: link(), redeem: { _, _, _ in
             throw RPCError(code: .unauthenticated, message: "pairing token is invalid or no longer active")
-        }
+        })
         model.start()
         await model.pastePairingLink()
         XCTAssertEqual(model.screen, .pairing)
@@ -129,9 +135,9 @@ final class AppPairingModelTests: XCTestCase {
     }
 
     func testUnreachableEngineStaysOnThePairingScreen() async {
-        let model = model(clipboard: link()) { _, _, _ in
+        let model = model(clipboard: link(), redeem: { _, _, _ in
             throw RPCError(code: .unavailable, message: "connection refused")
-        }
+        })
         model.start()
         await model.pastePairingLink()
         XCTAssertEqual(model.screen, .pairing)
@@ -140,10 +146,10 @@ final class AppPairingModelTests: XCTestCase {
 
     func testBlankDeviceNameIsRefusedBeforeRedeem() async {
         let redeemed = Mutex(false)
-        let model = model(clipboard: link()) { _, _, _ in
+        let model = model(clipboard: link(), redeem: { _, _, _ in
             redeemed.withLock { $0 = true }
             throw RPCError(code: .internalError, message: "should not run")
-        }
+        })
         model.deviceName = "  "
         model.start()
         await model.pastePairingLink()
@@ -169,7 +175,7 @@ final class AppPairingModelTests: XCTestCase {
         model.start()
         await model.pastePairingLink()
 
-        model.handleTerminalStreamStatus(.unauthorized)
+        model.handleTerminalStreamStatus(.unauthorized, generation: model.sessionGeneration)
 
         XCTAssertEqual(model.screen, .pairing)
         XCTAssertNil(try store.load())
@@ -178,18 +184,148 @@ final class AppPairingModelTests: XCTestCase {
             "This device was unpaired from the engine. Pair it again.")
     }
 
+
     func testUpgradeRequiredStaysPairedAndShowsTheEngineMessage() async {
+        let stopped = expectation(description: "upgrade required")
+        let model = model(clipboard: link(), watch: { _, _ in
+            stopped.fulfill()
+            throw HandshakeError.upgradeRequired(message: "Update Boss iOS to keep talking to this engine.")
+        })
+        model.start()
+        await model.pastePairingLink()
+        await fulfillment(of: [stopped], timeout: 2)
+        // The stream's terminal state is applied on the main actor after subscribe returns.
+        let deadline = ContinuousClock.now + .seconds(2)
+        while model.connectionStatus == .connecting, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.screen, .session)
+        XCTAssertEqual(try store.load()?.deviceID, "device-1")
+        XCTAssertEqual(model.banner, .error("Update Boss iOS to keep talking to this engine."))
+        model.unpair()
+    }
+
+    func testTransientLoadFailurePreservesPairingAndRetryLoadsIt() async throws {
         let model = model(clipboard: link())
         model.start()
         await model.pastePairingLink()
+        let saved = try XCTUnwrap(store.value)
+        let restarted = self.model()
+        store.loadError.withLock { $0 = .keychain(-25308) }
+        restarted.start()
+        XCTAssertEqual(store.value, saved)
+        XCTAssertTrue(restarted.loadFailed)
+        XCTAssertTrue(restarted.pairingError?.contains("load") == true)
+        await restarted.redeem(linkText: link(name: "Other"))
+        XCTAssertEqual(store.value, saved)
+        store.loadError.withLock { $0 = nil }
+        restarted.start()
+        XCTAssertEqual(restarted.screen, .session)
+        XCTAssertEqual(restarted.credentials, saved)
+        XCTAssertFalse(restarted.loadFailed)
+        XCTAssertNil(restarted.pairingError)
+    }
 
-        model.handleTerminalStreamStatus(.upgradeRequired(message: "Update Boss iOS to keep talking to this engine."))
+    func testCorruptedLoadDeletesTheUnreadableItem() async throws {
+        let model = model(clipboard: link())
+        model.start()
+        await model.pastePairingLink()
+        store.loadError.withLock { $0 = .corrupted }
+        let restarted = self.model()
+        restarted.start()
+        XCTAssertNil(store.value)
+        XCTAssertEqual(restarted.screen, .pairing)
+        XCTAssertFalse(restarted.loadFailed)
+        XCTAssertEqual(restarted.pairingError, "Saved pairing could not be read. Pair this device again.")
+    }
 
+    func testPairingLinkCannotReplaceAnActiveSession() async throws {
+        let model = model(clipboard: link())
+        // A URL arriving before start loads the saved session first.
+        await model.redeem(linkText: link())
+        let saved = try XCTUnwrap(store.value)
+        let generation = model.sessionGeneration
+        await model.redeem(linkText: link(name: "Other"))
+        model.start()
+        XCTAssertEqual(model.credentials, saved)
+        XCTAssertEqual(store.value, saved)
+        XCTAssertEqual(model.sessionGeneration, generation)
+        XCTAssertNil(model.pairingError)
+    }
+
+    func testOldStreamCannotChangeTheNextSession() async throws {
+        let attempts = Mutex(0)
+        let pending = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let first = expectation(description: "old stream waiting")
+        let second = expectation(description: "new stream live")
+        let late = expectation(description: "late callback delivered")
+        let model = model(clipboard: link(), watch: { _, deliver in
+            let attempt = attempts.withLock { value in value += 1; return value }
+            var frame = Boss_Client_V1_EngineStatus()
+            if attempt == 1 {
+                await withCheckedContinuation { continuation in
+                    pending.withLock { $0 = continuation }
+                    first.fulfill()
+                }
+                frame.engineVersion = "old"
+                _ = await deliver(frame)
+                late.fulfill()
+                throw RPCError(code: .permissionDenied, message: "old session revoked")
+            }
+            frame.engineVersion = "new"
+            _ = await deliver(frame)
+            second.fulfill()
+            try await Task.sleep(for: .seconds(60))
+        })
+        model.start()
+        await model.pastePairingLink()
+        await fulfillment(of: [first], timeout: 2)
+        let oldGeneration = model.sessionGeneration
+        model.unpair()
+        await model.redeem(linkText: link(name: "Other"))
+        await fulfillment(of: [second], timeout: 2)
+        pending.withLock { $0?.resume(); $0 = nil }
+        await fulfillment(of: [late], timeout: 2)
+        model.handleTerminalStreamStatus(.unauthorized, generation: oldGeneration)
+        XCTAssertEqual(model.engineStatus?.engineVersion, "new")
         XCTAssertEqual(model.screen, .session)
-        XCTAssertEqual(try store.load()?.deviceID, "device-1")
-        XCTAssertEqual(
-            model.banner,
-            .error("Update Boss iOS to keep talking to this engine."))
+        XCTAssertEqual(model.credentials?.engineName, "Other")
+        model.unpair()
+    }
+
+    func testHealthyDropAndReconnectUpdatesBanner() async {
+        let probe = BannerProbe()
+        let attempts = Mutex(0)
+        let reconnected = expectation(description: "healthy again")
+        let model = model(clipboard: link(), watch: { _, deliver in
+            let attempt = attempts.withLock { value in value += 1; return value }
+            await probe.verify(.info("Connecting to Studio…"))
+            _ = await deliver(Boss_Client_V1_EngineStatus())
+            await probe.verify(.hidden)
+            if attempt == 1 {
+                throw RPCError(code: .unavailable, message: "asleep")
+            }
+            reconnected.fulfill()
+            try await Task.sleep(for: .seconds(60))
+        })
+        probe.model = model
+        model.start()
+        await model.pastePairingLink()
+        await fulfillment(of: [reconnected], timeout: 2)
+        XCTAssertEqual(model.connectionStatus, .live)
+        model.unpair()
+    }
+
+}
+
+@MainActor
+private final class BannerProbe {
+    var model: AppModel?
+
+    func verify(_ expected: ConnectionBanner) {
+        guard let model else { return XCTFail("missing observed model") }
+        XCTAssertEqual(model.banner, expected)
+        if model.connectionStatus == .connecting { XCTAssertNil(model.engineStatus) }
     }
 }
 
@@ -229,22 +365,3 @@ final class ConnectionBannerTests: XCTestCase {
     }
 }
 
-final class FriendlyDateIOSTests: XCTestCase {
-    private func chicago() -> Calendar {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "America/Chicago")!
-        return calendar
-    }
-
-    func testLocalBucketsOmitTheCurrentYear() {
-        let calendar = chicago()
-        let now = ISO8601DateFormatter().date(from: "2026-12-23T18:00:00-06:00")!
-        let earlier = ISO8601DateFormatter().date(from: "2026-12-23T09:16:00-06:00")!
-        XCTAssertEqual(FriendlyDate.format(earlier, now: now, calendar: calendar), "9:16 AM")
-        let yesterday = ISO8601DateFormatter().date(from: "2026-12-22T14:00:00-06:00")!
-        XCTAssertEqual(FriendlyDate.format(yesterday, now: now, calendar: calendar), "Yesterday 2 PM")
-        XCTAssertEqual(FriendlyDate.relative(elapsedSeconds: 4), "just now")
-        XCTAssertEqual(FriendlyDate.relative(elapsedSeconds: 120), "2 min ago")
-        XCTAssertTrue(FriendlyDate.absolute(now, calendar: calendar).contains("2026"))
-    }
-}

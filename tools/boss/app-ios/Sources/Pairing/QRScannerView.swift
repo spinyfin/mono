@@ -84,6 +84,8 @@ final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputOb
     private let capture = QRCaptureSession()
     private var preview: AVCaptureVideoPreviewLayer?
     private var handled = false
+    private var stopped = false
+    private var configured = false
     private let closeButton = UIButton(type: .system)
     private let statusLabel = UILabel()
 
@@ -99,8 +101,15 @@ final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputOb
         preview?.frame = view.bounds
     }
 
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        stopped = false
+        if configured { attachPreviewAndStart() }
+    }
+
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        stopped = true
         capture.stop()
     }
 
@@ -155,16 +164,24 @@ final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputOb
                     self.show(error)
                     return
                 }
-                self.capture.attachDelegate(self)
-                let layer = AVCaptureVideoPreviewLayer(session: self.capture.session)
-                layer.videoGravity = .resizeAspectFill
-                layer.frame = self.view.bounds
-                self.view.layer.insertSublayer(layer, at: 0)
-                self.preview = layer
-                self.statusLabel.text = "Point the camera at the pairing QR code."
-                self.capture.startRunning()
+                self.configured = true
+                self.attachPreviewAndStart()
             }
         }
+    }
+
+    private func attachPreviewAndStart() {
+        guard !stopped, !handled else { return }
+        if preview == nil {
+            capture.attachDelegate(self)
+            let layer = AVCaptureVideoPreviewLayer(session: capture.session)
+            layer.videoGravity = .resizeAspectFill
+            layer.frame = view.bounds
+            view.layer.insertSublayer(layer, at: 0)
+            preview = layer
+        }
+        statusLabel.text = "Point the camera at the pairing QR code."
+        capture.startRunning()
     }
 
     private func show(_ message: String) {
@@ -190,7 +207,7 @@ final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputOb
     }
 
     private func handle(_ value: String) {
-        guard !handled else { return }
+        guard !handled, !stopped else { return }
         handled = true
         capture.stop()
         onCode?(value)

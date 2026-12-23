@@ -44,8 +44,8 @@ public enum StreamStatus: Equatable, Sendable {
 @Observable
 public final class StreamStore<Projection: StreamProjection> {
     /// Hands a frame to the store; `false` means stop reading this subscription.
-    typealias Deliver = @Sendable (Projection.Frame) async -> Bool
-    typealias Subscribe = @Sendable (Boss_Client_V1_Cursor?, @escaping Deliver) async throws -> Void
+    public typealias Deliver = @Sendable (Projection.Frame) async -> Bool
+    public typealias Subscribe = @Sendable (Boss_Client_V1_Cursor?, @escaping Deliver) async throws -> Void
 
     public private(set) var projection: Projection
     public private(set) var status: StreamStatus = .idle
@@ -74,6 +74,11 @@ public final class StreamStore<Projection: StreamProjection> {
         self.projection = projection
         self.retrier = retrier
         self.subscribe = subscribe
+    }
+
+    /// Creates a stream using the standard reconnect backoff.
+    public convenience init(projection: Projection, subscribe: @escaping Subscribe) {
+        self.init(projection: projection, retrier: Retrier(policy: .untilCancelled), subscribe: subscribe)
     }
 
     /// Subscribes until the task is cancelled, or until a failure retrying

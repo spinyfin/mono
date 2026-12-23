@@ -36,10 +36,10 @@ usage() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --team) TEAM="${2:-}"; shift 2 ;;
-    --identity) IDENTITY="${2:-}"; shift 2 ;;
-    --profile) PROFILE="${2:-}"; shift 2 ;;
-    --device) DEVICE="${2:-}"; shift 2 ;;
+    --team) [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 requires a value"; TEAM="$2"; shift 2 ;;
+    --identity) [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 requires a value"; IDENTITY="$2"; shift 2 ;;
+    --profile) [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 requires a value"; PROFILE="$2"; shift 2 ;;
+    --device) [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 requires a value"; DEVICE="$2"; shift 2 ;;
     --skip-install) SKIP_INSTALL=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;
@@ -64,6 +64,7 @@ done
 build_flags=(
   --ios_multi_cpus=arm64
   --apple_platform_type=ios
+  --features=disable_legacy_signing
   --remote_download_outputs=toplevel
 )
 
@@ -107,8 +108,6 @@ log "app $app"
 
 cp "$PROFILE" "$app/embedded.mobileprovision"
 security cms -D -i "$PROFILE" > "$work/profile.plist"
-plutil -extract Entitlements xml1 -o "$work/entitlements.plist" "$work/profile.plist" \
-  || die "the provisioning profile has no Entitlements dictionary"
 
 profile_team=$(plutil -extract Entitlements.com.apple.developer.team-identifier raw -o - "$work/profile.plist" 2>/dev/null || true)
 if [[ -z $profile_team ]]; then
@@ -119,6 +118,22 @@ fi
 application_id=$(plutil -extract Entitlements.application-identifier raw -o - "$work/profile.plist" 2>/dev/null || true)
 [[ $application_id == "$TEAM.dev.spinyfin.bossios" ]] \
   || die "profile application-identifier is ${application_id:-missing}; expected $TEAM.dev.spinyfin.bossios"
+
+# A profile permits wildcard groups; the app must claim concrete identifiers.
+python3 -c '
+import plistlib, sys
+profile_path, output_path, application_id, team = sys.argv[1:]
+with open(profile_path, "rb") as source:
+    permitted = plistlib.load(source)["Entitlements"]
+entitlements = {
+    "application-identifier": application_id,
+    "com.apple.developer.team-identifier": team,
+    "get-task-allow": permitted.get("get-task-allow", False),
+    "keychain-access-groups": [application_id],
+}
+with open(output_path, "wb") as output:
+    plistlib.dump(entitlements, output)
+' "$work/profile.plist" "$work/entitlements.plist" "$application_id" "$TEAM"
 
 log "signing with $IDENTITY"
 codesign --force --sign "$IDENTITY" --entitlements "$work/entitlements.plist" "$app"
@@ -131,8 +146,8 @@ echo "$dump" | grep -E -q 'Authority=Apple (Development|iPhone Developer):' \
 log "signature ok (Apple Development, team $TEAM)"
 
 if ((SKIP_INSTALL)); then
-  staged=/tmp/Boss.app
-  rm -rf "$staged"
+  stage_dir=$(mktemp -d "${TMPDIR:-/tmp}/boss-ios-signed.XXXXXX")
+  staged=$stage_dir/Boss.app
   cp -R "$app" "$staged"
   log "skipping install; signed app copied to $staged"
   exit 0
@@ -141,7 +156,7 @@ fi
 pick_device() {
   local json=$work/devices.json
   xcrun devicectl list devices --json-output "$json" >/dev/null
-  python3 - "$json" "$1" <<'PY'
+  python3 -c '
 import json, sys
 path, wanted = sys.argv[1], sys.argv[2]
 data = json.load(open(path))
@@ -156,7 +171,7 @@ for device in devices:
     if "iphone" not in product.lower() and platform.lower() not in ("ios", "iphoneos"):
         continue
     tunnel = str(connection.get("tunnelState") or "").lower()
-    if tunnel in ("unavailable", "disconnected"):
+    if tunnel == "unavailable":
         continue
     udid = device.get("identifier") or hardware.get("udid") or device.get("coreDeviceIdentifier") or ""
     name = props.get("name") or hardware.get("name") or udid
@@ -183,7 +198,7 @@ print("more than one device is connected; pass --device UDID:", file=sys.stderr)
 for udid, name, transport in usable:
     print(f"  {name}  {udid}  {transport}", file=sys.stderr)
 sys.exit(2)
-PY
+' "$json" "$1"
 }
 
 udid=$(pick_device "$DEVICE") || exit $?

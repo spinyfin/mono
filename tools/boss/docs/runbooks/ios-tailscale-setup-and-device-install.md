@@ -52,7 +52,13 @@ Use the quoted `Apple Development: … (TEAMID)` line. The ten characters in the
 
 Unlock the iPhone, connect it over USB (Wi-Fi pairing also works after the first USB pair), and accept the trust prompt on both sides. Xcode → Window → Devices and Simulators should list it as connected.
 
-### 3. Build, sign, and install
+### 3. Enable Developer Mode
+
+On the iPhone, open Settings → Privacy & Security → Developer Mode and turn it on. Restart when prompted, then unlock the iPhone and confirm **Turn On** after the restart. If the setting is not visible yet, connect the phone to Xcode → Devices and Simulators first.
+
+Developer Mode is separate from trusting this Mac and trusting the developer certificate.
+
+### 4. Build, sign, and install
 
 From a checkout of this repository:
 
@@ -63,9 +69,9 @@ tools/boss/app-ios/scripts/install-on-iphone.sh \
   --profile "$HOME/Library/MobileDevice/Provisioning Profiles/BossIOS.mobileprovision"
 ```
 
-The script builds `//tools/boss/app-ios:BossIOS` for `arm64` with `--remote_download_outputs=toplevel`, embeds the profile, signs with that identity, checks `codesign -dv` is Apple Development for that team (not ad-hoc), and runs `xcrun devicectl device install app`.
+The script builds `//tools/boss/app-ios:BossIOS` for `arm64` with `--features=disable_legacy_signing` and `--remote_download_outputs=toplevel`, embeds the profile, signs with that identity, checks `codesign -dv` is Apple Development for that team (not ad-hoc), and runs `xcrun devicectl device install app`.
 
-If more than one device is connected, pass `--device <UDID-or-name>`. To sign without installing, pass `--skip-install`; the signed app is copied to `/tmp/Boss.app`.
+If more than one device is connected, pass `--device <UDID-or-name>`. To sign without installing, pass `--skip-install`; the signed app is copied into a unique `boss-ios-signed.*` temporary directory, and the script prints its path.
 
 The same values can be set as `BOSS_IOS_DEVELOPMENT_TEAM`, `BOSS_IOS_CODESIGN_IDENTITY`, `BOSS_IOS_PROVISIONING_PROFILE`, and `BOSS_IOS_DEVICE`.
 
@@ -134,4 +140,5 @@ To use your own certificate instead, set `BOSS_CLIENT_TLS_CERT` and `BOSS_CLIENT
 | `install-on-iphone.sh` says the profile application-identifier does not match | The profile is for a different bundle id. It must be `TEAMID.dev.spinyfin.bossios`.                                                 |
 | `devicectl` cannot find a device                                              | Unlock the iPhone, trust this Mac, and confirm it in Xcode → Devices. Pass `--device` when more than one is connected.              |
 | Camera scan does nothing                                                      | Settings → Boss → Camera. You can still paste the pairing link.                                                                     |
+| "Developer Mode Required" on the iPhone                                       | Settings → Privacy & Security → Developer Mode → enable, restart, then confirm **Turn On** after unlocking.                         |
 | "Untrusted Developer" on the iPhone                                           | Settings → General → VPN & Device Management → enable the developer app.                                                            |

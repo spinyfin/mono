@@ -28,8 +28,13 @@ final class AppModel {
     private(set) var pairingError: String?
     private(set) var pairingInProgress = false
     private(set) var revocationNotice: String?
-    private(set) var connectionStatus: StreamStatus = .idle
-    private(set) var engineStatus: Boss_Client_V1_EngineStatus?
+    private(set) var statusStore: StreamStore<EngineStatusProjection>?
+    var connectionStatus: StreamStatus { statusStore?.status ?? .idle }
+    var engineStatus: Boss_Client_V1_EngineStatus? {
+        connectionStatus == .live ? statusStore?.projection.latest : nil
+    }
+    private(set) var loadFailed = false
+    @ObservationIgnored private(set) var sessionGeneration = 0
     var deviceName: String
 
     let identity: ClientIdentity
@@ -38,6 +43,7 @@ final class AppModel {
     @ObservationIgnored private let clipboard: () -> String?
     @ObservationIgnored private let redeemHandler: RedeemHandler
     @ObservationIgnored private let runWatch: Bool
+    @ObservationIgnored private let watch: StreamStore<EngineStatusProjection>.Subscribe?
     @ObservationIgnored private var channel: BossChannelManager?
     @ObservationIgnored private var sessionTask: Task<Void, Never>?
 
@@ -49,7 +55,8 @@ final class AppModel {
         redeem: @escaping RedeemHandler = { link, name, identity in
             try await BossChannelManager.redeem(link, deviceName: name, identity: identity)
         },
-        runWatch: Bool = true
+        runWatch: Bool = true,
+        watch: StreamStore<EngineStatusProjection>.Subscribe? = nil
     ) {
         self.store = store
         self.identity = identity
@@ -57,6 +64,7 @@ final class AppModel {
         self.clipboard = clipboard
         self.redeemHandler = redeem
         self.runWatch = runWatch
+        self.watch = watch
     }
 
     /// Bundle version sent in Handshake and RedeemPairingToken.
@@ -68,6 +76,9 @@ final class AppModel {
     }
 
     func start() {
+        guard screen != .session, !pairingInProgress else { return }
+        loadFailed = false
+        pairingError = nil
         do {
             if let credentials = try store.load() {
                 self.credentials = credentials
@@ -75,9 +86,12 @@ final class AppModel {
                 beginSession(with: credentials)
                 return
             }
+        } catch CredentialsStoreError.corrupted {
+            unpair(reason: .corrupted)
+            return
         } catch {
-            pairingError = Self.describe(error)
-            try? store.delete()
+            loadFailed = true
+            pairingError = "Could not load the saved pairing. Unlock this iPhone and retry."
         }
         screen = .pairing
     }
@@ -92,7 +106,8 @@ final class AppModel {
     }
 
     func redeem(linkText: String) async {
-        guard !pairingInProgress else { return }
+        if screen == .launching { start() }
+        guard screen == .pairing, !loadFailed, !pairingInProgress else { return }
         pairingError = nil
         let uri: PairingURI
         do {
@@ -106,10 +121,12 @@ final class AppModel {
             pairingError = "Give this iPhone a name so the engine can list it."
             return
         }
+        let generation = sessionGeneration
         pairingInProgress = true
         defer { pairingInProgress = false }
         do {
             let credentials = try await redeemHandler(uri, name, identity)
+            guard generation == sessionGeneration, screen == .pairing else { return }
             try store.save(credentials)
             self.credentials = credentials
             revocationNotice = nil
@@ -122,13 +139,13 @@ final class AppModel {
     }
 
     func unpair(reason: UnpairReason = .user) {
+        sessionGeneration += 1
         sessionTask?.cancel()
         sessionTask = nil
         let channel = self.channel
         self.channel = nil
         credentials = nil
-        engineStatus = nil
-        connectionStatus = .idle
+        statusStore = nil
         try? store.delete()
         screen = .pairing
         switch reason {
@@ -151,18 +168,11 @@ final class AppModel {
     /// scene becomes active; stream stores then resume from their cursors.
     func handleScenePhase(_ phase: ScenePhase) {
         guard phase == .active, screen == .session else { return }
-        Task { await channel?.disconnect() }
-    }
-
-    func applyEngineStatus(_ status: Boss_Client_V1_EngineStatus) {
-        engineStatus = status
-        connectionStatus = .live
-    }
-
-    func handleTerminalStreamStatus(_ status: StreamStatus) {
-        connectionStatus = status
-        if case .unauthorized = status {
-            unpair(reason: .revoked)
+        let channel = self.channel
+        let store = statusStore
+        Task {
+            await channel?.disconnect()
+            store?.restart()
         }
     }
 
@@ -209,79 +219,53 @@ final class AppModel {
     }
 
     private func beginSession(with credentials: EngineCredentials) {
+        sessionGeneration += 1
+        let generation = sessionGeneration
         sessionTask?.cancel()
-        connectionStatus = .connecting
-        engineStatus = nil
         let channel = BossChannelManager(credentials: credentials, identity: identity)
         self.channel = channel
-        guard runWatch else { return }
-        sessionTask = Task { [weak self] in
-            await self?.runSession(channel: channel)
-        }
-    }
-
-    private func runSession(channel: BossChannelManager) async {
-        let monitor = Task {
-            await channel.reconnectOnNetworkPathChanges {}
-        }
-        await withTaskCancellationHandler {
-            await watchEngineStatus(on: channel)
-        } onCancel: {
-            monitor.cancel()
-            Task { await channel.disconnect() }
-        }
-        monitor.cancel()
-        await monitor.value
-    }
-
-    private func watchEngineStatus(on channel: BossChannelManager) async {
-        connectionStatus = .connecting
-        let apply: @Sendable (Boss_Client_V1_EngineStatus) async -> Void = { [weak self] frame in
-            await self?.applyEngineStatus(frame)
-        }
-        while !Task.isCancelled {
-            do {
-                connectionStatus = .connecting
-                try await channel.call(retry: .untilCancelled) { client in
-                    try await Boss_Client_V1_SessionService.Client(wrapping: client)
-                        .watchEngineStatus(Boss_Client_V1_WatchEngineStatusRequest()) { response in
-                            for try await frame in response.messages {
-                                await apply(frame)
-                            }
+        let subscribe: StreamStore<EngineStatusProjection>.Subscribe = watch ?? { _, deliver in
+            try await channel.call(retry: .never) { client in
+                try await Boss_Client_V1_SessionService.Client(wrapping: client)
+                    .watchEngineStatus(Boss_Client_V1_WatchEngineStatusRequest()) { response in
+                        for try await frame in response.messages {
+                            guard await deliver(frame) else { break }
                         }
-                }
-            } catch is CancellationError {
-                break
-            } catch let handshake as HandshakeError {
-                handleTerminalStreamStatus(Self.classify(handshake))
-                return
-            } catch let rpc as RPCError {
-                if rpc.code == .cancelled { continue }
-                handleTerminalStreamStatus(Self.classify(rpc))
-                return
-            } catch is ConnectionReplacedError {
-                continue
-            } catch {
-                handleTerminalStreamStatus(.failed(String(describing: error)))
-                return
+                    }
             }
         }
-        if !Task.isCancelled {
-            connectionStatus = .idle
+        let stream = StreamStore(projection: EngineStatusProjection(), subscribe: subscribe)
+        statusStore = stream
+        guard runWatch else { return }
+        sessionTask = Task { [weak self] in
+            let monitor = Task {
+                await channel.reconnectOnNetworkPathChanges { stream.restart() }
+            }
+            await withTaskCancellationHandler {
+                await stream.run()
+            } onCancel: {
+                monitor.cancel()
+                Task { await channel.disconnect() }
+            }
+            monitor.cancel()
+            await monitor.value
+            self?.handleTerminalStreamStatus(stream.status, generation: generation)
         }
     }
 
-    private static func classify(_ handshake: HandshakeError) -> StreamStatus {
-        if case .upgradeRequired(let message) = handshake {
-            return .upgradeRequired(message: message)
-        }
-        return .failed("The engine sent an invalid handshake reply.")
+    func handleTerminalStreamStatus(_ status: StreamStatus, generation: Int) {
+        guard generation == sessionGeneration, screen == .session else { return }
+        if case .unauthorized = status { unpair(reason: .revoked) }
     }
+}
 
-    private static func classify(_ rpc: RPCError) -> StreamStatus {
-        if rpc.code == .unauthenticated || rpc.code == .permissionDenied {
-            return .unauthorized
-        }
-        return .failed(rpc.message.isEmpty ? "The engine closed the connection." : rpc.message)
+/// Every status frame is a complete snapshot, so reconnects need no cursor.
+struct EngineStatusProjection: StreamProjection {
+    var latest: Boss_Client_V1_EngineStatus?
+    var resumeCursor: Boss_Client_V1_Cursor? { nil }
+    mutating func prepareForSubscription() { latest = nil }
+    mutating func apply(_ frame: Boss_Client_V1_EngineStatus) -> StreamFrameOutcome {
+        latest = frame
+        return .caughtUp
     }
 }

@@ -1,0 +1,12 @@
+load("@rules_python//python:defs.bzl", "py_test")
+
+package(default_visibility = ["//visibility:private"])
+
+py_test(
+    name = "install_on_iphone_tests",
+    size = "small",
+    srcs = ["install_on_iphone_test.py"],
+    args = ["$(rootpath install-on-iphone.sh)"],
+    data = ["install-on-iphone.sh"],
+    main = "install_on_iphone_test.py",
+)

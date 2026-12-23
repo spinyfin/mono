@@ -33,12 +33,15 @@ struct PairingView: View {
                 }
 
                 Section {
+                    if model.loadFailed {
+                        Button("Retry loading saved pairing") { model.start() }
+                    }
                     Button {
                         Task { await model.pastePairingLink() }
                     } label: {
                         Label("Paste pairing link", systemImage: "doc.on.clipboard")
                     }
-                    .disabled(model.pairingInProgress)
+                    .disabled(model.pairingInProgress || model.loadFailed)
 
 #if os(iOS)
                     Button {
@@ -46,7 +49,7 @@ struct PairingView: View {
                     } label: {
                         Label("Scan QR code", systemImage: "qrcode.viewfinder")
                     }
-                    .disabled(model.pairingInProgress)
+                    .disabled(model.pairingInProgress || model.loadFailed)
 #endif
                 }
 
