@@ -1,9 +1,17 @@
 //! Narrow test-server API for independent app suites.
 //!
-//! [`TestServer`] wraps private [`super::ServerState`] and hands tests clones
-//! of the shared Arc service handles under the names they already use. Public
-//! signatures never mention `ServerState`. Compiled into the app fixture rlib
-//! (`feature = "test-support"`) and into remaining in-crate `app_test`.
+//! [`TestServer`] wraps private [`super::ServerState`] and exposes clones of
+//! shared `Arc` service handles under matching field names. Public signatures
+//! never mention `ServerState`. Compiled under `cfg(any(test, feature = "test-support"))`
+//! for the app fixture rlib and remaining in-crate `app_test`.
+//!
+//! Visibility convention for exposing items from private `crate::app::*` modules:
+//! - Functions stay `pub(super)` in their production module and are exposed
+//!   through thin forwarding wrappers (`wrap_rpc!` or `pub [async] fn`) in
+//!   `test_api/handlers.rs`.
+//! - Types, traits, and constants that cannot be wrapped are declared `pub`
+//!   inside their private module (unreachable outside `test_api`) and
+//!   re-exported with `pub use` from `test_api`.
 
 mod conversation;
 pub use conversation::*;
@@ -95,20 +103,20 @@ pub use handlers::probes::ProbeDispatchOutcome;
 pub use handlers::process_signals::{register_app_session_trust_ok, resolve_status_actor};
 pub use handlers::*;
 
-/// Pane handles tests already access as `state.pane.*`.
+/// Handles to pane delivery state. Field names mirror `ServerState::pane`.
 #[derive(Clone)]
 pub struct TestPane {
     pub delivery_tmux_override: Arc<std::sync::RwLock<Option<boss_tmux::Tmux>>>,
 }
 
-/// Tmux handles tests already access as `state.tmux.*`.
+/// Handles to tmux health and preflight state. Field names mirror `ServerState::tmux`.
 #[derive(Clone)]
 pub struct TestTmux {
     pub health_issues: Arc<std::sync::RwLock<Vec<boss_protocol::EngineHealthIssue>>>,
     pub preflight: Arc<std::sync::RwLock<boss_engine_runtime::tmux_preflight::TmuxPreflight>>,
 }
 
-/// Coordinator handles tests already access as `state.coordinator.*`.
+/// Coordinator configuration exposed to test suites. Field names mirror `ServerState::coordinator`.
 #[derive(Clone, bon::Builder)]
 #[builder(
     on(String, into),
@@ -127,8 +135,8 @@ pub struct TestCoordinator {
     pub model: String,
 }
 
-/// Opaque server fixture. Clones of shared service handles are public under
-/// the names in-crate tests already use; [`ServerState`] stays private.
+/// Opaque server fixture holding clones of shared service handles under the
+/// same field names as [`ServerState`], which stays private.
 #[derive(Clone, bon::Builder)]
 #[builder(
     on(String, into),

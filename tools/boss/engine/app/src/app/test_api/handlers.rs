@@ -1,8 +1,10 @@
-//! Production request-handler wrappers for independent app suites.
+//! Production request-handler and helper wrappers for independent app suites.
 //!
-//! `pub(super)` handlers cannot be `pub use`d from this public module, so
-//! each wrapper is a public function with the same name and signature that
-//! forwards into the production module.
+//! Functions stay `pub(super)` in their private production modules and are
+//! exposed here via thin forwarding wrappers (`wrap_rpc!` or `pub [async] fn`).
+//! Non-function items (types, traits, constants) that cannot be wrapped are
+//! declared `pub` inside their private production module (unreachable outside
+//! `test_api`) and re-exported with `pub use`.
 
 macro_rules! wrap_rpc {
     ($mod:ident { $($fn:ident),+ $(,)? }) => {
@@ -25,9 +27,13 @@ wrap_rpc!(attachments {
 });
 pub mod context {
     use super::super::Dispatch;
+    use anyhow::Result;
     use boss_protocol::FrontendRequest;
+    use boss_work_db::{Task, WorkDb};
 
-    pub use crate::app::context::own_task;
+    pub fn own_task(work_db: &WorkDb, work_item_id: &str) -> Result<Task> {
+        crate::app::context::own_task(work_db, work_item_id)
+    }
 
     pub async fn handle_get_worker_context(ctx: Dispatch, req: FrontendRequest) {
         crate::app::context::handle_get_worker_context(ctx, req).await
@@ -340,10 +346,16 @@ pub mod probes {
 }
 
 pub mod approval_prompt {
+    use std::time::Duration;
+
     pub use crate::app::approval_prompt::{
         INCOMPLETE_FAILURE_RETRY_DELAY, MAX_INCOMPLETE_FAILURE_RETRY_DELAY, UNANSWERED_APPROVAL_PROMPT_GRACE,
-        UnansweredPromptOutcome, UnansweredPromptProgress, next_incomplete_failure_retry_delay,
+        UnansweredPromptOutcome, UnansweredPromptProgress,
     };
+
+    pub fn next_incomplete_failure_retry_delay(previous: Duration) -> Duration {
+        crate::app::approval_prompt::next_incomplete_failure_retry_delay(previous)
+    }
 }
 
 pub mod task_update_notice {
@@ -355,13 +367,72 @@ pub mod handler_helpers {
         FABRICATED_PAUSE_REASON_FALLBACK, LEGACY_PAUSE_REASON_FALLBACK, METADATA_KEY_AUTOMATION_PAUSE_REASON,
         METADATA_KEY_AUTOMATION_PAUSED, METADATA_KEY_AUTOMATION_PAUSED_SINCE, METADATA_KEY_DISPATCH_CONCURRENCY_LIMIT,
         METADATA_KEY_DISPATCH_PAUSE_ORIGIN, METADATA_KEY_DISPATCH_PAUSE_REASON, METADATA_KEY_DISPATCH_PAUSED,
-        METADATA_KEY_DISPATCH_PAUSED_SINCE, TranscriptResolution, active_to_todo_execution, build_chore_update_message,
-        duplicate_or_work_error, in_review_chore_execution, live_execution_for_task_id, load_automation_paused_state,
-        load_dispatch_concurrency_limit, load_dispatch_paused_state, load_live_status_disabled_slots,
-        persist_live_status_disabled_slots, segment_to_wire, tail_lines_from_content,
+        METADATA_KEY_DISPATCH_PAUSED_SINCE, TranscriptResolution,
     };
 
     use super::super::TestServer;
+    use anyhow::Result;
+    use boss_protocol::FrontendEvent;
+    use boss_work_db::{TaskStatus, WorkDb, WorkItem};
+
+    pub fn persist_live_status_disabled_slots(work_db: &WorkDb, slot_ids: &[u8]) -> Result<()> {
+        crate::app::handler_helpers::persist_live_status_disabled_slots(work_db, slot_ids)
+    }
+
+    pub fn load_live_status_disabled_slots(work_db: &WorkDb) -> Vec<u8> {
+        crate::app::handler_helpers::load_live_status_disabled_slots(work_db)
+    }
+
+    pub fn load_dispatch_paused_state(
+        work_db: &WorkDb,
+    ) -> (bool, u64, boss_execution_contracts::DispatchPauseOrigin, Option<String>) {
+        crate::app::handler_helpers::load_dispatch_paused_state(work_db)
+    }
+
+    pub fn load_automation_paused_state(work_db: &WorkDb) -> (bool, u64, Option<String>) {
+        crate::app::handler_helpers::load_automation_paused_state(work_db)
+    }
+
+    pub fn load_dispatch_concurrency_limit(work_db: &WorkDb) -> usize {
+        crate::app::handler_helpers::load_dispatch_concurrency_limit(work_db)
+    }
+
+    pub fn duplicate_or_work_error(err: anyhow::Error) -> FrontendEvent {
+        crate::app::handler_helpers::duplicate_or_work_error(err)
+    }
+
+    pub fn in_review_chore_execution(work_db: &WorkDb, item: &WorkItem) -> Option<String> {
+        crate::app::handler_helpers::in_review_chore_execution(work_db, item)
+    }
+
+    pub fn active_to_todo_execution(
+        work_db: &WorkDb,
+        previous_status: &Option<TaskStatus>,
+        item: &WorkItem,
+    ) -> Option<String> {
+        crate::app::handler_helpers::active_to_todo_execution(work_db, previous_status, item)
+    }
+
+    pub fn live_execution_for_task_id(work_db: &WorkDb, task_id: &str) -> Option<String> {
+        crate::app::handler_helpers::live_execution_for_task_id(work_db, task_id)
+    }
+
+    pub fn build_chore_update_message(
+        old_name: &str,
+        new_name: &str,
+        old_description: &str,
+        new_description: &str,
+    ) -> Option<String> {
+        crate::app::handler_helpers::build_chore_update_message(old_name, new_name, old_description, new_description)
+    }
+
+    pub fn segment_to_wire(s: boss_transcript_markdown::TranscriptSegment) -> boss_protocol::TranscriptSegment {
+        crate::app::handler_helpers::segment_to_wire(s)
+    }
+
+    pub fn tail_lines_from_content(contents: &str, lines: usize) -> (Vec<String>, bool) {
+        crate::app::handler_helpers::tail_lines_from_content(contents, lines)
+    }
 
     pub fn resolve_transcript_for_tail(server: &TestServer, run_id: &str) -> TranscriptResolution {
         crate::app::handler_helpers::resolve_transcript_for_tail(&server.inner, run_id)

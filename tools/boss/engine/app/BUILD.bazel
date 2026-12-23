@@ -339,36 +339,54 @@ rust_test(
     ],
 )
 
-_RPC_SUITE_DEPS = _FRONTEND_SESSION_DEPS + [
+_REVIEW_SERVICE_RPC_DEPS = [
+    ":app_test_support",
     "//tools/boss/credential-store",
+    "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/attachments",
     "//tools/boss/engine/completion:completion_test_support",
+    "//tools/boss/engine/core:runtime_test_support",
+    "//tools/boss/engine/dispatch:dispatch_test_support",
     "//tools/boss/engine/driver",
-    "//tools/boss/engine/effort",
+    "//tools/boss/engine/event-bus",
     "//tools/boss/engine/execution-runner:runner_test_support",
     "//tools/boss/engine/feature-flags",
-    "//tools/boss/engine/live-status-runtime:live_status_runtime_test_support",
     "//tools/boss/engine/live-worker-state:live_worker_state_test_support",
     "//tools/boss/engine/merge-poller:merge_poller_test_support",
     "//tools/boss/engine/metrics",
     "//tools/boss/engine/observation-contracts:observation_contracts_test_support",
     "//tools/boss/engine/proposal-validation",
-    "//tools/boss/engine/prose-vocabulary",
-    "//tools/boss/engine/recovery",
     "//tools/boss/engine/review-guide",
-    "//tools/boss/engine/rpc-read-admission:test_support",
-    "//tools/boss/engine/rpc-reporting:rpc_reporting_test_support",
     "//tools/boss/engine/storage-values",
-    "//tools/boss/engine/timer-wheel",
-    "//tools/boss/engine/transcript-markdown:transcript_markdown",
     "//tools/boss/engine/utils",
+    "//tools/boss/engine/work-db:work_db_test_support",
     "//tools/boss/github",
-    "//tools/boss/log-files",
+    "//tools/boss/protocol",
     "//tools/boss/protocol-spoke",
     "//tools/boss/tmux",
     "//tools/boss/trunk_auth",
     "//tools/boss/trunk_client",
-    "//tools/boss/worker-processes",
+]
+
+_POLICY_RPC_DEPS = [
+    ":app_test_support",
+    "//tools/boss/engine/app-test-support",
+    "//tools/boss/engine/completion:completion_test_support",
+    "//tools/boss/engine/core:runtime_test_support",
+    "//tools/boss/engine/dispatch:dispatch_test_support",
+    "//tools/boss/engine/driver",
+    "//tools/boss/engine/event-bus",
+    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/prose-vocabulary",
+    "//tools/boss/engine/recovery",
+    "//tools/boss/engine/timer-wheel",
+    "//tools/boss/engine/transcript-markdown:transcript_markdown",
+    "//tools/boss/engine/utils",
+    "//tools/boss/engine/work-db:work_db_test_support",
+    "//tools/boss/protocol",
+    "//tools/boss/protocol-spoke",
+    "//tools/boss/tmux",
 ]
 
 rust_test(
@@ -376,7 +394,7 @@ rust_test(
     size = "small",
     timeout = "moderate",
     srcs = glob(["tests/review_service_rpc/**/*.rs"]),
-    aliases = app_fixture_aliases(_RPC_SUITE_DEPS),
+    aliases = app_fixture_aliases(_REVIEW_SERVICE_RPC_DEPS),
     crate_root = "tests/review_service_rpc/main.rs",
     edition = "2024",
     env = {
@@ -385,7 +403,7 @@ rust_test(
     experimental_enable_sharding = True,
     shard_count = 8,
     visibility = ["//visibility:private"],
-    deps = _RPC_SUITE_DEPS + all_crate_deps(
+    deps = _REVIEW_SERVICE_RPC_DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,
@@ -397,7 +415,7 @@ rust_test(
     size = "small",
     timeout = "moderate",
     srcs = glob(["tests/policy_rpc/**/*.rs"]),
-    aliases = app_fixture_aliases(_RPC_SUITE_DEPS),
+    aliases = app_fixture_aliases(_POLICY_RPC_DEPS),
     crate_root = "tests/policy_rpc/main.rs",
     edition = "2024",
     env = {
@@ -406,7 +424,7 @@ rust_test(
     experimental_enable_sharding = True,
     shard_count = 8,
     visibility = ["//visibility:private"],
-    deps = _RPC_SUITE_DEPS + all_crate_deps(
+    deps = _POLICY_RPC_DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,
