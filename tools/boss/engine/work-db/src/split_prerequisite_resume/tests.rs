@@ -97,6 +97,30 @@ fn latest(db: &WorkDb, item: &str) -> WorkExecution {
         .unwrap()
 }
 
+fn successor_of(db: &WorkDb, revision_id: &str) -> Task {
+    let revision = query_task(&db.connect().unwrap(), revision_id).unwrap().unwrap();
+    let chore_id = chore_id_from_parent_close_reason(revision.archived_reason.as_deref().unwrap())
+        .expect("parent-close conversion records the replacement chore");
+    query_task(&db.connect().unwrap(), chore_id).unwrap().unwrap()
+}
+
+fn legacy_waiting_revision(db: &WorkDb) -> (String, String, Task) {
+    db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "false")
+        .unwrap();
+    let (root, prerequisite) = split(db, Some(PR));
+    let revision = revisions(db, &root).pop().unwrap();
+    crate::prerequisite_question::queue_continuation_for_execution(
+        &db.connect().unwrap(),
+        &revision,
+        "",
+        ExecutionStatus::WaitingDependency,
+    )
+    .unwrap();
+    db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "true")
+        .unwrap();
+    (root, prerequisite, revision)
+}
+
 #[test]
 fn no_pr_promotes_the_existing_continuation() {
     let (_dir, db) = open_db();
@@ -366,25 +390,111 @@ fn parked_no_pr_split_advances_only_the_dependency_lifecycle() {
 fn legacy_waiting_revision_on_an_ended_pr_is_retired() {
     for state in [PrOpenState::Merged, PrOpenState::ClosedUnmerged] {
         let (_dir, db) = open_db();
-        db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "false")
-            .unwrap();
-        let (root, prerequisite) = split(&db, Some(PR));
-        let old = revisions(&db, &root).pop().unwrap();
-        crate::prerequisite_question::queue_continuation_for_execution(
-            &db.connect().unwrap(),
-            &old,
-            "",
-            ExecutionStatus::WaitingDependency,
-        )
-        .unwrap();
-        db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "true")
-            .unwrap();
+        let (_, prerequisite, old) = legacy_waiting_revision(&db);
         complete(&db, &prerequisite, &FakePrStateChecker::always(state)).unwrap();
         let old = query_task(&db.connect().unwrap(), &old.id).unwrap().unwrap();
         assert_eq!(old.status, TaskStatus::Archived);
         assert!(old.description.contains("continue in chore"));
         assert_eq!(latest(&db, &old.id).status, ExecutionStatus::Abandoned);
     }
+}
+
+#[test]
+fn legacy_waiting_revision_keeps_its_wait_when_the_parent_pr_ends_first() {
+    for close in ["merged", "closed"] {
+        let (_dir, db) = open_db();
+        let (root, prerequisite, revision) = legacy_waiting_revision(&db);
+        match close {
+            "merged" => {
+                db.mark_chore_pr_merged(&root, PR).unwrap();
+            }
+            _ => {
+                db.mark_chore_pr_closed_unmerged(&root, PR).unwrap();
+            }
+        }
+        let old = query_task(&db.connect().unwrap(), &revision.id).unwrap().unwrap();
+        assert_eq!(old.status, TaskStatus::Archived, "{close}");
+        assert!(old.deleted_at.is_some(), "{close}");
+        let chore = successor_of(&db, &revision.id);
+        assert!(chore.description.contains(REMAINDER), "{close}");
+        assert!(chore.description.contains("## Original scope"), "{close}");
+        assert!(chore.autostart, "{close}");
+        assert_eq!(chore.status, TaskStatus::Blocked, "{close}");
+        assert_eq!(chore.blocked_reason.as_deref(), Some("dependency"), "{close}");
+        assert!(
+            db.gating_prereqs_for(&chore.id).unwrap().contains(&prerequisite),
+            "{close}"
+        );
+        assert!(
+            deps::prerequisites_of(&db.connect().unwrap(), &revision.id, Some(RELATION_BLOCKS))
+                .unwrap()
+                .is_empty(),
+            "the tombstone must not keep the wait: {close}"
+        );
+        assert_eq!(
+            latest(&db, &chore.id).status,
+            ExecutionStatus::WaitingDependency,
+            "{close}"
+        );
+
+        complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
+        let chore = query_task(&db.connect().unwrap(), &chore.id).unwrap().unwrap();
+        assert!(
+            chore.description.contains("## Split prerequisite continuation"),
+            "{close}"
+        );
+        assert_eq!(latest(&db, &chore.id).status, ExecutionStatus::Ready, "{close}");
+        let finish_split: i64 = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE name LIKE 'Finish split work:%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(finish_split, 0, "resume must keep the converted chore: {close}");
+    }
+}
+
+#[test]
+fn parent_close_successor_without_a_copied_edge_still_resumes() {
+    let (_dir, db) = open_db();
+    let (root, prerequisite, revision) = legacy_waiting_revision(&db);
+    let product_id = query_task(&db.connect().unwrap(), &root).unwrap().unwrap().product_id;
+    let chore = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product_id)
+                .name(revision.name.clone())
+                .description(revision.description.clone())
+                .autostart(false)
+                .force_duplicate(true)
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        let mut pending = crate::event_publish::PendingEvents::new();
+        archive_revision_task_as_actor(
+            &conn,
+            &mut pending,
+            &revision.id,
+            &now_string(),
+            ArchiveProvenance::new(
+                ARCHIVE_MECHANISM_PARENT_CLOSE_SWEEP,
+                &parent_close_superseded_reason(&chore.id),
+            ),
+            "engine",
+        )
+        .unwrap();
+    }
+    complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
+    let chore = query_task(&db.connect().unwrap(), &chore.id).unwrap().unwrap();
+    assert!(chore.description.contains(REMAINDER));
+    assert!(chore.description.contains("## Original scope"));
+    assert!(chore.description.contains("## Split prerequisite continuation"));
+    assert_eq!(latest(&db, &chore.id).status, ExecutionStatus::Ready);
 }
 
 #[test]
@@ -401,6 +511,413 @@ fn pr_checker_can_read_the_committed_prerequisite_without_the_connection_lock() 
     let (task, prerequisite) = split(&db, Some(PR));
     complete(&db, &prerequisite, &Inspect(&db, &prerequisite)).unwrap();
     assert_eq!(latest(&db, &revisions(&db, &task)[0].id).status, ExecutionStatus::Ready);
+}
+
+fn archive_prereq(db: &WorkDb, prerequisite: &str, soft_delete: bool) -> Result<()> {
+    let mut conn = db.connect()?;
+    let tx = conn.transaction()?;
+    if soft_delete {
+        tx.execute(
+            "UPDATE tasks SET status = 'archived', deleted_at = ?2 WHERE id = ?1",
+            params![prerequisite, now_string()],
+        )?;
+    } else {
+        tx.execute("UPDATE tasks SET status = 'archived' WHERE id = ?1", [prerequisite])?;
+    }
+    crate::dep_helpers::cascade_dependents_after_prereq_status_change(
+        &mut PendingEvents::new(),
+        &tx,
+        prerequisite,
+        "archived",
+        &now_string(),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn legacy_tombstone_without_copied_edge(db: &WorkDb) -> (String, String, Task) {
+    let (root, prerequisite, revision) = legacy_waiting_revision(db);
+    let product_id = query_task(&db.connect().unwrap(), &root).unwrap().unwrap().product_id;
+    let chore = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product_id)
+                .name(revision.name.clone())
+                .description(revision.description.clone())
+                .autostart(false)
+                .force_duplicate(true)
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        let mut pending = crate::event_publish::PendingEvents::new();
+        archive_revision_task_as_actor(
+            &conn,
+            &mut pending,
+            &revision.id,
+            &now_string(),
+            ArchiveProvenance::new(
+                ARCHIVE_MECHANISM_PARENT_CLOSE_SWEEP,
+                &parent_close_superseded_reason(&chore.id),
+            ),
+            "engine",
+        )
+        .unwrap();
+    }
+    (root, prerequisite, revision)
+}
+
+fn runnable(db: &WorkDb, item: &str) -> bool {
+    query_latest_execution_for_work_item(&db.connect().unwrap(), item)
+        .unwrap()
+        .is_some_and(|execution| execution.status == ExecutionStatus::Ready)
+}
+
+fn request_present(db: &WorkDb, id: &str) -> bool {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
+            [crate::split_prerequisite_requests::request_key(id)],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn attach_parked_project(db: &WorkDb, root: &str, revision: &str) {
+    let product_id = query_task(&db.connect().unwrap(), root).unwrap().unwrap().product_id;
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(product_id)
+                .name("Parked adapter")
+                .no_design_task(true)
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET project_id = ?2 WHERE id IN (?1, ?3)",
+            params![root, project.id, revision],
+        )
+        .unwrap();
+    db.park_work_item_as_actor(&project.id, true, Some("later"), "human")
+        .unwrap();
+}
+
+#[test]
+fn archiving_the_prerequisite_of_a_pre_converted_tombstone_transfers_the_satisfied_edge() {
+    let (_dir, db) = open_db();
+    let (_, prerequisite, revision) = legacy_tombstone_without_copied_edge(&db);
+    archive_prereq(&db, &prerequisite, false).unwrap();
+    let chore = successor_of(&db, &revision.id);
+    assert!(chore.description.contains("## Split prerequisite continuation"));
+    assert_eq!(latest(&db, &chore.id).status, ExecutionStatus::Ready);
+}
+
+#[test]
+fn parent_close_keeps_an_archived_or_soft_deleted_prerequisite_edge() {
+    for soft_delete in [false, true] {
+        let (_dir, db) = open_db();
+        let (root, prerequisite, revision) = legacy_waiting_revision(&db);
+        db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "false")
+            .unwrap();
+        archive_prereq(&db, &prerequisite, soft_delete).unwrap();
+        db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "true")
+            .unwrap();
+        db.mark_chore_pr_merged(&root, PR).unwrap();
+        let chore = successor_of(&db, &revision.id);
+        assert!(chore.autostart, "soft_delete={soft_delete}");
+        assert!(
+            deps::prerequisites_of(&db.connect().unwrap(), &chore.id, Some(RELATION_BLOCKS))
+                .unwrap()
+                .iter()
+                .any(|edge| edge.prerequisite_id == prerequisite),
+            "satisfied edge must still be copied: soft_delete={soft_delete}"
+        );
+        assert!(
+            db.gating_prereqs_for(&chore.id).unwrap().is_empty(),
+            "archived prerequisite must not gate: soft_delete={soft_delete}"
+        );
+    }
+}
+
+#[test]
+fn parent_close_with_the_resume_flag_off_keeps_the_previous_conversion() {
+    let (_dir, db) = open_db();
+    db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "false")
+        .unwrap();
+    let (root, prerequisite, revision) = {
+        let (root, prerequisite) = split(&db, Some(PR));
+        let revision = revisions(&db, &root).pop().unwrap();
+        crate::prerequisite_question::queue_continuation_for_execution(
+            &db.connect().unwrap(),
+            &revision,
+            "",
+            ExecutionStatus::WaitingDependency,
+        )
+        .unwrap();
+        (root, prerequisite, revision)
+    };
+    attach_parked_project(&db, &root, &revision.id);
+    db.mark_chore_pr_merged(&root, PR).unwrap();
+    let chore = successor_of(&db, &revision.id);
+    assert!(!chore.autostart);
+    assert!(
+        chore.project_id.is_none(),
+        "flag off must not join the replacement to the root's project"
+    );
+    assert!(
+        !db.is_parked(&chore.id).unwrap(),
+        "flag off must not copy parking onto the replacement"
+    );
+    assert!(
+        db.gating_prereqs_for(&chore.id).unwrap().is_empty(),
+        "flag off must drop the wait instead of transferring it"
+    );
+    complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
+    assert!(!runnable(&db, &chore.id));
+    assert!(!chore.description.contains("## Original scope"));
+}
+
+#[test]
+fn ordinary_parent_close_conversion_does_not_join_the_root_project_or_park() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let root = create_test_chore(&db, &product.id, "Complete adapter");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = ?2, status = 'in_review' WHERE id = ?1",
+            params![root.id, PR],
+        )
+        .unwrap();
+    let revision = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&root.id)
+                .description("Ordinary correction")
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+    attach_parked_project(&db, &root.id, &revision.id);
+    db.mark_chore_pr_merged(&root.id, PR).unwrap();
+    let chore = successor_of(&db, &revision.id);
+    assert!(
+        chore.project_id.is_none(),
+        "ordinary conversion must stay a standalone chore"
+    );
+    assert!(
+        !db.is_parked(&chore.id).unwrap(),
+        "ordinary conversion must not copy parking"
+    );
+    assert!(!chore.autostart);
+}
+
+#[test]
+fn parent_close_replacement_inherits_root_or_project_parking() {
+    for via_project in [false, true] {
+        let (_dir, db) = open_db();
+        let (root, prerequisite, revision) = legacy_waiting_revision(&db);
+        if via_project {
+            let product_id = query_task(&db.connect().unwrap(), &root).unwrap().unwrap().product_id;
+            let project = db
+                .create_project(
+                    CreateProjectInput::builder()
+                        .product_id(product_id)
+                        .name("Parked adapter")
+                        .no_design_task(true)
+                        .autostart(false)
+                        .build(),
+                )
+                .unwrap();
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET project_id = ?2 WHERE id IN (?1, ?3)",
+                    params![root, project.id, revision.id],
+                )
+                .unwrap();
+            db.park_work_item_as_actor(&project.id, true, Some("later"), "human")
+                .unwrap();
+        } else {
+            db.park_work_item_as_actor(&root, true, Some("later"), "human").unwrap();
+        }
+        db.mark_chore_pr_merged(&root, PR).unwrap();
+        let chore = successor_of(&db, &revision.id);
+        assert!(db.is_parked(&chore.id).unwrap(), "via_project={via_project}");
+        complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
+        let chore = query_task(&db.connect().unwrap(), &chore.id).unwrap().unwrap();
+        assert!(db.is_parked(&chore.id).unwrap(), "via_project={via_project}");
+        assert!(!runnable(&db, &chore.id), "via_project={via_project}");
+        assert!(
+            !chore.description.contains("## Split prerequisite continuation"),
+            "parked remaining scope must not resume: via_project={via_project}"
+        );
+    }
+}
+
+#[test]
+fn late_prerequisite_completion_does_not_reopen_a_terminal_successor() {
+    for status in [TaskStatus::Done, TaskStatus::Archived] {
+        let (_dir, db) = open_db();
+        let (_, prerequisite, revision) = legacy_tombstone_without_copied_edge(&db);
+        let chore = successor_of(&db, &revision.id);
+        let before = chore.description.clone();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = ?2 WHERE id = ?1",
+                params![chore.id, status.as_str()],
+            )
+            .unwrap();
+        complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
+        let chore = query_task(&db.connect().unwrap(), &chore.id).unwrap().unwrap();
+        assert_eq!(chore.status, status);
+        assert_eq!(chore.description, before);
+        assert!(!runnable(&db, &chore.id));
+        assert!(
+            deps::prerequisites_of(&db.connect().unwrap(), &revision.id, Some(RELATION_BLOCKS))
+                .unwrap()
+                .is_empty(),
+            "tombstone wait is dropped even when the successor stays terminal"
+        );
+    }
+}
+
+#[test]
+fn parent_close_successor_appends_original_scope_without_overwriting() {
+    let (_dir, db) = open_db();
+    let (root, prerequisite, revision) = legacy_tombstone_without_copied_edge(&db);
+    let chore = successor_of(&db, &revision.id);
+    let edited = format!("{}\n\nHand-edited remaining notes.", chore.description);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET description = ?2 WHERE id = ?1",
+            params![chore.id, edited],
+        )
+        .unwrap();
+    complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
+    let chore = query_task(&db.connect().unwrap(), &chore.id).unwrap().unwrap();
+    let root = query_task(&db.connect().unwrap(), &root).unwrap().unwrap();
+    assert!(chore.description.contains("Hand-edited remaining notes."));
+    assert!(chore.description.contains("## Original scope"));
+    assert!(chore.description.contains(&root.description));
+    assert_eq!(latest(&db, &chore.id).status, ExecutionStatus::Ready);
+}
+
+#[test]
+fn inline_resume_does_not_leave_a_request_on_a_still_gated_successor() {
+    let (_dir, db) = open_db();
+    let (root, prerequisite, revision) = legacy_waiting_revision(&db);
+    let product_id = query_task(&db.connect().unwrap(), &root).unwrap().unwrap().product_id;
+    let other = create_test_chore(&db, &product_id, "Other required work");
+    deps::insert_edge(
+        &db.connect().unwrap(),
+        &revision.id,
+        &other.id,
+        RELATION_BLOCKS,
+        &now_string(),
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO metadata (key, value) VALUES (?1, ?2)",
+            params![
+                crate::split_prerequisite_requests::request_key(&revision.id),
+                revision.description
+            ],
+        )
+        .unwrap();
+    let chore = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product_id)
+                .name(revision.name.clone())
+                .description(revision.description.clone())
+                .autostart(false)
+                .force_duplicate(true)
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        let mut pending = crate::event_publish::PendingEvents::new();
+        archive_revision_task_as_actor(
+            &conn,
+            &mut pending,
+            &revision.id,
+            &now_string(),
+            ArchiveProvenance::new(
+                ARCHIVE_MECHANISM_PARENT_CLOSE_SWEEP,
+                &parent_close_superseded_reason(&chore.id),
+            ),
+            "engine",
+        )
+        .unwrap();
+    }
+    complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
+    let chore = query_task(&db.connect().unwrap(), &chore.id).unwrap().unwrap();
+    assert!(
+        db.gating_prereqs_for(&chore.id).unwrap().contains(&other.id),
+        "the extra prerequisite must still gate the successor"
+    );
+    assert!(
+        !request_present(&db, &chore.id),
+        "inline resume must not leave a request on a still-gated successor"
+    );
+    assert!(
+        !chore.description.contains(RESUMED_HEADING),
+        "gated successor must not be resumed yet"
+    );
+    complete(&db, &other.id, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
+    let chore = query_task(&db.connect().unwrap(), &chore.id).unwrap().unwrap();
+    assert!(chore.description.contains(RESUMED_HEADING));
+    assert_eq!(latest(&db, &chore.id).status, ExecutionStatus::Ready);
+    assert!(!request_present(&db, &chore.id));
+}
+
+#[test]
+fn transferred_resume_request_stores_the_replacement_description() {
+    let (_dir, db) = open_db();
+    let (root, prerequisite, revision) = legacy_waiting_revision(&db);
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO metadata (key, value) VALUES (?1, ?2)",
+            params![
+                crate::split_prerequisite_requests::request_key(&revision.id),
+                revision.description
+            ],
+        )
+        .unwrap();
+    db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "false")
+        .unwrap();
+    archive_prereq(&db, &prerequisite, false).unwrap();
+    db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "true")
+        .unwrap();
+    db.mark_chore_pr_merged(&root, PR).unwrap();
+    let chore = successor_of(&db, &revision.id);
+    let stored: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [crate::split_prerequisite_requests::request_key(&chore.id)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, chore.description);
+    assert_ne!(stored, revision.description);
+    db.resume_split_prerequisite(&chore.id, &FakePrStateChecker::always(PrOpenState::Open))
+        .unwrap();
+    assert_eq!(latest(&db, &chore.id).status, ExecutionStatus::Ready);
 }
 
 #[test]

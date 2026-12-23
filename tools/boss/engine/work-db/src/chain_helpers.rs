@@ -16,6 +16,16 @@ pub const ARCHIVE_MECHANISM_ENGINE_STATUS_CHANGE: &str = "engine_status_change";
 /// A progression run's `archive-revision` verb. Reason required.
 pub const ARCHIVE_MECHANISM_PROGRESSION: &str = "progression_archive_revision";
 
+const PARENT_CLOSE_SUPERSEDED_PREFIX: &str = "parent PR merged: superseded by chore ";
+
+pub(crate) fn parent_close_superseded_reason(chore_id: &str) -> String {
+    format!("{PARENT_CLOSE_SUPERSEDED_PREFIX}{chore_id}")
+}
+
+pub(crate) fn chore_id_from_parent_close_reason(reason: &str) -> Option<&str> {
+    reason.strip_prefix(PARENT_CLOSE_SUPERSEDED_PREFIX)
+}
+
 /// Required provenance for an automated archival write. Its private fields
 /// and required constructor make it impossible for an archive helper caller
 /// to omit either the stable mechanism or the actionable reason.
@@ -690,14 +700,38 @@ pub fn resolve_revision_on_parent_close(
         return Ok(());
     }
 
-    // Human-filed revision: convert to a standalone chore. Only non-moot,
-    // non-pr_review revisions reach here — the pr_review case always returns above.
-    let description = rev.description.clone();
-    let new_chore = insert_chore_in_tx(
+    // Human-filed and engine-auto revisions: convert to a standalone chore.
+    // Only non-moot, non-pr_review revisions reach here — the pr_review case
+    // always returns above. A pre-resume split continuation also carries its
+    // wait, remaining scope, project membership, and parking onto that chore
+    // so the replacement starts when the prerequisite completes. That transfer
+    // is the `split_prerequisite_resume` flag: off keeps the previous
+    // conversion (standalone non-autostart chore, wait dropped, no project,
+    // not parked).
+    let waiting_split = crate::split_prerequisite_resume::enabled(conn)?
+        && crate::split_prerequisite_resume::is_waiting_split_continuation(rev);
+    let split_wait =
+        waiting_split && !crate::split_prerequisite_resume::split_wait_prerequisites(conn, rev)?.is_empty();
+    let root = query_task(conn, chain_root_id)?;
+    let description = if waiting_split {
+        root.as_ref()
+            .map(|root| crate::split_prerequisite_resume::successor_description(rev, root))
+            .unwrap_or_else(|| rev.description.clone())
+    } else {
+        rev.description.clone()
+    };
+    let project_id = if waiting_split {
+        rev.project_id
+            .as_deref()
+            .or(root.as_ref().and_then(|root| root.project_id.as_deref()))
+    } else {
+        None
+    };
+    let new_chore = insert_chore_with_project_in_tx(
         conn,
         CreateChoreInput::builder()
             .product_id(rev.product_id.clone())
-            .autostart(is_wip)
+            .autostart(is_wip || waiting_split)
             .force_duplicate(true)
             .name(rev.name.clone())
             .created_via(CREATED_VIA_ENGINE_AUTO)
@@ -708,9 +742,22 @@ pub fn resolve_revision_on_parent_close(
             .maybe_priority(Some(super::critical_priority::inherited_priority(&rev.priority)))
             .maybe_repo_remote_url(rev.repo_remote_url.clone())
             .build(),
+        project_id,
     )?;
+    if waiting_split {
+        crate::parking::copy_effective_parking(conn, &rev.id, &new_chore.id, now)?;
+        crate::split_prerequisite_resume::transfer_split_wait(pending, conn, &rev.id, &new_chore.id, now, false)?;
+        if split_wait && crate::parking::upkeep_eligible(conn, &new_chore.id)? {
+            crate::prerequisite_question::queue_continuation_for_execution(
+                conn,
+                &new_chore,
+                "",
+                ExecutionStatus::WaitingDependency,
+            )?;
+        }
+    }
 
-    let archived_reason = format!("parent PR merged: superseded by chore {}", new_chore.id);
+    let archived_reason = parent_close_superseded_reason(&new_chore.id);
     if archive_revision_task_as_actor(
         conn,
         pending,
@@ -728,8 +775,15 @@ pub fn resolve_revision_on_parent_close(
         new_chore_kind = %new_chore.kind,
         chain_root_id,
         is_wip,
+        split_wait,
         "{log_prefix}: revision converted to standalone chore (parent PR merged; will {})",
-        if is_wip { "auto-dispatch" } else { "stay in backlog" },
+        if is_wip {
+            "auto-dispatch"
+        } else if split_wait {
+            "wait for the split prerequisite"
+        } else {
+            "stay in backlog"
+        },
     );
     Ok(())
 }
@@ -751,7 +805,10 @@ pub fn resolve_revision_on_parent_close(
 /// 3. **Non-moot, in backlog** (`todo` / `blocked` for another reason) — the
 ///    work hasn't started yet. Human-filed revisions become standalone
 ///    non-autostart chores; PR-review revisions become non-autostart
-///    followups in place.
+///    followups in place. When `split_prerequisite_resume` is on, an
+///    engine-auto split continuation still waiting on its prerequisite
+///    becomes an autostart chore that keeps that wait and the saved
+///    remaining scope. Off restores the previous conversion.
 ///
 /// `in_review` revisions are handled by [`flip_in_review_revisions_to_done`]
 /// (their commit rode the PR to merge).  `done`/`archived` revisions and
