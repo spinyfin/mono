@@ -117,10 +117,15 @@ the rule class) was edited.
 reports the test `PASSED (cached)` rather than `FLAKY`. The gate therefore
 records each failure as a commit status named `flaky-changed-test: <target>` on
 the built commit (it appears among the pull request's checks), and every later
-branch build of that commit fails on it whatever Bazel then reports. Only
-a new commit is judged afresh. The record belongs to the commit, so a new commit
-that leaves the test's inputs untouched can still be served the cached passing
-retry: push a fix, not an empty commit.
+branch build of that commit fails on it whatever Bazel then reports. Later commits also read failure records from earlier commits since the merge base.
+A locally or remotely cached result keeps that target red; an input change that
+executes the test again lets the new commit be judged afresh. Before a pull
+request exists, changed-test records use a re-classifiable error status so a
+later build with the actual base branch can correct the classification.
+
+A concurrent job that is still running warns unless this build reused a cached
+result for a changed test. A failed write clearing an unrelated flake fails only
+the current run; the retained error record can be classified again.
 
 **Lost records.** Before the tests, the step writes a pending
 `flaky-gate-run` commit status for the job, and fails without testing if it

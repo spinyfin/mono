@@ -20,7 +20,8 @@ changed when, compared with the merge base with the pull request's base branch
 
 The failure is recorded as a commit status, because Bazel caches the passing
 retry: a rebuild of the same commit reports the test PASSED, not FLAKY. Every
-later build of the commit reads those records and fails on them.
+later build of the commit reads those records and fails on them. Later commits
+also retain earlier failures when the target is served from cache.
 
 A record that cannot be stored would be lost for good, so `flaky_test_gate.py
 arm`, run before the tests, first writes a pending marker for the job. The gate
@@ -52,7 +53,7 @@ if _STEPS_DIR not in sys.path:
 import bep_test_events
 import mac_app_build_decision as decision
 from flaky_gate_interruptions import interrupted_job, warn_interrupted
-from nativelink_grafana_publish import parse_repo_slug
+from github_commit_status import gh_api as _gh, repo_slug, write_commit_status as write_status
 
 CannotDecide = decision.CannotDecide
 
@@ -63,8 +64,8 @@ CONTEXT_PREFIX = 'flaky-changed-test: '
 MARKER_CONTEXT = 'flaky-gate-run'
 DESCRIPTION_LIMIT = 140
 UNCHECKED_SUFFIX = ' (changed-test check failed)'
-# Merge-queue and release branches.
-UNGATED_BRANCH_PREFIXES = ('gh-readonly-queue/', 'trunk-merge/', 'trunk-temp/', 'release')
+# Merge-queue branches are never gated, even with pull request metadata.
+UNGATED_BRANCH_PREFIXES = ('gh-readonly-queue/', 'trunk-merge/', 'trunk-temp/')
 
 # Attributes naming files of the test itself, and attributes naming the target
 # whose compiled code the test runs.
@@ -77,8 +78,6 @@ GENERATED = 'generated file'
 IGNORED_ATTRIBUTES = ('generator_function', 'generator_location', 'generator_name', 'visibility')
 
 QUERY_TIMEOUT_SECS = 600
-GH_TIMEOUT_SECS = 60
-GH_RETRY_DELAYS_SECS = (5, 15)
 
 
 def is_branch_build(env):
@@ -92,7 +91,9 @@ def is_branch_build(env):
     return (env.get('BUILDKITE_GITHUB_EVENT') != 'merge_group'
             and not env.get('BUILDKITE_TAG')
             and not branch.startswith(UNGATED_BRANCH_PREFIXES)
-            and branch != (env.get('BUILDKITE_PIPELINE_DEFAULT_BRANCH') or 'main'))
+            and (env.get('BUILDKITE_PULL_REQUEST', '').isdigit()
+                 or (not branch.startswith('release')
+                     and branch != (env.get('BUILDKITE_PIPELINE_DEFAULT_BRANCH') or 'main'))))
 
 
 def flaky_targets(bep):
@@ -122,30 +123,6 @@ def flaky_targets(bep):
 # --- The records kept on the commit -----------------------------------------
 
 
-def _gh(run, arguments, sleep):
-    """Run `gh api`, retrying with backoff. A repeated status write is harmless."""
-    delays = list(GH_RETRY_DELAYS_SECS)
-    while True:
-        try:
-            return _gh_once(run, arguments)
-        except CannotDecide:
-            if not delays:
-                raise
-            sleep(delays.pop(0))
-
-
-def _gh_once(run, arguments):
-    try:
-        result = run(['gh', 'api'] + arguments, stdout=subprocess.PIPE,
-                     stderr=subprocess.PIPE, timeout=GH_TIMEOUT_SECS)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise CannotDecide('gh api could not run: %s' % error)
-    if result.returncode != 0:
-        tail = result.stderr.decode('utf-8', 'replace').strip().splitlines()[-5:]
-        raise CannotDecide('gh api failed with exit status %s:\n%s' % (result.returncode, '\n'.join(tail)))
-    return result.stdout.decode('utf-8', 'replace')
-
-
 def read_records(slug, sha, run, sleep):
     """What earlier jobs left on `sha`.
 
@@ -165,14 +142,6 @@ def read_records(slug, sha, run, sleep):
         if target not in records or status['state'] == 'failure':
             records[target] = status
     return records, sorted(url for url, state in markers.items() if state == 'pending')
-
-
-def write_status(slug, sha, context, state, description, url, run, sleep):
-    _gh(run, ['repos/%s/%s/statuses/%s' % (slug + (sha,)),
-              '-f', 'state=' + state,
-              '-f', 'context=' + context,
-              '-f', 'description=' + description[:DESCRIPTION_LIMIT],
-              '-f', 'target_url=' + url], sleep)
 
 
 # --- Whether the pull request changes a target ------------------------------
@@ -413,11 +382,7 @@ def _workspace(root, env, run, log):
 def _commit(workspace, env):
     """The GitHub repository and commit whose statuses hold the records."""
     sha = workspace.git('rev-parse', 'HEAD').decode('ascii').strip()
-    url = env.get('BUILDKITE_REPO') or workspace.git('remote', 'get-url', 'origin').decode().strip()
-    slug = parse_repo_slug(url)
-    if slug is None:
-        raise CannotDecide('cannot determine the GitHub repository from %r' % url)
-    return slug, sha
+    return repo_slug(env, lambda: workspace.git('remote', 'get-url', 'origin').decode().strip()), sha
 
 
 def _job_url(env):
@@ -467,19 +432,6 @@ def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
         records, unresolved = read_records(slug, sha, run, sleep)
     except (CannotDecide, ValueError, KeyError) as error:
         problems.append('cannot read what earlier builds of this commit recorded: %s' % error)
-    for other in unresolved:
-        if other != job_url:
-            try:
-                if interrupted_job(other, job_url, run):
-                    warn_interrupted(other, env, run, log)
-                    write_status(slug, sha, MARKER_CONTEXT, 'success',
-                                 'Infrastructure interruption; warning reported', other, run, sleep)
-                    continue
-            except CannotDecide as error:
-                problems.append(str(error))
-            problems.append('another job ran tests on this commit and has not recorded its result: %s. '
-                            'If it is still running, rebuild once it finishes. An ordinary failed '
-                            'record write requires a new commit.' % other)
     # Whether something this run's tests showed did not reach the commit.
     lost = False
     flaky = []
@@ -489,6 +441,61 @@ def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
             problems.append('the test events are incomplete: %s' % bep)
     except CannotDecide as error:
         problems.append(str(error))
+
+    cached = set()
+    base_branch = (env.get('BUILDKITE_PULL_REQUEST_BASE_BRANCH')
+                   or env.get('BUILDKITE_PIPELINE_DEFAULT_BRANCH') or 'main')
+    cached_changes = {}
+    try:
+        events = bep_test_events.load_test_events(bep, allow_partial=True)
+        cached = {label for (label, _), attempts in events.results.items()
+                  if any(bep_test_events.is_cached(event['testResult']) for event in attempts)}
+        executed_passes = {label for (label, config), summary in events.summaries.items()
+                           if summary.get('overallStatus') == 'PASSED' and label not in cached
+                           and events.results.get((label, config))}
+        if cached or executed_passes:
+            base, _ = decision.changed_files(workspace, base_branch)
+            ancestors = workspace.git('rev-list', '--topo-order', base + '..HEAD').decode().splitlines()
+            decided = {target for target, status in records.items()
+                       if status['state'] in ('failure', 'success')}
+            for ancestor in ancestors:
+                if ancestor == sha:
+                    continue
+                earlier, _ = read_records(slug, ancestor, run, sleep)
+                for target, status in earlier.items():
+                    if target in decided or status['state'] not in ('failure', 'success'):
+                        continue
+                    decided.add(target)
+                    if status['state'] != 'failure':
+                        continue
+                    if target in cached:
+                        records[target] = status
+                    elif target in executed_passes:
+                        write_status(slug, sha, CONTEXT_PREFIX + target, 'success',
+                                     'Passed after executing again', job_url, run, sleep)
+            if any(other != job_url for other in unresolved):
+                cached_changes = changed_targets(workspace, base_branch, sorted(cached),
+                                                  ['bazel'] + base_startup_flags(startup, root))
+    except (CannotDecide, OSError, ValueError, KeyError) as error:
+        problems.append('cannot check cached test history: %s' % error)
+
+    for other in unresolved:
+        if other != job_url:
+            try:
+                interrupted_result = interrupted_job(other, job_url, run)
+                if interrupted_result is None and not cached_changes:
+                    log('[flaky-gate] warning: another job is still running: ' + other)
+                    continue
+                if interrupted_result:
+                    warn_interrupted(other, env, run, log)
+                    write_status(slug, sha, MARKER_CONTEXT, 'success',
+                                 'Infrastructure interruption; warning reported', other, run, sleep)
+                    continue
+            except CannotDecide as error:
+                problems.append(str(error))
+            problems.append('another job ran tests on this commit and has not recorded its result: %s. '
+                            'If it is still running, rebuild once it finishes. An ordinary failed '
+                            'record write requires a new commit.' % other)
 
     failures = [{'target': target, 'why': record.get('description', ''), 'cases': [], 'logs': [],
                  'url': record.get('target_url', '')}
@@ -504,8 +511,6 @@ def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
     reasons, undetermined = {}, None
     if pending:
         try:
-            base_branch = (env.get('BUILDKITE_PULL_REQUEST_BASE_BRANCH')
-                           or env.get('BUILDKITE_PIPELINE_DEFAULT_BRANCH') or 'main')
             reasons = changed_targets(workspace, base_branch, pending,
                                       ['bazel'] + base_startup_flags(startup, root))
         except (CannotDecide, OSError, ValueError, KeyError) as error:
@@ -518,9 +523,11 @@ def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
         try:
             write_status(slug, sha, CONTEXT_PREFIX + target, state, description, url, run, sleep)
         except CannotDecide as error:
-            lost = True
-            problems.append('could not record %s on the commit; later builds of it will fail: %s'
-                            % (target, error))
+            lost |= state != 'success'
+            consequence = ('classification will be retried' if state == 'success'
+                           else 'later builds of it will fail')
+            problems.append('could not record %s on the commit; %s: %s'
+                            % (target, consequence, error))
 
     for target in pending:
         cases, logs = flaky_details(report_dir, target)
@@ -534,7 +541,8 @@ def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
             record(target, 'error',
                    summary[:DESCRIPTION_LIMIT - len(UNCHECKED_SUFFIX)] + UNCHECKED_SUFFIX, url)
         elif target in reasons:
-            record(target, 'failure', summary, url)
+            record(target, 'failure' if env.get('BUILDKITE_PULL_REQUEST', '').isdigit() else 'error',
+                   summary, url)
             failures.append({'target': target, 'why': reasons[target], 'cases': cases,
                              'logs': logs, 'url': earlier_url})
         else:
