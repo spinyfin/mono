@@ -21,6 +21,10 @@ use boss_protocol::{
 use serde_json::{Value, json};
 
 mod attempts;
+mod merge;
+mod timeline;
+#[cfg(test)]
+mod timeline_tests;
 
 /// Options for [`build_work_item_history_with`]. The 3-argument builder
 /// defaults `attempt_story` on so unit tests and CLI callers see the
@@ -30,6 +34,8 @@ pub struct WorkItemHistoryBuildOptions {
     pub estimate_usd: bool,
     pub generated_at_epoch_s: i64,
     pub attempt_story: bool,
+    /// Fold merge steps, keep recorded order, name PRs and publication times.
+    pub plain_timeline: bool,
 }
 
 /// Assemble the unified chronological history for one work-item family.
@@ -44,6 +50,7 @@ pub fn build_work_item_history(
             estimate_usd,
             generated_at_epoch_s,
             attempt_story: true,
+            plain_timeline: true,
         },
     )
 }
@@ -58,6 +65,7 @@ pub fn build_work_item_history_with(
         estimate_usd,
         generated_at_epoch_s,
         attempt_story,
+        plain_timeline,
     } = options;
     let mut short_ids: HashMap<&str, Option<i64>> = HashMap::new();
     short_ids.insert(&snapshot.root.id, snapshot.root.short_id);
@@ -107,9 +115,20 @@ pub fn build_work_item_history_with(
     let mut saw_root_archived_audit = false;
     let mut saw_root_deleted_audit = false;
 
+    let mut merge_rows = Vec::new();
     for row in &snapshot.audit_rows {
         let short_id = short_ids.get(row.work_item_id.as_str()).copied().flatten();
-        if let Some(ev) = build_audit_event(row, short_id, snapshot.root.pr_url.as_deref()) {
+        if let Some(mut ev) = build_audit_event(row, short_id, snapshot.root.pr_url.as_deref()) {
+            if plain_timeline && row.property == "merge_intent" {
+                merge_rows.push(ev);
+                continue;
+            }
+            if plain_timeline
+                && row.property == "pr_head_sha"
+                && let Some(head) = row.new_value.as_deref()
+            {
+                describe_head_update(&mut ev, &snapshot.audit_rows, head, snapshot.root.pr_url.as_deref());
+            }
             match row.property.as_str() {
                 "pr_url" => saw_pr_url_audit = true,
                 "pr_head_sha" => saw_pr_head_audit = true,
@@ -131,6 +150,8 @@ pub fn build_work_item_history_with(
             events.push(ev);
         }
     }
+
+    events.extend(merge::fold(merge_rows, generated_at_epoch_s));
 
     // Legacy fallbacks (never fabricate timestamps!).
     if !saw_pr_url_audit && let Some(pr_url) = snapshot.root.pr_url.as_deref().filter(|s| !s.is_empty()) {
@@ -189,19 +210,22 @@ pub fn build_work_item_history_with(
                 if let Some(url) = exec.pr_url.as_deref().or(snapshot.root.pr_url.as_deref()) {
                     links.push(pr_link(url));
                 }
-                events.push(
-                    WorkItemHistoryEvent::builder()
-                        .id(format!("legacy_exec_head:{}", exec.id))
-                        .work_item_id(wid)
-                        .maybe_work_item_short_id(short_id)
-                        .kind(WorkItemHistoryEventKind::PrHeadUpdated)
-                        .title(format!("PR head updated to {}", short_sha(head)))
-                        .links(links)
-                        .metadata(metadata)
-                        .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
-                        .maybe_occurred_at_rfc3339(ts.map(|t| t.rfc3339))
-                        .build(),
-                );
+                let mut event = WorkItemHistoryEvent::builder()
+                    .id(format!("legacy_exec_head:{}", exec.id))
+                    .work_item_id(wid)
+                    .maybe_work_item_short_id(short_id)
+                    .kind(WorkItemHistoryEventKind::PrHeadUpdated)
+                    .title(format!("PR head updated to {}", short_sha(head)))
+                    .links(links)
+                    .metadata(metadata)
+                    .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
+                    .maybe_occurred_at_rfc3339(ts.map(|t| t.rfc3339))
+                    .build();
+                if plain_timeline {
+                    let pr_url = exec.pr_url.as_deref().or(snapshot.root.pr_url.as_deref());
+                    describe_head_update(&mut event, &snapshot.audit_rows, head, pr_url);
+                }
+                events.push(event);
             }
         }
     }
@@ -320,22 +344,27 @@ pub fn build_work_item_history_with(
         events.push(build_decision_event(decision, short_id));
     }
 
-    // Deterministic chronological sort: known timestamps ascending, unknown last,
-    // tie-broken by lifecycle priority and stable event id.
-    events.sort_by(|a, b| {
-        (
-            a.occurred_at_epoch_s.is_none(),
-            a.occurred_at_epoch_s.unwrap_or(i64::MAX),
-            kind_priority(a.kind),
-            a.id.as_str(),
-        )
-            .cmp(&(
-                b.occurred_at_epoch_s.is_none(),
-                b.occurred_at_epoch_s.unwrap_or(i64::MAX),
-                kind_priority(b.kind),
-                b.id.as_str(),
-            ))
-    });
+    timeline::mark_folded_run_starts(&mut events, !plain_timeline);
+    if plain_timeline {
+        timeline::sort(&mut events);
+    } else {
+        // Known timestamps ascending, unknown last, tie-broken by lifecycle
+        // priority and stable event id.
+        events.sort_by(|a, b| {
+            (
+                a.occurred_at_epoch_s.is_none(),
+                a.occurred_at_epoch_s.unwrap_or(i64::MAX),
+                kind_priority(a.kind),
+                a.id.as_str(),
+            )
+                .cmp(&(
+                    b.occurred_at_epoch_s.is_none(),
+                    b.occurred_at_epoch_s.unwrap_or(i64::MAX),
+                    kind_priority(b.kind),
+                    b.id.as_str(),
+                ))
+        });
+    }
 
     // Prefer recorded titles over numeric PR labels. Legacy records may not
     // have a PR title; the owning work item's title still identifies the work.
@@ -489,6 +518,8 @@ fn kind_priority(kind: WorkItemHistoryEventKind) -> u8 {
         WorkItemHistoryEventKind::MergeRequested => 16,
         WorkItemHistoryEventKind::MergeDeferred => 17,
         WorkItemHistoryEventKind::MergeEnded => 18,
+        WorkItemHistoryEventKind::MergeQueued => 16,
+        WorkItemHistoryEventKind::MergeNote => 18,
         WorkItemHistoryEventKind::PrMerged => 19,
         WorkItemHistoryEventKind::WorkItemArchived => 20,
         WorkItemHistoryEventKind::WorkItemRestored => 21,
@@ -739,6 +770,35 @@ fn append_revision_events(events: &mut Vec<WorkItemHistoryEvent>, rev: &HistoryT
                 .build(),
         );
     }
+}
+
+/// Name the PR, and date the update by the worker's publication when one was
+/// recorded; otherwise say the time is when Boss noticed the push.
+fn describe_head_update(event: &mut WorkItemHistoryEvent, rows: &[HistoryAuditRow], head: &str, pr_url: Option<&str>) {
+    if let Some(url) = pr_url {
+        event.title = format!("{}: {}", event.title, short_pr_label(url));
+    }
+    let published =
+        timeline::publication_of(rows, head).and_then(|row| parse_timestamp_or_record_bad(&row.changed_at).0);
+    let note = match published {
+        Some(ts) => {
+            if let Some(noticed) = &event.occurred_at_rfc3339 {
+                event.metadata.insert("noticed_at".into(), json!(noticed));
+            }
+            event.occurred_at_epoch_s = Some(ts.epoch_s);
+            event.occurred_at_rfc3339 = Some(ts.rfc3339);
+            event.timestamp_is_lower_bound = false;
+            "The time is when the worker published this commit."
+        }
+        None if event.occurred_at_epoch_s.is_some() => {
+            "The time is when Boss noticed this push; Boss has no record of when it was pushed."
+        }
+        None => return,
+    };
+    event.detail = Some(match event.detail.take() {
+        Some(detail) => format!("{detail} {note}"),
+        None => note.to_owned(),
+    });
 }
 
 fn build_audit_event(
@@ -2187,7 +2247,11 @@ mod tests {
         assert_eq!(guide_viewed.links[0].target, "rgv_1");
 
         let deferred = &history.events[14];
-        assert!(deferred.title.contains("waiting for checks"));
+        assert!(
+            deferred.title.ends_with("for required checks: PR #999"),
+            "{}",
+            deferred.title
+        );
         assert_eq!(deferred.detail.as_deref(), Some("Required CI checks still running"));
     }
 

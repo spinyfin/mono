@@ -12,7 +12,7 @@ use crate::TaskCostReport;
 ///
 /// `events` are ordered deterministically in ascending chronological order
 /// (`occurred_at_epoch_s` ascending, with unknown-timestamp legacy events last
-/// and deterministic tie-breaking by event priority and stable `id`). Clients
+/// and, within one second, ledger rows in the order they were recorded). Clients
 /// rendering newest-first reverse the list and group known timestamps by local
 /// calendar day while keeping `occurred_at_epoch_s == None` in an undated
 /// group.
@@ -105,6 +105,8 @@ history_event_kinds! {
    ExecutionAbandoned,
    MergeDeferred,
    MergeEnded,
+   MergeNote,
+   MergeQueued,
    MergeRequested,
    PrHeadUpdated,
    PrMerged,

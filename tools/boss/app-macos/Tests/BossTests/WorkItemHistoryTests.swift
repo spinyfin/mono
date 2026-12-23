@@ -104,6 +104,26 @@ final class WorkItemHistoryTests: XCTestCase {
         XCTAssertEqual(rows.first?.title, "Review run running")
     }
 
+    func testImplementationStartsStayAsTheirOwnRow() {
+        var start = runEvent("start", kind: "run_started", runID: "run", at: 100)
+        start.metadata["folds_into_finish"] = nil
+        let finish = runEvent("finish", kind: "run_finished", runID: "run", at: 160)
+        let rows = WorkHistoryRowPresentation.rows([start, finish])
+        XCTAssertEqual(rows.map(\.records), [[start], [finish]])
+        XCTAssertEqual(rows.first?.title, "Review run started.")
+    }
+
+    func testANamedPullRequestIsSplitOutAsItsLink() {
+        let pr = WorkItemHistoryLink(kind: "pull_request", label: "A title", target: "https://example.org/pull/12")
+        let merged = WorkItemHistoryEvent(id: "merged", workItemId: "root", kind: "pr_merged",
+                                          title: "Pull request merged: PR #12", links: [pr], occurredAtEpochS: 100)
+        let row = WorkHistoryRowPresentation(event: merged)
+        XCTAssertEqual(row.namedPR?.prefix, "Pull request merged:")
+        XCTAssertEqual(row.namedPR?.label, "PR #12")
+        XCTAssertEqual(row.inlineLinks(ownPR: nil).map(\.link), [])
+        XCTAssertEqual(row.links.map(\.link), [pr])
+    }
+
     func testRunFoldingHandlesUnknownFinishTimeAndNeverGuessesMissingIdentity() {
         let start = runEvent("start", kind: "run_started", runID: "run", at: 100)
         let finish = runEvent("finish", kind: "run_finished", runID: "run", at: nil)
@@ -134,7 +154,8 @@ final class WorkItemHistoryTests: XCTestCase {
     private func runEvent(_ id: String, kind: String, runID: String, at: Int64?) -> WorkItemHistoryEvent {
         WorkItemHistoryEvent(id: id, workItemId: "root", kind: kind,
                              title: "codex review run " + (kind == "run_started" ? "started" : "finished"),
-                             metadata: ["run_id": .string(runID), "execution_id": .string("same-execution")],
+                             metadata: ["run_id": .string(runID), "execution_id": .string("same-execution"),
+                                        "folds_into_finish": .bool(true)],
                              actor: "codex", occurredAtEpochS: at)
     }
 

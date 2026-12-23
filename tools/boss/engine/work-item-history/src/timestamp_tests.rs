@@ -66,11 +66,13 @@ fn scenario(kind: WorkItemHistoryEventKind) -> WorkItemHistorySnapshot {
         PrHeadUpdated => s.audit_rows.push(audit("pr_head_sha", "before", "after")),
         CiResult => s.audit_rows.push(audit("ci_required_state", "pending", "passed")),
         ExecutionAbandoned => s.audit_rows.push(audit("execution_abandoned", "running", "abandoned")),
-        MergeRequested | MergeDeferred | MergeEnded | PrMerged => {
+        MergeRequested | MergeQueued | MergeNote | MergeDeferred | MergeEnded | PrMerged => {
             let event = match kind {
                 MergeRequested => "accepted",
-                MergeDeferred => "deferred",
-                MergeEnded => "cancelled",
+                MergeQueued => "enqueued",
+                MergeNote => "an_unknown_name",
+                MergeDeferred => "dequeued",
+                MergeEnded => "cleared",
                 PrMerged => "merged",
                 _ => unreachable!(),
             };

@@ -1113,12 +1113,23 @@ async fn dispatch_live_worker_state_outcome(
                         }
                     };
                     if !candidates.is_empty() {
-                        pr_status::announce_from_publication_output(
+                        let published = pr_status::announce_from_publication_output(
                             &server_state.ci_observations,
                             &feed.command,
                             &feed.output_text,
                             &candidates,
                         );
+                        if let Some(sha) = published
+                            && server_state
+                                .feature_flags
+                                .is_enabled(boss_feature_flags::WORK_ITEM_HISTORY_PLAIN_TIMELINE_FLAG)
+                            && let Err(err) = server_state
+                                .work_db
+                                .get_execution(execution_id)
+                                .and_then(|e| server_state.work_db.record_pr_head_published(&e.work_item_id, &sha))
+                        {
+                            tracing::warn!(execution_id, ?err, "could not record PR head publication time");
+                        }
                         let finalization_armed =
                             boss_engine_completion::pr_url_capture::is_pr_url_finalization_command_str(&feed.command);
                         let outcome = server_state.background.staged_pr_urls.record_command_observations(

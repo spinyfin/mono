@@ -650,18 +650,17 @@ pub fn parse_published_announcement(output: &str) -> Option<PublishedAnnouncemen
 
 /// Announce a publication's head for the PR it actually published. Ignores
 /// read-only `gh pr view|list|edit` output and unverified SHA-shaped text.
+/// Returns the announced head.
 pub fn announce_from_publication_output(
     observations: &boss_observation_contracts::ci_observations::CiObservations,
     command: &str,
     output: &str,
     candidate_urls: &[String],
-) {
+) -> Option<String> {
     if !boss_engine_completion::pr_url_capture::is_pr_url_finalization_command_str(command) {
-        return;
+        return None;
     }
-    let Some(published) = parse_published_announcement(output) else {
-        return;
-    };
+    let published = parse_published_announcement(output)?;
     let url = if let Some(url) = published.pr_url.as_deref() {
         candidate_urls.iter().find(|candidate| candidate.as_str() == url)
     } else if candidate_urls.len() == 1 {
@@ -669,9 +668,9 @@ pub fn announce_from_publication_output(
     } else {
         None
     };
-    if let Some(url) = url {
-        observations.announce_head(url, &published.sha);
-    }
+    let url = url?;
+    observations.announce_head(url, &published.sha);
+    Some(published.sha)
 }
 
 pub fn invalidate_unverified_push(

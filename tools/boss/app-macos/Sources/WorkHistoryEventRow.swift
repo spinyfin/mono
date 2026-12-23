@@ -20,15 +20,7 @@ struct WorkHistoryEventRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                FullRowDisclosureHeader(isExpanded: $expanded) {
-                    Image(systemName: WorkItemHistoryPresentation.icon(row.event.kind))
-                        .foregroundStyle(.tint)
-                        .frame(width: 18)
-                    Text(row.title)
-                        .lineLimit(1)
-                        .help(row.title)
-                }
-                .accessibilityIdentifier("history-disclosure-" + row.id)
+                header
                 ForEach(row.inlineLinks(ownPR: ownPR)) { item in
                     linkButton(item, compact: true)
                 }
@@ -45,6 +37,35 @@ struct WorkHistoryEventRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// A named pull request sits outside the disclosure button, as its own
+    /// link; the empty rest of the row still toggles.
+    @ViewBuilder private var header: some View {
+        let named = row.namedPR
+        HStack(spacing: 4) {
+            FullRowDisclosureHeader(isExpanded: $expanded, fillsWidth: named == nil) {
+                Image(systemName: WorkItemHistoryPresentation.icon(row.event.kind))
+                    .foregroundStyle(.tint)
+                    .frame(width: 18)
+                Text(named?.prefix ?? row.title)
+                    .lineLimit(1)
+                    .help(row.title)
+            }
+            .accessibilityIdentifier("history-disclosure-" + row.id)
+            if let named {
+                Button(named.label) { openLink(named.link.link, named.link.event) }
+                    .buttonStyle(.link)
+                    .fixedSize()
+                    .accessibilityIdentifier("history-link-pull_request-" + named.link.link.target)
+                    .help(named.link.link.label + "\n" + named.link.link.target)
+                Color.clear
+                    .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
+                    .contentShape(Rectangle())
+                    .onTapGesture { expanded.toggle() }
+                    .accessibilityHidden(true)
+            }
+        }
     }
 
     private var details: some View {
@@ -93,7 +114,7 @@ struct WorkHistoryEventRow: View {
                 help: FriendlyDate.absolute(lastActivity, calendar: calendar)
             ))
         }
-        for key in event.metadata.keys.sorted() {
+        for key in event.metadata.keys.sorted() where key != "folds_into_finish" {
             if lastActivity != nil && (key == "last_activity_epoch_s" || key == "last_activity_rfc3339") {
                 continue
             }

@@ -55,6 +55,7 @@
 //! §"Eviction: a first-class failure signal" / §"Coordination with
 //! conflict_watch / ci_watch".
 
+use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1395,8 +1396,11 @@ async fn resubmit_intent(
         .pr(TrunkPrRef::new(member.intent.pr_number as u64))
         .target_branch(target_branch)
         .build();
-    ctx.work_db
-        .observe_merge_lifecycle(&member.intent.work_item_id, "merge_attempted", "trunk_resubmit");
+    ctx.work_db.observe_merge_lifecycle(
+        &member.intent.work_item_id,
+        MergeLedgerEvent::MergeAttempted,
+        "trunk_resubmit",
+    );
     match ctx.api.submit_pull_request(&request).await {
         Ok(()) => {
             outcome.resubmits += 1;
@@ -1447,7 +1451,7 @@ async fn resubmit_intent(
         Err(err) => {
             ctx.work_db.observe_merge_lifecycle_detail(
                 &member.intent.work_item_id,
-                "attempt_failed",
+                MergeLedgerEvent::AttemptFailed,
                 "trunk_resubmit_error",
                 Some(&format!("{err:#}")),
             );
@@ -2139,7 +2143,7 @@ async fn handle_trunk_queue_eviction(
     );
 
     ctx.work_db
-        .observe_merge_lifecycle(&member.intent.work_item_id, "dequeued", cause.label());
+        .observe_merge_lifecycle(&member.intent.work_item_id, MergeLedgerEvent::Dequeued, cause.label());
 
     match cause {
         TrunkEvictionCause::TestFailure => {

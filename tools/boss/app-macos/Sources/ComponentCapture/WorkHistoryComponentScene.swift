@@ -23,6 +23,8 @@ enum WorkHistoryComponentScene {
         "routed-single",
         "routed-multiple",
         "routed-details",
+        "merge-before",
+        "merge",
     ]
 
     static let scene = ComponentCaptureScene(

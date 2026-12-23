@@ -27,6 +27,7 @@
 //! Runtime kill switch: `merge_flow_event_bus` (default ON). When turned off,
 //! this subscriber becomes a no-op and the sweep-only path runs unchanged.
 
+use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 use std::sync::Arc;
 
 use boss_event_bus::{Event, EventBus, EventKind, TopicFilter, spawn_supervised};
@@ -349,9 +350,17 @@ async fn reconcile_item_unlocked(
                 )
                 .await;
         }
-        work_db.observe_merge_lifecycle(work_item_id, "deferred", "waiting_for_conflict_resolution");
+        work_db.observe_merge_lifecycle(
+            work_item_id,
+            MergeLedgerEvent::Deferred,
+            "waiting_for_conflict_resolution",
+        );
     } else if resolving_requested && !intent_ended {
-        work_db.observe_merge_lifecycle(work_item_id, "deferred", "waiting_for_conflict_resolution");
+        work_db.observe_merge_lifecycle(
+            work_item_id,
+            MergeLedgerEvent::Deferred,
+            "waiting_for_conflict_resolution",
+        );
     }
 
     // An ended request that still shows `resolving_conflicts` can settle

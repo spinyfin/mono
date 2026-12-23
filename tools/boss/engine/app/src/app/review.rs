@@ -12,6 +12,7 @@ use super::review_conflict_merge::{
     start_conflict_resolution_for_merge,
 };
 use super::*;
+use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 
 mod waiting;
 
@@ -128,7 +129,7 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
     {
         if let Err(err) = work_db.record_merge_observation(
             &work_item_id,
-            "requested",
+            MergeLedgerEvent::Requested,
             "merge_when_ready",
             (resolve_status_actor(&server_state, peer_pid), surface, &basis),
         ) {
@@ -280,7 +281,7 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     tracing::info!(%work_item_id, %request_id, revision_count = revisions.len(), "merge confirmation required: open revisions");
                     if let Err(err) = work_db.record_merge_observation(
                         &work_item_id,
-                        "confirmation_required",
+                        MergeLedgerEvent::ConfirmationRequired,
                         "open_revisions",
                         (
                             "engine",
@@ -437,7 +438,7 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
             );
             if let Err(err) = work_db.record_merge_observation(
                 &work_item_id,
-                "owner_override",
+                MergeLedgerEvent::OwnerOverride,
                 "ai_review_not_current",
                 (actor, surface, &basis),
             ) {
@@ -631,7 +632,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
         .as_ref()
         .and_then(|after| after.rebased_head_sha.as_deref());
     let external_started = std::time::Instant::now();
-    work_db.observe_merge_lifecycle(&work_item_id, "merge_attempted", "direct_merge");
+    work_db.observe_merge_lifecycle(&work_item_id, MergeLedgerEvent::MergeAttempted, "direct_merge");
     let result = direct_merge_executor
         .execute_matching_head(&pr_url, expected_head_sha)
         .await;
@@ -1299,10 +1300,10 @@ pub(super) async fn handle_trunk_queue_merge(
             .pr(boss_trunk_client::TrunkPrRef::new(coords.number))
             .target_branch(target_branch.clone())
             .build();
-        work_db.observe_merge_lifecycle(&work_item_id, "merge_attempted", "trunk_submit");
+        work_db.observe_merge_lifecycle(&work_item_id, MergeLedgerEvent::MergeAttempted, "trunk_submit");
         match trunk_client.submit_pull_request(&request).await {
             Ok(()) => {
-                work_db.observe_merge_lifecycle(&work_item_id, "enqueued", "trunk_accepted");
+                work_db.observe_merge_lifecycle(&work_item_id, MergeLedgerEvent::Enqueued, "trunk_accepted");
                 // Optimistically move the card into the Merging UI ahead of
                 // the queue poller's first sweep. The in-review path does not
                 // kick the GitHub merge poller (it only refreshes
@@ -1416,7 +1417,7 @@ pub(super) async fn handle_trunk_queue_merge(
                 }
                 work_db.observe_merge_lifecycle_detail(
                     &work_item_id,
-                    "attempt_failed",
+                    MergeLedgerEvent::AttemptFailed,
                     "trunk_submit_error",
                     Some(&format!("{err:#}")),
                 );

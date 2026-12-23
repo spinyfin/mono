@@ -14,6 +14,7 @@
 //! Repeated submissions without a new repair are bounded by
 //! [`MAX_AUTOMATIC_MERGES`]; new equivalent repairs get a fresh allowance.
 
+use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
@@ -1409,7 +1410,7 @@ fn not_ready_wait_reason(task: &Task) -> &'static str {
 fn observe_wait(db: &WorkDb, work_item_id: &str, reason: &str) {
     if let Err(err) = db.record_merge_observation(
         work_item_id,
-        "deferred",
+        MergeLedgerEvent::Deferred,
         reason,
         ("engine", "engine_internal", "merge_intent::settle"),
     ) {
@@ -1458,7 +1459,11 @@ async fn remerge(
     if merge_transient_retry_enabled() && !db.merge_retry_due(&intent.id, now)? {
         return Ok(None);
     }
-    db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", basis.as_str());
+    db.observe_merge_lifecycle(
+        &candidate.work_item_id,
+        MergeLedgerEvent::MergeAttempted,
+        basis.as_str(),
+    );
     let result = executor.execute_matching_head(&candidate.pr_url, Some(&head)).await;
     let _failure = result.as_ref().err().map(|err| {
         crate::merge_when_ready::FailedMergeObservation::new(db, candidate, err, Some(&head), "remerge_error")

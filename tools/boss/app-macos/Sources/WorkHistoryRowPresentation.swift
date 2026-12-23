@@ -23,14 +23,30 @@ struct WorkHistoryRowPresentation: Identifiable {
     }
 
     func inlineLinks(ownPR: String?) -> [Link] {
-        links.filter { $0.link.kind != "pull_request" || $0.link.target != ownPR }
+        let named = namedPR?.link.link
+        return links.filter { $0.link != named && ($0.link.kind != "pull_request" || $0.link.target != ownPR) }
     }
 
     var title: String { title(calendar: .current) }
 
+    /// A title that ends by naming a pull request the row links to, split so
+    /// the name itself can be the link: "Pull request merged: " + "PR #12".
+    var namedPR: (prefix: String, label: String, link: Link)? {
+        let sentence = title.hasSuffix(".") ? String(title.dropLast()) : title
+        for item in links where item.link.kind == "pull_request" {
+            let parts = item.link.target.components(separatedBy: "/pull/")
+            guard parts.count == 2 else { continue }
+            let label = "PR #" + parts[1].prefix(while: \.isNumber)
+            if sentence.hasSuffix(" " + label) {
+                return (String(sentence.dropLast(label.count + 1)), label, item)
+            }
+        }
+        return nil
+    }
+
     func title(calendar: Calendar) -> String {
         let sentence = WorkItemHistoryPresentation.sentence(event)
-        if event.kind == "run_started", let range = sentence.range(of: " run started") {
+        if event.kind == "run_started", Self.foldsIntoFinish(event), let range = sentence.range(of: " run started") {
             return String(sentence[..<range.lowerBound]) + " run running"
         }
         guard event.kind == "run_finished",
@@ -67,6 +83,11 @@ struct WorkHistoryRowPresentation: Identifiable {
         return "; last activity \(last), \(verb) \(ended)"
     }
 
+    /// The engine decides which starts are shown inside their finish entry.
+    private static func foldsIntoFinish(_ event: WorkItemHistoryEvent) -> Bool {
+        event.metadata["folds_into_finish"] == .bool(true)
+    }
+
     /// Run IDs, not execution IDs, distinguish retries. Ambiguous or missing IDs
     /// stay separate rather than folding unrelated evidence together.
     static func rows(_ events: [WorkItemHistoryEvent]) -> [Self] {
@@ -74,7 +95,7 @@ struct WorkHistoryRowPresentation: Identifiable {
             guard case .string(let runID) = event.metadata["run_id"], !runID.isEmpty else { return nil }
             return [event.workItemId, runID]
         }
-        let starts = Dictionary(grouping: events.filter { $0.kind == "run_started" && key($0) != nil }) { key($0)! }
+        let starts = Dictionary(grouping: events.filter { $0.kind == "run_started" && foldsIntoFinish($0) && key($0) != nil }) { key($0)! }
         let finishes = Dictionary(grouping: events.filter { $0.kind == "run_finished" && key($0) != nil }) { key($0)! }
         var paired: [String: WorkItemHistoryEvent] = [:]
         var folded = Set<String>()
