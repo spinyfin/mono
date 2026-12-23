@@ -38,10 +38,13 @@ pub fn read_launch_credential(path: &Path) -> Option<String> {
 }
 
 /// What the engine knows about a run.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub struct RunInfo {
     /// The agent host's ACP journal.
     pub journal: PathBuf,
+    /// The sidecar of Bedrock responses, which may not exist.
+    pub throttle_events: PathBuf,
     /// Directory the journal must resolve inside, when the driver has one.
     pub root: Option<PathBuf>,
     /// The execution status shown with the conversation.
@@ -49,6 +52,7 @@ pub struct RunInfo {
     /// Whether the worker may still be running.
     pub live: bool,
     /// Credentials the worker was launched with, to redact.
+    #[builder(default)]
     pub secrets: Vec<String>,
 }
 

@@ -346,9 +346,10 @@ impl AgentDriver for OpencodeBedrockDriver {
         vec![]
     }
     fn pane_conversation(&self, run: &str) -> Option<PaneConversation> {
-        let journal = self.progress_directory(run).ok();
+        let directory = self.progress_directory(run).ok();
         Some(PaneConversation::ConversationFeed {
-            journal: journal.map(|directory| directory.join("acp-journal.jsonl")),
+            journal: directory.as_ref().map(|directory| directory.join("acp-journal.jsonl")),
+            throttle_events: directory.map(|directory| directory.join(crate::THROTTLE_EVENTS_FILE)),
             launch_credential: self.home_for_run(run).ok().map(|home| home.join("bedrock-token")),
         })
     }

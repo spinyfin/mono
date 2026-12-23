@@ -5,6 +5,7 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+bon = { workspace = true }
 boss-agent-host = { path = "../../agent-host" }
 boss-bedrock-throttle = { path = "../bedrock-throttle" }
 boss-engine-coordinator-chat = { path = "../coordinator-chat" }
