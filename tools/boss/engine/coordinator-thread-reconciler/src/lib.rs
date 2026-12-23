@@ -1,11 +1,12 @@
 //! Deterministic thread attribution over pure chat snapshots and durable history.
 //! No model calls, timers, SQLite handles, or application dependencies.
 use anyhow::Result;
-use boss_engine_coordinator_chat::{AttributionSnapshot, ImportedHistoryTurn, TurnKind};
+use boss_engine_coordinator_chat::{AttributionSnapshot, ImportedHistoryTurn, TurnKind, TurnSpan};
 use boss_protocol::{
     CoordinatorChatAgentLaunchMode as LaunchMode, CoordinatorChatAgentStatus as AgentStatus,
     CoordinatorChatItemThreadTags, CoordinatorChatTurnOrigin as Origin, CoordinatorThreadCreationTrigger as Trigger,
-    CoordinatorThreadLink as Link, CoordinatorThreadLinkKind as LinkKind, CoordinatorThreadSummary as Thread,
+    CoordinatorThreadLink as Link, CoordinatorThreadLinkKind as LinkKind, CoordinatorThreadStatus as Status,
+    CoordinatorThreadSummary as Thread,
 };
 use boss_work_db::WorkDb;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -116,6 +117,22 @@ impl Reconciler {
                 }
             }
 
+            // A report turn belongs to its sender's conversation before anything it
+            // starts or files is placed. Only an open thread can take new work;
+            // closed ones are still tagged below.
+            let mut senders = by_id(sender_threads(db, generation, span, snapshot)?);
+            let mut joined = BTreeSet::new();
+            if self.topic_grouping {
+                senders.retain(|id, thread| {
+                    let open = matches!(thread.status, Status::Active | Status::Reported);
+                    if open {
+                        joined.insert(id.clone());
+                        attached.insert(id.clone(), thread.clone());
+                    }
+                    !open
+                });
+            }
+
             // Wait for the whole root turn before deciding single kickoff vs batch.
             // RPC peer ancestry alone is insufficient: a completed root Execute
             // must also identify the observed target in this exact turn.
@@ -153,7 +170,7 @@ impl Reconciler {
                 let batch = correlated.len() > 1 && shared_project.is_none();
                 let preexisting: BTreeSet<String> = attached
                     .keys()
-                    .filter(|id| !own_kickoffs.contains(*id))
+                    .filter(|id| joined.contains(*id) || !own_kickoffs.contains(*id))
                     .cloned()
                     .collect();
                 for (entity, active, force) in correlated.values() {
@@ -271,7 +288,7 @@ impl Reconciler {
                 topics.extend(
                     attached
                         .iter()
-                        .filter(|(id, _)| mentioned.contains(*id))
+                        .filter(|(id, _)| mentioned.contains(*id) || joined.contains(*id))
                         .map(|(id, thread)| (id.clone(), thread.clone())),
                 );
                 for mut seed in topics.into_values() {
@@ -286,33 +303,9 @@ impl Reconciler {
                 }
             }
 
-            // Autonomous peer reports may contain more than one sender. Include all
-            // of them, and match notification metadata by token rather than substring.
-            if matches!(span.origin, Some(Origin::TaskNotification | Origin::Peer)) {
-                let mut senders = span
-                    .peer_senders
-                    .iter()
-                    .map(|(_, sender)| sender.clone())
-                    .collect::<BTreeSet<_>>();
-                senders.extend(span.peer_sender_session_id.clone());
-                if let Some(detail) = &span.origin_detail {
-                    for agent in &snapshot.subagents {
-                        if selectors::contains_token(detail, &agent.session_id) {
-                            senders.insert(agent.session_id.clone());
-                        }
-                    }
-                    for launch in &snapshot.background_launches {
-                        if selectors::contains_token(detail, &launch.tool_call_id) {
-                            senders.insert(launch.tool_call_id.clone());
-                        }
-                    }
-                }
-                for sender in senders {
-                    attached.extend(by_id(
-                        db.coordinator_thread_candidates(&subagent_link(generation, &sender))?,
-                    ));
-                }
-            }
+            // Without topic grouping the sender's thread is only tagged, after the
+            // turn's own work and agents have been placed.
+            attached.extend(senders);
             for mut seed in attached.into_values() {
                 work_ids.extend(
                     seed.links
@@ -422,6 +415,43 @@ fn running_agents_line(generation: &str, snapshot: &AttributionSnapshot, thread:
         [agent] => Some(format!("Agent running · {}", agent.name.trim())),
         agents => Some(format!("{} agents running", agents.len())),
     }
+}
+
+/// Threads of the agents a report turn is from. Peer reports may contain more
+/// than one sender, and notification metadata is matched by token rather than
+/// substring.
+fn sender_threads(
+    db: &WorkDb,
+    generation: &str,
+    span: &TurnSpan,
+    snapshot: &AttributionSnapshot,
+) -> Result<Vec<Thread>> {
+    if !matches!(span.origin, Some(Origin::TaskNotification | Origin::Peer)) {
+        return Ok(Vec::new());
+    }
+    let mut senders = span
+        .peer_senders
+        .iter()
+        .map(|(_, sender)| sender.clone())
+        .collect::<BTreeSet<_>>();
+    senders.extend(span.peer_sender_session_id.clone());
+    if let Some(detail) = &span.origin_detail {
+        for agent in &snapshot.subagents {
+            if selectors::contains_token(detail, &agent.session_id) {
+                senders.insert(agent.session_id.clone());
+            }
+        }
+        for launch in &snapshot.background_launches {
+            if selectors::contains_token(detail, &launch.tool_call_id) {
+                senders.insert(launch.tool_call_id.clone());
+            }
+        }
+    }
+    let mut threads = Vec::new();
+    for sender in senders {
+        threads.extend(db.coordinator_thread_candidates(&subagent_link(generation, &sender))?);
+    }
+    Ok(threads)
 }
 
 fn work_item_link(id: &str) -> Link {

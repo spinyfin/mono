@@ -246,3 +246,79 @@ fn the_live_pass_reports_what_it_combined_and_counts_every_agent() {
     assert_eq!(thread.status_line, "2 agents running");
     assert!(changes.tags.iter().all(|tag| tag.thread_ids == [thread.id.clone()]));
 }
+
+/// An agent launched from a promoted conversation, then a turn carrying its
+/// report that is first seen already complete.
+fn report_turn(db: &WorkDb, p: &Product) -> (Thread, Vec<ImportedHistoryTurn>, AttributionSnapshot) {
+    let (ask, mut launch) = history_at(db, "one", p, "Why is the hit rate low?", 100);
+    let conversation = promote(db, p, "Cache hit rate", &[&ask[0]], &[]);
+    launch.subagents.push(agent(MEASURE));
+    reconcile(db, "one", &launch, &ask, 110).unwrap();
+    let (report, mut snapshot) = history_at(db, "report", p, "Report", 200);
+    snapshot.turns[0].kind = TurnKind::Autonomous;
+    snapshot.turns[0].origin = Some(Origin::Peer);
+    snapshot.turns[0].peer_sender_session_id = Some(format!("session-{MEASURE}"));
+    (conversation, report, snapshot)
+}
+
+#[test]
+fn an_item_filed_on_a_report_turn_joins_the_senders_thread() {
+    let (_dir, db, p) = fixture();
+    let (conversation, report, mut snapshot) = report_turn(&db, &p);
+    let dashboard = chore(&db, &p, "Fix the dashboard");
+    rpc(&db, "one", &mut snapshot, &dashboard, false, true);
+    reconcile(&db, "one", &snapshot, &report, 210).unwrap();
+
+    let thread = only_thread(&db, &p);
+    assert_eq!(thread.id, conversation.id);
+    assert!(links_to(&thread, LinkKind::WorkItem, &dashboard.id));
+}
+
+#[test]
+fn a_kickoff_on_a_report_turn_joins_the_senders_thread() {
+    let (_dir, db, p) = fixture();
+    let (conversation, report, mut snapshot) = report_turn(&db, &p);
+    let dashboard = chore(&db, &p, "Fix the dashboard");
+    rpc(&db, "one", &mut snapshot, &dashboard, true, true);
+    reconcile(&db, "one", &snapshot, &report, 210).unwrap();
+
+    let thread = only_thread(&db, &p);
+    assert_eq!(thread.id, conversation.id);
+    assert!(links_to(&thread, LinkKind::WorkItem, &dashboard.id));
+    holds(&db, &thread, &[&report[0]]);
+}
+
+#[test]
+fn an_agent_launched_on_a_report_turn_joins_the_senders_thread() {
+    let (_dir, db, p) = fixture();
+    let (conversation, report, mut snapshot) = report_turn(&db, &p);
+    snapshot.subagents.push(agent("Compare"));
+    reconcile(&db, "one", &snapshot, &report, 210).unwrap();
+
+    let thread = only_thread(&db, &p);
+    assert_eq!(thread.id, conversation.id);
+    assert!(links_to(&thread, LinkKind::Subagent, "one:session-Compare"));
+    holds(&db, &thread, &[&report[0]]);
+}
+
+#[test]
+fn a_queued_item_lets_a_thread_report_only_while_grouping_is_on() {
+    for (grouping, expected) in [
+        (true, CoordinatorThreadStatus::Reported),
+        (false, CoordinatorThreadStatus::Active),
+    ] {
+        let (_dir, db, p) = fixture();
+        db.set_metadata(
+            "coordinator_thread_topic_grouping",
+            &grouping.to_string(),
+        )
+        .unwrap();
+        let queued = chore(&db, &p, "Queued follow-up");
+        let (turns, _) = history_at(&db, "file", &p, "File it", 100);
+        let thread = promote(&db, &p, "Follow-up", &[&turns[0]], &[&queued]);
+        let answered = db
+            .refresh_coordinator_thread_activity(&thread.id, None, true, 200)
+            .unwrap();
+        assert_eq!(answered.status, expected, "grouping {grouping}");
+    }
+}

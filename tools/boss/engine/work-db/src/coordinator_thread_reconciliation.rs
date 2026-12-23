@@ -314,24 +314,41 @@ impl WorkDb {
 
 /// Whether the thread still has work to wait for. An item that was only filed
 /// (never started, not set to start by itself) is none: it must not keep a
-/// finished agent's report from being shown.
+/// finished agent's report from being shown. Without topic grouping every
+/// non-terminal item counts.
 pub(super) fn has_open_work(conn: &Connection, thread_id: &str) -> Result<bool> {
     conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM coordinator_thread_links l JOIN tasks t ON t.id=l.target_id
             WHERE l.thread_id=?1 AND l.target_kind='work_item' AND t.status NOT IN ('done','archived')
-              AND NOT (t.status='todo' AND t.autostart=0) AND t.deleted_at IS NULL
+              AND NOT (?2 AND t.status='todo' AND t.autostart=0) AND t.deleted_at IS NULL
             UNION ALL SELECT 1 FROM coordinator_thread_links l JOIN projects p ON p.id=l.target_id
             WHERE l.thread_id=?1 AND l.target_kind='project' AND p.status NOT IN ('done','archived'))",
-        [thread_id],
+        params![thread_id, topic_grouping(conn)?],
         |r| r.get(0),
     )
     .map_err(Into::into)
 }
 
+/// The `coordinator_thread_topic_grouping` kill switch, as the engine mirrors it
+/// into `metadata`. On unless explicitly disabled.
+fn topic_grouping(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key=?1",
+            [boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
+
 /// A thread reported by one agent or item is running again as soon as another
 /// one is, and that one gets its own report.
 pub(super) fn resume_if_running(conn: &Connection, thread_id: &str) -> Result<()> {
+    if !topic_grouping(conn)? {
+        return Ok(());
+    }
     conn.execute(
         "UPDATE coordinator_threads SET status='active',reported_at=NULL,unrelated_turns_since_report=0
          WHERE id=?1 AND status='reported' AND (

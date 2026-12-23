@@ -51,12 +51,22 @@ async fn push(state: &ServerState, changes: Changes) {
         .and_then(|slot| slot.live_service.as_ref())
         .map(|s| s.generation_id().to_owned())
         .unwrap_or_default();
+    // Lets a client that is viewing a retired thread follow it to the survivor.
+    // On failure it only loses that: `removed_ids` still retires the thread.
+    let merged_ids = state
+        .work_db
+        .coordinator_thread_survivors(&changes.removed)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "failed to resolve merged coordinator threads");
+            Default::default()
+        });
     state
         .publish_coordinator_chat_payload(TopicEventPayload::CoordinatorChat {
             generation,
             update: CoordinatorChatTopicUpdate::Threads {
                 upserted: if threads_enabled { changes.threads } else { Vec::new() },
                 removed_ids: if threads_enabled { changes.removed } else { Vec::new() },
+                merged_ids: if threads_enabled { merged_ids } else { Default::default() },
                 item_threads: if threads_enabled { changes.tags } else { Vec::new() },
                 threads_enabled,
             },

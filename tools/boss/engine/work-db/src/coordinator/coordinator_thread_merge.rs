@@ -2,6 +2,7 @@
 //! decides which threads belong together lives in the thread reconciler; this
 //! module supplies its structural evidence and performs the merge atomically.
 use super::*;
+use std::collections::BTreeMap;
 
 pub(crate) const MIGRATION_ID: &str = "20261223_1049_coordinator_thread_aliases";
 
@@ -166,6 +167,20 @@ impl WorkDb {
             .query_map([turn], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()
             .map_err(Into::into)
+    }
+
+    /// The thread each merged-away id now resolves to. Ids that were never
+    /// merged are left out.
+    pub fn coordinator_thread_survivors(&self, retired: &[String]) -> Result<BTreeMap<String, String>> {
+        let conn = self.connect()?;
+        let mut survivors = BTreeMap::new();
+        for id in retired {
+            let survivor = canonical_id(&conn, id)?;
+            if &survivor != id {
+                survivors.insert(id.clone(), survivor);
+            }
+        }
+        Ok(survivors)
     }
 
     /// Fold `retired` into `survivor`. Messages, links, products, notices and

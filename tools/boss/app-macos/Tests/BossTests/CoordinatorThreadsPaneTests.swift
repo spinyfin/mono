@@ -134,12 +134,14 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
             "type": "threads",
             "upserted": [threadPayload],
             "removed_ids": ["thr_gone"],
+            "merged_ids": ["thr_gone": "thr_1"],
             "item_threads": [["item_uid": "gen:g:msg-1", "thread_ids": ["thr_1", "thr_2"]]],
             "threads_enabled": false,
         ]))
         XCTAssertEqual(update, .threads(
             upserted: threads,
             removedIds: ["thr_gone"],
+            mergedIds: ["thr_gone": "thr_1"],
             itemThreads: [CoordinatorChatItemThreadTags(itemUid: "gen:g:msg-1", threadIds: ["thr_1", "thr_2"])],
             threadsEnabled: false
         ))

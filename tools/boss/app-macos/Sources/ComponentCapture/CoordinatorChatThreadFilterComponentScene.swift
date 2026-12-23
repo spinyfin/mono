@@ -17,6 +17,7 @@ enum CoordinatorChatThreadFilterComponentScene {
             "background-agents",
             "filtered-loading",
             "filtered-empty",
+            "filtered-thread-merged",
         ]
     ) { context in
         let state = context.state ?? "unfiltered-badged"
@@ -207,7 +208,8 @@ enum CoordinatorChatThreadFilterComponentScene {
         }
         model.invalidateThreadFilterCaches()
 
-        if state == "filtered-multi-session" || state == "off-filter-permission" || state == "filtered-activity" {
+        if state == "filtered-multi-session" || state == "off-filter-permission" || state == "filtered-activity"
+            || state == "filtered-thread-merged" {
             model.selectThreadFilter("thr_a", unfilteredFollowing: true)
             model.apply(
                 .history(CoordinatorChatHistoryPage(
@@ -231,6 +233,9 @@ enum CoordinatorChatThreadFilterComponentScene {
             )
             model.consumeScrollJump()
         }
+        if state == "filtered-thread-merged" {
+            mergeFilteredThread(model)
+        }
         if showsPlaceholder {
             model.selectThreadFilter("thr_b", unfilteredFollowing: true)
             if state == "filtered-empty" {
@@ -242,6 +247,27 @@ enum CoordinatorChatThreadFilterComponentScene {
             model.consumeScrollJump()
         }
         return model
+    }
+
+    /// The filtered thread is combined into another while it is on screen.
+    private static func mergeFilteredThread(_ model: CoordinatorChatModel) {
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "fixture-gen-1",
+            update: .threads(
+                upserted: [],
+                removedIds: ["thr_a"],
+                mergedIds: ["thr_a": "thr_b"],
+                itemThreads: ["gen:fixture-gen-1:ask", "gen:fixture-gen-1:reply"].map {
+                    CoordinatorChatItemThreadTags(itemUid: $0, threadIds: ["thr_b"])
+                },
+                threadsEnabled: true
+            )
+        ))
+        model.apply(
+            .history(CoordinatorChatHistoryPage(items: [], sessionDividers: [], nextCursor: nil)),
+            requestId: nil
+        )
+        model.consumeScrollJump()
     }
 
     private static func message(

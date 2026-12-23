@@ -102,6 +102,15 @@ struct CoordinatorChatSendLedger: Equatable, Sendable {
         }
     }
 
+    /// Re-files messages sent under a thread that was merged into another.
+    mutating func retarget(_ mergedIds: [String: String]) {
+        for index in messages.indices {
+            if let survivor = messages[index].threadId.flatMap({ mergedIds[$0] }) {
+                messages[index].threadId = survivor
+            }
+        }
+    }
+
     mutating func bind(requestId: String, to clientMessageId: String) {
         clientMessageIdByRequestId[requestId] = clientMessageId
     }

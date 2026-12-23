@@ -492,6 +492,7 @@ fn coordinator_thread_wire_fields_are_additive_and_round_trip() {
     let update = CoordinatorChatTopicUpdate::Threads {
         upserted: vec![thread.clone()],
         removed_ids: Vec::new(),
+        merged_ids: Default::default(),
         item_threads: vec![tags.clone()],
         threads_enabled: true,
     };

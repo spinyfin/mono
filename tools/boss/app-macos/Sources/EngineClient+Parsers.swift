@@ -995,6 +995,7 @@ extension EngineClient {
             return .threads(
                 upserted: parseCoordinatorThreadSummaries(payload["upserted"]),
                 removedIds: (payload["removed_ids"] as? [Any] ?? []).compactMap { $0 as? String },
+                mergedIds: (payload["merged_ids"] as? [String: Any] ?? [:]).compactMapValues { $0 as? String },
                 itemThreads: parseCoordinatorChatItemThreadTags(payload["item_threads"]),
                 threadsEnabled: payload["threads_enabled"] as? Bool ?? true
             )
