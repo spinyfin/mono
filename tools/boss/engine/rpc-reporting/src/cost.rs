@@ -1695,10 +1695,10 @@ mod tests {
         let listed = report
             .experiments
             .iter()
-            .find(|entry| entry.key == "investigation_routing")
-            .expect("investigation_routing is listed");
+            .find(|entry| entry.key == "ci_fix_standard_tier_v2")
+            .expect("ci_fix_standard_tier_v2 is listed");
         assert_eq!(listed.state, "off", "experiments ship inert");
-        state.feature_flags().set("investigation_routing", true).unwrap();
+        state.feature_flags().set("ci_fix_standard_tier_v2", true).unwrap();
         let (_, payload) = ask_experiment(&state, Some("batched_search"), "req-experiment-2").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
@@ -1707,13 +1707,13 @@ mod tests {
             report
                 .experiments
                 .iter()
-                .find(|entry| entry.key == "investigation_routing")
+                .find(|entry| entry.key == "ci_fix_standard_tier_v2")
                 .map(|entry| entry.state.as_str()),
             Some("split")
         );
         // Switching a live experiment on changes the listing, not what the families recorded.
         assert_eq!(report.outcomes.arms[0].outcomes.families, 2);
-        state.feature_flags().set("investigation_routing", false).unwrap();
+        state.feature_flags().set("ci_fix_standard_tier_v2", false).unwrap();
         let (_, payload) = ask_experiment(&state, Some("batched_search"), "req-experiment-3").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
@@ -1722,7 +1722,7 @@ mod tests {
             report
                 .experiments
                 .iter()
-                .find(|entry| entry.key == "investigation_routing")
+                .find(|entry| entry.key == "ci_fix_standard_tier_v2")
                 .map(|entry| entry.state.as_str()),
             Some("off")
         );

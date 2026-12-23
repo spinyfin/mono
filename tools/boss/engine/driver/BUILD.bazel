@@ -11,7 +11,7 @@ exports_files(
 )
 
 exports_files(
-    ["src/read_range_guard.py"],
+    ["src/checkleft_push_guard.py"],
     visibility = ["//tools/boss/opencode-acp:__pkg__"],
 )
 
@@ -35,7 +35,6 @@ rust_library(
         "src/checkleft_push_guard.py",
         "src/github_repo_admin_guard.py",
         "src/guard_feature_flags.py",
-        "src/read_range_guard.py",
         "src/signal_guard.py",
     ],
     crate_name = "boss_engine_driver",
@@ -122,7 +121,6 @@ rust_test(
         "src/checkleft_push_guard.py",
         "src/github_repo_admin_guard.py",
         "src/guard_feature_flags.py",
-        "src/read_range_guard.py",
         "src/signal_guard.py",
     ],
     crate = ":driver",

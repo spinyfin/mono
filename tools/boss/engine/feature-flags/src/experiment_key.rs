@@ -38,7 +38,7 @@ use crate::{EXPERIMENT_REGISTRY, ExperimentSpec, RETIRED_EXPERIMENTS, RetiredExp
 /// The key of a currently registered experiment.
 ///
 /// Only the build constructs one, as an associated constant named after the
-/// experiment's file (`ExperimentKey::INVESTIGATION_ROUTING`), or
+/// experiment's file (`ExperimentKey::CI_FIX_STANDARD_TIER_V2`), or
 /// [`Self::parse`] at an external boundary. It carries the experiment's
 /// registry entry, so [`Self::spec`] needs no lookup.
 #[derive(Clone, Copy)]

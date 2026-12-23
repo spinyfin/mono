@@ -596,39 +596,6 @@ pub fn launch_experiment_directives(
     Vec::new()
 }
 
-/// Arm the ranged-read guard only for treated Claude Standard workers.
-pub fn resolve_tool_guard_experiments(
-    mut options: crate::driver::LaunchOptions,
-    driver: &str,
-    arms: &crate::feature_flags::ExperimentArmSet,
-    is_standard_worker: bool,
-) -> crate::driver::LaunchOptions {
-    options.ranged_reads =
-        driver == "claude" && is_standard_worker && arms.is_treated(crate::feature_flags::RANGED_READS_EXPERIMENT);
-    options
-}
-
-/// Record whether the ranged-read hook was actually armed.
-fn record_tool_guard_application(
-    applications: &mut crate::work::TreatmentApplications,
-    driver: &str,
-    is_standard_worker: bool,
-    options: &crate::driver::LaunchOptions,
-) {
-    let skip_reason = if driver == "claude" && !is_standard_worker {
-        "worker_kind"
-    } else {
-        "driver"
-    };
-    super::worker_spawn::application::decision(
-        applications,
-        crate::feature_flags::RANGED_READS_EXPERIMENT,
-        options.ranged_reads,
-        Some("launch_option"),
-        skip_reason,
-    );
-}
-
 #[cfg(test)]
 #[path = "pane_spawn/launch_options_tests.rs"]
 mod launch_options_tests;
@@ -1542,24 +1509,6 @@ impl ExecutionRunner for PaneSpawnRunner {
             })?;
         pre_pane.permission_config = permission_config_began.elapsed();
 
-        let experiment_arms = spawn_config
-            .experiment_arms
-            .as_deref()
-            .and_then(|text| crate::feature_flags::ExperimentArmSet::decode(text).ok())
-            .unwrap_or_default();
-        let is_standard_worker = matches!(worker_kind, crate::worker_setup::WorkerKind::Standard);
-        let mut launch_options = resolve_tool_guard_experiments(
-            launch_options,
-            &spawn_config.driver,
-            &experiment_arms,
-            is_standard_worker,
-        );
-        record_tool_guard_application(
-            &mut applications,
-            &spawn_config.driver,
-            is_standard_worker,
-            &launch_options,
-        );
         if spawn_config.driver != "claude" {
             super::worker_spawn::application::decision(
                 &mut applications,

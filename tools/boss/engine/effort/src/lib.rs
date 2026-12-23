@@ -93,8 +93,8 @@ pub enum ModelResolutionSource {
     ExecutionKind,
     TaskOverride,
     DesignInvestigationTier,
-    /// The `investigation_routing` treatment moved a design or investigation
-    /// run off the design model onto the investigation model.
+    /// Investigation routing moved a design or investigation run off the design
+    /// model onto the investigation model.
     InvestigationRouting,
     PoolStrongTier,
     /// The cheap standard tier requested by [`PoolModelTier::Standard`].
@@ -136,7 +136,7 @@ pub enum EffortResolutionSource {
     EffortLevel,
     /// Explicit design `xhigh` reasoning-effort override on the work item.
     DesignXhighOverride,
-    /// Step-down applied by the `investigation_routing` experiment.
+    /// Step-down applied by investigation routing.
     InvestigationRouting,
     /// Step-down applied by the `codex_reasoning_effort` experiment.
     CodexReasoningEffort,
@@ -299,8 +299,9 @@ pub struct SpawnConfig {
     /// `Some(vec![])` records that predicates were evaluated and none matched;
     /// `None` leaves `work_runs.experiment_matches` NULL.
     pub matched_experiments: Option<Vec<String>>,
-    /// Whether enabling investigation routing changes this launch's model or
-    /// effort, independent of its arm. Absent for older/custom launchers.
+    /// Whether investigation routing changed this launch's model or effort.
+    /// Recorded per run so the retired `investigation_routing` experiment's
+    /// readout keeps its qualification data. Absent for older/custom launchers.
     pub investigation_routing_qualifies: Option<bool>,
 }
 
@@ -593,16 +594,6 @@ pub struct SpawnResolutionInput<'a> {
     pub reasoning: Option<ReasoningMode>,
     #[builder(default)]
     pub design_reasoning_effort_xhigh: bool,
-    /// The `investigation_routing` treatment: a design or investigation run on
-    /// a driver whose [`boss_engine_driver::ModelMenu::investigation_routing`]
-    /// supplies a step-down goes one step down. Applies only where the
-    /// design/investigation tier itself chose the model, and never to CI-fix
-    /// revisions (which keep the tier their provenance assigns), so a model
-    /// pin, a pool tier, a CI-fix revision and every other driver resolve as
-    /// they always did. The explicit design `xhigh` setting still wins over
-    /// the effort step.
-    #[builder(default)]
-    pub investigation_routing: bool,
     /// The `codex_reasoning_effort` treatment: lowers Codex's resolved
     /// `model_reasoning_effort` by one notch (floored at `low`) for
     /// standard-reasoning coding work without changing the model.
@@ -616,21 +607,6 @@ pub fn resolve_spawn_config_in(
     input: &SpawnResolutionInput,
 ) -> Result<SpawnConfig, SpawnResolutionError> {
     resolve_spawn_config_in_with_experiment_evidence(registry, input, &mut SpawnExperimentEvidence::default())
-}
-
-/// Resolve policy and report the investigation-routing decision at its gate.
-pub fn resolve_spawn_config_in_with_evidence(
-    registry: &DriverRegistry,
-    input: &SpawnResolutionInput,
-    routing_reason: &mut Option<&'static str>,
-) -> Result<SpawnConfig, SpawnResolutionError> {
-    let mut evidence = SpawnExperimentEvidence {
-        investigation_routing_reason: *routing_reason,
-        ..Default::default()
-    };
-    let result = resolve_spawn_config_in_with_experiment_evidence(registry, input, &mut evidence);
-    *routing_reason = evidence.investigation_routing_reason;
-    result
 }
 
 /// Resolve policy and report experiment-routing decisions at their gates.
@@ -727,42 +703,28 @@ pub fn resolve_spawn_config_in_with_experiment_evidence(
         (menu.engine_default.to_owned(), ModelResolutionSource::DriverDefault)
     };
 
-    // The `investigation_routing` treatment. Gated on the model having come
-    // from the design/investigation tier (so every pin and pool tier that
-    // outranks it is untouched), on not being a CI-fix revision (so CI-fix
-    // revisions keep the tier their provenance assigns), and on the driver's
-    // `ModelMenu` supplying a routing function.
+    // Investigation routing. Gated on the model having come from the
+    // design/investigation tier (so every pin and pool tier that outranks it is
+    // untouched), on not being a CI-fix revision (so CI-fix revisions keep the
+    // tier their provenance assigns), and on the driver's `ModelMenu` supplying
+    // a routing function.
     let is_ci_fix = input
         .created_via
         .is_some_and(|cv| cv.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX));
-    let potential_routing = (!is_ci_fix && model_source == ModelResolutionSource::DesignInvestigationTier)
+    let routing = (!is_ci_fix && model_source == ModelResolutionSource::DesignInvestigationTier)
         .then_some(menu.investigation_routing)
         .flatten()
         .map(|route| route(effort_level));
     let explicit_xhigh = input.design_reasoning_effort_xhigh
         && matches!(input.kind, Some(TaskKind::Design))
         && input.pool_model_override.is_none();
-    let investigation_routing_qualifies = potential_routing.is_some_and(|route| {
+    let investigation_routing_qualifies = routing.is_some_and(|route| {
         route.model.is_some_and(|routed| routed != model)
             || (!explicit_xhigh
                 && route
                     .effort_value
                     .is_some_and(|routed| Some(routed) != effort_level.and_then(|l| (menu.effort_value_for_level)(l))))
     });
-    let routing = potential_routing.filter(|_| input.investigation_routing);
-    evidence.investigation_routing_reason = if !input.investigation_routing {
-        Some("not_treated")
-    } else if is_ci_fix {
-        Some("ci_fix")
-    } else if model_source != ModelResolutionSource::DesignInvestigationTier {
-        Some("model_precedence")
-    } else if menu.investigation_routing.is_none() {
-        Some("driver")
-    } else if investigation_routing_qualifies {
-        None
-    } else {
-        Some("effort_unchanged")
-    };
     if let Some(routed_model) = routing
         .and_then(|routing| routing.model)
         .filter(|routed| *routed != model)
@@ -2105,19 +2067,27 @@ mod tests {
                             .build(),
                     )
                     .unwrap();
-                    let expected_model = if driver == "claude"
-                        && reasoning == ReasoningMode::Investigation
-                        && matches!(
-                            level,
-                            Some(EffortLevel::Trivial | EffortLevel::Small | EffortLevel::Medium)
-                        ) {
-                        "opus"
-                    } else {
-                        expected_model
-                    };
+                    // Claude runs small and medium design work on the
+                    // investigation model, and launches large work at `high`.
+                    let investigation_model = driver == "claude"
+                        && match level {
+                            Some(EffortLevel::Small | EffortLevel::Medium) => true,
+                            Some(EffortLevel::Trivial) => reasoning == ReasoningMode::Investigation,
+                            _ => false,
+                        };
+                    let expected_model = if investigation_model { "opus" } else { expected_model };
+                    let stepped_down = driver == "claude" && level == Some(EffortLevel::Large);
+                    let expected_effort = if stepped_down { Some("high") } else { expected_effort };
                     assert_eq!(cfg.model, expected_model, "{driver} {kind:?} {reasoning:?}");
                     assert_eq!(cfg.effort_value, expected_effort);
-                    assert_eq!(cfg.model_source, ModelResolutionSource::DesignInvestigationTier);
+                    // Only a model the routing changed is attributed to it.
+                    let expected_source =
+                        if driver == "claude" && investigation_model && reasoning == ReasoningMode::Standard {
+                            ModelResolutionSource::InvestigationRouting
+                        } else {
+                            ModelResolutionSource::DesignInvestigationTier
+                        };
+                    assert_eq!(cfg.model_source, expected_source, "{driver} {kind:?} {level:?}");
                 }
             }
         }
@@ -2232,7 +2202,7 @@ mod tests {
                 .build(),
         )
         .unwrap();
-        assert_eq!(design.model, "fable");
+        assert_eq!(design.model, "opus");
         assert_eq!(design.effort_value, Some("xhigh"));
 
         let postmortem = resolve_spawn_config(
@@ -2581,7 +2551,13 @@ mod tests {
                 "investigation reasoning at effort {level:?}"
             );
             let menu = menu_for_driver_in(&DriverRegistry::default(), "claude").unwrap();
-            assert_eq!(cfg.effort_value, (menu.effort_value_for_level)(level));
+            // `large` launches at `medium`'s value on Claude.
+            let effort_level = if level == EffortLevel::Large {
+                EffortLevel::Medium
+            } else {
+                level
+            };
+            assert_eq!(cfg.effort_value, (menu.effort_value_for_level)(effort_level));
         }
     }
 
@@ -2700,7 +2676,7 @@ mod tests {
     fn design_tier_beats_standard_reasoning_and_product_default() {
         let cfg = resolve_spawn_config(
             &SpawnResolutionInput::builder()
-                .effort_level(EffortLevel::Medium)
+                .effort_level(EffortLevel::Large)
                 .kind(&TaskKind::Design)
                 .reasoning(ReasoningMode::Standard)
                 .build(),
@@ -2767,7 +2743,6 @@ mod tests {
             &SpawnResolutionInput::builder()
                 .kind(&TaskKind::Design)
                 .effort_level(EffortLevel::Large)
-                .investigation_routing(true)
                 .build(),
         )
         .unwrap();

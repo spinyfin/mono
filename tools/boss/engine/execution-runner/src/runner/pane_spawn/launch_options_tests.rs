@@ -1,11 +1,9 @@
-//! Launch-option and tool-guard experiment wiring tests for pane spawn.
-use super::{record_tool_guard_application, resolve_tool_guard_experiments, worker_launch_options_in};
-use crate::driver::LaunchOptions;
+//! Launch-option experiment wiring tests for pane spawn.
+use super::worker_launch_options_in;
 use crate::feature_flags::{
     BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm, ExperimentArmSet,
-    RANGED_READS_EXPERIMENT, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+    TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
 };
-use crate::runner::worker_spawn::application;
 use crate::work::TreatmentApplication;
 use boss_work_db_test_support::WorkDbFixtures as _;
 
@@ -425,52 +423,6 @@ fn ci_as_checkleft_wiring_reads_composition_decision_without_reprobing() {
     );
     assert!(!wiring.launch_options.skip_prepush_checkleft_gate);
     assert_eq!(wiring.checkleft_guard_script, guard);
-}
-
-#[test]
-fn ranged_read_guard_preserves_worker_and_driver_eligibility() {
-    for (driver, standard, expected) in [
-        ("claude", true, true),
-        ("claude", false, false),
-        ("codex", true, false),
-        ("grok", true, false),
-        ("agy", true, false),
-    ] {
-        let mut arms = ExperimentArmSet::new();
-        arms.insert(RANGED_READS_EXPERIMENT, ExperimentArm::Treatment);
-        let mut applications = application::initial(&arms);
-        let options = resolve_tool_guard_experiments(LaunchOptions::default(), driver, &arms, standard);
-        assert_eq!(options.ranged_reads, expected, "{driver}, standard={standard}");
-        record_tool_guard_application(&mut applications, driver, standard, &options);
-        let expected_application = if expected {
-            TreatmentApplication::applied(Some("launch_option"))
-        } else if driver == "claude" {
-            TreatmentApplication::not_applied("worker_kind")
-        } else {
-            TreatmentApplication::not_applied("driver")
-        };
-        assert_eq!(applications[RANGED_READS_EXPERIMENT], expected_application);
-    }
-}
-
-#[test]
-fn historical_ci_watch_treatment_cannot_arm_a_launch_guard() {
-    let arms = ExperimentArmSet::decode(r#"{"ci_watch_guard":"treatment"}"#).unwrap();
-    let options = resolve_tool_guard_experiments(LaunchOptions::default(), "claude", &arms, true);
-    assert_eq!(options, LaunchOptions::default());
-    assert_eq!(arms.encode(), r#"{"ci_watch_guard":"treatment"}"#);
-}
-
-#[test]
-fn ranged_read_guard_leaves_control_stopped_and_unrecorded_launches_unchanged() {
-    for arm in [None, Some(ExperimentArm::Control), Some(ExperimentArm::Stopped)] {
-        let mut arms = ExperimentArmSet::new();
-        if let Some(arm) = arm {
-            arms.insert(RANGED_READS_EXPERIMENT, arm);
-        }
-        let options = resolve_tool_guard_experiments(LaunchOptions::default(), "claude", &arms, true);
-        assert_eq!(options, LaunchOptions::default());
-    }
 }
 
 /// Decode the exact payload carried on `command` for `channel`

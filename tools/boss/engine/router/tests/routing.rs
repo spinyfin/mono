@@ -393,27 +393,22 @@ fn declared_overlays_preserve_control_and_non_route_experiments() {
 }
 
 #[test]
-fn investigation_effect_respects_owner_models() {
+fn investigation_routing_applies_without_an_overlay_and_respects_owner_models() {
     let mut request = request();
     request.work.execution_kind = ExecutionKind::InvestigationImplementation;
     request.work.task_kind = TaskKind::Investigation;
     request.signals.reasoning = Some(ReasoningMode::Investigation);
     request.signals.effort_level = Some(EffortLevel::Large);
     request.pins.push(pin("claude"));
-    let baseline = route(&request, &fleet(), &Policy::default());
-    request
-        .overlays
-        .push(overlay(Some(RouteEffect::InvestigationRouting), Arm::Treatment));
-    let treated = route(&request, &fleet(), &Policy::default());
-    assert_ne!(chosen(&treated), chosen(&baseline));
-    assert!(!treated.overlays[0].effective.is_empty());
+    let routed = route(&request, &fleet(), &Policy::default());
+    assert_eq!(chosen(&routed).effort.as_deref(), Some("high"));
+    assert!(routed.overlays.is_empty());
     request.pins.push(Pin {
         source: PinSource::Owner,
         target: PinTarget::Model("opus".into()),
     });
     let pinned = route(&request, &fleet(), &Policy::default());
     assert_eq!(chosen(&pinned).model, "opus");
-    assert!(pinned.overlays[0].effective.is_empty());
 }
 
 #[test]

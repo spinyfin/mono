@@ -52,14 +52,12 @@ pub const fn lower_codex_reasoning_effort(effort: &str) -> Option<&'static str> 
 /// `None` means the experiment changed the resolved model or effort.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpawnExperimentEvidence {
-    pub investigation_routing_reason: Option<&'static str>,
     pub codex_reasoning_effort_reason: Option<&'static str>,
 }
 
 impl Default for SpawnExperimentEvidence {
     fn default() -> Self {
         Self {
-            investigation_routing_reason: Some("not_evaluated"),
             codex_reasoning_effort_reason: Some("not_evaluated"),
         }
     }

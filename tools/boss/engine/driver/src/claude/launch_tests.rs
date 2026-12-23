@@ -139,42 +139,24 @@ fn spawn_invocation_keeps_the_usual_claude_environment() {
 }
 
 #[test]
-fn ranged_reads_lowers_the_read_output_cap_and_nothing_else() {
-    let req = SpawnRequest {
+fn launches_leave_the_read_output_cap_at_claudes_default() {
+    let spawn = ClaudeDriver.spawn_invocation(SpawnRequest {
         model: "sonnet",
         effort: Some("high"),
         settings_path: None,
         non_opus_auto_mode: false,
         permission_mode_override: None,
         run_id: None,
-    };
-    let control = ClaudeDriver.spawn_invocation(req);
+    });
     assert_eq!(
-        control.env,
+        spawn.env,
         vec![
             EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned()),
             EnvDirective::Set("DISABLE_AUTOUPDATER".to_owned(), "1".to_owned()),
             EnvDirective::Set("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY".to_owned(), "1".to_owned()),
         ]
     );
-
-    let treated = ClaudeDriver.spawn_invocation_with_options(
-        req,
-        &LaunchOptions {
-            ranged_reads: true,
-            ..LaunchOptions::default()
-        },
-    );
-    assert_eq!(treated.command, control.command, "the cap is an env var, not a flag");
-    assert_eq!(
-        treated.env,
-        vec![
-            EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned()),
-            EnvDirective::Set("DISABLE_AUTOUPDATER".to_owned(), "1".to_owned()),
-            EnvDirective::Set("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY".to_owned(), "1".to_owned()),
-            EnvDirective::Set("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS".to_owned(), "10000".to_owned()),
-        ],
-    );
+    assert!(!spawn.command.contains("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS"));
 }
 
 #[test]

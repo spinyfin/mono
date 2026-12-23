@@ -67,13 +67,12 @@ fn slim_set(arm: ExperimentArm) -> ExperimentArmSet {
     arms
 }
 
-/// Compose a design or investigation task at `effort` under `arm` of the
-/// `investigation_routing` experiment, and return what it launches with.
+/// Compose a task of `kind` and `reasoning` at `effort`, and return what it
+/// launches with.
 async fn compose_tiered(
     kind: TaskKind,
     reasoning: Option<boss_protocol::ReasoningMode>,
     effort: boss_protocol::EffortLevel,
-    arm: Option<ExperimentArm>,
     workspace: &Path,
 ) -> crate::effort::SpawnConfig {
     let (_db_dir, db) = crate::test_support::open_db();
@@ -98,10 +97,6 @@ async fn compose_tiered(
         .created_at("2026-05-15T00:00:00Z")
         .updated_at("2026-05-15T00:00:00Z")
         .build();
-    let mut arms = ExperimentArmSet::new();
-    if let Some(arm) = arm {
-        arms.insert(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT, arm);
-    }
     compose_worker_spawn(
         &db,
         "worker-route",
@@ -109,10 +104,7 @@ async fn compose_tiered(
         &WorkItem::Chore(task),
         workspace,
         None,
-        WorkerSpawnOpts::builder()
-            .review_signal_checks(|_| &[])
-            .experiment_arms(arms)
-            .build(),
+        WorkerSpawnOpts::builder().review_signal_checks(|_| &[]).build(),
     )
     .await
     .unwrap()
@@ -120,39 +112,28 @@ async fn compose_tiered(
 }
 
 #[tokio::test]
-async fn investigation_routing_reaches_the_launch_only_for_a_treated_family_at_each_level() {
+async fn investigation_routing_reaches_every_launch_at_each_level() {
     use boss_protocol::{EffortLevel, ReasoningMode};
     let workspace = tempfile::tempdir().unwrap();
-    // (level, treated model, treated effort, control model, control effort)
+    // (kind, level, model, effort)
     let cases = [
-        (EffortLevel::Small, "opus", "medium", "opus", "medium"),
-        (EffortLevel::Medium, "opus", "high", "opus", "high"),
-        (EffortLevel::Large, "fable", "high", "fable", "xhigh"),
+        (TaskKind::Chore, EffortLevel::Small, "opus", "medium"),
+        (TaskKind::Chore, EffortLevel::Medium, "opus", "high"),
+        (TaskKind::Chore, EffortLevel::Large, "fable", "high"),
+        (TaskKind::Design, EffortLevel::Small, "opus", "medium"),
+        (TaskKind::Design, EffortLevel::Medium, "opus", "high"),
+        (TaskKind::Design, EffortLevel::Large, "fable", "high"),
     ];
-    for (level, treated_model, treated_effort, control_model, control_effort) in cases {
-        let treated = compose_tiered(
-            TaskKind::Chore,
+    for (kind, level, model, effort) in cases {
+        let config = compose_tiered(
+            kind.clone(),
             Some(ReasoningMode::Investigation),
             level,
-            Some(ExperimentArm::Treatment),
             workspace.path(),
         )
         .await;
-        assert_eq!(treated.model, treated_model, "{level:?}");
-        assert_eq!(treated.effort_value, Some(treated_effort), "{level:?}");
-
-        for arm in [None, Some(ExperimentArm::Control), Some(ExperimentArm::Stopped)] {
-            let untreated = compose_tiered(
-                TaskKind::Chore,
-                Some(ReasoningMode::Investigation),
-                level,
-                arm,
-                workspace.path(),
-            )
-            .await;
-            assert_eq!(untreated.model, control_model, "{level:?} {arm:?}");
-            assert_eq!(untreated.effort_value, Some(control_effort), "{level:?} {arm:?}");
-        }
+        assert_eq!(config.model, model, "{kind:?} {level:?}");
+        assert_eq!(config.effort_value, Some(effort), "{kind:?} {level:?}");
     }
 }
 
@@ -160,16 +141,15 @@ async fn investigation_routing_reaches_the_launch_only_for_a_treated_family_at_e
 async fn investigation_routing_does_not_touch_an_ordinary_task() {
     use boss_protocol::{EffortLevel, ReasoningMode};
     let workspace = tempfile::tempdir().unwrap();
-    let treated = compose_tiered(
+    let config = compose_tiered(
         TaskKind::Chore,
         Some(ReasoningMode::Standard),
         EffortLevel::Large,
-        Some(ExperimentArm::Treatment),
         workspace.path(),
     )
     .await;
-    assert_eq!(treated.model, "sonnet");
-    assert_eq!(treated.effort_value, Some("xhigh"));
+    assert_eq!(config.model, "sonnet");
+    assert_eq!(config.effort_value, Some("xhigh"));
 }
 
 #[tokio::test]
@@ -283,80 +263,50 @@ async fn compose_ci_fix_revision(
         .spawn_config
 }
 
-/// `investigation_routing` must never reroute no-evidence CI-fix revisions,
-/// and retired `ci_fix_standard_tier` arms no longer step them down while
-/// ordinary design/investigation work is still routed.
+/// Investigation routing never reroutes no-evidence CI-fix revisions, and
+/// retired `ci_fix_standard_tier` arms no longer step them down.
 #[tokio::test]
 async fn investigation_routing_does_not_reroute_no_evidence_ci_fix_revisions() {
-    use crate::feature_flags::{CI_FIX_STANDARD_TIER_EXPERIMENT, INVESTIGATION_ROUTING_EXPERIMENT};
+    use crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT;
     use boss_protocol::{CREATED_VIA_CI_FIX_PREFIX, EffortLevel, ReasoningMode};
 
     let workspace = tempfile::tempdir().unwrap();
     let created_via = format!("{CREATED_VIA_CI_FIX_PREFIX}attempt-1");
-    for level in [EffortLevel::Small, EffortLevel::Medium, EffortLevel::Large] {
+    // (level, model, effort)
+    let cases = [
+        (EffortLevel::Small, "opus", "medium"),
+        (EffortLevel::Medium, "opus", "high"),
+        (EffortLevel::Large, "fable", "xhigh"),
+    ];
+    for (level, model, effort) in cases {
         for ci_arm in [
             None,
             Some(ExperimentArm::Control),
             Some(ExperimentArm::Treatment),
             Some(ExperimentArm::Stopped),
         ] {
-            let mut treated_arms = ExperimentArmSet::new();
-            let mut control_arms = ExperimentArmSet::new();
+            let mut arms = ExperimentArmSet::new();
             if let Some(arm) = ci_arm {
-                treated_arms.insert(CI_FIX_STANDARD_TIER_EXPERIMENT, arm);
-                control_arms.insert(CI_FIX_STANDARD_TIER_EXPERIMENT, arm);
+                arms.insert(CI_FIX_STANDARD_TIER_EXPERIMENT, arm);
             }
-            treated_arms.insert(INVESTIGATION_ROUTING_EXPERIMENT, ExperimentArm::Treatment);
-            control_arms.insert(INVESTIGATION_ROUTING_EXPERIMENT, ExperimentArm::Control);
-
-            let under_treated = compose_ci_fix_revision(
+            let config = compose_ci_fix_revision(
                 &created_via,
                 ReasoningMode::Investigation,
                 level,
-                treated_arms,
-                workspace.path(),
-            )
-            .await;
-            let under_control = compose_ci_fix_revision(
-                &created_via,
-                ReasoningMode::Investigation,
-                level,
-                control_arms,
+                arms,
                 workspace.path(),
             )
             .await;
 
-            assert_eq!(under_treated.model, under_control.model, "{level:?} {ci_arm:?}");
+            assert_eq!(config.model, model, "{level:?} {ci_arm:?}");
+            assert_eq!(config.effort_value, Some(effort), "{level:?} {ci_arm:?}");
             assert_eq!(
-                under_treated.effort_value, under_control.effort_value,
-                "{level:?} {ci_arm:?}"
-            );
-            assert_eq!(
-                under_treated.model_source, under_control.model_source,
-                "{level:?} {ci_arm:?}"
-            );
-            assert_eq!(
-                under_treated.model,
-                if level == EffortLevel::Large { "fable" } else { "opus" },
-                "{level:?} {ci_arm:?}"
-            );
-            assert_eq!(
-                under_treated.model_source,
+                config.model_source,
                 crate::effort::ModelResolutionSource::DesignInvestigationTier,
                 "{level:?} {ci_arm:?}"
             );
         }
     }
-    // Ordinary design/investigation work is still routed.
-    let design = compose_tiered(
-        TaskKind::Design,
-        Some(ReasoningMode::Investigation),
-        EffortLevel::Small,
-        Some(ExperimentArm::Treatment),
-        workspace.path(),
-    )
-    .await;
-    assert_eq!(design.model, "opus");
 }
 
 fn mint_evidence_ci_fix(db: &WorkDb, workspace: &Path, effort: boss_protocol::EffortLevel) -> (Task, WorkExecution) {
@@ -1111,9 +1061,7 @@ async fn retired_terse_instructions_stop_old_arms_on_subsequent_launches() {
 
 #[tokio::test]
 async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experiment_on_other_driver() {
-    use crate::feature_flags::{
-        FeatureFlagsStore, INVESTIGATION_ROUTING_AB_SPLIT_FLAG, INVESTIGATION_ROUTING_EXPERIMENT,
-    };
+    use crate::feature_flags::{BLOCKING_WAITS_AB_SPLIT_FLAG, FeatureFlagsStore};
     use boss_protocol::{CreateChoreInput, CreateExecutionInput, ExecutionKind};
 
     let workspace = tempfile::tempdir().unwrap();
@@ -1121,8 +1069,8 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
     let flags_dir = tempfile::tempdir().unwrap();
     let flags = std::sync::Arc::new(FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml")));
     flags.load().unwrap();
-    flags.set(INVESTIGATION_ROUTING_EXPERIMENT, true).unwrap();
-    flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
+    flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
+    flags.set(BLOCKING_WAITS_AB_SPLIT_FLAG, false).unwrap();
 
     let product = crate::test_support::create_test_product(&db);
 
@@ -1161,7 +1109,7 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
     assert_eq!(grok_composed.spawn_config.driver, "grok");
     assert_eq!(
         grok_composed.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"investigation_routing":"not_applicable"}"#)
+        Some(r#"{"blocking_waits":"not_applicable"}"#)
     );
 
     let claude_task = db
@@ -1199,7 +1147,7 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
     assert_eq!(claude_composed.spawn_config.driver, "claude");
     assert_eq!(
         claude_composed.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"investigation_routing":"treatment"}"#)
+        Some(r#"{"blocking_waits":"treatment"}"#)
     );
 }
 
@@ -1335,7 +1283,7 @@ async fn ci_fix_standard_tier_v2_applicability_driver_matches_launched_driver() 
 
 #[tokio::test]
 async fn compose_worker_spawn_with_feature_flags_fails_closed_on_unknown_driver() {
-    use crate::feature_flags::{FeatureFlagsStore, INVESTIGATION_ROUTING_EXPERIMENT};
+    use crate::feature_flags::FeatureFlagsStore;
     use boss_protocol::{CreateChoreInput, CreateExecutionInput, ExecutionKind};
 
     let workspace = tempfile::tempdir().unwrap();
@@ -1343,7 +1291,7 @@ async fn compose_worker_spawn_with_feature_flags_fails_closed_on_unknown_driver(
     let flags_dir = tempfile::tempdir().unwrap();
     let flags = std::sync::Arc::new(FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml")));
     flags.load().unwrap();
-    flags.set(INVESTIGATION_ROUTING_EXPERIMENT, true).unwrap();
+    flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
 
     let product = crate::test_support::create_test_product(&db);
     let task = db

@@ -108,13 +108,13 @@ sh_test(
     args = [
         "$(location :test_bun)",
         "$(location :plugin_test.mjs)",
-        "$(location //tools/boss/engine/driver:src/read_range_guard.py)",
+        "$(location //tools/boss/engine/driver:src/checkleft_push_guard.py)",
     ],
     data = [
         "plugin_test.mjs",
         ":plugin",
         ":test_bun",
-        "//tools/boss/engine/driver:src/read_range_guard.py",
+        "//tools/boss/engine/driver:src/checkleft_push_guard.py",
     ],
     target_compatible_with = ["@platforms//os:osx"],
     visibility = ["//tools/boss/installer:__pkg__"],

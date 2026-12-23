@@ -36,7 +36,6 @@ mod home_paths;
 pub use credentials::DriverCredentialsUnavailable;
 pub use env_directive::{EnvDirective, render_env_directive};
 pub mod discovery;
-pub mod experiment_guards;
 pub mod git_store_guard;
 pub mod github_repo_admin_guard;
 pub mod hook_settings;
@@ -513,11 +512,11 @@ pub struct ModelMenu {
     /// Dedicated model for design and investigation dispatch, when this
     /// driver is eligible for that tier. Kept in the driver menu so model
     /// vocabulary remains owned by the driver that accepts it. Claude selects
-    /// Opus for investigation reasoning through medium effort; other dedicated
-    /// tier runs retain Fable.
+    /// Opus for investigation reasoning through medium effort and Fable
+    /// otherwise, before [`Self::investigation_routing`] is applied.
     pub design_investigation_model: Option<DesignInvestigationModel>,
-    /// Optional per-effort step-down for the `investigation_routing` experiment.
-    /// `None` for drivers that do not participate in the treatment.
+    /// Optional per-effort step-down applied to every design and investigation
+    /// run. `None` for drivers that launch those runs on the tier unchanged.
     pub investigation_routing: Option<fn(Option<EffortLevel>) -> InvestigationRouting>,
     /// Optional per-level worker-prompt addendum to prepend to the initial-prompt body.
     /// `None` for levels where no addendum is appropriate.

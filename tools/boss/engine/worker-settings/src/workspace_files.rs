@@ -79,8 +79,6 @@ pub use deny_rules::{
     answer_agent_allow_rules, answer_agent_deny_rules, progression_allow_rules, progression_deny_rules,
     review_guide_allow_rules, review_guide_deny_rules, reviewer_deny_rules, triage_deny_rules,
 };
-mod experiment_guards;
-pub use experiment_guards::{ensure_read_range_guard_script_in, read_range_guard_script_path};
 mod git_store_guard;
 pub use git_store_guard::{ensure_git_store_guard_script_in, git_store_guard_script_path};
 
@@ -229,8 +227,7 @@ pub fn render_settings_json_with_options(
     driver: &dyn AgentDriver,
     options: &crate::driver::LaunchOptions,
 ) -> String {
-    let mut value = settings_value(input, EngineDataDirSandbox::Enabled, driver, options);
-    experiment_guards::layer_hooks(&mut value, input, options);
+    let value = settings_value(input, EngineDataDirSandbox::Enabled, driver, options);
     serde_json::to_string_pretty(&value).expect("settings JSON value is always serializable")
 }
 
@@ -1167,7 +1164,6 @@ fn referenced_guard_dir_names(dir: &Path) -> Vec<String> {
             if is_content_addressed_guard_dir_name(token, PATH_GUARD_KIND)
                 || is_content_addressed_guard_dir_name(token, CHECKLEFT_PUSH_GUARD_KIND)
                 || is_content_addressed_guard_dir_name(token, git_store_guard::GIT_STORE_GUARD_KIND)
-                || is_content_addressed_guard_dir_name(token, experiment_guards::READ_RANGE_GUARD_KIND)
             {
                 names.push(token.to_owned());
             }
@@ -1400,7 +1396,6 @@ pub fn write_workspace_files_with_options(
         ensure_path_guard_script_in(parent)?;
         ensure_checkleft_push_guard_script_in(parent)?;
         ensure_git_store_guard_script_in(parent)?;
-        experiment_guards::ensure_scripts_in(parent, input, options)?;
     }
     std::fs::write(
         &settings_path,
@@ -1510,7 +1505,6 @@ pub fn heal_worker_settings_json(settings_dir: &Path, new_boss_event_path: &Path
             "failed to refresh shared-source-store guard script during settings heal",
         );
     }
-    experiment_guards::heal_referenced_scripts_in(settings_dir);
 
     let guard_scripts_elapsed = started.elapsed();
 

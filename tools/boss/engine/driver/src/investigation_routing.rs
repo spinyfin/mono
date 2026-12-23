@@ -1,7 +1,6 @@
-//! The step a driver takes down for the `investigation_routing` experiment.
+//! The step a driver takes down for design and investigation runs.
 
-/// One step down for a design or investigation run under the
-/// `investigation_routing` experiment.
+/// One step down for a design or investigation run.
 ///
 /// Returned by [`crate::ModelMenu::investigation_routing`] so each driver owns
 /// its own model and effort vocabulary. A field that is `None` leaves what the
