@@ -302,10 +302,10 @@ private final class BossIdleReplay: @unchecked Sendable {
         timer.schedule(deadline: .now(), repeating: .milliseconds(200))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            let timestamp = DispatchTime.now().uptimeNanoseconds
             let cpuSent = try? mainThread?.seconds()
             for event in batches[sent % batches.count] { engine.emitForTesting(event) }
             if let input {
+                let timestamp = DispatchTime.now().uptimeNanoseconds
                 DispatchQueue.main.async { input(timestamp, cpuSent) }
             }
             sent += 1
