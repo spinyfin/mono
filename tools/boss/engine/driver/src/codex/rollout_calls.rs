@@ -202,6 +202,8 @@ pub(super) enum OutputDisposition {
     /// output — `call` is the call that issued the command, which for a
     /// continuation is *not* the call this output's `call_id` names.
     Completed(RolloutToolCall),
+    /// Results from a poll of several origins, each paired with its own output.
+    Origins(Vec<(RolloutToolCall, Value)>),
     /// The cell forwarded output, but omitted the command's terminal signal.
     /// Report this record so downstream consumers retain its body, while
     /// keeping the call open for abandoned-command detection at the boundary.

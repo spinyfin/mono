@@ -469,8 +469,12 @@ impl CodexRolloutProgressSession {
                         .and_then(Value::as_str)
                         .ok_or(NormalizeError::MissingField("payload.call_id"))?;
                     let raw_output = payload.get("output").cloned().unwrap_or(Value::Null);
-                    let call = match self.calls.observe_output(call_id, &raw_output) {
-                        Ok(OutputDisposition::Completed(call) | OutputDisposition::UnconfirmedResult(call)) => call,
+                    let results = match self.calls.observe_output(call_id, &raw_output) {
+                        Ok(OutputDisposition::Completed(call) | OutputDisposition::UnconfirmedResult(call)) => {
+                            let response = call.batch_response().unwrap_or_else(|| raw_output.clone());
+                            vec![(call, response)]
+                        }
+                        Ok(OutputDisposition::Origins(results)) => results,
                         // The cell yielded: nothing about the command is
                         // observed yet, and its real output is still to come
                         // on a `wait`. Reporting the placeholder as this
@@ -484,29 +488,36 @@ impl CodexRolloutProgressSession {
                         }
                         Err(err) => return Ok(vec![correlation_failure_notification(&session_id, &err)]),
                     };
-                    let response = call.batch_response().unwrap_or_else(|| raw_output.clone());
-                    let mut events = vec![WorkerEvent::PostToolUse {
-                        session_id: session_id.clone(),
-                        tool_name: call.tool_name.clone(),
-                        tool_input: call.tool_input,
-                        // Preserve the rollout dialect's exact `payload.output`
-                        // value. Codex's PR capture override flattens the
-                        // observed string/array forms without pretending this
-                        // is stdout's `aggregated_output`. A multi-command
-                        // cell is the exception: no one block states its
-                        // result, so it reports the batch's.
-                        tool_response: response.clone(),
-                    }];
-                    // `reported_failure` comes only from a structured chunk
-                    // that actually carries an exit code — under the cell
-                    // harness that chunk is wrapped in a prose header, which
-                    // `cell_aware_tool_output` peels first. The marker scan is
-                    // what catches the masked-denial case either way, since a
-                    // denial mid-compound-command reports exit 0 honestly.
-                    if call.tool_name == "Bash" {
-                        let canonical = cell_aware_tool_output(&response);
-                        if let Some(message) = command_denial_notification(canonical.is_error, None, &canonical.body) {
-                            events.push(WorkerEvent::Notification { session_id, message });
+                    let mut events = Vec::new();
+                    for (call, response) in results {
+                        events.push(WorkerEvent::PostToolUse {
+                            session_id: session_id.clone(),
+                            tool_name: call.tool_name.clone(),
+                            tool_input: call.tool_input,
+                            // Preserve the rollout dialect's exact `payload.output`
+                            // value. Codex's PR capture override flattens the
+                            // observed string/array forms without pretending this
+                            // is stdout's `aggregated_output`. A multi-command
+                            // cell is the exception: no one block states its
+                            // result, so it reports the batch's.
+                            tool_response: response.clone(),
+                        });
+                        // `reported_failure` comes only from a structured chunk
+                        // that actually carries an exit code — under the cell
+                        // harness that chunk is wrapped in a prose header, which
+                        // `cell_aware_tool_output` peels first. The marker scan is
+                        // what catches the masked-denial case either way, since a
+                        // denial mid-compound-command reports exit 0 honestly.
+                        if call.tool_name == "Bash" {
+                            let canonical = cell_aware_tool_output(&response);
+                            if let Some(message) =
+                                command_denial_notification(canonical.is_error, None, &canonical.body)
+                            {
+                                events.push(WorkerEvent::Notification {
+                                    session_id: session_id.clone(),
+                                    message,
+                                });
+                            }
                         }
                     }
                     return Ok(events);
@@ -843,6 +854,23 @@ impl CodexTranscriptSession {
             let raw_output = payload.get("output").cloned().unwrap_or(Value::Null);
             let call = match self.calls.observe_output(call_id, &raw_output) {
                 Ok(OutputDisposition::Completed(call) | OutputDisposition::UnconfirmedResult(call)) => call,
+                Ok(OutputDisposition::Origins(results)) => {
+                    let content = results
+                        .iter()
+                        .map(|(call, response)| {
+                            format!(
+                                "{}\n{}",
+                                crate::command_from_tool_input(&call.tool_input),
+                                cell_aware_tool_output(response).body
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return Some(json!({"type":"tool_result", "content":content,
+                        "is_error": results.iter().any(|(_, response)| cell_aware_tool_output(response).is_error),
+                        "tool_name":"Bash", "tool_input":{"command": results.iter().map(|(call, _)| crate::command_from_tool_input(&call.tool_input)).collect::<Vec<_>>().join("\n")}
+                    }));
+                }
                 // The command is still running; its real result arrives on a
                 // later `wait` and is rendered against this same call then.
                 // Say so rather than emitting a bare `{"type":"system"}`: if

@@ -54,6 +54,8 @@ pub struct Reading {
     pub call: usize,
     pub session_id: Option<String>,
     pub status: Status,
+    /// The unwrapped result belonging to this call.
+    pub output: Value,
 }
 
 /// The blocks a cell's script printed: the output content blocks without the
@@ -85,6 +87,34 @@ pub fn printed_blocks(output: &Value) -> Vec<String> {
         }
         _ => Vec::new(),
     }
+}
+
+/// Capture text from a batch, unwrapping each shell result independently.
+/// Preserve diagnostics that are not structured result chunks.
+pub fn capture_text(response: &Value) -> Option<String> {
+    if !is_batch_response(response) {
+        return None;
+    }
+    let blocks = response.get("output_blocks").and_then(Value::as_array);
+    let fallback;
+    let texts = if let Some(blocks) = blocks {
+        blocks.iter().filter_map(Value::as_str).collect::<Vec<_>>()
+    } else {
+        fallback = printed_blocks(&Value::String(response.get("output")?.as_str()?.to_owned()));
+        fallback.iter().map(String::as_str).collect()
+    };
+    Some(
+        texts
+            .into_iter()
+            .map(|block| {
+                serde_json::from_str::<Value>(block)
+                    .ok()
+                    .and_then(|value| value.get("output").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_else(|| block.to_owned())
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// The status a structured harness result reports, with its session id.
@@ -251,7 +281,7 @@ impl Batch {
         });
         let failed = codes.clone().find(|code| *code != 0);
         let all_known = codes.count() == self.commands.len();
-        let mut response = json!({"output": output});
+        let mut response = json!({"output": output, "output_blocks": self.body});
         response[BATCH_RESPONSE_MARKER] = json!(true);
         if let Some(exit_code) = failed.or(all_known.then_some(0)) {
             response["exit_code"] = json!(exit_code);

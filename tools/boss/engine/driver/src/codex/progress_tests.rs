@@ -2366,3 +2366,85 @@ fn shell_strings_with_await_or_bash_let_are_flagged_at_task_complete_when_unreso
         );
     }
 }
+
+#[test]
+fn mixed_origin_poll_reports_publication_under_the_original_command() {
+    use crate::{AgentDriver, CodexDriver};
+    fn completed_blocks(call_id: &str, blocks: &[Value]) -> Value {
+        let mut record = cell_completed_output(call_id, "");
+        let output = record["payload"]["output"].as_array_mut().unwrap();
+        output.pop();
+        output.extend(
+            blocks
+                .iter()
+                .map(|block| json!({"type":"input_text", "text":block.to_string()})),
+        );
+        record
+    }
+    let mut session = CodexRolloutProgressSession::new(None, None, None);
+    session
+        .normalize_progress_events(&json!({"type":"session_meta", "payload":{"id":"mixed","cwd":"/tmp/workspace"}}))
+        .unwrap();
+    let single = r#"text(await tools.exec_command({cmd: "cube pr create --branch mixed"}));"#;
+    session
+        .normalize_progress_events(&cell_exec_call("single", single))
+        .unwrap();
+    session
+        .normalize_progress_events(&cell_yield_output("single", 1))
+        .unwrap();
+    session.normalize_progress_events(&cell_wait_call("wait", 1)).unwrap();
+    session
+        .normalize_progress_events(&cell_completed_output(
+            "wait",
+            r#"{"chunk_id":"running-single","session_id":11,"output":""}"#,
+        ))
+        .unwrap();
+    let batch = r#"const a = await tools.exec_command({cmd:"build a"});
+const b = await tools.exec_command({cmd:"build b"}); text(a); text(b);"#;
+    session
+        .normalize_progress_events(&cell_exec_call("batch", batch))
+        .unwrap();
+    session
+        .normalize_progress_events(&completed_blocks(
+            "batch",
+            &[json!({"exit_code":0,"output":""}), json!({"session_id":9,"output":""})],
+        ))
+        .unwrap();
+    let poll = r#"const a = await tools.write_stdin({session_id:11,chars:""});
+const b = await tools.write_stdin({session_id:9,chars:""}); text(a); text(b);"#;
+    session
+        .normalize_progress_events(&cell_exec_call("poll", poll))
+        .unwrap();
+    let events = session
+        .normalize_progress_events(&completed_blocks(
+            "poll",
+            &[
+                json!({"exit_code":0,"output":"https://github.com/example/repo/pull/41\n"}),
+                json!({"exit_code":0,"output":"batch finished"}),
+            ],
+        ))
+        .unwrap();
+    let feeds = events
+        .iter()
+        .filter_map(|event| match event {
+            WorkerEvent::PostToolUse {
+                tool_name,
+                tool_input,
+                tool_response,
+                ..
+            } => CodexDriver::default().pr_url_capture_feed(tool_name, tool_input, tool_response),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        feeds.iter().any(|feed| feed.command == "cube pr create --branch mixed"
+            && feed.output_text.contains("https://github.com/example/repo/pull/41")),
+        "{events:?}"
+    );
+    assert!(
+        feeds
+            .iter()
+            .any(|feed| feed.command.contains("build b") && feed.output_text.contains("batch finished")),
+        "{events:?}"
+    );
+}

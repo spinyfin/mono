@@ -113,6 +113,7 @@ impl CellPlan {
             call,
             session_id,
             status,
+            output: value.clone(),
         })
     }
 }

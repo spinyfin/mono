@@ -399,10 +399,7 @@ text(a);"#;
         exec_cell("poll", poll),
         completed_blocks(&[exited(0)]),
     );
-    assert!(
-        matches!(disp_poll, OutputDisposition::UnconfirmedResult(_)),
-        "got {disp_poll:?}"
-    );
+    assert!(matches!(disp_poll, OutputDisposition::Origins(_)), "got {disp_poll:?}");
     assert_eq!(open_commands(&mut tracker), ["cmd a2", "cmd b1\ncmd b2"]);
 }
 
@@ -441,10 +438,7 @@ text(a); text(b); text(c); text(d);"#;
         exec_cell("poll", poll),
         completed_blocks(&[exited(0), exited(0), exited(0), exited(0)]),
     );
-    assert!(
-        matches!(disp_poll, OutputDisposition::UnconfirmedResult(_)),
-        "got {disp_poll:?}"
-    );
+    assert!(matches!(disp_poll, OutputDisposition::Origins(_)), "got {disp_poll:?}");
     assert!(open_commands(&mut tracker).is_empty());
 }
 
@@ -476,10 +470,7 @@ text(a); text(b);"#;
     assert!(matches!(disp_poll, OutputDisposition::StillRunning { .. }));
     let wait = function_call("wait", "poll-w", json!({"cell_id": "9"}));
     let disp_poll = step(&mut tracker, "poll-w", wait, completed_blocks(&[exited(0), exited(0)]));
-    assert!(
-        matches!(disp_poll, OutputDisposition::UnconfirmedResult(_)),
-        "got {disp_poll:?}"
-    );
+    assert!(matches!(disp_poll, OutputDisposition::Origins(_)), "got {disp_poll:?}");
     assert!(open_commands(&mut tracker).is_empty());
 }
 
@@ -497,7 +488,7 @@ for (const poll of polls) text(poll);"#;
         exec_cell("poll", poll),
         completed_blocks(&[exited(0), running(99)]),
     );
-    assert!(matches!(disp, OutputDisposition::UnconfirmedResult(_)), "got {disp:?}");
+    assert!(matches!(disp, OutputDisposition::Origins(_)), "got {disp:?}");
     assert_eq!(
         open_commands(&mut tracker),
         ["bazel test //b", "write_stdin session 99 (no terminal result observed)"]

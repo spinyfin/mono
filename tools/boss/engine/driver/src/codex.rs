@@ -2593,7 +2593,7 @@ impl AgentDriver for CodexDriver {
         // Unwrap the shell result before publication parsing, so the verified
         // `head` line is not hidden inside a JSON-escaped output field.
         Some(PrUrlCaptureFeed {
-            output_text: output.body,
+            output_text: boss_engine_codex_rollout::batch::capture_text(tool_response).unwrap_or(output.body),
             command,
         })
     }

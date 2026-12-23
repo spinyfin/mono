@@ -157,3 +157,18 @@ fn printed_blocks_drop_the_header_and_split_concatenated_documents() {
     let prose = Value::String(format!("{header}{}\ndone", exited(0)));
     assert_eq!(printed_blocks(&prose).len(), 1);
 }
+
+#[test]
+fn malformed_literals_and_comments_fail_closed() {
+    for suffix in [
+        "'unfinished",
+        "\"unfinished",
+        "/* unfinished",
+        "/unfinished",
+        "`unfinished",
+        "`x${'unfinished}`",
+    ] {
+        let source = format!("{RUN_TWO}for (const r of results) text(r); {suffix}");
+        assert!(plan_cell_script(&source).is_none(), "accepted {source}");
+    }
+}

@@ -971,8 +971,11 @@ async fn grok_spawn_stops_waiting_once_the_delivered_marker_appears() {
     );
 }
 
+static REPLICA_SWITCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn replica_kill_switch_stops_the_buildkite_cli_link_on_a_remote_host() {
+    let _switch_lock = REPLICA_SWITCH_LOCK.lock().await;
     let root = tempfile::tempdir().unwrap();
     let host_bk = Path::new(&std::env::var_os("HOME").unwrap()).join(".config/bk.yaml");
     std::fs::create_dir_all(host_bk.parent().unwrap()).unwrap();
@@ -1010,8 +1013,9 @@ async fn replica_kill_switch_stops_the_buildkite_cli_link_on_a_remote_host() {
     assert!(links[1].as_ref().is_some_and(|source| source.ends_with("bk.yaml")));
 }
 
-#[test]
-fn replica_switches_apply_codex_batched_command_results_flag() {
+#[tokio::test]
+async fn replica_switches_apply_codex_batched_command_results_flag() {
+    let _switch_lock = REPLICA_SWITCH_LOCK.lock().await;
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("events.sock");
     let mut env = BTreeMap::from([(

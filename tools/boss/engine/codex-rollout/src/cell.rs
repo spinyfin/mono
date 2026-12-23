@@ -739,6 +739,10 @@ impl<'a> JsLexer<'a> {
     /// spans (a template literal is one token, substitutions included)
     /// instead of being skipped as code.
     fn next_token(&mut self) -> Result<Option<JsToken>, ()> {
+        self.step(true)
+    }
+
+    fn step(&mut self, whole_templates: bool) -> Result<Option<JsToken>, ()> {
         while let Some((at, ch)) = self.chars.next() {
             let kind = match ch {
                 '/' => match self.chars.peek().map(|&(_, next)| next) {
@@ -749,11 +753,15 @@ impl<'a> JsLexer<'a> {
                     }
                     Some('*') => {
                         self.chars.next();
-                        skip_js_block_comment(&mut self.chars);
+                        if !skip_js_block_comment(&mut self.chars) && whole_templates {
+                            return Err(());
+                        }
                         continue;
                     }
                     _ if self.regex_allowed() => {
-                        skip_js_regex_literal(&mut self.chars);
+                        if !skip_js_regex_literal(&mut self.chars) && whole_templates {
+                            return Err(());
+                        }
                         self.last = LastJsToken::Operand;
                         JsTokenKind::Literal
                     }
@@ -763,9 +771,15 @@ impl<'a> JsLexer<'a> {
                     }
                 },
                 '"' | '\'' => {
-                    skip_js_quoted_string(&mut self.chars, ch, false);
+                    if !skip_js_quoted_string(&mut self.chars, ch, false) && whole_templates {
+                        return Err(());
+                    }
                     self.last = LastJsToken::Operand;
                     JsTokenKind::Literal
+                }
+                '`' if !whole_templates => {
+                    self.skip_template_text();
+                    continue;
                 }
                 '`' => {
                     let end = template_literal_end(self.source, at).ok_or(())?;
@@ -828,13 +842,9 @@ impl<'a> JsLexer<'a> {
                         end,
                     }));
                 }
-                ch if ch.is_ascii() => {
+                ch => {
                     self.last = LastJsToken::Punct(ch);
                     JsTokenKind::Punct(ch as u8)
-                }
-                _ => {
-                    self.last = LastJsToken::Operand;
-                    JsTokenKind::Punct(b'?')
                 }
             };
             let end = self.chars.peek().map(|&(index, _)| index).unwrap_or(self.source.len());
@@ -945,99 +955,19 @@ impl<'a> JsLexer<'a> {
     }
 
     fn next_code(&mut self) -> Option<(usize, char)> {
-        while let Some((at, ch)) = self.chars.next() {
-            match ch {
-                '/' => match self.chars.peek().map(|&(_, next)| next) {
-                    Some('/') => {
-                        self.chars.next();
-                        skip_js_line_comment(&mut self.chars);
-                    }
-                    Some('*') => {
-                        self.chars.next();
-                        skip_js_block_comment(&mut self.chars);
-                    }
-                    _ if self.regex_allowed() => {
-                        skip_js_regex_literal(&mut self.chars);
-                        self.last = LastJsToken::Operand;
-                    }
-                    _ => {
-                        self.last = LastJsToken::Punct('/');
-                        return Some((at, ch));
-                    }
-                },
-                '"' | '\'' => {
-                    skip_js_quoted_string(&mut self.chars, ch, false);
-                    self.last = LastJsToken::Operand;
-                }
-                '`' => self.skip_template_text(),
-                ch if ch.is_whitespace() => {}
-                '{' => {
-                    self.frames.push(if self.opens_object_literal() {
-                        OpenFrame::Object
-                    } else {
-                        OpenFrame::Block
-                    });
-                    self.last = LastJsToken::Punct('{');
-                    return Some((at, ch));
-                }
-                '}' => {
-                    match self.frames.pop() {
-                        Some(OpenFrame::Template) => self.skip_template_text(),
-                        kind => {
-                            // An object literal's `}` is an operand, so `/`
-                            // after `{a:1}` is division. A statement block's
-                            // `}` is regex-allowed, so a `/` starting the next
-                            // statement is a regex (and its body is skipped)
-                            // rather than code that can open a comment or
-                            // template.
-                            self.last = if kind == Some(OpenFrame::Object) {
-                                LastJsToken::Operand
-                            } else {
-                                LastJsToken::Punct('}')
-                            };
-                            return Some((at, ch));
-                        }
-                    }
-                }
-                ')' | ']' => {
-                    self.last = LastJsToken::Operand;
-                    return Some((at, ch));
-                }
-                ch if js_ident_part(ch) => {
-                    let mut end = at + ch.len_utf8();
-                    while let Some(&(next_at, next)) = self.chars.peek() {
-                        if !js_ident_part(next) {
-                            break;
-                        }
-                        end = next_at + next.len_utf8();
-                        self.chars.next();
-                    }
-                    self.last = if ch.is_ascii_digit() {
-                        LastJsToken::Operand
-                    } else {
-                        LastJsToken::Word { start: at, end }
-                    };
-                    return Some((at, ch));
-                }
-                ch if ch.is_ascii() => {
-                    self.last = LastJsToken::Punct(ch);
-                    return Some((at, ch));
-                }
-                // Non-ASCII punctuation is not a reliable regex opener; fail
-                // toward division so a later command stays visible.
-                _ => {
-                    self.last = LastJsToken::Operand;
-                    return Some((at, ch));
-                }
+        loop {
+            let token = self.step(false).ok()??;
+            if token.kind != JsTokenKind::Literal
+                || self.source[token.start..].starts_with(|ch: char| ch.is_ascii_digit())
+            {
+                return Some((token.start, self.source[token.start..].chars().next()?));
             }
         }
-        None
     }
 }
 
-/// Whether `ch` continues a plan-parser word. Matches the byte-oriented
-/// rule the parser used before it shared [`JsLexer`]: ASCII identifier
-/// bytes and every non-ASCII character.
+/// Whether `ch` continues a plan-parser word: ASCII identifier characters
+/// and every non-ASCII character.
 fn is_plan_word_char(ch: char) -> bool {
     !ch.is_ascii() || ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
 }
@@ -1060,10 +990,11 @@ fn template_literal_end(source: &str, start: usize) -> Option<usize> {
                 let mut lexer = JsLexer::new(source.get(content..)?);
                 let mut depth = 1usize;
                 let mut close = None;
-                while let Some((offset, ch)) = lexer.next_code() {
-                    match ch {
-                        '{' => depth += 1,
-                        '}' => {
+                while let Some(token) = lexer.next_token().ok()? {
+                    let offset = token.start;
+                    match token.kind {
+                        JsTokenKind::Punct(b'{') => depth += 1,
+                        JsTokenKind::Punct(b'}') => {
                             depth -= 1;
                             if depth == 0 {
                                 close = Some(content + offset + 1);
@@ -1099,7 +1030,7 @@ fn js_ident_part(ch: char) -> bool {
 
 /// Skip a regex literal body (the opening `/` is already consumed): ends at
 /// the first unescaped `/` outside a `[...]` class, or at a newline.
-fn skip_js_regex_literal(chars: &mut Peekable<impl Iterator<Item = (usize, char)>>) {
+fn skip_js_regex_literal(chars: &mut Peekable<impl Iterator<Item = (usize, char)>>) -> bool {
     let mut in_class = false;
     while let Some((_, ch)) = chars.next() {
         match ch {
@@ -1108,11 +1039,12 @@ fn skip_js_regex_literal(chars: &mut Peekable<impl Iterator<Item = (usize, char)
             }
             '[' => in_class = true,
             ']' => in_class = false,
-            '/' if !in_class => return,
-            '\n' => return,
+            '/' if !in_class => return true,
+            '\n' => return false,
             _ => {}
         }
     }
+    false
 }
 
 fn skip_js_line_comment(chars: &mut Peekable<impl Iterator<Item = (usize, char)>>) {
@@ -1123,21 +1055,26 @@ fn skip_js_line_comment(chars: &mut Peekable<impl Iterator<Item = (usize, char)>
     }
 }
 
-fn skip_js_block_comment(chars: &mut Peekable<impl Iterator<Item = (usize, char)>>) {
+fn skip_js_block_comment(chars: &mut Peekable<impl Iterator<Item = (usize, char)>>) -> bool {
     let mut prev_star = false;
     for (_, ch) in chars.by_ref() {
         if prev_star && ch == '/' {
-            return;
+            return true;
         }
         prev_star = ch == '*';
     }
+    false
 }
 
 /// Skip a JS string whose opening quote has already been consumed.
 /// Single and double quoted strings end at an unescaped newline (they are
 /// a SyntaxError in JS; treating the newline as the end keeps later code
 /// visible). Template literals may contain newlines.
-fn skip_js_quoted_string(chars: &mut Peekable<impl Iterator<Item = (usize, char)>>, quote: char, allow_newline: bool) {
+fn skip_js_quoted_string(
+    chars: &mut Peekable<impl Iterator<Item = (usize, char)>>,
+    quote: char,
+    allow_newline: bool,
+) -> bool {
     let mut escaped = false;
     for (_, ch) in chars.by_ref() {
         if escaped {
@@ -1149,12 +1086,13 @@ fn skip_js_quoted_string(chars: &mut Peekable<impl Iterator<Item = (usize, char)
             continue;
         }
         if ch == quote {
-            break;
+            return true;
         }
         if !allow_newline && (ch == '\n' || ch == '\r') {
-            break;
+            return false;
         }
     }
+    false
 }
 
 /// A string/number field on a JSON object or a JavaScript object literal

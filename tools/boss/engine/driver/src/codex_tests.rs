@@ -2430,10 +2430,11 @@ for (const result of results) text(result);"#;
         serde_json::json!({
             "chunk_id":"b",
             "exit_code":0,
-            "output":"https://github.com/example/repo/pull/41\n",
+            "output":"https://github.com/example/repo/pull/41\nhead 0123456789abcdef0123456789abcdef01234567\n",
         })
         .to_string(),
     ]);
+    batch.record_body(&["unstructured diagnostic".into()]);
     let response = batch.response().expect("a batch response");
     assert!(is_batch_response(&response));
     assert_eq!(response["exit_code"], 1);
@@ -2444,6 +2445,11 @@ for (const result of results) text(result);"#;
     let feed = driver
         .pr_url_capture_feed("Bash", &input, &response)
         .expect("a failed sibling must not suppress PR URL capture");
-    assert_eq!(feed.output_text, response["output"].as_str().unwrap());
+    assert!(
+        feed.output_text
+            .lines()
+            .any(|line| line == "head 0123456789abcdef0123456789abcdef01234567")
+    );
     assert!(feed.output_text.contains("https://github.com/example/repo/pull/41"));
+    assert!(feed.output_text.contains("unstructured diagnostic"));
 }
