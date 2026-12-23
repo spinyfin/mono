@@ -1720,6 +1720,12 @@ impl ServerState {
                 .to_string(),
         )?;
         work_db.set_metadata(
+            boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG)
+                .to_string(),
+        )?;
+        work_db.set_metadata(
             boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG)
