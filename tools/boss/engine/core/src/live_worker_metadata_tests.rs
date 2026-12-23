@@ -516,3 +516,23 @@ fn review_guide_pane_without_an_owning_task_falls_back_cleanly() {
     assert_eq!(label.product_name, None);
     assert_eq!(label.project_name, None);
 }
+
+#[test]
+fn only_a_local_run_of_a_feed_driver_is_marked_for_the_conversation_view() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore_manual(&db, product.id.clone(), "watched");
+    let execution = started_execution(&db, &chore.id, "local");
+    db.record_execution_launch_config(&execution.id, "bedrock", "ergo", None)
+        .unwrap();
+    let runtime = boss_protocol::DriverRuntimeState::new(serde_json::json!({"harness": "opencode"}));
+    db.set_driver_runtime_state(&execution.id, Some(&runtime)).unwrap();
+    let execution = db.get_execution(&execution.id).unwrap();
+
+    assert!(resolve(&db, &execution, "local").conversation_feed);
+    // A remote run's journal is on its host, so it keeps its remote viewer.
+    assert!(!resolve(&db, &execution, "some-remote-host").conversation_feed);
+
+    let terminal = crate::test_support::unstamped_codex_guide(&db);
+    assert!(!resolve(&db, &terminal, "local").conversation_feed);
+}

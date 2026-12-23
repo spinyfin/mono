@@ -124,6 +124,7 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
 
 private struct CoordinatorChatMessageCard: View {
     @Environment(\.coordinatorChatRenderProbe) private var renderProbe
+    @Environment(\.coordinatorChatSpeakers) private var speakers
     let message: CoordinatorChatMessageItem
     var peerAgent: CoordinatorChatAgentItem? = nil
     var generation: String? = nil
@@ -137,7 +138,7 @@ private struct CoordinatorChatMessageCard: View {
         switch message.role {
         case .operator:
             VStack(alignment: .leading, spacing: 6) {
-                roleHeader(label: "You", icon: "person.fill", tint: .accentColor)
+                roleHeader(label: speakers.operatorName, icon: "person.fill", tint: .accentColor)
                 if !message.text.isEmpty {
                     CoordinatorChatCollapsibleMessageBody(rawText: message.text)
                 }
@@ -158,7 +159,7 @@ private struct CoordinatorChatMessageCard: View {
         case .coordinator:
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    roleHeader(label: "Coordinator", icon: "sparkles", tint: .secondary)
+                    roleHeader(label: speakers.agentName, icon: "sparkles", tint: .secondary)
                 }
                 CoordinatorChatCollapsibleMessageBody(rawText: message.text, linkify: true)
                 badgeStrip
@@ -168,7 +169,7 @@ private struct CoordinatorChatMessageCard: View {
 
         case .engine:
             VStack(alignment: .leading, spacing: 6) {
-                roleHeader(label: "Engine", icon: "gearshape", tint: .secondary)
+                roleHeader(label: speakers.engineName, icon: "gearshape", tint: .secondary)
                 CoordinatorChatCollapsibleMessageBody(rawText: message.text)
                 badgeStrip
             }
@@ -298,6 +299,7 @@ struct CoordinatorChatCollapsibleMessageBody: View {
 /// individually `Equatable` views so only `activeTail` is re-parsed on each
 /// rate-bounded publish tick.
 struct CoordinatorChatStreamingRow: View, @MainActor Equatable {
+    @Environment(\.coordinatorChatSpeakers) private var speakers
     let display: CoordinatorChatStreamingDisplay
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -310,7 +312,7 @@ struct CoordinatorChatStreamingRow: View, @MainActor Equatable {
                 Image(systemName: "sparkles")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
-                Text("Coordinator")
+                Text(speakers.agentName)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 ProgressView()
@@ -412,6 +414,7 @@ struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
 // MARK: - Turn Boundary
 
 private struct CoordinatorChatTurnBoundaryView: View {
+    @Environment(\.coordinatorChatSpeakers) private var speakers
     let boundary: CoordinatorChatTurnBoundaryItem
     var threadBadges: [CoordinatorChatThreadBadge] = []
     var showsJumpToFullChat = false
@@ -426,7 +429,7 @@ private struct CoordinatorChatTurnBoundaryView: View {
         case .taskNotification:
             parts.append("Background task")
         case .engine:
-            parts.append("Engine turn")
+            parts.append(speakers.engineTurnLabel)
         case .human:
             parts.append("Turn ended")
         case .unknown, nil:
@@ -467,13 +470,13 @@ private struct CoordinatorChatTurnBoundaryView: View {
             if CoordinatorChatTurnSource.isExternal(boundary),
                let stop = boundary.stopReason, !stop.isEmpty,
                stop != "end_turn", stop != "completed" {
-                Text("Coordinator: \(stop.replacingOccurrences(of: "_", with: " "))")
+                Text("\(speakers.agentName): \(stop.replacingOccurrences(of: "_", with: " "))")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             }
             if let error = boundary.error, !error.isEmpty {
-                Text(CoordinatorChatTurnSource.isExternal(boundary) ? "Coordinator error: \(error)" : error)
+                Text(CoordinatorChatTurnSource.isExternal(boundary) ? "\(speakers.agentName) error: \(error)" : error)
                     .font(.caption)
                     .foregroundStyle(.red)
                     .textSelection(.enabled)
@@ -495,6 +498,7 @@ private struct CoordinatorChatTurnBoundaryView: View {
 // MARK: - Notices
 
 private struct CoordinatorChatNoticeView: View {
+    @Environment(\.coordinatorChatSpeakers) private var speakers
     let notice: CoordinatorChatNoticeItem
     var threadBadges: [CoordinatorChatThreadBadge] = []
     var showsJumpToFullChat = false
@@ -507,7 +511,7 @@ private struct CoordinatorChatNoticeView: View {
             case .sessionStarted:
                 CoordinatorChatDividerPill(
                     icon: "play.circle",
-                    text: notice.text.isEmpty ? "Coordinator session started" : notice.text,
+                    text: notice.text.isEmpty ? speakers.sessionStartedLabel : notice.text,
                     tint: .secondary
                 )
             case .compaction:
@@ -527,9 +531,9 @@ private struct CoordinatorChatNoticeView: View {
             case .loginRequired:
                 calloutNotice(
                     icon: "person.crop.circle.badge.exclamationmark",
-                    title: "Claude login required",
+                    title: speakers.loginRequiredTitle,
                     detail: notice.text,
-                    hint: "Run `claude login` in a terminal, then reset the coordinator.",
+                    hint: speakers.loginRequiredHint,
                     tint: .orange
                 )
             case .info, .unknown:

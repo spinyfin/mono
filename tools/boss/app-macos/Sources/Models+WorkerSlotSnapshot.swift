@@ -131,6 +131,8 @@ struct WorkerSlotLiveSlice: Equatable {
     /// never attach a pane (no durable tmux identity), so the card must not
     /// promise "Connecting…".
     let tmuxHosted: Bool?
+    /// Mirrors `WorkerLiveState.conversationFeed`.
+    let conversationFeed: Bool
     /// Engine-reported reason the last viewer attach failed; `nil` while
     /// nothing has failed. Read by the viewer-missing card only.
     let viewerAttachError: String?
@@ -161,6 +163,7 @@ struct WorkerSlotLiveSlice: Equatable {
         self.projectName = live.projectName
         self.pool = live.pool
         self.tmuxHosted = live.tmuxHosted
+        self.conversationFeed = live.conversationFeed
         self.viewerAttachError = live.viewerAttachError
         self.workItemId = live.workItemId
         self.workItemName = live.workItemName
@@ -225,6 +228,9 @@ struct WorkerSlotSnapshot: @MainActor Equatable {
     /// carried them is gone). `nil` until the engine has answered, and always
     /// `nil` for a live run. Never a locally remembered copy of the title.
     var finishedLabel: ExecutionWorkLabel?
+    /// The engine shows this run's pane from its conversation feed, not from
+    /// a terminal.
+    var isConversation = false
 
     var displayName: String {
         if let cachedPersona, !cachedPersona.isEmpty { return cachedPersona }
@@ -245,7 +251,7 @@ struct WorkerSlotSnapshot: @MainActor Equatable {
 
     var badgeType: AgentType { live?.badgeType ?? .unknown }
     var isExited: Bool { live?.isExited == true }
-    var isViewerMissing: Bool { runId != nil && session == nil && !isPlaceholder }
+    var isViewerMissing: Bool { runId != nil && session == nil && !isPlaceholder && !isConversation }
 
     /// Caption for the viewer-missing card. A live member legitimately has
     /// no viewer only while the engine's `AttachWorkerPane` is still on its
@@ -274,17 +280,20 @@ struct WorkerSlotSnapshot: @MainActor Equatable {
         isViewerMissing && live?.isEngineTerminal != true && viewerAttachFailure == nil && live?.viewerAttachError == nil && live?.tmuxHosted != false
     }
 
-    /// What the slot body draws. A released run is always the finished card,
-    /// whether or not its viewer is still attached; an attached surface stays
+    /// What the slot body draws. A conversation run shows its conversation,
+    /// finished or not. Any other released run is the finished card, whether
+    /// or not its viewer is still attached; an attached surface stays
     /// mounted (hidden) until the matching detach. The viewer-missing card is
     /// reserved for a run the engine still lists.
     enum BodyKind: Equatable {
         case placeholder
         case terminal
         case viewerMissing
+        case conversation
     }
 
     var bodyKind: BodyKind {
+        if isConversation { return .conversation }
         if isPlaceholder { return .placeholder }
         return session != nil ? .terminal : .viewerMissing
     }
@@ -408,6 +417,7 @@ struct WorkerSlotSnapshot: @MainActor Equatable {
             && lhs.cachedPersona == rhs.cachedPersona
             && lhs.viewerAttachFailure == rhs.viewerAttachFailure
             && lhs.finishedLabel == rhs.finishedLabel
+            && lhs.isConversation == rhs.isConversation
     }
 
     static func build(
@@ -416,7 +426,8 @@ struct WorkerSlotSnapshot: @MainActor Equatable {
         isPlaceholder: Bool = false,
         cachedPersona: String? = nil,
         viewerAttachFailure: String? = nil,
-        finishedLabel: ExecutionWorkLabel? = nil
+        finishedLabel: ExecutionWorkLabel? = nil,
+        conversationRun: Bool = false
     ) -> WorkerSlotSnapshot {
         WorkerSlotSnapshot(
             slotId: slot.slotId,
@@ -428,7 +439,8 @@ struct WorkerSlotSnapshot: @MainActor Equatable {
             isPlaceholder: isPlaceholder,
             cachedPersona: cachedPersona,
             viewerAttachFailure: viewerAttachFailure,
-            finishedLabel: finishedLabel
+            finishedLabel: finishedLabel,
+            isConversation: liveState?.conversationFeed ?? conversationRun
         )
     }
 
@@ -453,7 +465,8 @@ struct WorkerSlotSnapshot: @MainActor Equatable {
         liveState: WorkerLiveState?,
         cachedPersona: String?,
         viewerAttachFailure: String? = nil,
-        finishedLabel: ExecutionWorkLabel? = nil
+        finishedLabel: ExecutionWorkLabel? = nil,
+        conversationRun: Bool = false
     ) -> WorkerSlotSnapshot {
         let slotId = viewer?.slotId ?? liveState?.slotId ?? 0
         let slot = viewer ?? WorkerSlot(slotId: slotId, runId: runId, summary: nil, taskTitle: nil)
@@ -463,7 +476,8 @@ struct WorkerSlotSnapshot: @MainActor Equatable {
             isPlaceholder: liveState == nil,
             cachedPersona: cachedPersona,
             viewerAttachFailure: viewerAttachFailure,
-            finishedLabel: liveState == nil ? finishedLabel : nil
+            finishedLabel: liveState == nil ? finishedLabel : nil,
+            conversationRun: conversationRun
         )
     }
 }

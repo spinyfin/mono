@@ -59,6 +59,9 @@ struct WorkerLiveState {
         return FriendlyDate.scheduledAction(reason: recoveryReason, epochSeconds: recoveryResumeAt, action: "resumes")
     }
     let hungSince: String?
+    /// The engine serves this run's conversation, so its pane is drawn from
+    /// that feed rather than from a terminal.
+    let conversationFeed: Bool
     /// Mirrors the engine's `LiveWorkerState.tmux_hosted`: `true` for a
     /// local worker hosted in a tmux session. `nil` when the engine hasn't
     /// reported it — remote SSH workers, which remain valid without a
@@ -165,8 +168,10 @@ struct WorkerLiveState {
         productId: String? = nil,
         productName: String? = nil,
         prURL: String? = nil,
-        experiments: WorkerExperiments = .notRecorded
+        experiments: WorkerExperiments = .notRecorded,
+        conversationFeed: Bool = false
     ) {
+        self.conversationFeed = conversationFeed
         self.hungSince = hungSince
         self.name = name
         self.slotId = slotId
@@ -263,6 +268,7 @@ extension WorkerLiveState: Hashable {
             && lhs.recoveryResumeAt == rhs.recoveryResumeAt
             && lhs.hungSince == rhs.hungSince
             && lhs.tmuxHosted == rhs.tmuxHosted
+            && lhs.conversationFeed == rhs.conversationFeed
             && lhs.waitReason == rhs.waitReason
             && lhs.waitExpiresAt == rhs.waitExpiresAt
             && lhs.agentType == rhs.agentType
@@ -299,6 +305,7 @@ extension WorkerLiveState: Hashable {
         hasher.combine(recoveryResumeAt)
         hasher.combine(hungSince)
         hasher.combine(tmuxHosted)
+        hasher.combine(conversationFeed)
         hasher.combine(waitReason)
         hasher.combine(waitExpiresAt)
         hasher.combine(agentType)

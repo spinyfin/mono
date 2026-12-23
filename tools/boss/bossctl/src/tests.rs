@@ -48,6 +48,7 @@ fn live(slot: u8, run: &str) -> LiveWorkerState {
         wait_reason: None,
         wait_expires_at: None,
         tmux_hosted: None,
+        conversation_feed: false,
         agent_type: None,
         review_stage: None,
         project_id: None,

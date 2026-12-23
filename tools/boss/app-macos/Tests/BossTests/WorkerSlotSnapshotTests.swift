@@ -303,6 +303,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         "productName",
         "prURL",
         "experiments",
+        "conversationFeed",
     ]
 
     /// `WorkerLiveState` fields the slot snapshot intentionally ignores.
@@ -498,6 +499,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
             ("projectName", Self.makeLiveState(projectName: "Nine")),
             ("pool", Self.makeLiveState(pool: "automation")),
             ("tmuxHosted", Self.makeLiveState(tmuxHosted: false)),
+            ("conversationFeed", Self.makeLiveState(conversationFeed: true)),
             ("viewerAttachError", Self.makeLiveState(viewerAttachError: "the app refused the viewer")),
             ("workItemId", Self.makeLiveState(workItemId: "task_header")),
             ("workItemName", Self.makeLiveState(workItemName: "Worker pane header")),
@@ -1260,7 +1262,8 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         productId: String? = nil,
         productName: String? = nil,
         prURL: String? = nil,
-        experiments: WorkerExperiments = .notRecorded
+        experiments: WorkerExperiments = .notRecorded,
+        conversationFeed: Bool = false
     ) -> WorkerLiveState {
         WorkerLiveState(
             name: name,
@@ -1296,7 +1299,8 @@ final class WorkerSlotSnapshotTests: XCTestCase {
             productId: productId,
             productName: productName,
             prURL: prURL,
-            experiments: experiments
+            experiments: experiments,
+            conversationFeed: conversationFeed
         )
     }
 }

@@ -141,7 +141,23 @@ pub fn resolve_with_automation(
         owning_work_item_id: header.owning_work_item_id,
         owning_work_item_title: header.owning_work_item_title,
         pr_url: header.pr_url,
+        conversation_feed: host_id == boss_protocol::LOCAL_HOST_ID && launched_with_feed(work_db, &execution.id),
     }
+}
+
+/// Whether the driver this run launched with shows its pane from the worker
+/// conversation feed. Resolved here, once per registration, so building a board
+/// snapshot needs no database read for it.
+fn launched_with_feed(work_db: &WorkDb, execution_id: &str) -> bool {
+    boss_engine_completion::driver_transcript::driver_for_spawned_execution(work_db, execution_id)
+        .is_some_and(|driver| shows_conversation_feed(driver.as_ref(), execution_id))
+}
+
+pub(crate) fn shows_conversation_feed(driver: &dyn crate::driver::AgentDriver, run_id: &str) -> bool {
+    matches!(
+        driver.pane_conversation(run_id),
+        Some(crate::driver::PaneConversation::ConversationFeed { .. })
+    )
 }
 
 /// The work item an execution's pane header describes. A review-guide run

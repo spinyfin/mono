@@ -149,7 +149,14 @@ struct WorkNavigatorAgent: View {
 
     @ViewBuilder
     private func pane(starting: Bool) -> some View {
-        if let selected = listedSelection, let host = remoteHost(for: selected) {
+        if let selected = listedSelection,
+           model.workerConversations.conversationRuns.contains(selected.executionId) {
+            WorkerConversationLivePane(
+                store: model.workerConversations, liveStates: model.liveWorkerStates,
+                runId: selected.executionId, isVisible: isSlotActive
+            )
+            .id(selected.executionId)
+        } else if let selected = listedSelection, let host = remoteHost(for: selected) {
             WorkNavigatorRemotePane(
                 model: model.remotePaneViewer, selected: selected, host: host,
                 ended: selectedRunEnded, isActive: isSlotActive

@@ -11,7 +11,7 @@ use boss_engine_worker_conversation::{
     ConversationHub, RunInfo, RunSource, ViewSink, read_launch_credential, unavailable,
 };
 use boss_feature_flags::WORKER_CONVERSATION_FEED_FLAG;
-use boss_protocol::{WorkerConversationView, worker_conversation_topic};
+use boss_protocol::{LiveWorkerState, WorkerConversationView, worker_conversation_topic};
 
 use super::*;
 
@@ -108,6 +108,16 @@ impl ViewSink for Subscribers {
             .topic_broker
             .publish(&topic, FrontendEventEnvelope::push(event))
             .await;
+    }
+}
+
+/// Registration records which panes the feed serves; with the feed switched off
+/// every pane keeps its terminal.
+pub(super) fn apply_feed_switch(server_state: &ServerState, states: &mut [LiveWorkerState]) {
+    if !server_state.feature_flags.is_enabled(WORKER_CONVERSATION_FEED_FLAG) {
+        for state in states {
+            state.conversation_feed = false;
+        }
     }
 }
 

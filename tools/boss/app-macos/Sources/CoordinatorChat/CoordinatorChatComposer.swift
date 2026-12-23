@@ -112,6 +112,8 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
     let onStop: () -> Bool
     /// Paste or drop of images; the text view still pastes any accompanying text.
     var onImages: (NSPasteboard) -> Void = { _ in }
+    var accessibilityIdentifier = "coordinator-chat-composer"
+    var accessibilityLabel = "Message the coordinator"
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -154,8 +156,8 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
         textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = true
         textView.string = text
-        textView.setAccessibilityIdentifier("coordinator-chat-composer")
-        textView.setAccessibilityLabel("Message the coordinator")
+        textView.setAccessibilityIdentifier(accessibilityIdentifier)
+        textView.setAccessibilityLabel(accessibilityLabel)
 
         scrollView.documentView = textView
         return scrollView

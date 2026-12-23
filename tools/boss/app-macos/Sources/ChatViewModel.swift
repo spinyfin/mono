@@ -635,6 +635,9 @@ final class ChatViewModel: ObservableObject {
     /// for the same reason as `liveWorkerStates`: snapshots arrive every few
     /// seconds and must not invalidate views that observe `ChatViewModel`.
     let remotePaneViewer = RemotePaneViewerModel()
+    /// Conversations of the workers whose panes show one. Observable on its
+    /// own, for the same reason as `liveWorkerStates`.
+    let workerConversations = WorkerConversationStore()
     /// Native SwiftUI coordinator chat panel state. Its own `ObservableObject`
     /// so streaming updates never invalidate `ChatViewModel` or the Kanban board.
     let coordinatorChat = CoordinatorChatModel()
@@ -1217,6 +1220,7 @@ final class ChatViewModel: ObservableObject {
         navigator.mode = defaults.string(forKey: "boss.work.viewMode").flatMap(WorkViewMode.init(rawValue:)) ?? .kanban
         bindBoardReadObserver()
         bindRemotePaneViewer()
+        bindWorkerConversations()
         bindCoordinatorChat()
         commentBridge.onSubmissionRejected = { [weak self] action in
             self?.showActionNotSaved(requestKind: action)

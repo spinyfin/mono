@@ -1192,3 +1192,37 @@ async fn worker_conversation_is_app_only_and_follows_the_runs_journal() {
     assert!(off["view"]["unavailable"].is_string(), "{off}");
     connection.abort();
 }
+
+#[tokio::test]
+async fn live_states_withhold_the_feed_mark_when_the_feed_is_off() {
+    let (state, _dir) = test_server_state();
+    state.live_worker_states.register_spawn_with_capabilities(
+        1,
+        "exec_feed",
+        "ergo",
+        0,
+        None,
+        false,
+        boss_engine_runtime::live_worker_state::LiveSpawnRouting::none().with_metadata(
+            boss_protocol::LiveWorkerMetadata {
+                conversation_feed: true,
+                ..Default::default()
+            },
+        ),
+    );
+    let marked = || {
+        state
+            .live_worker_states_snapshot()
+            .iter()
+            .filter(|live| live.conversation_feed)
+            .count()
+    };
+    assert_eq!(marked(), 1);
+
+    // With the feed off every pane keeps its terminal.
+    state
+        .feature_flags
+        .set(boss_feature_flags::WORKER_CONVERSATION_FEED_FLAG, false)
+        .unwrap();
+    assert_eq!(marked(), 0);
+}

@@ -82,6 +82,8 @@ extension ChatViewModel {
             }
         case .workerPaneCapture(let capture):
             remotePaneViewer.apply(capture)
+        case .workerConversation(let event):
+            workerConversations.handle(event)
         case .coordinatorChatTopicEvent(let chatEvent):
             coordinatorChat.apply(chatEvent)
         case .coordinatorChatResult(let outcome, let requestId):
@@ -104,6 +106,7 @@ extension ChatViewModel {
             // reconnect until the operator happened to switch products.
             reportSelectedProductToEngine()
             coordinatorChat.appSessionRegistered()
+            workerConversations.connectionRestored()
         case .engineRequest(let requestId, let request):
             handleEngineRequest(requestId: requestId, request: request)
         case .disconnected:
@@ -120,6 +123,7 @@ extension ChatViewModel {
             // The engine ends a capture with its session.
             remotePaneViewer.connectionLost()
             coordinatorChat.connectionLost()
+            workerConversations.connectionLost()
             failOutstandingMergeRequests(message: "Connection lost while requesting merge. Check the PR before retrying.")
             reviewNotifier.suspendDecisionReminders()
             remediationStateRequestID = nil
@@ -398,6 +402,7 @@ extension ChatViewModel {
                 return
             }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
+            if workerConversations.handleRequestError(message, requestId: requestId) { return }
             if settleProducedTaskRevealError(message: message, requestId: requestId) { return }
             if settleRevealWorkError(message: message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
@@ -570,6 +575,7 @@ extension ChatViewModel {
                 return
             }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
+            if workerConversations.handleRequestError(message, requestId: requestId) { return }
             if settleProducedTaskRevealError(message: message, requestId: requestId) { return }
             if settleRevealWorkError(message: message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }

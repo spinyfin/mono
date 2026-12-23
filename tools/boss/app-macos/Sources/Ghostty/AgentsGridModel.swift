@@ -27,6 +27,7 @@ final class AgentsGridModel: ObservableObject {
     @Published private(set) var memberProjects: [AgentProject] = []
     private var inLiveResize = false
     private var engineTerminalRunIds: Set<String> = []
+    private var conversationRunIds: Set<String> = []
     var onViewerAttachRequested: (([String]) -> Void)?
 
     func requestViewersForVisiblePage() {
@@ -184,7 +185,7 @@ final class AgentsGridModel: ObservableObject {
     }
 
     /// Live members placed on the selected page that have no viewer yet, in
-    /// cell order. These are the runs whose cards read "Connecting…" when
+    /// cell order. A run shown as a conversation needs none. These are the runs whose cards read "Connecting…" when
     /// the page is shown, and the ones the view asks the engine to attach.
     /// Off-page members are left to the engine's own retry: their surfaces
     /// would be mounted invisibly, and asking for them when their page is
@@ -192,7 +193,7 @@ final class AgentsGridModel: ObservableObject {
     var viewerlessRunIdsOnSelectedPage: [String] {
         guard let page = layout.currentPage else { return [] }
         return page.cells.compactMap { cell in
-            if case .occupied(let member) = cell.content, !member.hasViewer, !engineTerminalRunIds.contains(member.runId) {
+            if case .occupied(let member) = cell.content, !member.hasViewer, !engineTerminalRunIds.contains(member.runId), !conversationRunIds.contains(member.runId) {
                 return member.runId
             }
             return nil
@@ -252,6 +253,7 @@ final class AgentsGridModel: ObservableObject {
         self.viewers = viewers
         let local = states.filter(\.isLocalMember)
         engineTerminalRunIds = Set(local.filter { WorkerSlotLiveSlice($0).isEngineTerminal }.map(\.runId))
+        conversationRunIds = Set(local.filter(\.conversationFeed).map(\.runId))
         let busy = Set(states.compactMap { TrekPortraitGrid.name(forPersona: $0.name) })
         if liveBusyPersonas != busy { liveBusyPersonas = busy }
         var nextPersonas = personaByRun
