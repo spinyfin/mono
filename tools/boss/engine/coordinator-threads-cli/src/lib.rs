@@ -6,9 +6,12 @@
 //! dispatch, and topic publication stay in the engine app.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use anyhow::Result;
 use boss_engine_coordinator_chat::CredentialRedactor;
+use boss_engine_utils::iso8601::format_epoch_iso8601;
+use boss_engine_utils::notes_fence::render_coordinator_conversation_fence;
 use boss_engine_utils::string_clip::floor_char_boundary;
 use boss_protocol::{
     CoordinatorChatItemKind, CoordinatorChatItemThreadTags, CoordinatorChatMessageRole,
@@ -28,8 +31,8 @@ pub type PublishPayload = Option<(Vec<CoordinatorThreadSummary>, Vec<Coordinator
 /// Live chat snapshot used to resolve `--turn current`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum LiveTurn {
-    /// No live attribution snapshot. `--turn current` may fall back to the
-    /// newest stored history turn.
+    /// No live attribution snapshot: the terminal backend, or a snapshot that
+    /// could not be read. `--turn current` is refused.
     #[default]
     Unavailable,
     /// Latest non-`Notice` span from the live snapshot, as
@@ -55,31 +58,18 @@ pub fn execute_operation(
             search,
         } => {
             let search = search.as_deref().map(str::trim).filter(|s| !s.is_empty());
-            let mut threads = if all_products {
-                let mut open = db.list_all_coordinator_threads(false, search, 500)?;
-                if include_closed {
-                    open.extend(db.list_all_coordinator_threads(true, search, 500)?);
-                    open.sort_by(|a, b| (&b.last_activity_at, &b.id).cmp(&(&a.last_activity_at, &a.id)));
-                }
-                open
+            let threads = if all_products {
+                db.list_coordinator_threads(None, include_closed, search, 500)?
             } else {
                 let resolved_product = match product_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(selector) => Some(resolve_product_selector(db, selector)?),
                     None => selected_product.map(str::to_owned),
                 };
                 match resolved_product {
-                    Some(pid) => {
-                        let mut open = db.list_coordinator_threads(&pid, false, search, 500)?;
-                        if include_closed {
-                            open.extend(db.list_coordinator_threads(&pid, true, search, 500)?);
-                            open.sort_by(|a, b| (&b.last_activity_at, &b.id).cmp(&(&a.last_activity_at, &a.id)));
-                        }
-                        open
-                    }
+                    Some(pid) => db.list_coordinator_threads(Some(&pid), include_closed, search, 500)?,
                     None => Vec::new(),
                 }
             };
-            threads.dedup_by(|a, b| a.id == b.id);
             Ok((
                 CoordinatorThreadsOutcome::List {
                     threads,
@@ -105,6 +95,8 @@ pub fn execute_operation(
                 .map(|divider| (divider.session_id.as_str(), divider.driver.as_str()))
                 .collect();
             let mut excerpts = Vec::new();
+            let mut transcript = String::new();
+            let mut last_session: Option<&str> = None;
             for historical in &page.items {
                 let Some((kind, role, raw_text)) = extract_excerpt_fields(&historical.item.kind) else {
                     continue;
@@ -120,6 +112,17 @@ pub fn execute_operation(
                     .get(historical.session_id.as_str())
                     .copied()
                     .unwrap_or("unknown");
+                if last_session != Some(historical.session_id.as_str()) {
+                    last_session = Some(&historical.session_id);
+                    writeln!(transcript, "--- session {} ({driver}) ---", historical.session_id)?;
+                }
+                let timestamp = format_epoch_iso8601(i64::try_from(historical.created_at_ms / 1000).unwrap_or(0));
+                writeln!(
+                    transcript,
+                    "[{timestamp}] [turn {}] {}: {text}",
+                    historical.turn_uid,
+                    role.unwrap_or(kind)
+                )?;
                 excerpts.push(
                     CoordinatorThreadExcerpt::builder()
                         .item_uid(&historical.item_uid)
@@ -128,16 +131,21 @@ pub fn execute_operation(
                         .created_at_ms(historical.created_at_ms)
                         .driver(driver)
                         .kind(kind)
-                        .text(text)
                         .maybe_role(role)
                         .build(),
                 );
             }
             let truncated = page.next_cursor.is_some() || total_items > page.items.len();
+            let fenced_text = if transcript.is_empty() {
+                String::new()
+            } else {
+                render_coordinator_conversation_fence(&transcript)
+            };
             Ok((
                 CoordinatorThreadsOutcome::Show {
                     thread: Box::new(thread),
                     excerpts,
+                    fenced_text,
                     total_items,
                     truncated,
                     threads_enabled,
@@ -258,10 +266,13 @@ pub fn execute_operation(
                 "specify at least one of --turn or --link when untagging a thread"
             );
             let existing = db.resolve_coordinator_thread(&thread_id)?;
-            let resolved_link = if let Some(raw_link) = link {
-                Some(resolve_link_target(db, raw_link, Some(existing.primary_product_id.as_str()))?.0)
-            } else {
-                None
+            // Stored links first, so a link to a deleted item can still be removed.
+            let resolved_link = match link {
+                Some(raw_link) => Some(match db.match_coordinator_thread_link(&existing.id, raw_link)? {
+                    Some(stored) => stored,
+                    None => resolve_link_target(db, raw_link, Some(existing.primary_product_id.as_str()))?.0,
+                }),
+                None => None,
             };
             let turn_uid = match turn {
                 Some(raw_turn) => Some(resolve_turn_uid(db, raw_turn, &live_turn)?),
@@ -349,9 +360,10 @@ fn resolve_turn_uid(db: &WorkDb, raw: &str, live_turn: &LiveTurn) -> Result<Stri
                 db.coordinator_history_turn_uid_for_item_uids(item_uids)?
                     .ok_or_else(|| anyhow::anyhow!("the current coordinator turn is not archived yet; retry shortly"))
             }
-            LiveTurn::Unavailable => db
-                .latest_coordinator_history_turn_uid()?
-                .ok_or_else(|| anyhow::anyhow!("no coordinator history turn is recorded yet")),
+            LiveTurn::Unavailable => anyhow::bail!(
+                "cannot tell which turn is current: no live coordinator chat snapshot is available; \
+                 pass an explicit turn uid (shown by `boss coordinator thread show`)"
+            ),
         };
     }
     anyhow::ensure!(db.coordinator_history_turn_exists(raw)?, "unknown history turn: {raw}");

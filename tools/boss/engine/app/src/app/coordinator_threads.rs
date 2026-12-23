@@ -73,12 +73,7 @@ fn list(
     let Some(product) = product else {
         return Ok(Vec::new());
     };
-    let mut threads = db.list_coordinator_threads(product, false, search, 500)?;
-    if include_closed {
-        threads.extend(db.list_coordinator_threads(product, true, search, 500)?);
-        threads.sort_by(|a, b| (&b.last_activity_at, &b.id).cmp(&(&a.last_activity_at, &a.id)));
-    }
-    Ok(threads)
+    db.list_coordinator_threads(Some(product), include_closed, search, 500)
 }
 
 pub(super) async fn handle(state: &Arc<ServerState>, operation: &CoordinatorChatOperation) -> Option<FrontendEvent> {
@@ -215,8 +210,8 @@ pub(super) fn tag_turns(
     if !enabled() {
         return Ok(ActiveTagging::default());
     }
-    let mut recovered = db
-        .coordinator_active_filter_threads_batch(&turns.iter().map(|turn| turn.turn_uid.clone()).collect::<Vec<_>>())?;
+    let mut recovered =
+        db.coordinator_turn_tag_threads_batch(&turns.iter().map(|turn| turn.turn_uid.clone()).collect::<Vec<_>>())?;
     let mut changed_items = Vec::new();
     let mut failed_turns = Vec::new();
     for turn in turns {

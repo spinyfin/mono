@@ -370,7 +370,7 @@ pub(super) fn prepare_session_start_brief_for_instance(
         };
     let (active_threads, active_threads_truncated, active_threads_error) = if threads_enabled {
         let query_limit = coordinator_handoff::START_BRIEF_ACTIVE_THREADS_LIMIT.saturating_add(1);
-        match work_db.list_all_coordinator_threads(false, None, query_limit) {
+        match work_db.list_coordinator_threads(None, false, None, query_limit) {
             Ok(mut threads) => {
                 let cap = coordinator_handoff::START_BRIEF_ACTIVE_THREADS_LIMIT as usize;
                 let truncated = threads.len() > cap;

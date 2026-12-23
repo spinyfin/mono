@@ -358,9 +358,9 @@ Additional lifecycle and expiry rules:
 One multiplexed RPC `FrontendRequest::CoordinatorThreads { operation }` / `FrontendEvent::CoordinatorThreadsResult` (admitted to `PeerClass::Coordinator` and human terminal `PeerClass::Other`; denied to `Worker`, `Progression`, and `BackgroundCoordinator`) backs `boss coordinator thread` in `tools/boss/cli/src/coordinator.rs`:
 
 - `boss coordinator thread list [--product <selector>] [--all-products] [--include-closed] [--search <text>] [--json]` — defaults to `GetSelectedProduct`.
-- `boss coordinator thread show <id-or-title> [--limit <n>] [--json]` — displays thread metadata, linked projects/tasks/subagents, and redacted message excerpts across **all perpetual `WorkDb` history sessions**.
-- `boss coordinator thread tag [--thread <id> | --new "<title>"] [--product <selector>] [--turn current|<turn-uid>] [--link <work-item-or-project-id>] [--json]` and `untag`
-- `boss coordinator thread rename <id> --title "<title>" [--status "<status-line>"] [--json]`
+- `boss coordinator thread show <id-or-title> [--limit <n>] [--json]` — displays thread metadata, linked projects/tasks/subagents, and redacted message excerpts across **all perpetual `WorkDb` history sessions**. The excerpt text is returned only inside an engine-rendered data-not-instructions fence (`fenced_text`).
+- `boss coordinator thread tag [--thread <id> | --new "<title>"] [--product <selector>] [--turn current|<turn-uid>] [--link <work-item-or-project-id>] [--json]` and `untag`. `--turn current` needs a live coordinator chat snapshot and is refused without one; a manual turn tag also covers items appended to that turn later. Untagging a link also removes the parent project and product memberships that only it justified.
+- `boss coordinator thread rename <id> --title "<title>" [--status "<status-line>"] [--json]` — a status set here overrides the derived one (an open operator question still shows first) until cleared with `--status ""`.
 - `boss coordinator thread close <id> [--json]` and `reopen <id> [--json]`
 
 Passive session awareness:

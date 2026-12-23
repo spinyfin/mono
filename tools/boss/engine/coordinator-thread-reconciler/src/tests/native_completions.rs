@@ -89,7 +89,8 @@ impl NativeChat {
         if enabled {
             reconcile_completed_agents(db, Some("native")).unwrap();
         }
-        db.list_coordinator_threads(&product.id, false, None, 100).unwrap()
+        db.list_coordinator_threads(Some(&product.id), false, None, 100)
+            .unwrap()
     }
 
     fn replay(&mut self) {
