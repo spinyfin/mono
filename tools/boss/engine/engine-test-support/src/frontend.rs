@@ -51,7 +51,12 @@ where
 
 /// Compare all durable rows, including audit, questions, dependency and config
 /// tables, rather than merely checking the principal task after a refusal.
+///
+/// Shadow routing writes from a background thread, so pending writes are
+/// settled first: without that, a row queued by fixture setup can land between
+/// two snapshots and read as a write made by the request under test.
 pub fn snapshot(db: &boss_work_db::WorkDb) -> Vec<String> {
+    db.flush_route_shadow();
     let conn = db.connect().unwrap();
     let mut names = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
