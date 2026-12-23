@@ -282,6 +282,23 @@ pub enum FrontendEvent {
     },
     #[worker(passthrough)]
     CandidateUpdated { candidate: crate::CandidateDetails },
+    /// Durable capture-job view. Host identity and credentials are omitted.
+    #[worker(transform = capture_job)]
+    CaptureJob { job: crate::CaptureJobView },
+    /// Local-fallback authorization. Never includes fleet secrets.
+    #[worker(passthrough)]
+    CaptureLocalFallbackAuthorized {
+        authorization: crate::CaptureLocalFallbackAuthorization,
+    },
+    /// Typed capture refusal. Fleet secrets are never included.
+    #[worker(passthrough)]
+    CaptureRefused { refusal: crate::CaptureRefusal },
+    /// One bounded result-download chunk.
+    #[worker(passthrough)]
+    CaptureResultChunk { chunk: crate::CaptureResultChunk },
+    /// Acknowledgement of one accepted source-upload chunk.
+    #[worker(passthrough)]
+    CaptureSourceChunkAccepted { ack: crate::CaptureSourceChunkAck },
     #[worker(passthrough)]
     ChoresList { product_id: String, chores: Vec<Task> },
     /// Response to [`FrontendRequest::GetCiBudget`].

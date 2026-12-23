@@ -386,7 +386,15 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         // Operator diagnostics, editorial evaluation and label resolution
         // drive coordinator workflows, rather than exposing work-model reads.
         R::AuditProductEffort { .. } => bulk_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+        R::CancelCapture { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
         R::CancelExecution { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+        // Capture status and watch are job-scoped reads. Submit and cancel are
+        // keyed by request UUID; upload chunks replay the same offset.
+        R::CaptureStatus { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny),
+        R::CaptureSubmit { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+        R::CaptureUploadSourceChunk { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+        // A bounded network wait must not retain a bulk slot/query connection.
+        R::CaptureWatch { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
         // CI classifications and marks are attempt-scoped worker declarations.
         R::ClassifyCiRemediation { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
         R::ClearPredecessor { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -507,6 +515,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::DisableAutomation { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::DismissAttention { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
         R::DismissOperatorQuestion { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+        R::DownloadCaptureResultChunk { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny),
         R::EnableAutomation { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::EngineResponse { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         // Admission evaluation exposes runtime dispatch policy.

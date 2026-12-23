@@ -1,0 +1,37 @@
+[package]
+name = "boss-engine-capture"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bon.workspace = true
+boss-command-runner = { path = "../../command-runner" }
+boss-github = { path = "../../github" }
+boss-protocol = { path = "../../protocol" }
+capture-client = { path = "../../capture-client" }
+capture-protocol = { path = "../../../capture-service/protocol" }
+rusqlite.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = [
+  "fs",
+  "io-util",
+  "macros",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
+tonic.workspace = true
+tracing.workspace = true
+
+[features]
+test-support = []
+
+[dev-dependencies]
+capture-service = { path = "../../../capture-service" }

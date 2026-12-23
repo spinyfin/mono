@@ -6,6 +6,7 @@
 
 mod board_population;
 mod boothby;
+mod capture;
 mod dispatch_focus;
 mod doing_section;
 mod done_history;
@@ -34,6 +35,7 @@ mod worker_names;
 
 pub use board_population::*;
 pub use boothby::*;
+pub use capture::*;
 pub use dispatch_focus::*;
 pub use doing_section::*;
 pub use done_history::*;

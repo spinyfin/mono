@@ -89,7 +89,14 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::AnswerAttention { .. } => on_heap(|| attentions::handle_answer_attention(ctx, r)),
         r @ FrontendRequest::AnswerOperatorQuestion { .. } => on_heap(|| work_items::handle_operator_question(ctx, r)),
         r @ FrontendRequest::AuditProductEffort { .. } => on_heap(|| effort::handle_audit_product_effort(ctx, r)),
+        r @ FrontendRequest::CancelCapture { .. } => on_heap(|| capture::handle_cancel_capture(ctx, r)),
         r @ FrontendRequest::CancelExecution { .. } => on_heap(|| executions::handle_cancel_execution(ctx, r)),
+        r @ FrontendRequest::CaptureStatus { .. } => on_heap(|| capture::handle_capture_status(ctx, r)),
+        r @ FrontendRequest::CaptureSubmit { .. } => on_heap(|| capture::handle_capture_submit(ctx, r)),
+        r @ FrontendRequest::CaptureUploadSourceChunk { .. } => {
+            on_heap(|| capture::handle_capture_upload_source_chunk(ctx, r))
+        }
+        r @ FrontendRequest::CaptureWatch { .. } => on_heap(|| capture::handle_capture_watch(ctx, r)),
         r @ FrontendRequest::ClassifyCiRemediation { .. } => {
             on_heap(|| ci_remediation::handle_classify_ci_remediation(ctx, r))
         }
@@ -145,6 +152,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::DisableAutomation { .. } => on_heap(|| automations::handle_disable_automation(ctx, r)),
         r @ FrontendRequest::DismissAttention { .. } => on_heap(|| attentions::handle_dismiss_attention(ctx, r)),
         r @ FrontendRequest::DismissOperatorQuestion { .. } => on_heap(|| work_items::handle_operator_question(ctx, r)),
+        r @ FrontendRequest::DownloadCaptureResultChunk { .. } => {
+            on_heap(|| capture::handle_download_capture_result_chunk(ctx, r))
+        }
         r @ FrontendRequest::EnableAutomation { .. } => on_heap(|| automations::handle_enable_automation(ctx, r)),
         r @ FrontendRequest::EngineResponse { .. } => on_heap(|| sessions::handle_engine_response(ctx, r)),
         r @ FrontendRequest::EvaluateDispatchAdmission { .. } => {

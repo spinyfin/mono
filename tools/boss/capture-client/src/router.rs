@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{
     Arc, Mutex,
@@ -30,6 +30,56 @@ pub struct OutcomeUnknown {
     pub host: String,
     #[source]
     pub cause: anyhow::Error,
+}
+
+/// A pre-acceptance routing outcome. Only positively identified unreachable
+/// hosts qualify as unavailability; deadlines alone are never evidence of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, thiserror::Error)]
+pub enum AdmissionFailure {
+    #[error("remote capture is disabled")]
+    Disabled,
+    #[error("capture authentication failed")]
+    Unauthorized,
+    #[error("no eligible capture host: fleet is busy")]
+    Busy,
+    #[error("no eligible capture host: queue deadline with ambiguous availability")]
+    Ambiguous,
+    #[error("no eligible capture host: incompatible inventory or capabilities")]
+    Incompatible,
+    #[error("no eligible capture host: all eligible endpoints are unreachable")]
+    Unreachable,
+}
+
+fn admission_cause(error: &anyhow::Error) -> AdmissionFailure {
+    // Host pushback, including a quarantined slot, is transient capacity.
+    if try_another_host(error).is_some() {
+        return AdmissionFailure::Busy;
+    }
+    if let Some(status) = error.downcast_ref::<tonic::Status>() {
+        return match status.code() {
+            Code::PermissionDenied | Code::Unauthenticated => AdmissionFailure::Unauthorized,
+            Code::ResourceExhausted => AdmissionFailure::Busy,
+            Code::Unavailable => AdmissionFailure::Unreachable,
+            Code::FailedPrecondition | Code::Unimplemented => AdmissionFailure::Incompatible,
+            _ => AdmissionFailure::Ambiguous,
+        };
+    }
+    if error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotConnected
+            )
+        })
+    }) {
+        AdmissionFailure::Unreachable
+    } else {
+        AdmissionFailure::Ambiguous
+    }
+}
+
+fn queue_failure(observed: &BTreeSet<AdmissionFailure>) -> AdmissionFailure {
+    observed.first().copied().unwrap_or(AdmissionFailure::Ambiguous)
 }
 
 /// Fixed-size counters; no per-request labels, log content or credentials.
@@ -236,14 +286,25 @@ impl Router {
             .collect();
         let mut attempt = 0;
         let mut cooling = BTreeMap::<String, Instant>::new();
+        let mut observed = BTreeSet::new();
         loop {
-            ensure!(self.enabled.load(Ordering::Acquire), "remote capture is disabled");
-            ensure!(
-                Instant::now() < deadline,
-                "no eligible capture host before queue deadline"
-            );
-            let tls = self.config.load_tls().await?;
-            let inventory = self.config.inventory().await?;
+            if !self.enabled.load(Ordering::Acquire) {
+                return Err(AdmissionFailure::Disabled.into());
+            }
+            if Instant::now() >= deadline {
+                return Err(queue_failure(&observed).into());
+            }
+            let tls = self.config.load_tls().await.map_err(|error| {
+                tracing::warn!(error = %error, "capture client credentials unavailable");
+                error.context(AdmissionFailure::Unauthorized)
+            })?;
+            let inventory = self.config.inventory().await.map_err(|error| {
+                tracing::warn!(error = %error, "capture inventory unavailable");
+                error.context(AdmissionFailure::Incompatible)
+            })?;
+            if !inventory.hosts.iter().any(|h| h.repositories.contains(&repository)) {
+                observed.insert(AdmissionFailure::Incompatible);
+            }
             let hosts: Vec<_> = inventory
                 .hosts
                 .into_iter()
@@ -261,51 +322,66 @@ impl Router {
                     let tls = tls.clone();
                     async move {
                         if !enabled.load(Ordering::Acquire) {
-                            return None;
+                            return (host, Err(anyhow::Error::from(AdmissionFailure::Disabled)));
                         }
-                        let mut client = config.connect_with(&tls, &host, deadline).await.ok()?;
-                        if !enabled.load(Ordering::Acquire) {
-                            return None;
+                        let health = async {
+                            let mut client = config.connect_with(&tls, &host, deadline).await?;
+                            if !enabled.load(Ordering::Acquire) {
+                                return Err(AdmissionFailure::Disabled.into());
+                            }
+                            bounded(deadline, async {
+                                Ok(client
+                                    .health(HealthRequest {
+                                        plan_versions: vec![plan.version],
+                                        required_capabilities: required.clone(),
+                                    })
+                                    .await?
+                                    .into_inner())
+                            })
+                            .await
                         }
-                        let health = bounded(deadline, async {
-                            Ok(client
-                                .health(HealthRequest {
-                                    plan_versions: vec![plan.version],
-                                    required_capabilities: required.clone(),
-                                })
-                                .await?
-                                .into_inner())
-                        })
-                        .await
-                        .ok()?;
-                        Some((host, health))
+                        .await;
+                        (host, health)
                     }
                 })
                 .collect::<Vec<_>>();
             self.count(|t| t.routing.health_probes = t.routing.health_probes.saturating_add(probes.len() as u64));
-            let mut eligible: Vec<_> = futures::future::join_all(probes)
-                .await
-                .into_iter()
-                .flatten()
-                .filter(|(_, h)| {
-                    h.ready
-                        && h.compatible
-                        && h.slot() == SlotState::Idle
-                        && h.plan_versions.contains(&plan.version)
-                        && required.iter().all(|c| h.capabilities.contains(c))
-                        && (request.required_render_profile.is_empty()
-                            || h.render_profile
-                                .as_ref()
-                                .is_some_and(|p| p.id == request.required_render_profile))
-                        && match upload_size {
-                            Some(size) => h
-                                .limits
-                                .as_ref()
-                                .is_some_and(|l| l.chunk_bytes > 0 && l.upload_bytes >= size),
-                            None => true,
-                        }
-                })
-                .collect();
+            let mut eligible = Vec::new();
+            for (host, result) in futures::future::join_all(probes).await {
+                let health = match result {
+                    Ok(health) => health,
+                    Err(error) => {
+                        observed.insert(admission_cause(&error));
+                        continue;
+                    }
+                };
+                let compatible = health.compatible
+                    && health.plan_versions.contains(&plan.version)
+                    && required.iter().all(|c| health.capabilities.contains(c))
+                    && (request.required_render_profile.is_empty()
+                        || health
+                            .render_profile
+                            .as_ref()
+                            .is_some_and(|p| p.id == request.required_render_profile))
+                    && upload_size.is_none_or(|size| {
+                        health
+                            .limits
+                            .as_ref()
+                            .is_some_and(|l| l.chunk_bytes > 0 && l.upload_bytes >= size)
+                    });
+                if !compatible {
+                    observed.insert(AdmissionFailure::Incompatible);
+                } else if health.ready && health.slot() == SlotState::Idle {
+                    eligible.push((host, health));
+                } else if matches!(
+                    health.slot(),
+                    SlotState::Busy | SlotState::Draining | SlotState::Recovering | SlotState::Quarantined
+                ) {
+                    observed.insert(AdmissionFailure::Busy);
+                } else {
+                    observed.insert(AdmissionFailure::Ambiguous);
+                }
+            }
             // One-slot hosts have equal load when idle. Rotate the stable inventory
             // order so repeated requests do not always choose the first host.
             if !eligible.is_empty() {
@@ -313,10 +389,15 @@ impl Router {
                 eligible.rotate_left(rotate);
             }
             for (host, health) in eligible {
-                ensure!(self.enabled.load(Ordering::Acquire), "remote capture is disabled");
+                if !self.enabled.load(Ordering::Acquire) {
+                    return Err(AdmissionFailure::Disabled.into());
+                }
                 let mut client = match self.config.connect_with(&tls, &host, deadline).await {
                     Ok(c) => c,
-                    Err(_) => continue,
+                    Err(error) => {
+                        observed.insert(admission_cause(&error));
+                        continue;
+                    }
                 };
                 let mut submission = request.clone();
                 if let Some(upload) = upload {
@@ -325,7 +406,8 @@ impl Router {
                         .ok_or_else(|| anyhow::anyhow!("host omitted transfer limits"))?;
                     let handle = match self.upload_attempt(&host, upload, &limits, &tls, deadline).await? {
                         Ok(handle) => handle,
-                        Err(delay) => {
+                        Err((delay, cause)) => {
+                            observed.insert(cause);
                             cooling.insert(host.endpoint, Instant::now() + delay);
                             continue;
                         }
@@ -333,8 +415,12 @@ impl Router {
                     let source = submission.source.as_mut().expect("validated source");
                     source.upload_handle = handle.handle;
                 }
-                ensure!(self.enabled.load(Ordering::Acquire), "remote capture is disabled");
-                ensure!(Instant::now() < deadline, "capture queue deadline exceeded");
+                if !self.enabled.load(Ordering::Acquire) {
+                    return Err(AdmissionFailure::Disabled.into());
+                }
+                if Instant::now() >= deadline {
+                    return Err(queue_failure(&observed).into());
+                }
                 submission.canonical_request_hash = request_hash(&submission);
                 self.journal.insert(&request.request_uuid, &hash, &host)?;
                 tracing::info!(
@@ -359,6 +445,7 @@ impl Router {
                         return Ok(job);
                     }
                     Err(error) if try_another_host(&error).is_some() => {
+                        observed.insert(admission_cause(&error));
                         self.journal.rejected(&request.request_uuid)?;
                         self.count(|t| t.routing.busy_rejections = t.routing.busy_rejections.saturating_add(1));
                         cooling.insert(
@@ -389,12 +476,13 @@ impl Router {
                     },
                 }
             }
-            backoff(attempt, deadline).await?;
+            backoff(attempt, deadline).await.map_err(|_| queue_failure(&observed))?;
             attempt += 1;
         }
     }
 
-    /// Return a cooling delay for host pushback or a transient upload failure.
+    /// Return a cooling delay and its admission cause for host pushback or a
+    /// transient upload failure.
     async fn upload_attempt(
         &self,
         host: &Host,
@@ -402,14 +490,15 @@ impl Router {
         limits: &Limits,
         tls: &crate::config::TlsMaterial,
         deadline: Instant,
-    ) -> Result<std::result::Result<SourceHandle, std::time::Duration>> {
+    ) -> Result<std::result::Result<SourceHandle, (std::time::Duration, AdmissionFailure)>> {
         match self.upload(host, upload, limits, tls, deadline).await {
             Ok(handle) => Ok(Ok(handle)),
             Err(error) if try_another_host(&error).is_some() => {
                 self.count(|t| t.routing.busy_rejections = t.routing.busy_rejections.saturating_add(1));
-                Ok(Err(try_another_host(&error).expect("matched host-level rejection")))
+                let delay = try_another_host(&error).expect("matched host-level rejection");
+                Ok(Err((delay, AdmissionFailure::Busy)))
             }
-            Err(error) if retryable(&error) => Ok(Err(DEFAULT_BUSY_PUSHBACK)),
+            Err(error) if retryable(&error) => Ok(Err((DEFAULT_BUSY_PUSHBACK, admission_cause(&error)))),
             Err(error) => Err(error),
         }
     }
@@ -486,7 +575,7 @@ impl Router {
                     Ok(handle) => {
                         submission.source.as_mut().expect("validated source").upload_handle = handle.handle;
                     }
-                    Err(delay) => {
+                    Err((delay, _)) => {
                         tokio::time::sleep_until(deadline.min(Instant::now() + delay)).await;
                         attempt += 1;
                         continue;
@@ -648,6 +737,8 @@ mod tests {
         );
         let unsupported = status_error(Code::FailedPrecondition, "unsupported capture mode", None, None);
         assert_eq!(try_another_host(&unsupported), None);
+        assert_eq!(admission_cause(&quarantined), AdmissionFailure::Busy);
+        assert_eq!(admission_cause(&unsupported), AdmissionFailure::Incompatible);
         let busy = status_error(
             Code::ResourceExhausted,
             "one job holds the host slot",

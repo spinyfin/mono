@@ -60,6 +60,9 @@ pub fn init_all(registry: &Registry) {
     // Screenshot-evidence attachments: SubmitAttachment ingest, replay, and
     // refusal counters.
     crate::app::attachments::register_metrics(registry);
+    // Remote screenshot capture: submit, replay, refusal, and local-fallback
+    // authorization counters.
+    crate::app::capture::register_metrics(registry);
     // Codex unobserved-command detection counter (item.started with no
     // item.completed before the turn boundary).
     boss_engine_completion::codex_unobserved_command::register_metrics(registry);

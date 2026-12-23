@@ -147,6 +147,13 @@ remaining_requests! {
         window_days: Option<u32>,
     },
 
+    /// Worker → engine: cancel a capture job this execution owns.
+    /// Idempotent: a terminal cancelled job is returned again.
+    CancelCapture {
+        run_id: String,
+        request_id: String,
+    },
+
     /// Cancel a non-terminal execution. Marks the execution row
     /// `cancelled`, releases any cube workspace lease it still holds,
     /// and performs a token-verified teardown of the run's tmux session
@@ -172,6 +179,75 @@ remaining_requests! {
         /// false so it can still tear down a running row.
         #[serde(default)]
         queued_only: bool,
+    },
+
+    /// Worker → engine: read the durable state of a capture job this
+    /// execution owns. Host identity is omitted from the reply.
+    CaptureStatus {
+        run_id: String,
+        request_id: String,
+    },
+
+    /// Worker → engine: submit a remote capture job, or authorize a local
+    /// fallback after a matching remote-unavailable result.
+    ///
+    /// Idempotent by `request_id`. The engine derives worker and workspace
+    /// identity from the authenticated connection; `run_id` is a cross-check.
+    /// A local-fallback authorization never returns fleet secrets and never
+    /// launches an app.
+    CaptureSubmit {
+        run_id: String,
+        request_id: String,
+        /// Canonical repository slug (`owner/repo`) or the product remote URL.
+        repository: String,
+        commit_sha: String,
+        #[serde(default)]
+        source: crate::CaptureSourceKind,
+        plan_json: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        selected_states: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_render_profile: Option<String>,
+        wait_timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build_timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_timeout_ms: Option<u64>,
+        output_dir: String,
+        /// When set, authorize a local run against this prior remote-unavailable
+        /// request instead of admitting a new remote job.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_after_unavailable: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tree_digest: Option<String>,
+        /// Workspace-source overlay assembled by [`Self::CaptureUploadSourceChunk`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upload_id: Option<String>,
+    },
+
+    /// Worker → engine: one bounded workspace-overlay chunk. Decoded size is
+    /// at most [`crate::MAX_CAPTURE_CHUNK_BYTES`]. Replay of the same offset
+    /// with the same bytes is idempotent.
+    CaptureUploadSourceChunk {
+        run_id: String,
+        request_id: String,
+        upload_id: String,
+        offset: u64,
+        data_base64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manifest_json: Option<String>,
+        #[serde(default)]
+        eof: bool,
+    },
+
+    /// Worker → engine: wait once for the next capture-job cursor advance or
+    /// a terminal state, then reply. Not a stream.
+    CaptureWatch {
+        run_id: String,
+        request_id: String,
+        #[serde(default)]
+        cursor: u64,
+        timeout_ms: u64,
     },
 
     /// Worker → engine marker: record the worker's
@@ -557,6 +633,17 @@ remaining_requests! {
         question_id: Option<String>,
         #[serde(default)]
         note: Option<String>,
+    },
+
+    /// Worker → engine: read one bounded result artifact chunk. Decoded size
+    /// is at most [`crate::MAX_CAPTURE_CHUNK_BYTES`]. Retryable.
+    DownloadCaptureResultChunk {
+        run_id: String,
+        request_id: String,
+        artifact: String,
+        #[serde(default)]
+        offset: u64,
+        max_bytes: u64,
     },
 
     /// Set `enabled = true` on an automation. Idempotent.

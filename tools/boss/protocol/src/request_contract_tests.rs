@@ -687,6 +687,83 @@ fn proposal_actions_are_ordered_replayable_and_denied_to_agents() {
     }
 }
 
+fn capture_submit() -> FrontendRequest {
+    FrontendRequest::CaptureSubmit {
+        run_id: "exec_1".into(),
+        request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+        repository: "spinyfin/mono".into(),
+        commit_sha: "a".repeat(40),
+        source: crate::CaptureSourceKind::Remote,
+        plan_json: "{}".into(),
+        selected_states: vec![],
+        required_render_profile: None,
+        wait_timeout_ms: 60_000,
+        build_timeout_ms: None,
+        capture_timeout_ms: None,
+        output_dir: ".boss-captures/after".into(),
+        local_after_unavailable: None,
+        tree_digest: None,
+        upload_id: None,
+    }
+}
+
+#[test]
+fn capture_requests_are_worker_only_with_documented_replay() {
+    for request in [
+        capture_submit(),
+        FrontendRequest::CaptureWatch {
+            run_id: "exec_1".into(),
+            request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+            cursor: 0,
+            timeout_ms: 1_000,
+        },
+        FrontendRequest::CancelCapture {
+            run_id: "exec_1".into(),
+            request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+        },
+        FrontendRequest::CaptureUploadSourceChunk {
+            run_id: "exec_1".into(),
+            request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+            upload_id: "up_1".into(),
+            offset: 0,
+            data_base64: String::new(),
+            manifest_json: None,
+            eof: true,
+        },
+    ] {
+        assert_eq!(
+            worker_progression(&request),
+            (WorkerAccess::Allow, ProgressionAccess::Deny)
+        );
+        assert_eq!(
+            replay_admission(&request),
+            (ReplayContract::Always, AdmissionLane::Ordered)
+        );
+    }
+    for request in [
+        FrontendRequest::CaptureStatus {
+            run_id: "exec_1".into(),
+            request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+        },
+        FrontendRequest::DownloadCaptureResultChunk {
+            run_id: "exec_1".into(),
+            request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+            artifact: "board.png".into(),
+            offset: 0,
+            max_bytes: 256 * 1024,
+        },
+    ] {
+        assert_eq!(
+            worker_progression(&request),
+            (WorkerAccess::Allow, ProgressionAccess::Deny)
+        );
+        assert_eq!(
+            replay_admission(&request),
+            (ReplayContract::Always, AdmissionLane::Bulk)
+        );
+    }
+}
+
 // Compare the per-variant contract snapshot, including payload branches,
 // ignoring arm order, whitespace and comments. Adding a request or changing
 // its contract requires updating CONTRACT_SNAPSHOT.
@@ -745,7 +822,12 @@ R::AddHostTag { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionA
 R::AnswerAttention { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
 R::AnswerOperatorQuestion { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::AuditProductEffort { .. } => bulk_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::CancelCapture { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
 R::CancelExecution { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::CaptureStatus { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::CaptureSubmit { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::CaptureUploadSourceChunk { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::CaptureWatch { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
 R::ClassifyCiRemediation { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
 R::ClearPredecessor { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::CommentsApproveEdit { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
@@ -840,6 +922,7 @@ R::DeleteWorkItem { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, Progres
 R::DisableAutomation { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::DismissAttention { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
 R::DismissOperatorQuestion { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::DownloadCaptureResultChunk { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny),
 R::EnableAutomation { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::EngineResponse { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::EvaluateDispatchAdmission { .. } => bulk_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),

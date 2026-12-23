@@ -16,6 +16,8 @@
 //! variant is added (via the exhaustiveness check in
 //! `every_variant_is_pinned`) is the signal to add that line.
 
+#[path = "frontend_event_capture_cases.rs"]
+mod capture_cases;
 #[path = "frontend_event_wire_fixtures.rs"]
 mod fixtures;
 
@@ -53,6 +55,7 @@ fn tag_cases() -> Vec<TagCase> {
         tag_cases_6(),
         tag_cases_7(),
         tag_cases_8(),
+        capture_cases::tag_cases(),
     ]
     .into_iter()
     .flatten()
@@ -2565,6 +2568,11 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
     match e {
         FrontendEvent::CandidatesList { .. }
         | FrontendEvent::CandidateUpdated { .. }
+        | FrontendEvent::CaptureJob { .. }
+        | FrontendEvent::CaptureLocalFallbackAuthorized { .. }
+        | FrontendEvent::CaptureRefused { .. }
+        | FrontendEvent::CaptureResultChunk { .. }
+        | FrontendEvent::CaptureSourceChunkAccepted { .. }
         | FrontendEvent::GatekeeperEvent { .. }
         | FrontendEvent::GatekeeperDigest { .. }
         | FrontendEvent::GatekeeperNotesWritten

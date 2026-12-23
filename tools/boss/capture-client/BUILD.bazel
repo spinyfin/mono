@@ -12,6 +12,7 @@ rust_library(
     crate_name = "capture_client",
     crate_root = "src/lib.rs",
     edition = "2024",
+    visibility = ["//tools/boss/engine/capture:__pkg__"],
     deps = [
         "//tools/boss/backoff",
         "//tools/capture-service/protocol",
