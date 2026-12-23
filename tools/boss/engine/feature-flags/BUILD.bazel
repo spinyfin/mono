@@ -118,6 +118,7 @@ rust_library(
     visibility = [
         "//tools/boss/engine-handoff:__pkg__",
         "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/client-grpc:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/cost-report:__pkg__",

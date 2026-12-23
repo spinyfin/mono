@@ -43,13 +43,13 @@ swift_proto_library(
     visibility = ["//tools/boss/app-ios:__subpackages__"],
 )
 
-# Keep private until a concrete consumer is implemented.
 rust_library(
     name = "protocol-client",
     srcs = glob(["src/**/*.rs"]),
     crate_name = "boss_protocol_client",
     crate_root = "src/lib.rs",
     edition = "2024",
+    visibility = ["//tools/boss/engine/client-grpc:__pkg__"],
     deps = [":client_v1_rust_proto"],
 )
 

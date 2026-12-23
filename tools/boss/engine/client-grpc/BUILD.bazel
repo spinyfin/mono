@@ -1,0 +1,48 @@
+load("@mono_crates_rs//boss-client-grpc:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+DEPS = [
+    "//tools/boss/engine/client-auth",
+    "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/utils",
+    "//tools/boss/engine/work-db",
+    "//tools/boss/protocol-client",
+]
+
+rust_library(
+    name = "client-grpc",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_client_grpc",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "client-grpc_test",
+    size = "small",
+    crate = ":client-grpc",
+    deps = DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "session_and_revocation_test",
+    size = "small",
+    srcs = ["tests/session_and_revocation_test.rs"],
+    edition = "2024",
+    deps = [":client-grpc"] + DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
