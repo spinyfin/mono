@@ -92,7 +92,8 @@ pub enum FileHunkState {
     /// Validated diff hunks pinned to `reviewed_sha`.
     Available {
         hunks: Vec<AnchoredHunk>,
-        /// Explicit note when a cited location lay outside the changed hunks.
+        /// Explicit note when the shown hunks may not cover every finding: a
+        /// cited location outside the changed hunks, or a finding with no anchor.
         outside_hunks_note: Option<String>,
     },
     /// Diff hunks were missing or omitted in stored artifacts.

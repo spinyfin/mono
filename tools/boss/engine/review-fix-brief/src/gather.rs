@@ -208,10 +208,12 @@ fn determine_head_freshness(
     root_pr_head_sha: Option<&str>,
     recovered_local_work: bool,
 ) -> HeadFreshness {
-    let raw_observed = execution_head_before
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| root_pr_head_sha.map(str::trim).filter(|s| !s.is_empty()));
+    let live_observed = execution_head_before.map(str::trim).filter(|s| !s.is_empty());
+    let cached_observed = root_pr_head_sha.map(str::trim).filter(|s| !s.is_empty());
+    let (raw_observed, from_live_snapshot) = match live_observed {
+        Some(sha) => (Some(sha), true),
+        None => (cached_observed, false),
+    };
 
     let Some(observed) = raw_observed else {
         if recovered_local_work {
@@ -238,6 +240,14 @@ fn determine_head_freshness(
     if recovered_local_work {
         return HeadFreshness::RecoveredLocalWork {
             observed_head: Some(observed.to_owned()),
+        };
+    }
+
+    if !from_live_snapshot {
+        return HeadFreshness::Unknown {
+            reason: format!(
+                "last recorded PR head matches {reviewed_sha}, but the live PR head was not verified at launch"
+            ),
         };
     }
 
@@ -704,6 +714,29 @@ fn parse_remediation_failed_checks(
     }
 }
 
+enum PolledCheck {
+    Passed,
+    Failed,
+    Pending,
+}
+
+/// The stored machine state decides; records without one (the compact
+/// `name` / `conclusion` poll shape) are classified by conclusion.
+fn classify_polled_check(state: Option<&str>, conclusion: &str) -> PolledCheck {
+    match state.map(str::to_ascii_lowercase).as_deref() {
+        Some("passed") => PolledCheck::Passed,
+        Some("failed") => PolledCheck::Failed,
+        Some("pending") => PolledCheck::Pending,
+        _ => match conclusion.to_ascii_uppercase().as_str() {
+            "SUCCESS" | "NEUTRAL" | "SKIPPED" => PolledCheck::Passed,
+            "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "STALE" | "ERROR" => {
+                PolledCheck::Failed
+            }
+            _ => PolledCheck::Pending,
+        },
+    }
+}
+
 fn parse_polled_ci_detail(
     raw_json: &str,
     failing_checks: &mut Vec<CheckOutcomeSummary>,
@@ -736,49 +769,45 @@ fn parse_polled_ci_detail(
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
             }
+        }
+    }
+    for record in boss_work_db::parse_stored_ci_check_records(Some(raw_json)) {
+        let check = record.check;
+        if check.surface.as_deref() == Some("merge_queue") {
             continue;
         }
-        let Some(name) = item
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        if !check.required.unwrap_or(true) {
             continue;
-        };
-        let conclusion = item
-            .get("conclusion")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-        let state = item.get("state").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-        let upper = conclusion.to_ascii_uppercase();
-        if matches!(upper.as_str(), "SUCCESS" | "NEUTRAL" | "SKIPPED") || state.eq_ignore_ascii_case("passed") {
-            *passed_check_count += 1;
-        } else if matches!(
-            upper.as_str(),
-            "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
-        ) || state.eq_ignore_ascii_case("failed")
-        {
-            if !failing_checks.iter().any(|c| c.name == name) {
-                let label = if !conclusion.is_empty() { conclusion } else { "failed" };
-                failing_checks.push(CheckOutcomeSummary {
-                    name: name.to_owned(),
-                    status: label.to_owned(),
-                });
+        }
+        let name = check.name;
+        let conclusion = check.conclusion.as_deref().unwrap_or("");
+        let label = check.status.as_deref().unwrap_or("");
+        match classify_polled_check(record.state.as_deref(), conclusion) {
+            PolledCheck::Passed => *passed_check_count += 1,
+            PolledCheck::Failed => {
+                if !failing_checks.iter().any(|c| c.name == name) {
+                    let status = if !conclusion.is_empty() { conclusion } else { "failed" };
+                    failing_checks.push(CheckOutcomeSummary {
+                        name,
+                        status: status.to_owned(),
+                    });
+                }
             }
-        } else if !pending_checks.iter().any(|c| c.name == name) {
-            let label = if !state.is_empty() {
-                state
-            } else if !conclusion.is_empty() {
-                conclusion
-            } else {
-                "pending"
-            };
-            pending_checks.push(CheckOutcomeSummary {
-                name: name.to_owned(),
-                status: label.to_owned(),
-            });
+            PolledCheck::Pending => {
+                if !pending_checks.iter().any(|c| c.name == name) {
+                    let status = if !label.is_empty() {
+                        label
+                    } else if !conclusion.is_empty() {
+                        conclusion
+                    } else {
+                        "pending"
+                    };
+                    pending_checks.push(CheckOutcomeSummary {
+                        name,
+                        status: status.to_owned(),
+                    });
+                }
+            }
         }
     }
     (has_queue_override, raw_pr_head_ci_state)

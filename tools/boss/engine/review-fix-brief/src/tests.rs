@@ -1234,3 +1234,280 @@ fn newer_green_poll_overrides_earlier_remediation_failure_at_same_sha() {
         other => panic!("expected newer green poll to win, got {other:?}"),
     }
 }
+
+#[test]
+fn non_required_checks_are_excluded_from_polled_ci_outcomes() {
+    let (_dir, db) = open_db();
+    let workspace = tempfile::tempdir().unwrap();
+    let finding = ConsolidatedFinding::builder()
+        .id("C1")
+        .severity(ReviewFindingSeverity::Medium)
+        .category(ReviewFindingCategory::Correctness)
+        .confidence(ReviewFindingConfidence::High)
+        .file("src/cache.rs")
+        .location("L1")
+        .title("Filter optional CI checks")
+        .detail("Optional checks must not appear as failing or pending.")
+        .sources(vec!["claude-1".into()])
+        .build();
+    let verdict = build_verdict(REVIEWED_SHA, vec![finding]);
+    let (root_id, revision, rev_exec) = seed_review_fix_fixture(&db, &verdict, Some(REVIEWED_SHA));
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks
+                SET ci_observed_head_sha = ?2,
+                    ci_required_state = 'success',
+                    ci_required_detail = ?3
+              WHERE id = ?1",
+            rusqlite::params![
+                root_id,
+                REVIEWED_SHA,
+                r#"[
+                    {"name":"ci/required-build","conclusion":"SUCCESS","state":"passed","is_required":true},
+                    {"name":"ci/optional-lint","conclusion":"FAILURE","state":"failed","is_required":false},
+                    {"name":"Owner Approval","state":"pending","is_required":false},
+                    {"name":"ci/optional-passed","conclusion":"SUCCESS","state":"passed","is_required":false},
+                    {"name":"ci/implicit-required-pending","state":"pending"}
+                ]"#
+            ],
+        )
+        .unwrap();
+
+    let evidence = gather_review_fix_evidence(
+        GatherReviewFixInput::builder()
+            .work_db(&db)
+            .execution(&rev_exec)
+            .work_item(&WorkItem::Task(revision))
+            .workspace_path(workspace.path())
+            .build(),
+    )
+    .expect("gather succeeds");
+
+    match &evidence.test_outcomes {
+        TestOutcomeEvidence::Recorded {
+            overall_state,
+            failing_checks,
+            pending_checks,
+            passed_check_count,
+            ..
+        } => {
+            assert_eq!(overall_state, "success");
+            assert_eq!(*passed_check_count, 1);
+            assert!(
+                failing_checks.is_empty(),
+                "expected no failing checks, got {failing_checks:?}"
+            );
+            assert_eq!(
+                pending_checks.len(),
+                1,
+                "expected only implicit-required pending check, got {pending_checks:?}"
+            );
+            assert_eq!(pending_checks[0].name, "ci/implicit-required-pending");
+        }
+        other => panic!("expected Recorded CI outcome, got {other:?}"),
+    }
+}
+
+#[test]
+fn cached_pr_head_matching_reviewed_sha_is_unknown_not_current() {
+    let (_dir, db) = open_db();
+    let workspace = tempfile::tempdir().unwrap();
+    let finding = ConsolidatedFinding::builder()
+        .id("C1")
+        .severity(ReviewFindingSeverity::Low)
+        .category(ReviewFindingCategory::Correctness)
+        .confidence(ReviewFindingConfidence::High)
+        .file("src/cache.rs")
+        .location("L1")
+        .title("Verify live head freshness")
+        .detail("Cached PR head alone must not report HEAD status as current.")
+        .sources(vec!["claude-1".into()])
+        .build();
+    let verdict = build_verdict(REVIEWED_SHA, vec![finding]);
+    let (root_id, revision, mut rev_exec) = seed_review_fix_fixture(&db, &verdict, Some(REVIEWED_SHA));
+
+    // Simulate failed pre-launch live snapshot: execution.pr_head_before is None
+    // while tasks.pr_head_sha still holds REVIEWED_SHA.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET pr_head_before = NULL WHERE id = ?1",
+            rusqlite::params![rev_exec.id],
+        )
+        .unwrap();
+    rev_exec.pr_head_before = None;
+
+    let evidence = gather_review_fix_evidence(
+        GatherReviewFixInput::builder()
+            .work_db(&db)
+            .execution(&rev_exec)
+            .work_item(&WorkItem::Task(revision.clone()))
+            .workspace_path(workspace.path())
+            .build(),
+    )
+    .expect("gather succeeds");
+
+    assert!(
+        matches!(evidence.freshness, HeadFreshness::Unknown { .. }),
+        "expected Unknown when only cached tasks.pr_head_sha matches, got {:?}",
+        evidence.freshness
+    );
+    let rendered = render_review_fix_evidence(&evidence);
+    assert!(
+        !rendered.contains("**HEAD status:** current"),
+        "must not claim HEAD is current from cached SHA:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("last recorded PR head matches"),
+        "expected explicit unverified message:\n{rendered}"
+    );
+
+    // When cached tasks.pr_head_sha differs from REVIEWED_SHA, still report StaleMoved.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2 WHERE id = ?1",
+            rusqlite::params![root_id, MOVED_HEAD_SHA],
+        )
+        .unwrap();
+    let stale_evidence = gather_review_fix_evidence(
+        GatherReviewFixInput::builder()
+            .work_db(&db)
+            .execution(&rev_exec)
+            .work_item(&WorkItem::Task(revision))
+            .workspace_path(workspace.path())
+            .build(),
+    )
+    .expect("gather succeeds");
+    assert_eq!(
+        stale_evidence.freshness,
+        HeadFreshness::StaleMoved {
+            current_head: MOVED_HEAD_SHA.to_owned(),
+            recovered_local_work: false,
+        }
+    );
+}
+
+#[test]
+fn unanchored_finding_points_to_path_instead_of_inlining_all_hunks() {
+    let patch = "\
+@@ -1,2 +1,2 @@ fn alpha
+-let a = 1;
++let a = 2;
+ a
+@@ -20,2 +20,2 @@ fn beta
+-let b = 1;
++let b = 2;
+ b";
+
+    let unanchored = crate::hunks::select_affected_file_hunks(patch, false, &[None]);
+    assert!(
+        matches!(unanchored, FileHunkState::Unavailable { .. }),
+        "expected Unavailable for unanchored finding, got {unanchored:?}"
+    );
+
+    let anchored = crate::hunks::select_affected_file_hunks(patch, false, &[Some("L21")]);
+    match anchored {
+        FileHunkState::Available { hunks, .. } => {
+            assert_eq!(hunks.len(), 1);
+            assert!(hunks[0].numbered_diff.contains("let b = 2;"));
+        }
+        other => panic!("expected Available with matched hunk, got {other:?}"),
+    }
+}
+
+/// Records in the shape the merge poller stores: `status_label` differs from
+/// `state`, and skipped / neutral passes carry no conclusion.
+#[test]
+fn polled_ci_outcomes_follow_machine_state_not_display_label() {
+    let (_dir, db) = open_db();
+    let workspace = tempfile::tempdir().unwrap();
+    let finding = ConsolidatedFinding::builder()
+        .id("C1")
+        .severity(ReviewFindingSeverity::Medium)
+        .category(ReviewFindingCategory::Correctness)
+        .confidence(ReviewFindingConfidence::High)
+        .file("src/cache.rs")
+        .location("L1")
+        .title("Classify stored checks")
+        .detail("Finished checks must not be listed as pending.")
+        .sources(vec!["claude-1".into()])
+        .build();
+    let verdict = build_verdict(REVIEWED_SHA, vec![finding]);
+    let (root_id, revision, rev_exec) = seed_review_fix_fixture(&db, &verdict, Some(REVIEWED_SHA));
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks
+                SET ci_observed_head_sha = ?2,
+                    ci_required_state = 'fail',
+                    ci_required_detail = ?3
+              WHERE id = ?1",
+            rusqlite::params![
+                root_id,
+                REVIEWED_SHA,
+                r#"[
+                    {"name":"ci/skipped","state":"passed","status_label":"skipped","is_required":true},
+                    {"name":"ci/neutral","state":"passed","status_label":"neutral","is_required":true},
+                    {"name":"ci/stale","state":"failed","status_label":"stale","conclusion":"STALE","is_required":true},
+                    {"name":"ci/error","state":"failed","status_label":"error","conclusion":"ERROR","is_required":true},
+                    {"name":"ci/running","state":"pending","status_label":"running","is_required":true}
+                ]"#
+            ],
+        )
+        .unwrap();
+
+    let evidence = gather_review_fix_evidence(
+        GatherReviewFixInput::builder()
+            .work_db(&db)
+            .execution(&rev_exec)
+            .work_item(&WorkItem::Task(revision))
+            .workspace_path(workspace.path())
+            .build(),
+    )
+    .expect("gather succeeds");
+
+    match &evidence.test_outcomes {
+        TestOutcomeEvidence::Recorded {
+            failing_checks,
+            pending_checks,
+            passed_check_count,
+            ..
+        } => {
+            assert_eq!(*passed_check_count, 2);
+            let failing: Vec<_> = failing_checks.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(failing, ["ci/stale", "ci/error"]);
+            let pending: Vec<_> = pending_checks.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(pending, ["ci/running"]);
+        }
+        other => panic!("expected Recorded CI outcome, got {other:?}"),
+    }
+}
+
+#[test]
+fn unanchored_sibling_finding_is_noted_beside_anchored_hunks() {
+    let patch = "\
+@@ -1,2 +1,2 @@ fn alpha
+-let a = 1;
++let a = 2;
+ a
+@@ -20,2 +20,2 @@ fn beta
+-let b = 1;
++let b = 2;
+ b";
+
+    match crate::hunks::select_affected_file_hunks(patch, false, &[Some("L21"), None]) {
+        FileHunkState::Available {
+            hunks,
+            outside_hunks_note,
+        } => {
+            assert_eq!(hunks.len(), 1);
+            let note = outside_hunks_note.expect("unanchored finding must be noted");
+            assert!(note.contains("1 of the 2 findings"), "{note}");
+        }
+        other => panic!("expected Available with matched hunk, got {other:?}"),
+    }
+}

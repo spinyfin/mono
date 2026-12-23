@@ -206,46 +206,52 @@ pub fn select_affected_file_hunks(patch: &str, deleted_file: bool, locations: &[
 
     let mut selected = vec![false; parsed_hunks.len()];
     let mut unmatched_locations: Vec<String> = Vec::new();
+    let mut had_any_anchor = false;
+    let mut unanchored_count = 0usize;
 
-    if locations.is_empty() {
-        selected.fill(true);
-    } else {
-        for loc in locations {
-            let anchors = parse_location_anchors(*loc);
-            if anchors.is_empty() {
-                selected.fill(true);
-                continue;
-            }
-            let mut matched_any = false;
-            if !anchors.line_ranges.is_empty() {
-                for (idx, hunk) in parsed_hunks.iter().enumerate() {
-                    if anchors
-                        .line_ranges
-                        .iter()
-                        .any(|&range| hunk.matches_line_range(range, deleted_file))
-                    {
-                        selected[idx] = true;
-                        matched_any = true;
-                    }
+    for loc in locations {
+        let anchors = parse_location_anchors(*loc);
+        if anchors.is_empty() {
+            unanchored_count += 1;
+            continue;
+        }
+        had_any_anchor = true;
+        let mut matched_any = false;
+        if !anchors.line_ranges.is_empty() {
+            for (idx, hunk) in parsed_hunks.iter().enumerate() {
+                if anchors
+                    .line_ranges
+                    .iter()
+                    .any(|&range| hunk.matches_line_range(range, deleted_file))
+                {
+                    selected[idx] = true;
+                    matched_any = true;
                 }
-            }
-            if !matched_any && !anchors.symbols.is_empty() {
-                for (idx, hunk) in parsed_hunks.iter().enumerate() {
-                    if anchors.symbols.iter().any(|sym| hunk.matches_symbol(sym)) {
-                        selected[idx] = true;
-                        matched_any = true;
-                    }
-                }
-            }
-            if !matched_any && let Some(raw_loc) = loc.map(str::trim).filter(|s| !s.is_empty()) {
-                if !unmatched_locations.iter().any(|existing| existing == raw_loc) {
-                    unmatched_locations.push(raw_loc.to_owned());
-                }
-                // Fall back to showing the file's changed hunks while explicitly
-                // noting that the cited anchor lies outside the changed hunks.
-                selected.fill(true);
             }
         }
+        if !matched_any && !anchors.symbols.is_empty() {
+            for (idx, hunk) in parsed_hunks.iter().enumerate() {
+                if anchors.symbols.iter().any(|sym| hunk.matches_symbol(sym)) {
+                    selected[idx] = true;
+                    matched_any = true;
+                }
+            }
+        }
+        if !matched_any && let Some(raw_loc) = loc.map(str::trim).filter(|s| !s.is_empty()) {
+            if !unmatched_locations.iter().any(|existing| existing == raw_loc) {
+                unmatched_locations.push(raw_loc.to_owned());
+            }
+            // Fall back to showing the file's changed hunks while explicitly
+            // noting that the cited anchor lies outside the changed hunks.
+            selected.fill(true);
+        }
+    }
+
+    if !had_any_anchor {
+        return FileHunkState::Unavailable {
+            reason: "no line or symbol anchor cited for this file; inspect it directly instead of inlining all hunks"
+                .to_owned(),
+        };
     }
 
     let hunks: Vec<AnchoredHunk> = parsed_hunks
@@ -255,12 +261,20 @@ pub fn select_affected_file_hunks(patch: &str, deleted_file: bool, locations: &[
         .map(|(_, hunk)| hunk.to_anchored_hunk(deleted_file))
         .collect();
 
-    let outside_hunks_note = (!unmatched_locations.is_empty()).then(|| {
-        format!(
+    let mut notes: Vec<String> = Vec::new();
+    if !unmatched_locations.is_empty() {
+        notes.push(format!(
             "cited location ({}) is outside the changed diff hunks; showing this file's changed hunk(s) at the reviewed commit",
             unmatched_locations.join("; ")
-        )
-    });
+        ));
+    }
+    if unanchored_count > 0 {
+        notes.push(format!(
+            "{unanchored_count} of the {} findings on this file cite no line or symbol anchor, so the hunks shown may not cover them; check those in the file directly",
+            locations.len()
+        ));
+    }
+    let outside_hunks_note = (!notes.is_empty()).then(|| notes.join(". "));
 
     FileHunkState::Available {
         hunks,

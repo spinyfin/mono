@@ -1872,7 +1872,24 @@ fn ci_json_non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn parse_stored_ci_checks(detail: Option<&str>) -> Vec<boss_protocol::TaskCiCheck> {
+pub fn parse_stored_ci_checks(detail: Option<&str>) -> Vec<boss_protocol::TaskCiCheck> {
+    parse_stored_ci_check_records(detail)
+        .into_iter()
+        .map(|record| record.check)
+        .collect()
+}
+
+/// A stored CI check together with its machine state.
+pub struct StoredCiCheck {
+    /// Display projection; `check.status` prefers the human-readable
+    /// `status_label` (`skipped`, `stale`, `running`, …).
+    pub check: boss_protocol::TaskCiCheck,
+    /// Stored `state` (`passed` / `failed` / `pending`), falling back to
+    /// `status`. Classify outcomes on this rather than on the display label.
+    pub state: Option<String>,
+}
+
+pub fn parse_stored_ci_check_records(detail: Option<&str>) -> Vec<StoredCiCheck> {
     let Some(raw) = detail.map(str::trim).filter(|s| !s.is_empty()) else {
         return Vec::new();
     };
@@ -1895,16 +1912,16 @@ fn parse_stored_ci_checks(detail: Option<&str>) -> Vec<boss_protocol::TaskCiChec
             let target_url =
                 ci_json_non_empty_str(obj.get("target_url")).or_else(|| ci_json_non_empty_str(obj.get("details_url")));
             let surface = ci_json_non_empty_str(obj.get("surface"));
-            Some(
-                boss_protocol::TaskCiCheck::builder()
-                    .name(name)
-                    .maybe_status(status)
-                    .maybe_conclusion(conclusion)
-                    .maybe_required(required)
-                    .maybe_target_url(target_url)
-                    .maybe_surface(surface)
-                    .build(),
-            )
+            let state = ci_json_non_empty_str(obj.get("state")).or_else(|| ci_json_non_empty_str(obj.get("status")));
+            let check = boss_protocol::TaskCiCheck::builder()
+                .name(name)
+                .maybe_status(status)
+                .maybe_conclusion(conclusion)
+                .maybe_required(required)
+                .maybe_target_url(target_url)
+                .maybe_surface(surface)
+                .build();
+            Some(StoredCiCheck { check, state })
         })
         .collect()
 }
