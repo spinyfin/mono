@@ -24,6 +24,46 @@ const fn price(input: f64, output: f64, write: Option<f64>, long_write: Option<f
 }
 
 pub const MODEL_PRICING: &[ModelPricing] = &[
+    // https://platform.claude.com/docs/en/about-claude/pricing — retrieved 2026-12-23.
+    // Global list rates with 5m and 1h cache writes; no long-context tier.
+    ModelPricing {
+        model: "claude-haiku-4-5",
+        base: price(1., 5., Some(1.25), Some(2.), 0.1),
+        long: None,
+        openai_cache: false,
+        proxy: false,
+    },
+    ModelPricing {
+        model: "claude-sonnet-4-6",
+        base: price(3., 15., Some(3.75), Some(6.), 0.3),
+        long: None,
+        openai_cache: false,
+        proxy: false,
+    },
+    ModelPricing {
+        model: "claude-sonnet-5-6",
+        base: price(2., 10., Some(2.5), Some(4.), 0.1),
+        long: None,
+        openai_cache: false,
+        proxy: false,
+    },
+    ModelPricing {
+        model: "claude-opus-5-6",
+        base: price(4., 20., Some(5.), Some(8.), 0.2),
+        long: None,
+        openai_cache: false,
+        proxy: false,
+    },
+    // https://developers.openai.com/api/docs/pricing.md — retrieved 2026-12-23.
+    // Standard tier; cache lifetimes are 30m / 12h. Long context applies above
+    // 272,000 input tokens, where output is 1.5x.
+    ModelPricing {
+        model: "gpt-6.3-astra",
+        base: price(8., 40., Some(10.), Some(20.), 0.40),
+        long: Some((272_001, price(16., 60., Some(20.), Some(40.), 0.80))),
+        openai_cache: true,
+        proxy: false,
+    },
     // Amazon Bedrock Ergo 1.0 list rates, 30-minute cache writes.
     // https://aws.amazon.com/products/ergo/pricing/ — retrieved 2026-12-15.
     ModelPricing {

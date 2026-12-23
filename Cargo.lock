@@ -781,6 +781,9 @@ dependencies = [
 name = "boss-cost-pricing"
 version = "0.1.0"
 dependencies = [
+ "boss-engine-driver",
+ "boss-engine-utility-model",
+ "boss-protocol",
  "boss-usage-report",
 ]
 

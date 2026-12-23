@@ -23,3 +23,18 @@ rust_test(
     edition = "2024",
     deps = ["//tools/boss/engine/usage-report"],
 )
+
+# Checks the price table against the model ids Boss configures. Kept separate
+# from the unit test so only this target depends on the driver crate.
+rust_test(
+    name = "configured_models_test",
+    size = "small",
+    srcs = ["tests/configured_models.rs"],
+    edition = "2024",
+    deps = [
+        ":cost-pricing",
+        "//tools/boss/engine/driver",
+        "//tools/boss/engine/utility-model",
+        "//tools/boss/protocol",
+    ],
+)

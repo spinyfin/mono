@@ -6,3 +6,8 @@ workspace = "../../../.."
 
 [dependencies]
 boss-usage-report = { path = "../usage-report" }
+
+[dev-dependencies]
+boss-engine-driver = { path = "../driver" }
+boss-engine-utility-model = { path = "../utility-model" }
+boss-protocol = { path = "../../protocol" }
