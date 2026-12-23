@@ -50,27 +50,13 @@ final class HunkAgreementTests: XCTestCase {
             // Triple double-quoted docstring (8..20), multi-line template string (46..51),
             // triple single-quoted string (72..76).
             FixtureSpec(language: .starlark, fileName: "sample.bzl", multilineBoundaryStarts: [15, 47, 73])
+        case .proto:
+            // Leading block comment (3..6), block comment inside a message (26..29).
+            FixtureSpec(language: .proto, fileName: "sample.proto", multilineBoundaryStarts: [4, 27])
         case .markdownInline:
             // Sub-grammar injected by `.markdown`, not a standalone file language.
             nil
         }
-    }
-
-    private func loadFixture(_ fileName: String) throws -> Data {
-        let env = ProcessInfo.processInfo.environment
-        if let srcdir = env["TEST_SRCDIR"] {
-            let workspace = try XCTUnwrap(env["TEST_WORKSPACE"], "TEST_WORKSPACE is required with TEST_SRCDIR")
-            let url = URL(fileURLWithPath: srcdir)
-                .appendingPathComponent(workspace)
-                .appendingPathComponent("lib/swift/diff-viewer/Tests/DiffHighlighting/Fixtures")
-                .appendingPathComponent(fileName)
-            return try Data(contentsOf: url)
-        }
-        let fallback = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("Fixtures")
-            .appendingPathComponent(fileName)
-        return try Data(contentsOf: fallback)
     }
 
     private func splitLines(_ data: Data) throws -> [String] {
@@ -274,4 +260,23 @@ final class HunkAgreementTests: XCTestCase {
         XCTAssertGreaterThan(colored, 0)
         XCTAssertGreaterThanOrEqual(Double(matched) / Double(colored), Self.minimumAgreement)
     }
+}
+
+/// Reads a checked-in file from `Fixtures/`, under Bazel or from the source tree.
+@MainActor
+func loadFixture(_ fileName: String) throws -> Data {
+    let env = ProcessInfo.processInfo.environment
+    if let srcdir = env["TEST_SRCDIR"] {
+        let workspace = try XCTUnwrap(env["TEST_WORKSPACE"], "TEST_WORKSPACE is required with TEST_SRCDIR")
+        let url = URL(fileURLWithPath: srcdir)
+            .appendingPathComponent(workspace)
+            .appendingPathComponent("lib/swift/diff-viewer/Tests/DiffHighlighting/Fixtures")
+            .appendingPathComponent(fileName)
+        return try Data(contentsOf: url)
+    }
+    let fallback = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .appendingPathComponent("Fixtures")
+        .appendingPathComponent(fileName)
+    return try Data(contentsOf: fallback)
 }

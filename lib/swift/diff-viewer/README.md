@@ -190,7 +190,7 @@ CI builds and tests `//lib/swift/...` on macOS and excludes it from Linux build,
 
 ## Full-file highlighting
 
-`DiffHighlighting.FullFileHighlighter` implements the model's `SyntaxHighlighting` protocol. Keep one instance to share its cache across documents. It accepts UTF-8 contents and a language name (`rust`, `swift`, `typescript`, `tsx`, `python`, `yaml`, `markdown`, or `starlark`, including common fence aliases).
+`DiffHighlighting.FullFileHighlighter` implements the model's `SyntaxHighlighting` protocol. Keep one instance to share its cache across documents. It accepts UTF-8 contents and a language name (`rust`, `swift`, `typescript`, `tsx`, `python`, `yaml`, `markdown`, `starlark`, or `proto`, including common fence aliases).
 
 ```swift
 import DiffHighlighting
@@ -215,9 +215,11 @@ Completed results use a 64 MiB LRU by default, keyed by SHA-256 of the exact con
 Hunk-only highlighting enforces the line-local rules:
 
 1. Each side of each hunk is parsed alone, and captures that span a line break are dropped.
-2. Any hunk containing a multi-line delimiter for its language (`"""` / `'''` for Python and Starlark, `"""` for Swift, `/*` / `*/` for Rust, Swift, TypeScript, and TSX, backticks for TypeScript and TSX, raw-string delimiters for Rust, fences and HTML comments for Markdown, and block scalar headers or unbalanced quotes for YAML) is left plain.
+2. Any hunk containing a multi-line delimiter for its language (`"""` / `'''` for Python and Starlark, `"""` for Swift, `/*` / `*/` for Rust, Swift, TypeScript, TSX, and Protocol Buffers, backticks for TypeScript and TSX, raw-string delimiters for Rust, fences and HTML comments for Markdown, and block scalar headers or unbalanced quotes for YAML) is left plain.
 3. Any Rust hunk containing a line with an unbalanced `"` is left plain.
 4. Text inside parse-error regions is left plain, and a hunk whose error regions cover more than 20% of its non-whitespace bytes is left completely plain.
+
+A hunk that starts or ends inside a block can parse badly on its own, so a failing parse is retried between synthetic lines and kept only if it has fewer errors: a `<>` fragment for TSX, and for Protocol Buffers an enclosing `message`, `service`, or `enum` block, since fields, rpcs and enum values are only valid inside one.
 
 ```sh
 bazel test //lib/swift/diff-viewer/Tests/DiffHighlighting:DiffHighlightingTests

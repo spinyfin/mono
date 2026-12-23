@@ -84,6 +84,12 @@ alias(
 )
 
 alias(
+    name = "proto",
+    actual = "@tree_sitter_proto//:proto",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
     name = "rust_highlights",
     actual = "@tree_sitter_rust//:queries/highlights.scm",
     visibility = _HIGHLIGHTING_VISIBILITY,
@@ -146,6 +152,12 @@ alias(
 alias(
     name = "starlark_highlights",
     actual = "@tree_sitter_starlark//:queries/highlights.scm",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "proto_highlights",
+    actual = "@tree_sitter_proto//:queries/highlights.scm",
     visibility = _HIGHLIGHTING_VISIBILITY,
 )
 
@@ -215,11 +227,18 @@ alias(
     visibility = _HIGHLIGHTING_VISIBILITY,
 )
 
+alias(
+    name = "license_proto",
+    actual = "@tree_sitter_proto//:LICENSE",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
 filegroup(
     name = "licenses",
     srcs = [
         ":license_javascript",
         ":license_markdown",
+        ":license_proto",
         ":license_python",
         ":license_rust",
         ":license_starlark",

@@ -78,21 +78,27 @@ actor WholeFileParser {
         if errorNonWhitespace > 0,
            language == .tsx,
            source.bytes.first(where: { !Self.isASCIIWhitespace($0) }) == 0x3C, // <
-           buffer.count + 7 <= FullFileHighlighter.maximumContentBytes
+           let (retryColors, retryErrors) = try parseWrappedHunk(
+               buffer, originalByteCount: source.bytes.count,
+               prefix: Data("<>\n".utf8), suffix: Data("</>\n".utf8), language: language
+           ),
+           retryErrors < errorNonWhitespace
         {
-            let prefix = Data("<>\n".utf8)
-            var wrapped = prefix
-            wrapped.append(buffer)
-            wrapped.append(contentsOf: "</>\n".utf8)
-            if let wrappedSource = try? SourceText(wrapped) {
-                let originalRange = prefix.count..<(prefix.count + source.bytes.count)
-                let (retryColors, retryErrors) = try parseAndScoreHunk(
-                    source: wrappedSource, originalByteRange: originalRange, language: language
-                )
-                if retryErrors < errorNonWhitespace {
+            colors = retryColors
+            errorNonWhitespace = retryErrors
+        }
+
+        // A mid-block `.proto` hunk needs its enclosing block reopened.
+        if errorNonWhitespace > 0, language == .proto {
+            for wrapper in ProtoHunkWrappers.candidates(for: lines) {
+                if let (retryColors, retryErrors) = try parseWrappedHunk(
+                    buffer, originalByteCount: source.bytes.count,
+                    prefix: wrapper.prefix, suffix: wrapper.suffix, language: language
+                ), retryErrors < errorNonWhitespace {
                     colors = retryColors
                     errorNonWhitespace = retryErrors
                 }
+                if errorNonWhitespace == 0 { break }
             }
         }
 
@@ -103,6 +109,20 @@ actor WholeFileParser {
 
         let compacted = try SyntaxProfile.measure("hunk.compact") { try source.compact(colors) }
         return Self.shiftSpans(compacted, by: strippedPrefixes)
+    }
+
+    /// Parses `buffer` between `prefix` and `suffix`, scoring only its own bytes.
+    private func parseWrappedHunk(_ buffer: Data, originalByteCount: Int, prefix: Data, suffix: Data,
+                                  language: HighlightLanguage) throws -> ([SyntaxColor], Int)? {
+        guard buffer.count + prefix.count + suffix.count <= FullFileHighlighter.maximumContentBytes else { return nil }
+        var wrapped = prefix
+        wrapped.append(buffer)
+        wrapped.append(suffix)
+        guard let wrappedSource = try? SourceText(wrapped) else { return nil }
+        return try parseAndScoreHunk(
+            source: wrappedSource, originalByteRange: prefix.count..<(prefix.count + originalByteCount),
+            language: language
+        )
     }
 
     private func parseAndScoreHunk(source: SourceText, originalByteCount: Int,
@@ -156,10 +176,11 @@ actor WholeFileParser {
             try Task.checkCancellation()
             guard let injection = match.injection(with: context.textProvider),
                   let nested = HighlightLanguage(name: injection.name),
-                  allowFences || nested == .markdownInline else { continue }
+                  (allowFences && nested != .proto) || nested == .markdownInline else { continue }
             // Inline ranges and supported fences use original-file coordinates.
             // Fences are highlighted one level deep. A Markdown fence can still
             // use its inline grammar, but cannot inject another fenced language.
+            // Protocol Buffers applies to `.proto` files only, not to fences.
             try paint(source: source, utf16: utf16, offsets: offsets, language: nested,
                       range: injection.tsRange, allowFences: false, colors: &colors)
         }
@@ -307,7 +328,7 @@ actor WholeFileParser {
         switch language {
         case .python, .starlark, .yaml:
             shouldDedent = true
-        case .rust, .swift, .typeScript, .tsx, .markdown, .markdownInline:
+        case .rust, .swift, .typeScript, .tsx, .markdown, .markdownInline, .proto:
             shouldDedent = false
         }
 
@@ -389,7 +410,7 @@ actor WholeFileParser {
         case .rust, .swift:
             commentStyle = .slashSlash
             supportsSingleQuotedStrings = false
-        case .typeScript, .tsx:
+        case .typeScript, .tsx, .proto:
             commentStyle = .slashSlash
             supportsSingleQuotedStrings = true
         case .python, .starlark:
