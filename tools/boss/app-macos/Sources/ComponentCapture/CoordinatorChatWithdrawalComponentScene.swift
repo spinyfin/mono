@@ -62,7 +62,7 @@ enum CoordinatorChatWithdrawalComponentScene {
             }
             model.appSessionRegistered()
             if context.state == "stale-fetch" {
-                model.sendMessage = { _, _, _ in "send-fixture" }
+                model.sendMessage = { _, _, _, _ in "send-fixture" }
                 model.makeClientMessageId = { "new-message" }
                 _ = model.send(text: "Also verify the destination.")
                 model.apply(.sent(clientMessageId: "new-message"), requestId: "send-fixture")
