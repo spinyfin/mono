@@ -55,7 +55,7 @@ python3 "$(dirname "${BASH_SOURCE[0]}")/upload-failed-test-logs.py" "${report_di
 
 report_status=0
 python3 "$(dirname "${BASH_SOURCE[0]}")/report-flaky-tests.py" "${report_dir}/events.json" "${report_dir}" || report_status=$?
-# A pull request build fails when a test it adds or changes passed only on retry,
+# A branch build fails when a test it adds or changes passed only on retry,
 # whatever else happened: the gate also records that against the commit.
 gate_status=0
 python3 "$(dirname "${BASH_SOURCE[0]}")/flaky_test_gate.py" "${report_dir}/events.json" "${report_dir}" || gate_status=$?

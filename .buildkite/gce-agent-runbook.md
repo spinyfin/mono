@@ -286,7 +286,7 @@ sudo -u buildkite-agent ssh -T git@github.com
 
 ### `gh` — `bazel-build-test` and release pipelines
 
-`bazel-build-test` reads and writes commit statuses with `gh api` in pull request builds (`steps/flaky_test_gate.py`) and fails if it cannot. The release scripts call `gh release` and `gh api`. `checkleft` also calls `gh auth token`, but that path is best-effort and fails silently, so `checks` works without it.
+`bazel-build-test` reads and writes commit statuses with `gh api` in branch builds (`steps/flaky_test_gate.py`) and fails if it cannot. The release scripts call `gh release` and `gh api`. `checkleft` also calls `gh auth token`, but that path is best-effort and fails silently, so `checks` works without it.
 
 ```sh
 sudo mkdir -p -m 755 /etc/apt/keyrings

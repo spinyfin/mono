@@ -213,11 +213,18 @@ class GateTest(unittest.TestCase):
             self.assertEqual(gate.gate(bep, world.report_dir, str(world.root), PR_BUILD,
                                        run=world.run, log=lambda message: None), 1, content)
 
-    def test_merge_queue_and_main_builds_are_left_alone(self):
+    def test_first_push_is_gated_before_the_pull_request_exists(self):
+        world = self.world(shell_test(), changed=['pkg/t.sh'])
+        env = dict(PR_BUILD, BUILDKITE_PULL_REQUEST='false', BUILDKITE_GITHUB_EVENT='push')
+        self.assertEqual(world.build(env=env, t='FLAKY'), 1)
+
+    def test_merge_queue_main_and_release_builds_are_left_alone(self):
         world = self.world(shell_test(), changed=['pkg/t.sh'])
         world.run = lambda *args, **kwargs: self.fail('the gate ran a command')
         for env in (dict(BUILDKITE_PULL_REQUEST='false', BUILDKITE_BRANCH='main'),
                     dict(PR_BUILD, BUILDKITE_BRANCH='main'),
+                    dict(PR_BUILD, BUILDKITE_BRANCH='release-1.2'),
+                    dict(PR_BUILD, BUILDKITE_TAG='v1.2'),
                     dict(PR_BUILD, BUILDKITE_BRANCH='trunk-merge/pr-7/abc'),
                     dict(PR_BUILD, BUILDKITE_BRANCH='gh-readonly-queue/main/pr-7-abc'),
                     dict(PR_BUILD, BUILDKITE_GITHUB_EVENT='merge_group')):

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Fail a pull request build when a test it adds or changes passed only on retry.
+"""Fail a pull request's build when a test it adds or changes passed only on retry.
 
 bazel-build-test retries a failed test once, so a test that fails and then
-passes is FLAKY and the test command succeeds. This runs after it, in pull
-request builds only, and fails the step when a FLAKY target is a test the pull
-request adds or changes. A target is changed when, compared with the merge base
-with the pull request's base branch:
+passes is FLAKY and the test command succeeds. This runs after it, in branch
+builds only (not main, a merge queue, a release branch or a tag), and fails the
+step when a FLAKY target is a test the pull request adds or changes. A target is
+changed when, compared with the merge base with the pull request's base branch
+(the default branch while there is no pull request yet):
 
 * a file it lists in `srcs` or `data` changed, directly or through a filegroup
   or alias. A test that runs another target's code (`rust_test(crate = ...)`,
@@ -50,7 +51,8 @@ CannotDecide = decision.CannotDecide
 CONTEXT_PREFIX = 'flaky-changed-test: '
 DESCRIPTION_LIMIT = 140
 UNCHECKED_SUFFIX = ' (changed-test check failed)'
-QUEUE_BRANCH_PREFIXES = ('gh-readonly-queue/', 'trunk-merge/', 'trunk-temp/')
+# Merge-queue and release branches.
+UNGATED_BRANCH_PREFIXES = ('gh-readonly-queue/', 'trunk-merge/', 'trunk-temp/', 'release')
 
 # Attributes naming files of the test itself, and attributes naming the target
 # whose compiled code the test runs.
@@ -65,12 +67,17 @@ GH_TIMEOUT_SECS = 60
 READ_RETRY_DELAYS_SECS = (5, 15)
 
 
-def is_pull_request_build(env):
-    """Whether this builds a pull request's branch, not a merge queue or main."""
+def is_branch_build(env):
+    """Whether this builds a branch that a pull request proposes to merge.
+
+    BUILDKITE_PULL_REQUEST cannot say: Buildkite builds a new branch's first
+    push before its pull request exists, and that build reports the required
+    check on the pull request all the same.
+    """
     branch = env.get('BUILDKITE_BRANCH', '')
-    return (env.get('BUILDKITE_PULL_REQUEST', '').isdigit()
-            and env.get('BUILDKITE_GITHUB_EVENT') != 'merge_group'
-            and not branch.startswith(QUEUE_BRANCH_PREFIXES)
+    return (env.get('BUILDKITE_GITHUB_EVENT') != 'merge_group'
+            and not env.get('BUILDKITE_TAG')
+            and not branch.startswith(UNGATED_BRANCH_PREFIXES)
             and branch != (env.get('BUILDKITE_PIPELINE_DEFAULT_BRANCH') or 'main'))
 
 
@@ -312,8 +319,8 @@ def publish_failure(failures, problems, sha, run, env, log):
 def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
          log=lambda message: print(message, flush=True)):
     """Return the step's exit status: 0 to leave it as it is, 1 to fail it."""
-    if not is_pull_request_build(env):
-        log('[flaky-gate] not a pull request build: retried tests do not fail this step')
+    if not is_branch_build(env):
+        log('[flaky-gate] main, merge-queue, release or tag build: retried tests do not fail this step')
         return 0
     startup = shlex.split(env.get('CI_BAZEL_STARTUP_FLAGS', ''))
     workspace = decision.Workspace(root, bazel=['bazel'] + startup, run=run,

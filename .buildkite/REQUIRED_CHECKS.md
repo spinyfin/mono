@@ -59,8 +59,8 @@ For a NativeLink failure, inspect the corresponding `nativelink-verify-linux` or
 `bazel-build-test` passes `--flaky_test_attempts=2` on its test command:
 each failed test gets one retry in PR, merge-queue and `main` builds. Developer
 defaults in `.bazelrc` are unchanged. A test that passes on retry is `FLAKY`
-and does not fail the required check, except in a pull request build when the
-pull request adds or changes that test (below). A test that fails both attempts
+and does not fail the required check, except in a pull request's branch build
+when the pull request adds or changes that test (below). A test that fails both attempts
 still fails `buildkite/mono/bazel-build-test`.
 
 After testing, `bazel-build-test` reads Bazel's JSON Build Event Protocol,
@@ -83,9 +83,11 @@ earlier retry attempts, while retaining minimal downloads for other remote outpu
 
 ### A test the pull request adds or changes
 
-In a pull request build, `flaky_test_gate.py` fails
+In a branch build, `flaky_test_gate.py` fails
 `buildkite/mono/bazel-build-test` when a `FLAKY` target is a test the pull
-request adds or changes. It names the target and failing cases, says where each
+request adds or changes. A branch build is any build that is not of `main`, a
+merge-queue branch, a release branch or a tag. It is decided by branch because
+Buildkite builds a new branch's first push before its pull request exists. It names the target and failing cases, says where each
 failed attempt's log is, and records the result (below). The fix is to the test
 or the code it tests; running the build again does not clear it. Merge-queue
 and `main` builds are not affected.
@@ -113,7 +115,7 @@ the rule class) was edited.
 reports the test `PASSED (cached)` rather than `FLAKY`. The gate therefore
 records each failure as a commit status named `flaky-changed-test: <target>` on
 the built commit (it appears among the pull request's checks), and every later
-pull request build of that commit fails on it whatever Bazel then reports. Only
+branch build of that commit fails on it whatever Bazel then reports. Only
 a new commit is judged afresh. The record belongs to the commit, so a new commit
 that leaves the test's inputs untouched can still be served the cached passing
 retry: push a fix, not an empty commit.
