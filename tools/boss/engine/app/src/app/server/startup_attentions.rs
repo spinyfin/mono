@@ -79,6 +79,16 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                                 .maybe_auto_compact_window(launch_experiments.auto_compact_window)
                                 .backend(desired_backend)
                                 .chat(&chat_ctx)
+                                .engine_prompt_render(
+                                    coordinator_supervisor_state
+                                        .feature_flags
+                                        .is_enabled(boss_feature_flags::ENGINE_COORDINATOR_PROMPT_RENDER_FLAG),
+                                )
+                                .direct_developer_mode(
+                                    coordinator_supervisor_state
+                                        .settings
+                                        .is_enabled("coordinator.direct_developer_mode"),
+                                )
                                 .build(),
                             restart_failures.restart_churn(),
                         )

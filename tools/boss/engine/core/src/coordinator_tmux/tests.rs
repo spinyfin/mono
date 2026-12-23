@@ -182,6 +182,8 @@ fn spawn_ctx<'a>(
         auto_compact_window: None,
         backend: CoordinatorBackend::Terminal,
         chat: None,
+        engine_prompt_render: false,
+        direct_developer_mode: false,
     }
 }
 
@@ -787,6 +789,26 @@ async fn unprepared_working_directory_bails_before_new_session() {
     assert!(
         server.calls().is_empty(),
         "tmux must not be invoked when the session directory is missing"
+    );
+}
+
+#[tokio::test]
+async fn engine_prompt_render_prepares_missing_session_directory() {
+    let (db, tmux, server, dir) = fixture(FakeTmux::new(vec![], None, "0"));
+    let session = dir.path().join("unprepared-session");
+    assert!(!session.exists());
+    let mut spawn = spawn_ctx(&db, &tmux, &tmux, "opus", &session, &NoneProbe);
+    spawn.engine_prompt_render = true;
+    ensure_for_attach(&spawn).await.unwrap();
+    assert!(session.join("CLAUDE.md").is_file());
+    assert!(session.join("AGENTS.md").is_file());
+    assert!(session.join(".claude").join("settings.local.json").is_file());
+    assert!(
+        server
+            .calls()
+            .iter()
+            .any(|call| call.get(2).map(String::as_str) == Some("new-session")),
+        "prepared session must proceed to new-session"
     );
 }
 

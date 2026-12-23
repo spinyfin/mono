@@ -29,7 +29,10 @@ filegroup(
 filegroup(
     name = "coordinator_classification_rules_md",
     srcs = ["src/bg_coordinator/classification_rules.md"],
-    visibility = ["//tools/boss/app-macos:__pkg__"],
+    visibility = [
+        "//tools/boss/app-macos:__pkg__",
+        "//tools/boss/engine/coordinator-prompt:__pkg__",
+    ],
 )
 
 # Canonical coordinator command-preclearance policy and Codex doc-budget config.
@@ -37,7 +40,10 @@ filegroup(
 filegroup(
     name = "coordinator_permissions_json",
     srcs = ["src/coordinator_tmux/coordinator_permissions.json"],
-    visibility = ["//tools/boss/app-macos:__pkg__"],
+    visibility = [
+        "//tools/boss/app-macos:__pkg__",
+        "//tools/boss/engine/coordinator-prompt:__pkg__",
+    ],
 )
 
 runtime_libraries()

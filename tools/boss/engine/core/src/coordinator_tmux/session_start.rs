@@ -53,12 +53,7 @@ pub(super) async fn start_new(
     if model.is_empty() {
         bail!("coordinator model may not be empty");
     }
-    if !working_directory.is_dir() {
-        bail!(
-            "coordinator session directory is not prepared: {}",
-            working_directory.display()
-        );
-    }
+    spawn.ensure_session_directory()?;
 
     // Persist the launch intent before preflight so the supervisor retries
     // failed first starts; unstarted intents keep the predecessor identity.

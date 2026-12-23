@@ -20,6 +20,7 @@ rust_library(
         "//tools/boss/engine/comment-classifier:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/coordinator-chat:__pkg__",
+        "//tools/boss/engine/coordinator-prompt:__pkg__",
         "//tools/boss/engine/coordinator-thread-classifier:__pkg__",
         "//tools/boss/engine/coordinator-usage:__pkg__",
         "//tools/boss/engine/core:__pkg__",

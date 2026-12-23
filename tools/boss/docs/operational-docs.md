@@ -44,6 +44,11 @@
 - Codex coordinator launch policy (routine network reads and temporary files,
   consent boundaries, runtime rollback, and when sessions pick up changes):
   [`tools/boss/docs/coordinator-codex-launch-policy.md`](coordinator-codex-launch-policy.md)
+- Coordinator session-directory prompt (`CLAUDE.md`, `AGENTS.md`, and
+  merged `.claude/settings.local.json`): `tools/boss/engine/coordinator-prompt`,
+  invoked from `coordinator_tmux::start_new` when `engine_coordinator_prompt_render`
+  is on (the macOS app's `CoordinatorInstructions.swift` is the kill-switch
+  fallback).
 - Coordinator session handoff (what the outgoing coordinator session
   writes, how the incoming one is briefed, and the three states it can
   report):

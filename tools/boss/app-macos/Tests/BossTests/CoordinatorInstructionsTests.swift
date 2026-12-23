@@ -36,6 +36,8 @@ final class CoordinatorInstructionsTests: XCTestCase {
         XCTAssertTrue(prompt.contains("no scratch file, no Write tool"))
         XCTAssertTrue(prompt.contains("**whole** Bash command"))
         XCTAssertTrue(prompt.contains("Subagents of a Boss coordinator session share a single scratchpad directory"))
+        XCTAssertTrue(prompt.contains("tools/boss/engine/coordinator-prompt"))
+        XCTAssertTrue(prompt.contains("the Swift fallback"))
     }
 
     func testCodexPromptRequiresFreshBackgroundChildrenAndMemoryIndex() {
@@ -213,5 +215,57 @@ final class CoordinatorInstructionsTests: XCTestCase {
                 .appendingPathComponent("settings.local.json")
             XCTAssertTrue(FileManager.default.fileExists(atPath: settings.path))
         }
+    }
+
+    func testEngineCoordinatorPromptRenderDefaultsOnAndHonorsToml() {
+        XCTAssertTrue(engineCoordinatorPromptRenderEnabled(fromContents: nil))
+        XCTAssertTrue(engineCoordinatorPromptRenderEnabled(fromContents: ""))
+        XCTAssertTrue(engineCoordinatorPromptRenderEnabled(fromContents: "other_flag = false\n"))
+        XCTAssertTrue(engineCoordinatorPromptRenderEnabled(fromContents: "engine_coordinator_prompt_render = true\n"))
+        XCTAssertFalse(engineCoordinatorPromptRenderEnabled(fromContents: "engine_coordinator_prompt_render = false\n"))
+        XCTAssertFalse(
+            engineCoordinatorPromptRenderEnabled(
+                fromContents: "# comment\nengine_coordinator_prompt_render = false\n"
+            )
+        )
+    }
+
+    /// Swift fallback must stay byte-identical to the canonical Rust renderer
+    /// goldens in `tools/boss/engine/coordinator-prompt/testdata` (`.txt` files).
+    func testRenderedInstructionsMatchEngineGoldens() throws {
+        let memory = URL(
+            fileURLWithPath: "/tmp/claude-home/projects/-tmp-session/memory",
+            isDirectory: true
+        )
+        let cases: [(String, CoordinatorInstructionDriver, Bool, URL?)] = [
+            ("claude_standard.txt", .claude, false, nil),
+            ("claude_direct.txt", .claude, true, nil),
+            ("codex_standard.txt", .codex, false, memory),
+            ("codex_direct.txt", .codex, true, memory),
+        ]
+        for (name, driver, directDeveloperMode, memoryDirectory) in cases {
+            let golden = try coordinatorPromptGolden(named: name)
+            let rendered = coordinatorInstructions(
+                driver: driver,
+                directDeveloperMode: directDeveloperMode,
+                memoryDirectory: memoryDirectory
+            )
+            XCTAssertEqual(
+                rendered,
+                golden,
+                "\(name) drifted from tools/boss/engine/coordinator-prompt/testdata"
+            )
+        }
+    }
+
+    private func coordinatorPromptGolden(named name: String) throws -> String {
+        let env = ProcessInfo.processInfo.environment
+        let root = try XCTUnwrap(env["TEST_SRCDIR"], "TEST_SRCDIR")
+        let workspace = try XCTUnwrap(env["TEST_WORKSPACE"], "TEST_WORKSPACE")
+        let url = URL(fileURLWithPath: root)
+            .appendingPathComponent(workspace)
+            .appendingPathComponent("tools/boss/engine/coordinator-prompt/testdata")
+            .appendingPathComponent(name)
+        return try String(contentsOf: url, encoding: .utf8)
     }
 }

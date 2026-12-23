@@ -33,6 +33,9 @@ def app_test_shards(srcs, principal_srcs, linkopts):
         if "Tests/BossTests/OperatorQuestionCardRenderTests.swift" in sources:
             # Read to check every engine question kind has a card renderer.
             data.append("//tools/boss/protocol:src/types/proposal.rs")
+        if "Tests/BossTests/CoordinatorInstructionsTests.swift" in sources:
+            # Byte-identical goldens vs tools/boss/engine/coordinator-prompt.
+            data.append("//tools/boss/engine/coordinator-prompt:testdata")
         swift_library(
             name = library,
             testonly = True,

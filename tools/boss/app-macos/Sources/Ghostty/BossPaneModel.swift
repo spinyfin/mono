@@ -36,9 +36,11 @@ final class BossPaneModel: ObservableObject {
         CoordinatorStartupTrace.mark("pane_model_init")
         self.runtime = GhosttyRuntime.shared
         self.reattachBaseBackoffSeconds = reattachBaseBackoffSeconds
-        // The engine creates only after the app has registered. Preparing the
-        // isolated prompt directory here keeps that creation race-free while
-        // leaving this model a viewer rather than a lifecycle owner.
+        // The engine creates only after the app has registered. Creating the
+        // isolated session directory here keeps that creation race-free while
+        // leaving this model a viewer rather than a lifecycle owner. Instruction
+        // files are written by the engine when `engine_coordinator_prompt_render`
+        // is on, and by the Swift fallback when it is off.
         _ = Self.ensureBossWorkingDirectory()
     }
 
@@ -161,7 +163,14 @@ final class BossPaneModel: ObservableObject {
         let bossSession = BossEnginePaths.isolatedCoordinatorSessionDirectory(
             socketPath: ProcessInfo.processInfo.environment["BOSS_SOCKET_PATH"]
         ) ?? appSupport.appendingPathComponent("Boss/boss-session")
-        renderSessionDirectory(at: bossSession, directDeveloperMode: readDirectDeveloperMode())
+        if engineCoordinatorPromptRenderEnabled() {
+            // Engine start_new writes CLAUDE.md / AGENTS.md / settings when
+            // `engine_coordinator_prompt_render` is on. Keep the directory so
+            // the path the engine launches in exists before registration.
+            try? fm.createDirectory(at: bossSession, withIntermediateDirectories: true)
+        } else {
+            renderSessionDirectory(at: bossSession, directDeveloperMode: readDirectDeveloperMode())
+        }
         return bossSession.path
     }
 

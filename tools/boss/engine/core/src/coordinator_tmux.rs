@@ -99,6 +99,43 @@ pub struct CoordinatorSpawn<'a> {
     /// already-running coordinator process keeps its launch-time value until
     /// reset or respawn.
     pub(crate) app_pid: Option<libc::pid_t>,
+    /// When true, prepare `working_directory` (`CLAUDE.md`, `AGENTS.md`,
+    /// `.claude/settings.local.json`) from `boss_engine_coordinator_prompt`
+    /// before preflight. Production callers pass the live
+    /// `engine_coordinator_prompt_render` flag. Tests that pre-seed
+    /// `CLAUDE.md` leave this false so fixture content is preserved.
+    #[builder(default)]
+    pub(crate) engine_prompt_render: bool,
+    /// `coordinator.direct_developer_mode` from settings, forwarded into
+    /// the rendered instruction files when [`Self::engine_prompt_render`]
+    /// is on.
+    #[builder(default)]
+    pub(crate) direct_developer_mode: bool,
+}
+
+impl CoordinatorSpawn<'_> {
+    /// Ensure `working_directory` is ready for a coordinator launch.
+    ///
+    /// When [`Self::engine_prompt_render`] is on, create the directory and
+    /// write instruction files. When it is off, require the directory to
+    /// already exist (legacy app-macos preparation).
+    pub(crate) fn ensure_session_directory(&self) -> Result<()> {
+        if self.engine_prompt_render {
+            boss_engine_coordinator_prompt::render_session_directory(
+                self.working_directory,
+                self.direct_developer_mode,
+                None,
+            )?;
+            return Ok(());
+        }
+        if !self.working_directory.is_dir() {
+            bail!(
+                "coordinator session directory is not prepared: {}",
+                self.working_directory.display()
+            );
+        }
+        Ok(())
+    }
 }
 
 /// A completed spawn carries the exact command line that tmux received. It
@@ -586,12 +623,7 @@ pub async fn preflight_target_without_disturbing_source(spawn: &CoordinatorSpawn
     if spawn.model.trim().is_empty() {
         bail!("coordinator model may not be empty");
     }
-    if !spawn.working_directory.is_dir() {
-        bail!(
-            "coordinator session directory is not prepared: {}",
-            spawn.working_directory.display()
-        );
-    }
+    spawn.ensure_session_directory()?;
     let driver = spawn.chat.map(|ctx| ctx.driver).unwrap_or_default();
     codex_backend::validate_selection(driver, spawn.chat)?;
     anyhow::ensure!(
