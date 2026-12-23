@@ -153,10 +153,10 @@ final class AppIdleTests: XCTestCase {
         }
         if surface == .coordinator {
             let typing = try await scenario.measureTyping()
-            print("IDLE_TYPING \(typing)")
-            XCTAssertGreaterThanOrEqual(try XCTUnwrap(typing["inputs"]), 20)
-            XCTAssertLessThanOrEqual(try XCTUnwrap(typing["p95_ms"]), IdleBudget.inputP95Milliseconds)
-            XCTAssertLessThanOrEqual(try XCTUnwrap(typing["max_ms"]), IdleBudget.inputMaxMilliseconds)
+            print("IDLE_TYPING \(typing.metrics)")
+            XCTAssertGreaterThanOrEqual(Double(typing.inputs), 20, typing.line)
+            XCTAssertLessThanOrEqual(typing.p95Ms, IdleBudget.inputP95Milliseconds, typing.line)
+            XCTAssertLessThanOrEqual(typing.maxMs, IdleBudget.inputMaxMilliseconds, typing.line)
         }
     }
 }

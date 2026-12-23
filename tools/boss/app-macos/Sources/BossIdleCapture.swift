@@ -122,7 +122,7 @@ final class BossIdleScenario {
         return result
     }
 
-    func measureTyping(seconds: Double = 5) async throws -> [String: Double] {
+    func measureTyping(seconds: Double = 5) async throws -> AppIdleTypingSample {
         guard let host = window.contentView,
               let input = CoordinatorChatPerformanceFixture.textView(in: host), input.isEditable,
               model.isConnected, model.coordinatorChat.isConnected else {
@@ -133,10 +133,21 @@ final class BossIdleScenario {
         let initial = input.string
         let deliveredBefore = UIUpdateCounters.shared.currentCounts().engineEventsMainActor
         var latencies: [Double] = []
+        var scheduleMs: [Double] = []
+        var workMs: [Double] = []
+        var workCpuMs: [Double] = []
+        let probe = try AppIdleMeasurement()
         let producer = replay(changing: true) { sent in
+            let started = DispatchTime.now().uptimeNanoseconds
+            let cpuBefore = (try? AppIdleMeasurement.cpuSeconds()) ?? 0
             input.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
             host.layoutSubtreeIfNeeded()
-            latencies.append(Double(DispatchTime.now().uptimeNanoseconds - sent) / 1_000_000)
+            let cpuAfter = (try? AppIdleMeasurement.cpuSeconds()) ?? 0
+            let ended = DispatchTime.now().uptimeNanoseconds
+            scheduleMs.append(Double(started - sent) / 1_000_000)
+            workMs.append(Double(ended - started) / 1_000_000)
+            workCpuMs.append((cpuAfter - cpuBefore) * 1_000)
+            latencies.append(Double(ended - sent) / 1_000_000)
         }
         producer.start()
         try await Task.sleep(for: .seconds(seconds))
@@ -145,12 +156,29 @@ final class BossIdleScenario {
             latencies.count == offered
                 && UIUpdateCounters.shared.currentCounts().engineEventsMainActor - deliveredBefore == offered * 3
         }
+        let measured = try probe.finish()
+        let environment = AppIdleHostEnvironment.current()
         guard latencies.count == offered, input.string == initial + String(repeating: "x", count: offered),
               model.coordinatorChat.draft == input.string else {
             throw NSError(domain: "IdleReplayLostInput", code: 1)
         }
-        let sorted = latencies.sorted()
-        return ["inputs": Double(offered), "p95_ms": sorted[sorted.count * 95 / 100], "max_ms": sorted.last!]
+        let wall = measured["seconds"] ?? 0
+        let cpuPercent = measured["main_cpu_percent"] ?? 0
+        let sample = AppIdleTypingSample(
+            latenciesMs: latencies,
+            scheduleMs: scheduleMs,
+            workMs: workMs,
+            workCpuMs: workCpuMs,
+            mainCPUMs: cpuPercent / 100 * wall * 1000,
+            wallMs: wall * 1000,
+            replayedEvents: Int(measured["engine_events"] ?? 0),
+            host: environment.host,
+            processors: environment.processors,
+            loadAverage: environment.loadAverage
+        )
+        print(sample.line)
+        fflush(stdout)
+        return sample
     }
 
     private func replay(changing: Bool, input: (@MainActor (UInt64) -> Void)? = nil) -> BossIdleReplay {
@@ -325,7 +353,8 @@ enum BossIdleCapture {
                     }
                     try BossWindowCapture.captureWindow(scenario.window, to: path + "-\(surface.rawValue).png")
                 }
-                results["coordinator-typing"] = try await scenario.measureTyping()
+                let typing = try await scenario.measureTyping()
+                results["coordinator-typing"] = typing.metrics
                 results["stalls"] = ["count": Double(stalls.log.snapshot().count),
                     "max_ms": stalls.log.snapshot().map(\.durationMs).max() ?? 0]
                 try JSONEncoder().encode(results).write(to: URL(fileURLWithPath: path + ".json"))
