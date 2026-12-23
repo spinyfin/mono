@@ -10,7 +10,6 @@ enum CoordinatorChatScrollJump: Equatable, Sendable {
 struct CoordinatorChatUnfilteredScrollSnapshot: Equatable, Sendable {
     var wasFollowing: Bool
     var anchorEntryID: String?
-    var anchorOffsetY: CGFloat? = nil
 }
 
 /// Thread-filter projection over perpetual history and the live generation.
@@ -51,9 +50,8 @@ extension CoordinatorChatModel {
     /// Pills for one durable item. Unknown ids are omitted until a summary arrives.
     func threadBadges(forItemUid itemUid: String) -> [CoordinatorChatThreadBadge] {
         guard threads.threadsEnabled else { return [] }
-        return threads.threadIds(forItemUid: itemUid).compactMap { id in
-            guard let thread = threads.thread(id: id) else { return nil }
-            return CoordinatorChatThreadBadge(
+        return threads.summaries(forItemUid: itemUid).map { thread in
+            CoordinatorChatThreadBadge(
                 id: thread.id,
                 title: thread.title,
                 isSelected: thread.id == activeFilterThreadID,
@@ -151,6 +149,7 @@ extension CoordinatorChatModel {
         guard activeFilterThreadID != nil else {
             if let jumpToEntryID {
                 pendingScrollJump = .entry(id: jumpToEntryID)
+                seekFullChatEntry(jumpToEntryID)
             }
             return
         }
@@ -170,6 +169,11 @@ extension CoordinatorChatModel {
         bumpScrollVersion()
         if !hasCompletedInitialHistoryFetch {
             _ = requestInitialHistoryIfNeeded()
+        } else {
+            refreshStaleUnfilteredHistory()
+        }
+        if case let .entry(id) = pendingScrollJump {
+            seekFullChatEntry(id)
         }
     }
 
@@ -178,37 +182,49 @@ extension CoordinatorChatModel {
     /// until the target and its surrounding context are present.
     func showInFullChat(itemUid: String) {
         clearThreadFilter(jumpToEntryID: itemUid)
-        if timelineEntries.contains(where: { $0.id == itemUid }) {
+    }
+
+    private func seekFullChatEntry(_ entryID: String) {
+        guard !canJumpToTimelineEntry(entryID) else {
             seekingFullChatEntryID = nil
             fullChatSeekPagesRemaining = 0
             return
         }
-        seekingFullChatEntryID = itemUid
+        seekingFullChatEntryID = entryID
         fullChatSeekPagesRemaining = Self.maxFullChatSeekPages
         continueSeekingFullChatEntryIfNeeded()
     }
 
     func continueSeekingFullChatEntryIfNeeded() {
         guard let target = seekingFullChatEntryID else { return }
-        if timelineEntries.contains(where: { $0.id == target }) {
+        if canJumpToTimelineEntry(target) {
             seekingFullChatEntryID = nil
             fullChatSeekPagesRemaining = 0
             bumpScrollVersion()
             return
         }
-        guard activeFilterThreadID == nil,
-              fullChatSeekPagesRemaining > 0,
-              pendingHistoryFetch == nil,
-              let cursor = historyNextCursor
-        else {
-            if pendingHistoryFetch == nil {
-                seekingFullChatEntryID = nil
-                fullChatSeekPagesRemaining = 0
-            }
+        // The fetch in flight may carry the target; look again when it lands.
+        if pendingHistoryFetch != nil { return }
+        if activeFilterThreadID == nil,
+           fullChatSeekPagesRemaining > 0,
+           let cursor = historyNextCursor,
+           sendHistoryFetch(kind: .olderPage, beforeCursor: cursor, limit: historyPageSize)
+        {
+            fullChatSeekPagesRemaining -= 1
             return
         }
-        fullChatSeekPagesRemaining -= 1
-        _ = sendHistoryFetch(kind: .olderPage, beforeCursor: cursor, limit: historyPageSize)
+        abandonFullChatSeek()
+    }
+
+    /// Give up on a target that cannot be loaded. The jump is consumed too: a
+    /// pending jump to a missing row keeps pausing tail-follow on every update.
+    func abandonFullChatSeek() {
+        guard let target = seekingFullChatEntryID else { return }
+        seekingFullChatEntryID = nil
+        fullChatSeekPagesRemaining = 0
+        if pendingScrollJump == .entry(id: target) {
+            consumeScrollJump()
+        }
     }
 
     func canJumpToTimelineEntry(_ entryID: String) -> Bool {
@@ -328,9 +344,7 @@ extension CoordinatorChatModel {
     static let maxFullChatSeekPages = 20
 
     func resetFilteredHistoryStore() {
-        filteredHistoryItems = []
-        filteredHistoryNextCursor = nil
-        hasCompletedInitialFilteredHistoryFetch = false
+        filteredHistory = CoordinatorChatHistoryStore()
         emptyHistoryPageHops = 0
     }
 

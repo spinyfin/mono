@@ -125,28 +125,24 @@ final class CoordinatorChatModel: ObservableObject {
             }
         }
     }
-    /// Archived cross-session items loaded from `FetchHistory` or preserved
+    /// Archived cross-session history loaded from `FetchHistory` or preserved
     /// from earlier live generations across restarts, resets, rotations, and
     /// driver switches.
-    @Published private(set) var historyItems: [CoordinatorChatHistoricalItem] = [] {
-        didSet {
-            cachedTimelineEntries = nil
-            cachedHistoricalSessionItems = nil
-            cachedHistoricalKnownAgentsBySession = nil
-        }
+    @Published private(set) var unfilteredHistory = CoordinatorChatHistoryStore() {
+        didSet { invalidateHistoryCaches() }
     }
+    var historyItems: [CoordinatorChatHistoricalItem] { unfilteredHistory.items }
     /// Session-boundary provenance keyed by canonical `sessionId`.
     @Published private(set) var sessionDividersById: [String: CoordinatorChatSessionDivider] = [:] {
         didSet {
             cachedTimelineEntries = nil
         }
     }
-    /// Opaque keyset pagination cursor for fetching the next older history page.
-    @Published private(set) var historyNextCursor: String?
+    var historyNextCursor: String? { unfilteredHistory.nextCursor }
     /// True while a top-of-scroll `FetchHistory` page is in flight.
     @Published private(set) var isLoadingOlderHistory = false
     /// True after the initial recent cross-session `FetchHistory` page settled.
-    @Published private(set) var hasCompletedInitialHistoryFetch = false
+    var hasCompletedInitialHistoryFetch: Bool { unfilteredHistory.hasCompletedInitialFetch }
     /// Inline top-of-list error when loading an older history page failed.
     @Published private(set) var historyLoadError: String?
     /// Optional product scope for `FetchHistory` (`nil` = full cross-session timeline).
@@ -156,21 +152,17 @@ final class CoordinatorChatModel: ObservableObject {
     @Published private(set) var historyPrependVersion: UInt64 = 0
     /// Thread the timeline is filtered to. `nil` is the unfiltered chat.
     @Published var activeFilterThreadID: String?
-    /// `FetchHistory { thread_id }` pages for the active filter. Unfiltered
-    /// `historyItems` stay loaded underneath so clearing the filter is instant.
-    @Published var filteredHistoryItems: [CoordinatorChatHistoricalItem] = [] {
-        didSet {
-            cachedTimelineEntries = nil
-            cachedHistoricalSessionItems = nil
-            cachedHistoricalKnownAgentsBySession = nil
-        }
+    /// `FetchHistory { thread_id }` pages for the active filter. The unfiltered
+    /// store stays loaded underneath so clearing the filter is instant.
+    @Published var filteredHistory = CoordinatorChatHistoryStore() {
+        didSet { invalidateHistoryCaches() }
     }
-    @Published var filteredHistoryNextCursor: String?
+    var filteredHistoryItems: [CoordinatorChatHistoricalItem] { filteredHistory.items }
+    var filteredHistoryNextCursor: String? { filteredHistory.nextCursor }
     /// Bumped when `item_threads` change so Equatable rows redraw their pills.
     @Published var threadTagRevision: UInt64 = 0
     /// One-shot instruction for `CoordinatorChatScrollFollowing`.
     @Published var pendingScrollJump: CoordinatorChatScrollJump?
-    var hasCompletedInitialFilteredHistoryFetch = false
     var optimisticFilterItemUidsByThread: [String: Set<String>] = [:]
     var optimisticStreamingTurn: (threadId: String, afterSeq: UInt64)?
     var unfilteredScrollSnapshot: CoordinatorChatUnfilteredScrollSnapshot?
@@ -181,6 +173,12 @@ final class CoordinatorChatModel: ObservableObject {
     var hasMoreHistory: Bool { displayedHistoryNextCursor != nil }
     var canLoadOlderHistory: Bool {
         hasMoreHistory && !isLoadingOlderHistory && isConnected && isAppRegistered
+    }
+
+    private func invalidateHistoryCaches() {
+        cachedTimelineEntries = nil
+        cachedHistoricalSessionItems = nil
+        cachedHistoricalKnownAgentsBySession = nil
     }
 
     private var cachedTranscriptItems: [CoordinatorChatItem]?
@@ -583,9 +581,6 @@ final class CoordinatorChatModel: ObservableObject {
     private static let maxEmptyHistoryPageHops = 10
     /// Latest rollover waiting for an active history fetch to settle.
     private var deferredHistoryRefreshGeneration: String?
-    /// Pages fetched while closing a gap left by missed generations.
-    private var refreshGapHops = 0
-    private static let maxRefreshGapHops = 10
     private var pendingRevealRequestIds: Set<String> = []
     private var latestRevealRequestId: String?
     private var pendingSwitchRequestId: String?
@@ -655,6 +650,7 @@ final class CoordinatorChatModel: ObservableObject {
         requestFetch(afterSeq: hasCompletedInitialFetch ? lastFetchedSeq : 0)
         requestInitialHistoryIfNeeded()
         resumeDeferredHistoryRefresh()
+        refreshStaleUnfilteredHistory()
     }
 
     /// Called when the engine sends `AttachCoordinatorPane`.
@@ -693,6 +689,7 @@ final class CoordinatorChatModel: ObservableObject {
             lastFetchedSeq = 0
             supersedePendingFetch()
             supersedePendingHistoryFetch()
+            abandonFullChatSeek()
             isLoadingOlderHistory = false
             historyLoadError = nil
             needsFollowUpFetch = false
@@ -717,6 +714,7 @@ final class CoordinatorChatModel: ObservableObject {
         awaitingPostReconnectFetch = true
         supersedePendingFetch()
         supersedePendingHistoryFetch()
+        abandonFullChatSeek()
         needsFollowUpFetch = false
         pendingRevealRequestIds.removeAll()
         latestRevealRequestId = nil
@@ -848,15 +846,14 @@ final class CoordinatorChatModel: ObservableObject {
         deferredHistoryRefreshGeneration = nil
         historyProductId = normalized
         supersedePendingHistoryFetch()
-        historyItems = []
+        abandonFullChatSeek()
+        unfilteredHistory = CoordinatorChatHistoryStore()
         resetFilteredHistoryStore()
         sessionDividersById = [:]
         syntheticSessionDividerIds = []
         sessionOrderById = [:]
         nextForwardSessionOrder = 1
         nextBackwardSessionOrder = -1
-        historyNextCursor = nil
-        hasCompletedInitialHistoryFetch = false
         isLoadingOlderHistory = false
         historyLoadError = nil
         requestInitialHistoryIfNeeded(force: true)
@@ -1529,6 +1526,12 @@ final class CoordinatorChatModel: ObservableObject {
                     historyLoadError = Self.cleanHistoryError(message)
                 }
             }
+            // A seek waiting behind a refresh can still page older rows.
+            if pendingHistory.kind == .refreshLatest {
+                continueSeekingFullChatEntryIfNeeded()
+            } else {
+                abandonFullChatSeek()
+            }
             return true
         }
         if let requestId, pendingFetchRequestId == requestId {
@@ -1746,7 +1749,7 @@ final class CoordinatorChatModel: ObservableObject {
         self.generation = generation
         messageWithdrawals.enabled = true
         self.items = Self.sortedDeduplicated(items)
-        self.historyItems = []
+        self.unfilteredHistory = CoordinatorChatHistoryStore()
         self.sessionDividersById = [:]
         self.syntheticSessionDividerIds = []
         self.sessionOrderById = [:]
@@ -1755,10 +1758,7 @@ final class CoordinatorChatModel: ObservableObject {
         self.refreshedDividerGenerations = []
         self.dividerRefreshAttempts = [:]
         self.emptyHistoryPageHops = 0
-        self.refreshGapHops = 0
-        self.historyNextCursor = nil
         self.isLoadingOlderHistory = false
-        self.hasCompletedInitialHistoryFetch = false
         self.historyLoadError = nil
         self.pendingHistoryFetch = nil
         self.supersededHistoryFetchRequestIds = []
@@ -1824,9 +1824,9 @@ final class CoordinatorChatModel: ObservableObject {
             dividersById[divider.sessionId] = divider
         }
         self.sessionDividersById = dividersById
-        self.historyItems = Self.deduplicatedHistorical(historyItems)
-        self.historyNextCursor = nextCursor
-        self.hasCompletedInitialHistoryFetch = true
+        self.unfilteredHistory.items = Self.deduplicatedHistorical(historyItems)
+        self.unfilteredHistory.nextCursor = nextCursor
+        self.unfilteredHistory.hasCompletedInitialFetch = true
         self.isLoadingOlderHistory = isLoadingOlderHistory
         self.historyLoadError = historyLoadError
         self.isAppRegistered = true
@@ -1910,16 +1910,28 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     private func preserveInterruptedHistoryGap(_ pending: PendingHistoryFetch) {
-        if pending.kind == .refreshLatest, let cursor = pending.beforeCursor {
-            // Keep the missing middle reachable through scroll-back even if a
-            // subsequent newest-page refresh overlaps rows we already loaded.
-            if pending.threadId != nil {
-                filteredHistoryNextCursor = cursor
-            } else {
-                historyNextCursor = cursor
+        guard pending.kind == .refreshLatest else { return }
+        if pending.threadId != nil {
+            if let cursor = pending.beforeCursor {
+                filteredHistory.preserveInterruptedRefreshGap(cursor)
             }
-            refreshGapHops = 0
+        } else {
+            // Selecting a filter supersedes the refresh, so no other refresh
+            // will reach the unfiltered store until the filter clears.
+            if activeFilterThreadID != nil {
+                unfilteredHistory.markStale()
+            }
+            if let cursor = pending.beforeCursor {
+                unfilteredHistory.preserveInterruptedRefreshGap(cursor)
+            }
         }
+    }
+
+    /// Catches the unfiltered store up on rows it missed while a filter was
+    /// active, when refreshes were scoped to the filtered thread.
+    func refreshStaleUnfilteredHistory() {
+        guard activeFilterThreadID == nil, unfilteredHistory.isStale, pendingHistoryFetch == nil else { return }
+        _ = sendHistoryFetch(kind: .refreshLatest, beforeCursor: nil, limit: min(historyPageSize, 25))
     }
 
     private func resumeDeferredHistoryRefresh() {
@@ -1933,7 +1945,7 @@ final class CoordinatorChatModel: ObservableObject {
         guard isConnected, isAppRegistered else { return false }
         let alreadyFetched = activeFilterThreadID == nil
             ? hasCompletedInitialHistoryFetch
-            : hasCompletedInitialFilteredHistoryFetch
+            : filteredHistory.hasCompletedInitialFetch
         if !force && (alreadyFetched || pendingHistoryFetch != nil) {
             return false
         }
@@ -1944,6 +1956,10 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     private func requestLatestHistoryRefresh(forGeneration targetGeneration: String) {
+        // A refresh issued under a filter only reaches the filtered store.
+        if activeFilterThreadID != nil {
+            unfilteredHistory.markStale()
+        }
         guard isConnected, isAppRegistered, !targetGeneration.isEmpty else { return }
         // Never interrupt an active top-of-scroll older-page fetch.
         if pendingHistoryFetch != nil {
@@ -1956,10 +1972,6 @@ final class CoordinatorChatModel: ObservableObject {
         if sendHistoryFetch(kind: .refreshLatest, beforeCursor: nil, limit: refreshLimit) {
             dividerRefreshAttempts[targetGeneration] = attempts + 1
         }
-    }
-
-    private static func historyKey(_ entry: CoordinatorChatHistoricalItem) -> String {
-        "\(entry.sessionId)|\(entry.item.id)"
     }
 
     @discardableResult
@@ -2046,10 +2058,15 @@ final class CoordinatorChatModel: ObservableObject {
             }
         }
 
-        if applyingToFilter {
-            applyFilteredHistoryStore(page: page, matchedPending: matchedPending)
-        } else {
-            applyUnfilteredHistoryStore(page: page, matchedPending: matchedPending)
+        let store: ReferenceWritableKeyPath<CoordinatorChatModel, CoordinatorChatHistoryStore> =
+            applyingToFilter ? \.filteredHistory : \.unfilteredHistory
+        let chainCursor = self[keyPath: store].apply(
+            page, kind: matchedPending?.kind, beforeCursor: matchedPending?.beforeCursor
+        )
+        if let chainCursor,
+           !sendHistoryFetch(kind: .refreshLatest, beforeCursor: chainCursor, limit: historyPageSize)
+        {
+            self[keyPath: store].handOffRefreshGap(chainCursor)
         }
 
         let updatedTimeline = timelineEntries
@@ -2093,93 +2110,6 @@ final class CoordinatorChatModel: ObservableObject {
         emptyHistoryPageHops = 0
     }
 
-    private func applyUnfilteredHistoryStore(
-        page: CoordinatorChatHistoryPage,
-        matchedPending: PendingHistoryFetch?
-    ) {
-        let knownKeys = Set(historyItems.map(Self.historyKey))
-        let overlapsKnownHistory = page.items.contains { knownKeys.contains(Self.historyKey($0)) }
-        let hadCompletedInitialHistory = hasCompletedInitialHistoryFetch
-        if !page.items.isEmpty {
-            historyItems = Self.mergeHistoricalItems(existing: historyItems, incoming: page.items)
-        }
-
-        switch matchedPending?.kind {
-        case .initial, nil:
-            hasCompletedInitialHistoryFetch = true
-            historyNextCursor = page.nextCursor
-        case .olderPage:
-            hasCompletedInitialHistoryFetch = true
-            if let cursor = page.nextCursor, cursor != matchedPending?.beforeCursor {
-                historyNextCursor = cursor
-            } else {
-                historyNextCursor = nil
-            }
-        case .refreshLatest:
-            if !hadCompletedInitialHistory {
-                hasCompletedInitialHistoryFetch = true
-                historyNextCursor = page.nextCursor
-                refreshGapHops = 0
-            } else if !overlapsKnownHistory, !page.items.isEmpty, let cursor = page.nextCursor {
-                var chained = false
-                if refreshGapHops < Self.maxRefreshGapHops {
-                    refreshGapHops += 1
-                    chained = sendHistoryFetch(kind: .refreshLatest, beforeCursor: cursor, limit: historyPageSize)
-                }
-                if !chained {
-                    refreshGapHops = 0
-                    historyNextCursor = cursor
-                }
-            } else {
-                refreshGapHops = 0
-            }
-        }
-    }
-
-    private func applyFilteredHistoryStore(
-        page: CoordinatorChatHistoryPage,
-        matchedPending: PendingHistoryFetch?
-    ) {
-        let knownKeys = Set(filteredHistoryItems.map(Self.historyKey))
-        let overlapsKnownHistory = page.items.contains { knownKeys.contains(Self.historyKey($0)) }
-        let hadCompletedInitialHistory = hasCompletedInitialFilteredHistoryFetch
-        if !page.items.isEmpty {
-            filteredHistoryItems = Self.mergeHistoricalItems(
-                existing: filteredHistoryItems, incoming: page.items
-            )
-        }
-        switch matchedPending?.kind {
-        case .initial, nil:
-            hasCompletedInitialFilteredHistoryFetch = true
-            filteredHistoryNextCursor = page.nextCursor
-        case .olderPage:
-            hasCompletedInitialFilteredHistoryFetch = true
-            if let cursor = page.nextCursor, cursor != matchedPending?.beforeCursor {
-                filteredHistoryNextCursor = cursor
-            } else {
-                filteredHistoryNextCursor = nil
-            }
-        case .refreshLatest:
-            if !hadCompletedInitialHistory {
-                hasCompletedInitialFilteredHistoryFetch = true
-                filteredHistoryNextCursor = page.nextCursor
-                refreshGapHops = 0
-            } else if !overlapsKnownHistory, !page.items.isEmpty, let cursor = page.nextCursor {
-                var chained = false
-                if refreshGapHops < Self.maxRefreshGapHops {
-                    refreshGapHops += 1
-                    chained = sendHistoryFetch(kind: .refreshLatest, beforeCursor: cursor, limit: historyPageSize)
-                }
-                if !chained {
-                    refreshGapHops = 0
-                    filteredHistoryNextCursor = cursor
-                }
-            } else {
-                refreshGapHops = 0
-            }
-        }
-    }
-
     private func archiveCurrentLiveGenerationBeforeRollover(into newGeneration: String) {
         guard let oldGeneration = generation, !oldGeneration.isEmpty, oldGeneration != newGeneration else {
             return
@@ -2219,7 +2149,12 @@ final class CoordinatorChatModel: ObservableObject {
                     itemSeq: item.seq
                 )
             }
-            historyItems = Self.mergeHistoricalItems(existing: historyItems, incoming: archived)
+            // Mark before merging, so the rows archived here do not count as
+            // proof that a later refresh has closed the gap.
+            if activeFilterThreadID != nil {
+                unfilteredHistory.markStale()
+            }
+            unfilteredHistory.items = Self.mergeHistoricalItems(existing: historyItems, incoming: archived)
             if activeFilterThreadID != nil {
                 let matchingArchived = archived.filter { entry in
                     let isPermission: Bool
@@ -2231,7 +2166,7 @@ final class CoordinatorChatModel: ObservableObject {
                     return itemPassesFilter(entry.itemUid, isPermissionRequest: isPermission)
                 }
                 if !matchingArchived.isEmpty {
-                    filteredHistoryItems = Self.mergeHistoricalItems(
+                    filteredHistory.items = Self.mergeHistoricalItems(
                         existing: filteredHistoryItems, incoming: matchingArchived
                     )
                 }

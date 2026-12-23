@@ -157,3 +157,89 @@ enum CoordinatorChatTimelineEntry: Identifiable, Equatable, Sendable {
         return nil
     }
 }
+
+/// One paginated `FetchHistory` timeline. The unfiltered timeline and the
+/// active thread filter each own an instance, so they page identically.
+@MainActor
+struct CoordinatorChatHistoryStore {
+    static let maxRefreshGapHops = 10
+
+    var items: [CoordinatorChatHistoricalItem] = []
+    /// Opaque keyset pagination cursor for fetching the next older page.
+    var nextCursor: String?
+    var hasCompletedInitialFetch = false
+    /// Pages fetched while closing a gap left by missed generations.
+    private(set) var refreshGapHops = 0
+    /// Non-nil while newer rows may be missing from this store. Holds the rows
+    /// loaded when it went stale: a refresh has to page back to one of them,
+    /// because rows added since can sit on the far side of the gap.
+    private(set) var staleOverlapKeys: Set<String>?
+
+    var isStale: Bool { staleOverlapKeys != nil }
+
+    mutating func markStale() {
+        // An incomplete initial fetch still loads the newest page itself.
+        guard hasCompletedInitialFetch, staleOverlapKeys == nil else { return }
+        staleOverlapKeys = Set(items.map(Self.key))
+    }
+
+    /// Merges a page. Returns the cursor to continue a latest-page refresh
+    /// from, when the page has not yet met loaded history.
+    mutating func apply(
+        _ page: CoordinatorChatHistoryPage,
+        kind: CoordinatorChatModel.HistoryFetchKind?,
+        beforeCursor: String?
+    ) -> String? {
+        let knownKeys = staleOverlapKeys ?? Set(items.map(Self.key))
+        let overlapsKnownHistory = page.items.contains { knownKeys.contains(Self.key($0)) }
+        let hadCompletedInitialFetch = hasCompletedInitialFetch
+        if !page.items.isEmpty {
+            items = CoordinatorChatModel.mergeHistoricalItems(existing: items, incoming: page.items)
+        }
+        hasCompletedInitialFetch = true
+
+        switch kind {
+        case .initial, nil:
+            nextCursor = page.nextCursor
+            staleOverlapKeys = nil
+        case .olderPage:
+            nextCursor = page.nextCursor == beforeCursor ? nil : page.nextCursor
+        case .refreshLatest:
+            if !hadCompletedInitialFetch {
+                nextCursor = page.nextCursor
+            } else if !overlapsKnownHistory, !page.items.isEmpty, let cursor = page.nextCursor {
+                // Nothing here is known yet, so generations may have rotated
+                // while disconnected: keep paging back until the refresh meets
+                // loaded history. If the hop budget runs out, hand the gap
+                // cursor to scroll-back so the gap stays reachable.
+                if refreshGapHops < Self.maxRefreshGapHops {
+                    refreshGapHops += 1
+                    return cursor
+                }
+                handOffRefreshGap(cursor)
+                return nil
+            }
+            refreshGapHops = 0
+            staleOverlapKeys = nil
+        }
+        return nil
+    }
+
+    /// Stops chaining a refresh and leaves the rest of the gap to scroll-back.
+    mutating func handOffRefreshGap(_ cursor: String) {
+        nextCursor = cursor
+        refreshGapHops = 0
+        staleOverlapKeys = nil
+    }
+
+    /// Keeps the missing middle reachable through scroll-back when a chained
+    /// refresh is interrupted. A stale store stays stale.
+    mutating func preserveInterruptedRefreshGap(_ cursor: String) {
+        nextCursor = cursor
+        refreshGapHops = 0
+    }
+
+    private static func key(_ entry: CoordinatorChatHistoricalItem) -> String {
+        "\(entry.sessionId)|\(entry.item.id)"
+    }
+}

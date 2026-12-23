@@ -43,8 +43,6 @@ final class CoordinatorChatFollowState {
     @ObservationIgnored private(set) var lastVisibleAnchorEntryID: String?
     @ObservationIgnored var visibleAnchorResolver: (@MainActor (Set<String>) -> String?)?
 
-    var currentOffsetY: CGFloat? { geometry?.offsetY }
-
     var shouldFollowLayout: Bool {
         isFollowing && !isUserScrolling && !isNativeLiveScrolling
     }
@@ -104,8 +102,7 @@ final class CoordinatorChatFollowState {
             ?? fallbackEntryID
         return CoordinatorChatUnfilteredScrollSnapshot(
             wasFollowing: isFollowing,
-            anchorEntryID: resolved,
-            anchorOffsetY: geometry?.offsetY
+            anchorEntryID: resolved
         )
     }
 

@@ -338,7 +338,7 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         XCTAssertEqual(seen.map(\.0), ["thr_cache"])
     }
 
-    // MARK: - C1: Explicit jump while paused
+    // MARK: - Explicit jump while paused
 
     func testExplicitJumpExecutesWhileFollowingIsPaused() {
         let follow = CoordinatorChatFollowState()
@@ -359,7 +359,7 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         XCTAssertEqual(order, ["scroll", "consumed"])
     }
 
-    // MARK: - C2: Optimistic tagging isolation
+    // MARK: - Optimistic tagging isolation
 
     func testQueuedAndFailedFilteredSendsDoNotLeakOffFilterItemsOrPermissions() {
         let (model, _) = connectedModel()
@@ -413,7 +413,7 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         XCTAssertTrue(model.optimisticFilterItemUidsByThread.isEmpty)
     }
 
-    // MARK: - C3: Viewport anchor snapshot
+    // MARK: - Viewport anchor snapshot
 
     func testCaptureScrollSnapshotUsesVisibleDurableEntry() {
         let (model, _) = connectedModel()
@@ -428,7 +428,7 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         XCTAssertEqual(snapshot.anchorEntryID, "gen:gen-1:mid")
     }
 
-    // MARK: - C4: Show in full chat seeks historical target
+    // MARK: - Show in full chat seeks historical target
 
     func testShowInFullChatSeeksTargetLoadedOnlyInFilteredHistory() {
         let (model, recorder) = connectedModel()
@@ -466,7 +466,7 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         XCTAssertTrue(model.canJumpToTimelineEntry("gen:gen-0:deep-old"))
     }
 
-    // MARK: - C5: Clear resets shared fetch state
+    // MARK: - Clear resets shared fetch state
 
     func testClearThreadFilterResetsSharedHistoryFetchState() {
         let (model, _) = connectedModel()
@@ -479,7 +479,7 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         XCTAssertEqual(model.emptyHistoryPageHops, 0)
     }
 
-    // MARK: - C6: Rollover preserves filtered history items
+    // MARK: - Rollover preserves filtered history items
 
     func testGenerationRolloverArchivesMatchingLiveItemsIntoFilteredHistory() {
         let (model, _) = connectedModel()
@@ -496,7 +496,7 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         XCTAssertTrue(archivedIds.contains("gen:gen-2:reply"))
     }
 
-    // MARK: - C7: Send captures thread at submission time
+    // MARK: - Send captures thread at submission time
 
     func testRetrySendUsesCapturedThreadIdEvenAfterFilterChanges() {
         let (model, recorder) = connectedModel()
@@ -523,7 +523,7 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         XCTAssertNil(recorder.sends.last?.threadId)
     }
 
-    // MARK: - C9: No dangling live divider when filter has no live content
+    // MARK: - No dangling live divider when filter has no live content
 
     func testFilteredTimelineOmitsLiveDividerWithoutFilteredLiveContent() {
         let (model, recorder) = connectedModel()
@@ -589,6 +589,120 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         model.showOffFilterPermission()
         XCTAssertNil(model.activeFilterThreadID)
         XCTAssertEqual(model.pendingScrollJump, .entry(id: "gen:gen-2:perm-1"))
+    }
+
+    // MARK: - Unsatisfiable jumps are consumed
+
+    func testSeekThatExhaustsTheCursorConsumesTheJump() {
+        let (model, recorder) = connectedModel()
+        loadHistoryWithCursor(model)
+        model.selectThreadFilter("thr_cache")
+        model.showInFullChat(itemUid: "gen:gen-0:missing")
+        XCTAssertEqual(recorder.history.last?.cursor, "older-1")
+
+        model.apply(
+            .history(CoordinatorChatHistoryPage(items: [], sessionDividers: [], nextCursor: nil)),
+            requestId: "hist-\(recorder.counter)"
+        )
+        XCTAssertNil(model.seekingFullChatEntryID)
+        XCTAssertNil(model.pendingScrollJump)
+    }
+
+    func testSeekThatFailsToFetchConsumesTheJump() {
+        let (model, recorder) = connectedModel()
+        loadHistoryWithCursor(model)
+        model.showInFullChat(itemUid: "gen:gen-0:missing")
+        XCTAssertTrue(model.handleRequestError("boom", requestId: "hist-\(recorder.counter)"))
+        XCTAssertNil(model.seekingFullChatEntryID)
+        XCTAssertNil(model.pendingScrollJump)
+    }
+
+    func testSeekThatCannotSendConsumesTheJump() {
+        let (model, _) = connectedModel()
+        loadHistoryWithCursor(model)
+        model.fetchHistory = { _, _, _ in nil }
+        model.showInFullChat(itemUid: "gen:gen-0:missing")
+        XCTAssertNil(model.seekingFullChatEntryID)
+        XCTAssertNil(model.pendingScrollJump)
+    }
+
+    // MARK: - Rollover while filtered
+
+    func testClearingTheFilterRefreshesUnfilteredHistoryAfterARollover() {
+        let (model, recorder) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+        model.apply(
+            .history(CoordinatorChatHistoryPage(items: [], sessionDividers: [], nextCursor: nil)),
+            requestId: "hist-\(recorder.counter)"
+        )
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-4",
+            update: .item(message(id: "new-gen", seq: 1, role: .coordinator, text: "New generation"))
+        ))
+        XCTAssertEqual(recorder.history.last?.threadId, "thr_cache")
+
+        model.clearThreadFilter()
+        XCTAssertNil(recorder.history.last?.threadId)
+        XCTAssertNil(recorder.history.last?.cursor)
+
+        // Rows archived at rollover do not prove the gap is closed.
+        let archived = message(id: "reply", seq: 2, role: .coordinator, text: "Archived", tsMs: 1_100)
+        let missed = message(id: "missed", seq: 1, role: .coordinator, text: "Missed", tsMs: 2_000)
+        model.apply(
+            .history(CoordinatorChatHistoryPage(
+                items: [historical(sessionId: "gen:gen-3", item: missed)],
+                sessionDividers: [],
+                nextCursor: "gap-1"
+            )),
+            requestId: "hist-\(recorder.counter)"
+        )
+        XCTAssertEqual(recorder.history.last?.cursor, "gap-1")
+        model.apply(
+            .history(CoordinatorChatHistoryPage(
+                items: [historical(sessionId: "gen:gen-2", item: archived)],
+                sessionDividers: [],
+                nextCursor: "gap-2"
+            )),
+            requestId: "hist-\(recorder.counter)"
+        )
+        XCTAssertEqual(recorder.history.last?.cursor, "gap-2")
+        let known = model.historyItems.first { $0.sessionId == "gen:gen-1" }!
+        model.apply(
+            .history(CoordinatorChatHistoryPage(items: [known], sessionDividers: [], nextCursor: "gap-3")),
+            requestId: "hist-\(recorder.counter)"
+        )
+        XCTAssertTrue(model.timelineEntries.contains { $0.id == "gen:gen-3:missed" })
+        XCTAssertFalse(model.unfilteredHistory.isStale)
+        XCTAssertFalse(recorder.history.contains { $0.cursor == "gap-3" })
+    }
+
+    func testSelectingAFilterDuringARefreshRefreshesUnfilteredHistoryOnClear() {
+        let (model, recorder) = connectedModel()
+        loadTaggedChat(model)
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-3",
+            update: .item(message(id: "new-gen", seq: 1, role: .coordinator, text: "New generation"))
+        ))
+        XCTAssertNil(recorder.history.last?.threadId)
+
+        model.selectThreadFilter("thr_cache")
+        model.clearThreadFilter()
+
+        XCTAssertNil(recorder.history.last?.threadId)
+        XCTAssertNil(recorder.history.last?.cursor)
+        XCTAssertTrue(model.unfilteredHistory.isStale)
+    }
+
+    private func loadHistoryWithCursor(_ model: CoordinatorChatModel) {
+        loadTaggedChat(model)
+        model.loadCrossSessionFixture(
+            historyItems: model.historyItems,
+            sessionDividers: [],
+            nextCursor: "older-1",
+            liveGeneration: "gen-2",
+            liveItems: model.items
+        )
     }
 
     func testMismatchedFilteredHistoryPageIsDropped() {
