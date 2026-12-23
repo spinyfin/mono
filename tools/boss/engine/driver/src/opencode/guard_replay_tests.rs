@@ -132,3 +132,38 @@ fn reported_commands_through_real_guards_singly_and_in_parallel() {
     std::fs::write(&flags, "interpreter_exit_action_classification = true\n").unwrap();
     assert!(invoke(&argv, &payload, &workspace).status.success());
 }
+
+#[test]
+fn inner_denial_diagnostic_starts_on_its_own_line() {
+    let script = format!(
+        r#"
+import contextlib, io, json, re, shlex, subprocess, sys
+from types import SimpleNamespace
+EXPORTED_PATH_VARS = ()
+{helpers}
+def fail_closed(reason):
+    raise RuntimeError(reason)
+def run_bounded(*args, **kwargs):
+    return SimpleNamespace(stderr="unterminated reason", stdout="", returncode=2)
+output = io.StringIO()
+with contextlib.redirect_stderr(output):
+    try:
+        run_guards_shared(
+            {{"diagnostics": True, "guards": [{{"name": "inner", "command": "unused"}}]}},
+            {{"tool_name": "Read", "tool_use_id": "call"}}, fail_closed, fail_closed)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("guard must deny")
+lines = output.getvalue().splitlines()
+assert lines[0] == "unterminated reason", lines
+record = json.loads(lines[1].removeprefix("Boss PreToolUse denial "))
+assert record["guard"] == "inner", record
+assert record["outcome"] == "exit_code", record
+assert record["duration_ms"] >= 0, record
+"#,
+        helpers = crate::guard_python::ADAPTER_SHELL_HELPERS_PY,
+    );
+    let output = Command::new("python3").args(["-c", &script]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}

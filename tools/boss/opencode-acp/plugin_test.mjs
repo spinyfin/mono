@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   mkdtempSync,
+  existsSync,
   writeFileSync,
   readFileSync,
   statSync,
@@ -30,8 +31,28 @@ const client = {
   },
 };
 const hooks = await plugin({ client, directory: home });
-const before = (tool = "bash", args = { command: "true" }) =>
-  hooks["tool.execute.before"]({ tool, sessionID: "child", callID: "call" }, { args });
+const denialRows = () =>
+  existsSync(join(home, "guard-denials.jsonl"))
+    ? readFileSync(join(home, "guard-denials.jsonl"), "utf8").trim().split("\n").map(JSON.parse)
+    : [];
+const before = async (tool = "bash", args = { command: "true" }) => {
+  const count = denialRows().length;
+  try {
+    await hooks["tool.execute.before"]({ tool, sessionID: "child", callID: "call" }, { args });
+  } catch (error) {
+    assert.ok(denialRows().length > count, "every denial appends a fresh record");
+    const record = denialRows().at(-1);
+    assert.equal(record.call_id, "call");
+    assert.equal(record.session_id, "child");
+    assert.ok(record.guard);
+    assert.ok(record.outcome);
+    assert.ok(Number.isInteger(record.duration_ms) && record.duration_ms >= 0);
+    assert.ok(record.reason);
+    assert.doesNotMatch(JSON.stringify(record), /fake-secret/);
+    assert.equal(statSync(join(home, "guard-denials.jsonl")).mode & 0o777, 0o600);
+    throw error;
+  }
+};
 const script = join(home, "guard.mjs");
 function guard(source, extra = {}) {
   writeFileSync(script, source);
@@ -44,6 +65,8 @@ await assert.rejects(() => before("unknown"), /unsupported tool/);
 
 // Guard file and schema validation.
 await assert.rejects(before, /ENOENT/);
+writeFileSync(guards, "broken-json");
+await assert.rejects(before, /JSON|Unexpected/);
 writeFileSync(guards, "[]");
 await assert.rejects(before, /missing/);
 writeFileSync(guards, JSON.stringify([[process.execPath, script]]));
@@ -105,6 +128,80 @@ guard('console.log(JSON.stringify({decision:"block",reason:"bad token fake-secre
 await assert.rejects(before, (err) => {
   assert.match(err.message, /bad token \[REDACTED\] leaked/);
   assert.doesNotMatch(err.message, /fake-secret/);
+  return true;
+});
+
+// Empty reasons must fall through to the next nonblank structured field or stderr.
+for (const [decision, expected] of [
+  [
+    { reason: "", hookSpecificOutput: { permissionDecisionReason: "nested reason" } },
+    /nested reason/,
+  ],
+  [
+    {
+      reason: "  ",
+      hookSpecificOutput: { permissionDecisionReason: "\t" },
+      stopReason: "stop reason",
+    },
+    /stop reason/,
+  ],
+  [{ reason: "  ", stopReason: " " }, /stderr fallback/],
+]) {
+  guard(
+    `console.error("stderr fallback"); console.log(${JSON.stringify(JSON.stringify({ decision: "block", ...decision }))})`,
+  );
+  await assert.rejects(before, expected);
+}
+
+// Inner denial records are also durable and redacted.
+const inner = {
+  guard: "inner-policy",
+  outcome: "exit_code",
+  duration_ms: 17,
+  call_id: "call",
+  reason: "inner fake-secret",
+};
+guard(
+  `console.error("Boss PreToolUse denial " + ${JSON.stringify(JSON.stringify(inner))}); process.exit(2)`,
+);
+await assert.rejects(before, /inner-policy/);
+assert.deepEqual(denialRows().at(-2), {
+  ...inner,
+  session_id: "child",
+  reason: "inner [REDACTED]",
+});
+
+// A failed append preserves the denial and reports the persistence failure.
+const denialPath = join(home, "guard-denials.jsonl");
+const savedDenials = join(home, "saved-denials.jsonl");
+renameSync(denialPath, savedDenials);
+mkdirSync(denialPath);
+guard('console.log(JSON.stringify({decision:"block",reason:"protected path"}))');
+try {
+  await assert.rejects(
+    () =>
+      hooks["tool.execute.before"](
+        { tool: "bash", sessionID: "child", callID: "call" },
+        { args: { command: "true" } },
+      ),
+    /protected path.*denial diagnostic persistence failed/,
+  );
+} finally {
+  rmdirSync(denialPath);
+  renameSync(savedDenials, denialPath);
+}
+
+// UTF-8 bytes split across writes survive retention and truncation without replacement characters.
+guard(`
+const bytes = Buffer.from("€".repeat(600000) + " final refusal");
+for (let offset = 0; offset < bytes.length; offset += 997) {
+  await Bun.write(Bun.stderr, bytes.subarray(offset, offset + 997));
+}
+process.exit(2);
+`);
+await assert.rejects(before, (error) => {
+  assert.match(error.message, /final refusal/);
+  assert.doesNotMatch(error.message, /\uFFFD/);
   return true;
 });
 
@@ -171,6 +268,10 @@ try {
     assert.equal(row.guard, "parallel-policy");
     assert.equal(row.outcome, "exit_code");
     assert.ok(row.duration_ms >= 0);
+    assert.deepEqual(
+      denialRows().find((saved) => saved.call_id === `call-${index}`),
+      row,
+    );
   }
   assert.equal(diagnostics.length, 3);
   assert.ok(diagnostics.every((line) => !line.includes("fake-secret")));

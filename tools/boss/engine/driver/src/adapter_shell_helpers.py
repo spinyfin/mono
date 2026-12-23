@@ -815,6 +815,8 @@ def run_guards_shared(policy, canonical, on_deny, on_rewrite, new_session=True, 
             denied("crash", "guard failed to execute: %s" % type(exc).__name__)
         if result.stderr:
             sys.stderr.write(result.stderr)
+            if not result.stderr.endswith("\n"):
+                sys.stderr.write("\n")
         if result.returncode != 0:
             reason = result.stderr.strip()
             try:
