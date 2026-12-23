@@ -37,17 +37,18 @@ class WorkerPolicyTests(unittest.TestCase):
         path = self.root / "automatic-workers.json"
         return json.loads(path.read_text())["failures"] if path.exists() else 0
 
-    def test_newer_builds_do_not_skip_an_older_fleet(self):
+    def test_older_or_partly_current_fleet_is_eligible(self):
         self.assertIsNone(policy.skip_reason(version(2), [version(1), version(1)]))
         self.assertIsNone(policy.skip_reason(version(2), [version(2), version(1)]))
 
     def test_whole_fleet_at_or_past_is_a_skip(self):
-        for installed in ([version(2), version(2)], [version(3), version(3)], [version(3), version(2)]):
+        for installed in ([version(2), version(2)], [version(3), version(3)], [version(3), version(4)]):
             self.assertIn("already at or past", policy.skip_reason(version(2), installed))
 
     def test_partial_newer_fleet_refuses_downgrade(self):
-        with self.assertRaisesRegex(RuntimeError, "refusing to downgrade"):
-            policy.skip_reason(version(2), [version(3), version(1)])
+        for other in (1, 2):
+            with self.assertRaisesRegex(RuntimeError, "refusing to downgrade"):
+                policy.skip_reason(version(2), [version(3), version(other)])
         with self.assertRaises(ValueError):
             policy.skip_reason(version(2), ["unreadable-version"])
         with self.assertRaisesRegex(RuntimeError, "empty fleet"):
@@ -133,9 +134,12 @@ class WorkerPolicyTests(unittest.TestCase):
 
     def run_ci_deploy(self, transport, automatic=True):
         auto = "1" if automatic else "0"
+        marker = self.root / "skip-reason"
+        marker.unlink(missing_ok=True)
         with (patch.object(controller, "controller_state_dir", return_value=self.root),
               patch.object(controller, "Transport", return_value=transport),
-              patch.dict(os.environ, {"NATIVELINK_WORKER_AUTO_ROLLOUT": auto})):
+              patch.dict(os.environ, {"NATIVELINK_WORKER_AUTO_ROLLOUT": auto,
+                                     "NATIVELINK_WORKER_SKIP_FILE": str(marker)})):
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 try:
@@ -165,19 +169,12 @@ class WorkerPolicyTests(unittest.TestCase):
         for automatic in (True, False):
             transport.reset_mock()
             transport.installed_version.side_effect = None
-            transport.installed_version.return_value = version(1)
-            error, output = self.run_ci_deploy(transport, automatic=automatic)
-            self.assertIsInstance(error, FileNotFoundError)
-            self.assertEqual(output, "")
-            transport.stage.assert_not_called()
-            transport.installed_version.assert_called()
-
-            transport.reset_mock()
-            transport.installed_version.side_effect = None
             transport.installed_version.return_value = version(3)
             error, output = self.run_ci_deploy(transport, automatic=automatic)
             self.assertIsInstance(error, SystemExit)
             self.assertEqual(error.code, policy.SKIPPED)
+            self.assertEqual((self.root / "skip-reason").read_text(),
+                             "fleet is already at or past release 2")
             if automatic:
                 self.assertIn("Skipping NativeLink worker rollout:", output)
                 self.assertNotIn("Nothing was deployed:", output)
@@ -186,20 +183,61 @@ class WorkerPolicyTests(unittest.TestCase):
                 self.assertNotIn("Skipping NativeLink worker rollout:", output)
             transport.stage.assert_not_called()
 
-            transport.reset_mock()
-            first = {"n": True}
+            for other in (1, 2):
+                transport.reset_mock()
+                first = {"n": True}
 
-            def mixed(_host):
-                if first["n"]:
-                    first["n"] = False
-                    return version(3)
-                return version(1)
+                def mixed(_host):
+                    if first["n"]:
+                        first["n"] = False
+                        return version(3)
+                    return version(other)
 
-            transport.installed_version.side_effect = mixed
-            error, output = self.run_ci_deploy(transport, automatic=automatic)
-            self.assertIsInstance(error, RuntimeError)
-            self.assertIn("refusing to downgrade", str(error))
-            transport.stage.assert_not_called()
+                transport.installed_version.side_effect = mixed
+                error, output = self.run_ci_deploy(transport, automatic=automatic)
+                self.assertIsInstance(error, RuntimeError)
+                self.assertIn("refusing to downgrade", str(error))
+                transport.stage.assert_not_called()
+                self.assertFalse((self.root / "skip-reason").exists())
+
+    def test_controller_rolls_out_older_fleet_without_build_state_lookup(self):
+        fleet = controller.inventory(Path(controller.__file__).with_name("hosts.json"))
+        artifacts = self.root / version(2)
+        artifacts.mkdir()
+        for platform in {host["platform"] for host in fleet["hosts"]}:
+            (artifacts / f"{platform}.tar.gz.sha256").write_text("fixture-checksum")
+        for automatic in (True, False):
+            with self.subTest(automatic=automatic):
+                transport = Mock(spec=controller.Transport)
+                transport.installed_version.return_value = version(1)
+                transport.installed_slots.return_value = 1
+                transport.stage.side_effect = lambda host, *_args: (
+                    self.root / host["name"] / version(2))
+                scheduler = Mock(spec=controller.Scheduler)
+                scheduler.workers.return_value = [
+                    {"platform_properties": {"worker-host": host["name"]}}
+                    for host in fleet["hosts"]]
+                scheduler.worker.return_value = {"is_paused": False, "is_draining": False}
+                with (patch.object(controller, "inventory", return_value=fleet),
+                      patch.object(controller, "unpack") as unpack,
+                      patch.object(controller, "verify", side_effect=lambda root: {
+                          "version": version(2), "platform": root.name}) as verify,
+                      patch.object(controller, "Scheduler", return_value=scheduler),
+                      patch("socket.create_connection", side_effect=AssertionError("network lookup")),
+                      patch.object(subprocess, "run", side_effect=AssertionError("external command"))):
+                    error, _output = self.run_ci_deploy(transport, automatic=automatic)
+                self.assertIsNone(error)
+                self.assertEqual(unpack.call_count, len({h["platform"] for h in fleet["hosts"]}))
+                self.assertEqual(verify.call_count, unpack.call_count)
+                self.assertEqual(transport.stage.call_count, len(fleet["hosts"]))
+                for host in fleet["hosts"]:
+                    release = self.root / host["name"] / version(2)
+                    calls = [(args[0]["name"], *args[1:])
+                             for args, _kwargs in transport.install.call_args_list]
+                    self.assertIn((host["name"], "preflight", release, "AAAAAAAAAA"), calls)
+                    self.assertIn((host["name"], "deploy", release, "AAAAAAAAAA"), calls)
+                self.assertFalse((self.root / "pending.json").exists())
+                self.assertFalse((self.root / "skip-reason").exists())
 
     def test_host_read_failures_are_not_skips(self):
         transport = Mock()

@@ -29,9 +29,10 @@ def skip_reason(version, installed):
     if not versions:
         raise RuntimeError("Cannot select a rollout for an empty fleet")
     newest, oldest = max(versions), min(versions)
-    if newest > number and oldest < number:
+    if newest > number and oldest <= number:
         raise RuntimeError(
-            f"workers already run newer release {newest} while others are behind; "
+            f"workers already run newer release {newest} while others are at or below "
+            f"requested release {number}; "
             "refusing to downgrade")
     if oldest >= number:
         return f"fleet is already at or past release {number}"
