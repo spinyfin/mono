@@ -107,6 +107,8 @@ pub struct ActiveTrunkMergeIntent {
     pub intent: TrunkMergeIntent,
     pub product_id: String,
     pub task_status: String,
+    /// The card is tombstoned; listed only because a cancel is still owed.
+    pub task_deleted: bool,
 }
 
 const TRUNK_MERGE_INTENT_COLUMNS: &str = "id, work_item_id, pr_url, pr_number, repo, target_branch, status, \
@@ -210,8 +212,8 @@ impl WorkDb {
     /// work item a queue-level attention item attaches to — is stable
     /// across sweeps rather than hash-order dependent.
     ///
-    /// Tombstoned tasks are excluded outright (nothing to render or
-    /// remediate). Tasks that reached a terminal status are deliberately
+    /// Tombstoned tasks are excluded (nothing to render or remediate) unless
+    /// their submission still has to be withdrawn. Tasks that reached a terminal status are deliberately
     /// *included* so the poller can retire their now-moot intents; it
     /// filters them out before deciding which queues to probe.
     ///
@@ -223,24 +225,28 @@ impl WorkDb {
     pub fn list_active_trunk_merge_intents(&self) -> Result<Vec<ActiveTrunkMergeIntent>> {
         let conn = self.connect()?;
         // Spelled out rather than derived from `TRUNK_MERGE_INTENT_COLUMNS`:
-        // `map_trunk_merge_intent` reads by ordinal, so the join's two extra
-        // columns must land at index 13/14 and the intent's own must stay in
+        // `map_trunk_merge_intent` reads by ordinal, so the join's three extra
+        // columns must land at index 13..=15 and the intent's own must stay in
         // exactly their declared order.
-        let mut stmt = conn.prepare(
+        let ended_cards = crate::merge_end_withdrawal::ENABLED_SQL;
+        let mut stmt = conn.prepare(&format!(
             "SELECT i.id, i.work_item_id, i.pr_url, i.pr_number, i.repo, i.target_branch, i.status,
                     i.last_trunk_state, i.last_trunk_state_at, i.submit_count, i.created_at,
                     i.adopted_at_head_sha, i.adopted_at_check_completed_at,
-                    t.product_id, t.status
+                    t.product_id, t.status, t.deleted_at IS NOT NULL
              FROM trunk_merge_intents i
              JOIN tasks t ON t.id = i.work_item_id
-             WHERE i.status = 'active' AND t.deleted_at IS NULL
-             ORDER BY i.created_at ASC, i.id ASC",
-        )?;
+             WHERE i.status = 'active'
+               AND (t.deleted_at IS NULL
+                 OR (i.last_trunk_state = '{TRUNK_INTENT_WITHDRAW}' AND {ended_cards}))
+             ORDER BY i.created_at ASC, i.id ASC"
+        ))?;
         let rows = stmt.query_map([], |row| {
             Ok(ActiveTrunkMergeIntent {
                 intent: map_trunk_merge_intent(row)?,
                 product_id: row.get(13)?,
                 task_status: row.get(14)?,
+                task_deleted: row.get(15)?,
             })
         })?;
         collect_rows(rows)
@@ -303,7 +309,9 @@ impl WorkDb {
     /// engine's observation time, not Trunk's `stateChangedAt` — it is
     /// what "how long has this entry been sitting in this state?" needs
     /// and it stays on the same clock as every other engine timestamp.
-    /// Only ever touches an `active` row.
+    /// Only ever touches an `active` row, and never replaces
+    /// [`TRUNK_INTENT_WITHDRAW`]: a poll that was in flight when the request
+    /// ended must not lose the owed cancel.
     pub fn record_trunk_merge_intent_state(&self, id: &str, state: &str) -> Result<bool> {
         let conn = self.connect()?;
         record_trunk_merge_intent_state_in_tx(&conn, id, state)
@@ -336,15 +344,18 @@ impl WorkDb {
     /// enqueued rather than still carrying the sentinel
     /// (`trunk_queue_poller::TRUNK_INTENT_AWAITING_RESUBMIT`) or terminal
     /// (`failed`/`pending_failure`) state that triggered the resubmit.
-    /// Only ever touches an `active` row — mirrors
-    /// [`Self::record_trunk_merge_intent_state`]'s guard.
+    /// Only ever touches an `active` row not marked
+    /// [`TRUNK_INTENT_WITHDRAW`] — mirrors
+    /// [`Self::record_trunk_merge_intent_state`]'s guard. `None` when nothing
+    /// was recorded, which after a successful submit means the request ended
+    /// meanwhile and the entry is still to be cancelled.
     pub fn record_trunk_merge_intent_resubmit(&self, id: &str) -> Result<Option<TrunkMergeIntent>> {
         let conn = self.connect()?;
         let rows = conn.execute(
             "UPDATE trunk_merge_intents
              SET submit_count = submit_count + 1, last_trunk_state = NULL, last_trunk_state_at = NULL
-             WHERE id = ?1 AND status = 'active'",
-            params![id],
+             WHERE id = ?1 AND status = 'active' AND last_trunk_state IS NOT ?2",
+            params![id, TRUNK_INTENT_WITHDRAW],
         )?;
         if rows == 0 {
             return Ok(None);
@@ -452,8 +463,8 @@ pub(crate) fn record_trunk_merge_intent_state_in_tx(conn: &Connection, id: &str,
          SET last_trunk_state = ?2, last_trunk_state_at = ?3
          WHERE id = ?1
            AND status = 'active'
-           AND (last_trunk_state IS NULL OR last_trunk_state <> ?2)",
-        params![id, state, now_string()],
+           AND (last_trunk_state IS NULL OR (last_trunk_state <> ?2 AND last_trunk_state <> ?4))",
+        params![id, state, now_string(), TRUNK_INTENT_WITHDRAW],
     )?;
     Ok(changed > 0)
 }

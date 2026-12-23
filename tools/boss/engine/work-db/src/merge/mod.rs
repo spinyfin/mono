@@ -3,6 +3,7 @@
 pub(crate) mod merge_blocking;
 pub mod merge_conflict_handoff;
 pub(crate) mod merge_conflict_merging;
+pub(crate) mod merge_end_withdrawal;
 pub mod merge_evidence;
 pub(crate) mod merge_head_bounce;
 pub(crate) mod merge_intent;

@@ -69,6 +69,21 @@ struct StubTrunkApi {
     /// `(owner/name, pr_number, target_branch)` for every `cancelPullRequest`
     /// call, in order.
     cancel_calls: Mutex<Vec<(String, u64, String)>>,
+    /// Run once inside the next `getQueue` / `submitPullRequest`, standing in
+    /// for whatever happens on the board while that call is suspended.
+    #[builder(default)]
+    during_get_queue: Mutex<Option<BoardEdit>>,
+    #[builder(default)]
+    during_submit: Mutex<Option<BoardEdit>>,
+}
+
+type BoardEdit = Box<dyn FnOnce() + Send>;
+
+fn run_once(edit: &Mutex<Option<BoardEdit>>) {
+    let edit = edit.lock().unwrap().take();
+    if let Some(edit) = edit {
+        edit();
+    }
 }
 
 impl StubTrunkApi {
@@ -123,6 +138,7 @@ impl TrunkQueueApi for StubTrunkApi {
             format!("{}/{}", request.repo.owner, request.repo.name),
             request.target_branch.clone(),
         ));
+        run_once(&self.during_get_queue);
         let mut replies = self.queue_replies.lock().unwrap();
         let reply = if replies.len() > 1 {
             replies.pop_front()
@@ -175,6 +191,7 @@ impl TrunkQueueApi for StubTrunkApi {
             request.pr.number,
             request.target_branch.clone(),
         ));
+        run_once(&self.during_submit);
         let mut replies = self.submit_replies.lock().unwrap();
         let reply = if replies.len() > 1 {
             replies.pop_front()
@@ -462,6 +479,7 @@ fn attention_kinds(db: &WorkDb, task_id: &str) -> Vec<String> {
 }
 
 mod conflict_handoff;
+mod withdrawal;
 
 // ── Cadence / scheduling ──────────────────────────────────────────────────
 
@@ -2175,6 +2193,46 @@ async fn an_intent_whose_task_already_finished_is_retired_without_any_trunk_call
     assert_eq!(outcome.intents_retired, 1);
     assert_eq!(outcome.queues_probed, 0);
     assert_eq!(api.queue_call_count(), 0);
+    assert!(db.get_active_trunk_merge_intent(&task_id).unwrap().is_none());
+}
+
+/// Archiving ends the merge request and marks the submission for withdrawal.
+/// The card is terminal, but Trunk still holds the PR, so the intent must not
+/// be retired before the cancel.
+#[tokio::test]
+async fn an_archived_task_with_a_withdrawal_owed_is_cancelled_before_it_is_retired() {
+    let (_tmp, db) = crate::test_support::open_db();
+    let (_, task_id) = seed_intent(&db, "archived-withdraw", 978);
+    let intent = db.get_active_trunk_merge_intent(&task_id).unwrap().unwrap();
+    db.record_trunk_merge_intent_state(&intent.id, crate::trunk_merge::TRUNK_INTENT_WITHDRAW)
+        .unwrap();
+    db.update_work_item(
+        &task_id,
+        WorkItemPatch {
+            status: Some("archived".into()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+
+    let api = StubTrunkApi::with_queue(vec![Ok(queue_of(
+        TrunkQueueState::Running,
+        vec![entry_of(978, TrunkPrState::Pending)],
+    ))]);
+    let publisher = RecordingPublisher::default();
+    let mut probe = probe_with(withdrawal::github_reads(PrLifecycleState::Open(
+        crate::OpenPrStatus::clean(),
+    )));
+    let ctx = TrunkSweepContext {
+        contract_fetcher: &crate::queue_ci_contract::tests::FakeFetcher(None),
+        work_db: &db,
+        publisher: &publisher,
+        api: &api,
+    };
+
+    probe.run_pass(&ctx, Instant::now()).await;
+
+    assert_eq!(api.cancel_call_count(), 1);
     assert!(db.get_active_trunk_merge_intent(&task_id).unwrap().is_none());
 }
 
