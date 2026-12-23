@@ -1315,7 +1315,8 @@ async fn on_stop_staged_url_preserved_when_branch_verification_errors() {
     .with_branch_verifier(StubBranchVerifier::err("GitHub API timeout"))
     // Bypass the reviewer so on_stop goes straight to in_review (not
     // PendingReview), making the transition observable in one step.
-    .with_max_review_cycles(0);
+    .with_max_review_cycles(0)
+    .with_feature_flags(legacy_inference_flags(workspace.path()));
 
     let outcome = handler.on_stop(&execution_id).await;
     // The cold-path detector was able to find the PR this turn and
@@ -1476,7 +1477,8 @@ async fn recheck_staged_url_preserved_when_branch_verification_errors() {
     .with_pr_state_checker(open_pr_checker())
     .with_staged_pr_urls(staged_pr_urls.clone())
     .with_branch_verifier(StubBranchVerifier::err("transient API failure"))
-    .with_max_review_cycles(0);
+    .with_max_review_cycles(0)
+    .with_feature_flags(legacy_inference_flags(workspace.path()));
 
     let outcome = handler.recheck_for_pr(&execution_id).await;
     // Cold path picked up the PR even though verification errored.

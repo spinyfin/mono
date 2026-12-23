@@ -5,6 +5,7 @@
 
 use super::finalize_passes::RemoteCollectionResult;
 use super::*;
+use crate::recovery::RecoverySource;
 
 #[derive(serde::Deserialize)]
 struct BatchReviewPrView {
@@ -535,7 +536,7 @@ impl WorkerCompletionHandler {
             "pr_recheck" => cs::PR_RECHECK_DETECT,
             "stop_conflict_cleared" => cs::STOP_CONFLICT_CLEARED,
             "stop_ci_cleared" => cs::STOP_CI_CLEARED,
-            "metadata_only_fix" => cs::METADATA_ONLY_FIX,
+            "metadata_only_fix" | "pr_recheck_metadata" => cs::METADATA_ONLY_FIX,
             "stop_satisfied_merged" => cs::STOP_SATISFIED_MERGED,
             "stop_satisfied_clean" => cs::STOP_SATISFIED_CLEAN,
             "run_undeclared_pr" => cs::RUN_UNDECLARED_PR,
@@ -644,6 +645,19 @@ impl WorkerCompletionHandler {
         }
 
         let mut accepted_contribution = None;
+        let recovery_source = RecoverySource::from_finalize_source(source);
+        let at_stop = source == "metadata_only_fix" || source.starts_with("stop");
+        // Reject undeclared PR-state completion before admitting reviewers or
+        // writing any other completion side effect. The final transition
+        // repeats this check after every external await below.
+        if let Err(outcome) = on_heap(|| {
+            self.enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, false)
+        })
+        .await
+        {
+            return outcome;
+        }
+
         // incident-004 AI-3: a revision may terminalize to PendingReview /
         // InReview only with an explicit associated change (head SHA moved
         // attributably, or observed PR metadata mutation) or an explicit
@@ -698,12 +712,30 @@ impl WorkerCompletionHandler {
             }
         }
 
+        // Contribution verification can await GitHub too. Revalidate before
+        // conflict handling can stamp a head or fail a conflicting revision.
+        if let Err(outcome) = on_heap(|| {
+            self.enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, false)
+        })
+        .await
+        {
+            return outcome;
+        }
+
         // Every PR-terminalization source funnels through here, so this is
         // the one place that can prevent a recheck or Stop race from reaping
         // a worker that is still mid-turn. Read BEFORE
         // `begin_teardown`/`finish_worker_teardown` can release the pane and
         // clear the live-state slot out from under this check.
-        if self.observed_mid_turn(execution_id) {
+        // Probe authority without accounting side effects. An undeclared
+        // recovery deferral must reach enforcement below, without reporting
+        // a reap or losing the declaration-backstop intent. Legacy and
+        // authorized completions retain the original mid-turn guard order.
+        if self.observed_mid_turn(execution_id)
+            && self
+                .completion_authority(&execution, RecoverySource::from_finalize_source(source), eligible)
+                .is_ok()
+        {
             // The undeclared-PR backstop never closes a mid-turn worker: it
             // defers (retryably) rather than entering the horizon below. A
             // subagent's tool hooks can show `Working` after the main turn
@@ -730,7 +762,14 @@ impl WorkerCompletionHandler {
                 self.conflict_delivery_decision_after_contribution(
                     &execution,
                     Some(&pr_url),
-                    accepted_contribution.as_ref(),
+                    super::conflict_delivery_gate::ConflictDeliveryMode {
+                        is_no_op: false,
+                        contribution: accepted_contribution.as_ref(),
+                        source: recovery_source,
+                        eligible,
+                        at_stop,
+                        recheck_authority: true,
+                    },
                 )
             })
             .await
@@ -783,6 +822,13 @@ impl WorkerCompletionHandler {
             self.fetch_pr_head_after(&execution, &pr_url).await
         };
 
+        if let Err(outcome) = on_heap(|| {
+            self.enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, false)
+        })
+        .await
+        {
+            return outcome;
+        }
         if eligible.is_some_and(|check| !check()) {
             return Self::undeclared_close_deferred();
         }
@@ -828,6 +874,7 @@ impl WorkerCompletionHandler {
         // If the pr_review execution cannot be created (DB error), fall back
         // to the normal InReview path so the task is never left stuck.
         let mut noop_skip_for_merge_intent: Option<(String, String, &'static str)> = None;
+        let mut kick_reviewer = false;
         let enqueued_reviewer = if !merged && matches!(target, WorkerPrCompletionTarget::InReview) {
             match &execution {
                 // A parked row atrophies: the run that was in flight when the
@@ -934,6 +981,20 @@ impl WorkerCompletionHandler {
                             .await
                         }
                     };
+                    if let Err(outcome) = on_heap(|| {
+                        self.enforce_completion_authority(
+                            &execution,
+                            &pr_url,
+                            recovery_source,
+                            eligible,
+                            at_stop,
+                            false,
+                        )
+                    })
+                    .await
+                    {
+                        return outcome;
+                    }
                     let skip_head_sha = noop_skip.head_sha.as_deref().or(pr_head_after.as_deref());
                     let merge_request_authorizes = super::run_done_declaration::merge_request_authorizes_review(
                         &self.work_db,
@@ -957,6 +1018,20 @@ impl WorkerCompletionHandler {
                         } else {
                             None
                         };
+                        if let Err(outcome) = on_heap(|| {
+                            self.enforce_completion_authority(
+                                &execution,
+                                &pr_url,
+                                recovery_source,
+                                eligible,
+                                at_stop,
+                                false,
+                            )
+                        })
+                        .await
+                        {
+                            return outcome;
+                        }
                         tracing::info!(
                             execution_id,
                             work_item_id = %producing.work_item_id,
@@ -1085,6 +1160,10 @@ impl WorkerCompletionHandler {
                             // same moment and would otherwise both enqueue a `pr_review`
                             // execution for the same unchanged head sha.
                             let decision = delta_rereview_decision(&self.work_db, &producing.work_item_id);
+                            let admission_eligible = || {
+                                eligible.is_none_or(|check| check())
+                                    && self.completion_authority(&execution, recovery_source, eligible).is_ok()
+                            };
                             match self
                                 .review_batch_enqueuer
                                 .enqueue_guarded(
@@ -1093,11 +1172,30 @@ impl WorkerCompletionHandler {
                                     &producing.repo_remote_url,
                                     &pr_url,
                                     self.review_pool_size,
-                                    boss_observation_contracts::ReviewAdmission { decision, eligible },
+                                    boss_observation_contracts::ReviewAdmission {
+                                        decision,
+                                        eligible: Some(&admission_eligible),
+                                    },
                                 )
                                 .await
                             {
-                                Ok(None) => return Self::undeclared_close_deferred(),
+                                Ok(None) => {
+                                    if let Err(outcome) = on_heap(|| {
+                                        self.enforce_completion_authority(
+                                            &execution,
+                                            &pr_url,
+                                            recovery_source,
+                                            eligible,
+                                            at_stop,
+                                            false,
+                                        )
+                                    })
+                                    .await
+                                    {
+                                        return outcome;
+                                    }
+                                    return Self::undeclared_close_deferred();
+                                }
                                 Ok(Some(crate::work::ReviewBatchDispatch::Created { batch, executions })) => {
                                     tracing::info!(
                                         execution_id,
@@ -1108,7 +1206,7 @@ impl WorkerCompletionHandler {
                                         trigger,
                                         "review batch leaf executions enqueued; holding producing task for reviewer pass",
                                     );
-                                    self.publisher.kick_scheduler();
+                                    kick_reviewer = true;
                                     if producing.kind == ExecutionKind::RevisionImplementation {
                                         review_hold_head = Some(batch.target_sha.clone());
                                     }
@@ -1189,6 +1287,20 @@ impl WorkerCompletionHandler {
                                     true
                                 }
                                 Err(error) => {
+                                    if let Err(outcome) = on_heap(|| {
+                                        self.enforce_completion_authority(
+                                            &execution,
+                                            &pr_url,
+                                            recovery_source,
+                                            eligible,
+                                            at_stop,
+                                            false,
+                                        )
+                                    })
+                                    .await
+                                    {
+                                        return outcome;
+                                    }
                                     if eligible.is_some_and(|check| !check()) {
                                         return Self::undeclared_close_deferred();
                                     }
@@ -1249,7 +1361,7 @@ impl WorkerCompletionHandler {
                                                     &producing.repo_remote_url,
                                                 ) {
                                                     Ok((review_exec, _)) => {
-                                                        self.publisher.kick_scheduler();
+                                                        kick_reviewer = true;
                                                         tracing::info!(
                                                             execution_id,
                                                             review_execution_id = %review_exec.id,
@@ -1316,6 +1428,26 @@ impl WorkerCompletionHandler {
             None if holds_revision && !stamped_at_stop => pr_head_after.as_deref(),
             None => None,
         };
+
+        // Final-transition authority gate. Every GitHub read and guarded
+        // reviewer admission is behind this point; a
+        // worker that was live at discovery but declared in the meantime is
+        // honored, and one that appeared during the awaits is not reaped.
+        // Authority runs before the eligible guard so a late wait or hold is
+        // recorded as a deferred recovery rather than a silent undeclared close.
+        let recovery_authority = match on_heap(|| {
+            self.enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, true)
+        })
+        .await
+        {
+            Ok(authority) => authority,
+            Err(outcome) => return outcome,
+        };
+
+        if eligible.is_some_and(|check| !check()) {
+            return Self::undeclared_close_deferred();
+        }
+
         if let Some(head) = head_to_record
             && let Err(err) = self.work_db.set_revision_stop_contributed_head(execution_id, head)
         {
@@ -1327,8 +1459,8 @@ impl WorkerCompletionHandler {
             );
         }
 
-        if eligible.is_some_and(|check| !check()) {
-            return Self::undeclared_close_deferred();
+        if kick_reviewer {
+            self.publisher.kick_scheduler();
         }
 
         // Mark the teardown in flight BEFORE the write that terminalizes
@@ -1373,6 +1505,7 @@ impl WorkerCompletionHandler {
                 return StopOutcome::DbError;
             }
         };
+        self.record_recovery_completed(recovery_authority, execution_id, &pr_url);
         tracing::info!(
             execution_id,
             source,
@@ -2337,6 +2470,7 @@ mod observation_seam_tests {
             dir.path().join("feature-flags.toml"),
         ));
         flags.load().unwrap();
+        flags.set("pr_inference_recovery_only", false).unwrap();
         let enqueuer = Arc::new(RecordingBatchEnqueuer::default());
         let handler = super::super::tests::integration_handler(db.clone(), PR)
             .with_feature_flags(flags)
@@ -2398,6 +2532,7 @@ mod observation_seam_tests {
             dir.path().join("feature-flags.toml"),
         ));
         flags.load().unwrap();
+        flags.set("pr_inference_recovery_only", false).unwrap();
         let enqueuer = Arc::new(RecordingBatchEnqueuer::default());
         let handler = super::super::tests::integration_handler(db.clone(), PR)
             .with_feature_flags(flags)
@@ -2429,6 +2564,7 @@ mod observation_seam_tests {
             workspace.path().join("feature-flags.toml"),
         ));
         flags.load().unwrap();
+        flags.set("pr_inference_recovery_only", false).unwrap();
         let enqueuer = Arc::new(RecordingBatchEnqueuer::default());
         let handler = super::super::tests::integration_handler(db.clone(), PR)
             .with_feature_flags(flags)

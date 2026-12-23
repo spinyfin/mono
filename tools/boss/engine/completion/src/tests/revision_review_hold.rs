@@ -153,11 +153,7 @@ impl ReviewBatchEnqueuer for MetadataUnreadable {
 }
 
 fn test_flags(path: &std::path::Path) -> Arc<crate::feature_flags::FeatureFlagsStore> {
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-        path.join("feature-flags.toml"),
-    ));
-    flags.load().unwrap();
-    flags
+    super::legacy_inference_flags(path)
 }
 
 struct Scene {

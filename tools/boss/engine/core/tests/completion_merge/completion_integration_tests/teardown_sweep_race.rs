@@ -311,7 +311,10 @@ async fn sweep_does_not_reap_a_worker_whose_pane_teardown_is_in_flight() {
                 .with_base(boss_engine_runtime::work::PrBaseVerdict::DefaultBranch),
         ))
         .with_branch_verifier(StubBranchVerifier::ok("boss/test"))
-        .with_teardown_registry(teardown_registry.clone()),
+        .with_teardown_registry(teardown_registry.clone())
+        .with_feature_flags(boss_engine_completion::test_support::legacy_inference_flags(
+            workspace.path(),
+        )),
     );
 
     // Drive the Stop-hook PR-completion path. `Done` (merged) is used so
@@ -422,7 +425,10 @@ async fn sweep_does_not_reap_a_worker_behind_a_slow_cube_release() {
                 .with_base(boss_engine_runtime::work::PrBaseVerdict::DefaultBranch),
         ))
         .with_branch_verifier(StubBranchVerifier::ok("boss/test"))
-        .with_teardown_registry(teardown_registry.clone()),
+        .with_teardown_registry(teardown_registry.clone())
+        .with_feature_flags(boss_engine_completion::test_support::legacy_inference_flags(
+            workspace.path(),
+        )),
     );
 
     let mut completion = tokio::spawn({
@@ -511,7 +517,10 @@ async fn pr_completion_teardown_runs_pane_then_driver_then_cube() {
         boss_engine_runtime::work::FakePrStateChecker::always(boss_engine_runtime::work::PrOpenState::Merged)
             .with_base(boss_engine_runtime::work::PrBaseVerdict::DefaultBranch),
     ))
-    .with_branch_verifier(StubBranchVerifier::ok("boss/test"));
+    .with_branch_verifier(StubBranchVerifier::ok("boss/test"))
+    .with_feature_flags(boss_engine_completion::test_support::legacy_inference_flags(
+        workspace.path(),
+    ));
 
     boss_engine_runtime::driver_teardown::test_hooks::reset();
     handler

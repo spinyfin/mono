@@ -197,9 +197,13 @@ impl WorkerCompletionHandler {
     /// method returns `NotRetired(None)` so the nudge fires as before —
     /// safe fallback.
     ///
-    /// Anti-re-entrancy: the attempt is marked `succeeded` before
-    /// `finalize_pr_transition` runs, so a concurrent sweep cannot
-    /// dispatch a new attempt for the same parent-chore signal.
+    /// Attempt, parent-chore, queue and lease retirement run only after
+    /// [`Self::finalize_pr_transition`] returns a completed PR outcome
+    /// ([`StopOutcome::PrDetected`], [`StopOutcome::PrMerged`],
+    /// [`StopOutcome::ReviewerEnqueued`], or [`StopOutcome::AlreadyTerminal`]).
+    /// Deferrals and failures (`AwaitingRunDoneDeclaration`, `DbError`,
+    /// `DetectorFailed`, and so on) leave the ledger untouched so a
+    /// concurrent sweep still sees the blocking signal.
     pub(super) async fn try_retire_cleared_blocking_signal(
         &self,
         execution_id: &str,
@@ -332,96 +336,8 @@ impl WorkerCompletionHandler {
                 execution_id,
                 attempt_id = %attempt.id,
                 bound_pr_url,
-                "stop event: conflict already cleared — retiring attempt without nudging"
+                "stop event: conflict already cleared — completing only if authority allows"
             );
-            // Mark the attempt succeeded.
-            match self.work_db.mark_conflict_resolution_succeeded(&attempt.id, None) {
-                Ok(Some(succeeded)) => {
-                    // Release old-style cube lease on the attempt (null for
-                    // new Phase 3 revision-backed attempts).
-                    if let Some(lease_id) = succeeded.cube_lease_id.as_deref()
-                        && let Err(err) = self.cube_client.release_workspace(lease_id).await
-                    {
-                        tracing::debug!(
-                            attempt_id = %attempt.id,
-                            lease_id,
-                            ?err,
-                            "signal-cleared: conflict lease release failed \
-                             (likely already released)",
-                        );
-                    }
-                    self.publisher
-                        .publish_frontend_event_on_product(
-                            &product_id,
-                            FrontendEvent::ConflictResolutionSucceeded {
-                                attempt: self.work_db.remediation_entry(succeeded.list_entry()),
-                                product_id: product_id.clone(),
-                                work_item_id: parent_chore_id.clone(),
-                                attempt_id: succeeded.id.clone(),
-                                pr_url: bound_pr_url.to_owned(),
-                            },
-                        )
-                        .await;
-                }
-                Ok(None) => {
-                    tracing::debug!(
-                        attempt_id = %attempt.id,
-                        "signal-cleared: conflict attempt already terminal"
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        attempt_id = %attempt.id,
-                        ?err,
-                        "signal-cleared: failed to mark conflict_resolution succeeded"
-                    );
-                }
-            }
-            // Snap parent chore back to in_review.
-            match self.work_db.clear_chore_blocked_merge_conflict_for_attempt(
-                &parent_chore_id,
-                bound_pr_url,
-                &attempt.id,
-            ) {
-                Ok(Some(_)) => {
-                    self.publisher
-                        .publish_work_item_changed(&product_id, &parent_chore_id, "merge_conflict_resolved")
-                        .await;
-                }
-                Ok(None) => {
-                    // WHERE guard missed — parent was already moved (e.g.
-                    // by a concurrent sweep or human). Fine.
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        work_item_id = %parent_chore_id,
-                        ?err,
-                        "signal-cleared: failed to clear blocked: merge_conflict"
-                    );
-                }
-            }
-            // The attempt is terminal from here, so the merge poller's next
-            // clean probe finds nothing left to retire and never reaches its
-            // own queue hand-back. A PR whose queue slot the conflict lane
-            // was holding has to be released for resubmission now, or it
-            // stays out of the merge queue with the conflict already gone.
-            match self.work_db.mark_active_trunk_intent_awaiting_resubmit(
-                &parent_chore_id,
-                &[crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT],
-            ) {
-                Ok(true) => tracing::info!(
-                    execution_id,
-                    work_item_id = %parent_chore_id,
-                    bound_pr_url,
-                    "signal-cleared: released the PR's merge-queue slot for resubmission",
-                ),
-                Ok(false) => {}
-                Err(err) => tracing::warn!(
-                    work_item_id = %parent_chore_id,
-                    ?err,
-                    "signal-cleared: failed to release the PR's merge-queue slot for resubmission"
-                ),
-            }
             let outcome = self
                 .finalize_pr_transition(
                     execution_id,
@@ -430,13 +346,19 @@ impl WorkerCompletionHandler {
                     "stop_conflict_cleared",
                 )
                 .await;
-            // Return the distinct outcome so tests and logs can identify this path.
-            return BlockingSignalOutcome::Retired(match outcome {
-                StopOutcome::PrDetected { pr_url } | StopOutcome::PrMerged { pr_url } => {
-                    StopOutcome::SignalAlreadyCleared { pr_url }
-                }
-                other => other,
-            });
+            return BlockingSignalOutcome::Retired(
+                Self::retire_cleared_signal_if_transition_completed(outcome, async {
+                    self.retire_cleared_conflict_attempt(
+                        execution_id,
+                        attempt,
+                        &parent_chore_id,
+                        &product_id,
+                        bound_pr_url,
+                    )
+                    .await;
+                })
+                .await,
+            );
         }
 
         // --- CI signal check ---
@@ -448,55 +370,8 @@ impl WorkerCompletionHandler {
                 execution_id,
                 attempt_id = %attempt.id,
                 bound_pr_url,
-                "stop event: CI already cleared — retiring attempt without nudging"
+                "stop event: CI already cleared — completing only if authority allows"
             );
-            match self.work_db.mark_ci_remediation_succeeded(&attempt.id, None) {
-                Ok(Some(succeeded)) => {
-                    self.publisher
-                        .publish_frontend_event_on_product(
-                            &product_id,
-                            FrontendEvent::CiRemediationSucceeded {
-                                attempt: self.work_db.remediation_entry(succeeded.list_entry()),
-                                product_id: product_id.clone(),
-                                work_item_id: parent_chore_id.clone(),
-                                attempt_id: attempt.id.clone(),
-                                pr_url: bound_pr_url.to_owned(),
-                            },
-                        )
-                        .await;
-                }
-                Ok(None) => {
-                    tracing::debug!(
-                        attempt_id = %attempt.id,
-                        "signal-cleared: CI attempt already terminal"
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        attempt_id = %attempt.id,
-                        ?err,
-                        "signal-cleared: failed to mark ci_remediation succeeded"
-                    );
-                }
-            }
-            match self
-                .work_db
-                .clear_chore_blocked_ci_failure(&parent_chore_id, bound_pr_url)
-            {
-                Ok(Some(_)) => {
-                    self.publisher
-                        .publish_work_item_changed(&product_id, &parent_chore_id, "ci_failure_resolved")
-                        .await;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        work_item_id = %parent_chore_id,
-                        ?err,
-                        "signal-cleared: failed to clear blocked: ci_failure"
-                    );
-                }
-            }
             let outcome = self
                 .finalize_pr_transition(
                     execution_id,
@@ -505,12 +380,13 @@ impl WorkerCompletionHandler {
                     "stop_ci_cleared",
                 )
                 .await;
-            return BlockingSignalOutcome::Retired(match outcome {
-                StopOutcome::PrDetected { pr_url } | StopOutcome::PrMerged { pr_url } => {
-                    StopOutcome::SignalAlreadyCleared { pr_url }
-                }
-                other => other,
-            });
+            return BlockingSignalOutcome::Retired(
+                Self::retire_cleared_signal_if_transition_completed(outcome, async {
+                    self.retire_cleared_ci_attempt(attempt, &parent_chore_id, &product_id, bound_pr_url)
+                        .await;
+                })
+                .await,
+            );
         }
 
         // Neither signal cleared this pass — hand the caller whatever probe
@@ -519,5 +395,186 @@ impl WorkerCompletionHandler {
         // re-deriving the parent attempt and re-probing GitHub for state
         // this method just observed.
         Self::blocking_signal_not_retired(Some(Box::new(ConflictSignalPrefetch { probe })))
+    }
+
+    /// Completed PR-transition outcomes from [`Self::finalize_pr_transition`].
+    /// Retirement of the blocking-signal ledger runs only for these so
+    /// deferrals stay side-effect free.
+    fn cleared_signal_transition_completed(outcome: &StopOutcome) -> bool {
+        matches!(
+            outcome,
+            StopOutcome::PrDetected { .. }
+                | StopOutcome::PrMerged { .. }
+                | StopOutcome::ReviewerEnqueued { .. }
+                | StopOutcome::AlreadyTerminal
+        )
+    }
+
+    /// Retire the cleared conflict/CI ledger when finalize completed, then
+    /// map `PrDetected`/`PrMerged` onto [`StopOutcome::SignalAlreadyCleared`].
+    /// [`StopOutcome::ReviewerEnqueued`] and [`StopOutcome::AlreadyTerminal`]
+    /// stay as the caller-visible outcome.
+    async fn retire_cleared_signal_if_transition_completed(
+        outcome: StopOutcome,
+        retire: impl std::future::Future<Output = ()>,
+    ) -> StopOutcome {
+        if !Self::cleared_signal_transition_completed(&outcome) {
+            return outcome;
+        }
+        retire.await;
+        match outcome {
+            StopOutcome::PrDetected { pr_url } | StopOutcome::PrMerged { pr_url } => {
+                StopOutcome::SignalAlreadyCleared { pr_url }
+            }
+            other => other,
+        }
+    }
+
+    async fn retire_cleared_conflict_attempt(
+        &self,
+        execution_id: &str,
+        attempt: &crate::work::ConflictResolution,
+        parent_chore_id: &str,
+        product_id: &str,
+        bound_pr_url: &str,
+    ) {
+        match self.work_db.mark_conflict_resolution_succeeded(&attempt.id, None) {
+            Ok(Some(succeeded)) => {
+                // Release old-style cube lease on the attempt (null for
+                // new Phase 3 revision-backed attempts).
+                if let Some(lease_id) = succeeded.cube_lease_id.as_deref()
+                    && let Err(err) = self.cube_client.release_workspace(lease_id).await
+                {
+                    tracing::debug!(
+                        attempt_id = %attempt.id,
+                        lease_id,
+                        ?err,
+                        "signal-cleared: conflict lease release failed \
+                         (likely already released)",
+                    );
+                }
+                self.publisher
+                    .publish_frontend_event_on_product(
+                        product_id,
+                        FrontendEvent::ConflictResolutionSucceeded {
+                            attempt: self.work_db.remediation_entry(succeeded.list_entry()),
+                            product_id: product_id.to_owned(),
+                            work_item_id: parent_chore_id.to_owned(),
+                            attempt_id: succeeded.id.clone(),
+                            pr_url: bound_pr_url.to_owned(),
+                        },
+                    )
+                    .await;
+            }
+            Ok(None) => {
+                tracing::debug!(
+                    attempt_id = %attempt.id,
+                    "signal-cleared: conflict attempt already terminal"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    attempt_id = %attempt.id,
+                    ?err,
+                    "signal-cleared: failed to mark conflict_resolution succeeded"
+                );
+            }
+        }
+        match self
+            .work_db
+            .clear_chore_blocked_merge_conflict_for_attempt(parent_chore_id, bound_pr_url, &attempt.id)
+        {
+            Ok(Some(_)) => {
+                self.publisher
+                    .publish_work_item_changed(product_id, parent_chore_id, "merge_conflict_resolved")
+                    .await;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    work_item_id = %parent_chore_id,
+                    ?err,
+                    "signal-cleared: failed to clear blocked: merge_conflict"
+                );
+            }
+        }
+        // The attempt is terminal from here, so the merge poller's next
+        // clean probe finds nothing left to retire and never reaches its
+        // own queue hand-back. A PR whose queue slot the conflict lane
+        // was holding has to be released for resubmission now, or it
+        // stays out of the merge queue with the conflict already gone.
+        match self.work_db.mark_active_trunk_intent_awaiting_resubmit(
+            parent_chore_id,
+            &[crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT],
+        ) {
+            Ok(true) => tracing::info!(
+                execution_id,
+                work_item_id = %parent_chore_id,
+                bound_pr_url,
+                "signal-cleared: released the PR's merge-queue slot for resubmission",
+            ),
+            Ok(false) => {}
+            Err(err) => tracing::warn!(
+                work_item_id = %parent_chore_id,
+                ?err,
+                "signal-cleared: failed to release the PR's merge-queue slot for resubmission"
+            ),
+        }
+    }
+
+    async fn retire_cleared_ci_attempt(
+        &self,
+        attempt: &crate::work::CiRemediation,
+        parent_chore_id: &str,
+        product_id: &str,
+        bound_pr_url: &str,
+    ) {
+        match self.work_db.mark_ci_remediation_succeeded(&attempt.id, None) {
+            Ok(Some(succeeded)) => {
+                self.publisher
+                    .publish_frontend_event_on_product(
+                        product_id,
+                        FrontendEvent::CiRemediationSucceeded {
+                            attempt: self.work_db.remediation_entry(succeeded.list_entry()),
+                            product_id: product_id.to_owned(),
+                            work_item_id: parent_chore_id.to_owned(),
+                            attempt_id: attempt.id.clone(),
+                            pr_url: bound_pr_url.to_owned(),
+                        },
+                    )
+                    .await;
+            }
+            Ok(None) => {
+                tracing::debug!(
+                    attempt_id = %attempt.id,
+                    "signal-cleared: CI attempt already terminal"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    attempt_id = %attempt.id,
+                    ?err,
+                    "signal-cleared: failed to mark ci_remediation succeeded"
+                );
+            }
+        }
+        match self
+            .work_db
+            .clear_chore_blocked_ci_failure(parent_chore_id, bound_pr_url)
+        {
+            Ok(Some(_)) => {
+                self.publisher
+                    .publish_work_item_changed(product_id, parent_chore_id, "ci_failure_resolved")
+                    .await;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    work_item_id = %parent_chore_id,
+                    ?err,
+                    "signal-cleared: failed to clear blocked: ci_failure"
+                );
+            }
+        }
     }
 }

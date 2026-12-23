@@ -92,7 +92,7 @@ impl WorkerCompletionHandler {
             );
         }
         if let Some(outcome) = self
-            .finalize_metadata_only_revision_if_ready(execution_id, bound_pr_url)
+            .finalize_metadata_only_revision_if_ready(execution_id, bound_pr_url, "metadata_only_fix")
             .await
         {
             return Some(outcome);
@@ -132,6 +132,7 @@ impl WorkerCompletionHandler {
         &self,
         execution_id: &str,
         bound_pr_url: &str,
+        source: &'static str,
     ) -> Option<StopOutcome> {
         let probe = match self.merge_probe.probe(bound_pr_url).await {
             Ok(p) => p,
@@ -177,7 +178,7 @@ impl WorkerCompletionHandler {
             _ => return None,
         };
         Some(
-            self.finalize_pr_transition(execution_id, bound_pr_url.to_owned(), target, "metadata_only_fix")
+            self.finalize_pr_transition(execution_id, bound_pr_url.to_owned(), target, source)
                 .await,
         )
     }
@@ -292,16 +293,12 @@ impl WorkerCompletionHandler {
         // per-kind evidence question. With `run_done_proposals_seam` on,
         // it may not until the worker has said so itself.
         //
-        // Scoped to the health-alone arm deliberately. The merged,
-        // merge-queue and conflict-cleared arms below are untouched by this
-        // gate, because each of them is a real state change or proof the
-        // deliverable has passed out of the worker's hands — waiting for a
-        // declaration there would hang a run over a PR that has already
-        // merged, which no declaration can un-merge. It is only the
-        // "open + mergeable + CI clean" predicate that is trivially true
-        // for a run dispatched into an already-healthy PR, and therefore
-        // only that one that needs the worker to distinguish "delivered"
-        // from "has not started".
+        // This health-alone gate does not apply to merged, merge-queue,
+        // or conflict-cleared evidence. Those arms still pass through the
+        // shared recovery-only authority check in finalization: a live,
+        // undeclared worker must declare completion even if its PR merged.
+        // With recovery-only enforcement off, their legacy inference
+        // behaviour is preserved.
         //
         // Only `delivered` satisfies the arm — not merely "some declaration
         // exists". The other two outcomes are the worker actively
@@ -644,9 +641,21 @@ impl WorkerCompletionHandler {
         }
     }
 
-    /// Whether a purely evidence-based finalize (a captured/verified PR URL,
-    /// with no run_done declaration behind it) may carry the decision for a
-    /// non-revision ("primary") execution right now.
+    /// Whether a purely evidence-based finalize (a captured/verified PR URL)
+    /// may carry the decision for a non-revision ("primary") execution right
+    /// now.
+    ///
+    /// A URL proves the PR exists, never that the worker declared a
+    /// successful delivery. `recheck_for_pr` and `on_stop_inner`'s
+    /// staged-URL / proposal arms both call this before finalizing a
+    /// primary execution off captured evidence.
+    ///
+    /// With recovery-only enforcement on, an undeclared run falls through
+    /// to the shared final-transition authority gate (confirmed-dead
+    /// recovery and its accounting). A stamped outcome other than
+    /// `delivered` still returns false, so those declarations stay with
+    /// [`Self::await_run_done_declaration`] rather than completing as a
+    /// successful delivery. With it off, retains the legacy early gate.
     ///
     /// Shares the exact `worker_proposals` + `run_done_proposals_seam` gate
     /// [`Self::evaluate_satisfied_deliverable_on_stop`]'s health-alone arm
@@ -654,21 +663,51 @@ impl WorkerCompletionHandler {
     /// full rationale): with the seam off, every declaration read is a
     /// no-op and this always returns `true` — the legacy inference-only
     /// behaviour. With the seam on, only a `delivered` declaration may
-    /// carry a primary execution's staged-URL finalize; `recheck_for_pr`
-    /// and `on_stop_inner`'s staged-URL arms both call this before
-    /// finalizing a primary execution purely off a captured PR URL — a URL
-    /// proves the PR exists, never that the worker declared the run over.
-    pub(super) fn primary_staged_url_may_finalize(&self, execution_id: &str) -> bool {
+    /// carry a primary execution's staged-URL finalize.
+    pub(super) fn primary_staged_url_may_finalize(
+        &self,
+        execution_id: &str,
+        pr_url: &str,
+        source: crate::recovery::RecoverySource,
+    ) -> bool {
+        let recovery_only = self.feature_flags.worker_terminal_policy().inference_recovery_only;
         let declaration_required = self.feature_flags.worker_terminal_policy().run_done;
-        if !declaration_required {
-            return true;
-        }
         match self.work_db.execution_run_done_outcome(execution_id) {
-            Ok(outcome) => outcome == Some(boss_protocol::RunDoneOutcome::Delivered),
+            Ok(outcome) => {
+                if recovery_only {
+                    // Undeclared evidence reaches the shared authority gate.
+                    // A non-delivery stamp must not: Blocked / no-changes-needed
+                    // / waiting-prerequisites are answers that the run is not a
+                    // successful delivery.
+                    let allowed = outcome == Some(boss_protocol::RunDoneOutcome::Delivered) || outcome.is_none();
+                    if !allowed {
+                        crate::recovery::record_deferred(
+                            &self.metrics,
+                            source,
+                            crate::recovery::RecoveryReason::NonDeliveryDeclaration,
+                            execution_id,
+                            pr_url,
+                        );
+                    }
+                    return allowed;
+                }
+                if !declaration_required {
+                    return true;
+                }
+                outcome == Some(boss_protocol::RunDoneOutcome::Delivered)
+            }
             Err(err) => {
-                // Fails OPEN, matching every other proposals-first read in
-                // this subsystem (see `evaluate_satisfied_deliverable_on_stop`):
-                // a storage error must not hold a finished run open forever.
+                if recovery_only {
+                    tracing::warn!(
+                        execution_id,
+                        ?err,
+                        "primary staged-url finalize gate: declaration lookup failed; refusing \
+                         inferred finalize while recovery-only enforcement is on",
+                    );
+                    return false;
+                }
+                // Flag-off retains the legacy fail-open: a storage error must
+                // not hold a finished run open forever.
                 tracing::warn!(
                     execution_id,
                     ?err,

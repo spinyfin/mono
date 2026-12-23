@@ -1955,6 +1955,10 @@ impl ServerState {
         .with_dispatch_events(dispatch_events.clone())
         .with_staged_pr_urls(background.staged_pr_urls.clone())
         .with_live_worker_states(live_worker_states_for_completion.clone())
+        .with_recovery_liveness(boss_engine_runtime::completion_adapters::recovery_liveness(
+            work_db.clone(),
+            live_worker_states_for_completion.clone(),
+        ))
         .with_staged_revision_pushes(background.staged_revision_pushes.clone())
         .with_staged_proposal_channel_errors(background.staged_proposal_channel_errors.clone())
         .with_staged_unobserved_commands(background.staged_unobserved_commands.clone())

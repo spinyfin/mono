@@ -1140,8 +1140,14 @@ impl WorkerCompletionHandler {
             pr_url = %pr_url,
             "auto-nudge: dropping retained produce-a-PR intent — a PR is now staged or bound",
         );
+        if self.feature_flags.worker_terminal_policy().inference_recovery_only {
+            // PR discovery retires the stale nudge, but only the validated
+            // shared decision can authorize recovery or retain a declaration
+            // ask. Re-enter it instead of dropping the recurring intent.
+            return StaleNoPr::Handled(Some(Box::pin(self.recheck_for_pr(&execution.id)).await));
+        }
         if execution.kind != ExecutionKind::RevisionImplementation
-            && !self.primary_staged_url_may_finalize(&execution.id)
+            && !self.primary_staged_url_may_finalize(&execution.id, &pr_url, crate::recovery::RecoverySource::Poller)
         {
             return StaleNoPr::Handled(Some(self.await_run_done_declaration(execution, &pr_url, false).await));
         }

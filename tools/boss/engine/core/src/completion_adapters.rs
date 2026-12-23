@@ -30,6 +30,48 @@ pub fn completion_collaborators() -> CompletionCollaborators {
     )
 }
 
+/// Host recovery-liveness adapter. The in-memory registry is authoritative
+/// while the engine has the worker registered; after a restart or a crash,
+/// the durable `work_runs.shell_pid` probe decides whether a survivor remains.
+/// Unknown stays unknown — recovery must not turn it into death.
+pub struct CoreRecoveryLiveness {
+    work_db: Arc<WorkDb>,
+    live_states: Arc<crate::live_worker_state::LiveWorkerStateRegistry>,
+}
+
+impl CoreRecoveryLiveness {
+    pub fn new(work_db: Arc<WorkDb>, live_states: Arc<crate::live_worker_state::LiveWorkerStateRegistry>) -> Self {
+        Self { work_db, live_states }
+    }
+}
+
+impl crate::completion::recovery::RecoveryLivenessProbe for CoreRecoveryLiveness {
+    fn recovery_liveness(&self, execution_id: &str) -> crate::completion::recovery::RecoveryWorkerLiveness {
+        use crate::completion::recovery::RecoveryWorkerLiveness;
+
+        if self.live_states.is_run_live(execution_id) {
+            return RecoveryWorkerLiveness::Alive;
+        }
+        match crate::durable_liveness::probe_execution_worker_within(
+            &self.work_db,
+            execution_id,
+            crate::work::REDISPATCH_PID_TRUST_SECS,
+            boss_engine_utils::epoch_time::now_epoch_secs(),
+        ) {
+            crate::durable_liveness::WorkerProcess::Alive { .. } => RecoveryWorkerLiveness::Alive,
+            crate::durable_liveness::WorkerProcess::Gone { .. } => RecoveryWorkerLiveness::Dead,
+            crate::durable_liveness::WorkerProcess::Unknown => RecoveryWorkerLiveness::Unknown,
+        }
+    }
+}
+
+pub fn recovery_liveness(
+    work_db: Arc<WorkDb>,
+    live_states: Arc<crate::live_worker_state::LiveWorkerStateRegistry>,
+) -> Arc<dyn crate::completion::recovery::RecoveryLivenessProbe> {
+    Arc::new(CoreRecoveryLiveness::new(work_db, live_states))
+}
+
 /// Design-doc pointer maintenance and attention extraction, delegated to the
 /// engine's detectors.
 pub struct CoreDocDetection;
@@ -123,5 +165,183 @@ impl ReviewGuideValidation for CoreReviewGuideValidation {
         check_policy: ConciseCheckPolicy,
     ) -> Result<boss_review_guide::ValidatedGuide> {
         review_guide_validation::validate_at_workspace(db, execution_id, raw, packet, check_policy)
+    }
+}
+
+#[cfg(test)]
+mod recovery_liveness_tests {
+    use super::*;
+    use crate::completion::recovery::{RecoveryLivenessProbe, RecoveryWorkerLiveness};
+    use crate::live_worker_state::LiveWorkerStateRegistry;
+    use crate::test_support::*;
+
+    /// A pid that is guaranteed not to exist: `kill(pid, 0)` returns `ESRCH`.
+    fn dead_pid() -> i64 {
+        4_194_303
+    }
+
+    fn adapter(db: Arc<WorkDb>, states: Arc<LiveWorkerStateRegistry>) -> CoreRecoveryLiveness {
+        CoreRecoveryLiveness::new(db, states)
+    }
+
+    #[test]
+    fn live_registry_slot_is_alive_even_without_a_durable_pid() {
+        let (_dir, db) = open_db();
+        let product_id = create_product(&db);
+        let work_item_id = create_active_chore(&db, &product_id, "test chore");
+        let execution_id = create_ready_chore_execution(&db, work_item_id).id;
+        let db = Arc::new(db);
+        let states = Arc::new(LiveWorkerStateRegistry::new());
+        states.register_spawn(1, &execution_id, "claude", 42, None);
+
+        assert_eq!(
+            adapter(db, states).recovery_liveness(&execution_id),
+            RecoveryWorkerLiveness::Alive
+        );
+    }
+
+    #[test]
+    fn durable_live_pid_is_alive_after_the_registry_is_lost() {
+        let (_dir, db) = open_db();
+        let product_id = create_product(&db);
+        let work_item_id = create_active_chore(&db, &product_id, "test chore");
+        // A restart drops the in-memory registry. Our own pid is by
+        // definition a surviving process.
+        let execution_id = create_spawned_execution(&db, &work_item_id, i64::from(std::process::id()));
+        let db = Arc::new(db);
+        let states = Arc::new(LiveWorkerStateRegistry::new());
+
+        assert_eq!(
+            adapter(db, states).recovery_liveness(&execution_id),
+            RecoveryWorkerLiveness::Alive
+        );
+    }
+
+    #[test]
+    fn durable_dead_pid_authorizes_recovery_after_a_crash() {
+        let (_dir, db) = open_db();
+        let product_id = create_product(&db);
+        let work_item_id = create_active_chore(&db, &product_id, "test chore");
+        let execution_id = create_spawned_execution(&db, &work_item_id, dead_pid());
+        let db = Arc::new(db);
+        let states = Arc::new(LiveWorkerStateRegistry::new());
+
+        assert_eq!(
+            adapter(db, states).recovery_liveness(&execution_id),
+            RecoveryWorkerLiveness::Dead
+        );
+    }
+
+    #[test]
+    fn missing_durable_pid_stays_unknown_instead_of_becoming_death() {
+        let (_dir, db) = open_db();
+        let product_id = create_product(&db);
+        let work_item_id = create_active_chore(&db, &product_id, "test chore");
+        let execution_id = create_ready_chore_execution(&db, work_item_id).id;
+        let db = Arc::new(db);
+        let states = Arc::new(LiveWorkerStateRegistry::new());
+
+        assert_eq!(
+            adapter(db, states).recovery_liveness(&execution_id),
+            RecoveryWorkerLiveness::Unknown
+        );
+    }
+    #[tokio::test]
+    async fn restarted_handler_recovers_durable_dead_pid_through_poller() {
+        use boss_engine_completion::tests::{StubPrDetector, TestHarness, fixture};
+        for enabled in [true, false] {
+            let workspace = tempfile::tempdir().unwrap();
+            let (_dir, db, _, _, execution_id) = fixture(workspace.path());
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_runs SET shell_pid = ?1 WHERE execution_id = ?2",
+                    rusqlite::params![dead_pid(), execution_id],
+                )
+                .unwrap();
+            let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+                workspace.path().join("flags.toml"),
+            ));
+            flags.load().unwrap();
+            flags.set("pr_inference_recovery_only", enabled).unwrap();
+            let states = Arc::new(LiveWorkerStateRegistry::new());
+            let TestHarness {
+                handler,
+                publisher,
+                pane,
+                ..
+            } = TestHarness::new(
+                db.clone(),
+                StubPrDetector::ok(Some("https://github.com/spinyfin/mono/pull/4242")),
+            );
+            let handler = handler
+                .with_feature_flags(flags)
+                .with_live_worker_states(states.clone())
+                .with_recovery_liveness(Arc::new(CoreRecoveryLiveness::new(db.clone(), states)))
+                .with_max_review_cycles(0);
+            crate::merge_poller::run_one_pass(
+                &db,
+                &boss_observation_contracts::NoopMergeProbe,
+                publisher.as_ref(),
+                None,
+                Some(&handler),
+                Some(&crate::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
+            )
+            .await;
+            assert_eq!(
+                db.get_execution(&execution_id).unwrap().status,
+                boss_protocol::ExecutionStatus::Completed
+            );
+            assert_eq!(pane.calls.lock().await.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn poller_keeps_restarted_survivor_with_merged_pr_until_declaration() {
+        use boss_engine_completion::tests::{StubPrDetector, TestHarness, fixture};
+        for enabled in [true, false] {
+            let workspace = tempfile::tempdir().unwrap();
+            let (_dir, db, _, _, execution_id) = fixture(workspace.path());
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_runs SET shell_pid = ?1 WHERE execution_id = ?2",
+                    rusqlite::params![i64::from(std::process::id()), execution_id],
+                )
+                .unwrap();
+            let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+                workspace.path().join("flags.toml"),
+            ));
+            flags.load().unwrap();
+            flags.set("pr_inference_recovery_only", enabled).unwrap();
+            let states = Arc::new(LiveWorkerStateRegistry::new());
+            let TestHarness {
+                handler,
+                publisher,
+                pane,
+                ..
+            } = TestHarness::new(
+                db.clone(),
+                StubPrDetector::ok_status(boss_engine_completion::PrStatus::Merged {
+                    url: "https://github.com/spinyfin/mono/pull/4242".into(),
+                }),
+            );
+            let handler = handler
+                .with_feature_flags(flags)
+                .with_live_worker_states(states.clone())
+                .with_recovery_liveness(Arc::new(CoreRecoveryLiveness::new(db.clone(), states)))
+                .with_max_review_cycles(0);
+            crate::merge_poller::run_one_pass(
+                &db,
+                &boss_observation_contracts::NoopMergeProbe,
+                publisher.as_ref(),
+                None,
+                Some(&handler),
+                Some(&crate::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
+            )
+            .await;
+            assert_eq!(db.get_execution(&execution_id).unwrap().status.is_live(), enabled);
+            assert_eq!(pane.calls.lock().await.is_empty(), enabled);
+        }
     }
 }

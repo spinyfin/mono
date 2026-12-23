@@ -697,6 +697,9 @@ async fn trivial_review_fix_completion_advances_held_intent_and_wakes_reconcilia
                 .finalize_declared_run_done(&execution, boss_protocol::RunDoneOutcome::Delivered)
                 .await
         } else {
+            // Under recovery-only enforcement an undeclared stop is deferred to
+            // the backstop; this case exercises finalize_pr_transition for a declared run.
+            crate::test_support::declare_delivered(&db, &execution);
             handler
                 .finalize_pr_transition(&execution, pr.into(), WorkerPrCompletionTarget::InReview, "test")
                 .await

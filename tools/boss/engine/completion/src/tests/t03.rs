@@ -102,6 +102,9 @@ async fn recheck_for_pr_late_binds_pr_to_active_task() {
     let (_dir, db, _product_id, chore_id, execution_id) = abandoned_execution_fixture();
     let detector = StubPrDetector::ok(Some("https://github.com/spinyfin/mono/pull/42"));
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector);
+    let metrics = Arc::new(Registry::new());
+    register_metrics(&metrics);
+    let handler = handler.with_metrics(metrics.clone());
 
     let candidate = crate::work::LatePrCandidate {
         execution_id: execution_id.clone(),
@@ -126,6 +129,11 @@ async fn recheck_for_pr_late_binds_pr_to_active_task() {
     // touch the execution row.
     let exec = db.get_execution(&execution_id).unwrap();
     assert_eq!(exec.status, ExecutionStatus::Abandoned);
+    assert_eq!(
+        metrics.counter_value("completion_recovery.late_sweep.binding_repair.completed"),
+        Some(1),
+        "late recovery is binding repair, not run completion"
+    );
 }
 
 /// `recheck_for_pr_late` — the double-spawn-recovery sweep — finalizes
@@ -2703,7 +2711,8 @@ async fn on_stop_staged_url_stamps_contributed_head_before_transient_finalize_fa
     .with_pr_state_checker(open_pr_checker())
     .with_merge_probe(Arc::new(MergeableInFlightProbe))
     .with_branch_verifier(verifier.clone())
-    .with_staged_pr_urls(staged_pr_urls.clone());
+    .with_staged_pr_urls(staged_pr_urls.clone())
+    .with_feature_flags(legacy_inference_flags(workspace.path()));
 
     let outcome = handler.on_stop(&execution_id).await;
 

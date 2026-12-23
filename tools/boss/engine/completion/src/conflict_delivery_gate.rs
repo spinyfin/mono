@@ -3,6 +3,21 @@
 //! `ordinary_revision_skip_mergeability_gate` is enabled. Publication is
 //! still proven independently of mergeability.
 use super::*;
+use crate::recovery::RecoverySource;
+
+/// Mode flags for [`WorkerCompletionHandler::conflict_delivery_decision_with_mode`].
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+pub(super) struct ConflictDeliveryMode<'a> {
+    pub(super) is_no_op: bool,
+    pub(super) contribution: Option<&'a RevisionContributionReason>,
+    pub(super) source: RecoverySource,
+    pub(super) eligible: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+    pub(super) at_stop: bool,
+    /// Recheck recovery authority after GitHub IO. True only for the
+    /// Stop/recovery funnel; declared delivery keeps writing without it.
+    pub(super) recheck_authority: bool,
+}
 
 /// What the conflict-delivery gate decided for a declared or Stop completion.
 #[derive(Debug)]
@@ -56,7 +71,21 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         pr_url: Option<&str>,
     ) -> ConflictDeliveryDecision {
-        on_heap(|| self.conflict_delivery_decision_with_mode(execution, pr_url, false, None)).await
+        on_heap(|| {
+            self.conflict_delivery_decision_with_mode(
+                execution,
+                pr_url,
+                ConflictDeliveryMode {
+                    is_no_op: false,
+                    contribution: None,
+                    source: RecoverySource::BoundPr,
+                    eligible: None,
+                    at_stop: false,
+                    recheck_authority: false,
+                },
+            )
+        })
+        .await
     }
 
     pub(super) async fn conflict_delivery_decision_for_no_op(
@@ -64,27 +93,47 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         pr_url: Option<&str>,
     ) -> ConflictDeliveryDecision {
-        on_heap(|| self.conflict_delivery_decision_with_mode(execution, pr_url, true, None)).await
+        on_heap(|| {
+            self.conflict_delivery_decision_with_mode(
+                execution,
+                pr_url,
+                ConflictDeliveryMode {
+                    is_no_op: true,
+                    contribution: None,
+                    source: RecoverySource::BoundPr,
+                    eligible: None,
+                    at_stop: false,
+                    recheck_authority: false,
+                },
+            )
+        })
+        .await
     }
 
-    /// Reuse the contribution gate's accepted evidence rather than applying a
-    /// second, narrower publication check to Stop-path completions.
+    /// Reuse accepted publication evidence on the Stop/recovery path.
     pub(super) async fn conflict_delivery_decision_after_contribution(
         &self,
         execution: &crate::work::WorkExecution,
         pr_url: Option<&str>,
-        contribution: Option<&RevisionContributionReason>,
+        mode: ConflictDeliveryMode<'_>,
     ) -> ConflictDeliveryDecision {
-        on_heap(|| self.conflict_delivery_decision_with_mode(execution, pr_url, false, contribution)).await
+        on_heap(|| self.conflict_delivery_decision_with_mode(execution, pr_url, mode)).await
     }
 
     async fn conflict_delivery_decision_with_mode(
         &self,
         execution: &crate::work::WorkExecution,
         pr_url: Option<&str>,
-        is_no_op: bool,
-        contribution: Option<&RevisionContributionReason>,
+        mode: ConflictDeliveryMode<'_>,
     ) -> ConflictDeliveryDecision {
+        let ConflictDeliveryMode {
+            is_no_op,
+            contribution,
+            source,
+            eligible,
+            at_stop,
+            recheck_authority,
+        } = mode;
         if execution.kind != ExecutionKind::RevisionImplementation {
             return ConflictDeliveryDecision::Proceed { verified_head: None };
         }
@@ -160,6 +209,17 @@ impl WorkerCompletionHandler {
             self.delivered_revision_head(execution, pr_url, observed_head.clone())
                 .await
         };
+        // Recheck only on the recovery/Stop funnel (`conflict_delivery_decision_after_contribution`).
+        // Declared delivery uses the unguarded entry points and must keep
+        // writing after GitHub IO even when the worker is still live or the
+        // run_done stamp is not yet visible to `completion_authority`.
+        if recheck_authority
+            && let Err(outcome) = self
+                .enforce_completion_authority(execution, pr_url, source, eligible, at_stop, false)
+                .await
+        {
+            return ConflictDeliveryDecision::Unsettled(outcome);
+        }
         if !is_no_op
             && let Some(head) = delivered_head.as_deref()
             && let Err(err) = self.work_db.record_execution_pr_head_after(&execution.id, head)

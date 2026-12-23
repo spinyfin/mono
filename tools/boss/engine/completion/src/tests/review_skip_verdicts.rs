@@ -622,11 +622,7 @@ impl ReviewBatchEnqueuer for PanicsIfCalledEnqueuer {
 }
 
 fn declared_delivery_flags(path: &std::path::Path) -> std::sync::Arc<crate::feature_flags::FeatureFlagsStore> {
-    let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-        path.join("feature-flags.toml"),
-    ));
-    flags.load().unwrap();
-    flags
+    legacy_inference_flags(path)
 }
 
 #[tokio::test]

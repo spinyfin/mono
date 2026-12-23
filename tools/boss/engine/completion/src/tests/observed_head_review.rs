@@ -446,6 +446,11 @@ async fn delivering_a_review_fix_admits_a_review_only_in_the_control_arm() {
                     .finalize_declared_run_done(&execution, boss_protocol::RunDoneOutcome::Delivered)
                     .await;
             } else {
+                // Stop is recovery-only for a live undeclared worker. The hook
+                // path still needs an applied pr-created proposal and run_done
+                // stamp to complete.
+                report_pr_created(&db, &execution, PR);
+                crate::test_support::declare_delivered(&db, &execution);
                 handler.on_stop(&execution).await;
             }
             // A declared delivery admits the review on a background task.
@@ -555,6 +560,10 @@ async fn active_merge_request_admits_review_at_cycle_cap_for_observed_head_and_d
                 .finalize_declared_run_done(&execution, boss_protocol::RunDoneOutcome::Delivered)
                 .await;
         } else {
+            // Under recovery-only enforcement an undeclared stop is deferred to
+            // the backstop; this case exercises the stop path of a declared run.
+            report_pr_created(&db, &execution, PR);
+            crate::test_support::declare_delivered(&db, &execution);
             handler.on_stop(&execution).await;
         }
         for _ in 0..200 {

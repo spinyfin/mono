@@ -36,6 +36,7 @@ impl WorkerCompletionHandler {
             dispatch_events: Arc::new(NoopDispatchEventSink),
             staged_pr_urls: Arc::new(crate::pr_url_capture::StagedPrUrlCache::new()),
             live_worker_states: None,
+            recovery_liveness: Arc::new(crate::recovery::UnknownRecoveryLiveness),
             staged_pr_mid_turn_defer_secs: DEFAULT_STAGED_PR_MID_TURN_DEFER_SECS,
             staged_revision_pushes: Arc::new(crate::pr_url_capture::StagedRevisionPushCache::new()),
             staged_proposal_channel_errors: Arc::new(crate::proposal_channel_error::ProposalChannelErrorTracker::new()),
@@ -343,6 +344,13 @@ impl WorkerCompletionHandler {
     /// Share the app's live worker registry for mid-turn reap detection.
     pub fn with_live_worker_states(mut self, states: Arc<crate::live_worker_state::LiveWorkerStateRegistry>) -> Self {
         self.live_worker_states = Some(states);
+        self
+    }
+
+    /// Wire the host's restart-robust liveness probe. `Unknown` is a safe
+    /// answer: recovery must never turn it into proof of death.
+    pub fn with_recovery_liveness(mut self, liveness: Arc<dyn crate::recovery::RecoveryLivenessProbe>) -> Self {
+        self.recovery_liveness = liveness;
         self
     }
 

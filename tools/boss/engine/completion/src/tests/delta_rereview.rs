@@ -148,8 +148,7 @@ impl MergeProbe for HeadProbe {
 }
 
 fn delta_flags(dir: &std::path::Path) -> Arc<FeatureFlagsStore> {
-    let flags = Arc::new(FeatureFlagsStore::new(dir.join("feature-flags.toml")));
-    flags.load().unwrap();
+    let flags = legacy_inference_flags(dir);
     flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
     flags
 }
