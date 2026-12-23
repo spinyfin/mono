@@ -8,10 +8,11 @@ from pathlib import Path
 from compile_query_graph import (
     closure_contains,
     compile_closure,
-    emit_query_xml,
+    emit_query_jsonproto,
     graph_has_root,
     label_forms,
     parse_graph,
+    parse_graphs,
     synthetic_node,
     verify_walker,
 )
@@ -75,28 +76,28 @@ def verify_guard() -> None:
     valid[CRATE_ROOT] = synthetic_node()
     valid[PRODUCTION_DEP] = synthetic_node()
     valid[TEST_SUPPORT_DEP] = synthetic_node()
-    if boundary_violations(parse_graph(emit_query_xml(valid))):
+    if boundary_violations(parse_graph(emit_query_jsonproto(valid))):
         raise AssertionError("guard rejected valid synthetic graph")
 
     for root in ROOTS:
         for forbidden in FORBIDDEN_LABELS:
             mutated = dict(valid)
             mutated[root] = synthetic_node((CRATE_ROOT, known_dep(root), forbidden))
-            if not boundary_violations(parse_graph(emit_query_xml(mutated))):
+            if not boundary_violations(parse_graph(emit_query_jsonproto(mutated))):
                 raise AssertionError(f"guard missed forbidden dep {forbidden} from {root}")
 
     missing_required = dict(valid)
     missing_required[ROOTS[0]] = synthetic_node()
-    if not boundary_violations(parse_graph(emit_query_xml(missing_required))):
+    if not boundary_violations(parse_graph(emit_query_jsonproto(missing_required))):
         raise AssertionError("guard missed absent crate root and known dep")
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print(f"usage: {sys.argv[0]} <genquery-xml>", file=sys.stderr)
+    if len(sys.argv) < 2:
+        print(f"usage: {sys.argv[0]} <genquery-jsonproto>...", file=sys.stderr)
         return 2
     verify_guard()
-    nodes = parse_graph(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    nodes = parse_graphs(Path(arg).read_text(encoding="utf-8") for arg in sys.argv[1:])
     errors = boundary_violations(nodes)
     if errors:
         print("\n".join(errors), file=sys.stderr)
