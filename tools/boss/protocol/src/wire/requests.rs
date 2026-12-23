@@ -2140,22 +2140,11 @@ remaining_requests! {
         reason: Option<String>,
     },
 
-    /// Manual entry point for the auto-populate Planner/Materializer.
-    /// Builds the same `PlannerInput` the design-PR-merge
-    /// trigger builds — from the project's stored `design_doc_path`,
-    /// fetched live from GitHub — and runs the identical claim →
-    /// pre-seeded check → fetch → plan → validate → apply → audit →
-    /// surface pipeline, stamping `planner_runs.caller = "operator"`.
-    ///
-    /// `dry_run` runs infer + validate and returns the proposal without
-    /// materializing or claiming the per-project idempotency gate — a
-    /// preview of what a real run would do. `force` bypasses the
-    /// pre-seeded refusal (a project that already has implementation
-    /// tasks); the Materializer's `(name, project_id)` dedup makes a
-    /// forced re-populate additive, never destructive. `cap` overrides
-    /// the planner's task-count guardrail (`None` keeps the engine
-    /// default); proposals over the cap are rejected whole. Replies with
-    /// [`FrontendEvent::PlanProjectResult`].
+    /// Materialise a worker-submitted project plan. When no plan exists, an
+    /// explicit request routes recovery to a design worker. `dry_run` only
+    /// validates the stored plan and never creates work. `force` allows
+    /// additive materialisation beside existing tasks; `cap` overrides the
+    /// task-count guardrail. Replies with [`FrontendEvent::PlanProjectResult`].
     PlanProject {
         project_id: String,
         #[serde(default)]

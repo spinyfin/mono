@@ -163,7 +163,6 @@ pub mod host_load;
 pub mod host_timing;
 pub mod legacy_store_cleanup;
 pub mod orphan_sweep;
-pub mod planner;
 pub mod pool_claim_sweep;
 pub mod preserved_cleanup_sweep;
 pub use boss_metrics::population_progress;

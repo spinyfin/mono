@@ -129,7 +129,6 @@ sha2 = { workspace = true }
 toml = { workspace = true }
 
 boss-command-runner = { path = "../../../command-runner" }
-boss-design-doc-fetcher = { path = "../../design-doc-fetcher" }
 boss-pr-review-sources = { path = "../../pr-review-sources" }
 
 [dev-dependencies]

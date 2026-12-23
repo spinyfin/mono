@@ -8,16 +8,7 @@ use boss_work_db::WorkDbTestCreators;
 
 struct OfflineSteps;
 
-#[async_trait]
 impl PopulatorSteps for OfflineSteps {
-    async fn fetch_doc(&self, _: &str, _: &str, _: &str) -> DocFetchOutcome {
-        panic!("stored plans must not fetch a design document");
-    }
-
-    async fn plan(&self, _: &PlannerInput) -> PlannerOutcome {
-        panic!("stored plans must not invoke the planner");
-    }
-
     fn background_coordinator_enabled(&self) -> bool {
         true
     }

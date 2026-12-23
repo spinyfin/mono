@@ -354,7 +354,6 @@ def runtime_libraries():
             "//tools/boss/engine/coordinator-prompt",
             "//tools/boss/engine/coordinator-usage",
             "//tools/boss/engine/day-rotated-log",
-            "//tools/boss/engine/design-doc-fetcher",
             "//tools/boss/engine/design-docs",
             "//tools/boss/engine/deterministic-resolvers",
             "//tools/boss/engine/dispatch",

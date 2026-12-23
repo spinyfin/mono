@@ -1587,12 +1587,8 @@ async fn serve_scoped(
     // so the first design-PR merge it detects can enqueue a populate. Held
     // in a process-wide OnceLock so the merge-trigger hook —
     // deep in the poller's call chain with only a `&WorkDb` — can spawn the
-    // background pass without threading the provider through every signature.
-    // It is the same utility-model provider the live-status summarizer uses;
-    // a provider that resolves no credential degrades auto-populate to
-    // "pointer set, tasks not auto-created" with an attention item.
+    // background pass without threading its publisher through every signature.
     boss_engine_runtime::populator::install(boss_engine_runtime::populator::PopulatorConfig {
-        utility: server_state.utility_model.clone(),
         max_tasks: boss_engine_runtime::populator::DEFAULT_MAX_TASKS,
         publisher: server_state.publisher.clone(),
         feature_flags: server_state.feature_flags.clone(),

@@ -3,11 +3,10 @@
 //!
 //! When a design worker has submitted a validated project plan via
 //! `boss propose project-plan`, the Populator reads that stored plan directly
-//! from SQLite instead of fetching the markdown design doc from GitHub and
-//! calling the LLM Planner. Re-validation checks the design task's current PR
+//! from SQLite. Re-validation checks the design task's current PR
 //! binding, current project graph, and `max_tasks`; a plan submitted for a
 //! different PR, a cycle, or an over-cap plan fails loudly rather than
-//! silently falling back to LLM document parsing. Changes published to the
+//! inferring replacement work. Changes published to the
 //! same PR after submission are not detectable from the URL binding alone.
 
 use std::collections::{HashMap, HashSet};
@@ -29,13 +28,11 @@ use crate::work::{PlannerRunPatch, WorkDb};
 use super::{AttemptPlanParams, DEFAULT_DOC_REF, PlanAttempt, PopulateOutcome};
 
 /// `planner_runs.model` value recorded when the Populator materialises tasks
-/// deterministically from a stored `project_plan_proposals` row instead of
-/// invoking the LLM Planner.
+/// deterministically from a stored `project_plan_proposals` row.
 pub const PLANNER_MODEL_PROJECT_PLAN: &str = "project_plan_proposal";
 
 /// Validate a stored [`ProjectPlanRecord`] against current project state and
-/// convert it into a materialisable [`PlannerOutput`] without touching GitHub
-/// or the LLM Planner.
+/// convert it into a materialisable [`PlannerOutput`] without fetching documents or inferring work.
 pub(super) fn attempt_stored_project_plan(
     db: &WorkDb,
     params: &AttemptPlanParams<'_>,
@@ -405,7 +402,7 @@ pub(super) fn project_plan_to_planner_output(
             }
             description = description.trim_end().to_owned();
         }
-        crate::planner::insert_footprint_block(&mut description, &footprint_brief);
+        insert_footprint_block(&mut description, &footprint_brief);
         description.push_str(&effort_line);
 
         tasks.push(ProposedTask {
@@ -447,4 +444,13 @@ pub(super) fn project_plan_to_planner_output(
         notes: plan.notes.clone(),
         effort_audit,
     }
+}
+
+fn insert_footprint_block(description: &mut String, brief: &str) {
+    // Task insertion lifts the effort audit into columns and removes its footer.
+    let at = description.find("[effort-classification]").unwrap_or(description.len());
+    description.insert_str(
+        at,
+        &format!("\n\nExpected implementation footprint (from the design):\n{brief}\n\n"),
+    );
 }

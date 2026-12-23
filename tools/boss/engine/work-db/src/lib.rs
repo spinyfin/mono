@@ -922,6 +922,7 @@ mod preserved_cleanup;
 mod preserved_work;
 mod products_design;
 mod progression;
+mod project_plan_recovery;
 pub mod project_plans;
 mod project_postmortem;
 mod prompt_confirmation;

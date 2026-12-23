@@ -1760,7 +1760,6 @@ dependencies = [
  "boss-coordinator-usage",
  "boss-cost-pricing",
  "boss-cost-report",
- "boss-design-doc-fetcher",
  "boss-deterministic-resolvers",
  "boss-dispatch-events",
  "boss-dispatch-reader",
