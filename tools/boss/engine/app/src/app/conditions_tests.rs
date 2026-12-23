@@ -646,6 +646,9 @@ fn old_ci_infra_classifications_do_not_prove_a_fleet_stall() {
         .collect();
     let conditions = aggregate_conditions(
         ConditionInputs {
+            agy_credit_aware: false,
+            claude_credit_aware: false,
+            codex_credit_aware: false,
             cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &BTreeMap::new(),
@@ -653,6 +656,7 @@ fn old_ci_infra_classifications_do_not_prove_a_fleet_stall() {
             spawn_streaks: &[],
             active_ci_infra: &rows,
             ci_stall: None,
+            bedrock_throttle: None,
         },
         &tracker,
         now,
@@ -688,6 +692,9 @@ fn ci_infra_condition_carries_background_coordinator_explanation() {
         .build()];
     let conditions = aggregate_conditions(
         ConditionInputs {
+            agy_credit_aware: false,
+            claude_credit_aware: false,
+            codex_credit_aware: false,
             cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &BTreeMap::new(),
@@ -695,6 +702,7 @@ fn ci_infra_condition_carries_background_coordinator_explanation() {
             spawn_streaks: &[],
             active_ci_infra: &rows,
             ci_stall: None,
+            bedrock_throttle: None,
         },
         &tracker,
         now,
