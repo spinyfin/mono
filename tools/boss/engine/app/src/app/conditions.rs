@@ -372,9 +372,7 @@ fn ci_stalled_condition(stall: &CiStallState) -> EngineCondition {
     EngineCondition::builder()
         .kind(ConditionKind::CiStalled)
         .owner_action_required(true)
-        .handling_summary(
-            "CI has stopped moving across multiple PRs — inspect provider and runner health",
-        )
+        .handling_summary("CI has stopped moving across multiple PRs — inspect provider and runner health")
         .fleet_evidence(boss_protocol::FleetConditionEvidence::CiStalled {
             waiting_pr_urls: stall.waiting_pr_urls.clone(),
             auto_retried_prs: stall.auto_retried_prs,
