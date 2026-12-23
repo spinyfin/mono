@@ -23,6 +23,7 @@ alias(
         ":linux_arm64": "@promtool_linux_arm64//:promtool",
         ":linux_amd64": "@promtool_linux_amd64//:promtool",
     }),
+    visibility = ["//tools/remote-execution/grafana:__pkg__"],
 )
 
 sh_test(

@@ -389,6 +389,14 @@ class Wave:
 
 def rarity(labels):
     """Failure-like series happen far less often than successful ones."""
+    if labels.get("lookup") == "read" and labels.get("result") == "miss":
+        # A blob is normally read only once it is known to be there. An action
+        # is looked up to find out, and often has no stored result.
+        cache = labels.get("cache_type", "")
+        if cache.startswith("cas"):
+            return 0.005
+        if cache == "ac":
+            return 1.5
     if labels.get("rpc_grpc_status_code", "0") != "0" or labels.get("result") == "miss":
         return 0.2
     bad = re.compile(r"KILLED|timeout|fail|cancel|rejected")
@@ -489,7 +497,13 @@ def is_age(name):
     return re.search(r"(^|_)age(_|$)", name) is not None
 
 
+# The NativeLink output size histograms' own bounds: dashboards select them by `le`.
+OUTPUT_SIZE_BUCKETS = [1024, 10240, 102400, 1048576, 10485760, 104857600, 1073741824, 10737418240]
+
+
 def buckets_for(name):
+    if name.endswith("output_size_bytes"):
+        return OUTPUT_SIZE_BUCKETS
     if "bytes" in name:
         return [2.0**n for n in range(20, 36)]
     if is_age(name):
@@ -500,6 +514,8 @@ def buckets_for(name):
 def typical_observation(base, seed):
     """Median observed value of the histogram or summary called `base`."""
     value = random.Random(hashlib.sha256(seed.encode()).digest()).uniform
+    if base.endswith("output_size_bytes"):
+        return value(2e5, 8e5)
     if "bytes" in base:
         return value(5e7, 8e8)
     if is_age(base):
@@ -507,6 +523,14 @@ def typical_observation(base, seed):
     if re.search(r"rpc|keepalive|status", base):
         return value(0.05, 2)
     return value(3, 45)
+
+
+def format_bound(bound):
+    """An `le` value as a Go exporter writes it, so that exact matchers hit it."""
+    if bound < 1e6:
+        return f"{bound:g}"
+    mantissa, _, exponent = f"{bound:.16e}".partition("e")
+    return f"{mantissa.rstrip('0').rstrip('.')}e{exponent}"
 
 
 def format_value(value):
@@ -564,9 +588,11 @@ def write_openmetrics(out, dashboard, anchor, overrides=None):
                 totals.append(total)
             if name.endswith("_bucket"):
                 median = typical_observation(base, seed)
+                # Output sizes have a long tail: a wider spread than durations.
+                spread = 2.0 if base.endswith("output_size_bytes") else 0.8
                 for bound in buckets_for(base):
-                    share = 1 / (1 + math.exp(-math.log(bound / median) / 0.8))
-                    emit(name, {**labels, "le": f"{bound:g}"}, [int(t * share) for t in totals])
+                    share = 1 / (1 + math.exp(-math.log(bound / median) / spread))
+                    emit(name, {**labels, "le": format_bound(bound)}, [int(t * share) for t in totals])
                 emit(name, {**labels, "le": "+Inf"}, [int(t) for t in totals])
             elif name.endswith("_sum"):
                 mean = typical_observation(base, seed) * 1.4
