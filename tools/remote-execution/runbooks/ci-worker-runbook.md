@@ -14,7 +14,7 @@ classes:
   azure-spot:
     {
       os: linux,
-      notes: "Post-provisioning Azure Spot Standard_D16ads_v5 (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe SSD); remote-execution worker only",
+      notes: "Azure Spot Standard_D16ads_v5 (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe SSD); remote-execution worker only",
     }
 hosts:
   gravitas: { class: mac-studio, os: mac, notes: "28 slots, 4 macos-arm64 + 2 bazel-any agents" }
@@ -76,7 +76,7 @@ hosts:
 
 # CI worker host runbook (macOS and Linux)
 
-How to bring a new machine into the CI build farm, as a Buildkite agent host, a NativeLink remote-execution worker for the hub on `headcrash`, and a monitored node on the tailnet. It covers Apple silicon Macs (Mac minis and Mac Studios), local x86-64 Linux mini PCs on Ubuntu Server (`beelink-ser`, `nuc11`), and a post-provisioning Azure Spot Linux worker path (`azure-spot`: one then two `Standard_D16ads_v5` VMs running a NativeLink remote-execution worker only, with persistent OS-disk configuration, fail-closed ephemeral local SSD initialization, private hub connectivity, and a verified test-only routing gate before admitting any work). Each section has a macOS part and a Linux part where they differ; per-host values are in tables rather than repeated sections.
+How to bring a new machine into the CI build farm, as a Buildkite agent host, a NativeLink remote-execution worker for the hub on `headcrash`, and a monitored node on the tailnet. It covers Apple silicon Macs (Mac minis and Mac Studios), local x86-64 Linux mini PCs on Ubuntu Server (`beelink-ser`, `nuc11`), and an Azure Spot Linux worker path (`azure-spot`: creating one then two `Standard_D16ads_v5` VMs that run a NativeLink remote-execution worker only, with persistent OS-disk configuration, fail-closed ephemeral local SSD initialization, private hub connectivity, and a verified test-only routing gate before admitting any work, plus pausing and deleting the VMs). Each section has a macOS part and a Linux part where they differ; per-host values are in tables rather than repeated sections.
 
 Fleet state recorded here was last reconciled on 2026-12-09 against the hosts and against `main`. Where this runbook and a file in the repository disagree, the repository is the reference:
 
@@ -176,7 +176,7 @@ Common to every local Linux host (`beelink-ser`, `nuc11`):
 | CI paths          | `/mnt/ssd/bazel/{output_base,disk_cache,repo_cache}` (`.ci.linux.startup.bazelrc`, `.ci.bazelrc`), on an ext4 filesystem mounted `nofail`.                                                                                                            |
 | Monitoring        | Beszel agent (system unit) on the Tailscale address, port 45876. node_exporter on the Tailscale address, port 9100.                                                                                                                                   |
 
-Post-provisioning Azure Spot Linux worker hosts (`azure-spot`, remote-execution worker only):
+Azure Spot Linux worker hosts (`azure-spot`, remote-execution worker only):
 
 | Host      | Hardware                                                                              | Role                                                                | Worker slots                    | Local CAS cap (`max_bytes`)                                                                     | Worker data                                   | Hub address in worker config                    | Buildkite agents |
 | --------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------- | ---------------- |
@@ -185,7 +185,7 @@ Post-provisioning Azure Spot Linux worker hosts (`azure-spot`, remote-execution 
 
 Azure Spot boundaries:
 
-- **Post-provisioning and worker-only.** This path begins after the VM exists in Azure with Ubuntu Server 26.04 LTS (`x86_64`), Spot eviction policy **`Deallocate`** (preserving the persistent OS disk across eviction while discarding the 600 GiB local NVMe SSD), zero public inbound NSG rules, no Azure Managed Identity, and SSH key access for `bduff`. Never install or register `buildkite-agent` on a Spot VM (a preemption mid-job fails the Buildkite step outright), never place GitHub push keys or Buildkite tokens on it, and never add a Spot VM to `release/hosts.json`, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, or production agents' `CI_LINUX_SANDBOX_STATUS_URLS`:
+- **Worker-only, one resource group per VM.** A16–A20 create each VM in the "Boss" subscription, E10 pauses and restarts it, and N10 deletes it. Each VM has Ubuntu Server 26.04 LTS (`x86_64`), Spot eviction policy **`Deallocate`** (preserving the persistent OS disk across eviction while discarding the 600 GiB local NVMe SSD), no inbound NSG rule from the internet, no Azure Managed Identity, and SSH key access for `bduff` over Tailscale only. Never install or register `buildkite-agent` on a Spot VM (a preemption mid-job fails the Buildkite step outright), never place GitHub push keys or Buildkite tokens on it, and never add a Spot VM to `release/hosts.json`, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, or production agents' `CI_LINUX_SANDBOX_STATUS_URLS`:
   - **Source-verified `release/hosts.json` rollout block (`mono#5371`):** `nativelink/release/controller.py` queries every `hosts.json` entry over SSH (`installed_version` under `--ci-policy` and `annotate_installed_slots`), enforces exact set equality between connected non-draining `MAIN_SCHEDULER` workers and `hosts.json` in `fleet_ready` (before staging, before preflight, and again before draining each individual host), and runs SSH `stage` plus `preflight` across every listed host before draining any worker. A single offline or deallocated Spot VM in `hosts.json` aborts worker rollouts for the entire macOS and on-premises Linux fleet, and `worker_policy.py` increments `automatic-workers.json` `failures` before launching `controller.py` (`FAILURE_LIMIT = 2`), halting all automatic worker rollouts after two failed attempts (`nl-worker-rollout-failed`). In addition, `prometheus/validate.py` requires static `node` scrape targets in `prometheus.yml` to match `release/hosts.json` 1:1, and including an interruptible VM in `NL_HEALTH_EXPECTED_WORKERS` or `CI_LINUX_SANDBOX_STATUS_URLS` fails `hub-health.sh` or `linux-sandbox-drift.py` whenever the VM is evicted.
 - **Persistent config vs disposable local SSD, and provisional 450 GiB CAS cap (`mono#5371`).** Binaries, `worker.json5`, `action-sandbox.sh`, systemd units, `/etc/nativelink-ephemeral.conf`, `/usr/local/sbin/nativelink-ephemeral-init`, and Tailscale state live on the persistent OS disk. Only `/mnt/ephemeral/nativelink-linux-worker/v1.8/{content,tmp,work}` (and NativeLink's `<content_path>.exec` sibling) live on the 600 GiB disposable NVMe SSD. `nativelink-ephemeral.service` identifies that disk by Azure ephemeral identity on every boot/reallocation, formats it `ext4` (`-m 0 -O large_dir -L nl_ephemeral`), and writes `.ready`; `nativelink-worker.service` fails closed with exit `78` (`RestartPreventExitStatus=78`) against an unmounted `0555` `/mnt/ephemeral` root if initialization fails.
   - **Source-verified `<content_path>.exec` non-reflink disk exhaustion risk (`mono#5371`):** In NativeLink v1.8.6 `FilesystemStore` ([`filesystem_store.rs`](https://github.com/spinyfin/nativelink/blob/c64e4bb75ff38473caa4fcf2467885e123a1d6a7/nativelink-store/src/filesystem_store.rs) in the `spinyfin/nativelink` fork; `stale-entry-recovery` in [Version and fork changes](../README.md#version-and-fork-changes)), primary blobs in `<data>/content` are stored `0o444` and tracked by `evicting_map` against `eviction_policy.max_bytes`, whereas every executable action input (`+x`) is materialized into `<data>/content.exec` via `std::fs::copy` + `chmod 0o555`. `<data>/content.exec` is invisible to `max_bytes` and deleted only when its primary digest is evicted (`ExecutableVariantRemover`), bounding store usage to `2 * max_bytes` in the worst case. Unlike macOS APFS (`clonefile(2)`) or Copy-on-Write reflink filesystems (`xfs -m reflink=1`), **`ext4` has no reflink support**, so `std::fs::copy` allocates full separate physical blocks for every `.exec` copy. On the 600 GiB temporary SSD (~588 GiB usable `ext4 -m 0`), the proposed **450 GiB (`483,183,820,800` B) CAS cap is provisional**: `450 GiB content + ~32 GiB work + ~4 GiB tmp = 486 GiB` leaves only ~102 GiB for both `content.exec` and free headroom, exhausting the temporary disk (`ENOSPC` / `os error 28`) once uncounted executable copies exceed ~102 GiB (~23% of a 450 GiB cache, easily exceeded by linked Rust test binaries). J21 therefore defaults non-reflink `ext4` to a fail-safe **`240 GiB` (`257,698,037,760` B)** cap (`2 * 240 GiB + 36 GiB = 516 GiB <= ~588 GiB`) and blocks unacknowledged higher caps until `content.exec / content` is measured under soak or `/mnt/ephemeral` uses verified CoW reflinks.
@@ -194,8 +194,8 @@ Azure Spot boundaries:
   - Eligible tests go to local workers first and reach Spot only when every eligible local worker is full.
   - While spillover is off, a connected Spot worker stays registered but receives nothing, **including probes**. Without a `spot_spillover` setting the hub refuses any `worker_tier=spot` worker.
   - With `quarantine_on_connect: true`, every connect, reconnect and replacement VM starts quarantined. A quarantined host accepts only an eligible Linux test pinned to its exact `worker-host`, until someone releases it.
-- **Order.** Connectivity (E8) and sustained upload (E9) → admission gate and first connect (J24) → turn spillover on (J26) → pinned test probe (J25) → release quarantine (J27). Repeat the probe and release after **every** reconnect: a planned restart (L7, L9), an eviction (L8) and a hub restart. Bring `horza` through L10 before starting `balveda`.
-- **Not deployed yet.** The fork pin in `nativelink/build-worker.sh`, `nativelink/hub.json5` and the worker configs do not carry this policy at the time of writing. A15 lists what must be merged and deployed first; J20 and J24 refuse until it is.
+- **Order.** Create and verify the VM (A16–A20) → connectivity (E8) and sustained upload (E9) → pause until the hub release is deployed (E10) → admission gate and first connect (J24) → turn spillover on (J26) → pinned test probe (J25) → release quarantine (J27). Repeat the probe and release after **every** reconnect: a planned restart (L7, L9), an eviction (L8) and a hub restart. Bring `horza` through L10 before creating `balveda`.
+- **Not deployed yet.** The fork pin in `nativelink/build-worker.sh`, `nativelink/hub.json5` and the worker configs do not carry this policy at the time of writing. A15 lists what must be merged and deployed before J20; J20 and J24 refuse until it is. Creating the VM and running E8 and E9 do not have to wait for it.
 
 ---
 
@@ -249,14 +249,324 @@ Azure Spot boundaries:
 
 ### Linux
 
-- [ ] Confirm post-provisioning Azure Spot prerequisites and single-then-dual rollout order {#a15 who=laptop hosts=azure-spot}
+- [ ] Check the Azure subscription, Spot quota and existing resources (read-only) {#a16 who=laptop hosts=azure-spot}
 
-  This path starts **after** an Azure `Standard_D16ads_v5` Ubuntu Server 26.04 LTS (`x86_64`) Spot VM has been provisioned externally; do not run `az vm create` or change production repo configs here. Before connecting:
+  A16–A20 create this host's VM. They need the Azure CLI (`brew install azure-cli`, then `az login`) and Tailscale signed in on the laptop. Every command names the subscription **"Boss"** itself, because the laptop's default subscription is a different one with only 3 Spot vCPUs. Never rely on `az account set`.
 
-  1. **One then two VMs.** Onboard `horza` end-to-end first. Do not begin `balveda` until `horza` completes J24–J27 and L7–L10 on the verified test-only route.
-  2. **Provisioned VM contract.** The VMs belong in the Azure subscription named **"Boss"**, in **East US** (`eastus`): `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB local ephemeral NVMe temp SSD), Ubuntu Server 26.04 LTS, Spot priority with eviction policy **`Deallocate`** (never `Delete`, which destroys the persistent OS disk on preemption), login user `bduff` with SSH public-key auth, no Azure Managed Identity, and zero public inbound NSG ports once on the private network. Azure CLI commands must select that subscription explicitly (for example `az ... --subscription "Boss"`): the CLI default on the laptop is a different subscription with only 3 Spot vCPUs, while `"Boss"` has 32 approved.
+  **Order for the first VM.** The hub release that the worker needs is not required to create the VM or test its network:
+
+  1. A16–A20: create the VM, join Tailscale and verify it.
+  2. A15, then B7, B3, B4, E5, E6 and E3: SSH access, setup `sudo` and the tailnet settings. A15's release prerequisites do not have to be deployed yet.
+  3. E8 and E9: hub connectivity and sustained upload.
+  4. E10: deallocate the VM. Once A15's release prerequisites are deployed, start it again and continue from C22. They block J20 and everything after it.
+
+  This step changes nothing in Azure. It prints the subscription, the Spot vCPU limit and usage, and whether this host's VM or resource group already exists. Stop on any `STOP` line and find out why before continuing. A group left behind by a failed A18 is reported here too; in that case go back to A18, which can be run again.
+
+  ```sh
+  HOST='<host>' python3 - <<'PY'
+  import json, os, re, subprocess, sys
+  SUB, REGION, SIZE, IMAGE = 'Boss', 'eastus', 'Standard_D16ads_v5', 'Canonical:ubuntu-26_04-lts:server:latest'
+  host = os.environ['HOST']
+  assert re.fullmatch(r'[a-z]+', host), f'{host!r} must be lowercase letters only (A15)'
+  group = f'ci-spot-{host}'
+
+  def az(*args):
+      run = subprocess.run(['az', *args, '--subscription', SUB, '--only-show-errors', '-o', 'json'], stdout=subprocess.PIPE, text=True)
+      if run.returncode:
+          sys.exit(f'STOP: az {" ".join(args[:3])} failed (exit {run.returncode})')
+      return json.loads(run.stdout) if run.stdout.strip() else None
+
+  problems = []
+  account = az('account', 'show')
+  print(f"Subscription: {account['name']} ({account['id']}), {account['state']}")
+  if account['name'] != SUB or account['state'] != 'Enabled':
+      problems.append(f'expected the enabled subscription {SUB!r}')
+  usage = [u for u in az('vm', 'list-usage', '--location', REGION) if u['name']['value'] == 'lowPriorityCores']
+  if len(usage) != 1:
+      problems.append('no single Spot vCPU quota entry (lowPriorityCores) found')
+  else:
+      limit, used = int(usage[0]['limit']), int(usage[0]['currentValue'])
+      print(f'Spot vCPUs in {REGION}: {used} used of {limit} (32 approved; one VM needs 16)')
+      if limit < 32:
+          problems.append(f'Spot vCPU limit is {limit}, expected the approved 32')
+      if limit - used < 16:
+          problems.append(f'only {limit - used} Spot vCPUs free, one VM needs 16')
+  skus = [s for s in az('vm', 'list-skus', '--location', REGION, '--size', SIZE) if s['name'] == SIZE]
+  print(f'{SIZE} offered in {REGION}: {bool(skus)}')
+  if not skus or any(r.get('type') == 'Location' for s in skus for r in s.get('restrictions') or []):
+      problems.append(f'{SIZE} is not available to this subscription in {REGION}')
+  image = az('vm', 'image', 'show', '--location', REGION, '--urn', IMAGE)
+  print(f"Image: {image['id'].split('/Publishers/')[-1]} ({image['architecture']})")
+  if image['architecture'] != 'x64':
+      problems.append('image is not x86_64')
+  if az('group', 'exists', '--name', group):
+      problems.append(f'resource group {group} already exists')
+  else:
+      print(f'Resource group {group}: does not exist')
+  vms = [(v['name'], v['resourceGroup']) for v in az('vm', 'list')]
+  print(f'VMs in the subscription: {vms or "none"}')
+  if host in [name for name, _ in vms]:
+      problems.append(f'a VM named {host} already exists')
+  for problem in problems:
+      print('STOP:', problem)
+  if problems:
+      sys.exit(1)
+  print('AZURE_PREFLIGHT_OK', host)
+  PY
+  ```
+
+- [ ] Create `<host>`'s resource group and its cost alert {#a17 who=laptop hosts=azure-spot}
+
+  Everything for `<host>` lives in its own resource group, `ci-spot-<host>`, so it can be deleted without touching the other Spot VM. The group and the budget cost nothing.
+
+  **A budget alert does not stop spending.** Azure keeps running, and charging for, everything after the budget is exceeded. Cost data arrives 8–24 hours late and budgets are evaluated about once a day, so the email can be more than a day behind. Only E10 (deallocate) or N10 (teardown) stops the charges. The budget covers this host's group only; each VM gets its own.
+
+  Fill in the monthly amount, in the subscription's billing currency, and the address to alert. Do not commit either. Emails go out at 50%, 80% and 100% of the amount. See Microsoft's [budget documentation](https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/tutorial-acm-create-budgets).
+
+  ```sh
+  HOST='<host>' BUDGET_AMOUNT='' BUDGET_EMAIL='' python3 - <<'PY'
+  import datetime, json, os, re, subprocess, sys
+  SUB, REGION = 'Boss', 'eastus'
+  host, amount, email = os.environ['HOST'], os.environ['BUDGET_AMOUNT'].strip(), os.environ['BUDGET_EMAIL'].strip()
+  assert re.fullmatch(r'[a-z]+', host), f'bad host name {host!r}'
+  if not re.fullmatch(r'[1-9][0-9]*', amount) or not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
+      sys.exit('STOP: set BUDGET_AMOUNT (whole number) and BUDGET_EMAIL first; nothing was created')
+  group, budget = f'ci-spot-{host}', f'ci-spot-{host}-monthly'
+
+  def az(*args, missing_ok=False):
+      run = subprocess.run(['az', *args, '--subscription', SUB, '--only-show-errors', '-o', 'json'], stdout=subprocess.PIPE, text=True)
+      if missing_ok and run.returncode == 3:  # the CLI's "not found" exit code
+          return None
+      if run.returncode:
+          sys.exit(f'STOP: az {" ".join(args[:3])} failed (exit {run.returncode})')
+      return json.loads(run.stdout) if run.stdout.strip() else None
+
+  if az('group', 'exists', '--name', group):
+      if (az('group', 'show', '--name', group).get('tags') or {}).get('ci-host') != host:
+          sys.exit(f'STOP: {group} exists but is not tagged ci-host={host}; it was not made by this runbook')
+  else:
+      az('group', 'create', '--name', group, '--location', REGION, '--tags', 'purpose=ci-spot-worker', f'ci-host={host}')
+  where = ('--resource-group', group, '--budget-name', budget)
+  if az('consumption', 'budget', 'show-with-rg', *where, missing_ok=True) is None:
+      start = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-01T00:00:00Z')
+      alerts = {f'actual{pct}': {'enabled': True, 'operator': 'GreaterThanOrEqualTo', 'threshold': pct, 'contact-emails': [email]} for pct in (50, 80, 100)}
+      az('consumption', 'budget', 'create-with-rg', *where, '--amount', amount, '--category', 'Cost', '--time-grain', 'Monthly',
+         '--time-period', json.dumps({'start-date': start}), '--notifications', json.dumps(alerts))
+  made = az('consumption', 'budget', 'show-with-rg', *where)
+  alerts = [n for n in (made.get('notifications') or {}).values() if n['enabled'] and email in n['contactEmails']]
+  if float(made['amount']) != float(amount) or not alerts:
+      sys.exit(f'STOP: {budget} exists with a different amount or address; delete it with "az consumption budget delete-with-rg --subscription {SUB} -g {group} --budget-name {budget}" and run this again')
+  print(f'BUDGET_ALERT_OK {budget}: {len(alerts)} email alerts. This does not stop spending.')
+  PY
+  ```
+
+- [ ] Review the plan, get approval, then create the VM {#a18 who=laptop hosts=azure-spot}
+
+  **This is the first step that costs money, and creating each VM needs the repo owner's approval.** Run it once as it stands: it prints the exact commands and stops without changing anything. When the plan is approved, put the phrase it prints in `CONFIRM` and run it again. Create `horza` first. `balveda`'s phrase also states that `horza` has passed its soak (L10).
+
+  Current prices: [Linux VMs](https://azure.microsoft.com/en-us/pricing/details/virtual-machines/linux/) (East US, `D16ads v5`, Spot column), [managed disks](https://azure.microsoft.com/en-us/pricing/details/managed-disks/), [public IPs](https://azure.microsoft.com/en-us/pricing/details/ip-addresses/), [bandwidth](https://azure.microsoft.com/en-us/pricing/details/bandwidth/). On 2026-12-23 the list prices were about USD 0.17/hour for the VM on Spot, USD 9.60/month for the disk and USD 0.005/hour for the public IP. Spot prices move: `--max-price -1` accepts up to the pay-as-you-go price, then USD 0.82/hour, rather than evicting the VM over price.
+
+  Why the network is built this way:
+
+  - **Explicit outbound.** Azure's implicit outbound access is not a supported path to depend on, and new networks default to having none. The subnet turns it off, and the VM gets its own Standard static public IP for outbound traffic ([Microsoft's list of explicit methods](https://learn.microsoft.com/en-us/azure/virtual-network/ip-services/default-outbound-access)).
+  - **Direct Tailscale.** That address maps one-to-one to the VM, so Tailscale can normally open a direct connection from the inside, with no inbound rule. A NAT gateway would hide the address too, but it varies the source port per destination, which tends to force Tailscale onto its slower relays, and it costs more. E9 fails if the path is relayed.
+  - **Nothing inbound from the internet.** A public IP is not an open port. The security group has no allow rules of its own, so Azure's default `DenyAllInBound` drops everything the VM did not start. Do not add an SSH rule, even briefly; A19 does not need one.
+
+  If creation stops part-way, for example because Azure has no Spot capacity, fix the cause and run this again. Otherwise run N10: the public IP is charged even without a VM.
+
+  ```sh
+  HOST='<host>' CONFIRM='' python3 - <<'PY'
+  import json, os, re, shlex, subprocess, sys
+  from pathlib import Path
+  SUB, REGION, SIZE, IMAGE = 'Boss', 'eastus', 'Standard_D16ads_v5', 'Canonical:ubuntu-26_04-lts:server:latest'
+  host = os.environ['HOST']
+  assert re.fullmatch(r'[a-z]+', host), f'bad host name {host!r}'
+  group = f'ci-spot-{host}'
+  key = Path.home() / '.ssh/home_id_ed25519.pub'
+  assert key.read_text().startswith('ssh-ed25519 '), f'{key} is not an ed25519 public key'
+  phrase = f'create {host}' + ('' if host == 'horza' else ' after horza passed L10')
+
+  def az(*args, missing_ok=False):
+      run = subprocess.run(['az', *args, '--subscription', SUB, '--only-show-errors', '-o', 'json'], stdout=subprocess.PIPE, text=True)
+      if missing_ok and run.returncode == 3:  # the CLI's "not found" exit code
+          return None
+      if run.returncode:
+          sys.exit(f'STOP: az {" ".join(args[:3])} failed (exit {run.returncode})')
+      return json.loads(run.stdout) if run.stdout.strip() else None
+
+  tags = ('--tags', 'purpose=ci-spot-worker', f'ci-host={host}')
+  at = ('--resource-group', group, '--location', REGION)
+  plan = [
+      ('network', 'nsg', 'create', *at, '--name', f'{host}-nsg', *tags),
+      ('network', 'vnet', 'create', *at, '--name', f'{host}-vnet', '--address-prefixes', '10.90.0.0/24', *tags),
+      ('network', 'vnet', 'subnet', 'create', '--resource-group', group, '--vnet-name', f'{host}-vnet', '--name', 'worker',
+       '--address-prefixes', '10.90.0.0/27', '--network-security-group', f'{host}-nsg', '--default-outbound', 'false'),
+      ('network', 'public-ip', 'create', *at, '--name', f'{host}-ip', '--sku', 'Standard', '--allocation-method', 'Static', '--version', 'IPv4', *tags),
+      ('network', 'nic', 'create', *at, '--name', f'{host}-nic', '--vnet-name', f'{host}-vnet', '--subnet', 'worker',
+       '--network-security-group', f'{host}-nsg', '--public-ip-address', f'{host}-ip', *tags),
+      ('vm', 'create', *at, '--name', host, '--computer-name', host, '--size', SIZE, '--image', IMAGE,
+       '--priority', 'Spot', '--eviction-policy', 'Deallocate', '--max-price', '-1', '--nics', f'{host}-nic',
+       '--admin-username', 'bduff', '--authentication-type', 'ssh', '--ssh-key-values', str(key),
+       '--os-disk-name', f'{host}-os', '--os-disk-size-gb', '128', '--storage-sku', 'StandardSSD_LRS', '--os-disk-delete-option', 'Delete', *tags),
+  ]
+  print(f'Will create in subscription {SUB}, region {REGION}, resource group {group}:')
+  print(f'  - VM {host}: {SIZE}, Ubuntu Server 26.04 LTS x86_64, Spot, evicted by Deallocate, no managed identity')
+  print(f'  - 128 GiB Standard SSD OS disk {host}-os, Standard static public IP {host}-ip')
+  print(f'  - security group with no inbound allow rules, network and network interface (no charge)')
+  for command in plan:
+      print('  az', shlex.join([*command, '--subscription', SUB]))
+  print('Prices: https://azure.microsoft.com/en-us/pricing/details/virtual-machines/linux/')
+  if os.environ['CONFIRM'] != phrase:
+      sys.exit(f"NOT CONFIRMED, nothing was created. With the repo owner's approval, set CONFIRM='{phrase}' and run this again.")
+  if az('account', 'show')['name'] != SUB:
+      sys.exit(f'STOP: wrong subscription, expected {SUB}')
+  if not az('group', 'exists', '--name', group) or (az('group', 'show', '--name', group).get('tags') or {}).get('ci-host') != host:
+      sys.exit(f'STOP: {group} from A17 is missing or not tagged for {host}')
+  if az('consumption', 'budget', 'show-with-rg', '--resource-group', group, '--budget-name', f'{group}-monthly', missing_ok=True) is None:
+      sys.exit('STOP: the cost alert from A17 is missing')
+  if az('vm', 'list', '--resource-group', group):
+      sys.exit(f'STOP: {group} already has a VM; continue with A19 or A20')
+  for command in plan:
+      print('Running: az', ' '.join(command[:4]), flush=True)
+      az(*command)
+  print('AZURE_VM_CREATED', host)
+  PY
+  ```
+
+- [ ] Join `<host>` to Tailscale without opening SSH {#a19 who=laptop hosts=azure-spot}
+
+  The VM accepts nothing from the internet, so the first login does not use SSH. Azure's [Run Command](https://learn.microsoft.com/en-us/azure/virtual-machines/linux/run-command) passes a script through Azure's own management service to the agent already in the VM, which makes only outbound connections. The script installs Tailscale and starts `tailscale up`, which prints a one-time login link. You approve that link in the browser as yourself, so there is **no auth key** to leak through custom data, shell history, logs or this repository.
+
+  The link only adds this machine, and only once approved. Still, do not paste it into a PR or a log. Run Command can take a few minutes. If the link expires, run the block again; it says `ALREADY_JOINED` when there is nothing to do.
+
+  ```sh
+  HOST='<host>' python3 - <<'PY'
+  import json, os, re, subprocess, sys
+  host = os.environ['HOST']
+  assert re.fullmatch(r'[a-z]+', host), f'bad host name {host!r}'
+  GUEST = r'''
+  set -eu
+  cloud-init status --wait >/dev/null || test $? -eq 2
+  if ! command -v tailscale >/dev/null; then
+    curl -fsSL https://tailscale.com/install.sh -o /tmp/tailscale-install.sh
+    sh /tmp/tailscale-install.sh >/dev/null
+  fi
+  state() { tailscale status --json 2>/dev/null | python3 -c 'import json, sys; s = json.load(sys.stdin); print(s["BackendState"], s.get("AuthURL") or "-")'; }
+  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+  case "$(state)" in "Running "*) echo ALREADY_JOINED; exit 0;; esac
+  systemctl stop tailscale-first-login 2>/dev/null || true
+  systemd-run --quiet --collect --unit=tailscale-first-login tailscale up --hostname=@HOST@ --operator=bduff --timeout=30m
+  tries=0
+  while [ "$tries" -lt 60 ]; do
+    now=$(state || true)
+    case "$now" in *" https://"*) echo "LOGIN_URL ${now#* }"; exit 0;; esac
+    tries=$((tries + 1)); sleep 2
+  done
+  echo NO_LOGIN_URL; exit 1
+  '''.replace('@HOST@', host)
+  run = subprocess.run(['az', 'vm', 'run-command', 'invoke', '--resource-group', f'ci-spot-{host}', '--name', host,
+                        '--command-id', 'RunShellScript', '--scripts', GUEST,
+                        '--subscription', 'Boss', '--only-show-errors', '-o', 'json'], stdout=subprocess.PIPE, text=True)
+  if run.returncode:
+      sys.exit(f'STOP: Run Command failed (exit {run.returncode})')
+  output = '\n'.join(v.get('message') or '' for v in json.loads(run.stdout)['value'])
+  fingerprint = re.search(r'SHA256:\S+', output)
+  link = re.search(r'^LOGIN_URL (https://login\.tailscale\.com/\S+)$', output, re.MULTILINE)
+  if not fingerprint or not (link or re.search(r'^ALREADY_JOINED$', output, re.MULTILINE)):
+      sys.exit(f'STOP: no Tailscale login link came back:\n{output}')
+  print('SSH host key of the VM:', fingerprint.group(0))
+  print(f'Open this link and approve {host}: {link.group(1)}' if link else f'TAILNET_ALREADY_JOINED {host}')
+  PY
+  ```
+
+  After approving, connect from the laptop over Tailscale. At the first-connection prompt, compare the fingerprint with the one printed above before answering `yes`.
+
+  ```sh
+  tailscale ping --c 5 <host>
+  ssh -i ~/.ssh/home_id_ed25519 bduff@<host> hostname
+  ```
+
+- [ ] Verify the new VM against the contract {#a20 who=laptop hosts=azure-spot}
+
+  Compares what Azure actually created with A15's contract, checks from the laptop that SSH works over Tailscale, and checks that SSH does not answer on the public address. Every mismatch is printed and fails the step. Do not continue past a `MISMATCH`: size, Spot priority, eviction policy and image cannot be corrected here, so use N10 and create the VM again.
+
+  ```sh
+  HOST='<host>' python3 - <<'PY'
+  import json, os, re, socket, subprocess, sys
+  from pathlib import Path
+  SUB, host = 'Boss', os.environ['HOST']
+  assert re.fullmatch(r'[a-z]+', host), f'bad host name {host!r}'
+  group = f'ci-spot-{host}'
+
+  def az(*args):
+      run = subprocess.run(['az', *args, '--resource-group', group, '--subscription', SUB, '--only-show-errors', '-o', 'json'], stdout=subprocess.PIPE, text=True)
+      if run.returncode:
+          sys.exit(f'STOP: az {" ".join(args[:3])} failed (exit {run.returncode})')
+      return json.loads(run.stdout)
+
+  def name(ref):
+      return ref['id'].rsplit('/', 1)[-1] if ref else None
+
+  bad = []
+  def check(what, got, want):
+      print(f'{what}: {got}')
+      if got != want:
+          bad.append(f'{what}: got {got!r}, want {want!r}')
+
+  vm = az('vm', 'show', '--name', host)
+  image, login = vm['storageProfile']['imageReference'], vm['osProfile']
+  check('region', vm['location'], 'eastus')
+  check('size', vm['hardwareProfile']['vmSize'], 'Standard_D16ads_v5')
+  check('priority', vm.get('priority'), 'Spot')
+  check('eviction policy', vm.get('evictionPolicy'), 'Deallocate')
+  check('image', [image.get('publisher'), image.get('offer'), image.get('sku')], ['Canonical', 'ubuntu-26_04-lts', 'server'])
+  check('managed identity', vm.get('identity'), None)
+  check('hostname', login['computerName'], host)
+  check('login user', login['adminUsername'], 'bduff')
+  check('password login disabled', login['linuxConfiguration']['disablePasswordAuthentication'], True)
+  key = (Path.home() / '.ssh/home_id_ed25519.pub').read_text().split()[:2]
+  check('only the expected SSH key', [k['keyData'].split()[:2] for k in login['linuxConfiguration']['ssh']['publicKeys']] == [key], True)
+  check('network interfaces', [name(n) for n in vm['networkProfile']['networkInterfaces']], [f'{host}-nic'])
+  nic = az('network', 'nic', 'show', '--name', f'{host}-nic')
+  check('interface security group', name(nic.get('networkSecurityGroup')), f'{host}-nsg')
+  check('public addresses', [name(c.get('publicIPAddress')) for c in nic['ipConfigurations']], [f'{host}-ip'])
+  subnet = az('network', 'vnet', 'subnet', 'show', '--vnet-name', f'{host}-vnet', '--name', 'worker')
+  check('subnet security group', name(subnet.get('networkSecurityGroup')), f'{host}-nsg')
+  check('default outbound access', subnet.get('defaultOutboundAccess'), False)
+  nsg = az('network', 'nsg', 'show', '--name', f'{host}-nsg')
+  check('inbound allow rules', [r['name'] for r in nsg['securityRules'] if r['direction'] == 'Inbound' and r['access'] == 'Allow'], [])
+  check('default inbound deny', any(r['name'] == 'DenyAllInBound' and r['access'] == 'Deny' for r in nsg['defaultSecurityRules']), True)
+  address = az('network', 'public-ip', 'show', '--name', f'{host}-ip')
+  check('public IP type', [address['sku']['name'], address['publicIPAllocationMethod']], ['Standard', 'Static'])
+
+  peers = (json.loads(subprocess.check_output(['tailscale', 'status', '--json'], text=True)).get('Peer') or {}).values()
+  check('online in Tailscale under this name', [p['Online'] for p in peers if p['DNSName'].split('.')[0] == host], [True])
+  ssh = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-i', str(Path.home() / '.ssh/home_id_ed25519'), f'bduff@{host}', 'hostname'], stdout=subprocess.PIPE, text=True)
+  check('SSH over Tailscale', ssh.stdout.strip(), host)
+  try:
+      socket.create_connection((address['ipAddress'], 22), timeout=5).close()
+      answered = True
+  except ConnectionRefusedError:  # the packet reached the VM, so nothing filtered it
+      answered = True
+  except OSError:
+      answered = False
+  check('SSH port answers on the public address', answered, False)
+  for problem in bad:
+      print('MISMATCH', problem)
+  if bad:
+      sys.exit(1)
+  print('AZURE_VM_CONTRACT_OK', host)
+  PY
+  ```
+
+- [ ] Confirm the Azure Spot VM contract, release prerequisites and single-then-dual rollout order {#a15 who=laptop hosts=azure-spot}
+
+  Requires the VM created in A16–A20. Do not change production repo configs here. Before connecting:
+
+  1. **One then two VMs.** Onboard `horza` end-to-end first. Do not create `balveda` until `horza` completes J24–J27 and L7–L10 on the verified test-only route.
+  2. **VM contract.** A18 creates the VM to this contract and A20 checks it. The VMs belong in the Azure subscription named **"Boss"**, in **East US** (`eastus`): `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB local ephemeral NVMe temp SSD), Ubuntu Server 26.04 LTS, Spot priority with eviction policy **`Deallocate`** (never `Delete`, which destroys the persistent OS disk on preemption), login user `bduff` with SSH public-key auth, no Azure Managed Identity, and no inbound NSG rule from the internet at any time. Azure CLI commands must select that subscription explicitly (for example `az ... --subscription "Boss"`): the CLI default on the laptop is a different subscription with only 3 Spot vCPUs, while `"Boss"` has 32 approved.
   3. **Single-word lowercase identity (`^[a-z]+$`), until mono#5401 is deployed.** `headcrash`'s deployed `worker-slots-exporter.py` parses each worker ID (`<host>-<uuid>`) with `^([a-z]+)-`. A hostname containing digits maps to `host="unknown"`, and a hyphenated prefix (`az-spot-1`, `az-spot-2`) collapses both workers onto `host="az"`. Keep `horza` and `balveda` (or, if provisioned under different names, update the `hosts:` front-matter keys to single-word `^[a-z]+$` names that do not collide with `release/hosts.json` before starting `runbooks:serve`), keeping each name identical across the guest hostname, `worker-host`, and `spot_hosts`. **This rule becomes unnecessary once [mono#5401](https://github.com/spinyfin/mono/pull/5401) is merged and its hub release is deployed on `headcrash`:** the exporter then reads the host from the exact `worker-host` property, so hyphenated names stay distinct. Merging alone is not enough. At that point drop the `^[a-z]+$` checks here and in C24, J21 and J24; the rule against colliding with `release/hosts.json` stays.
-  4. **External prerequisites.** All of these come from separate reviewed changes. Confirm each is merged **and deployed** before J20; do not hand-edit any of them on a host:
+  4. **Release prerequisites, blocking J20 onwards.** All of these come from separate reviewed changes. They do not block creating the VM (A16–A20), E8, E9 or any other step before J20. Confirm each is merged **and deployed** before J20, and leave the VM deallocated (E10) while you wait; do not hand-edit any of them on a host:
      - Approved private connectivity and home-upload budget between Azure and `headcrash` (`mono#5371`; checked in E8 and E9), plus the Linux worker HTTP/2 keepalive parity it calls for.
      - `NATIVELINK_COMMIT` in `nativelink/build-worker.sh` is a fork commit that contains `466e6c9d54ef`, and the hub and every worker run that release. An older hub rejects the `spot_spillover` field.
      - Every static worker, Linux and macOS, registers `worker_tier=local`, `local_only=1` and its own non-empty `worker-host`. Roll this out before the hub gets `spot_spillover`.
@@ -458,12 +768,12 @@ Azure Spot boundaries:
   ssh-copy-id -i ~/.ssh/home_id_ed25519.pub <host>
   ```
 
-- [ ] Add the provisioned Azure Spot VM to your SSH config and wait for cloud-init {#b7 who=laptop hosts=azure-spot}
+- [ ] Add the Azure Spot VM to your SSH config and wait for cloud-init {#b7 who=laptop hosts=azure-spot}
 
-  Requires A15 (provisioned VM with `bduff` and `~/.ssh/home_id_ed25519.pub` authorized at creation). Set `BOOTSTRAP_ADDR` to the VM's private VNet/bastion/bootstrap address, or leave `BOOTSTRAP_ADDR='tailnet'` if the VM already joined Tailscale during provisioning. L4 later switches this managed entry to MagicDNS and drops any bootstrap address. Verify `cloud-init` finished cleanly before editing packages or mounts.
+  Requires A15 and A20. The VM joined Tailscale in A19 and has no other way in, so `BOOTSTRAP_ADDR='tailnet'` uses its Tailscale name. Verify `cloud-init` finished cleanly before editing packages or mounts.
 
   ```sh
-  HOST='<host>' BOOTSTRAP_ADDR='<private-or-bootstrap-address>' python3 - <<'PY'
+  HOST='<host>' BOOTSTRAP_ADDR='tailnet' python3 - <<'PY'
   import os, re
   from pathlib import Path
   host, addr = os.environ['HOST'], os.environ['BOOTSTRAP_ADDR'].strip()
@@ -1118,7 +1428,7 @@ The fleet runs the Homebrew daemon, not the Mac app, so the tunnel is up before 
 
 - [ ] Install `tailscaled` {#e5 who=claude hosts=linux}
 
-  A14 already does this at the console when the laptop is remote; this step then only confirms it. It needs the setup sudo rule from B4, which is why a remote laptop must use A14 first.
+  A14 already does this at the console when the laptop is remote, and A19 does it for an Azure Spot VM; this step then only confirms it. It needs the setup sudo rule from B4, which is why a remote laptop must use A14 first.
 
   ```sh
   command -v tailscale >/dev/null || { curl -fsSL https://tailscale.com/install.sh -o /tmp/tailscale-install.sh && sh /tmp/tailscale-install.sh; }
@@ -1128,7 +1438,7 @@ The fleet runs the Homebrew daemon, not the Mac app, so the tunnel is up before 
 
 - [ ] Join the tailnet {#e6 who=browser hosts=linux}
 
-  Run on the host, then approve the printed URL in the laptop browser. Repeating with the same options retains the joined node (A14 may already have joined it). With the laptop on the same tailnet, MagicDNS resolves the bare name `<host>`, so L4 can drop the `HostName` line from the managed SSH entry.
+  Run on the host, then approve the printed URL in the laptop browser. Repeating with the same options retains the joined node (A14, or A19 on Azure Spot, may already have joined it). With the laptop on the same tailnet, MagicDNS resolves the bare name `<host>`, so L4 can drop the `HostName` line from the managed SSH entry.
 
   ```sh
   sudo tailscale up --hostname=<host> --operator=bduff
@@ -1260,6 +1570,52 @@ The fleet runs the Homebrew daemon, not the Mac app, so the tunnel is up before 
   ```
 
   J24 refuses to start the worker without this record. If the gate fails, stop here and leave the worker disabled. Repeat it after any change to the home connection, the Azure region or the tailnet path.
+
+- [ ] Pause the VM between tests, and start it again (Azure Spot) {#e10 who=laptop hosts=azure-spot}
+
+  After E8 and E9, deallocate the VM if the hub release listed in A15 is not deployed yet. Tick this step when the VM is running again and you are ready to go on; if there is nothing to wait for, skip both blocks and tick it. The same two blocks pause and resume the VM at any later time. If its worker is already taking tests, drain it first (L7 with `RESUME=0`). L8 is the one place that deallocates without draining, on purpose.
+
+  **While deallocated:**
+
+  - VM compute is not charged.
+  - The 128 GiB OS disk and the static public IP **still cost money** (about USD 13/month at the 2026-12-23 list prices), and the VM still counts against the Spot vCPU quota. Only N10 ends all charges.
+  - Everything on the OS disk survives, including the Tailscale login and `upload-gate.json`. The **600 GiB local temporary disk is lost** and comes back empty.
+
+  Shutting down from inside the VM is not enough: a VM that is stopped but not deallocated is still charged.
+
+  ```sh
+  HOST='<host>' python3 - <<'PY'
+  import os, subprocess, sys
+  host = os.environ['HOST']
+  vm = ['--resource-group', f'ci-spot-{host}', '--name', host, '--subscription', 'Boss', '--only-show-errors']
+  subprocess.run(['az', 'vm', 'deallocate', *vm], check=True)
+  state = subprocess.check_output(['az', 'vm', 'show', '--show-details', *vm, '--query', 'powerState', '-o', 'tsv'], text=True).strip()
+  if state != 'VM deallocated':
+      sys.exit(f'STOP: {host} is {state!r}, so it may still be charged')
+  print('VM_DEALLOCATED_OK', host)
+  PY
+  ```
+
+  To resume, start it. This restarts compute charges. Azure can refuse when it has no Spot capacity; try again later.
+
+  ```sh
+  HOST='<host>' python3 - <<'PY'
+  import os, subprocess, sys, time
+  host = os.environ['HOST']
+  vm = ['--resource-group', f'ci-spot-{host}', '--name', host, '--subscription', 'Boss', '--only-show-errors']
+  subprocess.run(['az', 'vm', 'start', *vm], check=True)
+  state = subprocess.check_output(['az', 'vm', 'show', '--show-details', *vm, '--query', 'powerState', '-o', 'tsv'], text=True).strip()
+  if state != 'VM running':
+      sys.exit(f'STOP: {host} is {state!r}')
+  for attempt in range(20):
+      if subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', f'bduff@{host}', 'true']).returncode == 0:
+          print('VM_STARTED_OK', host)
+          break
+      time.sleep(10)
+  else:
+      sys.exit(f'STOP: {host} is running but does not answer over Tailscale')
+  PY
+  ```
 
 ## F. Storage
 
@@ -3861,7 +4217,7 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   Azure Spot gives at most ~30 s of Scheduled Events `Preempt` notice (`169.254.169.254/metadata/scheduledevents`), shorter than many compiles, so involuntary eviction must be proven harmless directly:
 
   1. **Check forced-eviction headroom on `headcrash` first.** `hub-health.sh` marks the hub `UNHEALTHY` if **more than 2** workers are evicted for silence in a 600 s window (`NL_HEALTH_MAX_FORCED_EVICTIONS=2`). Confirm `forced evictions` is `0` before drilling an ungraceful stop, and never drill two Spot VMs simultaneously while another eviction is in the 10-minute window.
-  2. **Simulate involuntary preemption.** Quarantine `<host>` first so it gets no new ordinary tests, let its running ones finish, then deallocate the VM in Azure **without** running L7's drain, discarding the 600 GiB local NVMe SSD while retaining the persistent OS disk (`evictionPolicy=Deallocate`).
+  2. **Simulate involuntary preemption.** Quarantine `<host>` first so it gets no new ordinary tests, let its running ones finish, then deallocate the VM (E10, first block) **without** running L7's drain, discarding the 600 GiB local NVMe SSD while retaining the persistent OS disk (`evictionPolicy=Deallocate`).
   3. **Verify hub eviction within ~35 s (`worker_timeout_s = 30 s`).** Confirm `<host>` disappears from `/workers` on `headcrash` and `hub-health.sh` remains `healthy` (because `NL_HEALTH_EXPECTED_WORKERS` was not incremented and forced evictions stayed `<= 2`).
   4. **Start/reallocate the VM and verify unattended cold rejoin.** Confirm `nativelink-ephemeral.service` formatted the replacement 600 GiB NVMe SSD (`ext4`, `large_dir`, `LABEL=nl_ephemeral`), recreated `/mnt/ephemeral/nativelink-linux-worker/v1.8/{content,tmp,work}` and `.ready` with zero worker writes on `/`, brought `tailscaled`, `ufw`, `prometheus-node-exporter`, `nativelink-sandbox-sync.timer`, `nativelink-sandbox-status.service`, and `nativelink-worker.service` back active with nobody logged in (`Linger=yes`, `hostnamectl --static` preserved as `<host>`), and registered a new `<host>-<uuid>` at the hub.
   5. **Probe, then release quarantine.** The replacement connection is quarantined and takes no ordinary tests. `spot-requalify.sh` runs the pinned J25 test probe against the cold local CAS and releases the host only if it passes. **Do this after every real eviction too, not only in this drill.** If the hub restarted in the meantime, repeat J26 first.
@@ -3878,7 +4234,7 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   ssh headcrash 'python3 - quarantine <host>' < ~/.config/ci-runbook/spot-admin.py
   ```
 
-  Deallocate `<host>` in Azure (no drain) and wait at least 35 seconds, then check `headcrash`:
+  Deallocate `<host>` with the first block of E10 (no drain) and wait at least 35 seconds, then check `headcrash`:
 
   ```sh
   set -euo pipefail
@@ -3889,7 +4245,7 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   SH
   ```
 
-  Start `<host>` in Azure and wait for it to return on Tailscale, then verify the cold rejoin, probe it and release its quarantine:
+  Start `<host>` with the second block of E10, which waits for it to return on Tailscale, then verify the cold rejoin, probe it and release its quarantine:
 
   ```sh
   set -euo pipefail
@@ -3968,7 +4324,7 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
 
 - [ ] Point SSH at the Tailscale name {#l4 who=laptop}
 
-  After E has joined the tailnet and the reboot check (L1, L5, or L8) passed, update the managed entry from B1, B6, or B7 on the laptop. With the laptop on the same tailnet, MagicDNS resolves the bare name `<host>`, so the default (`MODE='magicdns'`) removes the `HostName` line and the entry's `Host <host>` name does the work. Use `MODE='fqdn'` only if the bare name does not resolve; it sets `HostName <host>.taildbc1e.ts.net`. Either way only this host's entry changes and a repeat run gives the same file. Verify the effective name and connectivity before considering the switch complete. On Azure Spot hosts, remove any temporary `ci-bootstrap-ssh` UFW rule and any bootstrap inbound NSG rule once Tailscale SSH login succeeds.
+  After E has joined the tailnet and the reboot check (L1, L5, or L8) passed, update the managed entry from B1, B6, or B7 on the laptop. With the laptop on the same tailnet, MagicDNS resolves the bare name `<host>`, so the default (`MODE='magicdns'`) removes the `HostName` line and the entry's `Host <host>` name does the work. Use `MODE='fqdn'` only if the bare name does not resolve; it sets `HostName <host>.taildbc1e.ts.net`. Either way only this host's entry changes and a repeat run gives the same file. Verify the effective name and connectivity before considering the switch complete. On Azure Spot hosts, remove any temporary `ci-bootstrap-ssh` UFW rule once Tailscale SSH login succeeds; A20 already checked that the Azure security group allows nothing in.
 
   ```sh
   HOST='<host>' MODE='magicdns' python3 - <<'PY'
@@ -3991,7 +4347,7 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
 
 - [ ] Single-VM soak gate before onboarding `balveda` (Azure Spot) {#l10 who=laptop hosts=horza}
 
-  Complete and soak `horza` on the verified test-only route before provisioning or starting `balveda`:
+  Complete and soak `horza` on the verified test-only route before creating `balveda`:
 
   1. `horza` passed E9 (sustained upload), J25 (pinned test probe, pinned compile refused), J27 (quarantine released), L7 (graceful drain), L8 (ungraceful Spot deallocate + cold ephemeral SSD rejoin + probe and release), and L9 (fail-closed unmounted check).
   2. Under representative test-only traffic, measure physical block usage of `content` and uncounted `content.exec` on `/mnt/ephemeral/nativelink-linux-worker/v1.8` (`du -sB1`: allocated blocks in bytes; never `-b` or `--apparent-size`) and confirm `/mnt/ephemeral` maintains at least `15%` (`~88 GiB`) free space with zero `No space left on device (os error 28)` lines. Keep the conservative `240 GiB` (`257698037760` B) `ext4` cap unless the observed `content.exec / content` ratio (or a verified CoW reflink filesystem) proves a higher cap within the provisional `450 GiB` (`483183820800` B) proposal cannot breach `85%` volume occupancy (`mono#5371`).
@@ -4084,7 +4440,68 @@ Azure Spot workers (`horza`, `balveda`) are outside `release/hosts.json`, `prome
      ```
   2. Confirm `headcrash` no longer lists `<host>` in `/admin/scheduler/MAIN_SCHEDULER/workers` and `hub-health.sh` reports `healthy`.
   3. Confirm no repository or fleet state references `<host>` (`release/hosts.json`, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, and Linux agents' `/etc/buildkite-agent/hooks/environment`).
-  4. Log the node out of Tailscale (`ssh <host> 'sudo tailscale logout'`), delete `<host>` in the Tailscale admin console (and Beszel, if added), remove `~/.ssh/config.d/ci-<host>` on the laptop, and only then delete the Azure VM, its persistent OS disk, and its NIC.
+  4. Log the node out of Tailscale (`ssh <host> 'sudo tailscale logout'`), delete `<host>` in the Tailscale admin console (and Beszel, if added), remove `~/.ssh/config.d/ci-<host>` on the laptop, and only then delete the Azure resources with N10.
+
+### N10. Delete an Azure Spot VM and everything it costs (Linux)
+
+Deletes `<host>`'s resource group, `ci-spot-<host>`: the VM, OS disk, public IP, network and cost alert. This cannot be undone, and the OS disk goes with it. The other Spot VM has its own group and is not touched. If the worker was ever connected to the hub, do N9's permanent teardown first. If it only got as far as the network checks, log it out of Tailscale (`ssh <host> 'sudo tailscale logout'`), then delete `<host>` in the Tailscale admin console and `~/.ssh/config.d/ci-<host>` on the laptop.
+
+Run the block once as it stands: it lists every resource it would delete and stops. Check the list, put the phrase it prints in `CONFIRM` and run it again. The phrase depends on the list, so it stops working if the contents of the group change in between. The block refuses a group that this runbook did not make or that holds anything not named after `<host>`. After deleting, it checks that nothing of `<host>`'s is left in the subscription.
+
+```sh
+HOST='<host>' CONFIRM='' python3 - <<'PY'
+import hashlib, json, os, re, subprocess, sys, time
+SUB, host = 'Boss', os.environ['HOST']
+assert re.fullmatch(r'[a-z]+', host), f'bad host name {host!r}'
+group = f'ci-spot-{host}'
+budget = ('--resource-group', group, '--budget-name', f'{group}-monthly')
+
+def az(*args, missing_ok=False):
+    run = subprocess.run(['az', *args, '--subscription', SUB, '--only-show-errors', '-o', 'json'], stdout=subprocess.PIPE, text=True)
+    if missing_ok and run.returncode == 3:  # the CLI's "not found" exit code
+        return None
+    if run.returncode:
+        sys.exit(f'STOP: az {" ".join(args[:3])} failed (exit {run.returncode})')
+    return json.loads(run.stdout) if run.stdout.strip() else None
+
+def leftovers():
+    """Anything of this host's, anywhere in the subscription."""
+    return sorted(r['id'] for r in az('resource', 'list')
+                  if r['resourceGroup'].lower() == group or (r.get('tags') or {}).get('ci-host') == host)
+
+if az('group', 'exists', '--name', group):
+    if (az('group', 'show', '--name', group).get('tags') or {}).get('ci-host') != host:
+        sys.exit(f'STOP: {group} is not tagged ci-host={host}; it was not made by this runbook')
+    resources = az('resource', 'list', '--resource-group', group)
+    foreign = [r['id'] for r in resources if not re.fullmatch(re.escape(host) + r'([-_/].*)?', r['name'], re.IGNORECASE)]
+    if foreign:
+        sys.exit('STOP: the group holds resources that are not named after this host:\n  ' + '\n  '.join(foreign))
+    has_budget = az('consumption', 'budget', 'show-with-rg', *budget, missing_ok=True) is not None
+    listing = sorted(f"{r['type']}  {r['name']}" for r in resources)
+    listing += [f'Microsoft.Consumption/budgets  {group}-monthly'] * has_budget + [f'Resource group  {group}']
+    print(f'Will permanently delete from subscription {SUB}:')
+    print('\n'.join('  ' + line for line in listing))
+    phrase = f"delete {host} {hashlib.sha256(chr(10).join(listing).encode()).hexdigest()[:6]}"
+    if os.environ['CONFIRM'] != phrase:
+        sys.exit(f"NOT CONFIRMED, nothing was deleted. To delete all of the above, set CONFIRM='{phrase}' and run this again.")
+    if has_budget:
+        az('consumption', 'budget', 'delete-with-rg', *budget)
+    az('group', 'delete', '--name', group, '--yes')
+else:
+    print(f'Resource group {group} does not exist; checking for leftovers')
+
+for attempt in range(10):  # Azure's resource list can lag behind a deletion
+    left = leftovers()
+    if not left:
+        break
+    time.sleep(15)
+if left or az('group', 'exists', '--name', group):
+    sys.exit('STOP: still present, and possibly charged:\n  ' + '\n  '.join(left or [group]))
+print('AZURE_TEARDOWN_OK', host)
+PY
+```
+
+Charges already incurred can still appear on the bill for a day or two. Azure may also have created a `NetworkWatcherRG` group for the subscription; it is shared by both VMs, so leave it alone.
 
 ## O. Open remediation (current hosts)
 

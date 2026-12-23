@@ -24,31 +24,12 @@ import types
 import unittest
 from unittest import mock
 
+from runbook_snippets import extract_python_heredocs, step_code_texts
 import serve
 
 GIB = 1024 ** 3
 RUNBOOK_DIR = Path(serve.__file__).resolve().parent
 NATIVELINK_DIR = RUNBOOK_DIR.parent / "nativelink"
-
-_HEREDOC_PY_RE = re.compile(
-    r"<<'PY'\n(.*?)\n[ \t]*PY(?:\"|'|\s|$)",
-    re.DOTALL,
-)
-
-
-def _step_code_texts(step: serve.Step) -> list[str]:
-    return [block.text for block in step.body if isinstance(block, serve.Code)]
-
-
-def _extract_python_heredocs(step: serve.Step) -> list[str]:
-    snippets: list[str] = []
-    for code in _step_code_texts(step):
-        for match in _HEREDOC_PY_RE.finditer(code):
-            lines = match.group(1).splitlines()
-            non_empty = [line for line in lines if line.strip()]
-            indent = min((len(line) - len(line.lstrip(" "))) for line in non_empty) if non_empty else 0
-            snippets.append("\n".join(line[indent:] if line.strip() else "" for line in lines) + "\n")
-    return snippets
 
 
 def _extract_installed_script(step: serve.Step, path: str) -> str:
@@ -57,7 +38,7 @@ def _extract_installed_script(step: serve.Step, path: str) -> str:
     The scripts are extracted, not installed by bash: macOS bash writes heredocs to
     /tmp, which the test sandbox denies.
     """
-    match = re.search(re.escape(path) + r"\"? <<'SH'\n(.*?)\nSH\n", "\n".join(_step_code_texts(step)), re.DOTALL)
+    match = re.search(re.escape(path) + r"\"? <<'SH'\n(.*?)\nSH\n", "\n".join(step_code_texts(step)), re.DOTALL)
     assert match is not None, f"step {step.id} does not install {path}"
     return match.group(1) + "\n"
 
@@ -84,6 +65,8 @@ class RunbookAuditAndInteractiveWalkthroughTest(unittest.TestCase):
                 continue
             ids = [step.id for step in self.rb.steps_for(host)]
             for prerequisite, consumer in (
+                ("a16", "a17"), ("a17", "a18"), ("a18", "a19"), ("a19", "a20"), ("a20", "a15"), ("a15", "b7"),
+                ("b7", "e8"), ("e9", "e10"), ("e10", "j20"),
                 ("f11", "j23"), ("j23", "j24"), ("e8", "e9"), ("e9", "j24"),
                 ("j24", "j26"), ("j26", "j25"), ("j25", "j27"), ("j27", "l7"), ("l7", "l9"),
             ):
@@ -125,7 +108,7 @@ class RunbookAuditAndInteractiveWalkthroughTest(unittest.TestCase):
         )
         for host_obj in spot_hosts:
             for step in self.rb.steps_for(host_obj):
-                for code in _step_code_texts(step):
+                for code in step_code_texts(step):
                     for bad in forbidden_snippets:
                         self.assertNotIn(
                             bad,
@@ -221,14 +204,14 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
     def _step_by_marker(self, marker: str) -> serve.Step:
         matches = [
             step for step in self.rb.steps
-            if any(marker in code for code in _step_code_texts(step))
+            if any(marker in code for code in step_code_texts(step))
         ]
         self.assertEqual(len(matches), 1, f"expected 1 step containing {marker!r}, got {len(matches)}")
         return matches[0]
 
     def test_failed_drain_never_stops_or_restarts_worker(self) -> None:
         step = self._step_by_marker("DRAINED_OK")
-        code = _step_code_texts(step)[0].replace("<host>", "horza")
+        code = step_code_texts(step)[0].replace("<host>", "horza")
         log = self.tmp / "ssh.log"
         ssh = self.tmp / "ssh"
         ssh.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SSH_LOG"\nexit 22\n')
@@ -239,7 +222,7 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
         self.assertIn("SCHEDULER=", log.read_text())
 
     def test_gate_shutdown_failure_prevents_unmount(self) -> None:
-        code = _step_code_texts(self._step_by_marker("sudo umount /mnt/ephemeral"))[0]
+        code = step_code_texts(self._step_by_marker("sudo umount /mnt/ephemeral"))[0]
         checkout = self.tmp / "mono-re"
         checkout.mkdir()
         log = self.tmp / "unmount.log"
@@ -327,7 +310,7 @@ sys.exit(int(os.environ.get("BAZEL_EXIT", "0")))
                 self.assertGreater(argv.index(option), argv.index("--config=ci-linux"))
 
     def test_expected_worker_version_follows_release_pin(self) -> None:
-        code = _step_code_texts(self._step_by_marker("EXPECTED_VERSION=$("))[0]
+        code = step_code_texts(self._step_by_marker("EXPECTED_VERSION=$("))[0]
         derive = code[code.index("RAW="):code.index("esac") + len("esac")]
         self._fake_command("gh", """
 url = next(a for a in sys.argv if a.startswith("repos/"))
@@ -356,7 +339,7 @@ else:
 
     def test_sustained_upload_gate_branches(self) -> None:
         script = self.tmp / "upload.py"
-        script.write_text(_extract_python_heredocs(self._step_by_marker("SUSTAINED_UPLOAD_OK"))[0])
+        script.write_text(extract_python_heredocs(self._step_by_marker("SUSTAINED_UPLOAD_OK"))[0])
         vm_ip = "100.90.0.11"
 
         def run(mbps: float = 180, seconds: float = 1200, reverse: int = 0, remote: str = vm_ip,
@@ -383,7 +366,7 @@ else:
     def test_quarantine_release_requires_the_probed_connection(self) -> None:
         step = self._step_by_marker("SPOT_QUARANTINE_RELEASED")
         admin = self.tmp / "admin.py"
-        admin.write_text(_extract_python_heredocs(step)[0])
+        admin.write_text(extract_python_heredocs(step)[0])
         host = "horza"
         worker = {"id": f"{host}-1", "is_quarantined": True,
                   "platform_properties": {"worker-host": host, "worker_tier": "spot", "OSFamily": "linux"}}
@@ -460,7 +443,7 @@ print("horza-1")
 
     def test_vm_imds_preflight_branches(self) -> None:
         step = self._step_by_marker("AZURE_SPOT_VM_OK")
-        snippet = _extract_python_heredocs(step)[0]
+        snippet = extract_python_heredocs(step)[0]
         # Adapt host probes (/etc/os-release, /proc/meminfo, platform.machine, os.cpu_count) via a tiny prelude
         # while running the runbook's unmodified IMDS assertions.
         os_rel = self.tmp / "os-release"
@@ -509,7 +492,7 @@ print("horza-1")
     def test_private_connectivity_prerequisite_branches(self) -> None:
         step = self._step_by_marker("PRIVATE_HUB_OK")
         script = self.tmp / "connectivity.py"
-        script.write_text(_extract_python_heredocs(step)[0], encoding="utf-8")
+        script.write_text(extract_python_heredocs(step)[0], encoding="utf-8")
         cfg_dir = self.tmp / "nl_cfg"
 
         def run_conn(hub: str, iface: str, fixture: dict) -> subprocess.CompletedProcess[str]:
@@ -559,7 +542,7 @@ print("horza-1")
 
     def test_ephemeral_ssd_identification_and_reallocation_branches(self) -> None:
         step = self._step_by_marker("def plan_ephemeral(")
-        mod = _load_module_from_source("ephemeral_init", _extract_python_heredocs(step)[0], self.tmp)
+        mod = _load_module_from_source("ephemeral_init", extract_python_heredocs(step)[0], self.tmp)
         cfg = {
             "mountpoint": "/mnt/ephemeral",
             "min_bytes": 550 * GIB,
@@ -703,14 +686,14 @@ print("horza-1")
     def test_worker_identity_render_ephemeral_guard_and_test_only_routing_gate(self) -> None:
         render_step = self._step_by_marker("SPOT_WORKER_CONFIG_OK")
         render_script = self.tmp / "render_spot.py"
-        render_script.write_text(_extract_python_heredocs(render_step)[0], encoding="utf-8")
+        render_script.write_text(extract_python_heredocs(render_step)[0], encoding="utf-8")
 
         guard_step = self._step_by_marker("check-ephemeral-ready: REFUSED")
-        guard_source = _extract_python_heredocs(guard_step)[0]
+        guard_source = extract_python_heredocs(guard_step)[0]
         guard_mod = _load_module_from_source("check_ephemeral_ready", guard_source, self.tmp)
 
         admit_step = self._step_by_marker("SPOT_TEST_ONLY_ADMISSION_OK")
-        admit_source = _extract_python_heredocs(admit_step)[0]
+        admit_source = extract_python_heredocs(admit_step)[0]
 
         spot_hosts = [h.name for h in self.rb.hosts.values() if h.cls == "azure-spot"]
         vm1, vm2 = spot_hosts[0], spot_hosts[1]
