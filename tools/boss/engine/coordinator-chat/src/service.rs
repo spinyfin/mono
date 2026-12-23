@@ -43,7 +43,7 @@ use async_trait::async_trait;
 use boss_protocol::{CoordinatorChatFetchOutcome, CoordinatorChatOperation, CoordinatorChatOutcome};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-use self::actor::{Actor, ActorInit, Command};
+use self::actor::{Actor, ActorInit, Command, OperatorSend};
 pub use self::push::{ChatPush, DELTA_PUBLISH_INTERVAL};
 use crate::intent::{IntentRecordKind, WithdrawReason, read_intent_file_if_exists};
 use crate::queue::{PromptOrigin, QueuedPrompt};
@@ -586,13 +586,15 @@ impl ChatService {
         device_id: String,
     ) -> Result<String, ChatError> {
         self.send_with_acceptance(
-            text,
-            client_message_id,
-            sources,
+            OperatorSend {
+                text,
+                client_message_id,
+                device_id,
+                attachments: sources,
+            },
             None,
             false,
             Box::new(|| {}),
-            device_id,
         )
         .await
     }
@@ -646,22 +648,19 @@ impl ChatService {
 
     async fn send_with_acceptance(
         &self,
-        text: String,
-        client_message_id: String,
-        attachments: Vec<crate::ImageSource>,
+        send: OperatorSend,
         thread_filter: Option<ActiveThreadFilter>,
         queue_only: bool,
         on_accept: Box<dyn FnOnce() + Send>,
-        device_id: String,
     ) -> Result<String, ChatError> {
         self.ask(|reply| Command::SendOperator {
             queue_only,
             thread_filter,
             on_accept,
-            attachments,
-            text,
-            client_message_id,
-            device_id,
+            attachments: send.attachments,
+            text: send.text,
+            client_message_id: send.client_message_id,
+            device_id: send.device_id,
             reply,
         })
         .await?
@@ -908,13 +907,15 @@ impl ChatBackend for ChatService {
         };
         match self
             .send_with_acceptance(
-                text,
-                client_message_id.clone(),
-                attachments.into_iter().map(crate::ImageSource::from).collect(),
+                OperatorSend {
+                    text,
+                    client_message_id: client_message_id.clone(),
+                    device_id: String::new(),
+                    attachments: attachments.into_iter().map(crate::ImageSource::from).collect(),
+                },
                 thread_filter,
                 queue_only,
                 on_accept,
-                String::new(),
             )
             .await
         {

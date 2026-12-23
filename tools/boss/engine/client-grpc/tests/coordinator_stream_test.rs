@@ -115,17 +115,16 @@ impl CoordinatorRuntime for TestRuntime {
             .ok_or_else(|| Status::not_found("coordinator instance store is not configured"))?;
         let generation_id = generation_id.to_owned();
         let image_id = image_id.to_owned();
-        tokio::task::spawn_blocking(move || {
+        let stored = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let store = GenerationStore::new(root);
             let generation = store
                 .open(&generation_id)
-                .map_err(|_| Status::not_found(format!("generation {generation_id} is not stored")))?;
-            read_stored(&generation, &image_id)
-                .map_err(|_| Status::not_found("chat image is not stored in this generation"))
+                .map_err(|_| format!("generation {generation_id} is not stored"))?;
+            read_stored(&generation, &image_id).map_err(|_| "chat image is not stored in this generation".to_owned())
         })
         .await
-        .map_err(|error| Status::internal(error.to_string()))?
-        .map_err(Box::new)
+        .map_err(|error| Status::internal(error.to_string()))?;
+        stored.map_err(|reason| Box::new(Status::not_found(reason)))
     }
 
     async fn list_instances(&self) -> Result<Vec<InstanceSnapshot>, Box<Status>> {
@@ -394,9 +393,8 @@ async fn wait_item(stream: &mut tonic::Streaming<ConversationFrame>) -> ChatItem
 
 async fn wait_permission(stream: &mut tonic::Streaming<ConversationFrame>) -> PermissionRequest {
     loop {
-        match wait_item(stream).await.body {
-            Some(chat_item::Body::Permission(permission)) => return permission,
-            _ => {}
+        if let Some(chat_item::Body::Permission(permission)) = wait_item(stream).await.body {
+            return permission;
         }
     }
 }
@@ -978,15 +976,14 @@ async fn watch_emits_message_and_tool_call_that_share_a_seq() {
     let mut saw_tool = false;
     let mut saw_message = false;
     for _ in 0..12 {
-        match next_frame(&mut watch).await.body {
-            Some(conversation_frame::Body::Item(item)) => match item.body {
+        if let Some(conversation_frame::Body::Item(item)) = next_frame(&mut watch).await.body {
+            match item.body {
                 Some(chat_item::Body::Activity(activity)) if activity.kind == ActivityKind::ToolCall as i32 => {
                     saw_tool = true;
                 }
                 Some(chat_item::Body::Message(_)) => saw_message = true,
                 _ => {}
-            },
-            _ => {}
+            }
         }
         if saw_tool && saw_message {
             break;

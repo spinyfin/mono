@@ -1423,19 +1423,17 @@ impl boss_client_grpc::CoordinatorRuntime for AppCoordinatorRuntime {
         let generation = instance_id.to_owned();
         let generation_id = generation_id.to_owned();
         let image_id = image_id.to_owned();
-        tokio::task::spawn_blocking(move || {
+        let stored = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let store = boss_engine_coordinator_chat::GenerationStore::new(root);
-            let generation = store.open(&generation_id).map_err(|_| {
-                boss_client_grpc::Status::not_found(format!(
-                    "generation {generation_id} is not stored for {generation}"
-                ))
-            })?;
+            let generation = store
+                .open(&generation_id)
+                .map_err(|_| format!("generation {generation_id} is not stored for {generation}"))?;
             boss_engine_coordinator_chat::read_stored(&generation, &image_id)
-                .map_err(|_| boss_client_grpc::Status::not_found("chat image is not stored in this generation"))
+                .map_err(|_| "chat image is not stored in this generation".to_owned())
         })
         .await
-        .map_err(|error| boss_client_grpc::Status::internal(error.to_string()))?
-        .map_err(Box::new)
+        .map_err(|error| boss_client_grpc::Status::internal(error.to_string()))?;
+        stored.map_err(|reason| Box::new(boss_client_grpc::Status::not_found(reason)))
     }
 
     async fn list_instances(&self) -> Result<Vec<boss_client_grpc::InstanceSnapshot>, Box<boss_client_grpc::Status>> {

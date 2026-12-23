@@ -45,6 +45,15 @@ use crate::retention::Generation;
 use crate::snapshot::save_snapshot;
 use crate::turns::{ActiveThreadFilter, AttributionSnapshot, ThreadBindings};
 
+/// Identity and payload for one operator send. Routing flags stay as
+/// separate arguments so this stays under the giant-struct field limit.
+pub(super) struct OperatorSend {
+    pub text: String,
+    pub client_message_id: String,
+    pub device_id: String,
+    pub attachments: Vec<crate::ImageSource>,
+}
+
 /// What a handle asks the task to do. Each carries the channel the answer
 /// goes back on.
 pub(super) enum Command {
@@ -461,10 +470,12 @@ impl Actor {
             } => {
                 let _ = reply.send(
                     self.send_operator(
-                        text,
-                        client_message_id,
-                        device_id,
-                        attachments,
+                        OperatorSend {
+                            text,
+                            client_message_id,
+                            device_id,
+                            attachments,
+                        },
                         thread_filter,
                         queue_only,
                         on_accept,
@@ -569,14 +580,17 @@ impl Actor {
     /// is what survives a restart, before the caller hears it was accepted.
     async fn send_operator(
         &mut self,
-        text: String,
-        client_message_id: String,
-        device_id: String,
-        attachments: Vec<crate::ImageSource>,
+        send: OperatorSend,
         thread_filter: Option<ActiveThreadFilter>,
         queue_only: bool,
         on_accept: Box<dyn FnOnce() + Send>,
     ) -> Result<String, ChatError> {
+        let OperatorSend {
+            text,
+            client_message_id,
+            device_id,
+            attachments,
+        } = send;
         if self.upkeep.frozen_for_upgrade {
             return Err(ChatError::Rejected(
                 "the coordinator is upgrading; please retry in a moment".to_owned(),
