@@ -468,3 +468,50 @@ async fn a_bare_hash_reply_is_regenerated_with_short_commit_links() {
         "the rewritten guide must be readable"
     );
 }
+
+#[test]
+fn review_guide_request_sets_effort_and_omits_forbidden_fields() {
+    let model = UtilityTask::ReviewGuide.default_model();
+    let req = review_guide_request(model, "system instructions", "prompt text");
+    let body = serde_json::to_value(&req).unwrap();
+    assert_eq!(
+        body["model"],
+        boss_engine_utility_model::UtilityModelFamily::Sonnet.current_model()
+    );
+    assert_eq!(body["max_tokens"], MAX_OUTPUT_TOKENS);
+    assert_eq!(body["system"], "system instructions");
+    assert_eq!(body["output_config"]["effort"], "medium");
+    for forbidden in ["temperature", "top_p", "top_k", "thinking"] {
+        assert!(body.get(forbidden).is_none(), "unexpected {forbidden}: {body}");
+    }
+    assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["role"], "user");
+
+    let unknown = serde_json::to_value(review_guide_request("custom-override", "sys", "prompt")).unwrap();
+    assert!(unknown.get("output_config").is_none(), "{unknown}");
+}
+
+#[test]
+fn extract_guide_text_skips_leading_thinking_block() {
+    let response: boss_claude_client::MessagesResponse = serde_json::from_value(serde_json::json!({
+        "stop_reason": "end_turn",
+        "content": [
+            {"type": "thinking", "thinking": "drafting guide", "signature": "sig"},
+            {"type": "text", "text": VALID_GUIDE},
+        ],
+    }))
+    .unwrap();
+    assert_eq!(extract_guide_text(&response).unwrap(), VALID_GUIDE);
+}
+
+#[test]
+fn extract_guide_text_rejects_refusal_and_max_tokens_stops() {
+    for stop_reason in ["refusal", "max_tokens"] {
+        let response: boss_claude_client::MessagesResponse = serde_json::from_value(serde_json::json!({
+            "stop_reason": stop_reason,
+            "content": [{"type": "text", "text": VALID_GUIDE}],
+        }))
+        .unwrap();
+        let err = extract_guide_text(&response).unwrap_err();
+        assert!(err.contains(stop_reason), "expected {stop_reason} in: {err}");
+    }
+}

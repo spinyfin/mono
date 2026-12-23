@@ -92,7 +92,7 @@ pub use anthropic::AnthropicUtilityModel;
 pub use error::UtilityModelError;
 pub use haiku_switch::HaikuSwitchUtilityModel;
 pub use selection::{ProviderSelection, ProviderSource, select};
-pub use task::{ALL_TASKS, PREVIOUS_HAIKU_MODEL, UtilityModelFamily, UtilityTask};
+pub use task::{ALL_TASKS, PREVIOUS_HAIKU_MODEL, PREVIOUS_SONNET_MODEL, UtilityModelFamily, UtilityTask};
 pub use usage::{CallMeter, MeteredCall, MeteredUtilityModel, UtilityAttribution, UtilityUsageSink};
 
 /// A resolved utility call: everything needed to issue one short completion,

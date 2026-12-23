@@ -46,17 +46,18 @@ use boss_protocol::{ExecutionKind, ReviewStage};
 use boss_work_db::{WorkDb, WorkItem};
 
 // The model is no longer pinned here: it comes from the `UtilityModel`
-// provider via `UtilityTask::PaneSummary`, whose default is Sonnet 4.6 —
-// the design doc explicitly calls that out as the right speed/cost balance
-// for this kind of micro-prompt. An operator can retarget it
-// (`BOSS_UTILITY_MODEL_PANE_SUMMARY`) independently of any work item's driver.
+// provider via `UtilityTask::PaneSummary`, whose default is the current Sonnet
+// family model. An operator can retarget it (`BOSS_UTILITY_MODEL_PANE_SUMMARY`)
+// independently of any work item's driver.
 
-/// 60 tokens covers 3–7 words plus the rare case where Sonnet adds
-/// a stray article we'll strip back out. Tight enough that a runaway
-/// 20-word summary still gets cut off; loose enough that legitimate
-/// 6–7 word phrases (the upper end of what the prompt now permits)
-/// don't get truncated mid-word.
-const SUMMARY_MAX_TOKENS: u32 = 60;
+/// Legacy cap for `PREVIOUS_SONNET_MODEL` (`claude-sonnet-4-6`), which does
+/// not have always-on thinking eating into `max_tokens`.
+pub const LEGACY_SUMMARY_MAX_TOKENS: u32 = 60;
+
+/// Thinking is always on for current Sonnet and counts toward `max_tokens`, so
+/// a 60-token cap would truncate before text is emitted. 1024 matches the
+/// other short utility calls while bounding runaway output.
+pub const SUMMARY_MAX_TOKENS: u32 = 1024;
 /// Bump this whenever [`build_prompt`] changes in a way that would
 /// produce a different label for the same inputs. It feeds into
 /// [`compute_basis`], so bumping it invalidates every cached summary
@@ -589,6 +590,25 @@ fn build_prompt(name: &str, description: &str) -> String {
     prompt
 }
 
+/// Messages API body for one pane summary. Public for request-shape tests.
+/// Falls back to the legacy 60-token, no-`output_config` shape when
+/// `model` is [`boss_engine_utility_model::PREVIOUS_SONNET_MODEL`].
+pub fn summary_request(model: &str, name: &str, description: &str) -> MessagesRequest {
+    if model == boss_engine_utility_model::PREVIOUS_SONNET_MODEL {
+        return MessagesRequest::builder()
+            .model(model)
+            .max_tokens(LEGACY_SUMMARY_MAX_TOKENS)
+            .messages(vec![Message::user(build_prompt(name, description))])
+            .build();
+    }
+    MessagesRequest::builder()
+        .model(model)
+        .max_tokens(SUMMARY_MAX_TOKENS)
+        .messages(vec![Message::user(build_prompt(name, description))])
+        .maybe_output_config(claude_client::low_effort_output_config(model))
+        .build()
+}
+
 /// Ask for a short gerund summary via the shared [`boss_claude_client`]
 /// pipeline, addressed at whatever the [`UtilityModel`] provider resolved, and
 /// pull the first text block out of the response. Transient failures
@@ -604,11 +624,7 @@ pub async fn claude_short_summary(
     name: &str,
     description: &str,
 ) -> Result<String> {
-    let request = MessagesRequest::builder()
-        .model(call.model.clone())
-        .max_tokens(SUMMARY_MAX_TOKENS)
-        .messages(vec![Message::user(build_prompt(name, description))])
-        .build();
+    let request = summary_request(&call.model, name, description);
     // Explicit spawn-path policy rather than `CallConfig::new`'s default:
     // pin the attempt count and short backoff so a future default change
     // cannot quietly inflate (or strip) retry on the critical spawn path.
@@ -617,6 +633,9 @@ pub async fn claude_short_summary(
         .with_retry(RetryPolicy::new(SUMMARY_ATTEMPTS, SUMMARY_BACKOFF, SUMMARY_BACKOFF));
 
     let response = claude_client::send_messages(&call.api_key, &request, &config).await?;
+    if let Some(stop_reason) = response.unavailable_stop_reason() {
+        anyhow::bail!("anthropic summary unavailable: stop_reason={stop_reason}");
+    }
     let cleaned = clean_summary(response.first_text().unwrap_or_default());
     if cleaned.is_empty() {
         anyhow::bail!("anthropic returned an empty summary");
@@ -1180,5 +1199,87 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "transport-error budget should fail fast, took {elapsed:?}",
         );
+    }
+
+    #[test]
+    fn summary_request_sets_low_effort_and_omits_forbidden_fields() {
+        let model = UtilityTask::PaneSummary.default_model();
+        let req = summary_request(model, "Fix scraper", "desc");
+        let body = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            body["model"],
+            boss_engine_utility_model::UtilityModelFamily::Sonnet.current_model()
+        );
+        assert_eq!(body["max_tokens"], SUMMARY_MAX_TOKENS);
+        assert_eq!(body["output_config"]["effort"], "low");
+        for forbidden in ["temperature", "top_p", "top_k", "thinking"] {
+            assert!(body.get(forbidden).is_none(), "unexpected {forbidden}: {body}");
+        }
+        assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["role"], "user");
+
+        let unknown = serde_json::to_value(summary_request("custom-override", "Fix", "")).unwrap();
+        assert!(unknown.get("output_config").is_none(), "{unknown}");
+    }
+
+    #[test]
+    fn summary_request_uses_legacy_shape_for_previous_sonnet_model() {
+        let model = boss_engine_utility_model::PREVIOUS_SONNET_MODEL;
+        let req = summary_request(model, "Fix scraper", "desc");
+        let body = serde_json::to_value(&req).unwrap();
+        assert_eq!(body["model"], model);
+        assert_eq!(body["max_tokens"], LEGACY_SUMMARY_MAX_TOKENS);
+        assert!(body.get("output_config").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn skips_leading_thinking_block() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "stop_reason": "end_turn",
+                "content": [
+                    {"type": "thinking", "thinking": "considering phrasing", "signature": "sig"},
+                    {"type": "text", "text": "fixing the pane titlebar"},
+                ],
+            })))
+            .mount(&server)
+            .await;
+
+        let provider =
+            boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+                .with_endpoint(format!("{}/v1/messages", server.uri()));
+        let call = provider.resolve(UtilityTask::PaneSummary).unwrap();
+
+        let summary = claude_short_summary(&call, "task_1", "name", "desc")
+            .await
+            .expect("should read text block after thinking");
+        assert_eq!(summary, "fixing the pane titlebar");
+    }
+
+    #[tokio::test]
+    async fn treats_refusal_and_max_tokens_stop_reasons_as_unavailable() {
+        for stop_reason in ["refusal", "max_tokens"] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "stop_reason": stop_reason,
+                    "content": [{"type": "text", "text": "partial or refused"}],
+                })))
+                .mount(&server)
+                .await;
+
+            let provider =
+                boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+                    .with_endpoint(format!("{}/v1/messages", server.uri()));
+            let call = provider.resolve(UtilityTask::PaneSummary).unwrap();
+
+            let err = claude_short_summary(&call, "task_1", "name", "desc")
+                .await
+                .expect_err("must treat stop_reason as unavailable");
+            let msg = format!("{err:#}");
+            assert!(msg.contains(stop_reason), "expected {stop_reason} in: {msg}");
+        }
     }
 }

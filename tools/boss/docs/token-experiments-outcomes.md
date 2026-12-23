@@ -623,12 +623,12 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 
 <a id="review_guide_single_call"></a>
 
-### `review_guide_single_call_v3`
+### `review_guide_single_call_v4`
 
 - **Lane:** none.
 - **What it is:** a treated family's review guide is written by one direct model call instead of an agent session. See [`token-experiments.md`](token-experiments.md#review_guide_single_call).
 - **Status:** registered, not started (`off`; ships inert).
-- **Outcome so far:** none. The earlier keys `review_guide_single_call` and `review_guide_single_call_v2` did not count the treatment's model call, so their token figures are invalid and must not be used for a decision.
+- **Outcome so far:** none. Restarted 2026-12-23 from `review_guide_single_call_v3` because the treatment call moved from pinned `claude-sonnet-4-6` to the Sonnet family model (currently `claude-sonnet-5-6`, explicit `medium` effort). The earlier keys `review_guide_single_call` and `review_guide_single_call_v2` did not count the treatment's model call, so their token figures are invalid and must not be used for a decision.
 - **Decision:** none.
 
 <a id="review_fix_evidence_v1"></a>
