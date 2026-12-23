@@ -1503,6 +1503,15 @@ impl WorkDb {
             // Retry resumes a failed revision update; Generate is a full run.
             replace,
         )?;
+        tracing::info!(
+            attempt_id = %attempt.id,
+            pr_url = %summary.canonical_pr_url,
+            root_task_id,
+            comparison_id = %comparison_id,
+            action = if replace { "retry" } else { "generate" },
+            created,
+            "review-guide: manual start",
+        );
         let attempt = match runner {
             GuideRunner::SingleCall { model, prompt_version } => {
                 match self.start_single_call_pr_review_guide_attempt(&attempt.id, model, prompt_version) {

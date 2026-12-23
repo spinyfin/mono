@@ -9,6 +9,9 @@ use crate::test_support::{create_active_chore, create_product, open_db, source_c
 use crate::tests::TestHarness;
 use crate::work::{PrSourceCapturePersistOutcome, PrSourceCaptureTrigger};
 
+#[path = "review_guide_single_call_correction_tests.rs"]
+mod correction;
+
 const PR_URL: &str = "https://github.com/acme/widget/pull/9";
 
 const VALID_GUIDE: &str = "# Add the widget\n\n## Orientation\n\nThis change adds the widget.\n\n## Problem\n\nNothing rendered a widget.\n\n## Walkthrough\n\nThe widget is rendered once.\n\n## Example\n\nInput A renders output B.\n\n## Tests\n\nOne test covers the render.\n\n## Evidence\n\nNo validation reported.\n";
@@ -94,6 +97,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_pr_body(None)
+    }
+
+    fn with_pr_body(body: Option<&str>) -> Self {
         let (dir, db) = open_db();
         let product = create_product(&db);
         let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
@@ -106,7 +113,8 @@ impl Fixture {
                 ["https://github.com/acme/widget.git", root.as_str()],
             )
             .unwrap();
-        let packet = source_capture_packet(PR_URL, "base", "head");
+        let mut packet = source_capture_packet(PR_URL, "base", "head");
+        packet.body = body.map(str::to_owned);
         let PrSourceCapturePersistOutcome::Stored(capture) = db
             .persist_pr_review_guide_source_capture(&root, 1, PrSourceCaptureTrigger::Creation, &packet)
             .unwrap()
@@ -356,7 +364,10 @@ async fn vague_replies_are_regenerated_and_never_published() {
     let model = FakeModel::replying(Ok(&raw));
     let (handler, _) = harness(&f, model.clone());
     run_to_completion(&handler).await;
-    assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        1 + boss_review_guide::SINGLE_CALL_CORRECTION_LIMIT
+    );
     let stored = f.attempt(&attempt.id);
     assert_eq!(stored.status, "failed");
     assert!(stored.error.unwrap().contains("must be followed at once"));
