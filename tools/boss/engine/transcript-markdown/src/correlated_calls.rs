@@ -1,61 +1,112 @@
-//! Pair canonical call records by identity, not by arrival order.
-use serde_json::{Value, json};
+//! Pair canonical call records by identity, not by arrival order, without
+//! materialising a whole-transcript `Vec<Value>`.
+use crate::{TranscriptEvent, TranscriptEventKind};
+use serde_json::Value;
 use std::collections::HashMap;
 
-pub(super) fn pair(values: impl IntoIterator<Item = Value>) -> Vec<Value> {
-    let mut entries = Vec::new();
+/// Parse an iterator of normalized [`Value`]s into [`TranscriptEvent`]s while
+/// deduplicating and pairing correlated ACP call records by call id.
+///
+/// Each input [`Value`] is parsed and dropped immediately. Transcripts whose
+/// records carry no call ids (Claude, Codex, etc.) never allocate the pairing
+/// maps and return directly in a single pass.
+pub(super) fn parse_paired(
+    values: impl IntoIterator<Item = Value>,
+    parse_one: impl Fn(&Value, &mut u64) -> Vec<TranscriptEvent>,
+) -> Vec<TranscriptEvent> {
+    let mut events = Vec::<TranscriptEvent>::new();
     let mut positions = HashMap::<String, usize>::new();
-    let mut results = HashMap::<String, Value>::new();
+    let mut index_ids = HashMap::<usize, String>::new();
+    let mut results = HashMap::<String, TranscriptEvent>::new();
+    let mut seq: u64 = 0;
+
     for value in values {
-        let blocks = value["content"].as_array();
-        let call = blocks
-            .filter(|blocks| blocks.len() == 1)
-            .and_then(|blocks| blocks.first())
-            .filter(|block| block["type"] == "tool_use");
-        if value["type"] == "assistant"
-            && let Some(id) = call.and_then(|block| block["id"].as_str())
-        {
-            if let Some(position) = positions.get(id) {
-                entries[*position] = value;
-            } else {
-                positions.insert(id.to_owned(), entries.len());
-                entries.push(value);
+        let call_id = if value["type"] == "assistant" {
+            value["content"]
+                .as_array()
+                .filter(|blocks| blocks.len() == 1)
+                .and_then(|blocks| blocks.first())
+                .filter(|block| block["type"] == "tool_use")
+                .and_then(|block| block["id"].as_str())
+        } else {
+            None
+        };
+
+        if let Some(id) = call_id {
+            let next_seq = seq;
+            let mut parsed = parse_one(&value, &mut seq);
+            if let Some(mut event) = parsed.pop() {
+                if let Some(&position) = positions.get(id) {
+                    // An update keeps the call's identity: `seq` orders the
+                    // conversation and keys rows, so consume no new number.
+                    event.seq = events[position].seq;
+                    seq = next_seq;
+                    events[position] = event;
+                } else {
+                    let position = events.len();
+                    positions.insert(id.to_owned(), position);
+                    index_ids.insert(position, id.to_owned());
+                    events.push(event);
+                }
             }
         } else if value["type"] == "tool_result"
             && let Some(id) = value["tool_use_id"].as_str()
         {
-            if let Some(position) = positions.get(id)
+            if let Some(&position) = positions.get(id)
                 && value["tool_input"].as_object().is_some_and(|input| !input.is_empty())
+                && let TranscriptEventKind::ToolUse { name, input } = &mut events[position].kind
             {
                 // Completion carries the merged ACP arguments, including any
                 // fields that arrived after the first visible call update.
-                entries[*position]["content"][0]["input"] = value["tool_input"].clone();
-                if value["tool_name"].is_string() {
-                    entries[*position]["content"][0]["name"] = value["tool_name"].clone();
+                *input = value["tool_input"].clone();
+                if let Some(tool_name) = value["tool_name"].as_str() {
+                    *name = tool_name.to_owned();
                 }
             }
             // A completed ACP call can be the first record with arguments
             // (including after a tail window). Preserve that call's identity.
             if !positions.contains_key(id) {
                 if let Some(name) = value["tool_name"].as_str() {
-                    positions.insert(id.to_owned(), entries.len());
-                    entries.push(json!({"type": "assistant", "timestamp": value["timestamp"],
-                        "content": [{"type": "tool_use", "id": id, "name": name, "input": value["tool_input"]}]}));
+                    let position = events.len();
+                    let s = seq;
+                    seq += 1;
+                    positions.insert(id.to_owned(), position);
+                    index_ids.insert(position, id.to_owned());
+                    events.push(TranscriptEvent {
+                        seq: s,
+                        kind: TranscriptEventKind::ToolUse {
+                            name: name.to_owned(),
+                            input: value.get("tool_input").cloned().unwrap_or(Value::Null),
+                        },
+                        timestamp: value.get("timestamp").and_then(|v| v.as_str()).map(|s| s.to_owned()),
+                        model: None,
+                    });
                 } else {
-                    entries.push(value);
+                    events.extend(parse_one(&value, &mut seq));
                     continue;
                 }
             }
-            results.insert(id.to_owned(), value);
+            if let Some(event) = parse_one(&value, &mut seq).pop() {
+                results.insert(id.to_owned(), event);
+            }
         } else {
-            entries.push(value);
+            events.extend(parse_one(&value, &mut seq));
         }
     }
-    let mut paired = Vec::new();
-    for entry in entries {
-        let result = entry["content"][0]["id"].as_str().and_then(|id| results.remove(id));
-        paired.push(entry);
-        if let Some(result) = result {
+
+    if results.is_empty() {
+        return events;
+    }
+
+    let mut paired = Vec::with_capacity(events.len() + results.len());
+    let mut next_seq: u64 = 0;
+    for (index, mut event) in events.into_iter().enumerate() {
+        event.seq = next_seq;
+        next_seq += 1;
+        paired.push(event);
+        if let Some(mut result) = index_ids.get(&index).and_then(|id| results.remove(id)) {
+            result.seq = next_seq;
+            next_seq += 1;
             paired.push(result);
         }
     }
@@ -66,6 +117,7 @@ pub(super) fn pair(values: impl IntoIterator<Item = Value>) -> Vec<Value> {
 mod tests {
     use super::*;
     use crate::{RenderOpts, events_to_segments, parse_transcript_values, segments_to_markdown};
+    use serde_json::json;
 
     #[test]
     fn parallel_updates_render_once_with_their_own_results() {
@@ -98,8 +150,53 @@ mod tests {
     fn completion_without_a_start_retains_its_command() {
         let entries = [json!({"type": "tool_result", "tool_use_id": "child:call",
             "tool_name": "Bash", "tool_input": {"command": "false"}, "content": "failure", "is_error": true})];
-        let paired = pair(entries);
-        assert_eq!(paired[0]["content"][0]["input"]["command"], "false");
-        assert_eq!(paired[1]["is_error"], true);
+        let events = parse_transcript_values(entries);
+        assert_eq!(events.len(), 2);
+        match &events[0].kind {
+            TranscriptEventKind::ToolUse { name, input } => {
+                assert_eq!(name, "Bash");
+                assert_eq!(input["command"], "false");
+            }
+            other => panic!("expected ToolUse, got {other:?}"),
+        }
+        match &events[1].kind {
+            TranscriptEventKind::ToolResult { output, is_error } => {
+                assert_eq!(output, "failure");
+                assert!(*is_error);
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+        assert_eq!(events[0].seq, 0);
+        assert_eq!(events[1].seq, 1);
+    }
+
+    #[test]
+    fn pending_call_update_keeps_order_and_seq() {
+        let call = |id, command| {
+            json!({"type": "assistant", "content": [
+            {"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}} ]})
+        };
+        let events = parse_transcript_values([call("a", "first"), call("b", "second"), call("a", "updated")]);
+        let calls: Vec<(u64, &str)> = events
+            .iter()
+            .map(|event| match &event.kind {
+                TranscriptEventKind::ToolUse { input, .. } => (event.seq, input["command"].as_str().unwrap()),
+                other => panic!("expected ToolUse, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(calls, vec![(0, "updated"), (1, "second")]);
+    }
+
+    #[test]
+    fn unpaired_records_stream_with_monotonic_seq() {
+        let entries = [
+            json!({"type": "user", "content": "hello"}),
+            json!({"type": "assistant", "content": [{"type": "text", "text": "hi"}]}),
+            json!({"type": "tool_result", "tool_use_id": "orphan", "content": "out"}),
+        ];
+        let events = parse_transcript_values(entries);
+        assert_eq!(events.len(), 3);
+        let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![0, 1, 2]);
     }
 }

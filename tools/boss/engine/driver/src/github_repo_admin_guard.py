@@ -22,7 +22,6 @@ from urllib.parse import unquote, urlparse
 # NESTED_SHELL_BODIES_FRAGMENT
 
 FLAG_NAME = "github_repo_admin_guard"
-FEATURE_FLAGS_PATH_ENV = "BOSS_FEATURE_FLAGS_PATH"
 MAX_DEPTH = 4
 MAX_PAYLOAD_FILE_BYTES = 256 * 1024
 
