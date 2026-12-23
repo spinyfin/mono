@@ -7,9 +7,11 @@ DEPS = [
     "//tools/boss/command-runner",
     "//tools/boss/engine/driver",
     "//tools/boss/engine/run-cost-capture",
+    "//tools/boss/engine/shell-guard",
     "//tools/boss/engine/utils",
     "//tools/boss/engine/worker-bin",
     "//tools/boss/protocol",
+    "//tools/boss/shell-quote",
 ]
 
 rust_library(

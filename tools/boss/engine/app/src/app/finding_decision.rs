@@ -1,21 +1,17 @@
 //! Background prose generation, separate from question answer effects and DB locks.
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use boss_engine_propose_agent::{
-    ObservedModelCall, ProposeAgentRequest, parse_stream_json_calls, resolve_boss_binary, run_propose_agent,
+    ObservedModelCall, ProposeAgentRequest, RunPidRegistry, execute_propose_run, resolve_boss_binary,
 };
 use boss_engine_utility_model::UtilityTask;
-use boss_feature_flags::{FINDING_DECISION_PROPOSE_AGENT_FLAG, FeatureFlagsStore, UTILITY_CALL_USAGE_RECORDING_FLAG};
+use boss_engine_utility_usage::ReportedUsage;
+use boss_feature_flags::FINDING_DECISION_PROPOSE_AGENT_FLAG;
 use boss_protocol::{FindingDecisionProposalPayload, ProposalErrorCode, ProposalKind, ProposalSubmissionError};
-use boss_work_db::utility_call_usage::UtilityCallUsageInput;
 
 use super::*;
-
-/// Extra time beyond the subprocess deadline for process-group kill/reap before
-/// the async safety timeout cancels the runner future.
-const SUBPROCESS_TEARDOWN_MARGIN: Duration = Duration::from_secs(5);
 
 pub(super) fn spawn(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -108,64 +104,31 @@ async fn explain(
     explain_via_propose_agent(state, pending, remaining).await
 }
 
-struct WorkerPidCleanup {
-    registry: boss_engine_runtime::worker_registry::WorkerRegistry,
-    run_id: String,
-}
+#[derive(Clone)]
+struct WorkerRegistryPidAdapter(boss_engine_runtime::worker_registry::WorkerRegistry);
 
-impl Drop for WorkerPidCleanup {
-    fn drop(&mut self) {
-        self.registry.forget_run_pids(&self.run_id);
+impl RunPidRegistry for WorkerRegistryPidAdapter {
+    fn register_pid(&self, pid: libc::pid_t, run_id: &str) {
+        self.0.register(pid, run_id);
+    }
+
+    fn forget_run_pids(&self, run_id: &str) {
+        self.0.forget_run_pids(run_id);
     }
 }
 
-#[cfg(test)]
-struct EphemeralFrontendSocket {
-    path: PathBuf,
-    _dir: tempfile::TempDir,
-    accept_task: tokio::task::JoinHandle<()>,
-}
-
-#[cfg(test)]
-impl EphemeralFrontendSocket {
-    fn bind(state: Arc<ServerState>) -> anyhow::Result<Self> {
-        let env_tmp = std::env::temp_dir();
-        let base = if env_tmp.join("bfd-00000000").join("f.sock").as_os_str().len() < 96 {
-            env_tmp
-        } else {
-            PathBuf::from("/tmp")
-        };
-        let dir = tempfile::Builder::new().prefix("bfd-").tempdir_in(base)?;
-        let path = dir.path().join("f.sock");
-        let listener = tokio::net::UnixListener::bind(&path)?;
-        let accept_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let verified_pid = peer_pid(&stream).ok();
-                let proc_name = super::session_end::peer_process_name(verified_pid);
-                let state = Arc::clone(&state);
-                tokio::spawn(async move {
-                    let _ = super::frontend_connection::handle_frontend_connection_named(
-                        stream,
-                        state,
-                        verified_pid,
-                        proc_name,
-                    )
-                    .await;
-                });
-            }
-        });
-        Ok(Self {
-            path,
-            _dir: dir,
-            accept_task,
-        })
-    }
-}
-
-#[cfg(test)]
-impl Drop for EphemeralFrontendSocket {
-    fn drop(&mut self) {
-        self.accept_task.abort();
+fn observed_call_to_reported_usage(call: &ObservedModelCall) -> ReportedUsage {
+    let usage = call.usage.as_ref();
+    let split_known = usage.is_some_and(|u| u.cache_creation_ttl_split_known);
+    ReportedUsage {
+        response_id: Some(call.call_id.clone()),
+        model: call.resolved_model.clone(),
+        input_tokens: usage.map(|u| u.input_tokens),
+        output_tokens: usage.map(|u| u.output_tokens),
+        cache_read_tokens: usage.map(|u| u.cache_read_tokens),
+        cache_creation_tokens: usage.and_then(|u| u.cache_creation_tokens),
+        cache_creation_5m_tokens: split_known.then(|| usage.unwrap().cache_creation_5m_tokens),
+        cache_creation_1h_tokens: split_known.then(|| usage.unwrap().cache_creation_1h_tokens),
     }
 }
 
@@ -175,23 +138,12 @@ async fn explain_via_propose_agent(
     deadline: Duration,
 ) -> anyhow::Result<boss_protocol::OperatorQuestion> {
     let boss_binary = resolve_boss_binary()?;
-    let existing_socket = state
+    let socket_path = state
         .frontend_socket_path
         .lock()
         .expect("frontend_socket_path mutex poisoned")
-        .clone();
-    #[cfg(test)]
-    let ephemeral_socket = match existing_socket {
-        Some(_) => None,
-        None => Some(EphemeralFrontendSocket::bind(Arc::clone(state))?),
-    };
-    #[cfg(test)]
-    let socket_path = existing_socket
-        .or_else(|| ephemeral_socket.as_ref().map(|s| s.path.clone()))
-        .expect("socket path present");
-    #[cfg(not(test))]
-    let socket_path =
-        existing_socket.ok_or_else(|| anyhow::anyhow!("frontend socket path not set for finding decision agent"))?;
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("frontend socket path not set for finding decision agent"))?;
 
     let expected_question_id = pending.question_id.clone();
     let original = pending.original.clone();
@@ -221,122 +173,37 @@ async fn explain_via_propose_agent(
     );
 
     let run_id = ticket.run_id().to_owned();
-    let _pid_cleanup = WorkerPidCleanup {
-        registry: state.worker_registry.clone(),
-        run_id: run_id.clone(),
-    };
     let input_json = boss_finding_decision::agent_input(&pending.question_id, &pending.original, &pending.context);
     let user_prompt = boss_finding_decision::compose_agent_user_prompt(&pending.question_id, &input_json);
     let claude_program = state
         .propose_agent_program
         .clone()
         .unwrap_or_else(|| PathBuf::from("claude"));
-    let registry_for_spawn = state.worker_registry.clone();
-    let run_id_for_spawn = run_id.clone();
-    let partial_stdout = Arc::new(Mutex::new(Vec::new()));
-    let partial_stdout_for_req = Arc::clone(&partial_stdout);
 
-    let run_future = run_propose_agent(
-        ProposeAgentRequest::builder()
-            .claude_program(claude_program)
-            .boss_binary(boss_binary)
-            .socket_path(socket_path)
-            .run_id(&run_id)
-            .allowed_subcommand("finding-decision")
-            .system_prompt(boss_finding_decision::AGENT_SYSTEM_PROMPT)
-            .user_prompt(user_prompt)
-            .input_json(input_json)
-            .deadline(deadline)
-            .partial_stdout(partial_stdout_for_req)
-            .build(),
-        move |pid| {
-            registry_for_spawn.register(pid, &run_id_for_spawn);
-        },
-    );
-    let outcome = tokio::time::timeout(deadline.saturating_add(SUBPROCESS_TEARDOWN_MARGIN), run_future).await;
+    let request = ProposeAgentRequest::builder()
+        .claude_program(claude_program)
+        .boss_binary(boss_binary)
+        .socket_path(socket_path)
+        .run_id(run_id)
+        .allowed_subcommand("finding-decision")
+        .system_prompt(boss_finding_decision::AGENT_SYSTEM_PROMPT)
+        .user_prompt(user_prompt)
+        .input_json(input_json)
+        .deadline(deadline)
+        .build();
+    let pid_registry = WorkerRegistryPidAdapter(state.worker_registry.clone());
+    let run = execute_propose_run(&pid_registry, ticket, request).await;
 
-    let observed_calls = match &outcome {
-        Ok(Ok(report)) => report.calls.clone(),
-        _ => {
-            let captured = partial_stdout.lock().unwrap_or_else(|e| e.into_inner());
-            parse_stream_json_calls(&String::from_utf8_lossy(&captured))
-        }
-    };
-    record_propose_agent_usage(
+    let reported_calls: Vec<ReportedUsage> = run.calls.iter().map(observed_call_to_reported_usage).collect();
+    boss_engine_utility_usage::record_propose_agent_usage(
         &state.work_db,
         &state.feature_flags,
         UtilityTask::FindingDecision,
         Some(&pending.owner_task_id),
-        &observed_calls,
+        &reported_calls,
     );
 
-    if let Some(question) = ticket.take_accepted() {
-        return Ok(question);
-    }
-
-    match outcome {
-        Ok(Ok(report)) if report.timed_out => {
-            anyhow::bail!("finding decision agent run timed out after {}s", deadline.as_secs())
-        }
-        Ok(Ok(report)) => anyhow::bail!(
-            "finding decision agent finished without an accepted proposal (exit_success={}, stderr={})",
-            report.exit_success,
-            report.stderr.trim()
-        ),
-        Ok(Err(err)) => Err(err),
-        Err(_) => anyhow::bail!(
-            "finding decision agent exceeded deadline plus teardown margin ({}s)",
-            deadline.saturating_add(SUBPROCESS_TEARDOWN_MARGIN).as_secs()
-        ),
-    }
-}
-
-pub(super) fn record_propose_agent_usage(
-    work_db: &WorkDb,
-    flags: &FeatureFlagsStore,
-    task: UtilityTask,
-    owner_task_id: Option<&str>,
-    calls: &[ObservedModelCall],
-) {
-    if !flags.is_enabled(UTILITY_CALL_USAGE_RECORDING_FLAG) {
-        return;
-    }
-    let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let owner = owner_task_id.filter(|id| !id.is_empty()).map(str::to_owned);
-    for call in calls {
-        let Some(resolved_model) = call.resolved_model.as_deref().filter(|m| !m.is_empty()) else {
-            tracing::warn!(
-                utility_task = task.slug(),
-                call_id = %call.call_id,
-                "propose-agent usage: skipping assistant record without a resolved model"
-            );
-            continue;
-        };
-        let usage = call.usage.as_ref();
-        let split_known = usage.is_some_and(|u| u.cache_creation_ttl_split_known);
-        let input = UtilityCallUsageInput::builder()
-            .call_id(&call.call_id)
-            .utility_task(task.slug())
-            .provider("anthropic")
-            .model(resolved_model)
-            .created_at_epoch_s(now)
-            .maybe_input_tokens(usage.map(|u| u.input_tokens))
-            .maybe_output_tokens(usage.map(|u| u.output_tokens))
-            .maybe_cache_read_tokens(usage.map(|u| u.cache_read_tokens))
-            .maybe_cache_creation_tokens(usage.and_then(|u| u.cache_creation_tokens))
-            .maybe_cache_creation_5m_tokens(split_known.then(|| usage.unwrap().cache_creation_5m_tokens))
-            .maybe_cache_creation_1h_tokens(split_known.then(|| usage.unwrap().cache_creation_1h_tokens))
-            .maybe_owner_task_id(owner.clone())
-            .build();
-        if let Err(error) = work_db.record_utility_call_usage(&input) {
-            tracing::warn!(
-                utility_task = task.slug(),
-                call_id = %call.call_id,
-                ?error,
-                "propose-agent usage: could not record call tokens"
-            );
-        }
-    }
+    run.accepted
 }
 
 async fn fill_pr_snapshot(pending: &mut boss_work_db::finding_decision::PendingDecision, timeout: Duration) {

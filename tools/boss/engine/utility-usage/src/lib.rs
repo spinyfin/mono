@@ -12,9 +12,10 @@
 use std::sync::{Arc, Weak};
 
 use anyhow::Result;
-use boss_claude_client::ReportedUsage;
+pub use boss_claude_client::ReportedUsage;
 use boss_engine_utility_model::{
-    HaikuSwitchUtilityModel, MeteredCall, MeteredUtilityModel, UtilityAttribution, UtilityModel, UtilityUsageSink,
+    HaikuSwitchUtilityModel, MeteredCall, MeteredUtilityModel, UtilityAttribution, UtilityModel, UtilityTask,
+    UtilityUsageSink,
 };
 use boss_feature_flags::{
     FeatureFlagsStore, UTILITY_CALL_USAGE_RECORDING_FLAG, UTILITY_HAIKU_5_5_FLAG, UTILITY_SONNET_5_6_FLAG,
@@ -129,24 +130,95 @@ impl LedgerUsageSink {
             .clone()
             .filter(|model| !model.is_empty())
             .unwrap_or_else(|| call.requested_model.to_owned());
-        let input = UtilityCallUsageInput::builder()
-            .call_id(call_id)
-            .utility_task(call.task.slug())
-            .provider(call.provider)
-            .model(model)
-            .created_at_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
-            .maybe_input_tokens(usage.input_tokens)
-            .maybe_output_tokens(usage.output_tokens)
-            .maybe_cache_read_tokens(usage.cache_read_tokens)
-            .maybe_cache_creation_tokens(usage.cache_creation_tokens)
-            .maybe_cache_creation_5m_tokens(usage.cache_creation_5m_tokens)
-            .maybe_cache_creation_1h_tokens(usage.cache_creation_1h_tokens)
-            .maybe_owner_task_id(resolved.owner_task_id)
-            .maybe_source_execution_id(call.attribution.source_execution_id.clone())
-            .maybe_experiment_arms(resolved.experiment_arms)
-            .build();
-        work_db.record_utility_call_usage(&input)?;
-        Ok(())
+        write_usage_row(
+            &work_db,
+            call.task,
+            call.provider,
+            call_id,
+            model,
+            usage,
+            resolved.owner_task_id,
+            call.attribution.source_execution_id.clone(),
+            resolved.experiment_arms,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_usage_row(
+    work_db: &WorkDb,
+    task: UtilityTask,
+    provider: &str,
+    call_id: String,
+    model: String,
+    usage: &ReportedUsage,
+    owner_task_id: Option<String>,
+    source_execution_id: Option<String>,
+    experiment_arms: Option<String>,
+) -> Result<()> {
+    let input = UtilityCallUsageInput::builder()
+        .call_id(call_id)
+        .utility_task(task.slug())
+        .provider(provider)
+        .model(model)
+        .created_at_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
+        .maybe_input_tokens(usage.input_tokens)
+        .maybe_output_tokens(usage.output_tokens)
+        .maybe_cache_read_tokens(usage.cache_read_tokens)
+        .maybe_cache_creation_tokens(usage.cache_creation_tokens)
+        .maybe_cache_creation_5m_tokens(usage.cache_creation_5m_tokens)
+        .maybe_cache_creation_1h_tokens(usage.cache_creation_1h_tokens)
+        .maybe_owner_task_id(owner_task_id)
+        .maybe_source_execution_id(source_execution_id)
+        .maybe_experiment_arms(experiment_arms)
+        .build();
+    work_db.record_utility_call_usage(&input)?;
+    Ok(())
+}
+
+/// Record observed model calls from a short propose-agent run in `work_db`'s
+/// utility-call usage ledger, honoring `utility_call_usage_recording`.
+pub fn record_propose_agent_usage(
+    work_db: &WorkDb,
+    flags: &FeatureFlagsStore,
+    task: UtilityTask,
+    owner_task_id: Option<&str>,
+    calls: &[ReportedUsage],
+) {
+    if !flags.is_enabled(UTILITY_CALL_USAGE_RECORDING_FLAG) {
+        return;
+    }
+    let owner = owner_task_id.filter(|id| !id.is_empty()).map(str::to_owned);
+    for usage in calls {
+        let Some(call_id) = usage.response_id.as_deref().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let Some(resolved_model) = usage.model.as_deref().filter(|m| !m.is_empty()) else {
+            tracing::warn!(
+                utility_task = task.slug(),
+                call_id,
+                "propose-agent usage: skipping assistant record without a resolved model"
+            );
+            continue;
+        };
+        if let Err(error) = write_usage_row(
+            work_db,
+            task,
+            "anthropic",
+            call_id.to_owned(),
+            resolved_model.to_owned(),
+            usage,
+            owner.clone(),
+            None,
+            None,
+        ) {
+            tracing::warn!(
+                utility_task = task.slug(),
+                call_id,
+                ?error,
+                "propose-agent usage: could not record call tokens"
+            );
+        }
     }
 }
 

@@ -569,6 +569,8 @@ pub fn provision(paths: &Paths, effort: &str) -> Result<String> {
     ensure_private_socket_dir(&paths.directory.join("CLAUDE.md"))?;
     std::fs::create_dir_all(paths.directory.join(".claude"))?;
     std::fs::create_dir_all(paths.directory.join("scratch"))?;
+    let guard_common = paths.directory.join(boss_engine_shell_guard::GUARD_COMMON_PY_FILENAME);
+    std::fs::write(&guard_common, boss_engine_shell_guard::GUARD_COMMON_PY)?;
     let guard = paths.directory.join("guard.py");
     std::fs::write(&guard, include_str!("guard.py"))?;
     std::fs::write(paths.directory.join("CLAUDE.md"), SYSTEM_PROMPT)?;

@@ -8,10 +8,12 @@ anyhow = { workspace = true }
 bon = { workspace = true }
 boss-command-runner = { path = "../../command-runner" }
 boss-engine-driver = { path = "../driver" }
+boss-engine-shell-guard = { path = "../shell-guard" }
 boss-engine-utils = { path = "../utils" }
 boss-engine-worker-bin = { path = "../worker-bin" }
 boss-protocol = { path = "../../protocol" }
 boss-run-cost-capture = { path = "../run-cost-capture" }
+boss-shell-quote = { path = "../../shell-quote" }
 libc = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

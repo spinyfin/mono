@@ -6,6 +6,12 @@ import shlex
 import shutil
 import sys
 
+if "__file__" in globals():
+    _guard_dir = str(Path(__file__).resolve().parent)
+    if _guard_dir not in sys.path:
+        sys.path.insert(0, _guard_dir)
+from guard_common import check_file_flag_args, split_simple_command
+
 
 def contains(root, value):
     path = Path(value)
@@ -38,20 +44,8 @@ def permitted(payload, root):
         return False
     if args.get("run_in_background"):
         return False
-    command = args.get("command", "")
-    if not isinstance(command, str) or any(c in command for c in "$`\n\r\\"):
-        return False
-    quote = None
-    for index, char in enumerate(command):
-        if quote:
-            if char == quote:
-                quote = None
-        elif char in "\"'":
-            quote = char
-        elif char in ";&|<>*?[]{}~" or (char == "#" and (index == 0 or command[index - 1].isspace())):
-            return False
-    argv = shlex.split(command)
-    if not argv:
+    argv = split_simple_command(args.get("command", ""))
+    if argv is None:
         return False
     program, rest = argv[0], argv[1:]
     name = os.path.basename(program)
@@ -62,11 +56,8 @@ def permitted(payload, root):
     if name == "boss":
         # RPC confinement enforces active-event causality and scope. Deny local
         # shell/file helpers and connection overrides before reaching the CLI.
-        for index, arg in enumerate(rest):
-            if arg.split("=", 1)[0].endswith("-file"):
-                value = arg.split("=", 1)[1] if "=" in arg else (rest[index + 1] if index + 1 < len(rest) else "")
-                if not readable(value):
-                    return False
+        if not check_file_flag_args(rest, readable):
+            return False
         if rest[:3] == ["gatekeeper", "notes", "write"] and (len(rest) < 4 or not readable(rest[3])):
             return False
         verbs = {
