@@ -22,10 +22,10 @@ pub mod pr_url;
 pub mod trees;
 
 pub use git_utils::gh_cli::{
-    GITHUB_PAUSED_MESSAGE, GitHubPausedError, check_github_traffic_allowed, github_paused_io_error, is_github_paused,
-    is_github_paused_io, is_github_paused_message, is_github_traffic_enabled, is_github_traffic_paused,
-    set_github_traffic_enabled, set_github_traffic_enabled_for_thread_for_test, set_github_traffic_paused,
-    with_github_traffic_enabled_blocking_for_test, with_github_traffic_enabled_for_test,
+    GITHUB_PAUSED_MESSAGE, GhFailure, GitHubPausedError, check_github_traffic_allowed, classify_failure,
+    github_paused_io_error, is_github_paused, is_github_paused_io, is_github_paused_message, is_github_traffic_enabled,
+    is_github_traffic_paused, set_github_traffic_enabled, set_github_traffic_enabled_for_thread_for_test,
+    set_github_traffic_paused, with_github_traffic_enabled_blocking_for_test, with_github_traffic_enabled_for_test,
 };
 pub use pr_base::require_default_branch;
 

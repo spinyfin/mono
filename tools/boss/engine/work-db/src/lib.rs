@@ -843,6 +843,7 @@ mod dispatch;
 mod doc_only_doc_link;
 mod done_history;
 mod done_sections;
+mod draft_publication;
 mod driver;
 mod editorial;
 mod effort_escalation_release;
@@ -1034,6 +1035,9 @@ pub use decision_terminal::DecisionAuditContext;
 pub use dep_helpers::*;
 pub use dispatch::*;
 pub use doc_only_doc_link::is_doc_only_path;
+pub use draft_publication::{
+    DRAFT_CREATED_PROPERTY, DRAFT_PUBLISHED_PROPERTY, DraftAttemptFailure, DraftBlocker, DraftClaim, DraftPublication,
+};
 pub use driver::*;
 pub use effort_escalation_release::EffortEscalationRelease;
 pub use engine_rebase_hold::{EngineRebaseBlocker, EngineRebaseHold};

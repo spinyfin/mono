@@ -265,6 +265,25 @@ fn flatten_batched_pr_node_matches_gh_pr_view_shape() {
     assert!(!probe.in_merge_queue);
 }
 
+/// Draft state and node id survive both probe shapes, and a response that
+/// lacks them stays unknown instead of reading as "not a draft".
+#[test]
+fn draft_state_and_node_id_are_read_from_both_probe_shapes() {
+    let node = serde_json::json!({"state": "OPEN", "id": "PR_node", "isDraft": true});
+    for body in [node.to_string(), flatten_batched_pr_node(&node).to_string()] {
+        let probe = parse_probe_json("https://github.com/o/r/pull/1", &body, None).unwrap();
+        assert_eq!(probe.is_draft, Some(true));
+        assert_eq!(probe.node_id.as_deref(), Some("PR_node"));
+    }
+
+    let node = serde_json::json!({"state": "OPEN"});
+    for body in [node.to_string(), flatten_batched_pr_node(&node).to_string()] {
+        let probe = parse_probe_json("https://github.com/o/r/pull/1", &body, None).unwrap();
+        assert_eq!(probe.is_draft, None);
+        assert_eq!(probe.node_id, None);
+    }
+}
+
 /// A PR with no commits (or an empty check-run rollup) must flatten to
 /// an empty `statusCheckRollup` array rather than panicking on the
 /// missing `commits.nodes[0]` — mirrors a brand-new PR with no CI yet.

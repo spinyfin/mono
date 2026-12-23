@@ -1,0 +1,378 @@
+//! Durable state for draft pull requests the engine owns and will publish.
+//!
+//! Rows are keyed by PR URL, so later fixing runs on the same PR find the
+//! ownership recorded when it was created. Every gate that depends on stored
+//! state is re-evaluated inside the transaction that claims an attempt.
+use super::*;
+
+/// Audit property recorded once when the engine takes ownership of a draft.
+pub const DRAFT_CREATED_PROPERTY: &str = "pr_draft_created";
+/// Audit property recorded once when an owned draft is first seen published.
+pub const DRAFT_PUBLISHED_PROPERTY: &str = "pr_draft_published";
+
+pub(crate) const MIGRATION_ID: &str = "20261223_1238_pr_draft_publications";
+
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pr_draft_publications (
+            pr_url TEXT PRIMARY KEY NOT NULL,
+            work_item_id TEXT NOT NULL,
+            manual INTEGER NOT NULL DEFAULT 0,
+            delivered_head TEXT,
+            delivered_execution_id TEXT,
+            delivered_at TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            claim_token INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at INTEGER,
+            stopped INTEGER NOT NULL DEFAULT 0,
+            published_head TEXT,
+            published_at TEXT,
+            reason TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+/// One engine-owned draft PR.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct DraftPublication {
+    pub pr_url: String,
+    pub work_item_id: String,
+    /// A person asked to publish this PR themselves.
+    pub manual: bool,
+    /// The exact head whose delivery the engine accepted.
+    pub delivered_head: Option<String>,
+    pub delivered_execution_id: Option<String>,
+    pub delivered_at: Option<String>,
+    /// Attempts made for the current delivered head.
+    pub attempts: u32,
+    /// Epoch seconds before which no further attempt may start.
+    pub next_attempt_at: Option<i64>,
+    /// No further attempt is made until a new head is delivered.
+    pub stopped: bool,
+    pub published_head: Option<String>,
+    pub published_at: Option<String>,
+    /// Plain-language reason the PR is still waiting, retrying or stopped.
+    pub reason: Option<String>,
+}
+
+/// Why stored state does not allow an attempt to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftBlocker {
+    NotOwned,
+    AlreadyPublished,
+    Manual,
+    NotDelivered,
+    StaleHead,
+    /// A newer head has been observed since this observation was requested.
+    StaleObservation,
+    ProducerActive,
+    Stopped,
+    BackingOff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftClaim {
+    /// This caller holds attempt number `attempt` until the lease expires.
+    /// `token` is never reused, unlike `attempt`.
+    Claimed {
+        attempt: u32,
+        token: i64,
+    },
+    Blocked(DraftBlocker),
+}
+
+/// What a failed attempt leaves behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftAttemptFailure {
+    /// No request was sent, so the attempt is handed back.
+    NotSent,
+    RetryAt(i64),
+    Stop,
+}
+
+fn load(conn: &Connection, pr_url: &str) -> Result<Option<DraftPublication>> {
+    Ok(conn
+        .query_row(
+            "SELECT pr_url, work_item_id, manual, delivered_head, delivered_execution_id, delivered_at,
+                    attempts, next_attempt_at, stopped, published_head, published_at, reason
+             FROM pr_draft_publications WHERE pr_url = ?1",
+            params![pr_url],
+            |row| {
+                Ok(DraftPublication {
+                    pr_url: row.get(0)?,
+                    work_item_id: row.get(1)?,
+                    manual: row.get(2)?,
+                    delivered_head: row.get(3)?,
+                    delivered_execution_id: row.get(4)?,
+                    delivered_at: row.get(5)?,
+                    attempts: row.get(6)?,
+                    next_attempt_at: row.get(7)?,
+                    stopped: row.get(8)?,
+                    published_head: row.get(9)?,
+                    published_at: row.get(10)?,
+                    reason: row.get(11)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn audit(conn: &Connection, work_item_id: &str, property: &str, pr_url: &str, basis: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO task_status_audit (work_item_id, property, new_value, actor, changed_at, basis)
+         VALUES (?1, ?2, ?3, 'engine', strftime('%s','now'), ?4)",
+        params![work_item_id, property, pr_url, basis],
+    )?;
+    Ok(())
+}
+
+/// Whether an execution of this kind can push commits to the PR.
+fn pushes_commits(kind: &ExecutionKind) -> bool {
+    // Answer and triage agents are not reviewers of the branch, but they work
+    // read-only too, so they cannot move its head.
+    !kind.never_writes_pr_branch() && !matches!(kind, ExecutionKind::AnswerAgent | ExecutionKind::AutomationTriage)
+}
+
+/// Whether a producer other than the delivering execution is at work on the
+/// owning item, on another item bound to the PR, or on any of their revisions.
+fn other_producer_active(conn: &Connection, row: &DraftPublication) -> Result<bool> {
+    let mut statement = conn.prepare(
+        "WITH RECURSIVE family(id) AS (
+             SELECT ?1
+             UNION SELECT id FROM tasks WHERE pr_url = ?2
+             UNION SELECT t.id FROM tasks t JOIN family f ON t.parent_task_id = f.id WHERE t.kind = 'revision'
+         )
+         SELECT e.id, e.kind FROM work_executions e JOIN family f ON e.work_item_id = f.id
+         WHERE e.status IN ('claimed', 'running', 'waiting_human')",
+    )?;
+    let active = statement
+        .query_map(params![row.work_item_id, row.pr_url], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, kind) in active {
+        if row.delivered_execution_id.as_deref() != Some(id.as_str())
+            && pushes_commits(&kind.parse().map_err(anyhow::Error::msg)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the head-observation generation shows `head` was superseded: the
+/// owning item's head was written after `generation` was read, and differs.
+/// A stored head that merely lags does not count.
+fn observation_superseded(conn: &Connection, row: &DraftPublication, head: &str, generation: i64) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM tasks
+             WHERE id = ?1 AND deleted_at IS NULL
+               AND pr_head_observation_generation != ?2
+               AND COALESCE(pr_head_sha, '') NOT IN ('', ?3)
+               AND NOT EXISTS (SELECT 1 FROM metadata
+                               WHERE key = 'review_batch_head_freshness' AND value = 'false')",
+            params![row.work_item_id, generation, head],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn blocker(
+    conn: &Connection,
+    row: &DraftPublication,
+    head: &str,
+    generation: i64,
+    now: i64,
+) -> Result<Option<DraftBlocker>> {
+    Ok(if row.published_at.is_some() {
+        Some(DraftBlocker::AlreadyPublished)
+    } else if row.manual {
+        Some(DraftBlocker::Manual)
+    } else if row.delivered_head.is_none() {
+        Some(DraftBlocker::NotDelivered)
+    } else if row.delivered_head.as_deref() != Some(head) {
+        Some(DraftBlocker::StaleHead)
+    } else if observation_superseded(conn, row, head, generation)? {
+        Some(DraftBlocker::StaleObservation)
+    } else if other_producer_active(conn, row)? {
+        Some(DraftBlocker::ProducerActive)
+    } else if row.stopped {
+        Some(DraftBlocker::Stopped)
+    } else if row.next_attempt_at.is_some_and(|at| at > now) {
+        Some(DraftBlocker::BackingOff)
+    } else {
+        None
+    })
+}
+
+#[work_db_boundary::instrument]
+impl WorkDb {
+    pub fn draft_publication(&self, pr_url: &str) -> Result<Option<DraftPublication>> {
+        let conn = self.connect()?;
+        load(&conn, pr_url)
+    }
+
+    /// Record that the engine created `pr_url` as a draft. Replays and later
+    /// runs keep the original owner and delivery; `manual` can only be turned
+    /// on. Returns whether ownership was newly recorded.
+    pub fn record_draft_pr_created(&self, pr_url: &str, work_item_id: &str, manual: bool) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let created = tx.execute(
+            "INSERT INTO pr_draft_publications (pr_url, work_item_id, manual, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(pr_url) DO NOTHING",
+            params![pr_url, work_item_id, manual, now_string()],
+        )? == 1;
+        if created {
+            audit(&tx, work_item_id, DRAFT_CREATED_PROPERTY, pr_url, "draft_pr_created")?;
+        } else if manual {
+            tx.execute(
+                "UPDATE pr_draft_publications SET manual = 1, updated_at = ?2 WHERE pr_url = ?1",
+                params![pr_url, now_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(created)
+    }
+
+    /// Leave publication of an owned draft to a person. Returns whether the
+    /// PR is owned.
+    pub fn require_manual_draft_publication(&self, pr_url: &str) -> Result<bool> {
+        Ok(self.connect()?.execute(
+            "UPDATE pr_draft_publications SET manual = 1, updated_at = ?2 WHERE pr_url = ?1",
+            params![pr_url, now_string()],
+        )? == 1)
+    }
+
+    /// Accept `head` as delivered by `execution_id`. A new head starts a fresh
+    /// retry budget; replaying the current head changes nothing. Returns
+    /// whether the PR is owned.
+    pub fn accept_draft_pr_delivery(&self, pr_url: &str, head: &str, execution_id: Option<&str>) -> Result<bool> {
+        anyhow::ensure!(!head.is_empty(), "a delivery must name the PR head");
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if load(&tx, pr_url)?.is_none() {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE pr_draft_publications
+             SET delivered_head = ?2, delivered_execution_id = ?3, delivered_at = ?4,
+                 attempts = 0, claim_token = claim_token + 1, next_attempt_at = NULL, stopped = 0,
+                 reason = NULL, updated_at = ?4
+             WHERE pr_url = ?1 AND delivered_head IS NOT ?2",
+            params![pr_url, head, execution_id, now_string()],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Why an attempt for `head` could not start now, without claiming one.
+    pub fn draft_publication_blocker(
+        &self,
+        pr_url: &str,
+        head: &str,
+        head_generation: i64,
+        now: i64,
+    ) -> Result<Option<DraftBlocker>> {
+        let conn = self.connect()?;
+        let Some(row) = load(&conn, pr_url)? else {
+            return Ok(Some(DraftBlocker::NotOwned));
+        };
+        blocker(&conn, &row, head, head_generation, now)
+    }
+
+    /// Start one publication attempt for `head` if stored state allows it.
+    /// `head_generation` is the owning item's head-observation generation read
+    /// before the head was observed. The claim holds other callers off until
+    /// `lease_until`, after which a crashed attempt may be retried.
+    pub fn claim_draft_publication(
+        &self,
+        pr_url: &str,
+        head: &str,
+        head_generation: i64,
+        now: i64,
+        lease_until: i64,
+    ) -> Result<DraftClaim> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(row) = load(&tx, pr_url)? else {
+            return Ok(DraftClaim::Blocked(DraftBlocker::NotOwned));
+        };
+        if let Some(blocker) = blocker(&tx, &row, head, head_generation, now)? {
+            return Ok(DraftClaim::Blocked(blocker));
+        }
+        let attempt = row.attempts.saturating_add(1);
+        let token = tx.query_row(
+            "UPDATE pr_draft_publications
+             SET attempts = ?2, next_attempt_at = ?3, claim_token = claim_token + 1, updated_at = ?4
+             WHERE pr_url = ?1 RETURNING claim_token",
+            params![pr_url, attempt, lease_until, now_string()],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(DraftClaim::Claimed { attempt, token })
+    }
+
+    /// Record the failure of the claim holding `token`. Returns false, changing
+    /// nothing, if a later claim or delivery has replaced it.
+    pub fn record_draft_publication_failure(
+        &self,
+        pr_url: &str,
+        token: i64,
+        failure: DraftAttemptFailure,
+        reason: &str,
+    ) -> Result<bool> {
+        let (refund, next, stopped) = match failure {
+            DraftAttemptFailure::NotSent => (1, None, false),
+            DraftAttemptFailure::RetryAt(at) => (0, Some(at), false),
+            DraftAttemptFailure::Stop => (0, None, true),
+        };
+        Ok(self.connect()?.execute(
+            "UPDATE pr_draft_publications
+             SET attempts = MAX(attempts - ?3, 0), next_attempt_at = ?4, stopped = ?5, reason = ?6, updated_at = ?7
+             WHERE pr_url = ?1 AND claim_token = ?2 AND published_at IS NULL",
+            params![pr_url, token, refund, next, stopped, reason, now_string()],
+        )? == 1)
+    }
+
+    /// Record why an unpublished draft is waiting. A stopped draft, or one
+    /// backing off, keeps the reason that put it there.
+    pub fn set_draft_publication_reason(&self, pr_url: &str, reason: &str, now: i64) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE pr_draft_publications SET reason = ?2, updated_at = ?3
+             WHERE pr_url = ?1 AND published_at IS NULL AND reason IS NOT ?2
+               AND stopped = 0 AND (next_attempt_at IS NULL OR next_attempt_at <= ?4)",
+            params![pr_url, reason, now_string(), now],
+        )?;
+        Ok(())
+    }
+
+    /// Record that an owned PR is no longer a draft, whoever published it.
+    /// Returns whether this is the first time it was recorded.
+    pub fn record_draft_pr_published(&self, pr_url: &str, head: Option<&str>, basis: &str) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(row) = load(&tx, pr_url)? else {
+            return Ok(false);
+        };
+        let first = tx.execute(
+            "UPDATE pr_draft_publications
+             SET published_at = ?2, published_head = ?3, next_attempt_at = NULL, stopped = 0,
+                 reason = NULL, updated_at = ?2
+             WHERE pr_url = ?1 AND published_at IS NULL",
+            params![pr_url, now_string(), head],
+        )? == 1;
+        if first {
+            audit(&tx, &row.work_item_id, DRAFT_PUBLISHED_PROPERTY, pr_url, basis)?;
+        }
+        tx.commit()?;
+        Ok(first)
+    }
+}

@@ -155,7 +155,7 @@ impl CommandMergeProbe {
             // in `fetch_merge_queue_status` below. `autoMergeRequest` (used
             // to detect a "Merge When Ready" PR that hasn't reached the
             // queue) IS a valid `--json` field, so it's requested directly.
-            "state,mergedAt,closedAt,mergeable,mergeStateStatus,baseRefOid,headRefOid,headRefName,baseRefName,labels,statusCheckRollup,reviewDecision,reviews,autoMergeRequest,mergeCommit,updatedAt",
+            "state,mergedAt,closedAt,mergeable,mergeStateStatus,baseRefOid,headRefOid,headRefName,baseRefName,labels,statusCheckRollup,reviewDecision,reviews,autoMergeRequest,mergeCommit,updatedAt,id,isDraft",
         ])
         .await
         .with_context(|| format!("failed to spawn `gh pr view {pr_url}`"))?;
@@ -433,7 +433,7 @@ pub(crate) const PR_PROBE_FIELDS: &str = concat!(
     "reviewDecision reviews(last: 10) { nodes { author { login } state } } ",
     "mergeQueueEntry { state position enqueuedAt } ",
     "autoMergeRequest { enabledAt } ",
-    "mergeCommit { oid } updatedAt ",
+    "mergeCommit { oid } updatedAt id isDraft ",
     "commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 30) { ",
     "totalCount pageInfo { hasNextPage endCursor } nodes { ",
     rollup_context_node_fields!(),
@@ -1505,6 +1505,8 @@ pub(crate) fn flatten_batched_pr_node(node: &serde_json::Value) -> serde_json::V
         "autoMergeRequest": node["autoMergeRequest"],
         "mergeCommit": node["mergeCommit"],
         "updatedAt": node["updatedAt"],
+        "id": node["id"],
+        "isDraft": node["isDraft"],
     })
 }
 
@@ -1920,7 +1922,15 @@ pub(crate) fn parse_probe_json(url: &str, body: &str, combined_state: Option<&st
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let is_draft = root.get("isDraft").and_then(|v| v.as_bool());
+    let node_id = root
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Ok(PrLifecycleProbe {
+        is_draft,
+        node_id,
         url: url.to_owned(),
         state,
         ci_checks: Some(ci_checks),

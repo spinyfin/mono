@@ -17,6 +17,7 @@ rust_library(
         "//tools/boss/engine/coordinator-chat:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/merge-poller:__pkg__",
+        "//tools/boss/engine/pr-publication:__pkg__",
         "//tools/boss/engine/spoke-hub:__pkg__",
         "//tools/boss/engine/spoke-outbound:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
