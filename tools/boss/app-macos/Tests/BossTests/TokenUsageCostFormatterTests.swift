@@ -232,7 +232,7 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         XCTAssertTrue(notes.contains { $0.contains("1 credit-billed run") }, notes.joined())
         XCTAssertEqual(
             TokenUsageFormatter.topCreditRunUsd(row, requested: true)?.display,
-            "— unpriced (credit_billed_unpriced)"
+            "— unpriced (billed in credits)"
         )
         XCTAssertNil(TokenUsageFormatter.topCreditRunUsd(row, requested: false))
     }
@@ -566,7 +566,7 @@ final class TokenUsageCostFormatterTests: XCTestCase {
             report(overall: measurement(usd: 3.456, usdPartial: true), gaps: ["mystery-model"]),
             estimateUsd: true
         )
-        XCTAssertEqual(try XCTUnwrap(priced.usd).display, "est. $3.46 (partial)")
+        XCTAssertEqual(try XCTUnwrap(priced.usd).display, "≥ est. $3.46 (some usage not priced)")
         XCTAssertEqual(priced.usdNote, "Estimate from a rate table, not billing.")
         XCTAssertEqual(
             priced.notes,
@@ -893,7 +893,7 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         mixedOverall.runsExcludedCreditBilled = 1
         mixedOverall.unpricedCauses = [UnpricedCauseCount(cause: "credit_billed_unpriced", runs: 1)]
         let mixedSummary = TokenUsageFormatter.workItemCostSummary(report(overall: mixedOverall), estimateUsd: true)
-        XCTAssertEqual(mixedSummary.usd?.display, "est. $1.25 (excl. credit_billed_unpriced ×1)")
+        XCTAssertEqual(mixedSummary.usd?.display, "est. $1.25 (excl. 1 credit-billed run)")
         XCTAssertNil(mixedSummary.total.annotation)
 
         var claudePlusGrok = measurement(measured: 2, runsTotal: 2, usd: 1.25, usdPartial: false)

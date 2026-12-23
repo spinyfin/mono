@@ -41,7 +41,8 @@ enum TokenUsageStageFormatter {
         var footnotes: [String] = []
         if estimateRequested {
             footnotes.append("USD figures are estimates from a rate table, not billing.")
-            if !report.pricingGaps.isEmpty {
+            // The per-model notice says this in more detail when it can.
+            if !report.pricingGaps.isEmpty && TokenUsageUnpricedNotice.lines(report.coverage.byDriver).isEmpty {
                 footnotes.append("USD estimate leaves out runs on: \(report.pricingGaps.joined(separator: ", ")) (no complete price).")
             }
         }
@@ -65,13 +66,19 @@ enum TokenUsageStageFormatter {
         return measurement.tokensPartial ? "≥ \(grouped)" : grouped
     }
 
-    static func usdText(estimated: Double?, partial: Bool) -> String {
-        guard let estimated else { return "—" }
-        return TokenUsageFormatter.usdAmount(estimated) + (partial ? "+" : "")
-    }
-
-    static func usdText(_ measurement: CostMeasurement) -> String {
-        usdText(estimated: measurement.estimatedUsd, partial: measurement.estimatedUsdPartial)
+    /// Compact form for table cells: a total that leaves usage out reads as a
+    /// minimum, with the excluded share of its tokens. `spelledOut` says what
+    /// the share is of, for places with room.
+    static func usdText(_ measurement: CostMeasurement, spelledOut: Bool = false) -> String {
+        let share = measurement.unpricedTokenShare.map(TokenUsageFormatter.tokenShareText)
+        guard let estimated = measurement.estimatedUsd else {
+            guard measurement.estimatedUsdPartial else { return "—" }
+            return share.map { "not priced (\($0))" } ?? "not priced"
+        }
+        let amount = TokenUsageFormatter.usdAmount(estimated)
+        guard measurement.estimatedUsdPartial else { return amount }
+        let unit = spelledOut ? " of tokens" : ""
+        return share.map { "≥ \(amount) (excl. \($0)\(unit))" } ?? "≥ \(amount)"
     }
 }
 
@@ -120,11 +127,17 @@ struct TokenUsageByStageView: View {
         _expanded = State(initialValue: initiallyExpanded)
     }
 
+    private var usdWidth: CGFloat {
+        report?.overall.estimatedUsdPartial == true ? Column.usdMinimum : Column.usd
+    }
+
     private enum Column {
         static let name: CGFloat = 230
         static let tokens: CGFloat = 130
         static let share: CGFloat = 72
         static let usd: CGFloat = 112
+        /// Room for the "≥" mark and the excluded share.
+        static let usdMinimum: CGFloat = 196
     }
 
     var body: some View {
@@ -140,7 +153,7 @@ struct TokenUsageByStageView: View {
                     content(report)
                 }
                 Divider()
-                footer(note)
+                footer(note, drivers: report.coverage.byDriver)
             } else {
                 placeholder
             }
@@ -179,7 +192,7 @@ struct TokenUsageByStageView: View {
             Text(TokenUsageStageFormatter.tokensText(report.overall) + " tokens")
                 .font(.title3.weight(.semibold).monospacedDigit())
             if estimateUsd {
-                Text(TokenUsageStageFormatter.usdText(report.overall) + " (estimate)")
+                Text(TokenUsageStageFormatter.usdText(report.overall, spelledOut: true) + " (estimate)")
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -227,7 +240,7 @@ struct TokenUsageByStageView: View {
                 .frame(width: Column.share, alignment: .trailing)
             if estimateUsd {
                 Text("Est. USD")
-                    .frame(width: Column.usd, alignment: .trailing)
+                    .frame(width: usdWidth, alignment: .trailing)
                     .help("Estimated from a rate table, not billing")
             }
         }
@@ -255,7 +268,7 @@ struct TokenUsageByStageView: View {
                 .frame(width: Column.share, alignment: .trailing)
             if estimateUsd {
                 Text(TokenUsageStageFormatter.usdText(section.measurement))
-                    .frame(width: Column.usd, alignment: .trailing)
+                    .frame(width: usdWidth, alignment: .trailing)
             }
         }
         .font(.callout.weight(.semibold).monospacedDigit())
@@ -299,7 +312,7 @@ struct TokenUsageByStageView: View {
                 .frame(width: Column.share, alignment: .trailing)
             if estimateUsd {
                 Text(TokenUsageStageFormatter.usdText(row.measurement))
-                    .frame(width: Column.usd, alignment: .trailing)
+                    .frame(width: usdWidth, alignment: .trailing)
                     .help("Estimate from a rate table, not billing")
             }
         }
@@ -371,7 +384,7 @@ struct TokenUsageByStageView: View {
                 .help("Share of \(stage.stage)")
             if estimateUsd {
                 Text(TokenUsageStageFormatter.usdText(driver.measurement))
-                    .frame(width: Column.usd, alignment: .trailing)
+                    .frame(width: usdWidth, alignment: .trailing)
             }
         }
         .font(.caption.monospacedDigit())
@@ -400,8 +413,11 @@ struct TokenUsageByStageView: View {
         .accessibilityIdentifier("token-usage-by-stage-partial")
     }
 
-    private func footer(_ note: TokenUsageStageCoverageNote) -> some View {
+    private func footer(_ note: TokenUsageStageCoverageNote, drivers: [DriverUsageCoverage]) -> some View {
         VStack(alignment: .leading, spacing: 4) {
+            if estimateUsd {
+                TokenUsageUnpricedNotice(drivers: drivers)
+            }
             Text(note.exclusions)
                 .font(.caption)
             ForEach(note.footnotes, id: \.self) { line in

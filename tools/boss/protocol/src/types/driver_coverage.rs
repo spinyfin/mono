@@ -39,6 +39,24 @@ impl TokenClassCoverage {
     }
 }
 
+/// One recorded model's runs that have no price for one reason.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnpricedModelUsage {
+    /// Why these runs have no price, as in `unpriced_causes`.
+    pub cause: String,
+    /// The model id the runs recorded; `None` when they recorded none. A run
+    /// that used several models records [`MIXED_MODEL_SENTINEL`](crate::MIXED_MODEL_SENTINEL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub runs: u32,
+    /// Recorded tokens of those runs, across every token class.
+    pub tokens: i64,
+    /// `tokens` as a share (0 to 1) of all the driver's recorded tokens;
+    /// `None` when the driver recorded none.
+    #[serde(default)]
+    pub token_share: Option<f64>,
+}
+
 /// Coverage of one driver's runs in a window.
 ///
 /// `runs_total == runs_measured + runs_unmeasured + runs_credit_billed +
@@ -82,6 +100,10 @@ pub struct DriverUsageCoverage {
     #[serde(default)]
     #[builder(default)]
     pub unpriced_causes: Vec<UnpricedCauseCount>,
+    /// The unpriced runs by reason and recorded model, most tokens first.
+    #[serde(default)]
+    #[builder(default)]
+    pub unpriced_models: Vec<UnpricedModelUsage>,
 }
 
 impl DriverUsageCoverage {

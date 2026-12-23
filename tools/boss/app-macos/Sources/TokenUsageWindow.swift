@@ -1187,7 +1187,7 @@ struct TokenUsageWindow: View {
                 EmptyView()
             }
         }
-        .width(min: estimateUsd ? 90 : 1, ideal: estimateUsd ? 110 : 1)
+        .width(min: estimateUsd ? usdColumnWidth.min : 1, ideal: estimateUsd ? usdColumnWidth.ideal : 1)
     }
 
     @TableColumnBuilder<TokenUsageTableNode, KeyPathComparator<TokenUsageTableNode>>
@@ -1423,6 +1423,9 @@ struct TokenUsageWindow: View {
                     Text(line)
                         .font(.caption.monospacedDigit())
                 }
+                if estimateUsd {
+                    TokenUsageUnpricedNotice(drivers: report.coverage.byDriver)
+                }
                 if !report.coverage.byDriver.isEmpty {
                     TokenUsageDriverCoverageView(drivers: report.coverage.byDriver)
                 }
@@ -1542,6 +1545,11 @@ struct TokenUsageWindow: View {
                 }
             }
         )
+    }
+
+    /// Wider when a row has to show the "≥" mark and its excluded share.
+    private var usdColumnWidth: (min: CGFloat, ideal: CGFloat) {
+        roots.contains(where: \.estimatedUsdPartial) ? (240, 270) : (90, 110)
     }
 
     private var spansCaptureBoundary: Bool {
@@ -2322,7 +2330,8 @@ struct TokenUsageInspector: View {
                 estimated: measurement.estimatedUsd,
                 partial: measurement.estimatedUsdPartial,
                 unpriceableCause: nil,
-                unpricedCauses: measurement.unpricedCauses
+                unpricedCauses: measurement.unpricedCauses,
+                unpricedShare: measurement.unpricedTokenShare
             ) {
                 Text(usd.display)
                     .font(.caption.monospacedDigit())

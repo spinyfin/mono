@@ -254,6 +254,7 @@ extension TokenUsageFormatter {
                 partial: overall.estimatedUsdPartial,
                 unpriceableCause: nil,
                 unpricedCauses: creditBilledUnpricedCauses(overall.unpricedCauses),
+                unpricedShare: overall.unpricedTokenShare,
                 subscriptionEstimated: overall.subscriptionEstimatedUsd
             ) ?? .unknown("no estimate")
             usdNote = onlyErgo

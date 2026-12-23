@@ -65,7 +65,7 @@ use crate::classify::{
 use crate::end_reason::{EndReasonInput, classify_end_reason};
 use crate::fold::{CreditFold, RunFold};
 use crate::record::{UsageExecutionRecord, UsageSeriesRecords, UsageTaskRecord};
-use crate::rows::{compile_filters, note, passes_filters, pricing_gaps};
+use crate::rows::{compile_filters, driver_coverage, note, passes_filters, pricing_gaps};
 
 /// Maximum `(bucket, group)` cells one series reply carries before the engine
 /// coarsens the bucket width along `hour → day → week → month`.
@@ -497,7 +497,7 @@ pub fn build_usage_series_report(
         all_priced_runs.extend(task.chain_runs.iter().copied());
     }
     let gaps = pricing_gaps(&all_priced_runs);
-    let coverage = build_coverage(
+    let mut coverage = build_coverage(
         query,
         initial_width,
         width,
@@ -514,6 +514,9 @@ pub fn build_usage_series_report(
             excluded_credit_totals: &excluded_credit_totals,
         },
     );
+    if let Some(pricer) = pricer {
+        coverage.by_driver = driver_coverage(query.capture_start_epoch_s, &window_runs, pricer);
+    }
 
     TokenUsageSeriesReport::builder()
         .maybe_time_zone(query.time_zone.clone())

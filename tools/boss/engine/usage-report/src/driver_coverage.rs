@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use boss_protocol::{DriverUsageCoverage, TokenClassCoverage, UnpricedCauseCount};
+use boss_protocol::{DriverUsageCoverage, TokenClassCoverage, UnpricedCauseCount, UnpricedModelUsage};
 
 use crate::fold::{RunTokens, UsdOutcome};
 use crate::measurement::{ClassState, class_state};
@@ -14,6 +14,10 @@ const NO_DRIVER_LABEL: &str = "(none)";
 #[derive(Debug, Clone, Copy, bon::Builder)]
 pub struct DriverRun<'a> {
     pub driver: Option<&'a str>,
+    /// The model the run recorded, as [`effective_run_model`] reads it.
+    ///
+    /// [`effective_run_model`]: crate::effective_run_model
+    pub model: Option<&'a str>,
     /// Net token classes, as every other total uses.
     pub tokens: RunTokens,
     pub credit_billed: bool,
@@ -44,6 +48,15 @@ struct DriverFold {
     runs: RunStates,
     classes: [ClassFold; 4],
     causes: BTreeMap<&'static str, u32>,
+    /// Recorded tokens of every measured run, priced or not.
+    tokens: i64,
+    unpriced_models: BTreeMap<(&'static str, Option<String>), ModelFold>,
+}
+
+#[derive(Default)]
+struct ModelFold {
+    runs: u32,
+    tokens: i64,
 }
 
 /// Accumulates runs into per-driver coverage rows.
@@ -75,11 +88,17 @@ impl DriverCoverageFold {
             row.runs.unmeasured += 1;
             return;
         }
+        let tokens = run.tokens.known_total();
+        row.tokens += tokens;
         match run.usd {
             UsdOutcome::Estimate { .. } => row.runs.priced += 1,
             UsdOutcome::Unpriceable(why) => {
                 row.runs.unpriced += 1;
                 *row.causes.entry(why).or_default() += 1;
+                let model = run.model.filter(|model| !model.is_empty()).map(str::to_owned);
+                let slot = row.unpriced_models.entry((why, model)).or_default();
+                slot.runs += 1;
+                slot.tokens += tokens;
             }
             UsdOutcome::NotRequested => row.runs.unpriced += 1,
         }
@@ -101,6 +120,7 @@ impl DriverCoverageFold {
                     })
                     .collect();
                 unpriced_causes.sort_by(|a, b| b.runs.cmp(&a.runs).then_with(|| a.cause.cmp(&b.cause)));
+                let unpriced_models = unpriced_models(row.unpriced_models, row.tokens);
                 let runs = row.runs;
                 let measured = runs.priced + runs.unpriced;
                 DriverUsageCoverage::builder()
@@ -125,12 +145,33 @@ impl DriverCoverageFold {
                             .collect(),
                     )
                     .unpriced_causes(unpriced_causes)
+                    .unpriced_models(unpriced_models)
                     .build()
             })
             .collect();
         rows.sort_by(|a, b| b.runs_total.cmp(&a.runs_total).then_with(|| a.driver.cmp(&b.driver)));
         rows
     }
+}
+
+/// The largest token share first, then the most runs.
+fn unpriced_models(
+    models: BTreeMap<(&'static str, Option<String>), ModelFold>,
+    driver_tokens: i64,
+) -> Vec<UnpricedModelUsage> {
+    let mut rows: Vec<UnpricedModelUsage> = models
+        .into_iter()
+        .map(|((cause, model), fold)| UnpricedModelUsage {
+            cause: cause.to_owned(),
+            model,
+            runs: fold.runs,
+            tokens: fold.tokens,
+            token_share: (driver_tokens > 0).then(|| fold.tokens as f64 / driver_tokens as f64),
+        })
+        .collect();
+    // Stable over the map's (cause, model) order.
+    rows.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| b.runs.cmp(&a.runs)));
+    rows
 }
 
 #[cfg(test)]
@@ -145,6 +186,102 @@ mod tests {
             cache_creation,
             cache_read: Some(100),
         }
+    }
+
+    fn unpriced_run<'a>(driver: &'a str, why: &'static str, model: Option<&'a str>, input: i64) -> DriverRun<'a> {
+        DriverRun {
+            model,
+            ..run(
+                driver,
+                RunTokens {
+                    input: Some(input),
+                    ..RunTokens::default()
+                },
+                UsdOutcome::Unpriceable(why),
+            )
+        }
+    }
+
+    fn priced_run(driver: &str, input: i64) -> DriverRun<'_> {
+        DriverRun {
+            tokens: RunTokens {
+                input: Some(input),
+                ..RunTokens::default()
+            },
+            ..run(driver, RunTokens::default(), priced())
+        }
+    }
+
+    type ModelRow<'a> = (&'a str, Option<&'a str>, u32, i64, Option<f64>);
+
+    fn models(row: &DriverUsageCoverage) -> Vec<ModelRow<'_>> {
+        row.unpriced_models
+            .iter()
+            .map(|m| (m.cause.as_str(), m.model.as_deref(), m.runs, m.tokens, m.token_share))
+            .collect()
+    }
+
+    #[test]
+    fn several_unpriced_models_are_listed_by_token_share_not_run_count() {
+        let mut fold = DriverCoverageFold::default();
+        for _ in 0..3 {
+            fold.add(&unpriced_run(
+                "claude",
+                cause::UNKNOWN_MODEL,
+                Some("claude-small-9"),
+                10,
+            ));
+        }
+        fold.add(&unpriced_run(
+            "claude",
+            cause::UNKNOWN_MODEL,
+            Some("claude-large-9"),
+            200,
+        ));
+        fold.add(&unpriced_run("claude", cause::MODEL_MIXED, Some("<mixed>"), 100));
+        fold.add(&unpriced_run("claude", cause::MODEL_NOT_RECORDED, None, 70));
+        fold.add(&priced_run("claude", 600));
+
+        let rows = fold.finish();
+        assert_eq!(
+            models(&rows[0]),
+            [
+                (cause::UNKNOWN_MODEL, Some("claude-large-9"), 1, 200, Some(0.2)),
+                (cause::MODEL_MIXED, Some("<mixed>"), 1, 100, Some(0.1)),
+                (cause::MODEL_NOT_RECORDED, None, 1, 70, Some(0.07)),
+                (cause::UNKNOWN_MODEL, Some("claude-small-9"), 3, 30, Some(0.03)),
+            ]
+        );
+    }
+
+    #[test]
+    fn one_unpriced_model_is_named_and_a_priced_driver_lists_none() {
+        let mut fold = DriverCoverageFold::default();
+        fold.add(&unpriced_run("claude", cause::UNKNOWN_MODEL, Some("claude-new-9"), 25));
+        fold.add(&priced_run("claude", 75));
+        fold.add(&priced_run("codex", 40));
+
+        let rows = fold.finish();
+        let by = |driver: &str| rows.iter().find(|row| row.driver == driver).unwrap();
+        assert_eq!(
+            models(by("claude")),
+            [(cause::UNKNOWN_MODEL, Some("claude-new-9"), 1, 25, Some(0.25))]
+        );
+        assert!(by("codex").unpriced_models.is_empty());
+    }
+
+    #[test]
+    fn a_driver_with_everything_unpriced_accounts_for_all_its_tokens() {
+        let mut fold = DriverCoverageFold::default();
+        fold.add(&unpriced_run("grok", cause::UNKNOWN_MODEL, Some("grok-new-9"), 30));
+        fold.add(&unpriced_run("grok", cause::UNKNOWN_MODEL, Some("grok-new-9"), 10));
+
+        let rows = fold.finish();
+        assert_eq!(rows[0].priced_share(), Some(0.0));
+        assert_eq!(
+            models(&rows[0]),
+            [(cause::UNKNOWN_MODEL, Some("grok-new-9"), 2, 40, Some(1.0))]
+        );
     }
 
     fn run(driver: &str, tokens: RunTokens, usd: UsdOutcome) -> DriverRun<'_> {

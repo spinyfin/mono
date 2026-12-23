@@ -2153,6 +2153,11 @@ pub struct UsageSeriesNote {
 /// Range and data-quality coverage for [`TokenUsageSeriesReport`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 pub struct UsageSeriesCoverage {
+    /// Priced share and unpriced models per driver over the in-window runs.
+    /// Empty when no USD estimate was requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub by_driver: Vec<super::DriverUsageCoverage>,
     /// Caveat counts across the filtered in-window runs (e.g. `subagents_excluded` so
     /// a driver-mix shift reveals when comparability changes).
     #[serde(default)]

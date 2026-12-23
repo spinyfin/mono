@@ -83,6 +83,8 @@ struct TokenUsageTableNode: Identifiable, Hashable {
     var runsExcludedCreditBilled: UInt32 = 0
     var runProviderCredits: RunProviderCredits? = nil
     var unpricedCauses: [UnpricedCauseCount] = []
+    /// Share of the row's tokens its USD figure leaves out, 0...1.
+    var unpricedTokenShare: Double? = nil
     /// What the engine says about the runs under a row that may not hold them.
     var digest: UsageRowDigest? = nil
     /// The rows a placeholder stands for.
@@ -1155,6 +1157,7 @@ enum TokenUsageTree {
         node.providerCredits = measurement.providerCredits
         node.runsExcludedCreditBilled = measurement.runsExcludedCreditBilled
         node.unpricedCauses = measurement.unpricedCauses
+        node.unpricedTokenShare = measurement.unpricedTokenShare
     }
 
     /// The cause the engine counted against every run of an unpriced measurement.

@@ -729,6 +729,7 @@ pub fn build_window_cost_report(
         driver_coverage.add(
             &DriverRun::builder()
                 .maybe_driver(record_driver_slug(record))
+                .maybe_model(record_model(record))
                 .tokens(run_tokens(record))
                 .credit_billed(is_credit_billed(record))
                 .never_launched(is_never_launched(record))

@@ -28,8 +28,8 @@ use boss_protocol::{
 };
 
 use crate::classify::{
-    ClassifyContext, RunFacts, UsdEstimator, classify, dimension_value, finalize_kept, mark_overlapping_executions,
-    price_run, run_tokens,
+    ClassifyContext, RunFacts, UsdEstimator, classify, dimension_value, effective_run_model, finalize_kept,
+    mark_overlapping_executions, price_run, run_tokens,
 };
 use crate::classify::{gap_label, known_total, token_classes};
 use crate::coordinator_context::{
@@ -222,7 +222,7 @@ pub fn build_usage_rows_report_with_coverage(
     let gaps = pricing_gaps(&kept);
     let mut coverage = coverage(query, &kept, &gaps, want_usd);
     if let Some(coverage_pricer) = coverage_pricer {
-        coverage.by_driver = driver_coverage(query, &kept, coverage_pricer);
+        coverage.by_driver = driver_coverage(query.capture_start_epoch_s, &kept, coverage_pricer);
     }
     if truncated {
         coverage.notes.push(UsageNote {
@@ -462,8 +462,8 @@ pub(crate) fn pricing_gaps(runs: &[&RunFacts<'_>]) -> BTreeSet<String> {
 
 /// Priced share and measured classes per driver. Event-only coordinator slices
 /// carry no usage of their own and are skipped, as in the token coverage.
-fn driver_coverage(
-    query: &UsageRowsQuery,
+pub(crate) fn driver_coverage(
+    capture_start_epoch_s: i64,
     runs: &[&RunFacts<'_>],
     pricer: &dyn UsdEstimator,
 ) -> Vec<DriverUsageCoverage> {
@@ -481,11 +481,15 @@ fn driver_coverage(
             .maybe_run_model(rec.run_model.as_deref())
             .has_usage(credit_billed || run_tokens(rec).is_measured())
             .created_at_epoch_s(rec.run_created_at_epoch_s)
-            .capture_start_epoch_s(query.capture_start_epoch_s)
+            .capture_start_epoch_s(capture_start_epoch_s)
             .build();
         fold.add(
             &DriverRun::builder()
                 .maybe_driver(facts.driver)
+                .maybe_model(effective_run_model(
+                    rec.run_model.as_deref(),
+                    rec.execution_model.as_deref(),
+                ))
                 .tokens(run_tokens(rec))
                 .credit_billed(credit_billed)
                 .never_launched(never_launched(evidence))

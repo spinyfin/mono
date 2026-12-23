@@ -291,6 +291,7 @@ enum TokenUsageFormatter {
             partial: node.estimatedUsdPartial,
             unpriceableCause: node.unpriceableCause,
             unpricedCauses: node.unpricedCauses,
+            unpricedShare: node.unpricedTokenShare,
             subscriptionEstimated: node.measurement?.subscriptionEstimatedUsd
                 ?? (node.caveats.contains { $0.code == "subscription_estimate" } ? node.estimatedUsd : nil)
         )
@@ -302,6 +303,7 @@ enum TokenUsageFormatter {
             partial: measurement.estimatedUsdPartial,
             unpriceableCause: nil,
             unpricedCauses: measurement.unpricedCauses,
+            unpricedShare: measurement.unpricedTokenShare,
             subscriptionEstimated: measurement.subscriptionEstimatedUsd
         )
     }
@@ -311,6 +313,7 @@ enum TokenUsageFormatter {
         partial: Bool,
         unpriceableCause: String? = nil,
         unpricedCauses: [UnpricedCauseCount] = [],
+        unpricedShare: Double? = nil,
         subscriptionEstimated: Double? = nil,
         unit: String = ""
     ) -> Figure? {
@@ -328,16 +331,23 @@ enum TokenUsageFormatter {
             }
             var qualifiers: [String] = []
             if partial {
-                qualifiers.append("partial")
+                text = "≥ " + text
+                qualifiers.append(
+                    unpricedShare.map { "excl. \(tokenShareText($0)) of tokens" } ?? "some usage not priced"
+                )
             }
-            let creditBilledUnpriced = creditBilledUnpricedCauses(unpricedCauses)
-            if !creditBilledUnpriced.isEmpty {
-                qualifiers.append("excl. \(formatUnpricedCauses(creditBilledUnpriced))")
+            let creditBilled = creditBilledUnpricedCauses(unpricedCauses).reduce(0) { $0 + $1.runs }
+            if creditBilled > 0 {
+                qualifiers.append("excl. \(creditBilled) credit-billed run\(creditBilled == 1 ? "" : "s")")
             }
             if !qualifiers.isEmpty {
                 text += " (\(qualifiers.joined(separator: ", ")))"
             }
             return .known(text)
+        }
+        if partial {
+            let share = unpricedShare.map { " (\(tokenShareText($0)) of tokens)" } ?? ""
+            return .unknown("not priced\(share)")
         }
         if !unpricedCauses.isEmpty {
             if unpricedCauses.count == 1 && unpricedCauses[0].cause == "subscription_unpriced" {
@@ -350,7 +360,7 @@ enum TokenUsageFormatter {
             case "subscription_unpriced":
                 return .unknown("unpriced (subscription)")
             case "credit_billed_unpriced":
-                return .unknown("unpriced (credit_billed_unpriced)")
+                return .unknown("unpriced (\(unpricedCauseLabel(cause)))")
             default:
                 break
             }
@@ -358,14 +368,31 @@ enum TokenUsageFormatter {
         return nil
     }
 
+    /// Plain words for an engine reason code. A code this build does not
+    /// know reads as "not priced" rather than showing the raw code.
     static func unpricedCauseLabel(_ cause: String) -> String {
         switch cause {
         case "subscription_unpriced": return "subscription"
-        default: return cause
+        case "credit_billed_unpriced": return "billed in credits"
+        case "unknown_model": return "no list price"
+        case "model_mixed": return "several models in one run"
+        case "model_not_recorded": return "model not recorded"
+        case "model_version_not_recorded": return "model version not recorded"
+        case "tokens_incomplete": return "incomplete token counts"
+        case "capture_unnormalised": return "token counts can't be priced"
+        case "driver_unknown": return "driver not recorded"
+        case "unmeasured": return "no recorded tokens"
+        default: return "not priced"
         }
     }
 
-    /// Compact `cause ×N` list used for USD cells and notes.
+    /// Floors, so a share short of complete never reads as 100%.
+    static func tokenShareText(_ share: Double) -> String {
+        if share > 0 && share < 0.001 { return "<0.1%" }
+        return String(format: "%.1f%%", (share * 1000 + 1e-9).rounded(.down) / 10)
+    }
+
+    /// Compact `reason ×N` list used for USD cells and notes.
     static func formatUnpricedCauses(_ causes: [UnpricedCauseCount]) -> String {
         causes.map { "\(unpricedCauseLabel($0.cause)) ×\($0.runs)" }.joined(separator: ", ")
     }

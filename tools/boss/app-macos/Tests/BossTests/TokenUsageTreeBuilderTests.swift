@@ -1558,7 +1558,7 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
             partial: run.estimatedUsdPartial,
             unpriceableCause: run.unpriceableCause
         )
-        XCTAssertEqual(usd?.display, "— unpriced (credit_billed_unpriced)")
+        XCTAssertEqual(usd?.display, "— unpriced (billed in credits)")
 
         let claude = sampleGrokLikeTask(id: "task_claude", driver: "claude", name: "Claude work", total: 40)
         var mixed = sampleGroup(dimension: .project, value: "proj", label: "Proj", tasks: [claude, kiro])
@@ -1591,7 +1591,7 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
                 unpriceableCause: mixedGroup.unpriceableCause,
                 unpricedCauses: mixedGroup.unpricedCauses
             )?.display,
-            "est. $1.25 (excl. credit_billed_unpriced ×1)"
+            "est. $1.25 (excl. 1 credit-billed run)"
         )
         XCTAssertEqual(TokenUsageFormatter.measurementTotal(mixed.measurement).annotation, nil)
         XCTAssertEqual(TokenUsageFormatter.coverageBadge(measurement: mixed.measurement), "complete")

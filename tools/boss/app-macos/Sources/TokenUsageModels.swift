@@ -273,6 +273,15 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
     var providerCredits: [ProviderCreditTotals]
     /// Named unpriced causes when a USD estimate was requested.
     var unpricedCauses: [UnpricedCauseCount]
+    /// Tokens the USD estimate leaves out for lack of a price; nil when no
+    /// estimate was requested.
+    var unpricedTokens: Int64? = nil
+
+    /// Share of this measurement's tokens the USD estimate leaves out, 0...1.
+    var unpricedTokenShare: Double? {
+        guard let unpricedTokens, totalTokens > 0 else { return nil }
+        return Double(unpricedTokens) / Double(totalTokens)
+    }
 
     var hasCredits: Bool {
         runsExcludedCreditBilled > 0 || !providerCredits.isEmpty
@@ -352,6 +361,7 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
         runsExcludedCreditBilled = try c.decodeIfPresent(UInt32.self, forKey: .runsExcludedCreditBilled) ?? 0
         providerCredits = try c.decodeIfPresent([ProviderCreditTotals].self, forKey: .providerCredits) ?? []
         unpricedCauses = try c.decodeIfPresent([UnpricedCauseCount].self, forKey: .unpricedCauses) ?? []
+        unpricedTokens = try c.decodeIfPresent(Int64.self, forKey: .unpricedTokens)
     }
 
     static let empty = CostMeasurement(

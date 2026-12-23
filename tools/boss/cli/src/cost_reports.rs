@@ -6,7 +6,7 @@ use boss_protocol::{RoundTokens, ToolClassBreakdown};
 use super::credits::{
     format_credit_totals_line, format_measurement_credits_cell, format_unpriced_causes, measurement_has_credits,
 };
-use super::driver_coverage::print_driver_coverage;
+use super::driver_coverage::{mark_minimum_usd, print_driver_coverage};
 use super::{
     CostBucket, CostMeasurement, DisplayTz, TaskCostReport, WindowCostReport, format_epoch, format_measurement_tokens,
     format_optional_tokens, format_tokens, new_dynamic_table, print_pricing_gaps, print_table,
@@ -15,14 +15,11 @@ use super::{
 /// USD disclosures shared by cost summary and row formatting.
 pub(super) fn format_measurement_usd_summary(m: &CostMeasurement) -> Option<String> {
     let usd = m.estimated_usd?;
-    let mut amount = format!("${usd:.2}");
+    let mut amount = mark_minimum_usd(format!("${usd:.2}"), m);
     if let Some(subscription) = m.subscription_estimated_usd {
         amount = format!("{amount} (of which ${subscription:.2} API-equivalent for subscription drivers)");
     }
     let mut notes = m.pricing_notes.clone();
-    if m.estimated_usd_partial {
-        notes.push("PARTIAL — see pricing gaps".to_owned());
-    }
     if m.unsplit_cache_write_runs > 0 {
         notes.push(format!(
             "unsplit_cache_write ×{} — priced at short-retention cache-write rate (Claude 5m / OpenAI 30m)",

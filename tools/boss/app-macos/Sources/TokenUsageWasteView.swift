@@ -29,11 +29,17 @@ struct TokenUsageWasteView: View {
         _expanded = State(initialValue: initiallyExpanded)
     }
 
+    private var usdWidth: CGFloat {
+        report?.overall.estimatedUsdPartial == true ? Column.usdMinimum : Column.usd
+    }
+
     private enum Column {
         static let tokens: CGFloat = 130
         static let share: CGFloat = 90
         static let runs: CGFloat = 60
         static let usd: CGFloat = 112
+        /// Room for the "≥" mark and the excluded share.
+        static let usdMinimum: CGFloat = 196
     }
 
     var body: some View {
@@ -81,7 +87,7 @@ struct TokenUsageWasteView: View {
             Text(TokenUsageWasteFormatter.tokensText(waste.total) + " wasted tokens")
                 .font(.title3.weight(.semibold).monospacedDigit())
             if estimateUsd {
-                Text(TokenUsageStageFormatter.usdText(waste.total) + " (estimate)")
+                Text(TokenUsageStageFormatter.usdText(waste.total, spelledOut: true) + " (estimate)")
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -107,7 +113,7 @@ struct TokenUsageWasteView: View {
                 .frame(width: Column.runs, alignment: .trailing)
             if estimateUsd {
                 Text("Est. USD")
-                    .frame(width: Column.usd, alignment: .trailing)
+                    .frame(width: usdWidth, alignment: .trailing)
                     .help("Estimated from a rate table, not billing")
             }
         }
@@ -178,7 +184,7 @@ struct TokenUsageWasteView: View {
             .frame(width: Column.runs, alignment: .trailing)
         if estimateUsd {
             Text(TokenUsageStageFormatter.usdText(measurement))
-                .frame(width: Column.usd, alignment: .trailing)
+                .frame(width: usdWidth, alignment: .trailing)
                 .help("Estimate from a rate table, not billing")
         }
     }
@@ -235,7 +241,7 @@ struct TokenUsageWasteView: View {
                 .frame(width: Column.runs, alignment: .trailing)
             if estimateUsd {
                 Text(TokenUsageStageFormatter.usdText(measurement))
-                    .frame(width: Column.usd, alignment: .trailing)
+                    .frame(width: usdWidth, alignment: .trailing)
             }
         }
         .font(.caption.monospacedDigit())
@@ -288,6 +294,9 @@ struct TokenUsageWasteView: View {
         waste: UsageWasteBreakdown
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
+            if estimateUsd {
+                TokenUsageUnpricedNotice(drivers: coverage.byDriver)
+            }
             Text("Each run is counted in at most one category, taking the first that applies from the top.")
                 .font(.caption)
             Text(TokenUsageWasteFormatter.exclusions(coverage))

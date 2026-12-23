@@ -9,6 +9,7 @@ use boss_protocol::{
     CostCreditTopRow, CostMeasurement, ProviderCreditTotals, RunProviderCredits, TopCostReport, UnpricedCauseCount,
 };
 
+use super::driver_coverage::mark_minimum_usd;
 use super::{DisplayTz, format_epoch, new_dynamic_table, print_table};
 
 /// Format a credit quantity without truncating small sub-cent credits to zero
@@ -165,8 +166,7 @@ pub(super) fn measurement_has_credits(m: &CostMeasurement) -> bool {
 
 pub(super) fn measurement_usd_cell(m: &CostMeasurement, format_usd: impl Fn(f64) -> String) -> String {
     match m.estimated_usd {
-        Some(usd) if m.estimated_usd_partial => format!("{} (partial)", format_usd(usd)),
-        Some(usd) => format_usd(usd),
+        Some(usd) => mark_minimum_usd(format_usd(usd), m),
         None => match format_unpriced_causes(&m.unpriced_causes) {
             Some(causes) => format!("— ({causes})"),
             None => "—".to_owned(),
