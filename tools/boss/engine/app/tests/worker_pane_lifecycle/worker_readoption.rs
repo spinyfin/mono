@@ -6,6 +6,7 @@
 //! a test that stubbed either half would assert the disagreement away.
 
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 use std::sync::Arc;
 
 use super::tmux_stub::{RecordingPaneRunner, tmux_with_runner};

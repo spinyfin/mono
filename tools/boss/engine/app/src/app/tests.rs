@@ -760,7 +760,7 @@ use boss_engine_runtime::test_support::{
     source_capture_packet, wait_for_source_capture,
 };
 use boss_protocol::WorkerEvent;
-use boss_work_db::{PrSourceCaptureTrigger, WorkDbTestCreators};
+use boss_work_db::PrSourceCaptureTrigger;
 
 const SOURCE_CAPTURE_SLOT: u8 = 1;
 const SOURCE_CAPTURE_PR_URL: &str = "https://github.com/spinyfin/mono/pull/25";
