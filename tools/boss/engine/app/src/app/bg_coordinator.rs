@@ -41,12 +41,12 @@ impl BgCoordinatorObserver for Observer {
         }
     }
     fn unbind(&self, event_id: &str) {
-        if let Some(state) = self.0.upgrade() {
-            if state.unbind_gatekeeper_event(event_id) {
-                tokio::spawn(async move {
-                    state.broadcast_engine_pool_config().await;
-                });
-            }
+        if let Some(state) = self.0.upgrade()
+            && state.unbind_gatekeeper_event(event_id)
+        {
+            tokio::spawn(async move {
+                state.broadcast_engine_pool_config().await;
+            });
         }
     }
     fn health(&self, failure: Option<String>) {
