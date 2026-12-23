@@ -223,6 +223,36 @@ async fn send_once(
     }
 }
 
+/// Failure diagnostics for tests whose outcome depends on request timeouts.
+#[cfg(test)]
+pub(crate) mod retry_timing {
+    use std::time::Duration;
+
+    use wiremock::MockServer;
+
+    /// Prints one `CHECKLEFT_RETRY_TIMING` line when the call did not behave
+    /// as expected or the server saw the wrong number of requests. Call it
+    /// before asserting and while `server` is alive: dropping the server
+    /// panics on an unmet mock expectation.
+    pub(crate) async fn report_unexpected(
+        server: &MockServer,
+        test: &str,
+        timeout: Duration,
+        mock_delay: Duration,
+        elapsed: Duration,
+        expected_requests: u32,
+        outcome_as_expected: bool,
+    ) {
+        let requests = server.received_requests().await.map_or(0, |requests| requests.len());
+        if !outcome_as_expected || requests != expected_requests as usize {
+            eprintln!(
+                "CHECKLEFT_RETRY_TIMING test={test} timeout={timeout:?} mock_delay={mock_delay:?} \
+                 requests={requests} elapsed={elapsed:?}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{self, Write};
@@ -234,6 +264,7 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use super::retry_timing::report_unexpected;
     use super::{GITHUB_RETRY_MAX_ATTEMPTS, GithubCall, GithubOutcome, GithubRetryPolicy, github_get, github_request};
 
     struct LogBuf(Arc<Mutex<Vec<u8>>>);
@@ -361,16 +392,35 @@ mod tests {
     #[tokio::test]
     async fn persistent_timeouts_fail_after_max_attempts_within_budget() {
         let server = MockServer::start().await;
+        // Every attempt must reach the server before the client cancels it, or
+        // the request count comes up short on a loaded host. The mock delay has
+        // to exceed the timeout so that every attempt is cancelled.
+        let request_timeout = Duration::from_millis(250);
+        let mock_delay = Duration::from_secs(1);
         Mock::given(method("GET"))
             .and(path("/repos/o/r/pulls"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(80)))
+            .respond_with(ResponseTemplate::new(200).set_delay(mock_delay))
             .expect(u64::from(GITHUB_RETRY_MAX_ATTEMPTS))
             .mount(&server)
             .await;
 
         let started = Instant::now();
-        let outcome = get(&server, Duration::from_millis(10)).await;
+        let outcome = get(&server, request_timeout).await;
         let elapsed = started.elapsed();
+        let timed_out_every_attempt = matches!(
+            outcome,
+            GithubOutcome::Timeout { attempts } if attempts == GITHUB_RETRY_MAX_ATTEMPTS
+        );
+        report_unexpected(
+            &server,
+            "persistent_timeouts_fail_after_max_attempts_within_budget",
+            request_timeout,
+            mock_delay,
+            elapsed,
+            GITHUB_RETRY_MAX_ATTEMPTS,
+            timed_out_every_attempt && elapsed < retry().budget,
+        )
+        .await;
         match outcome {
             GithubOutcome::Timeout { attempts } => {
                 assert_eq!(attempts, GITHUB_RETRY_MAX_ATTEMPTS);
@@ -536,9 +586,13 @@ mod tests {
     #[tokio::test]
     async fn timeout_then_502_stays_a_timeout() {
         let server = MockServer::start().await;
+        // The first attempt must time out and the second must receive the 502
+        // inside the same timeout, even on a loaded host.
+        let request_timeout = Duration::from_millis(250);
+        let first_attempt_delay = Duration::from_secs(1);
         Mock::given(method("GET"))
             .and(path("/repos/o/r/pulls"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(80)))
+            .respond_with(ResponseTemplate::new(200).set_delay(first_attempt_delay))
             .up_to_n_times(1)
             .expect(1)
             .mount(&server)
@@ -557,7 +611,29 @@ mod tests {
             budget: Duration::from_secs(2),
             jitter: false,
         };
-        match get_with(&server, Duration::from_millis(10), policy).await {
+        let started = Instant::now();
+        let outcome = get_with(&server, request_timeout, policy).await;
+        let elapsed = started.elapsed();
+        // Two timed-out attempts also end in `Timeout`, so the outcome alone
+        // does not show that the 502 arrived. Two timeouts take at least this
+        // long.
+        let two_timeouts = request_timeout * 2;
+        report_unexpected(
+            &server,
+            "timeout_then_502_stays_a_timeout",
+            request_timeout,
+            first_attempt_delay,
+            elapsed,
+            policy.max_attempts,
+            matches!(outcome, GithubOutcome::Timeout { attempts: 2 }) && elapsed < two_timeouts,
+        )
+        .await;
+
+        assert!(
+            elapsed < two_timeouts,
+            "the second attempt must get the 502 rather than time out, elapsed={elapsed:?}"
+        );
+        match outcome {
             GithubOutcome::Timeout { attempts } => {
                 assert_eq!(attempts, 2);
             }
