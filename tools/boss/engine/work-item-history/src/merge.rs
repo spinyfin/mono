@@ -2,7 +2,7 @@
 //! its stay in the merge queue, and how it ended. Every row stays readable as a
 //! record under `merge_records` on the event it was folded into.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 use boss_protocol::{WorkItemHistoryEvent, WorkItemHistoryEventKind as Kind};
@@ -23,10 +23,20 @@ struct Entries {
     host: Option<usize>,
 }
 
+/// How far the press got, going by the rows after it.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    /// Only asked: nothing shows the request was taken up.
+    #[default]
+    Asked,
+    TakenUp,
+    StoppedShort,
+}
+
 #[derive(Default)]
 struct Seen {
     pressed: bool,
-    stopped_short: bool,
+    progress: Progress,
     used_trunk_queue: bool,
     removed_from_queue: bool,
     ended: bool,
@@ -57,6 +67,8 @@ struct Folder {
     requests: Vec<Request>,
     current: HashMap<String, usize>,
     merged: HashMap<String, usize>,
+    /// PRs with a request Boss still holds, whichever press it came from.
+    standing: HashSet<String>,
 }
 
 fn text<'a>(event: &'a WorkItemHistoryEvent, key: &str) -> Option<&'a str> {
@@ -93,6 +105,7 @@ fn record(event: &WorkItemHistoryEvent) -> Value {
         ("reason", "reason_code"),
         ("basis", "basis"),
         ("intent_id", "intent_id"),
+        ("classification", "classification"),
         ("head_sha", "head_sha"),
         ("surface", "surface"),
         ("origin", "origin"),
@@ -166,6 +179,21 @@ impl Folder {
                 self.requests.len() - 1
             }
         }
+    }
+
+    /// Whether the request is still standing, or already recorded its own end,
+    /// when an attempt to merge fails. The writers record the standing request
+    /// before the failure. A failed merge queue submission is always terminal.
+    fn survives(&self, r: usize, pr: &str, reason: &str, classification: Option<&str>) -> bool {
+        if reason == "trunk_submit_error" {
+            return false;
+        }
+        // A later press that was refused leaves the earlier request retrying.
+        let retried = matches!(
+            classification,
+            Some("waiting_for_checks" | "mergeability_unsettled" | "not_answered")
+        );
+        self.requests[r].accepted || retried && self.standing.contains(pr)
     }
 
     /// Fold `event` into the request's latest entry, or open the request with it.
@@ -246,6 +274,27 @@ impl Folder {
             self.close_wait(replaced, &pr, event.occurred_at_epoch_s, false);
         }
         let r = self.request(&pr, fresh);
+        if !matches!(name, E::Requested | E::OwnerOverride | E::ConfirmationRequired) {
+            let progress = &mut self.requests[r].seen.progress;
+            if *progress == Progress::Asked {
+                *progress = Progress::TakenUp;
+            }
+        }
+        match name {
+            E::Accepted => {
+                self.standing.insert(pr.clone());
+            }
+            E::Cleared | E::Merged => {
+                self.standing.remove(&pr);
+            }
+            _ => {}
+        }
+        // A failed attempt the request outlives moves nothing on: the wait it
+        // is in continues, and nothing stopped short.
+        if name == E::AttemptFailed && self.survives(r, &pr, &reason, text(&event, "classification")) {
+            self.absorb(r, &pr, event);
+            return;
+        }
         // Anything that moves the merge on shows a retired submission was a step.
         if !matches!(
             name,
@@ -340,12 +389,12 @@ impl Folder {
                 }
             }
             E::ConfirmationRequired => {
-                self.requests[r].seen.stopped_short = true;
+                self.requests[r].seen.progress = Progress::StoppedShort;
                 let title = named(format!("Merge needs your confirmation{why}"), &pr);
                 self.separate(r, event, Kind::MergeDeferred, title);
             }
             E::AttemptFailed => {
-                self.requests[r].seen.stopped_short = true;
+                self.requests[r].seen.progress = Progress::StoppedShort;
                 let title = named(format!("Merge attempt failed{why}"), &pr);
                 self.separate(r, event, Kind::MergeEnded, title);
             }
@@ -368,7 +417,7 @@ impl Folder {
                 continue;
             };
             let unqueued = request.entries.queued.is_none() && request.merged_at.is_none();
-            let how = if request.seen.stopped_short && unqueued {
+            let how = if request.seen.progress != Progress::TakenUp && unqueued {
                 ""
             } else {
                 " when ready"
