@@ -37,6 +37,8 @@ struct ComponentCaptureContext {
     let arguments: [String]
     let size: CGSize
     let appearance: ComponentCaptureAppearance
+    /// Names the step a `prepareCapture` hook has reached, for timeouts.
+    var noteProgress: @MainActor (String) -> Void = { _ in }
 
     /// Construct a disconnected `ChatViewModel` backed by non-production
     /// placeholder paths so component fixtures never touch live sockets,

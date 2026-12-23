@@ -4,6 +4,28 @@ import XCTest
 @testable import Boss
 
 final class BossCapturePlanTests: XCTestCase {
+    func testTimeoutNamesTheStepInProgressAndTheTimeOfEveryCapture() {
+        let watchdog = CaptureWatchdog(total: 3)
+        watchdog.update(index: 0, output: "/tmp/light.png")
+        watchdog.enter(phase: "settle")
+        watchdog.enter(phase: "draw")
+        watchdog.update(index: 1, output: "/tmp/dark.png")
+        watchdog.enter(phase: "drive fixture")
+        watchdog.note("turn 1 sent")
+
+        let message = watchdog.timeoutMessage(timeout: 120)
+            .replacingOccurrences(of: #"\d+\.\ds"#, with: "Ns", options: .regularExpression)
+
+        XCTAssertEqual(message, "capture timed out after 120s at capture 2/3 (/tmp/dark.png), "
+            + "during drive fixture for Ns (turn 1 sent); the limit covers the whole run, time per capture: "
+            + "light.png Ns [settle Ns, draw Ns], dark.png Ns [drive fixture Ns] so far; exiting non-zero")
+    }
+
+    func testTimeoutBeforeAnyCaptureHasNoTimings() {
+        XCTAssertEqual(CaptureWatchdog(total: 2).timeoutMessage(timeout: 5),
+                       "capture timed out after 5s at capture 1/2 (unknown output); exiting non-zero")
+    }
+
     func testPlanSelectsSharedAppModelEvenWhenFamilyIsNotFirstEntry() throws {
         let fixtures: [(String, BossCapturePlan.AppModel)] = [
             (#""revealState": "coordinator-chat-live""#, .coordinatorChatLive),

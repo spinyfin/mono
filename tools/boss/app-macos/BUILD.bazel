@@ -374,6 +374,7 @@ _COORDINATOR_CHAT_HISTORY_SCROLLBACK_SRCS = [
 
 _COORDINATOR_CHAT_ROW_LAYOUT_SRCS = [
     "Tests/BossTests/CoordinatorChatRowOverlapTests.swift",
+    "Tests/BossTests/CoordinatorChatTextTrackingTests.swift",
 ]
 
 _COORDINATOR_CHAT_FOLLOW_SHARD_SRCS = [

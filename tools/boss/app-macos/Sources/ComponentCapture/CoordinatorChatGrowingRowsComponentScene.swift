@@ -20,6 +20,7 @@ enum CoordinatorChatGrowingRowsComponentScene {
             // Match the regression test: grow the real rows without forcing
             // every view dirty between deltas, which hides stale lazy heights.
             for step in CoordinatorChatGrowingRowsFixture.liveSteps(turns: 3) {
+                context.noteProgress(step.label)
                 step.apply(model)
                 if step.isDelta {
                     RunLoop.current.run(until: Date().addingTimeInterval(0.03))

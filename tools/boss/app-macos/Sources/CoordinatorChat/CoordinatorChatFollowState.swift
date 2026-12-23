@@ -1,5 +1,6 @@
 import Observation
 import SwiftUI
+import Textual
 
 /// Keep scroll intent separate from distance to the bottom: streamed text,
 /// row measurement and composer resizing can all change that distance.
@@ -459,6 +460,23 @@ struct CoordinatorChatRowVisibility: ViewModifier {
                 control?.noteRowVisibility(entryID, isVisible: isVisible)
             }
             .onDisappear { control?.noteRowVisibility(entryID, isVisible: false) }
+    }
+}
+
+/// Keeps a row's text ready for selection only while the row is on screen.
+/// Every mounted row moves when the transcript follows its tail, and SwiftUI
+/// resolves the text layout of each moved row that tracks it, which made one
+/// streamed chunk cost more the longer the transcript was. A row that holds a
+/// selection keeps tracking off screen.
+struct CoordinatorChatRowTextTracking: ViewModifier {
+    @State private var isVisible = false
+
+    func body(content: Content) -> some View {
+        content
+            .textual.textSelectionTracksLayout(isVisible)
+            // Any visible part counts, even of a row hundreds of screens tall.
+            .onScrollVisibilityChange(threshold: 0.0001) { isVisible = $0 }
+            .onDisappear { isVisible = false }
     }
 }
 

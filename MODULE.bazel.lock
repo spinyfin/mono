@@ -1045,7 +1045,7 @@
     "@@rules_swift_package_manager+//:extensions.bzl%swift_deps": {
       "general": {
         "bzlTransitiveDigest": "eqJxuWXttQO0bZTKeZv1hedjHupoL4fWMghANpyTdIw=",
-        "usagesDigest": "A9U+/hQs7WYkCYFRRSiuG08jEL3GN12X/f6ONOLDxqI=",
+        "usagesDigest": "Zv5uJB9WVg4D3JIW5hjhLo4faDPLNbMzIqJKLAv7mbc=",
         "recordedInputs": [
           "REPO_MAPPING:rules_swift_package_manager+,bazel_skylib bazel_skylib+",
           "REPO_MAPPING:rules_swift_package_manager+,bazel_tools bazel_tools",
@@ -1083,7 +1083,8 @@
                 "@@//third_party/patches:swiftpkg_textual-0.3.1-main-actor-with-attachments.patch",
                 "@@//third_party/patches:swiftpkg_textual-0.3.1-public-code-block-proxy-content.patch",
                 "@@//third_party/patches:swiftpkg_textual-0.3.1-layout-feedback.patch",
-                "@@//third_party/patches:swiftpkg_textual-0.3.1-selection-host.patch"
+                "@@//third_party/patches:swiftpkg_textual-0.3.1-selection-host.patch",
+                "@@//third_party/patches:swiftpkg_textual-0.3.1-idle-text-layout.patch"
               ],
               "publicly_expose_all_targets": false,
               "replace_scm_with_registry": false
