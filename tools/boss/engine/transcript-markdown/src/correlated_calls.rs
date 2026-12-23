@@ -14,7 +14,7 @@ pub(super) fn parse_paired(
     values: impl IntoIterator<Item = Value>,
     parse_one: impl Fn(&Value, &mut u64) -> Vec<TranscriptEvent>,
 ) -> Vec<TranscriptEvent> {
-    let mut events = Vec::new();
+    let mut events = Vec::<TranscriptEvent>::new();
     let mut positions = HashMap::<String, usize>::new();
     let mut index_ids = HashMap::<usize, String>::new();
     let mut results = HashMap::<String, TranscriptEvent>::new();
@@ -33,9 +33,14 @@ pub(super) fn parse_paired(
         };
 
         if let Some(id) = call_id {
+            let next_seq = seq;
             let mut parsed = parse_one(&value, &mut seq);
-            if let Some(event) = parsed.pop() {
+            if let Some(mut event) = parsed.pop() {
                 if let Some(&position) = positions.get(id) {
+                    // An update keeps the call's identity: `seq` orders the
+                    // conversation and keys rows, so consume no new number.
+                    event.seq = events[position].seq;
+                    seq = next_seq;
                     events[position] = event;
                 } else {
                     let position = events.len();
@@ -163,6 +168,23 @@ mod tests {
         }
         assert_eq!(events[0].seq, 0);
         assert_eq!(events[1].seq, 1);
+    }
+
+    #[test]
+    fn pending_call_update_keeps_order_and_seq() {
+        let call = |id, command| {
+            json!({"type": "assistant", "content": [
+            {"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}} ]})
+        };
+        let events = parse_transcript_values([call("a", "first"), call("b", "second"), call("a", "updated")]);
+        let calls: Vec<(u64, &str)> = events
+            .iter()
+            .map(|event| match &event.kind {
+                TranscriptEventKind::ToolUse { input, .. } => (event.seq, input["command"].as_str().unwrap()),
+                other => panic!("expected ToolUse, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(calls, vec![(0, "updated"), (1, "second")]);
     }
 
     #[test]
