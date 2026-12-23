@@ -904,6 +904,7 @@ mod operator_disposition;
 pub mod origin_gaps;
 mod output_types;
 mod owner_question_placement;
+mod paired_clients;
 mod parent_revision_reconcile;
 pub mod parking;
 pub mod parking_reconcile;
@@ -1104,6 +1105,10 @@ pub use output_types::TmuxRunHandle;
 pub use output_types::WorkerPrCompletion;
 pub use output_types::WorkerPrCompletionTarget;
 pub use output_types::{ProgressionCompletion, WorkerFailureCompletion};
+pub use paired_clients::{
+    CreatePairedClientInviteInput, PairedClient, PairedClientInvite, RedeemPairedClientInviteInput,
+    RedeemPairedClientInviteOutcome, RevokePairedClientOutcome,
+};
 pub use planner_runs::ClaimPlannerRunInput;
 pub use planner_runs::PLANNER_RUN_ENGINE_RESTART_SUMMARY;
 pub use planner_runs::PlannerRunPatch;

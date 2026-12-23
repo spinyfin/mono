@@ -5,6 +5,7 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+boss-client-listen = { path = "../client-listen" }
 anyhow = { workspace = true }
 bon = { workspace = true }
 boss-engine-host-load = { path = "../host-load" }

@@ -1,0 +1,8 @@
+[package]
+name = "boss-client-listen"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }

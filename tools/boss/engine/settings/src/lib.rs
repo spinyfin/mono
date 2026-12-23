@@ -192,6 +192,8 @@ pub enum StringSettingValidation {
     ClaudeCoordinatorModel,
     /// Value must be a lowercase versioned Codex model id (`gpt-<version>...`).
     CodexCoordinatorModel,
+    /// Value must be empty (disabled), `tailscale:<port>`, or `<tailscale-ip>:<port>`.
+    ClientApiListen,
 }
 
 /// One registered string/selection setting.
@@ -224,6 +226,9 @@ impl StringSettingSpec {
                 .with_context(|| format!("invalid value for setting {:?}", self.key)),
             StringSettingValidation::CodexCoordinatorModel => validate_codex_coordinator_model(value)
                 .with_context(|| format!("invalid value for setting {:?}", self.key)),
+            StringSettingValidation::ClientApiListen => {
+                validate_client_api_listen(value).with_context(|| format!("invalid value for setting {:?}", self.key))
+            }
         }
     }
 }
@@ -244,6 +249,17 @@ pub const COORDINATOR_MODEL_SETTING: &str = "coordinator.model";
 pub const COORDINATOR_EFFORT_SETTING: &str = "coordinator.effort";
 pub const BG_COORDINATOR_MODEL_SETTING: &str = "bg_coordinator.model";
 pub const BG_COORDINATOR_EFFORT_SETTING: &str = "bg_coordinator.effort";
+pub const CLIENT_API_LISTEN_SETTING: &str = "client_api.listen";
+
+pub use boss_client_listen::is_tailscale_ip;
+
+/// Validate a client API listen address, accepting an empty value to disable it.
+pub fn validate_client_api_listen(raw: &str) -> Result<()> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    boss_client_listen::ListenSpec::parse(raw, false).map(|_| ())
+}
 
 const CLAUDE_COORDINATOR_MODEL_OPTIONS: &[&str] = &["opus", "sonnet", "fable"];
 const CLAUDE_COORDINATOR_ACCEPTED_ALIASES: &[&str] = &["opus", "sonnet", "fable", "haiku"];
@@ -357,6 +373,14 @@ pub const STRING_REGISTRY: &[StringSettingSpec] = &[
         allowed_values: CODEX_COORDINATOR_EFFORT_OPTIONS,
         allows_custom: false,
         validation: StringSettingValidation::AllowedOptionsOnly,
+    },
+    StringSettingSpec {
+        key: CLIENT_API_LISTEN_SETTING,
+        description: "Tailscale gRPC client API listen address (`tailscale:<port>` or `<tailscale-ip>:<port>`; empty disables the network listener). Overridden by BOSS_CLIENT_LISTEN.",
+        default_value: "",
+        allowed_values: &[],
+        allows_custom: true,
+        validation: StringSettingValidation::ClientApiListen,
     },
 ];
 
@@ -1634,5 +1658,93 @@ mod tests {
             reloaded.get_string(BG_COORDINATOR_MODEL_SETTING).as_deref(),
             Some("haiku")
         );
+    }
+
+    #[test]
+    fn client_api_listen_validation_accepts_tailscale_and_rejects_other_addresses() {
+        for valid in [
+            "",
+            "tailscale:1",
+            "tailscale:9443",
+            "tailscale:65535",
+            "100.64.0.1:9443",
+            "100.127.255.254:443",
+            "[fd7a:115c:a1e0::1]:9443",
+            "[fd7a:115c:a1e0:ab12::34]:8443",
+        ] {
+            validate_client_api_listen(valid).unwrap_or_else(|err| panic!("expected {valid:?} to be valid: {err:#}"));
+        }
+
+        for invalid in [
+            "   ",
+            " tailscale:9443",
+            "tailscale:9443 ",
+            "tailscale:9443\n",
+            "tailscale:",
+            "tailscale:0",
+            "tailscale:65536",
+            "tailscale:+9443",
+            "tailscale:abc",
+            "0.0.0.0:9443",
+            "127.0.0.1:9443",
+            "127.0.0.1:0",
+            "192.168.1.10:9443",
+            "100.63.255.255:9443",
+            "100.128.0.0:9443",
+            "100.64.0.1:0",
+            "8.8.8.8:9443",
+            "[::]:9443",
+            "[::1]:9443",
+            "[fd7a:115c:a1e1::1]:9443",
+            "example.com:9443",
+            "9443",
+        ] {
+            assert!(
+                validate_client_api_listen(invalid).is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn client_api_listen_setting_defaults_empty_and_round_trips_flat_and_nested() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+        assert_eq!(store.get_string(CLIENT_API_LISTEN_SETTING).as_deref(), Some(""));
+        assert_eq!(store.get_string_override(CLIENT_API_LISTEN_SETTING), None);
+
+        store.set_string(CLIENT_API_LISTEN_SETTING, "tailscale:9443").unwrap();
+        let reloaded = make_store(&tmp);
+        reloaded.load().unwrap();
+        assert_eq!(
+            reloaded.get_string(CLIENT_API_LISTEN_SETTING).as_deref(),
+            Some("tailscale:9443")
+        );
+
+        // Nested [client_api] table loads cleanly.
+        std::fs::write(store.path(), "[client_api]\nlisten = \"100.64.1.2:9443\"\n").unwrap();
+        store.load().unwrap();
+        assert_eq!(
+            store.get_string(CLIENT_API_LISTEN_SETTING).as_deref(),
+            Some("100.64.1.2:9443")
+        );
+
+        // Invalid value rejected on write without clobbering prior state.
+        assert!(store.set_string(CLIENT_API_LISTEN_SETTING, "0.0.0.0:9443").is_err());
+        assert_eq!(
+            store.get_string(CLIENT_API_LISTEN_SETTING).as_deref(),
+            Some("100.64.1.2:9443")
+        );
+
+        // Invalid value on load falls back to default (disabled).
+        std::fs::write(store.path(), "[client_api]\nlisten = \"0.0.0.0:9443\"\n").unwrap();
+        store.load().unwrap();
+        assert_eq!(store.get_string(CLIENT_API_LISTEN_SETTING).as_deref(), Some(""));
+
+        // Can explicitly disable again via empty string.
+        store.set_string(CLIENT_API_LISTEN_SETTING, "tailscale:9443").unwrap();
+        store.set_string(CLIENT_API_LISTEN_SETTING, "").unwrap();
+        assert_eq!(store.get_string(CLIENT_API_LISTEN_SETTING).as_deref(), Some(""));
     }
 }

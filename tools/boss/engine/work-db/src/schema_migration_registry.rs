@@ -1073,6 +1073,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::origin_gaps::migrate,
         },
         Migration {
+            id: crate::paired_clients::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::paired_clients::migrate,
+        },
+        Migration {
             id: "20261108_2100_parking_cancel_provenance".into(),
             legacy_version: None,
             apply: parking_reconcile::migrate_cancel_provenance,
@@ -2507,6 +2512,126 @@ mod tests {
             )
             .unwrap();
         assert_eq!(applied, 1);
+        drop(dir);
+    }
+
+    #[test]
+    fn paired_clients_migration_creates_tables_and_indexes_on_upgrade() {
+        let (dir, db) = crate::test_support::open_db();
+        let path = db.path().to_path_buf();
+        let schema = |conn: &rusqlite::Connection| {
+            let mut statement = conn
+                .prepare(
+                    "SELECT type, name, sql FROM sqlite_master
+                 WHERE tbl_name IN ('paired_client_invites', 'paired_clients')
+                 ORDER BY type, name",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let expected_schema = schema(&db.connect().unwrap());
+        {
+            let conn = db.connect().unwrap();
+            assert!(super::super::table_exists(&conn, "paired_client_invites").unwrap());
+            assert!(super::super::table_exists(&conn, "paired_clients").unwrap());
+            conn.execute_batch(&format!(
+                "DROP TABLE paired_clients;
+                 DROP TABLE paired_client_invites;
+                 DELETE FROM schema_migrations WHERE id = '{}';",
+                super::super::paired_clients::MIGRATION_ID,
+            ))
+            .unwrap();
+            assert!(!super::super::table_exists(&conn, "paired_client_invites").unwrap());
+            assert!(!super::super::table_exists(&conn, "paired_clients").unwrap());
+        }
+        drop(db);
+
+        let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
+        {
+            let conn = upgraded.connect().unwrap();
+            assert!(super::super::table_exists(&conn, "paired_client_invites").unwrap());
+            assert!(super::super::table_exists(&conn, "paired_clients").unwrap());
+            assert_eq!(schema(&conn), expected_schema);
+            let applied: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM schema_migrations WHERE id = ?1",
+                    [super::super::paired_clients::MIGRATION_ID],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(applied, 1, "the upgrade must record the named migration");
+        }
+        let invite = upgraded
+            .create_paired_client_invite(
+                &crate::CreatePairedClientInviteInput::builder()
+                    .invite_id("upgrade-invite")
+                    .label("Phone")
+                    .secret_sha256([1; 32])
+                    .created_at(100)
+                    .expires_at(200)
+                    .build(),
+            )
+            .unwrap();
+        let outcome = upgraded
+            .redeem_paired_client_invite(
+                &crate::RedeemPairedClientInviteInput::builder()
+                    .secret_sha256(invite.secret_sha256)
+                    .device_id("upgrade-device")
+                    .device_name("Phone")
+                    .platform("ios")
+                    .token_sha256([2; 32])
+                    .now_epoch_s(110)
+                    .max_failed_attempts(5)
+                    .build(),
+            )
+            .unwrap();
+        assert!(matches!(outcome, crate::RedeemPairedClientInviteOutcome::Redeemed(_)));
+        assert_eq!(
+            upgraded.revoke_paired_client("upgrade-device", 120).unwrap(),
+            crate::RevokePairedClientOutcome::Revoked
+        );
+        drop(upgraded);
+
+        let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
+        let conn = reopened.connect().unwrap();
+        assert!(super::super::table_exists(&conn, "paired_client_invites").unwrap());
+        assert!(super::super::table_exists(&conn, "paired_clients").unwrap());
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE id = ?1",
+                [super::super::paired_clients::MIGRATION_ID],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 1);
+        assert_eq!(schema(&conn), expected_schema);
+        drop(conn);
+        assert_eq!(
+            reopened
+                .get_paired_client("upgrade-device")
+                .unwrap()
+                .unwrap()
+                .revoked_at,
+            Some(120)
+        );
+        assert_eq!(
+            reopened
+                .get_paired_client_invite("upgrade-invite")
+                .unwrap()
+                .unwrap()
+                .redeemed_at,
+            Some(110)
+        );
         drop(dir);
     }
 }

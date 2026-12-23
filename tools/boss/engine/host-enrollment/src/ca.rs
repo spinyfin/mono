@@ -6,21 +6,18 @@
 //! work database, which is backed up off the machine, and it never enters a
 //! spoke package, a worker environment or a transcript.
 
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::fs;
+use std::io;
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use boss_protocol_spoke::identity::host_urn;
-use rand::RngCore as _;
-use rand::rngs::OsRng;
 use rcgen::string::Ia5String;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKey, SanType, SerialNumber,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKey, SanType,
 };
 use rustls::pki_types::CertificateDer;
 use thiserror::Error;
@@ -367,26 +364,8 @@ fn offset(time: SystemTime) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(unix_secs(time)).unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
-/// 128 random bits, forced positive with a non-zero leading byte so the DER
-/// encoding is the same length as the input.
-fn random_serial() -> SerialNumber {
-    let mut bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut bytes);
-    bytes[0] = (bytes[0] & 0x7f) | 0x40;
-    SerialNumber::from_slice(&bytes)
-}
-
-/// Encode DER bytes as a PEM block for TLS configuration.
-pub fn pem_encode(label: &str, der: &[u8]) -> String {
-    let body = STANDARD.encode(der);
-    let mut pem = format!("-----BEGIN {label}-----\n");
-    for line in body.as_bytes().chunks(64) {
-        pem.push_str(std::str::from_utf8(line).unwrap_or_default());
-        pem.push('\n');
-    }
-    pem.push_str(&format!("-----END {label}-----\n"));
-    pem
-}
+pub use boss_tls_material::pem_encode;
+use boss_tls_material::random_serial;
 
 fn io_error(path: &Path) -> impl FnOnce(io::Error) -> CaError + '_ {
     move |source| CaError::Io {
@@ -395,57 +374,36 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> CaError + '_ {
     }
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), CaError> {
-    match fs::metadata(dir) {
-        Ok(meta) if meta.permissions().mode() & 0o077 == 0 => Ok(()),
-        Ok(_) => Err(CaError::InsecurePermissions { path: dir.to_owned() }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(io_error(dir)),
-        Err(error) => Err(io_error(dir)(error)),
-    }
+fn ensure_private_dir(path: &Path) -> Result<(), CaError> {
+    boss_tls_material::ensure_private_dir(path, boss_tls_material::FileTypePolicy::FollowSymlinks).map_err(Into::into)
 }
 
 fn read_private(path: &Path) -> Result<Option<String>, CaError> {
-    match fs::metadata(path) {
-        Ok(meta) if meta.permissions().mode() & 0o077 != 0 => {
-            return Err(CaError::InsecurePermissions { path: path.to_owned() });
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error(path)(error)),
-    }
-    fs::read_to_string(path).map(Some).map_err(io_error(path))
+    boss_tls_material::read_private_file(path, boss_tls_material::FileTypePolicy::FollowSymlinks).map_err(Into::into)
 }
 
-/// Writes `bytes` to a new owner-only file and renames it into place, so a
-/// crash leaves either the old contents or the new, never a partial key.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), CaError> {
-    let temp = path.with_extension("tmp");
-    let write = || -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&temp, path)?;
-        // Make the rename itself durable.
-        if let Some(parent) = path.parent() {
-            fs::File::open(parent)?.sync_all()?;
+    boss_tls_material::write_private_file(path, bytes).map_err(Into::into)
+}
+
+impl From<boss_tls_material::MaterialError> for CaError {
+    fn from(error: boss_tls_material::MaterialError) -> Self {
+        match error {
+            boss_tls_material::MaterialError::Io { path, source } => Self::Io { path, source },
+            boss_tls_material::MaterialError::InsecurePermissions { path } => Self::InsecurePermissions { path },
+            boss_tls_material::MaterialError::InvalidFileType { path } => Self::Io {
+                path,
+                source: io::Error::new(io::ErrorKind::InvalidInput, "unexpected file type"),
+            },
         }
-        Ok(())
-    };
-    write().map_err(io_error(path))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
 
     fn now() -> SystemTime {
         SystemTime::now()

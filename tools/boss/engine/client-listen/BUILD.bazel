@@ -1,0 +1,31 @@
+load("@mono_crates_rs//boss-client-listen:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "client-listen",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_client_listen",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/client-auth:__pkg__",
+        "//tools/boss/engine/settings:__pkg__",
+    ],
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "client-listen_test",
+    size = "small",
+    crate = ":client-listen",
+    edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)

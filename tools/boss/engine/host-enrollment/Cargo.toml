@@ -5,6 +5,7 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+boss-tls-material = { path = "../tls-material" }
 base64 = { workspace = true }
 boss-protocol-spoke = { path = "../../protocol-spoke" }
 rand = { workspace = true }

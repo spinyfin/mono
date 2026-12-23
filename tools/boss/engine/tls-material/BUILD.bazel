@@ -1,0 +1,32 @@
+load("@mono_crates_rs//boss-tls-material:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "tls-material",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_tls_material",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/client-auth:__pkg__",
+        "//tools/boss/engine/host-enrollment:__pkg__",
+    ],
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "tls-material_test",
+    size = "small",
+    crate = ":tls-material",
+    edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
