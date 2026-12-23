@@ -37,10 +37,11 @@ pub struct CanonicalRolloutToolCall {
     /// `boss_engine_driver::codex::rollout_calls::RolloutCallTracker::observe_output`,
     /// the sole consumer, for why the distinction matters.
     pub issues_command: bool,
-    /// For a cell making several command calls, or only polls: which call
-    /// each printed block belongs to. `None` when that cannot be read from
-    /// the script with certainty.
-    pub cell_plan: Option<batch::CellPlan>,
+    /// For a cell making several command calls, or only polls: its static
+    /// plan, or [`batch::CellScriptPlan::UnplannedMultiCommand`] when a
+    /// multi-command (or mixed command + literal `write_stdin`) cell could not
+    /// be planned. `None` for single-command and non-cell calls.
+    pub cell_plan: Option<batch::CellScriptPlan>,
 }
 
 /// Parsed tool-output body plus error flag derived from the rollout dialect.
@@ -101,7 +102,11 @@ pub fn canonical_rollout_tool_call(item_type: &str, payload: &Map<String, Value>
         _ => true,
     };
     let cell_plan = match (provider_name, parsed_input.as_str()) {
-        ("exec" | "exec_command", Some(source)) => batch::plan_cell_script(source),
+        ("exec" | "exec_command", Some(source)) => match batch::plan_cell_script(source) {
+            Some(plan) => Some(batch::CellScriptPlan::Planned(plan)),
+            None if batch::has_multiple_command_calls(source) => Some(batch::CellScriptPlan::UnplannedMultiCommand),
+            None => None,
+        },
         _ => None,
     };
     let (tool_name, tool_input) = match provider_name {

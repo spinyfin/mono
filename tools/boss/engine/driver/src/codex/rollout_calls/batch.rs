@@ -9,17 +9,17 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use boss_engine_codex_rollout::batch::{Batch, CellPlan, PlannedCall, Status, printed_blocks, result_status};
+use boss_engine_codex_rollout::batch::{Batch, CellPlan, PlannedCall, Status, printed_blocks};
 use boss_engine_codex_rollout::cell::{
-    CellOutcome, CellOutput, payload_is_truncated_output, payload_session_id, write_stdin_call_count,
-    write_stdin_session_id,
+    CellOutcome, CellOutput, payload_session_id, write_stdin_call_count, write_stdin_session_id,
+    write_stdin_session_ids_from_script,
 };
 use boss_engine_codex_rollout::{extract_structured_exit_code, flatten_tool_output_text};
 use serde_json::Value;
 
 use super::{
-    CommandOutputKind, OutputDisposition, RolloutCallTracker, RolloutToolCall, WaitBinding, command_output_kind,
-    unified_exec_header,
+    CommandOutputKind, OpenPoll, OutputDisposition, RolloutCallTracker, RolloutToolCall, WaitBinding,
+    command_output_kind, unified_exec_header,
 };
 
 static BATCHED_RESULTS_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -58,6 +58,10 @@ pub(in crate::codex) enum CallBatch {
     Commands(Box<CommandBatch>),
     /// A cell that only polls sessions.
     Poll(CellPlan),
+    /// A cell with multiple call sites (including mixed `exec_command` +
+    /// `write_stdin` scripts) whose script could not be statically planned.
+    /// No single result may complete it.
+    UnplannedCommands,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -114,6 +118,14 @@ impl RolloutToolCall {
         }
     }
 
+    pub(super) fn is_unplanned_commands(&self) -> bool {
+        matches!(self.batch, Some(CallBatch::UnplannedCommands))
+    }
+
+    pub(super) fn has_command_batch(&self) -> bool {
+        matches!(self.batch, Some(CallBatch::Commands(_) | CallBatch::UnplannedCommands))
+    }
+
     /// The structured tool response for a multi-command cell, which replaces
     /// the raw output: no single block of it speaks for the whole call.
     pub(in crate::codex) fn batch_response(&self) -> Option<Value> {
@@ -124,6 +136,12 @@ impl RolloutToolCall {
     pub(super) fn open_batch_commands(&self) -> Option<String> {
         self.command_batch()?.batch.open_commands()
     }
+}
+
+enum PollTarget {
+    SingleOrigin(String),
+    MultiOrPartial { untracked: Vec<String> },
+    Untracked,
 }
 
 impl RolloutCallTracker {
@@ -140,15 +158,28 @@ impl RolloutCallTracker {
             Some(binding) => binding.origin.clone(),
             None => {
                 let call = self.calls.get(call_id)?;
-                if call.command_batch().is_some() {
+                if call.has_command_batch() {
                     call_id.to_owned()
                 } else if !call.issues_command {
-                    self.polled_batch_origin(call_id, output, parsed)?
+                    match self.classify_poll_target(call_id, output, parsed) {
+                        PollTarget::SingleOrigin(origin) => origin,
+                        PollTarget::MultiOrPartial { untracked } => {
+                            return Some(self.observe_multi_or_partial_poll(call_id, parsed, untracked));
+                        }
+                        PollTarget::Untracked => return None,
+                    }
                 } else {
                     return None;
                 }
             }
         };
+        if self
+            .calls
+            .get(&origin)
+            .is_some_and(RolloutToolCall::is_unplanned_commands)
+        {
+            return Some(self.observe_unplanned_commands(&origin, parsed, binding));
+        }
         let commands = self.calls.get(&origin)?.command_batch()?;
 
         // Whether this output is a poll's rather than the batch cell's own.
@@ -167,9 +198,7 @@ impl RolloutCallTracker {
         };
         let before = commands.batch.running_sessions();
         let mut commands = commands.clone();
-        if let Some(binding) = binding {
-            commands.polls.remove(&binding.cell_id);
-        }
+        let removed_poll = binding.and_then(|binding| commands.polls.remove(&binding.cell_id));
         self.last_call_id = Some(origin.clone());
 
         let mut yielded = None;
@@ -197,35 +226,21 @@ impl RolloutCallTracker {
                 yielded = Some(cell_id.clone());
             }
             (Some(_), None) => commands.batch.complete_cell(&printed_blocks(output)),
-            (Some(parsed), Some(poll)) => {
+            (Some(_), Some(poll)) => {
                 let blocks = printed_blocks(output);
                 commands.batch.record_body(&blocks);
-                match &poll.plan {
-                    Some(plan) => {
-                        let printed: Vec<String> = poll.printed.iter().cloned().chain(blocks).collect();
-                        let fallback = poll.session.as_ref().filter(|_| plan.calls.len() == 1);
-                        for reading in plan.readings(&printed) {
-                            if let Some(session) = reading.session_id.as_ref().or(fallback) {
-                                commands.batch.observe_session(session, reading.status);
-                            }
-                        }
-                    }
-                    // An unrecognised single poll: the pre-batch rule, one
-                    // structured result or a truncated one that shows an exit.
-                    None => {
-                        let status = serde_json::from_str::<Value>(&parsed.payload)
-                            .ok()
-                            .and_then(|value| result_status(&value))
-                            .or_else(|| {
-                                payload_is_truncated_output(&parsed.payload).then_some((None, Status::Exited(None)))
-                            });
-                        if let Some((seen, status)) = status
-                            && let Some(session) = seen.or(poll.session)
-                        {
-                            commands.batch.observe_session(&session, status);
+                if let Some(plan) = &poll.plan {
+                    let printed: Vec<String> = poll.printed.iter().cloned().chain(blocks).collect();
+                    let fallback = poll.session.as_ref().filter(|_| plan.calls.len() == 1);
+                    for reading in plan.readings(&printed) {
+                        if let Some(session) = reading.session_id.as_ref().or(fallback) {
+                            commands.batch.observe_session(session, reading.status);
                         }
                     }
                 }
+                // Without a plan we cannot prove the script printed the whole
+                // result rather than a projected stdout field (`r.output`), so
+                // leave the polled session open.
             }
             // A direct (non-envelope) poll result.
             (None, Some(poll)) => {
@@ -251,6 +266,19 @@ impl RolloutCallTracker {
             self.sessions.insert(session.clone(), origin.clone());
         }
         let done = yielded.is_none() && commands.batch.all_exited();
+        let rearmed_cell = if yielded.is_none() && !running.is_empty() {
+            binding.map(|binding| {
+                self.cells.insert(binding.cell_id.clone(), origin.clone());
+                if commands.own_cell.as_ref() != Some(&binding.cell_id)
+                    && let Some(poll) = removed_poll
+                {
+                    commands.polls.insert(binding.cell_id.clone(), poll);
+                }
+                binding.cell_id.clone()
+            })
+        } else {
+            None
+        };
         if let Some(call) = self.calls.get_mut(&origin)
             && let Some(slot) = call.command_batch_mut()
         {
@@ -271,15 +299,79 @@ impl RolloutCallTracker {
                 .cloned()
                 .map(OutputDisposition::UnconfirmedResult)
         } else {
-            Some(OutputDisposition::StillRunning { cell_id: None })
+            Some(OutputDisposition::StillRunning { cell_id: rearmed_cell })
         }
     }
 
-    /// The one batch that started the sessions a poll cell reports on. `None`
-    /// when they belong to no batch or to more than one call.
-    fn polled_batch_origin(&self, call_id: &str, output: &Value, parsed: Option<&CellOutput>) -> Option<String> {
-        let call = self.calls.get(call_id)?;
+    /// An unplanned multi-call command cell: never let a single result
+    /// complete it. Keep the call open and re-arm any consumed wait binding.
+    fn observe_unplanned_commands(
+        &mut self,
+        origin: &str,
+        parsed: Option<&CellOutput>,
+        binding: Option<&WaitBinding>,
+    ) -> OutputDisposition {
+        self.last_call_id = Some(origin.to_owned());
+        if let Some(CellOutput {
+            outcome: CellOutcome::Yielded { cell_id },
+            ..
+        }) = parsed
+        {
+            self.cells.insert(cell_id.clone(), origin.to_owned());
+            return OutputDisposition::StillRunning {
+                cell_id: Some(cell_id.clone()),
+            };
+        }
+        if let Some(binding) = binding {
+            self.cells.insert(binding.cell_id.clone(), origin.to_owned());
+        }
+        let call = self.calls.get(origin).expect("origin call exists").clone();
+        OutputDisposition::UnconfirmedResult(call)
+    }
+
+    /// A poll touching multiple tracked origins (at least one with batch
+    /// state), or a tracked batch plus an untracked session: leave every
+    /// affected batch open and keep the poll call open for any untracked
+    /// session instead of falling back to the single-result correlator.
+    fn observe_multi_or_partial_poll(
+        &mut self,
+        call_id: &str,
+        parsed: Option<&CellOutput>,
+        untracked: Vec<String>,
+    ) -> OutputDisposition {
+        self.last_call_id = Some(call_id.to_owned());
+        if let Some(call) = self.calls.get_mut(call_id)
+            && let Some(first_untracked) = untracked.first()
+        {
+            call.open_poll = Some(OpenPoll::Session(first_untracked.clone()));
+        }
+        if let Some(CellOutput {
+            outcome: CellOutcome::Yielded { cell_id },
+            ..
+        }) = parsed
+        {
+            self.cells.insert(cell_id.clone(), call_id.to_owned());
+            return OutputDisposition::StillRunning {
+                cell_id: Some(cell_id.clone()),
+            };
+        }
+        if untracked.is_empty() {
+            let call = self.calls.remove(call_id).expect("poll call exists");
+            return OutputDisposition::UnconfirmedResult(call);
+        }
+        let call = self.calls.get(call_id).expect("poll call exists").clone();
+        OutputDisposition::UnconfirmedResult(call)
+    }
+
+    /// Classify which origin(s) a poll cell references.
+    fn classify_poll_target(&self, call_id: &str, output: &Value, parsed: Option<&CellOutput>) -> PollTarget {
+        let Some(call) = self.calls.get(call_id) else {
+            return PollTarget::Untracked;
+        };
         let mut sessions: Vec<String> = write_stdin_session_id(&call.tool_input).into_iter().collect();
+        if let Some(script) = call.tool_input.get("script").and_then(Value::as_str) {
+            sessions.extend(write_stdin_session_ids_from_script(script));
+        }
         if let Some(plan) = call.poll_plan() {
             sessions.extend(plan.calls.iter().filter_map(|planned| match planned {
                 PlannedCall::Poll { session_id } => session_id.clone(),
@@ -291,15 +383,35 @@ impl RolloutCallTracker {
         if let Some(parsed) = parsed {
             sessions.extend(payload_session_id(&parsed.payload));
         }
-        let mut origins: Vec<&String> = sessions
+        sessions.sort();
+        sessions.dedup();
+        let mut origins: Vec<String> = Vec::new();
+        let mut untracked: Vec<String> = Vec::new();
+        for session in &sessions {
+            match self.sessions.get(session) {
+                Some(origin) => {
+                    if !origins.contains(origin) {
+                        origins.push(origin.clone());
+                    }
+                }
+                None => untracked.push(session.clone()),
+            }
+        }
+        if origins.is_empty() {
+            return PollTarget::Untracked;
+        }
+        if origins.len() == 1 && untracked.is_empty() {
+            return PollTarget::SingleOrigin(origins.into_iter().next().expect("one origin"));
+        }
+        // Only intercept multi-origin / partial polls when at least one
+        // affected origin carries batch state.
+        let touches_batch = origins
             .iter()
-            .filter_map(|session| self.sessions.get(session))
-            .collect();
-        origins.sort();
-        origins.dedup();
-        match origins.as_slice() {
-            [origin] => Some((*origin).clone()),
-            _ => None,
+            .any(|origin| self.calls.get(origin).is_some_and(RolloutToolCall::has_command_batch));
+        if touches_batch {
+            PollTarget::MultiOrPartial { untracked }
+        } else {
+            PollTarget::Untracked
         }
     }
 }

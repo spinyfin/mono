@@ -148,6 +148,22 @@ pub fn plan_cell_script(source: &str) -> Option<CellPlan> {
     supported.then_some(parser.plan)
 }
 
+/// Whether a cell script has two or more command-starting call sites
+/// (`exec_command` / `shell`), or mixes a command-starting call with a
+/// `write_stdin` call targeting a literal session id (potentially a different
+/// session from the command it started).
+///
+/// Single-command wrappers that poll `r.session_id` on the one command they
+/// started return `false`, keeping their existing single-result handling
+/// unchanged.
+pub fn has_multiple_command_calls(source: &str) -> bool {
+    let exec_sites = js_call_sites(source, crate::cell::COMMAND_BEARING_CELL_CALLS).len();
+    if exec_sites >= 2 {
+        return true;
+    }
+    exec_sites == 1 && !crate::cell::write_stdin_session_ids_from_script(source).is_empty()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Word,

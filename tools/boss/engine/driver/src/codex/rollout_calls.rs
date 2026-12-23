@@ -646,6 +646,16 @@ impl RolloutCallTracker {
             }
         }
         let bound_session = session_id.or(call_session_id);
+        if batch::batched_command_results_enabled()
+            && self.calls.get(&origin).is_some_and(RolloutToolCall::has_command_batch)
+        {
+            let call = self
+                .calls
+                .get(&origin)
+                .expect("origin call presence was just checked")
+                .clone();
+            return Ok(OutputDisposition::UnconfirmedResult(call));
+        }
         let call = self
             .calls
             .remove(&origin)

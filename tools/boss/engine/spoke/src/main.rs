@@ -590,6 +590,9 @@ async fn serve(args: Args, homes_root: PathBuf) -> Result<()> {
         host_id: args.host_id.clone(),
     };
     let hook_path = args.state_dir.join("events.sock");
+    boss_engine_driver::codex::apply_batched_command_results_flag(
+        &boss_engine_driver::github_repo_admin_guard::replica_path(&hook_path),
+    );
     let hooks = boss_spoke_ingress::hooks::bind(&hook_path)?;
     let worker_path = args.state_dir.join("worker.sock");
     let workers = boss_spoke_ingress::hooks::bind(&worker_path)?;

@@ -7,7 +7,18 @@
 
 mod script;
 
-pub use script::{CellPlan, PlannedCall, plan_cell_script};
+pub use script::{CellPlan, PlannedCall, has_multiple_command_calls, plan_cell_script};
+
+/// Static classification of a cell script's command / poll structure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CellScriptPlan {
+    /// A script whose calls and printed blocks were statically planned.
+    Planned(CellPlan),
+    /// A script with two or more command-starting call sites (or one command
+    /// plus a `write_stdin` targeting a literal session id) whose shape could
+    /// not be statically planned. No single result may complete it.
+    UnplannedMultiCommand,
+}
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
