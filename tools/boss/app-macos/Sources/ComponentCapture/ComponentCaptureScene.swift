@@ -103,6 +103,7 @@ enum ComponentCaptureRegistry {
         FriendlyDatesComponentScene.scene,
         FindingDecisionComponentScene.scene,
         ConditionsComponentScene.scene,
+        CIContextComponentScene.scene,
         DriverQuotaComponentScene.scene,
         TokenUsageWasteComponentScene.scene,
         ExperimentReadoutComponentScene.scene,

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The Settings quota row with Claude probe lifecycle outcomes plus
+/// The health window quota row with Claude probe lifecycle outcomes plus
 /// Antigravity at an exhausted weekly window with fresh and stale credit readings.
 @MainActor
 enum DriverQuotaComponentScene {

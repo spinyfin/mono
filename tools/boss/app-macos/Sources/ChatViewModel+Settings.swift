@@ -109,9 +109,9 @@ extension ChatViewModel {
         pendingReviewDriversRequestId = nil
     }
 
-    /// Ask the engine for the per-driver provider quota snapshot. Called on
-    /// Settings appear (cached, so usually free) and by the pane's Refresh
-    /// button (`refresh: true`).
+    /// Ask the engine for the per-driver provider quota snapshot. Called when
+    /// the CI & Host Health window appears (cached, so usually free) and by
+    /// its Refresh button (`refresh: true`).
     ///
     /// Fire-and-forget: the pane renders whatever it already has while this
     /// is in flight, so opening Settings is never delayed by a fetch.

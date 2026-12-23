@@ -124,7 +124,7 @@ eligible review drivers are **`agy`** (Antigravity), **`claude`**, and
 review pairs.
 
 - **Configuring.** Pick the two reviewers in **Settings → Engine → Code Review
-  Drivers** (placed directly above **Driver Quota**), or script the same engine
+  Drivers**, or script the same engine
   RPCs with `bossctl review drivers` / `bossctl review drivers get` and
   `bossctl review drivers set <first> <second>` (add `--json` for machine
   output). Both the UI and the engine reject duplicate drivers and ineligible
@@ -172,11 +172,11 @@ One engine-level health issue is raised per exhausted driver. It carries
 the provider message, when the quota resets or a re-probe is held, and
 which drivers still take allocated work. When every funded driver is
 exhausted, the issue is an error and new allocated work waits. These
-notices appear in the existing health banner, the Settings Health Issues
-list, and `bossctl state` (`quota_issues` in `--json`). They are not
+notices appear in the existing health banner, the Health issues list in
+**Window → CI & Host Health**, and `bossctl state` (`quota_issues` in `--json`). They are not
 per-task attention cards or modal alerts. A reset or probe transition is
 pushed to connected sessions, so the display updates without reopening
-Settings.
+the window.
 
 Expired diagnostic rows still listed for forensics are not treated as
 blocked. Work-kind capabilities and explicit pins can still restrict
@@ -226,7 +226,7 @@ exhaustion does not spill over automatically; allocation snapshots record
 - **Observing.**
   - Effective split and 0% exclusions: `bossctl dispatch traffic-split --json`
     and **Settings → Engine → Driver Traffic**.
-  - Quota windows and active holds: **Settings → Engine → Driver Quota**
+  - Quota windows and active holds: **Window → CI & Host Health → Driver Quota**
     (`agy-3p` row: `3p-weekly`, `3p-5h`) and `bossctl state --json`
     (`quota_issues`). See [Antigravity provider quota](agy-driver-quota.md).
   - Usage and estimates: `boss cost window --since 24h --usd`,

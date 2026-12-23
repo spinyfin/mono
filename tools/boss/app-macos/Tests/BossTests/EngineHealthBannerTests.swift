@@ -431,6 +431,22 @@ final class EngineHealthBannerTests: XCTestCase {
         XCTAssertTrue(expanded.contains("standard refusal"))
     }
 
+    func testExpandedLabelLocalizesInstantsInIssuesAndConditions() {
+        let issue = Self.streakIssue(title: "stalled", body: "Latest error at 2026-12-14T17:00:00Z")
+        let condition = EngineCondition(
+            kind: "ci_stalled", scopeKind: "fleet", scopeTarget: "ci",
+            sinceEpochS: 0, lastSeenEpochS: 0,
+            evidence: "no change since 2026-12-14T16:00:00Z",
+            recommendedHandling: "last retry 2026-12-14T15:00:00Z",
+            ownerActionRequired: true,
+            coordinatorExplanation: "queue idle since 2026-12-14T14:00:00Z")
+
+        let label = EngineHealthBanner.accessibilityLabel(for: [issue], conditions: [condition])
+
+        XCTAssertFalse(label.contains("2026-12-14T"), label)
+        XCTAssertTrue(label.contains("no change since"), label)
+    }
+
     func testEngineConditionsDecodeAppearAndExpireWithHealthReport() {
         let raw: [String: Any] = [
             "kind": "ci_infrastructure_failure",

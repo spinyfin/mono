@@ -269,6 +269,18 @@ struct EngineHealthBanner: View {
     var conditions: [EngineCondition] = []
     @State private var isExpanded: Bool = false
 
+    init(
+        issues: [EngineHealthIssue],
+        onUnpauseDispatch: @escaping () -> Void,
+        conditions: [EngineCondition] = [],
+        initiallyExpanded: Bool = false
+    ) {
+        self.issues = issues
+        self.onUnpauseDispatch = onUnpauseDispatch
+        self.conditions = conditions
+        _isExpanded = State(initialValue: initiallyExpanded)
+    }
+
     /// `true` when the paused-dispatch issue is present, driving the
     /// banner's "Unpause" button.
     private var isDispatchPaused: Bool {
@@ -363,22 +375,22 @@ struct EngineHealthBanner: View {
                                 .foregroundStyle(.white)
                                 .fixedSize(horizontal: false, vertical: true)
                             if !condition.handlingSummary.isEmpty {
-                                Text(condition.handlingSummary)
+                                EngineText(condition.handlingSummary)
                                     .font(.caption)
                                     .foregroundStyle(.white.opacity(0.92))
                                     .fixedSize(horizontal: false, vertical: true)
                             }
-                            Text(condition.evidence)
+                            EngineText(condition.evidence)
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.92))
                                 .fixedSize(horizontal: false, vertical: true)
                             if let coordinator = condition.coordinatorExplanation, !coordinator.isEmpty {
-                                Text("Background coordinator: \(coordinator)")
+                                EngineText("Background coordinator: \(coordinator)")
                                     .font(.caption)
                                     .foregroundStyle(.white.opacity(0.92))
                                     .fixedSize(horizontal: false, vertical: true)
                             }
-                            Text("Recommended: \(condition.recommendedHandling)")
+                            EngineText("Recommended: \(condition.recommendedHandling)")
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.92))
                                 .fixedSize(horizontal: false, vertical: true)
@@ -423,8 +435,8 @@ struct EngineHealthBanner: View {
         return "\(first) (\(count - 1) more)"
     }
 
-    /// Every entry's title and body, verbatim — the same text the expanded
-    /// banner shows.
+    /// Every entry's title and body with instants localized — the same text
+    /// the expanded banner shows.
     static func accessibilityLabel(for issues: [EngineHealthIssue]) -> String {
         accessibilityLabel(for: issues, conditions: [])
     }
@@ -442,7 +454,7 @@ struct EngineHealthBanner: View {
             parts.append(condition.recommendedHandling)
             return parts.filter { !$0.isEmpty }.joined(separator: ". ")
         }
-        return (issueText + conditionText).joined(separator: " ")
+        return FriendlyDateProse.engine((issueText + conditionText).joined(separator: " ")).text
     }
 }
 

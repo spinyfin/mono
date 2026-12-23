@@ -482,9 +482,6 @@ struct DriverQuotaSection: View {
                         routing: chatModel.driverEffectiveRouting,
                         quota: chatModel.driverQuota
                     ),
-                    onSelectOverride: { mode in
-                        chatModel.setDriverPacingOverride(driver: entry.driver, mode)
-                    },
                     dispatch: chatModel.driverQuota.dispatch.first(where: { $0.driver == entry.driver }),
                     bedrockConcurrency: entry.driver == DriverSlug.bedrock.rawValue
                         ? chatModel.driverEffectiveRouting.bedrockConcurrency : nil
@@ -516,7 +513,7 @@ struct DriverQuotaSection: View {
         } header: {
             Text("Driver Quota")
         } footer: {
-            Text("Worker caps help quota last until reset. Extra work waits or uses another eligible driver.")
+            Text("Worker caps help quota last until reset. Extra work waits or uses another eligible driver. Change caps in Settings → Engine → Worker Caps.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -589,7 +586,6 @@ struct DriverQuotaRow: View {
     let checking: Bool
     var retry: (() -> Void)?
     var pacing: DriverPacingStatus? = nil
-    var onSelectOverride: ((DriverPacingOverride) -> Void)? = nil
     /// Engine hold decision. When present, the card renders it and does not
     /// infer a pause from credits, freshness, or quota windows.
     var dispatch: DriverDispatchStatus? = nil
@@ -599,8 +595,6 @@ struct DriverQuotaRow: View {
 
     /// "Workers unknown" would contradict a row that reports live occupancy.
     var showsWorkersText: Bool { pacing != nil || bedrockConcurrency == nil }
-
-    private static let presetCaps = [1, 2, 4, 6, 8, 12, 16]
 
     var summaryWindow: DriverQuotaLimit? {
         guard case .reading(let reading) = entry.outcome else { return nil }
@@ -717,7 +711,6 @@ struct DriverQuotaRow: View {
                 if showsWorkersText {
                     Text(workersText).monospacedDigit()
                 }
-                overrideMenu
                 if case .unavailable = entry.outcome, let retry {
                     Button("Retry", action: retry)
                         .disabled(checking)
@@ -827,22 +820,6 @@ struct DriverQuotaRow: View {
                 Text("Awaiting recheck").font(.caption).foregroundStyle(.secondary)
             }
         }.padding(.vertical, 2)
-    }
-
-    @ViewBuilder private var overrideMenu: some View {
-        if let pacing, let onSelectOverride {
-            Menu(pacing.overrideMode.menuButtonLabel) {
-                Button("Automatic") { onSelectOverride(.auto) }
-                Divider()
-                ForEach(Self.presetCaps, id: \.self) { count in
-                    Button("Cap at \(count) workers") { onSelectOverride(.cap(maxWorkers: count)) }
-                }
-                Divider()
-                Button("Disable concurrency cap") { onSelectOverride(.disabled) }
-            }
-            .controlSize(.mini)
-            .fixedSize()
-        }
     }
 
     /// Reset clause, when the provider gave one, plus a freshness note only

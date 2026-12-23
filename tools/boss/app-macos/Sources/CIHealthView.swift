@@ -60,7 +60,7 @@ struct CIHealthView: View {
                     ForEach(Array(chatModel.engineHealthIssues.enumerated()), id: \.offset) { _, issue in
                         VStack(alignment: .leading, spacing: 4) {
                             Text(issue.title).font(.headline)
-                            Text(issue.body).font(.caption).foregroundStyle(.secondary)
+                            EngineText(issue.body).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -103,7 +103,7 @@ struct OperationalConditionRow: View {
                         .font(.body.weight(.medium))
                         .fixedSize(horizontal: false, vertical: true)
                     if !condition.handlingSummary.isEmpty {
-                        Text(condition.handlingSummary)
+                        EngineText(condition.handlingSummary)
                             .font(.caption)
                             .foregroundStyle(condition.ownerActionRequired ? .primary : .secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -113,11 +113,11 @@ struct OperationalConditionRow: View {
             }
             DisclosureGroup("Details", isExpanded: $showingDetails) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(condition.evidence)
+                    EngineText(condition.evidence)
                     if let coordinator = condition.coordinatorExplanation, !coordinator.isEmpty {
-                        Text("Background coordinator: \(coordinator)")
+                        EngineText("Background coordinator: \(coordinator)")
                     }
-                    Text("Recommended: \(condition.recommendedHandling)")
+                    EngineText("Recommended: \(condition.recommendedHandling)")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)

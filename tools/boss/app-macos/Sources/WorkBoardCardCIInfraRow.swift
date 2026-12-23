@@ -13,22 +13,54 @@ struct WorkBoardCardCIInfraRow: View, @MainActor Equatable {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            ForEach(Array(classifications.prefix(2))) { classification in
+            let rows = Self.rows(for: classifications)
+            ForEach(rows.shown) { row in
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption2)
                         .foregroundStyle(.orange)
-                    Text(Self.line(for: classification))
+                    Text(row.line)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .truncationMode(.tail)
                 }
-                .help(classification.summaryLine)
-                .accessibilityLabel(Self.line(for: classification))
+                .help(row.help)
+                .accessibilityLabel(row.line)
+            }
+            if !rows.hidden.isEmpty {
+                Text("+\(rows.hidden.count) more")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help(rows.hidden.map(\.help).joined(separator: "\n"))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    struct Row: Identifiable, Equatable {
+        var id: String { line }
+        let line: String
+        /// The engine summaries of every classification behind this line.
+        var help: String
+    }
+
+    /// One row per distinct rendered line, the first two shown. Several jobs of
+    /// one check on one host read identically, so they share a row.
+    static func rows(for classifications: [WorkCiFailureClassification]) -> (shown: [Row], hidden: [Row]) {
+        var rows: [Row] = []
+        for classification in classifications {
+            let line = line(for: classification)
+            let summary = classification.summaryLine
+            if let index = rows.firstIndex(where: { $0.line == line }) {
+                if !rows[index].help.components(separatedBy: "\n").contains(summary) {
+                    rows[index].help += "\n" + summary
+                }
+            } else {
+                rows.append(Row(line: line, help: summary))
+            }
+        }
+        return (Array(rows.prefix(2)), Array(rows.dropFirst(2)))
     }
 
     static func line(for classification: WorkCiFailureClassification) -> String {

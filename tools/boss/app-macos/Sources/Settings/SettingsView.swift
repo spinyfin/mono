@@ -193,6 +193,8 @@ private struct EngineConfigPane: View {
             }
 
             CodeReviewDriversSection()
+
+            DriverWorkerCapSection()
         }
         .formStyle(.grouped)
         .padding()

@@ -2131,4 +2131,19 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(failedRefreshCI.tone, .good, "refresh transport failure keeps last known check state")
         XCTAssertNil(model.workErrorMessage, "refresh failures render inline in the popover, never as a modal")
     }
+
+    func testCIInfraRowsMergeIdenticalLinesAndCountTheRest() {
+        func failure(_ job: String, _ check: String) -> WorkCiFailureClassification {
+            WorkCiFailureClassification(
+                id: job, checkName: check, jobId: job, host: "linux-1", verdict: "infra",
+                decision: "pending_retry", sameHostRetry: false, displaySummary: "summary \(job)")
+        }
+
+        let rows = WorkBoardCardCIInfraRow.rows(for: [
+            failure("1", "test"), failure("2", "test"), failure("3", "build"), failure("4", "lint"),
+        ])
+
+        XCTAssertEqual(rows.shown.map(\.help), ["summary 1\nsummary 2", "summary 3"])
+        XCTAssertEqual(rows.hidden.map(\.help), ["summary 4"])
+    }
 }
