@@ -896,6 +896,32 @@ impl WorkDb {
             return Ok(Some(record));
         }
 
+        // Non-blocking routing creates multiple destinations from one verdict
+        // and records their membership in pr_review_finding_routes rather than
+        // pr_review_verdicts.revision_task_id. Resolve those before falling
+        // back to the ordinary created_via proposal/execution id.
+        if crate::schema_init::table_exists(&conn, "pr_review_finding_routes")?
+            && let Some(record) = conn
+                .query_row(
+                    &format!(
+                        "{SELECT_PREFIX}
+                         WHERE EXISTS (
+                             SELECT 1 FROM pr_review_finding_routes r
+                             WHERE r.verdict_id = v.id
+                               AND r.destination_task_id = ?1
+                         )
+                           AND COALESCE(b.phase, 'pre_merge') = 'pre_merge'
+                         ORDER BY v.created_at DESC, v.id DESC
+                         LIMIT 1"
+                    ),
+                    params![revision_task_id],
+                    map_record,
+                )
+                .optional()?
+        {
+            return Ok(Some(record));
+        }
+
         let origin_token = created_via
             .strip_prefix(crate::review_scope_gate::CREATED_VIA_ACCEPTED_PREFIX)
             .or_else(|| created_via.strip_prefix(crate::review_findings_followup::CREATED_VIA_OUT_OF_DIFF_PREFIX))

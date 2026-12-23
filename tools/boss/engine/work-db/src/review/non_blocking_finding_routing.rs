@@ -16,6 +16,34 @@ mod tests;
 
 pub(crate) const MIGRATION_ID: &str = "20261214_1930_non_blocking_review_finding_routes";
 
+/// `created_via` prefix for destinations minted by non-blocking finding
+/// routing. The remaining segments are `{verdict_id}:{action}:{subset_hash}`
+/// (plus an optional `:rN` retry suffix when the base key is already used by
+/// an abandoned destination), so consumers must not treat the whole suffix as
+/// a proposal/execution id.
+pub(crate) const NON_BLOCKING_CREATED_VIA_PREFIX: &str = "pr_review:non_blocking:";
+
+/// The destination is live work: neither tombstoned nor archived. Archived
+/// destinations count as abandoned, matching soft-deleted ones.
+const ACTIVE_ROUTE_DESTINATION_SQL: &str = "t.deleted_at IS NULL AND t.status != 'archived' AND t.archived_at IS NULL";
+const ABANDONED_ROUTE_DESTINATION_SQL: &str =
+    "(t.deleted_at IS NOT NULL OR t.status = 'archived' OR t.archived_at IS NOT NULL)";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NonBlockingCreatedVia<'a> {
+    pub verdict_id: &'a str,
+}
+
+pub(crate) fn parse_non_blocking_created_via(created_via: &str) -> Option<NonBlockingCreatedVia<'_>> {
+    let rest = created_via.strip_prefix(NON_BLOCKING_CREATED_VIA_PREFIX)?;
+    let mut segments = rest.split(':');
+    let verdict_id = segments.next().filter(|segment| !segment.is_empty())?;
+    // The second segment is the routing action; the verdict id is the only
+    // part consumers need, but consuming it keeps the shape explicit.
+    let _action = segments.next().and_then(NonBlockingFindingRouteAction::parse);
+    Some(NonBlockingCreatedVia { verdict_id })
+}
+
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS pr_review_finding_routes (
@@ -332,38 +360,59 @@ fn load_verdict_payload_and_findings(
     Ok(Ok((parsed, resolved)))
 }
 
-fn load_routes_for_verdict(conn: &Connection, verdict_id: &str) -> Result<Vec<StoredRouteRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT r.finding_id, r.action, r.destination_task_id, r.routed_at,
+fn map_stored_route_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<StoredRouteRow> {
+    let action_raw: String = row.get(offset + 1)?;
+    let kind_raw: String = row.get(offset + 4)?;
+    let status_raw: String = row.get(offset + 6)?;
+    let action = NonBlockingFindingRouteAction::parse(&action_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            offset + 1,
+            rusqlite::types::Type::Text,
+            format!("unknown route action: {action_raw}").into(),
+        )
+    })?;
+    Ok(StoredRouteRow {
+        finding_id: row.get(offset)?,
+        action,
+        destination_task_id: row.get(offset + 2)?,
+        routed_at: row.get(offset + 3)?,
+        destination_kind: parse_text_column::<TaskKind>(offset + 4, &kind_raw)?,
+        destination_title: row.get(offset + 5)?,
+        destination_status: parse_text_column::<TaskStatus>(offset + 6, &status_raw)?,
+    })
+}
+
+/// One query for all route-row consumers so the mutation's dedup and the badge
+/// summary agree on which destinations count as routed.
+fn query_route_rows(conn: &Connection, verdict_ids: &[&str]) -> Result<Vec<(String, StoredRouteRow)>> {
+    if verdict_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = (1..=verdict_ids.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT r.verdict_id, r.finding_id, r.action, r.destination_task_id, r.routed_at,
                 t.kind, t.name, t.status
          FROM pr_review_finding_routes r
          JOIN tasks t ON t.id = r.destination_task_id
-         WHERE r.verdict_id = ?1
-           AND t.deleted_at IS NULL
-         ORDER BY r.routed_at ASC, r.destination_task_id ASC, r.finding_id ASC",
-    )?;
-    let rows = stmt.query_map(params![verdict_id], |row| {
-        let action_raw: String = row.get(1)?;
-        let kind_raw: String = row.get(4)?;
-        let status_raw: String = row.get(6)?;
-        let action = NonBlockingFindingRouteAction::parse(&action_raw).ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(
-                1,
-                rusqlite::types::Type::Text,
-                format!("unknown route action: {action_raw}").into(),
-            )
-        })?;
-        Ok(StoredRouteRow {
-            finding_id: row.get(0)?,
-            action,
-            destination_task_id: row.get(2)?,
-            routed_at: row.get(3)?,
-            destination_kind: parse_text_column::<TaskKind>(4, &kind_raw)?,
-            destination_title: row.get(5)?,
-            destination_status: parse_text_column::<TaskStatus>(6, &status_raw)?,
-        })
+         WHERE r.verdict_id IN ({placeholders})
+           AND {ACTIVE_ROUTE_DESTINATION_SQL}
+         ORDER BY r.verdict_id ASC, r.routed_at ASC, r.destination_task_id ASC, r.finding_id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(verdict_ids.iter().copied()), |row| {
+        Ok((row.get::<_, String>(0)?, map_stored_route_row(row, 1)?))
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn load_routes_for_verdict(conn: &Connection, verdict_id: &str) -> Result<Vec<StoredRouteRow>> {
+    Ok(query_route_rows(conn, &[verdict_id])?
+        .into_iter()
+        .map(|(_, route)| route)
+        .collect())
 }
 
 fn build_destinations(
@@ -438,49 +487,9 @@ pub(crate) fn fetch_routing_summaries_for_verdicts(
             unique_verdicts.push((verdict_id.as_str(), head_sha.as_str(), *total_count));
         }
     }
-    let placeholders = (1..=unique_verdicts.len())
-        .map(|i| format!("?{i}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT r.verdict_id, r.finding_id, r.action, r.destination_task_id, r.routed_at,
-                t.kind, t.name, t.status
-         FROM pr_review_finding_routes r
-         JOIN tasks t ON t.id = r.destination_task_id
-         WHERE r.verdict_id IN ({placeholders})
-           AND t.deleted_at IS NULL
-         ORDER BY r.verdict_id ASC, r.routed_at ASC, r.destination_task_id ASC, r.finding_id ASC"
-    );
     let ids: Vec<&str> = unique_verdicts.iter().map(|(id, _, _)| *id).collect();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(ids), |row| {
-        let verdict_id: String = row.get(0)?;
-        let action_raw: String = row.get(2)?;
-        let kind_raw: String = row.get(5)?;
-        let status_raw: String = row.get(7)?;
-        let action = NonBlockingFindingRouteAction::parse(&action_raw).ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(
-                2,
-                rusqlite::types::Type::Text,
-                format!("unknown route action: {action_raw}").into(),
-            )
-        })?;
-        Ok((
-            verdict_id,
-            StoredRouteRow {
-                finding_id: row.get(1)?,
-                action,
-                destination_task_id: row.get(3)?,
-                routed_at: row.get(4)?,
-                destination_kind: parse_text_column::<TaskKind>(5, &kind_raw)?,
-                destination_title: row.get(6)?,
-                destination_status: parse_text_column::<TaskStatus>(7, &status_raw)?,
-            },
-        ))
-    })?;
     let mut grouped: HashMap<String, Vec<StoredRouteRow>> = HashMap::new();
-    for row in rows {
-        let (verdict_id, route) = row?;
+    for (verdict_id, route) in query_route_rows(conn, &ids)? {
         grouped.entry(verdict_id).or_default().push(route);
     }
     let mut out = HashMap::with_capacity(unique_verdicts.len());
@@ -547,6 +556,16 @@ pub(crate) fn routed_assignment_for_work_item(
         finding_ids.insert(fid);
     }
     Ok(verdict_id.map(|vid| (vid, finding_ids)))
+}
+
+impl WorkDb {
+    /// Routed finding ids assigned to `work_item_id`, when it was created by
+    /// non-blocking finding routing. Used to scope a routed revision's
+    /// review evidence to exactly the findings it owns.
+    pub fn routed_review_finding_assignment(&self, work_item_id: &str) -> Result<Option<(String, BTreeSet<String>)>> {
+        let conn = self.connect()?;
+        routed_assignment_for_work_item(&conn, work_item_id)
+    }
 }
 
 fn deterministic_subset_hash(ids: &[String]) -> u64 {
@@ -635,16 +654,20 @@ pub(crate) enum RoutingFaultInjection {
     DuringRouteInsertion,
 }
 
-fn unique_created_via_avoiding_deleted(conn: &Connection, base: &str) -> Result<String> {
+fn destination_is_abandoned(task: &Task) -> bool {
+    task.deleted_at.is_some() || task.status == TaskStatus::Archived || task.archived_at.is_some()
+}
+
+fn unique_created_via_avoiding_abandoned(conn: &Connection, base: &str) -> Result<String> {
     if crate::review_findings_followup::existing_review_findings_work_item(conn, base)?
-        .is_none_or(|t| t.deleted_at.is_none())
+        .is_none_or(|t| !destination_is_abandoned(&t))
     {
         return Ok(base.to_owned());
     }
     for attempt in 2u64.. {
         let candidate = format!("{base}:r{attempt}");
         if crate::review_findings_followup::existing_review_findings_work_item(conn, &candidate)?
-            .is_none_or(|t| t.deleted_at.is_none())
+            .is_none_or(|t| !destination_is_abandoned(&t))
         {
             return Ok(candidate);
         }
@@ -832,6 +855,22 @@ impl WorkDb {
             Ok(sha) => sha,
             Err(rej) => return Ok(Err(rej)),
         };
+        let current_verdict_id = load_current_head_verdict_id(&tx, &root.id, &head_sha)?;
+        if current_verdict_id.as_deref() != Some(verdict.id.as_str()) {
+            return Ok(Err(NonBlockingRoutingRejection::new(
+                NonBlockingReviewRoutingRejectionReason::SupersededVerdict,
+                match current_verdict_id.as_deref() {
+                    Some(current) => format!(
+                        "review verdict {} has been superseded by {current} for current head {head_sha}",
+                        verdict.id
+                    ),
+                    None => format!(
+                        "review verdict {} is no longer the current head's review verdict",
+                        verdict.id
+                    ),
+                },
+            )));
+        }
         let (parsed_verdict, resolved_findings) = match load_verdict_payload_and_findings(&tx, &root.id, &verdict)? {
             Ok(v) => v,
             Err(rej) => return Ok(Err(rej)),
@@ -936,7 +975,7 @@ impl WorkDb {
                 verdict.id,
                 input.action.as_str(),
             );
-            let created_via = unique_created_via_avoiding_deleted(&tx, &base_created_via)?;
+            let created_via = unique_created_via_avoiding_abandoned(&tx, &base_created_via)?;
             let created_task = match input.action {
                 NonBlockingFindingRouteAction::FixInPr => {
                     let title = boss_pr_review::render_revision_title(origin, unassigned_ids.len());
@@ -1025,13 +1064,15 @@ impl WorkDb {
             let now = now_string();
             for fid in &unassigned_ids {
                 tx.execute(
-                    "DELETE FROM pr_review_finding_routes
-                     WHERE verdict_id = ?1 AND finding_id = ?2
-                       AND EXISTS (
-                           SELECT 1 FROM tasks t
-                           WHERE t.id = pr_review_finding_routes.destination_task_id
-                             AND t.deleted_at IS NOT NULL
-                       )",
+                    &format!(
+                        "DELETE FROM pr_review_finding_routes
+                         WHERE verdict_id = ?1 AND finding_id = ?2
+                           AND EXISTS (
+                               SELECT 1 FROM tasks t
+                               WHERE t.id = pr_review_finding_routes.destination_task_id
+                                 AND {ABANDONED_ROUTE_DESTINATION_SQL}
+                           )"
+                    ),
                     params![verdict.id, fid],
                 )?;
                 tx.execute(

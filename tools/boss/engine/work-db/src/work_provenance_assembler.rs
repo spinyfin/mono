@@ -569,6 +569,39 @@ fn load_reviews(
                 pf.review_by_revision.entry(rev_id).or_insert(rec);
             }
         }
+        if !rev_ids.is_empty() && table_exists(conn, "pr_review_finding_routes")? {
+            let vec: Vec<&str> = rev_ids.iter().map(String::as_str).collect();
+            let mut stmt = conn.prepare_cached(
+                "SELECT r.destination_task_id, v.batch_id, v.proposal_id, v.execution_id,
+                        v.work_item_id, v.findings_count, b.phase, b.pr_url, b.pr_number
+                 FROM pr_review_finding_routes r
+                 JOIN pr_review_verdicts v ON v.id = r.verdict_id
+                 LEFT JOIN pr_review_batches b ON b.id = v.batch_id
+                 WHERE r.destination_task_id IN (SELECT value FROM json_each(?1))
+                 ORDER BY v.rowid DESC",
+            )?;
+            for row in stmt.query_map([id_array(&vec)], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    ReviewBatchRow {
+                        batch_id: r.get(1)?,
+                        proposal_id: r.get(2)?,
+                        execution_id: r.get(3)?,
+                        phase: r.get(6)?,
+                        pr_url: r.get(7)?,
+                        pr_number: r.get(8)?,
+                        cycle_root_id: Some(r.get(4)?),
+                        finding_count: r.get::<_, Option<i64>>(5)?.and_then(|c| u32::try_from(c).ok()),
+                    },
+                ))
+            })? {
+                let (dest_id, rec) = row?;
+                if let Some(root) = rec.cycle_root_id.as_ref() {
+                    ref_item_ids.insert(root.clone());
+                }
+                pf.review_by_revision.entry(dest_id).or_insert(rec);
+            }
+        }
     }
     Ok(())
 }
@@ -789,6 +822,11 @@ fn work_item_source(id: &str, pf: &Prefetch) -> (WorkProvenanceSource, String) {
 
 fn review_stamp(via: &str) -> (Option<&str>, Option<&str>, bool, bool) {
     use crate::review_scope_gate::{CREATED_VIA_ACCEPTED_PREFIX, CREATED_VIA_FOLLOWUP_PREFIX, CREATED_VIA_PREFIX};
+    // Non-blocking routing keys are resolved through
+    // `pr_review_finding_routes`; their suffix is not a proposal/execution id.
+    if via.starts_with(crate::review::non_blocking_finding_routing::NON_BLOCKING_CREATED_VIA_PREFIX) {
+        return (None, None, false, false);
+    }
     if let Some(rest) = via.strip_prefix(CREATED_VIA_PREFIX) {
         let (root, proposal) = rest.rsplit_once(':').unwrap_or(("", rest));
         return (Some(proposal), (!root.is_empty()).then_some(root), true, false);

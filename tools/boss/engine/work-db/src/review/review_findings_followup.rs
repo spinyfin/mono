@@ -244,10 +244,51 @@ pub(crate) fn insert_review_findings_followup(conn: &Connection, input: ReviewFi
     )
 }
 
-/// Resolve post-merge provenance for direct, legacy, and scope-gate follow-ups.
-/// Scope-gate work inherits its verdict's phase, so the guide and merge poller
-/// agree that it belongs to a post-merge review family.
-pub(crate) fn post_merge_review_proposal_id(conn: &Connection, created_via: &str) -> Result<Option<String>> {
+fn post_merge_proposal_for_verdict(conn: &Connection, verdict_id: &str) -> Result<Option<String>> {
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT v.proposal_id, b.phase
+             FROM pr_review_verdicts v
+             LEFT JOIN pr_review_batches b ON b.id = v.batch_id
+             WHERE v.id = ?1",
+            params![verdict_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((proposal_id, phase)) if phase.as_deref() == Some("post_merge") => proposal_id,
+        _ => None,
+    })
+}
+
+/// Resolve post-merge provenance for direct, legacy, scope-gate, and
+/// non-blocking-routed follow-ups. Scope-gate work inherits its verdict's
+/// phase, so the guide and merge poller agree that it belongs to a post-merge
+/// review family.
+pub(crate) fn post_merge_review_proposal_id(
+    conn: &Connection,
+    destination_task_id: &str,
+    created_via: &str,
+) -> Result<Option<String>> {
+    if crate::schema_init::table_exists(conn, "pr_review_finding_routes")? {
+        let routed_verdict_id: Option<String> = conn
+            .query_row(
+                "SELECT verdict_id
+                 FROM pr_review_finding_routes
+                 WHERE destination_task_id = ?1
+                 ORDER BY routed_at DESC, verdict_id DESC
+                 LIMIT 1",
+                params![destination_task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(verdict_id) = routed_verdict_id {
+            return post_merge_proposal_for_verdict(conn, &verdict_id);
+        }
+    }
+    if let Some(routed) = crate::review::non_blocking_finding_routing::parse_non_blocking_created_via(created_via) {
+        return post_merge_proposal_for_verdict(conn, routed.verdict_id);
+    }
     if let Some(id) = created_via.strip_prefix(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX) {
         return Ok(Some(id.to_owned()));
     }
@@ -280,7 +321,7 @@ impl WorkDb {
         let Some(task) = query_task(&conn, &root)? else {
             return Ok(false);
         };
-        Ok(post_merge_review_proposal_id(&conn, &task.created_via)?.is_some())
+        Ok(post_merge_review_proposal_id(&conn, &task.id, &task.created_via)?.is_some())
     }
 
     /// Create a review-findings follow-up against `main` for a merged (or

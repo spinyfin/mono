@@ -339,7 +339,8 @@ impl WorkDb {
 
     fn post_merge_followup_context(&self, root: &Task) -> Result<Option<PostMergeReviewFollowup>> {
         let conn = self.connect()?;
-        let proposal_id = crate::review_findings_followup::post_merge_review_proposal_id(&conn, &root.created_via)?;
+        let proposal_id =
+            crate::review_findings_followup::post_merge_review_proposal_id(&conn, &root.id, &root.created_via)?;
         drop(conn);
         let Some(proposal_id) = proposal_id else {
             return Ok(None);
@@ -1510,6 +1511,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn non_blocking_routed_followup_resolves_post_merge_review_provenance() {
+        let (_dir, db) = open_db();
+        let product_id = create_product(&db);
+        let origin = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product_id.clone())
+                    .name("Origin")
+                    .build(),
+            )
+            .unwrap();
+        let (batch, exec_id) = seed_post_merge_batch(&db, &origin.id, 3910);
+        let proposal_id = "prop_non_blocking_post_merge";
+        seed_post_merge_proposal(&db, &batch.id, &exec_id, proposal_id, vec![ordinary_finding("f-1")]);
+        let verdict_id = "rvv_non_blocking_post_merge";
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO pr_review_verdicts (
+                 id, execution_id, work_item_id, head_sha, findings_count,
+                 revision_warranted, gate_outcome, created_at, batch_id, proposal_id
+             ) VALUES (?1, ?2, ?3, 'merge456', 1, 0, 'completed_clean', '1796169700', ?4, ?5)",
+            params![verdict_id, exec_id, origin.id, batch.id, proposal_id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let created_via = format!(
+            "{}{verdict_id}:follow_up_after_merge:0123456789abcdef",
+            crate::review::non_blocking_finding_routing::NON_BLOCKING_CREATED_VIA_PREFIX
+        );
+        let followup = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product_id)
+                    .name("Routed post-merge follow-up")
+                    .created_via(created_via)
+                    .build(),
+            )
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO pr_review_finding_routes (
+                 verdict_id, finding_id, action, destination_task_id,
+                 chain_root_id, routed_at, routed_by
+             ) VALUES (?1, 'f-1', 'follow_up_after_merge', ?2, ?3, '1796169700', 'human')",
+            params![verdict_id, followup.id, origin.id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let context = db
+            .review_guide_task_context(&followup.id, "https://github.com/acme/widget/pull/3910", "merge456")
+            .unwrap();
+        let post_merge = context
+            .post_merge_review_followup
+            .as_ref()
+            .expect("routed post-merge follow-up must resolve its verdict");
+        assert_eq!(post_merge.origin_pr.as_ref().and_then(|pr| pr.pr_number), Some(3910));
+        assert!(db.family_minted_by_post_merge_review(&followup.id).unwrap());
+
+        // The created_via parser must also resolve the same verdict when the
+        // route row is not the only link available.
+        db.connect()
+            .unwrap()
+            .execute(
+                "DELETE FROM pr_review_finding_routes WHERE destination_task_id = ?1",
+                params![followup.id],
+            )
+            .unwrap();
+        assert!(db.family_minted_by_post_merge_review(&followup.id).unwrap());
     }
 
     fn seed_post_merge_batch(db: &WorkDb, origin_id: &str, pr_number: i64) -> (boss_protocol::ReviewBatch, String) {

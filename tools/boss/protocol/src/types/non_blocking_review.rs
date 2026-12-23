@@ -102,6 +102,7 @@ pub enum NonBlockingReviewRoutingRejectionReason {
     ForeignVerdict,
     NotNonBlockingReview,
     StaleHead,
+    SupersededVerdict,
     LegacyVerdictUnsupported,
     EmptySelection,
     InvalidFindingSelection,
