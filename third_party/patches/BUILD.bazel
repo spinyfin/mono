@@ -3,6 +3,7 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 exports_files(glob(
     ["*.patch"],
     exclude = [
+        "rules_apple-4.5.1-external-ios-signing.patch",
         "rustix-1.1.4-clean-probe.patch",
         "swiftpkg_textual-0.3.1-layout-feedback.patch",
         "wasmtime-component-macro-42.0.2-relative-includes.patch",
@@ -12,6 +13,7 @@ exports_files(glob(
 
 exports_files(
     [
+        "rules_apple-4.5.1-external-ios-signing.patch",
         "rustix-1.1.4-clean-probe.patch",
         "swiftpkg_textual-0.3.1-layout-feedback.patch",
         "wasmtime-component-macro-42.0.2-relative-includes.patch",

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+    Entitlements for the Boss iOS app. CI signs the bundle ad-hoc with this
+    file and no provisioning profile. Physical-device install
+    (scripts/install-on-iphone.sh) re-signs with the local Apple Development
+    identity and the entitlements inside that device's provisioning profile.
+
+    The list is empty on purpose:
+
+      - Camera access is granted through NSCameraUsageDescription in
+        Info.plist, not an entitlement.
+      - Pairing credentials go in the app's default Keychain access group.
+        keychain-access-groups is a restricted entitlement and needs a
+        profile that names the group; claiming it here would stop the
+        ad-hoc CI bundle from launching.
+      - iOS already sandboxes the process. Nothing the v1 app does needs
+        an extra App Sandbox, associated-domains, or push entitlement.
+
+    Add an entry only together with the code that needs it, and record the
+    reason in tools/boss/docs/runbooks/ios-tailscale-setup-and-device-install.md.
+-->
+<dict/>
+</plist>
