@@ -739,6 +739,7 @@ impl WorkDb {
                         .routed_at(&r.routed_at)
                         .build()
                 });
+                let detail = rf.finding.detail_with_required_changes();
                 SelectableReviewFinding::builder()
                     .id(rf.id)
                     .legacy_identity(rf.legacy_identity)
@@ -748,7 +749,7 @@ impl WorkDb {
                     .file(rf.finding.file)
                     .maybe_location(rf.finding.location)
                     .title(rf.finding.title)
-                    .detail(rf.finding.detail)
+                    .detail(detail)
                     .maybe_route(route)
                     .build()
             })

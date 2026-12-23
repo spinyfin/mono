@@ -168,6 +168,7 @@ pub fn render_post_merge_reviewer_initial_prompt(
          {embedded_diff_section}\
          {brief_conformance}\
          {repo_rule_precedence}\
+         {required_changes_guidance}\
          {rubric}\n\
          ## `revision_warranted`\n\
          \n\
@@ -201,6 +202,7 @@ pub fn render_post_merge_reviewer_initial_prompt(
                \"title\": \"<short scannable title>\",\n\
                \"detail\": \"<concrete description + what to change>\",\n\
                \"sources\": [\"claude\"]\n\
+               // add \"required_changes\": [\"<change>\", \"<change>\"] only when the finding needs two or more changes\n\
              }}\n\
            ],\n\
            \"contradictions\": []\n\
@@ -216,6 +218,7 @@ pub fn render_post_merge_reviewer_initial_prompt(
         brief_block = brief_block,
         brief_conformance = brief_conformance,
         repo_rule_precedence = repo_rule_precedence,
+        required_changes_guidance = crate::blocks::REQUIRED_CHANGES_GUIDANCE,
         pr_url = destination.pr_url,
         merge_sha = merge_sha,
         pr_ref = pr_ref,

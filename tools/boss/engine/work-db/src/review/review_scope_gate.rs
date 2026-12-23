@@ -646,7 +646,7 @@ fn scope_answer_type(
                 .id(id.clone())
                 .label(finding.title.trim().to_owned())
                 .maybe_file(non_empty(&finding.file))
-                .maybe_detail(non_empty(&finding.detail))
+                .maybe_detail(non_empty(&finding.detail_with_required_changes()))
                 .build()
         })
         .collect();

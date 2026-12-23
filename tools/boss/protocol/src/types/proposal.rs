@@ -773,6 +773,20 @@ pub struct ReviewFindingOutcome {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_sha: Option<String>,
+    /// One entry per required change, for a finding that lists two or more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<ReviewChangeOutcome>,
+}
+
+/// What happened to one of a finding's required changes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewChangeOutcome {
+    /// 1-based position in the finding's "Required changes" list.
+    pub change: u32,
+    pub outcome: ReviewFindingDisposition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl ReviewOutcomesProposalPayload {

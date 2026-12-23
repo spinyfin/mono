@@ -776,6 +776,7 @@ fn subset_remediation_accounting_tracks_only_selected_findings_per_destination()
             finding_id: "f1".into(),
             outcome: ReviewFindingDisposition::Fixed,
             commit_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            changes: Vec::new(),
             reason: None,
         }],
     })
@@ -1524,6 +1525,7 @@ fn multi_destination_review_outcomes_aggregate_across_revisions_and_followups_in
                 finding_id: finding_id.to_owned(),
                 outcome: ReviewFindingDisposition::Fixed,
                 commit_sha: Some(sha.to_owned()),
+                changes: Vec::new(),
                 reason: None,
             }],
         })

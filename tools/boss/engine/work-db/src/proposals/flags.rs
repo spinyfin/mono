@@ -35,6 +35,10 @@ pub struct ProposalApplyFlags {
     /// remediation-commit outcome set. Off restores `require_complete`.
     #[builder(default = true)]
     pub post_merge_pr_metadata_followup_completion: bool,
+    /// A review-outcomes report must account for each required change of a
+    /// finding, not only each finding. Defaults on to match the registry.
+    #[builder(default = true)]
+    pub review_required_change_accounting: bool,
 }
 
 impl Default for ProposalApplyFlags {

@@ -201,6 +201,7 @@ pub fn render_supervisor_initial_prompt_with_remediation(
          require the worker to violate a repo rule; then drop it (see **Repo \
          rules take precedence**).\n\
          \n\
+         {required_changes_guidance}\
          {missing_block}\
          ## Leaf reviewer reports\n\
          \n\
@@ -225,6 +226,11 @@ pub fn render_supervisor_initial_prompt_with_remediation(
             rejects a verdict that leaves any leaf finding unaccounted for, \
             cites an id that no leaf reported, or reuses an id, and you must \
             correct and resubmit.\n\
+         1b. **Keep every required change.** A consolidated finding carries \
+            every required change of every leaf finding merged into it, \
+            including one a leaf only mentioned in passing in `problem` or \
+            `suggested_fix`. Merge only true duplicates. List them as \
+            **Required changes** above says.\n\
          2. **Contradiction handling.** When leaves disagree about the same \
             file or claim (one says a check was removed, another says it \
             moved; one calls something a regression, another disputes it), \
@@ -284,6 +290,7 @@ pub fn render_supervisor_initial_prompt_with_remediation(
                \"title\": \"<short scannable title>\",\n\
                \"detail\": \"<your consolidated description + what to change>\",\n\
                \"sources\": [\"{example_first}-1\", \"{example_second}-1\"]\n\
+               // add \"required_changes\": [\"<change>\", \"<change>\"] only when the finding needs two or more changes\n\
                // set `scope_expanding`: true and `scope_reason`: \"A+C\" only for A–D scope-expanding fixes\n\
                // set `required_resolution`: \"scope_disposition\" and `resolution_rationale` only when the finding accepts a recorded disposition instead of a code change\n\
              }}\n\
@@ -327,6 +334,7 @@ pub fn render_supervisor_initial_prompt_with_remediation(
         brief_block = brief_block,
         brief_conformance = brief_conformance,
         repo_rule_precedence = repo_rule_precedence,
+        required_changes_guidance = crate::blocks::REQUIRED_CHANGES_GUIDANCE,
         supervisor_repo_rule_drop = supervisor_repo_rule_drop,
         pr_url = destination.pr_url,
         missing_block = missing_block,

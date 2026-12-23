@@ -101,6 +101,107 @@ fn done(db: &WorkDb, task: &str, execution: &str, outcome: RunDoneOutcome) -> Pr
     .state
 }
 
+const CHANGES: [&str; 2] = ["Observe the switch", "Test the apply sites"];
+
+fn require_two_changes(db: &WorkDb) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE worker_proposals
+             SET payload_json = json_set(payload_json, '$.verdict.findings[0].required_changes', json(?1))
+             WHERE id = 'verdict-proposal'",
+            params![json!(CHANGES).to_string()],
+        )
+        .unwrap();
+}
+
+fn with_changes(outcome: &str, changes: serde_json::Value) -> serde_json::Value {
+    json!({"outcomes":[{
+        "finding_id":"C1", "outcome":outcome, "reason":"Partly done", "commit_sha":"a".repeat(40), "changes":changes
+    }]})
+}
+
+#[test]
+fn a_report_must_account_for_each_required_change() {
+    let (_dir, db) = open_db();
+    let (_, task, execution) = fixture(&db, false);
+    require_two_changes(&db);
+
+    // Declaring the whole finding fixed, or covering one change, is refused.
+    let error = submit(&db, &task, &execution, fixed(), true).unwrap_err().to_string();
+    assert!(error.contains("does not cover change 1: Observe the switch"), "{error}");
+    let one = with_changes("fixed", json!([{"change":1, "outcome":"fixed"}]));
+    let error = submit(&db, &task, &execution, one, true).unwrap_err().to_string();
+    assert!(
+        error.contains("finding C1 lists 2 required changes; `changes` does not cover change 2: Test the apply sites"),
+        "{error}"
+    );
+    assert!(require_complete(&db.connect().unwrap(), &execution).is_err());
+
+    let both = with_changes(
+        "fixed",
+        json!([{"change":1, "outcome":"fixed"}, {"change":2, "outcome":"fixed"}]),
+    );
+    assert_eq!(
+        submit(&db, &task, &execution, both, true).unwrap().proposal.state,
+        ProposalState::Applied
+    );
+}
+
+#[test]
+fn a_required_change_left_undone_needs_a_declaration() {
+    let (_dir, db) = open_db();
+    let (_, task, execution) = fixture(&db, false);
+    require_two_changes(&db);
+    let undone = json!([
+        {"change":1, "outcome":"fixed"},
+        {"change":2, "outcome":"not_fixed", "reason":"Needs a new harness"}
+    ]);
+
+    let claimed = with_changes("fixed", undone.clone());
+    let error = submit(&db, &task, &execution, claimed, true).unwrap_err().to_string();
+    assert!(error.contains("cannot be `fixed` while required change 2"), "{error}");
+    let report = with_changes("not_fixed", undone);
+    let error = submit(&db, &task, &execution, report.clone(), true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("propose deferred-scope --finding C1"), "{error}");
+
+    db.submit_worker_proposal(SubmitWorkerProposalInput {
+        execution_id: &execution,
+        work_item_id: &task,
+        kind: ProposalKind::DeferredScope,
+        payload_json: &json!({
+            "category":"later", "finding":"C1", "summary":"Test the apply sites", "reason":"Needs a new harness"
+        })
+        .to_string(),
+        idempotency_key: "deferral",
+    })
+    .unwrap()
+    .unwrap();
+    submit(&db, &task, &execution, report, true).unwrap();
+}
+
+#[test]
+fn change_accounting_off_accepts_a_report_on_whole_findings() {
+    let (_dir, db) = open_db();
+    let (_, task, execution) = fixture(&db, false);
+    require_two_changes(&db);
+    db.submit_review_outcomes_with_change_accounting(
+        SubmitWorkerProposalInput {
+            execution_id: &execution,
+            work_item_id: &task,
+            kind: ProposalKind::ReviewOutcomes,
+            payload_json: &fixed().to_string(),
+            idempotency_key: "whole-finding",
+        },
+        false,
+        &|_, _| Ok(true),
+    )
+    .unwrap()
+    .unwrap();
+}
+
 #[test]
 fn complete_outcomes_are_durable_attributed_and_required_to_finish() {
     let (_dir, db) = open_db();

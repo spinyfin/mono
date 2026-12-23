@@ -76,6 +76,45 @@ pub const REPO_RULE_PRECEDENCE_GUIDANCE: &str = "## Repo rules take precedence �
      from the PR body or GitHub.\n\
      \n";
 
+/// How a finding states what the author must do, for every reviewer whose
+/// output schema has a `required_changes` array.
+pub const REQUIRED_CHANGES_GUIDANCE: &str = "## Required changes — list each one\n\
+     \n\
+     Whatever the author must do about a finding goes in that finding's required \
+     changes or becomes its own finding. Never leave a required change in an \
+     aside or a closing remark; a remark the author is not required to act on \
+     must say so (\"Not required:\").\n\
+     \n\
+     - When a finding needs two or more changes (for example, a test for one \
+     call site and a test for a second), add `required_changes`: an array with \
+     one entry per change, including the main one. Do not repeat the list in \
+     the finding's prose.\n\
+     - When it needs one change, omit `required_changes` and keep the finding \
+     as short as usual.\n\
+     \n\
+     This governs how a finding is written. It is not a reason to add findings \
+     or change severities.\n\
+     \n";
+
+/// [`REQUIRED_CHANGES_GUIDANCE`] for the reviewer whose schema has no
+/// `required_changes` array, so the list lives in `detail`.
+pub const REQUIRED_CHANGES_IN_DETAIL_GUIDANCE: &str = "## Required changes — list each one\n\
+     \n\
+     Whatever the author must do about a finding goes in that finding's required \
+     changes or becomes its own finding. Never leave a required change in an \
+     aside or a closing remark; a remark the author is not required to act on \
+     must say so (\"Not required:\").\n\
+     \n\
+     - When a finding needs two or more changes, end its `detail` with \
+     `Required changes:` and a numbered list, one change per item, including \
+     the main one.\n\
+     - When it needs one change, keep the finding as short as usual, with no \
+     list.\n\
+     \n\
+     This governs how a finding is written. It is not a reason to add findings \
+     or change severities.\n\
+     \n";
+
 /// Supervisor-only continuation of [`REPO_RULE_PRECEDENCE_GUIDANCE`]: drop
 /// leaf findings that contradict a repo rule, and do not re-raise a
 /// worker's cited-rule rejection unless the leaf cites an overriding rule.

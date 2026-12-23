@@ -368,6 +368,12 @@ pub struct ReviewerReportFinding {
     pub problem: String,
     pub impact: String,
     pub suggested_fix: String,
+    /// Every change the author must make, one entry each, when the finding
+    /// asks for more than one. Empty for a single-change finding and for
+    /// reports stored before the field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub required_changes: Vec<String>,
     pub static_evidence: String,
     /// Static reviewers must set this when a claim would require executing
     /// code, tests, generators, or formatters to establish conclusively.

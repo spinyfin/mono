@@ -934,6 +934,9 @@ pub(super) async fn submit_for_caller(
                 post_merge_pr_metadata_followup_completion: server_state
                     .feature_flags
                     .is_enabled(boss_feature_flags::POST_MERGE_PR_METADATA_FOLLOWUP_COMPLETION_FLAG),
+                review_required_change_accounting: server_state
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::REVIEW_REQUIRED_CHANGE_ACCOUNTING_FLAG),
             },
             check_policy,
             verified_ci.as_ref(),
