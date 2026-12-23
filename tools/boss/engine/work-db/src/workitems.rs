@@ -135,7 +135,7 @@ pub(crate) fn upsert_refreshing_work_item_attention_in_tx(
 /// body, and source-execution attribution. Keeps `execution_id` NULL so the
 /// mutually exclusive `(execution_id, work_item_id)` CHECK constraint holds.
 pub(crate) fn upsert_refreshing_work_item_attention_with_execution_in_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     work_item_id: &str,
     source_execution_id: Option<&str>,
     kind: &str,
