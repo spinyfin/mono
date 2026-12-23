@@ -2506,7 +2506,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         )
     }
 
-    static func makeTask(
+    private static func makeTask(
         id: String = "task_\(UUID().uuidString)",
         productID: String = "prod_test",
         projectID: String? = nil,
