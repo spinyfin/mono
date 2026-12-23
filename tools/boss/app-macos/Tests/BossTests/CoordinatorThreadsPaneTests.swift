@@ -197,6 +197,95 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
         )
     }
 
+    // MARK: - Ordering
+
+    func testActiveThreadsGroupAboveCompletedIncludingUnreadResults() {
+        let (model, _) = makeModel()
+        model.setSelectedProduct("prod_a")
+        model.applyList(
+            threads: [
+                thread("active_new", status: .active, activity: 400),
+                thread("reported_unread", status: .reported, statusLine: "Result reported in chat", activity: 300, reportedAt: 300),
+                thread("active_old", status: .active, activity: 200),
+                thread("reported_read", status: .reported, activity: 100, reportedAt: 100, lastSeenAt: 100),
+                thread("reported_newest", status: .reported, activity: 500, reportedAt: 500),
+            ],
+            threadsEnabled: true,
+            requestId: nil
+        )
+        XCTAssertEqual(
+            model.visibleThreads.map(\.id),
+            ["active_new", "active_old", "reported_newest", "reported_unread", "reported_read"]
+        )
+        XCTAssertTrue(model.visibleThreads.first { $0.id == "reported_unread" }?.hasUnreadReport == true)
+    }
+
+    func testOrderingAppliesOnInitialLoadAndLifecycleTransitions() {
+        let (model, _) = makeModel()
+        model.setSelectedProduct("prod_a")
+        // Initial load via Fetch overlay
+        model.applyFetch(
+            threads: [
+                thread("a", status: .active, activity: 400),
+                thread("b", status: .reported, statusLine: "Result reported in chat", activity: 300, reportedAt: 300),
+                thread("c", status: .active, activity: 200),
+                thread("d", status: .reported, activity: 100, reportedAt: 100, lastSeenAt: 100),
+            ],
+            itemThreads: []
+        )
+        XCTAssertEqual(model.visibleThreads.map(\.id), ["a", "c", "b", "d"])
+
+        // Transition: active -> reported drops "a" below active "c", above older reported "b" and "d".
+        model.applyUpdate(
+            upserted: [thread("a", status: .reported, statusLine: "Result reported in chat", activity: 400, reportedAt: 400)],
+            removedIds: [],
+            itemThreads: [],
+            threadsEnabled: true
+        )
+        XCTAssertEqual(model.visibleThreads.map(\.id), ["c", "a", "b", "d"])
+
+        // Transition: reported -> active moves "d" back into the active group, ordered by activity.
+        model.applyUpdate(
+            upserted: [thread("d", status: .active, activity: 100)],
+            removedIds: [],
+            itemThreads: [],
+            threadsEnabled: true
+        )
+        XCTAssertEqual(model.visibleThreads.map(\.id), ["c", "d", "a", "b"])
+    }
+
+    func testOrderingTiesBreakByIdDescendingWithinEachGroup() {
+        let (model, _) = makeModel()
+        model.setSelectedProduct("prod_a")
+        model.applyUpdate(
+            upserted: [
+                thread("rep_a", status: .reported, activity: 100, reportedAt: 100),
+                thread("act_a", status: .active, activity: 100),
+                thread("rep_b", status: .reported, activity: 100, reportedAt: 100),
+                thread("act_b", status: .active, activity: 100),
+            ],
+            removedIds: [],
+            itemThreads: [],
+            threadsEnabled: true
+        )
+        XCTAssertEqual(model.visibleThreads.map(\.id), ["act_b", "act_a", "rep_b", "rep_a"])
+    }
+
+    func testOrderingUsesAuthoritativeStatusNotStatusLineOrUnread() {
+        let (model, _) = makeModel()
+        model.setSelectedProduct("prod_a")
+        model.applyUpdate(
+            upserted: [
+                thread("looks_done", status: .active, statusLine: "Result reported in chat", activity: 100),
+                thread("looks_running", status: .reported, statusLine: "Running · claude", activity: 900, reportedAt: 900),
+            ],
+            removedIds: [],
+            itemThreads: [],
+            threadsEnabled: true
+        )
+        XCTAssertEqual(model.visibleThreads.map(\.id), ["looks_done", "looks_running"])
+    }
+
     // MARK: - Product scoping
 
     func testSwitchingProductReprojectsFromCacheAndRefreshesTheNewProduct() {

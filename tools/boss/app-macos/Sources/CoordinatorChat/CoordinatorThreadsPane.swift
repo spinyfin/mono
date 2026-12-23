@@ -4,7 +4,8 @@ import SwiftUI
 ///
 /// Collapses to nothing when the selected product has no threads (or the
 /// engine's `coordinator_threads` kill switch is off). Open threads list
-/// newest-activity first, capped at three and a half rows so the half row
+/// active threads above reported threads, newest-activity first within each
+/// group, capped at three and a half rows so the half row
 /// shows there is more to scroll to. When only closed threads exist, a slim
 /// bar keeps the "Closed" popover reachable.
 struct CoordinatorThreadsPane: View {
