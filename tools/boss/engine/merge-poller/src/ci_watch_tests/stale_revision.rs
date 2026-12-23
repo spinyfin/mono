@@ -3,6 +3,7 @@
 //! [`retire_moot_ci_fix_revisions`].
 
 use super::helpers::*;
+use boss_work_db::WorkDbTestCreators;
 
 const PARKED: &str = "spawning_attempt_retired_unsuccessfully";
 

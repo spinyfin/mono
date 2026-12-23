@@ -14,6 +14,7 @@ use crate::work::{
     PrPollStateInput, WorkItemPatch,
 };
 use boss_protocol::ExecutionKind;
+use boss_work_db::WorkDbTestCreators;
 
 const PR_URL: &str = "https://github.com/spinyfin/mono/pull/4126";
 

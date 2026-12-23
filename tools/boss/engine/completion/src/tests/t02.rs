@@ -3,6 +3,7 @@
 //! in the parent [`super`] module (`completion/tests.rs`).
 
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 #[test]
 fn parse_repo_slug_handles_ssh_https_and_trailing_dotgit() {

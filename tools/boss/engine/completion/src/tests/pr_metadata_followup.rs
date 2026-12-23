@@ -4,6 +4,7 @@
 use super::*;
 use crate::work::{PrSourceCapturePersistOutcome, PrSourceCaptureTrigger};
 use boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX;
+use boss_work_db::WorkDbTestCreators;
 
 const ORIGIN_PR_NUMBER: i64 = 5253;
 const ORIGIN_PR: &str = "https://github.com/spinyfin/mono/pull/5253";

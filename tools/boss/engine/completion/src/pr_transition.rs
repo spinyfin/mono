@@ -2366,6 +2366,7 @@ mod observation_seam_tests {
     use super::fixtures::{PR, lifecycle_probe};
     use super::*;
     use crate::test_support::*;
+    use boss_work_db::WorkDbTestCreators;
     use tokio::sync::{Mutex, Notify};
 
     struct PrefetchProbe {

@@ -1,4 +1,5 @@
 use super::helpers::*;
+use boss_work_db::WorkDbTestCreators;
 
 #[tokio::test]
 async fn detection_flips_in_review_to_blocked_ci_failure() {

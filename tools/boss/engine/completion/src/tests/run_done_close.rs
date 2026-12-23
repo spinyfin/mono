@@ -2,6 +2,7 @@ use super::run_done_backstop::{expire_silence, record_pr, recorded_pr_harness, s
 use super::*;
 use crate::work::{FakePrStateChecker, PrOpenState};
 use boss_protocol::WorkerEvent;
+use boss_work_db::WorkDbTestCreators;
 
 const PR: &str = "https://github.com/spinyfin/mono/pull/7000";
 

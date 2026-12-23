@@ -8,6 +8,7 @@ use crate::work::{
     WorkerPrCompletionTarget,
 };
 use boss_protocol::{CreateInvestigationInput, OperatorAnswer, OperatorAnswerType, OperatorQuestion};
+use boss_work_db::WorkDbTestCreators;
 
 fn assert_has(db: &WorkDb, work_item_id: &str, property: &str, basis: &str, actor: &str) {
     let row: (String, String) = db

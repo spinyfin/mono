@@ -1,5 +1,6 @@
 use super::*;
 use boss_observation_contracts::OpenPrMergeability;
+use boss_work_db::WorkDbTestCreators;
 
 const PR: &str = "https://github.com/spinyfin/mono/pull/3639";
 

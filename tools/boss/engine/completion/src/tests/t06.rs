@@ -16,6 +16,7 @@
 //! `driver_teardown::test_hooks::{reset, count}`.
 
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 #[tokio::test]
 async fn finalize_pr_transition_tears_down_driver_workspace() {
