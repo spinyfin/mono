@@ -583,14 +583,6 @@ http_archive(
 # Match headcrash's collector; fetched by the explicit host installer only.
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
 
-# Offline recipe tests for the exact spinyfin/nativelink fork commit in build-worker.sh.
-http_file(
-    name = "nativelink_hub_source",
-    downloaded_file_path = "nativelink-1.8.6-spinyfin-c64e4bb75ff3.tar.gz",
-    sha256 = "2144d7dd46cf2329ae110579c6719b064663be9cf6aff9b40ad7fbd53fa8fa0f",
-    urls = ["https://github.com/spinyfin/nativelink/archive/c64e4bb75ff38473caa4fcf2467885e123a1d6a7.tar.gz"],
-)
-
 http_file(
     name = "buildkite_agent_metrics_linux_amd64",
     downloaded_file_path = "buildkite-agent-metrics",

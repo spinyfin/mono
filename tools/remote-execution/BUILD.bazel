@@ -84,9 +84,6 @@ sh_test(
     name = "hub_compression_test",
     size = "medium",
     srcs = ["tests/hub_compression_test.sh"],
-    args = [
-        "$(location @nativelink_hub_source//file)",
-    ],
     data = [
         "nativelink/build-worker.sh",
         "nativelink/hub.json5",
@@ -96,8 +93,6 @@ sh_test(
         "nativelink/release/macho_uuid.py",
         "nativelink/release/macos_metadata.py",
         "tests/hub_compression_test.py",
-        "//:MODULE.bazel",
-        "@nativelink_hub_source//file",
     ],
 )
 
@@ -305,7 +300,10 @@ sh_test(
         "//tools/remote-execution/grafana:preview-alerts.py",
         "//tools/remote-execution/grafana:provisioning/nativelink.yaml",
     ] + glob(
-        ["nativelink/**/*.patch"],
+        [
+            "nativelink/**/*.patch",
+            "nativelink/patches/**",
+        ],
         allow_empty = True,
     ),
 )

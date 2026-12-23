@@ -38,10 +38,13 @@ fail() {
 }
 
 # Retired patches must never silently become unused build inputs again.
-# BUILD.bazel includes any reintroduced patch in this tests runfiles.
+# BUILD.bazel includes reintroduced patches and retired-directory files in runfiles.
 python3 -c '
 import pathlib, sys
-patches = list(pathlib.Path(sys.argv[1]).rglob("*.patch"))
+root = pathlib.Path(sys.argv[1])
+if (root / "patches").exists():
+    sys.exit("The retired NativeLink patches directory must remain absent")
+patches = list(root.rglob("*.patch"))
 if patches:
     sys.exit("Change the NativeLink fork instead of adding patches: " + str(patches))
 ' "${dir}/nativelink" || fail "retired NativeLink patches must remain absent"

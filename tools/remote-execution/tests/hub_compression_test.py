@@ -1,4 +1,8 @@
-"""Apply the real hub recipe offline and check the deployed CAS boundary."""
+"""Exercise the real recipe against a local Git fixture and check the CAS config.
+
+Fork implementation regressions run in fork CI and the release role tests.
+This fixture covers mono-owned checkout, stamping, reuse and dirty-tree refusal.
+"""
 
 import json
 import os
@@ -6,14 +10,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
-import tarfile
 import tempfile
 import unittest
 
 REPO = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
 SOURCE = REPO / "tools/remote-execution/nativelink"
-ARCHIVE = Path(sys.argv.pop(1)).resolve()
 
 
 def parse_build_worker_pin():
@@ -46,28 +47,25 @@ def hub_config(policy):
 
 
 def recipe_fixture(test, root, role="hub", platform="Linux"):
-    """Materialize the pinned source and a recipe that prepares it."""
+    """Create a minimal Git source tree for the production preparation recipe."""
     base = root / "base"
     base.mkdir()
-    with tarfile.open(ARCHIVE) as archive:
-        for member in archive.getmembers():
-            parts = Path(member.name).parts[1:]
-            if not parts:
-                continue
-            test.assertNotIn("..", parts)
-            destination = base.joinpath(*parts)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if member.isdir():
-                destination.mkdir(exist_ok=True)
-            elif member.isfile():
-                with archive.extractfile(member) as src, destination.open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                destination.chmod(member.mode & 0o777)
-            elif member.issym():
-                test.assertTrue(str((destination.parent / member.linkname).resolve()).startswith(str(base) + os.sep))
-                destination.symlink_to(member.linkname)
-            else:
-                test.fail(f"Unexpected archive member: {member.name}")
+    (base / "BUILD.bazel").write_text(
+        'rust_binary(\n'
+        '    name = "nativelink",\n'
+        '    srcs = [\n'
+        '        "src/bin/nativelink.rs",\n'
+        '    ],\n'
+        '    deps = [\n'
+        '        ":nativelink_lib",\n'
+        '        "//nativelink-config",\n'
+        '    ],\n'
+        ')\n'
+    )
+    (base / "src/bin").mkdir(parents=True)
+    (base / "src/bin/nativelink.rs").write_text("fn main() {}\n")
+    (base / "nativelink-service/tests/data").mkdir(parents=True)
+    (base / "nativelink-service/tests/data/mono-hub.json5").write_text("{}\n")
     env = dict(os.environ, TMPDIR=str(root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
                GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
@@ -116,24 +114,6 @@ def hub_fixture(test, root):
 
 
 class HubCompressionTests(unittest.TestCase):
-    def test_module_bazel_hub_source_matches_build_worker_pin(self):
-        pin = parse_build_worker_pin()
-        repo = pin["NATIVELINK_REPOSITORY"]
-        version = pin["NATIVELINK_VERSION"]
-        commit = pin["NATIVELINK_COMMIT"]
-        module_text = (REPO / "MODULE.bazel").read_text()
-        match = re.search(
-            r'http_file\(\s*name\s*=\s*"nativelink_hub_source"(.*?)\)',
-            module_text,
-            flags=re.S,
-        )
-        self.assertIsNotNone(match, "MODULE.bazel is missing http_file(name = 'nativelink_hub_source')")
-        block = match.group(1)
-        expected_url = f"{repo}/archive/{commit}.tar.gz"
-        expected_archive = f"nativelink-{version}-spinyfin-{commit[:12]}.tar.gz"
-        self.assertIn(f'urls = ["{expected_url}"]', block)
-        self.assertIn(f'downloaded_file_path = "{expected_archive}"', block)
-
     def test_rendered_hub_partitions_compressed_cas_with_bounded_budget(self):
         policy = json.loads((SOURCE / "release/hub.json").read_text())
         config = hub_config(policy)
@@ -185,20 +165,6 @@ class HubCompressionTests(unittest.TestCase):
             self.assertNotIn('version = "0.0.0"', build_bazel)
             self.assertEqual((checkout / "nativelink-service/tests/data/mono-hub.json5").read_bytes(),
                              (SOURCE / "hub.json5").read_bytes())
-            service = (checkout / "nativelink-service/src/bytestream_server.rs").read_text()
-            self.assertIn("instance.store.wire_compression_store()", service)
-            self.assertIn("let committed_size = if wire_compressor == compressor::Value::Identity", service)
-            self.assertTrue((checkout / "nativelink-store/src/zstd_store.rs").is_file())
-            tests = (checkout / "nativelink-service/tests/bytestream_server_test.rs").read_text()
-            self.assertIn("zstd_store_compressed_read_is_byte_for_byte", tests)
-            self.assertIn("zstd_write_query_status_restarts_interrupted_upload_at_zero", tests)
-            partition = (checkout / "nativelink-store/src/size_partitioning_store.rs").read_text()
-            self.assertIn("impl WireCompressionStore for SizePartitioningStore", partition)
-            self.assertIn("digest.size_bytes() < self.partition_size", partition)
-            self.assertIn("self.wire_partition(digest)?", partition)
-            store_tests = (checkout / "nativelink-store/tests/zstd_store_test.rs").read_text()
-            self.assertIn("size_partitioning_preserves_compressed_frames_on_both_routes", store_tests)
-            self.assertIn("size_partitioning_requires_wire_capability_on_both_routes", store_tests)
             self.assertIn("//nativelink-store:integration_tests/size_partitioning_store_test_test", text)
             self.assertIn("//:nativelink_signal_test", text)
             unrelated = checkout / "unrelated-file"
@@ -207,7 +173,7 @@ class HubCompressionTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("untracked, staged or deleted files", result.stdout)
             unrelated.unlink()
-            with (checkout / "nativelink-store/src/zstd_store.rs").open("a") as stream:
+            with (checkout / "src/bin/nativelink.rs").open("a") as stream:
                 stream.write("\n// Unexpected edit\n")
             result = prepare()
             self.assertNotEqual(result.returncode, 0)
@@ -224,10 +190,6 @@ class HubCompressionTests(unittest.TestCase):
             self.assertIn(f'version = "{expected_version}"', build_bazel)
             self.assertIn('name = "nativelink_info_plist"', build_bazel)
             self.assertIn("-sectcreate,__TEXT,__info_plist", build_bazel)
-            self.assertIn('"//tools:rules_rust-toolchain-rust-objcopy.diff"',
-                          (checkout / "MODULE.bazel").read_text())
-            objcopy_diff = (checkout / "tools/rules_rust-toolchain-rust-objcopy.diff").read_text()
-            self.assertIn("+    rust_objcopy = {rust_objcopy_label},", objcopy_diff)
 
     def test_linux_worker_recipe_stamps_fork_version_and_refuses_darwin_hub(self):
         with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as tmp:
