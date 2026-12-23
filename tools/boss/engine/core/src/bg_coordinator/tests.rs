@@ -2493,6 +2493,27 @@ fn system_prompt_resolves_workspace_state_spawn_failures_without_owner_questions
     }
 }
 
+#[test]
+fn system_prompt_tells_coordinator_forwarded_prose_is_the_owner_card() {
+    let prompt = environment::SYSTEM_PROMPT;
+    for instruction in [
+        "sends your `--question` and `--explanation-file` to the owner",
+        "The worker's raw report is shown collapsed.",
+        "Context, one labelled section per button, Recommendation, optional Details",
+        "inside Recommendation",
+        "The structured outcome is the coordinator audit, not the",
+    ] {
+        assert!(
+            prompt.contains(instruction),
+            "Missing forwarded-rewrite guidance: {instruction}"
+        );
+    }
+    assert!(
+        !prompt.contains("forwards the stored decision unchanged to the owner"),
+        "SYSTEM_PROMPT still describes discarded forward prose"
+    );
+}
+
 fn journal_session_id(f: &Fixture, generation_id: &str) -> String {
     let path = f.tmux.paths.generations.join(generation_id).join("wire.jsonl");
     for line in std::fs::read_to_string(path).unwrap().lines() {

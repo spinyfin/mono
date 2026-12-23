@@ -88,7 +88,35 @@ fn upgrade_installs_projection_without_rewriting_stored_questions() {
     let path = db.path().to_path_buf();
     {
         let conn = db.connect().unwrap();
-        crate::schema_gatekeeper::install_open_operator_questions_view(&conn, None).unwrap();
+        // Reinstall the view without the forward projection, as it was before
+        // this migration shipped.
+        let wrapped: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'open_operator_questions'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let (head, _) = wrapped.rsplit_once("SELECT legacy.work_item_id").unwrap();
+        let inner = head
+            .split_once("WITH legacy AS (")
+            .unwrap()
+            .1
+            .trim_end()
+            .strip_suffix(')')
+            .unwrap();
+        conn.execute_batch(&format!(
+            "DROP VIEW open_operator_questions; CREATE VIEW open_operator_questions AS {inner};"
+        ))
+        .unwrap();
+        let unwrapped: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'open_operator_questions'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!unwrapped.contains("_forward_resolution"));
         conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [MIGRATION_ID])
             .unwrap();
     }
@@ -491,4 +519,315 @@ fn immutable_forwards_validate_submitted_rewrite_and_per_item_deferral_claims() 
         },
     )
     .unwrap();
+}
+
+#[test]
+fn plain_reinstall_keeps_forward_projection() {
+    let (_dir, db) = open_db();
+    let conn = db.connect().unwrap();
+    crate::schema_gatekeeper::install_open_operator_questions_view(&conn, None).unwrap();
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'open_operator_questions'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(sql.contains("_forward_enabled"), "{sql}");
+    assert!(sql.contains("_forward_resolution"), "{sql}");
+    crate::schema_gatekeeper::install_open_operator_questions_view(&conn, Some("1 = 1")).unwrap();
+    let sql_again: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'open_operator_questions'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(sql_again.contains("_forward_resolution"), "{sql_again}");
+    assert!(sql_again.contains("1 = 1"), "{sql_again}");
+}
+
+#[test]
+fn answering_a_forwarded_declared_incomplete_card_keeps_stored_question_json() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, product.id.clone(), "Storage cleanup");
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+        params![task.id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO gatekeeper_events
+        (id, work_item_id, product_id, execution_id, trigger_kind, original_payload_json,
+         task_snapshot_updated_at, task_description_sha256, state, disposition, decision_summary, created_at)
+        VALUES ('forward-event', ?1, ?2, 'worker', 'operator_question', '{}', '1', 'sha',
+                'resolved', 'forwarded', 'Internal audit reason', '1')",
+        params![task.id, product.id],
+    )
+    .unwrap();
+    let original = serde_json::to_string(&boss_protocol::OperatorQuestion {
+        text: "The worker could not finish. What should happen next?".into(),
+        explanation:
+            "Context:\nThe worker stopped.\nRecommendation:\nReview the explanation.\nDetails:\nRaw worker report."
+                .into(),
+        answer_type: boss_protocol::OperatorAnswerType::multiple_choice(vec![
+            boss_protocol::OperatorChoiceOption::new("Re-run as is", boss_protocol::ChoiceDisposition::Restart),
+            boss_protocol::OperatorChoiceOption::new("Edit brief and re-run", boss_protocol::ChoiceDisposition::Resume),
+            boss_protocol::OperatorChoiceOption::new("Park", boss_protocol::ChoiceDisposition::Park),
+        ]),
+    })
+    .unwrap();
+    conn.execute(
+        "INSERT INTO operator_questions
+        (id, work_item_id, execution_id, proposal_id, question_json, original_question_json, gatekeeper_event_id, status, created_at)
+        VALUES ('oq_incomplete_forward_answer', ?1, NULL, NULL, ?2, ?2, 'forward-event', 'open', '1')",
+        params![task.id, original],
+    )
+    .unwrap();
+    let detail = serde_json::json!({"resolution": {"outcome": "forward", "text": "Which cleanup approach should we use?",
+        "explanation": "Context:\nCleanup interrupts work already in progress.\nRecommendation:\nChange the approach.\nDetails:\nAn earlier operation can still be published."}});
+    conn.execute(
+        "INSERT INTO gatekeeper_actions (id, gatekeeper_event_id, action_kind, target_id, detail_json, created_at)
+        VALUES ('forward-action', 'forward-event', 'forward_card', ?1, ?2, '2')",
+        params![task.id, detail.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let listed = db.list_operator_questions(&task.id).unwrap();
+    assert_eq!(listed[0].question.text, "Which cleanup approach should we use?");
+    db.answer_operator_question(
+        "oq_incomplete_forward_answer",
+        boss_protocol::OperatorAnswer::MultipleChoice { value: "Park".into() },
+    )
+    .unwrap();
+    let stored: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT question_json FROM operator_questions WHERE id = 'oq_incomplete_forward_answer'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let stored_question: boss_protocol::OperatorQuestion = serde_json::from_str(&stored).unwrap();
+    assert_eq!(
+        stored_question.text,
+        "The worker could not finish. What should happen next?"
+    );
+    assert!(stored_question.explanation.contains("Raw worker report."));
+    assert!(!stored_question.explanation.contains("Which cleanup approach"));
+    // The brief-append block records the stored worker prose, not the display rewrite.
+    let description = crate::query_ensure::query_task(&db.connect().unwrap(), &task.id)
+        .unwrap()
+        .unwrap()
+        .description;
+    assert!(description.contains("Operator chose:** Park"), "{description}");
+    assert!(
+        description.contains("The worker could not finish. What should happen next?"),
+        "{description}"
+    );
+    assert!(description.contains("Raw worker report."), "{description}");
+    assert!(!description.contains("Which cleanup approach"), "{description}");
+    assert!(
+        !description.contains("An earlier operation can still be published."),
+        "{description}"
+    );
+}
+
+#[test]
+fn answering_a_non_forwarded_scope_card_persists_the_refreshed_prose() {
+    use boss_protocol::{OperatorAnswerType, OperatorChoiceItem, OperatorQuestion};
+
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, product.id.clone(), "Per-item scope");
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+        params![task.id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pr_review_finding_dispositions
+         (id, proposal_id, work_item_id, finding_id, severity, disposition, evidence,
+          triggered_confirmation, created_at, updated_at)
+         VALUES ('fd_nf', 'prp_nf', ?1, 'C1', 'high', 'scope_disposition', 'Deferred retry backoff', 1, '1', '1')",
+        params![task.id],
+    )
+    .unwrap();
+    let stale = serde_json::to_string(&OperatorQuestion {
+        text: "Stale headline".into(),
+        explanation: "Stale explanation".into(),
+        answer_type: OperatorAnswerType::PerItemChoice {
+            choices: vec![
+                crate::finding_confirmation::SCOPE_ACCEPT.into(),
+                crate::finding_confirmation::SCOPE_FIX.into(),
+            ],
+            bulk_labels: Vec::new(),
+            subject: None,
+            items: vec![OperatorChoiceItem {
+                severity: Some("high".into()),
+                evidence: Some("Deferred retry backoff".into()),
+                ..OperatorChoiceItem::plain("C1", "Add retry backoff")
+            }],
+        },
+    })
+    .unwrap();
+    conn.execute(
+        "INSERT INTO operator_questions
+         (id, work_item_id, execution_id, proposal_id, question_json, original_question_json, status, created_at)
+         VALUES ('oq_nf', ?1, 'exec_nf', NULL, ?2, ?2, 'open', '1')",
+        params![task.id, stale],
+    )
+    .unwrap();
+    drop(conn);
+    let refreshed = db.list_operator_questions(&task.id).unwrap()[0].question.clone();
+    assert_ne!(
+        refreshed.text, "Stale headline",
+        "the refresh must rebuild this card's headline"
+    );
+    db.answer_operator_question(
+        "oq_nf",
+        boss_protocol::OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([(
+                "C1".to_owned(),
+                crate::finding_confirmation::SCOPE_FIX.to_owned(),
+            )]),
+        },
+    )
+    .unwrap();
+    let stored: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT question_json FROM operator_questions WHERE id = 'oq_nf'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let stored: OperatorQuestion = serde_json::from_str(&stored).unwrap();
+    assert_eq!(stored.text, refreshed.text);
+    assert_eq!(stored.explanation, refreshed.explanation);
+}
+
+/// Forward a pending per-item scope card through the real resolution path and
+/// return its work item id.
+fn forward_per_item_scope_card(db: &WorkDb, text: &str, explanation: &str) -> String {
+    use boss_protocol::{GatekeeperResolution, OperatorAnswerType, OperatorChoiceItem, OperatorQuestion};
+
+    let product = create_test_product(db);
+    let task = create_test_chore(db, product.id.clone(), "Flag-off immutable forward");
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "INSERT INTO pr_review_finding_dispositions
+         (id, proposal_id, work_item_id, finding_id, severity, disposition, evidence,
+          triggered_confirmation, created_at, updated_at)
+         VALUES ('fd_off', 'prp_off', ?1, 'C1', 'high', 'scope_disposition', 'Deferred cleanup', 1, '1', '1')",
+        params![task.id],
+    )
+    .unwrap();
+    let desc_sha = crate::gatekeeper::task_description_sha256(&task.description);
+    conn.execute(
+        "INSERT INTO gatekeeper_events
+         (id, work_item_id, product_id, execution_id, trigger_kind, operator_question_id,
+          original_payload_json, task_snapshot_updated_at, task_description_sha256, state,
+          coordinator_spawn_token, created_at)
+         VALUES ('ev_off', ?1, ?2, 'exec_off', 'operator_question', 'oq_off',
+                 '{}', ?3, ?4, 'evaluating', 'tok_off', '1')",
+        params![task.id, product.id, task.updated_at, desc_sha],
+    )
+    .unwrap();
+    let per_item_q = serde_json::to_string(&OperatorQuestion {
+        text: "Original scope question".into(),
+        explanation: "Original scope explanation".into(),
+        answer_type: OperatorAnswerType::PerItemChoice {
+            choices: vec![
+                crate::finding_confirmation::SCOPE_ACCEPT.into(),
+                crate::finding_confirmation::SCOPE_FIX.into(),
+            ],
+            bulk_labels: Vec::new(),
+            subject: None,
+            items: vec![OperatorChoiceItem {
+                severity: Some("high".into()),
+                evidence: Some("Deferred cleanup".into()),
+                ..OperatorChoiceItem::plain("C1", "Cleanup")
+            }],
+        },
+    })
+    .unwrap();
+    conn.execute(
+        "INSERT INTO operator_questions
+         (id, work_item_id, execution_id, proposal_id, question_json, original_question_json,
+          gatekeeper_event_id, status, created_at)
+         VALUES ('oq_off', ?1, 'exec_off', NULL, ?2, ?2, 'ev_off', 'pending_gatekeeper', '1')",
+        params![task.id, per_item_q],
+    )
+    .unwrap();
+    drop(conn);
+
+    let binding = crate::gatekeeper_guard::GatekeeperBinding {
+        event_id: "ev_off".into(),
+        spawn_token: "tok_off".into(),
+    };
+    db.resolve_gatekeeper_event(
+        &binding,
+        "Forwarding scope decision",
+        GatekeeperResolution::Forward {
+            text: text.into(),
+            explanation: explanation.into(),
+            retry_ci_on_yes: None,
+        },
+    )
+    .unwrap();
+    task.id
+}
+
+#[test]
+fn rewrite_refusals_restore_when_forwarded_question_rewrites_is_off() {
+    let (_dir, db) = open_db();
+    db.set_forwarded_question_rewrites(false).unwrap();
+    forward_per_item_scope_card(
+        &db,
+        "Line one\nLine two",
+        "Context:\nThis work is already tracked in a follow-up task.",
+    );
+}
+
+#[test]
+fn per_item_forward_with_rewrites_on_shows_the_rewrite() {
+    let (_dir, db) = open_db();
+    let text = "Should we leave the cleanup out of this PR?";
+    let explanation = "Context:\nThe worker left cleanup out and no follow-up is filed.\nAccept:\nThe PR ships without it.\nFix in this PR:\nThe worker adds it.\nRecommendation:\nFix it in this PR.";
+    let task_id = forward_per_item_scope_card(&db, text, explanation);
+    let listed = db.list_operator_questions(&task_id).unwrap()[0].question.clone();
+    assert_eq!(listed.text, text);
+    assert!(
+        listed.explanation.contains("The worker left cleanup out"),
+        "{}",
+        listed.explanation
+    );
+}
+
+#[test]
+fn per_item_forward_with_rewrites_off_keeps_engine_text_after_re_enabling() {
+    let (_dir, db) = open_db();
+    db.set_forwarded_question_rewrites(false).unwrap();
+    let task_id = forward_per_item_scope_card(
+        &db,
+        "Line one\nLine two",
+        "Context:\nThis work is already tracked in a follow-up task.",
+    );
+    let while_off = db.list_operator_questions(&task_id).unwrap()[0].question.clone();
+    db.set_forwarded_question_rewrites(true).unwrap();
+    let re_enabled = db.list_operator_questions(&task_id).unwrap()[0].question.clone();
+    assert_eq!(re_enabled.text, while_off.text);
+    assert_eq!(re_enabled.explanation, while_off.explanation);
+    assert!(!re_enabled.text.contains("Line one"), "{}", re_enabled.text);
+    assert!(
+        !re_enabled.explanation.contains("already tracked"),
+        "{}",
+        re_enabled.explanation
+    );
 }

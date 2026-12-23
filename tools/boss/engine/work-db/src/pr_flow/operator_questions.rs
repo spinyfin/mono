@@ -274,6 +274,24 @@ fn select_operator_question_for_answer(conn: &Connection, id: &str) -> Result<Op
     }
 }
 
+/// Undo the coordinator display rewrite on a forwarded card so every mutation
+/// path (answer persistence, brief-append blocks, resume wiring) sees the
+/// stored worker prose and run summary. Non-forwarded cards are untouched:
+/// their refreshed prose is what the owner saw and what history should keep.
+fn restore_stored_prose(question: &mut OperatorQuestionRecord, stored: &OperatorQuestion) {
+    let view = &mut question.question;
+    let original = view
+        .provenance
+        .as_ref()
+        .filter(|p| p.forwarded_rewrite)
+        .map(|p| p.original_question.as_ref().and_then(|o| o.run_summary.clone()));
+    if let Some(run_summary) = original {
+        view.text = stored.text.clone();
+        view.explanation = stored.explanation.clone();
+        view.run_summary = run_summary;
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn list_operator_questions(&self, id: &str) -> Result<Vec<OperatorQuestionRecord>> {
@@ -531,7 +549,15 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let question = select_operator_question_for_answer(&tx, id)?.ok_or(OperatorQuestionError::NotFound)?;
-        let question = crate::finding_confirmation::refresh_scope_question_record(&tx, question)?;
+        let mut question = crate::finding_confirmation::refresh_scope_question_record(&tx, question)?;
+        let stored_json: String = tx.query_row(
+            "SELECT question_json FROM operator_questions WHERE id = ?1",
+            [&question.question.id],
+            |row| row.get(0),
+        )?;
+        let stored: OperatorQuestion =
+            serde_json::from_str(&stored_json).context("operator question_json is not valid")?;
+        restore_stored_prose(&mut question, &stored);
         // An option named by its label ("Bypass limit") is the same answer as
         // the Yes/No it stands for, so a retry under either spelling is idempotent.
         let answer = question.question.answer_type.canonical_answer(answer);

@@ -6,8 +6,8 @@
 //! `operator_questions_task_override` / `gatekeeper_events_task_override`
 //! triggers.
 
-use anyhow::Result;
-use rusqlite::Connection;
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::schema_init::{table_exists, table_has_column};
 
@@ -138,6 +138,48 @@ pub(crate) fn install_open_operator_questions_view(conn: &Connection, extra_and:
         );
     }
     conn.execute_batch(&sql)?;
+    wrap_open_operator_questions_forward_projection(conn)?;
+    Ok(())
+}
+
+/// Attach coordinator-rewrite columns used by read-time projection.
+///
+/// Later migrations reinstall this view through [`install_open_operator_questions_view`];
+/// wrapping here keeps `_forward_enabled` / `_forward_resolution` across those
+/// reinstalls. No-ops when the wrap is already present or `gatekeeper_actions`
+/// has not been created yet.
+pub(crate) fn wrap_open_operator_questions_forward_projection(conn: &Connection) -> Result<()> {
+    if !table_exists(conn, "gatekeeper_actions")? {
+        return Ok(());
+    }
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'open_operator_questions'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(sql) = sql else {
+        return Ok(());
+    };
+    if sql.contains("_forward_resolution") {
+        return Ok(());
+    }
+    let (_, select) = sql.split_once(" AS").context("open question view has no SELECT")?;
+    conn.execute_batch(&format!(
+        "DROP VIEW open_operator_questions;
+         CREATE VIEW open_operator_questions AS
+         WITH legacy AS ({})
+         SELECT legacy.work_item_id, json_patch(legacy.view_json, json_object(
+             '_forward_enabled', COALESCE((SELECT value FROM metadata WHERE key = 'forwarded_question_rewrites'), 'true') != 'false',
+             '_forward_resolution', json((SELECT json_extract(a.detail_json, '$.resolution')
+                 FROM gatekeeper_actions a
+                 WHERE a.gatekeeper_event_id = json_extract(legacy.view_json, '$.provenance.gatekeeper_event_id')
+                   AND json_extract(a.detail_json, '$.resolution.outcome') = 'forward'
+                 ORDER BY a.created_at DESC, a.rowid DESC LIMIT 1))
+         )) AS view_json FROM legacy;",
+        select.trim().trim_end_matches(';'),
+    ))?;
     Ok(())
 }
 

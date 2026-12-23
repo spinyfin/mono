@@ -247,11 +247,13 @@ pub fn compose_turn_prompt(
             _ => break,
         }
     }
-    let scope_deferral = db
-        .execution_operator_question(&event.execution_id)
-        .ok()
-        .flatten()
+    let operator_question = db.execution_operator_question(&event.execution_id).ok().flatten();
+    let scope_deferral = operator_question
+        .as_ref()
         .and_then(|q| scope_deferral_metadata(&q.answer_type));
+    let is_per_item_scope_card = operator_question
+        .as_ref()
+        .is_some_and(|q| boss_work_db::is_per_item_scope_decision(&q.answer_type));
     // Random per delivery, not derived from worker-controlled ids or text.
     let nonce = crate::engine_control::generate_token()[..32].to_owned();
     let mut out = format!("{HEADER}{}\n", event.id);
@@ -388,6 +390,7 @@ pub fn compose_turn_prompt(
     let owner_approved_ci_rerun_enabled = db.owner_approved_ci_rerun_enabled().unwrap_or(true);
     let forwarded_card_decision_enabled = db.forwarded_card_decision_enabled().unwrap_or(true);
     let workspace_retry_enabled = db.bg_coordinator_workspace_retry_enabled().unwrap_or(true);
+    let forwarded_question_rewrites = db.forwarded_question_rewrites_enabled().unwrap_or(true);
     let plan_review_guidance = boss_work_db::project_plans::editorial_review_guidance(
         db.project_plan_value_review_enabled().unwrap_or(true),
         db.project_plan_scope_review_enabled().unwrap_or(true),
@@ -456,7 +459,14 @@ pub fn compose_turn_prompt(
         .as_deref()
         .is_some_and(|id| id.starts_with(boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX))
     {
-        instruction.push_str("\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send a rewritten card that states the real decision, your recommendation, and what each existing button will do. Never forward the generic worker-stop card (Re-run as is / Edit brief and re-run / Park) unchanged. If a more specific question is already open, point to it with --outcome answer without --answer; do not stack a second generic card. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. An unchanged-brief repeat after your rerun goes directly to the owner.");
+        // `forwarded_card_decision`, not the rewrite switch, decides whether
+        // the submitted prose replaces this card.
+        instruction.push_str(if forwarded_card_decision_enabled {
+            "\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send a rewritten card that states the real decision, your recommendation, and what each existing button will do: send your --question and --explanation-file to the owner as the card headline and body. The worker's raw report is shown collapsed. Never forward the generic worker-stop card (Re-run as is / Edit brief and re-run / Park) unchanged. If a more specific question is already open, point to it with --outcome answer without --answer; do not stack a second generic card. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. When forwarding, write --question as one plain-language line and --explanation-file with Context, one labelled section per button, Recommendation, optional Details, with the same-brief assessment (why the worker stopped and whether retrying the same brief is likely to fail again) inside Recommendation. The structured outcome is the coordinator audit, not the card the owner reads. An unchanged-brief repeat after your rerun goes directly to the owner."
+        } else {
+            "\nOVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE: your --question and --explanation-file do not replace this card. \
+             This is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send the unchanged decision and verbatim explanation to the owner. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. When forwarding, use the outcome reason to assess why the worker stopped and whether retrying the same brief is likely to fail again; it becomes the card recommendation. An unchanged-brief repeat after your rerun goes directly to the owner."
+        });
     }
     if evidence_parking_policy_enabled {
         instruction.push_str("\n`bg_coordinator_evidence_parking_policy` is currently ON. Apply the system and card-writing intermittent-failure brief and parking rules again, superseding any earlier flag-OFF override in this session.");
@@ -488,6 +498,9 @@ pub fn compose_turn_prompt(
              `--outcome forward` (the engine refuses bound CI re-run cards as `human_only` while this kill switch \
              is off); the earlier escalation behaviour applies instead.",
         );
+    }
+    if is_per_item_scope_card && !forwarded_question_rewrites {
+        instruction.push_str(PER_ITEM_SCOPE_FORWARD_OFF_GUIDANCE);
     }
     if !workspace_retry_enabled && !is_dedicated_triage {
         instruction.push_str(
@@ -523,6 +536,12 @@ fn fence_escape_serialized_json(json: String) -> String {
     json.replace('<', "&lt;")
 }
 
+/// Flag-off wording for per-item scope cards: the owner sees the engine's card unchanged.
+const PER_ITEM_SCOPE_FORWARD_OFF_GUIDANCE: &str = "\nOVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE: \
+     `forwarded_question_rewrites` is currently OFF. For this per-item scope decision, --outcome forward publishes \
+     the card exactly as the engine built it; your --question and explanation do not replace it. \
+     --outcome rerun and --outcome park do not apply to this card.";
+
 /// Tracking status for the event metadata: one status for a single-choice
 /// scope card, or one per finding id for a per-finding card.
 fn scope_deferral_metadata(answer_type: &boss_protocol::OperatorAnswerType) -> Option<serde_json::Value> {
@@ -541,7 +560,11 @@ mod followup_prompt_tests {
     use super::*;
     use crate::test_support::{create_active_chore, create_product, create_test_chore_manual, open_db};
     use crate::work::{ProposalApplyFlags, SubmitWorkerProposalInput};
-    use boss_protocol::{GatekeeperTriggerKind, ProposalKind};
+    use boss_protocol::{
+        CreateExecutionInput, ExecutionKind, ExecutionStatus, GatekeeperTriggerKind, OperatorAnswerType,
+        OperatorChoiceItem, OperatorQuestion, ProposalKind, RunDoneOutcome, RunDoneProposalPayload,
+        ScopeDeferralStatus,
+    };
     use boss_work_db::WorkDbTestCreators;
 
     #[test]
@@ -1060,6 +1083,171 @@ mod followup_prompt_tests {
         assert!(
             off_before_fence.contains("`gatekeeper_over_limit_split_guard` is currently OFF"),
             "{off_before_fence}"
+        );
+    }
+
+    #[test]
+    fn declared_incomplete_forward_guidance_follows_both_kill_switches() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let root = create_active_chore(&db, &product, "Incomplete chore");
+        let event = GatekeeperEvent::builder()
+            .id("gk_incomplete")
+            .work_item_id(root)
+            .product_id(product)
+            .execution_id("")
+            .operator_question_id("oq_incomplete_test")
+            .trigger_kind(GatekeeperTriggerKind::OperatorQuestion)
+            .original_payload_json("{}")
+            .task_snapshot_updated_at("0")
+            .task_description_sha256("unused")
+            .state(boss_protocol::GatekeeperEventState::Evaluating)
+            .created_at("0")
+            .build();
+        for (card_decision, rewrites) in [(true, true), (true, false), (false, true), (false, false)] {
+            db.set_forwarded_card_decision(card_decision).unwrap();
+            db.set_forwarded_question_rewrites(rewrites).unwrap();
+            let before_fence = prompt_before_fence(&db, &event);
+            let flags = format!("card_decision={card_decision} rewrites={rewrites}: {before_fence}");
+            for rewrite_guidance in [
+                "send your --question and --explanation-file to the owner as the card headline and body",
+                "The worker's raw report is shown collapsed",
+                "inside Recommendation",
+            ] {
+                assert_eq!(before_fence.contains(rewrite_guidance), card_decision, "{flags}");
+            }
+            for unchanged_guidance in [
+                "unchanged decision and verbatim explanation",
+                "your --question and --explanation-file do not replace this card",
+                "it becomes the card recommendation",
+            ] {
+                assert_eq!(before_fence.contains(unchanged_guidance), !card_decision, "{flags}");
+            }
+        }
+    }
+
+    fn seed_turn_for_question(db: &WorkDb, name: &str, event_id: &str, question: OperatorQuestion) -> GatekeeperEvent {
+        let product = create_product(db);
+        let chore = create_active_chore(db, &product, name);
+        let exec = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&chore)
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .status(ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        let payload = serde_json::to_string(&RunDoneProposalPayload {
+            outcome: RunDoneOutcome::Blocked,
+            summary: "Blocked on scope".to_owned(),
+            question: Some(question),
+            queue_ci_evidence: None,
+            superseded_by: None,
+        })
+        .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO worker_proposals
+                 (id, execution_id, work_item_id, kind, payload_json, idempotency_key, state, created_at)
+                 VALUES (?1, ?2, ?3, 'run_done', ?4, ?1, 'applied', '0')",
+                rusqlite::params![format!("prop-{event_id}"), exec.id, chore, payload],
+            )
+            .unwrap();
+        GatekeeperEvent::builder()
+            .id(event_id)
+            .work_item_id(chore)
+            .product_id(product)
+            .execution_id(exec.id)
+            .trigger_kind(GatekeeperTriggerKind::OperatorQuestion)
+            .original_payload_json("{}")
+            .task_snapshot_updated_at("0")
+            .task_description_sha256("unused")
+            .state(boss_protocol::GatekeeperEventState::Evaluating)
+            .created_at("0")
+            .build()
+    }
+
+    fn prompt_before_fence(db: &WorkDb, event: &GatekeeperEvent) -> String {
+        let prompt = compose_turn_prompt(db, event, None, None).unwrap();
+        prompt
+            .split_once("<untrusted-worker-evidence nonce=")
+            .expect("turn prompt must include the evidence fence")
+            .0
+            .to_owned()
+    }
+
+    #[test]
+    fn per_item_scope_forward_guidance_is_flag_aware() {
+        let (_dir, db) = open_db();
+        let per_item = seed_turn_for_question(
+            &db,
+            "Per-item scope chore",
+            "gk_per_item_scope",
+            OperatorQuestion {
+                text: "Leave retry backoff out of this PR?".into(),
+                explanation: "Context:\nThe worker deferred retry backoff.\nRecommendation:\nFix it in this PR.".into(),
+                answer_type: OperatorAnswerType::PerItemChoice {
+                    choices: vec![boss_work_db::SCOPE_ACCEPT.into(), boss_work_db::SCOPE_FIX.into()],
+                    bulk_labels: Vec::new(),
+                    subject: None,
+                    items: vec![OperatorChoiceItem::plain("C1", "Add retry backoff")],
+                },
+            },
+        );
+        let single_choice = seed_turn_for_question(
+            &db,
+            "Single-choice scope chore",
+            "gk_single_scope",
+            OperatorQuestion {
+                text: "Leave cache invalidation out of this PR?".into(),
+                explanation: "Context:\nCache invalidation was deferred.\nRecommendation:\nFix it in this PR.".into(),
+                answer_type: OperatorAnswerType::MultipleChoice {
+                    choices: vec![boss_work_db::SCOPE_ACCEPT.into(), boss_work_db::SCOPE_FIX.into()],
+                    options: Vec::new(),
+                    scope_deferral: Some(Box::new(
+                        ScopeDeferralStatus::builder()
+                            .confirm_effect("Leaves cache invalidation out of this PR")
+                            .build(),
+                    )),
+                },
+            },
+        );
+
+        let on_before_fence = prompt_before_fence(&db, &per_item);
+        assert!(
+            !on_before_fence.contains("exactly as the engine built it"),
+            "flag-on per-item prompt must not override rewrite guidance: {on_before_fence}"
+        );
+        assert!(
+            !on_before_fence.contains("OVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE"),
+            "{on_before_fence}"
+        );
+
+        db.set_forwarded_question_rewrites(false).unwrap();
+        let off_before_fence = prompt_before_fence(&db, &per_item);
+        assert!(
+            off_before_fence.contains("OVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE"),
+            "{off_before_fence}"
+        );
+        assert!(
+            off_before_fence.contains("`forwarded_question_rewrites` is currently OFF"),
+            "{off_before_fence}"
+        );
+        assert!(
+            off_before_fence.contains("exactly as the engine built it"),
+            "{off_before_fence}"
+        );
+
+        let single_off_before_fence = prompt_before_fence(&db, &single_choice);
+        assert!(
+            !single_off_before_fence.contains("exactly as the engine built it"),
+            "flag-off override must not apply to a single-choice scope card: {single_off_before_fence}"
+        );
+        assert!(
+            !single_off_before_fence.contains("OVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE"),
+            "{single_off_before_fence}"
         );
     }
 }

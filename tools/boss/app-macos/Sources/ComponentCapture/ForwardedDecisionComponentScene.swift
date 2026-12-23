@@ -10,29 +10,29 @@ enum ForwardedDecisionComponentScene {
         makeView: { context in
             let incomplete = context.state?.hasPrefix("incomplete") == true
             let expanded = context.state?.hasSuffix("expanded") == true
-            let raw = incomplete
+            let rawReport = incomplete
                 ? "Native clients can publish previously loaded parents without a transaction pin or publication fence."
                 : "The compatibility assertion remains outside the patch; disposition requires owner confirmation."
-            let text = incomplete ? "The worker could not finish. What should happen next?" : "Accept the scope decision?"
-            let explanation = "Context:\nThe worker stopped before completing the requested change.\nRecommendation:\nThe repo owner should decide; see the coordinator event audit.\nDetails:\n" + raw
-            var question = OperatorQuestionPresentation(
+            let rawQuestion = incomplete
+                ? "The worker could not finish. What should happen next?"
+                : "Accept the scope decision?"
+            let rawExplanation = "Context:\nThe worker stopped before completing the requested change.\nRecommendation:\nThe repo owner should decide; see the coordinator event audit.\nDetails:\n" + rawReport
+            let rewrittenQuestion = incomplete
+                ? "Which cleanup approach should we use?"
+                : "Should the compatibility test be fixed in this PR?"
+            let rewrittenExplanation = incomplete
+                ? "Context:\nCleaning up the shared history can interrupt commands already running. The worker could not make the current approach safe.\nRecommendation:\nEdit brief and re-run to choose a different cleanup approach.\nDetails:\nA command that loaded the old history can still save it after cleanup."
+                : "Context:\nThe compatibility test has not been added to this change. You can require it here or accept the proposed deferral.\nRecommendation:\nFix in this PR so the behavior is covered before release.\nDetails:\nThe missing test covers older clients."
+            let question = OperatorQuestionPresentation(
                 questionID: incomplete ? "oq_incomplete_capture" : "capture-scope",
-                text: text, explanation: explanation, askedAt: "", answerInFlight: false, errorMessage: nil,
-                runSummary: raw,
+                text: rewrittenQuestion, explanation: rewrittenExplanation, askedAt: "",
+                answerInFlight: false, errorMessage: nil,
                 choices: incomplete ? ["Re-run as is", "Edit brief and re-run", "Park"] : ["Fix in this PR", "Accept deferral"],
                 provenance: OperatorQuestionProvenance(
                     gatekeeperEventID: "capture-forward", origin: .rewritten,
                     decisionSummary: "The repo owner should decide; see the coordinator event audit.",
-                    originalQuestion: .init(text: text, explanation: explanation, runSummary: raw)))
-            question.explanation = incomplete
-                ? "Context:\nCleaning up the shared history can interrupt commands already running. The worker could not make the current approach safe.\nRecommendation:\nEdit brief and re-run to choose a different cleanup approach.\nDetails:\nA command that loaded the old history can still save it after cleanup."
-                : "Context:\nThe compatibility test has not been added to this change. You can require it here or accept the proposed deferral.\nRecommendation:\nFix in this PR so the behavior is covered before release.\nDetails:\nThe missing test covers older clients."
-            question = OperatorQuestionPresentation(
-                questionID: question.questionID,
-                text: incomplete ? "Which cleanup approach should we use?" : "Should the compatibility test be fixed in this PR?",
-                explanation: question.explanation, askedAt: "", answerInFlight: false, errorMessage: nil,
-                choices: question.choices, provenance: question.provenance)
-            question.provenance?.forwardedRewrite = true
+                    originalQuestion: .init(text: rawQuestion, explanation: rawExplanation, runSummary: rawReport),
+                    forwardedRewrite: true))
             return AnyView(OperatorQuestionFullView(
                 question: question, detailsExpanded: expanded, originalExpanded: expanded,
                 stoppedReasonExpanded: expanded)

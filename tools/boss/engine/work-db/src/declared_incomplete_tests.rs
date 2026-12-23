@@ -2,8 +2,8 @@ use super::*;
 use crate::gatekeeper_guard::{GatekeeperBinding, GatekeeperError};
 use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
 use boss_protocol::{
-    GatekeeperRefusal, GatekeeperResolution, OperatorAnswer, ProposalKind, ProposalState, RunDoneOutcome,
-    RunDoneProposalPayload, WorkerFailureBasis,
+    GatekeeperRefusal, GatekeeperResolution, OperatorAnswer, OperatorQuestion, ProposalKind, ProposalState,
+    RunDoneOutcome, RunDoneProposalPayload, WorkerFailureBasis,
 };
 
 fn declare(db: &WorkDb, task: &Task, execution: &str, summary: &str) {
@@ -210,6 +210,18 @@ fn forwarding_preserves_explanation_owner_can_rerun_or_edit_then_save() {
         let raw = provenance.original_question.as_ref().unwrap();
         assert!(raw.explanation.ends_with(summary));
         assert_eq!(raw.run_summary.as_deref(), Some(summary));
+        let stored_before: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT question_json FROM operator_questions WHERE id = ?1",
+                [&question.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let stored_question: OperatorQuestion = serde_json::from_str(&stored_before).unwrap();
+        assert_eq!(stored_question.text, text);
+        assert_eq!(stored_question.explanation, explanation);
         db.answer_operator_question(
             &question.id,
             OperatorAnswer::MultipleChoice {
@@ -217,6 +229,18 @@ fn forwarding_preserves_explanation_owner_can_rerun_or_edit_then_save() {
             },
         )
         .unwrap();
+        let stored_after: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT question_json FROM operator_questions WHERE id = ?1",
+                [&question.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let stored_after_question: OperatorQuestion = serde_json::from_str(&stored_after).unwrap();
+        assert_eq!(stored_after_question.text, stored_question.text);
+        assert_eq!(stored_after_question.explanation, stored_question.explanation);
         if edit {
             assert!(task(&db, &original.id).blocked_detail.unwrap().contains(summary));
             assert!(queued(&db, &original.id).is_empty());
