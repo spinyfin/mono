@@ -1110,6 +1110,7 @@ dependencies = [
  "boss-engine-recovery",
  "boss-engine-recovery-fixtures",
  "boss-engine-research-workspace",
+ "boss-engine-router-fleet",
  "boss-engine-runtime",
  "boss-engine-storage-values",
  "boss-engine-test-git",
@@ -1991,6 +1992,8 @@ dependencies = [
  "boss-protocol",
  "boss-work-db",
  "boss-work-db-fixtures",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

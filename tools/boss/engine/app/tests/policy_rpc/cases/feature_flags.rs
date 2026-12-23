@@ -11,6 +11,29 @@ const LOCAL_DRIVER: &str = "local_driver_experiment";
 const LOCAL_DRIVER_SPLIT: &str = "local_driver_experiment_ab_split";
 
 #[tokio::test]
+async fn router_shadow_state_reaches_storage_at_startup_and_on_each_change() {
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    let flag = boss_feature_flags::ROUTER_SHADOW_FLAG;
+    let stored = || -> serde_json::Value {
+        let raw = state.work_db.get_metadata("router_flags").unwrap().unwrap();
+        serde_json::from_str::<serde_json::Value>(&raw).unwrap()[flag].clone()
+    };
+    assert_eq!(stored(), true);
+    set(&state, &sink, "shadow-off", flag, false, Some("bossctl")).await;
+    assert_eq!(stored(), false);
+    engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "shadow-default"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: flag.to_owned(),
+            source: Some("bossctl".to_owned()),
+        },
+    )
+    .await;
+    assert_eq!(stored(), true);
+}
+
+#[tokio::test]
 async fn bedrock_usage_capture_toggle_and_unset_reach_the_capture_reader() {
     let (state, _dir) = test_server_state();
     let sink = make_session_sink();

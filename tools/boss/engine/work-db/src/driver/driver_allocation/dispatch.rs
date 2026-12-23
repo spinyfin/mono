@@ -12,6 +12,7 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = refresh_execution_driver_decision_conn(&tx, execution_id);
+        crate::route_shadow::mark_decision(&tx, execution_id);
         // Persist a failed-decision audit even when allocation is refused or
         // waiting, so launch composition records why the row cannot run. Other
         // errors roll the transaction back.

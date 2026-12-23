@@ -430,6 +430,8 @@ impl ExecutionCoordinator {
                     .await;
             }
             Ok(outcome) => {
+                self.work_db
+                    .note_route_launch_outcome(&execution.id, boss_work_db::ROUTE_LAUNCH_OUTCOME_STARTED);
                 if let Err(error) = self.work_db.record_verified_cli_launch(&streak_key.driver) {
                     tracing::warn!(?error, "successful launch admission could not be stored");
                 }
@@ -590,6 +592,8 @@ impl ExecutionCoordinator {
                     .unwrap();
                 tracing::error!(execution_id = %execution.id, error = %format!("{err:#}"),
                     "driver credentials unavailable; sign in on the host; preserving item retries");
+                self.work_db
+                    .note_route_launch_outcome(&execution.id, boss_work_db::ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF);
                 self.dispatch_events.emit(
                     DispatchEvent::new(Stage::SpawnFailed, DispatchOutcome::Error, &execution.id)
                         .with_work_item(&execution.work_item_id)
@@ -638,6 +642,8 @@ impl ExecutionCoordinator {
                 }
             }
             Err(err) => {
+                self.work_db
+                    .note_route_launch_outcome(&execution.id, boss_work_db::ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF);
                 let err_detail = format!("{err:#}");
                 // A hard spawn-time driver refusal (hard rate limit, auth
                 // failure, or credits exhausted) on a review-batch member must
