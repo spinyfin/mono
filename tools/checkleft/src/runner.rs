@@ -423,7 +423,7 @@ impl Runner {
                             let activity: Arc<dyn Fn(&str) + Send + Sync> =
                                 Arc::new(move |label| activity_reporter.note_active(&activity_check_id, label));
                             let coverage_check_id = configured_check_id.clone();
-                            let import_coverage: Arc<dyn Fn(&Path) -> Result<bool> + Send + Sync> =
+                            let import_coverage: crate::external::ImportCoverageFn =
                                 Arc::new(move |path| is_covered_by_check(&resolver, &coverage_check_id, path));
                             match crate::timings::with_check(&configured_check_id, || {
                                 crate::progress::with_activity(activity, || {

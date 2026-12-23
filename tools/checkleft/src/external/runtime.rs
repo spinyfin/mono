@@ -35,7 +35,7 @@ mod cwasm_cache;
 pub use cwasm_cache::{ComponentAotCache, cache_file_name, precompile_into_cache_dir};
 mod scoped_imports;
 
-pub(crate) use scoped_imports::with_import_coverage;
+pub(crate) use scoped_imports::{ImportCoverageFn, with_import_coverage};
 
 /// Default memory cap for component-v1 checks (256 MiB).
 pub(crate) const DEFAULT_COMPONENT_MAX_MEMORY_MB: u64 = 256;
