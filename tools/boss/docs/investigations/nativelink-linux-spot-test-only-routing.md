@@ -1,7 +1,15 @@
 # NativeLink test-only routing for Azure Spot Linux workers
 
+> **Superseded recommendations — 2026-12-23:** This is the dated 2026-12-22 investigation of the pinned baseline below. Its proposed routing design, including the TL;DR and sections 6–8, is retained as history, not a deployment guide. [spinyfin/nativelink PR #6](https://github.com/spinyfin/nativelink/pull/6), merged as [`466e6c9d54ef`](https://github.com/spinyfin/nativelink/commit/466e6c9d54ef509e215096850c05ef3233b975b8), implemented the routing differently:
+>
+> - **No patch file:** The implementation lives in the fork's source. Do not add `spot-test-routing.patch` or restore the patches directory; mono `main` now [rejects NativeLink `.patch` files](https://github.com/spinyfin/mono/blob/d212d36ebf5d3d64e5940dca848a9b290cf38833/tools/remote-execution/tests/config_test.sh#L40-L50).
+> - **Exact properties:** `worker_tier` and `worker-host` must both be declared `"exact"`, not `"priority"` (nor left undeclared). Local-first selection is implemented by the fork's tier-aware scheduler.
+> - **No host prefix matching:** Spot hosts are explicitly listed in `spot_hosts`; an `az-spot-` prefix does not grant eligibility. Quarantine probes require an exact `worker-host` pin.
+> - **Structured settings:** The scheduler uses `spot_spillover { enabled, spot_hosts, quarantined_hosts, quarantine_on_connect }`, defined by [`SpotSpilloverSpec`](https://github.com/spinyfin/nativelink/blob/466e6c9d54ef509e215096850c05ef3233b975b8/nativelink-config/src/schedulers.rs) and illustrated in the [fork's example configuration](https://github.com/spinyfin/nativelink/blob/466e6c9d54ef509e215096850c05ef3233b975b8/nativelink-config/examples/linux_test_spot_spillover.json5).
+> - **Disabled means no probes:** `enabled` defaults to `false`; while spillover is disabled, Spot workers receive no actions, including host-pinned probes. Enable spillover with the hosts quarantined before probing, then explicitly release each verified host. The fork's [scheduler implementation](https://github.com/spinyfin/nativelink/blob/466e6c9d54ef509e215096850c05ef3233b975b8/nativelink-scheduler/src/api_worker_scheduler.rs) and [regression tests](https://github.com/spinyfin/nativelink/blob/466e6c9d54ef509e215096850c05ef3233b975b8/nativelink-scheduler/tests/spot_spillover_test.rs) enforce these rules.
+
 - **Date:** 2026-12-22
-- **Kind:** investigation (markdown writeup only; no production code or policy changes; follow-up implementation items are listed in section 8)
+- **Kind:** historical investigation (markdown writeup only; no production code or policy changes; superseded implementation recommendations are preserved in sections 6–8)
 - **Pinned versions audited:** `mono` `main` at `eea70cae`, Bazel `9.3.3` (`.bazelversion`), NativeLink `1.8.6` pinned at `37f3b206a8e6d55613abae2b18a0665fff24e096` (`tools/remote-execution/nativelink/build-worker.sh:54-56`)
 - **Related docs:** [`tools/remote-execution/README.md`](../../../remote-execution/README.md), [`tools/remote-execution/nativelink/release/README.md`](../../../remote-execution/nativelink/release/README.md), [`tools/test-sandbox/README.md`](../../../test-sandbox/README.md), [`.buildkite/linux-agents-runbook.md`](../../../../.buildkite/linux-agents-runbook.md)
 
@@ -315,6 +323,8 @@ Even with scheduler routing solved, connecting a dynamic Spot VM to `headcrash` 
 
 ## 6. Recommended smallest viable architecture
 
+> **Superseded by [spinyfin/nativelink PR #6](https://github.com/spinyfin/nativelink/pull/6) (`466e6c9d54ef`; verified 2026-12-23).** The diagram and proposals below describe the original design. The fork implements routing in source, with no `.patch` file; mono `main` rejects NativeLink patches. Configure both `worker_tier` and `worker-host` as `"exact"`, not `"priority"`, and use explicit `spot_hosts`, never host prefix matching. Its settings are `spot_spillover { enabled, spot_hosts, quarantined_hosts, quarantine_on_connect }`; host-pinned probes are blocked while spillover is disabled. See the source links in the opening note before using any configuration below.
+
 ```mermaid
 flowchart LR
     BZ["Bazel 9.3.3 Linux CI (OSFamily=linux + RequestMetadata.action_mnemonic)"] --> EX["headcrash ExecutionServer (synthesizes spot_eligible=1 iff linux + TestRunner + worker-host absent or az-spot- prefix)"]
@@ -353,6 +363,8 @@ Add one focused patch (`patches/spot-test-routing.patch`, applied by `build-work
 
 ## 7. Phased canary and instant rollback plan
 
+> **Superseded by [spinyfin/nativelink PR #6](https://github.com/spinyfin/nativelink/pull/6) (`466e6c9d54ef`; verified 2026-12-23).** This is the original rollout proposal, not the fork's operating procedure. Use the fork implementation and `spot_spillover` settings, with exact tier/host properties and explicitly listed hosts. In particular, keep hosts quarantined through `quarantined_hosts` or `quarantine_on_connect`, enable spillover before exact host-pinned Linux test probes, and explicitly release verified hosts afterward: probes cannot bypass disabled spillover. The fork also provides the live `set_spot_spillover/0` admin switch to stop new Spot dispatches, including probes, without restarting the hub.
+
 ### 7.1 Phased canary rollout
 
 1. **Phase 0 — Offline unit tests & control-plane prep (no infra changes):**
@@ -385,6 +397,8 @@ Because all 65 local Linux slots remain eligible for every Linux `TestRunner` ac
 ---
 
 ## 8. Follow-up code changes to file separately
+
+> **Superseded by [spinyfin/nativelink PR #6](https://github.com/spinyfin/nativelink/pull/6) (`466e6c9d54ef`; verified 2026-12-23).** The list below records the original proposed work, not a current implementation backlog. Routing now lives in the fork; do not create the proposed patch files (mono `main` rejects them), configure `worker_tier` or `worker-host` as `"priority"`, or implement the proposed `az-spot-` prefix exception. Consumer integration must follow the fork's exact properties, explicit hosts, `spot_spillover { enabled, spot_hosts, quarantined_hosts, quarantine_on_connect }`, and enable-before-probe contract. The fork PR does not itself deploy mono configurations or provision Azure workers.
 
 Per investigation scope, no production files were edited in this PR. The implementation splits cleanly into four small, independently testable PRs:
 
