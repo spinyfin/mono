@@ -754,7 +754,14 @@ fn repair_replaces_the_item_in_the_owning_product_and_carries_every_edge() {
     assert_eq!(query_status(&w, "work_executions", &queued.id), "cancelled");
 
     // Who did it and why shows on both items.
-    let provenance = serde_json::to_string(&read(&w.db, &replacement.id).provenance.unwrap()).unwrap();
+    let replacement_provenance = read(&w.db, &replacement.id).provenance.unwrap();
+    assert_eq!(
+        replacement_provenance.trigger,
+        Some(boss_protocol::CreationTrigger::GatekeeperAction {
+            gatekeeper_event_id: binding.event_id.clone(),
+        })
+    );
+    let provenance = serde_json::to_string(&replacement_provenance).unwrap();
     assert!(provenance.contains(&misfiled.id), "{provenance}");
     let detail = w.db.gatekeeper_event_detail(&binding.event_id).unwrap();
     let repair = detail

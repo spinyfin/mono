@@ -170,8 +170,16 @@ impl WorkDb {
             .priority(old.priority)
             .created_via(ACTOR)
             .build();
-        let replacement =
-            insert_chore_in_tx_with_creation_provenance(tx, input, ACTOR, Some(&event.id), Some(&provenance))?;
+        let replacement = insert_chore_in_tx_with_creation_provenance(
+            tx,
+            input,
+            ACTOR,
+            Some(&event.id),
+            Some(&provenance),
+            boss_protocol::CreationTrigger::GatekeeperAction {
+                gatekeeper_event_id: event.id.clone(),
+            },
+        )?;
         let declared = target
             .named_repo
             .as_deref()
