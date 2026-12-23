@@ -22,7 +22,7 @@ pub(super) fn link(kind: LinkKind, id: &str) -> Link {
         product_id: None,
     }
 }
-fn project(db: &WorkDb, product: &str) -> Project {
+pub(super) fn project(db: &WorkDb, product: &str) -> Project {
     db.create_project(
         CreateProjectInput::builder()
             .product_id(product)

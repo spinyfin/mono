@@ -216,9 +216,11 @@ impl WorkDb {
             ids,
         )?;
         tx.execute(
-            "INSERT INTO coordinator_thread_links (thread_id,target_kind,target_id,product_id,created_at)
-             SELECT ?1,target_kind,target_id,product_id,created_at FROM coordinator_thread_links WHERE thread_id=?2
-             ON CONFLICT(thread_id,target_kind,target_id) DO UPDATE SET created_at=MIN(created_at,excluded.created_at)",
+            "INSERT INTO coordinator_thread_links (thread_id,target_kind,target_id,product_id,created_at,derived)
+             SELECT ?1,target_kind,target_id,product_id,created_at,derived FROM coordinator_thread_links
+             WHERE thread_id=?2
+             ON CONFLICT(thread_id,target_kind,target_id) DO UPDATE SET
+                created_at=MIN(created_at,excluded.created_at), derived=MIN(derived,excluded.derived)",
             ids,
         )?;
         tx.execute(
@@ -246,6 +248,13 @@ impl WorkDb {
         )?;
         tx.execute(
             "UPDATE coordinator_thread_aliases SET thread_id=?1 WHERE thread_id=?2",
+            ids,
+        )?;
+        // A status set by hand carries over; the survivor's own one wins.
+        tx.execute(
+            "UPDATE coordinator_threads
+             SET manual_status_line=(SELECT manual_status_line FROM coordinator_threads WHERE id=?2)
+             WHERE id=?1 AND manual_status_line IS NULL",
             ids,
         )?;
         // Before the survivor takes over the project: only one open thread may own it.
@@ -283,9 +292,14 @@ impl WorkDb {
             "UPDATE coordinator_threads SET created_at=?2 WHERE id=?1",
             params![survivor, thread.created_at],
         )?;
-        let mut thread = save_thread(&tx, &thread)?;
-        thread.status_line = status::project(&tx, &thread)?;
         let thread = save_thread(&tx, &thread)?;
+        // Written directly: `save_thread` keeps the stored line under a manual
+        // override, which would hide the override just carried over.
+        tx.execute(
+            "UPDATE coordinator_threads SET status_line=?2 WHERE id=?1",
+            params![survivor, status::project(&tx, &thread)?],
+        )?;
+        let thread = read_thread(&tx, &survivor)?.context("surviving thread missing")?;
         tx.execute(
             "INSERT INTO coordinator_history_turn_products (turn_uid,product_id)
              SELECT DISTINCT i.turn_uid,p.product_id FROM coordinator_thread_items i

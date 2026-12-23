@@ -1,4 +1,4 @@
-use super::coordinator_threads_tests::{history, link, task, thread};
+use super::coordinator_threads_tests::{history, link, project, task, thread};
 use super::*;
 use boss_protocol::{
     CoordinatorThreadCreationTrigger as Trigger, CoordinatorThreadLinkKind as LinkKind,
@@ -147,6 +147,50 @@ fn a_retired_id_keeps_resolving_to_its_survivor() {
             .len(),
         1
     );
+}
+
+#[test]
+fn merging_keeps_a_status_set_by_hand() {
+    let (_dir, db) = crate::test_support::open_db();
+    let product = create_test_product(&db);
+    for id in ["keep", "gone", "later"] {
+        db.save_coordinator_thread(&thread(id, &product.id)).unwrap();
+    }
+    db.rename_coordinator_thread("gone", "Cache rollout", Some("Waiting on vendor"), 150)
+        .unwrap();
+
+    let merged = db.merge_coordinator_threads("keep", "gone", 200).unwrap().unwrap();
+    assert_eq!(merged.thread.status_line, "Waiting on vendor");
+    assert_eq!(
+        db.refresh_coordinator_thread_status_line("keep", 210).unwrap(),
+        "Waiting on vendor"
+    );
+
+    // The survivor's own status wins over the absorbed one.
+    db.rename_coordinator_thread("later", "Cache rollout", Some("Paused"), 220)
+        .unwrap();
+    let merged = db.merge_coordinator_threads("keep", "later", 230).unwrap().unwrap();
+    assert_eq!(merged.thread.status_line, "Waiting on vendor");
+}
+
+#[test]
+fn unlinking_after_a_merge_still_removes_a_derived_project_link() {
+    let (_dir, db) = crate::test_support::open_db();
+    let product = create_test_product(&db);
+    let parent = project(&db, &product.id);
+    let filed = task(&db, &product.id, Some(&parent.id));
+    db.save_coordinator_thread(&thread("keep", &product.id)).unwrap();
+    let mut gone = thread("gone", &product.id);
+    let work_item = link(LinkKind::WorkItem, &filed.id);
+    gone.links = vec![work_item.clone()];
+    db.save_coordinator_thread(&gone).unwrap();
+
+    let merged = db.merge_coordinator_threads("keep", "gone", 200).unwrap().unwrap();
+    assert_eq!(merged.thread.links.len(), 2);
+    let (untagged, ..) = db
+        .untag_coordinator_thread_cli("keep", Some(&work_item), None, 210)
+        .unwrap();
+    assert!(untagged.links.is_empty(), "{:?}", untagged.links);
 }
 
 #[test]
