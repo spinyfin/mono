@@ -958,6 +958,11 @@ pub struct WaitProposalPayload {
     pub waiting_on: Option<String>,
 }
 
+/// Key a `run_done` payload carries when the worker says the stop was caused
+/// by something a plain re-run could get past (`--temporary-failure`). It is
+/// read straight from the stored payload, so it is not a struct field.
+pub const RUN_DONE_TEMPORARY_FAILURE_KEY: &str = "temporary_failure";
+
 /// Maximum duration of a single `wait` declaration, in seconds (2 hours).
 pub const WAIT_MAX_DURATION_SECS: u64 = 2 * 60 * 60;
 
@@ -2066,6 +2071,11 @@ pub enum ChoiceDisposition {
     /// port-sized revision on the same PR. Only the engine's
     /// architectural-mismatch card carries it; workers cannot request it.
     RewriteOntoBase,
+    /// Engine-reserved: the option the owner answers by typing. The text
+    /// arrives as [`OperatorAnswer::Text`], is added to the item's brief, and
+    /// a run is queued. Picking the label without text is refused. Only the
+    /// engine's stop card carries it.
+    Reply,
 }
 
 impl ChoiceDisposition {
@@ -2091,6 +2101,7 @@ impl ChoiceDisposition {
             Self::RetryCi => "retry_ci",
             Self::ForceMerge => "force_merge",
             Self::RewriteOntoBase => "rewrite_onto_base",
+            Self::Reply => "reply",
         }
     }
 
@@ -2125,7 +2136,8 @@ impl ChoiceDisposition {
             | Self::ArchiveRevision
             | Self::ForceMerge
             | Self::RewriteOntoBase
-            | Self::RemoveDependency => ChoiceDispositionEffect::OwnerOnly,
+            | Self::RemoveDependency
+            | Self::Reply => ChoiceDispositionEffect::OwnerOnly,
         }
     }
 }
@@ -2283,6 +2295,13 @@ impl OperatorAnswerType {
             Self::MultipleChoice { options, .. } => options.iter().find(|option| option.label == choice),
             _ => None,
         }
+    }
+
+    /// Whether one of the options is answered by typing
+    /// ([`ChoiceDisposition::Reply`]).
+    pub fn accepts_typed_reply(&self) -> bool {
+        matches!(self, Self::MultipleChoice { options, .. }
+            if options.iter().any(|option| option.disposition == ChoiceDisposition::Reply))
     }
 
     /// Look up the structured disposition for `choice`, when present.
@@ -2493,7 +2512,9 @@ impl OperatorAnswerType {
                 OperatorAnswer::YesNo { .. },
             ) => Ok(()),
             (Self::MultipleChoice { choices, .. }, OperatorAnswer::MultipleChoice { value }) => {
-                if choices.contains(value) {
+                if self.choice_disposition(value) == Some(ChoiceDisposition::Reply) {
+                    Err(format!("`{value}` is answered by typing a reply"))
+                } else if choices.contains(value) {
                     Ok(())
                 } else {
                     Err(format!("`{value}` is not one of the offered choices"))
@@ -2520,6 +2541,20 @@ impl OperatorAnswerType {
             }
             (Self::PerItemChoice { .. }, _) => {
                 Err("this question is answered by choosing an option for each listed item".into())
+            }
+            (_, OperatorAnswer::Text { value }) => {
+                if !self.accepts_typed_reply() {
+                    Err("this question does not accept a typed answer".into())
+                } else if value.trim().is_empty() {
+                    Err("the typed answer is empty".into())
+                } else if value.chars().count() > Self::MAX_CHOICE_ADDENDUM_CHARS {
+                    Err(format!(
+                        "the typed answer is longer than {} characters",
+                        Self::MAX_CHOICE_ADDENDUM_CHARS
+                    ))
+                } else {
+                    Ok(())
+                }
             }
             (_, OperatorAnswer::PerItemChoice { .. }) => Err("this question does not accept per-item choices".into()),
             (Self::MultipleChoice { .. }, OperatorAnswer::YesNo { .. }) => {
@@ -2721,6 +2756,11 @@ pub enum OperatorAnswer {
     PerItemChoice {
         choices: std::collections::BTreeMap<String, String>,
     },
+    /// The owner's own words, for a question with a
+    /// [`ChoiceDisposition::Reply`] option.
+    Text {
+        value: String,
+    },
 }
 
 /// The open question projected onto a task for board and detail readers.
@@ -2846,7 +2886,9 @@ impl std::fmt::Display for OperatorQuestionError {
                     Some(OperatorAnswer::YesNo { value }) => {
                         write!(f, ", recorded answer: {}", if *value { "yes" } else { "no" })?;
                     }
-                    Some(OperatorAnswer::MultipleChoice { value }) => write!(f, ", recorded answer: {value}")?,
+                    Some(OperatorAnswer::MultipleChoice { value } | OperatorAnswer::Text { value }) => {
+                        write!(f, ", recorded answer: {value}")?
+                    }
                     Some(OperatorAnswer::PerItemChoice { choices }) => {
                         let summary = choices
                             .iter()

@@ -56,6 +56,10 @@ pub fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
          explanation. A declaration that carries a question is its own blocker record: do NOT also file \
          `{boss} propose blocked`, because that raises a separate attention item the answer never clears.\n\
          \n\
+         A blocked declaration with no question asks the repo owner for direction. Add \
+         `--temporary-failure` only when the blocker was temporary (an outage, a flaky host) and running \
+         again unchanged could succeed; only then does the card offer a plain re-run.\n\
+         \n\
          ### Not yet: wait for human confirmation\n\
          \n\
          When Yes proceeds now and No waits for a person to confirm a named condition, use \

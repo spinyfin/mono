@@ -786,6 +786,12 @@ pub(crate) struct RunDoneArgs {
     #[arg(long)]
     summary: String,
 
+    /// With `--outcome blocked` and no question: the blocker was temporary (an
+    /// outage, a timeout, a rate limit), so running again unchanged could work.
+    /// Only then is the owner offered a plain re-run.
+    #[arg(long, conflicts_with = "question")]
+    temporary_failure: bool,
+
     /// One specific decision in everyday words, without internal symbols,
     /// types, unrelated code file paths, API names, or review jargon; name
     /// the file, hosts and command only when the owner must do a human-only
@@ -1401,6 +1407,14 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
             // `boss_protocol::run_done_question_criterion`.
             if let (Some(criterion), Some(object)) = (criterion, payload.as_object_mut()) {
                 object.insert("criterion".to_owned(), serde_json::Value::String(criterion));
+            }
+            if args.temporary_failure
+                && let Some(object) = payload.as_object_mut()
+            {
+                object.insert(
+                    boss_protocol::RUN_DONE_TEMPORARY_FAILURE_KEY.to_owned(),
+                    serde_json::Value::Bool(true),
+                );
             }
             // So do the changes bound to answers; see
             // `boss_protocol::run_done_answer_actions`.

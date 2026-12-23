@@ -6,6 +6,7 @@ use super::*;
 use crate::gatekeeper::{GatekeeperIngressOutcome, GatekeeperTxSinks, task_description_sha256};
 use crate::gatekeeper_guard::{ACTOR, refuse};
 use crate::prerequisite_question::RestartOptions;
+use crate::stop_card_pairing::StopCard;
 use boss_protocol::{
     ChoiceDisposition, DECLARED_INCOMPLETE_DETAIL_PREFIX, DECLARED_INCOMPLETE_QUESTION_ID_PREFIX,
     GatekeeperDisposition, GatekeeperRefusal as Refusal, OperatorAnswerType, OperatorQuestion, OperatorQuestionView,
@@ -38,7 +39,13 @@ pub(crate) fn forward_requires_decision(conn: &Connection) -> Result<bool> {
 /// True when a forwarded headline is still the generic "what next" stop card.
 pub(crate) fn is_generic_stop_headline(text: &str) -> bool {
     let text = text.trim().to_lowercase();
-    text == GENERIC_STOP_HEADLINE.to_lowercase()
+    [
+        GENERIC_STOP_HEADLINE,
+        boss_stop_card::OPEN_HEADLINE,
+        boss_stop_card::TEMPORARY_HEADLINE,
+    ]
+    .iter()
+    .any(|generic| text == generic.to_lowercase())
         || text.ends_with("what next?")
         || text.ends_with("what should happen next?")
         || (text.contains("could not finish") && text.contains("what should happen next"))
@@ -260,9 +267,26 @@ fn without_summary(diagnostic: &str, summary: &str) -> String {
     rest
 }
 
+/// The card raised before stops were paired with their questions; still used
+/// while `single_stop_decision_card` is off.
+fn edit_brief_card(supplemental: &str, summary: &str) -> OperatorQuestion {
+    OperatorQuestion {
+        text: GENERIC_STOP_HEADLINE.into(),
+        answer_type: OperatorAnswerType::multiple_choice(vec![
+            boss_protocol::OperatorChoiceOption::new("Re-run as is", ChoiceDisposition::Restart),
+            boss_protocol::OperatorChoiceOption::new("Edit brief and re-run", ChoiceDisposition::Resume),
+            boss_protocol::OperatorChoiceOption::new("Park", ChoiceDisposition::Park),
+        ]),
+        explanation: format!(
+            "Context:\nThe worker stopped because it could not complete the work. Re-run as is queues a new run with the current brief. Edit brief and re-run opens the brief editor; saving a changed brief queues the run. Park keeps the row without starting more work.\nRecommendation:\nReview the worker's explanation before choosing whether the brief needs to change.\nDetails:\n{supplemental}Worker explanation (verbatim):\n{summary}"
+        ),
+    }
+}
+
 /// Returns the hold reason when a decision was created. The terminal write and
 /// decision share a transaction, so a crash cannot leave a failed run without it.
 pub(crate) fn raise_in_tx(
+    db: &WorkDb,
     tx: &rusqlite::Transaction<'_>,
     execution_id: &str,
     route_to_coordinator: bool,
@@ -285,18 +309,19 @@ pub(crate) fn raise_in_tx(
     if work_item_is_human_driven(tx, &task.id)? {
         return Ok(None);
     }
-    let proposal: Option<(String, String)> = tx
+    let proposal: Option<(String, String, Option<bool>)> = tx
         .query_row(
-            "SELECT id, json_extract(payload_json, '$.summary') FROM worker_proposals
+            "SELECT id, json_extract(payload_json, '$.summary'),
+                json_extract(payload_json, '$.temporary_failure') FROM worker_proposals
          WHERE execution_id = ?1 AND kind = 'run_done' AND state = 'applied'
            AND json_extract(payload_json, '$.outcome') = 'blocked'
            AND json_extract(payload_json, '$.question') IS NULL
          ORDER BY created_at DESC, id DESC LIMIT 1",
             [execution_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let Some((proposal_id, summary)) = proposal else {
+    let Some((proposal_id, summary, temporary_failure)) = proposal else {
         return Ok(None);
     };
     // Keep companion blocker declarations and engine diagnostics alongside the
@@ -324,16 +349,31 @@ pub(crate) fn raise_in_tx(
     if exists {
         return Ok(None);
     }
-    let question = OperatorQuestion {
-        text: "The worker could not finish. What should happen next?".into(),
-        answer_type: OperatorAnswerType::multiple_choice(vec![
-            boss_protocol::OperatorChoiceOption::new("Re-run as is", ChoiceDisposition::Restart),
-            boss_protocol::OperatorChoiceOption::new("Edit brief and re-run", ChoiceDisposition::Resume),
-            boss_protocol::OperatorChoiceOption::new("Park", ChoiceDisposition::Park),
-        ]),
-        explanation: format!(
-            "Context:\nThe worker stopped because it could not complete the work. Re-run as is queues a new run with the current brief. Edit brief and re-run opens the brief editor; saving a changed brief queues the run. Park keeps the row without starting more work.\nRecommendation:\nReview the worker's explanation before choosing whether the brief needs to change.\nDetails:\n{supplemental}Worker explanation (verbatim):\n{summary}"
-        ),
+    let mut merged = None;
+    let question = if crate::stop_card_pairing::enabled(tx)? {
+        let temporary_failure = temporary_failure == Some(true);
+        let details = format!("{supplemental}Worker explanation (verbatim):\n{summary}");
+        match crate::stop_card_pairing::card_for_stop(tx, &task, execution_id, temporary_failure, &details)? {
+            StopCard::Raise { question, gap } => {
+                merged = gap;
+                question
+            }
+            StopCard::Settle { question, gap, answer } => {
+                crate::stop_card_pairing::settle_in_tx(
+                    db,
+                    sinks.pending,
+                    tx,
+                    &task.id,
+                    execution_id,
+                    &question,
+                    &gap,
+                    &answer,
+                )?;
+                return Ok(Some("owner_answer_applied".into()));
+            }
+        }
+    } else {
+        edit_brief_card(&supplemental, &summary)
     };
     let payload =
         serde_json::json!({"declared_incomplete": true, "summary": summary, "question": question}).to_string();
@@ -360,6 +400,9 @@ pub(crate) fn raise_in_tx(
         _ => return Ok(None),
     };
     let id = format!("{DECLARED_INCOMPLETE_QUESTION_ID_PREFIX}{question_id}");
+    if let Some(gap) = merged {
+        crate::origin_gaps::adopt_card_in_tx(tx, &gap, &id, &now_string())?;
+    }
     tx.execute(
         "UPDATE operator_questions SET id = ?2 WHERE id = ?1",
         params![question_id, id],
@@ -489,14 +532,17 @@ pub(crate) fn resolve_coordinator_in_tx(
         !rerun || !already_retried(tx, &task)?,
         "This unchanged brief was already retried; forward to the owner."
     );
+    let action = if rerun { "Re-run as is" } else { "Park" };
+    anyhow::ensure!(
+        !crate::stop_card_pairing::is_paired(tx, &question.id)?,
+        "This card carries an owner decision; forward it to the owner."
+    );
     tx.execute(
         "UPDATE operator_questions SET status = 'answered', answered_by = ?4,
         answer_json = ?2, answered_at = ?3 WHERE id = ?1 AND status = 'pending_gatekeeper'",
         params![
             question.id,
-            serde_json::to_string(&boss_protocol::OperatorAnswer::MultipleChoice {
-                value: if rerun { "Re-run as is" } else { "Park" }.into(),
-            })?,
+            serde_json::to_string(&boss_protocol::OperatorAnswer::MultipleChoice { value: action.into() })?,
             now_string(),
             crate::gatekeeper_guard::ACTOR
         ],
@@ -563,9 +609,10 @@ impl WorkDb {
         };
         let mut pending = PendingEvents::new();
         let mut preserved = Vec::new();
-        let mut count = 0;
+        let mut count = crate::stop_card_pairing::reconcile_in_tx(&mut pending, &tx)?;
         for execution in executions {
             if raise_in_tx(
+                self,
                 &tx,
                 &execution,
                 background_coordinator,

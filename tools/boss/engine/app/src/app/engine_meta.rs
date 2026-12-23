@@ -501,7 +501,8 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 return;
             }
             if (name == boss_feature_flags::HUMAN_ANSWER_GUARDS_FLAG
-                || name == boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG)
+                || name == boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG
+                || name == boss_feature_flags::SINGLE_STOP_DECISION_CARD_FLAG)
                 && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
             {
                 send_work_error(&sink, &request_id, &err);
@@ -984,7 +985,8 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 return;
             }
             if (name == boss_feature_flags::HUMAN_ANSWER_GUARDS_FLAG
-                || name == boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG)
+                || name == boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG
+                || name == boss_feature_flags::SINGLE_STOP_DECISION_CARD_FLAG)
                 && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
             {
                 send_work_error(&sink, &request_id, &err);

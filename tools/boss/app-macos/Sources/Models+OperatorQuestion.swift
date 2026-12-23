@@ -77,6 +77,9 @@ struct OperatorQuestion: Hashable {
     /// The options of a `.multipleChoice` or `.perItemChoice` question, in
     /// the engine's order; empty for every other answer type.
     var choices: [String] = []
+    /// The entry of `choices` the engine expects typed words for (its `reply`
+    /// option); the card draws a text field above that button.
+    var replyChoice: String? = nil
     /// Items on a `.perItemChoice` question, each independently choosing one
     /// of `choices`; empty for every other answer type.
     var choiceItems: [OperatorChoiceItem] = []
@@ -154,6 +157,7 @@ struct OperatorQuestion: Hashable {
             optionLabels = AnswerOptionLabels.parse(answerTypeDict["option_labels"])
         }
         var choices: [String] = []
+        var replyChoice: String? = nil
         var choiceItems: [OperatorChoiceItem] = []
         var bulkLabels: [String] = []
         if answerType == .multipleChoice || answerType == .perItemChoice {
@@ -168,6 +172,10 @@ struct OperatorQuestion: Hashable {
                   !wireChoices.contains(where: { $0.isEmpty })
             else { return nil }
             choices = wireChoices
+            let options = (answerTypeDict["options"] as? [[String: Any]]) ?? []
+            replyChoice = options.first { $0["disposition"] as? String == "reply" }
+                .flatMap { $0["label"] as? String }
+                .flatMap { choices.contains($0) ? $0 : nil }
         }
         if answerType == .perItemChoice {
             guard let wireItems = answerTypeDict["items"] as? [[String: Any]], !wireItems.isEmpty else {
@@ -217,6 +225,7 @@ struct OperatorQuestion: Hashable {
             runSummary: dict["run_summary"] as? String,
             prerequisiteTask: prerequisiteTask,
             choices: choices,
+            replyChoice: replyChoice,
             choiceItems: choiceItems,
             bulkLabels: bulkLabels,
             optionLabels: optionLabels,
@@ -350,6 +359,8 @@ enum OperatorAnswer: Equatable {
     case multipleChoice(String)
     /// One chosen option per item id on a per-item choice question.
     case perItemChoice([String: String])
+    /// The owner's typed words, for a question with a `replyChoice`.
+    case text(String)
 
     var wirePayload: [String: Any] {
         switch self {
@@ -359,6 +370,8 @@ enum OperatorAnswer: Equatable {
             return ["kind": "multiple_choice", "value": value]
         case .perItemChoice(let choices):
             return ["kind": "per_item_choice", "choices": choices]
+        case .text(let value):
+            return ["kind": "text", "value": value]
         }
     }
 }
@@ -441,6 +454,8 @@ struct OperatorQuestionPresentation: Equatable {
     /// The options of a multiple-choice or per-item choice question; empty for
     /// a Yes/No question, which keeps its Yes / No buttons.
     var choices: [String] = []
+    /// The choice answered by typing, drawn as a text field and a button.
+    var replyChoice: String? = nil
     /// Items on a per-item choice question; empty for other question types.
     var choiceItems: [OperatorChoiceItem] = []
     /// Optional one-click bulk labels aligned with `choices` for multi-item cards.
@@ -489,6 +504,7 @@ extension OperatorQuestionPresentation {
             runSummary: question.runSummary,
             prerequisiteTask: question.prerequisiteTask,
             choices: question.choices,
+            replyChoice: question.replyChoice,
             choiceItems: question.choiceItems,
             bulkLabels: question.bulkLabels,
             optionLabels: question.optionLabels,

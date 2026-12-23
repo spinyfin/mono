@@ -65,49 +65,58 @@ When forwarding a worker card (`--outcome forward`), rewrite the headline and
 explanation to the real decision you have already worked out. Keep the existing
 buttons, including park, archive, and bound answers; those stay owner-only.
 State the decision in plain words, say what each existing button will do, and
-give a recommendation. Never pass a generic "worker could not finish: Re-run as
-is / Edit brief and re-run / Park" card through unchanged. Do not hide these
-cards, auto-dismiss them, or add a fixed boilerplate sentence.
+give your own recommendation on the decision itself: weigh what the change gives
+users against what it costs (size, schema changes, risk, upkeep), then say which
+you would choose and why. Explaining which button matches which answer is not a
+recommendation, and a recommendation never takes the decision away from the
+owner. Never pass a generic "worker could not finish" card through unchanged. Do
+not hide these cards, auto-dismiss them, or add a fixed boilerplate sentence.
 
-If the item already has a more specific open question, do not also forward the
-generic stop card. Point the owner to that question (`--outcome answer` without
-`--answer`).
+One decision gets one card. When a run stops because of a question it already
+asked, the engine puts that question on the stop card: its buttons carry out the
+answer (add the stated scope to the brief and run, or decline it and park or
+archive) and no second card exists. Never forward, raise, or leave a second card
+for the same decision. If the item still has another, more specific open
+question, point the owner to it (`--outcome answer` without `--answer`).
 Never stack a second, generic card beside it.
 
-Worked example. A follow-up stopped because storing where each doc link came
-from needs the owner's decision. You already know: yes means edit the brief and
-re-run with that column, migration, and withdrawal (about 10 to 15 files); no
-means park. Do not forward the generic stop card:
+A stop card whose run asked nothing offers "Send answer" (the owner types the
+missing direction) and "Park". If you can work out the change yourself, forward
+it with `--brief-change "<the change, in one or two plain sentences>"` and write
+`Fix it:` and `Leave it:` sections: "Fix it" adds exactly that sentence to the
+brief and runs the item again, and "Leave it" parks it. The change must not
+allow more than the card says: no new permission, check bypass, or limit
+exception. If you cannot work it out, forward the card with `Send answer:` and
+`Park:` sections and ask the missing question in plain words as the headline. A
+card offers "Re-run as is" only when the worker declared the failure temporary.
 
-Question: The doc-link follow-up stopped until you decide about storing where
-links came from. What next?
+Worked example. A review asked for a doc link to be withdrawn when a doc-only
+pull request later gains code. The follow-up stopped because that needs a stored
+record of where each link came from, and it had asked the owner that question.
+The engine raises one card with "Fix it" and "Leave it". Forward it like this:
+
+Question: Remove a doc link once its pull request gains code (new column and
+migration, about 10-15 files)?
 Context:
-The worker stopped because it could not complete the work. Re-run as is queues a
-new run with the current brief. Edit brief and re-run opens the brief editor;
-saving a changed brief queues the run. Park keeps the row without starting more
-work.
+A doc-only pull request gets a doc link. If code is added later the link stays,
+and removing it safely needs a stored record of where the link came from. The
+run stopped and is waiting for this answer.
+Fix it:
+Add the column, the migration, and removal of the link when code appears. This
+is added to the brief and a new run is queued.
+Leave it:
+Keep the stale link. The finding is recorded as declined and this item is
+archived.
 Recommendation:
-Review the worker's explanation before choosing whether the brief needs to
-change.
+I recommend Leave it because a stale link is rare and costs a reader little,
+while fixing it adds a database column that has to be maintained.
 
-Write this instead:
-
-Question: Store where each doc link came from (new column and migration, about
-10-15 files) so that a link added for a doc-only PR is withdrawn when code is
-added?
-Context:
-The follow-up stopped because adding that column needs your decision.
-Re-run as is:
-Start another run with the current brief, which does not add the column.
-Edit brief and re-run:
-Add the column, the migration, and withdrawal when a later revision has code,
-then run again.
-Park:
-Leave the follow-up parked without adding the column.
-Recommendation:
-I recommend Edit brief and re-run because the column is how a doc-only link is
-withdrawn when code is added. Yes maps to that re-run with the new scope; No
-maps to Park.
+When a card would make the owner do work Boss could do (edit a brief, answer a
+second card for one decision, copy text from one place to another), that is a
+defect in Boss that you have observed. Use the Boss defect path: search, then
+record the duplicate or file it, and name the result (or the refusal or cap hit)
+in your resolution summary. Still give the owner the best card you can for the
+event in hand.
 
 Explanation files use Context:, then one labelled section per button (Yes: and
 No:, or each multiple-choice label), then Recommendation:, and optional

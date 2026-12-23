@@ -14,20 +14,20 @@ enum ForwardedDecisionComponentScene {
                 ? "Native clients can publish previously loaded parents without a transaction pin or publication fence."
                 : "The compatibility assertion remains outside the patch; disposition requires owner confirmation."
             let rawQuestion = incomplete
-                ? "The worker could not finish. What should happen next?"
+                ? "The worker could not finish. What should the next run do differently?"
                 : "Accept the scope decision?"
             let rawExplanation = "Context:\nThe worker stopped before completing the requested change.\nRecommendation:\nThe repo owner should decide; see the coordinator event audit.\nDetails:\n" + rawReport
             let rewrittenQuestion = incomplete
-                ? "Which cleanup approach should we use?"
+                ? "Remove a doc link once its pull request gains code (new column and migration, about 10-15 files)?"
                 : "Should the compatibility test be fixed in this PR?"
             let rewrittenExplanation = incomplete
-                ? "Context:\nCleaning up the shared history can interrupt commands already running. The worker could not make the current approach safe.\nRecommendation:\nEdit brief and re-run to choose a different cleanup approach.\nDetails:\nA command that loaded the old history can still save it after cleanup."
+                ? "Context:\nA pull request that only changes docs gets a doc link. If a later change adds code, the link stays. The run stopped and is waiting for this answer.\nFix it:\nRecord where each link came from and remove it when code appears.\n\nAdded to the brief: Record where each doc link came from, with a new column and migration, and remove the link when the pull request gains code.\nLeave it:\nShip without it. The finding is recorded as declined and this item is archived.\nRecommendation:\nI recommend Leave it because the stale link is rare and low impact, and the schema cost is real.\nDetails:\nThe follow-up has no pull request of its own."
                 : "Context:\nThe compatibility test has not been added to this change. You can require it here or accept the proposed deferral.\nRecommendation:\nFix in this PR so the behavior is covered before release.\nDetails:\nThe missing test covers older clients."
             let question = OperatorQuestionPresentation(
                 questionID: incomplete ? "oq_incomplete_capture" : "capture-scope",
                 text: rewrittenQuestion, explanation: rewrittenExplanation, askedAt: "",
                 answerInFlight: false, errorMessage: nil,
-                choices: incomplete ? ["Re-run as is", "Edit brief and re-run", "Park"] : ["Fix in this PR", "Accept deferral"],
+                choices: incomplete ? ["Fix it", "Leave it"] : ["Fix in this PR", "Accept deferral"],
                 provenance: OperatorQuestionProvenance(
                     gatekeeperEventID: "capture-forward", origin: .rewritten,
                     decisionSummary: "The repo owner should decide; see the coordinator event audit.",

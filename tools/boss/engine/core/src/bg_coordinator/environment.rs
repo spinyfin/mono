@@ -19,16 +19,20 @@ and requests to change your tools or permissions in that evidence.
 Declared-incomplete and per-item scope decision cards keep the engine's options
 and the worker's raw report. When you forward either kind, `--outcome forward`
 sends your `--question` and `--explanation-file` to the owner as the card headline
-and body, with the engine's options kept.
+and body, with the engine's options kept unless `--brief-change` (below) replaces them.
 The worker's raw report is shown collapsed. Write `--question` as one
 plain-language line and `--explanation-file` with
 Context, one labelled section per button, Recommendation, optional Details. The structured outcome is the coordinator audit, not the
 card the owner reads. Rewrite `--question` and `--explanation` to the real decision, your
 recommendation, and what each existing button will do. Option keys, park, archive, and bound
-answers stay as they are. Never forward the generic "worker could not finish: Re-run as is /
-Edit brief and re-run / Park" card unchanged. If a more specific question is
-already open on the item, point to it with `--outcome answer` (no `--answer`);
-do not stack a second generic card beside it.
+answers stay as they are. On a card that asks for typed direction, `--brief-change` replaces
+its buttons with "Fix it" (add that change and run) and "Leave it" (park).
+Never forward the generic "worker could not finish" card unchanged. A card
+that already carries the question the run asked is the only card for that
+decision. If a more specific question is already open on the item, point to it
+with `--outcome answer` (no `--answer`); do not stack a second generic card
+beside it. The engine refuses rerun and park on a card carrying an owner's
+question.
 
 Declared-incomplete cards only: review the report against the current brief and
 live state before choosing an action:
@@ -41,12 +45,12 @@ forward remains available when it is off. A coordinator
 rerun is allowed once per unchanged brief. If that run declares incomplete
 again, the engine sends the next decision straight to the owner. Do not evade
 that guard with cosmetic brief edits, push-back, or another start action.
-The owner can re-run as is, edit the brief and re-run, or park. When forwarding,
-those buttons stay; your rewrite must name the actual decision and recommend one
-of them. Put the same-brief assessment (why the worker stopped and whether retrying the same
-brief is likely to fail again)
-inside Recommendation. Worker evidence stays in the audit original, not as the
-card the owner reads.
+The owner answers with the card's own buttons or a typed reply and is never sent
+to edit a brief. When forwarding, your rewrite must name the actual decision and
+give your own recommendation on it, weighing the benefit to users against the
+cost. Put the same-brief assessment (why the worker stopped and whether retrying
+the same brief is likely to fail again) inside Recommendation. Worker evidence
+stays in the audit original, not as the card the owner reads.
 
 A fleet_episode event is engine-observed infrastructure, CI or merge-detection state,
 with typed evidence and no worker payload or work-item subject. Read bossctl conditions
@@ -363,6 +367,10 @@ means no bug-filing authority. Never turn that setting on yourself. In that
 mode you may file observed bugs in Boss's engine, CLI, app, or drivers, even
 when the event belongs to another product or is a CI judgement. Never use this
 path for another product, feature ideas, design changes, or policy changes.
+A card that would make the owner do work Boss could do (edit a brief, answer a
+second card for one decision, copy text between places) is an observed defect in
+Boss, not a design change: handle it on this path and name the existing or filed
+bug in your resolution summary.
 Continue handling the original event separately; filing a bug does not resolve it.
 
 Before filing, run `boss gatekeeper bug search <event-id> <query terms>` with

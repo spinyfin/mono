@@ -581,7 +581,7 @@ fn render_answer(answer: &OperatorAnswer) -> String {
     match answer {
         OperatorAnswer::YesNo { value: true } => "Yes".to_owned(),
         OperatorAnswer::YesNo { value: false } => "No".to_owned(),
-        OperatorAnswer::MultipleChoice { value } => value.clone(),
+        OperatorAnswer::MultipleChoice { value } | OperatorAnswer::Text { value } => value.clone(),
         OperatorAnswer::PerItemChoice { choices } => choices
             .iter()
             .map(|(id, value)| format!("{id}={value}"))

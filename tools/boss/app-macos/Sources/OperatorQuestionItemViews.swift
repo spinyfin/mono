@@ -276,6 +276,18 @@ struct OperatorQuestionItemChoiceButtons: View {
 /// Shared interaction state for immediate single-item answers and batched answers.
 struct OperatorItemAnswerState {
     private(set) var selections: [String: String] = [:]
+    /// Unsent typed answers by question id, so the card and sheet share one draft.
+    var replyDrafts: [String: String] = [:]
+
+    func reply(to question: OperatorQuestionPresentation) -> String {
+        (replyDrafts[question.questionID] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func sendReply(_ question: OperatorQuestionPresentation, onAnswer: ((OperatorAnswer) -> Void)?) {
+        let reply = reply(to: question)
+        guard !question.answerInFlight, question.replyChoice != nil, !reply.isEmpty else { return }
+        onAnswer?(.text(reply))
+    }
 
     func showsSubmit(_ question: OperatorQuestionPresentation) -> Bool {
         question.choiceItems.count > 1

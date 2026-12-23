@@ -37,6 +37,35 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertNotEqual(snapshot.operatorQuestion?.runSummary, question.explanation)
     }
 
+    func testReplyOptionIsAnsweredWithTheTypedWords() throws {
+        let question = try XCTUnwrap(OperatorQuestion.parse([
+            "id": "oq_incomplete_1",
+            "text": "The worker could not finish. What should the next run do differently?",
+            "answer_type": [
+                "kind": "multiple_choice",
+                "choices": ["Send answer", "Park"],
+                "options": [
+                    ["label": "Send answer", "disposition": "reply"],
+                    ["label": "Park", "disposition": "park"],
+                ],
+            ] as [String: Any],
+            "asked_at": "1790000000",
+        ]))
+        XCTAssertEqual(question.replyChoice, "Send answer")
+        let presentation = OperatorQuestionPresentation(question: question, answerInFlight: false, errorMessage: nil)
+
+        var state = OperatorItemAnswerState()
+        var answers: [OperatorAnswer] = []
+        state.replyDrafts[question.id] = "  \n"
+        state.sendReply(presentation) { answers.append($0) }
+        XCTAssertEqual(answers, [], "a blank draft answers nothing")
+
+        state.replyDrafts[question.id] = " Keep the link. \n"
+        state.sendReply(presentation) { answers.append($0) }
+        XCTAssertEqual(answers, [.text("Keep the link.")])
+        XCTAssertEqual(answers[0].wirePayload as? [String: String], ["kind": "text", "value": "Keep the link."])
+    }
+
     func testParsePerItemQuestionKeepsItemFileDetailAndSubject() throws {
         let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
         var payload = basePayload()

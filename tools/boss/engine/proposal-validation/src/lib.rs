@@ -473,6 +473,21 @@ pub fn validate_payload_with_options(
                     }
                 }
             });
+            let temporary_failure = reader
+                .raw(boss_protocol::RUN_DONE_TEMPORARY_FAILURE_KEY)
+                .is_some_and(|value| {
+                    let claimed = value.as_bool();
+                    if claimed.is_none() {
+                        reader.error("temporary_failure", "temporary_failure must be true or false");
+                    } else if claimed == Some(true) && (outcome != Some(RunDoneOutcome::Blocked) || question.is_some())
+                    {
+                        reader.error(
+                            "temporary_failure",
+                            "temporary_failure is only valid with outcome `blocked` and no owner question",
+                        );
+                    }
+                    claimed == Some(true)
+                });
             reader.finish()?;
             let canonical = to_json(&RunDoneProposalPayload {
                 outcome: outcome.unwrap_or(RunDoneOutcome::Blocked),
@@ -492,10 +507,15 @@ pub fn validate_payload_with_options(
                 boss_protocol::ANSWER_ACTIONS_KEY,
                 (!answer_actions.is_empty()).then(|| serde_json::json!(answer_actions)),
             );
-            with_side_key(
+            let canonical = with_side_key(
                 canonical,
                 boss_protocol::RUN_DONE_MAIN_RED_KEY,
                 main_red.and_then(|c| serde_json::to_value(c).ok()),
+            );
+            with_side_key(
+                canonical,
+                boss_protocol::RUN_DONE_TEMPORARY_FAILURE_KEY,
+                temporary_failure.then_some(Value::Bool(true)),
             )
         }
         ProposalKind::Wait => {

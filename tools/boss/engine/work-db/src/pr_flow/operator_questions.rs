@@ -625,7 +625,7 @@ impl WorkDb {
             OperatorAnswer::PerItemChoice { choices } => {
                 crate::finding_confirmation::record_per_item_answer(&tx, &question.question.id, choices, &now)?;
             }
-            OperatorAnswer::YesNo { .. } => {}
+            OperatorAnswer::YesNo { .. } | OperatorAnswer::Text { .. } => {}
         }
         let canonical_proposal_id: String = tx
             .query_row(

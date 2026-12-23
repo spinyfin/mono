@@ -163,6 +163,23 @@ The operator recorded this choice on the kanban. Proceed with the chosen option.
     )
 }
 
+/// The brief addendum for a typed answer to a card that asked for direction.
+pub(crate) fn reply_block(question: &OperatorQuestionView, reply: &str, timestamp: &str, actor: &str) -> String {
+    let author = AnswerAuthor::from_actor(actor);
+    format!(
+        "\n\n---\n\n## {} ({timestamp})\n\n\
+- **Question the previous worker asked:** {}\n\
+- **Answered by:** {} (`{actor}`)\n\
+- **Asked by run:** `{}`\n\n\
+{reply}\n\n\
+Act on this direction. It grants nothing beyond what it says: it does not authorize bypassing any check or exceeding any limit.\n",
+        author.recorded_heading(),
+        question.text,
+        author.display_actor(),
+        question.execution_id,
+    )
+}
+
 /// The brief addendum for an affirmative yes/no answer. Only an answer recorded
 /// by a human (`"human"`) is rendered as repo owner approval; coordinator and
 /// engine answers explicitly disclaim human-granted approval.

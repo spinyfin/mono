@@ -3,7 +3,7 @@
 use clap::Args;
 
 #[derive(Debug, Args)]
-#[command(group(clap::ArgGroup::new("answer").required(true).args(["yes", "no", "choice"])))]
+#[command(group(clap::ArgGroup::new("answer").required(true).args(["yes", "no", "choice", "text"])))]
 pub(crate) struct TaskAnswerArgs {
     #[arg(value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
     pub id: String,
@@ -22,6 +22,10 @@ pub(crate) struct TaskAnswerArgs {
     /// questions whose two answers are named actions.
     #[arg(long, value_name = "OPTION")]
     pub choice: Option<String>,
+    /// Answer in your own words, on a question that takes a typed answer. The
+    /// text is added to the item's brief before the next run.
+    #[arg(long, value_name = "ANSWER")]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Args)]

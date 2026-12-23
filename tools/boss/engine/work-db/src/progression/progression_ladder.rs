@@ -1166,6 +1166,7 @@ pub(crate) fn answer_in_tx(
         boss_protocol::ChoiceDisposition::Resume
         | boss_protocol::ChoiceDisposition::ForceMerge
         | boss_protocol::ChoiceDisposition::RewriteOntoBase
+        | boss_protocol::ChoiceDisposition::Reply
         | boss_protocol::ChoiceDisposition::RemoveDependency
         | boss_protocol::ChoiceDisposition::Restart
         | boss_protocol::ChoiceDisposition::ArchiveRevision

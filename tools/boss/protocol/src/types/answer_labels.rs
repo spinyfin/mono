@@ -112,7 +112,7 @@ impl OperatorAnswerType {
             (Some(labels), OperatorAnswer::YesNo { value: true }) => format!("{} (yes)", labels.yes),
             (Some(labels), OperatorAnswer::YesNo { value: false }) => format!("{} (no)", labels.no),
             (None, OperatorAnswer::YesNo { value }) => (if *value { "Yes" } else { "No" }).to_owned(),
-            (_, OperatorAnswer::MultipleChoice { value }) => value.clone(),
+            (_, OperatorAnswer::MultipleChoice { value } | OperatorAnswer::Text { value }) => value.clone(),
             (_, OperatorAnswer::PerItemChoice { choices }) => choices
                 .iter()
                 .map(|(id, value)| format!("{id}={value}"))
