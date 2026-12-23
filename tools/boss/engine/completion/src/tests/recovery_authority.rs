@@ -885,6 +885,48 @@ async fn restarted_wait_and_worker_signal_block_direct_and_automatic_completion(
     }
 }
 
+/// The poller labels its metadata-only finalize differently from the Stop
+/// path so recovery accounting can tell them apart, but both must persist the
+/// canonical `completion_source`, with recovery-only inference on or off.
+#[tokio::test]
+async fn poller_metadata_only_finalize_stores_the_canonical_completion_source() {
+    for recovery_only in [true, false] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
+        db.mark_execution_metadata_fix_confirmed(&execution_id).unwrap();
+        let verifier = StubBranchVerifier::ok("boss/exec_parent");
+        verifier.set_head_oid(Ok("old-head".into())).await;
+        let flags = if recovery_only {
+            recovery_flags(workspace.path())
+        } else {
+            legacy_inference_flags(workspace.path())
+        };
+        let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+        let handler = handler
+            .with_feature_flags(flags)
+            .with_recovery_liveness(Arc::new(FixedLiveness(RecoveryWorkerLiveness::Dead)))
+            .with_branch_verifier(verifier)
+            .with_pr_state_checker(open_pr_checker())
+            .with_merge_probe(Arc::new(FixedStateProbe(PrLifecycleState::Open(
+                boss_observation_contracts::OpenPrStatus::clean(),
+            ))))
+            .with_max_review_cycles(0);
+
+        let outcome = handler.recheck_for_pr(&execution_id).await;
+
+        let execution = db.get_execution(&execution_id).unwrap();
+        assert!(
+            !execution.status.is_live(),
+            "recovery_only={recovery_only}: {outcome:?}"
+        );
+        assert_eq!(
+            execution.completion_source.as_deref(),
+            Some(boss_protocol::execution_completion_source::METADATA_ONLY_FIX),
+            "recovery_only={recovery_only}"
+        );
+    }
+}
+
 struct GatedConflictAfterCleanProbe {
     calls: std::sync::atomic::AtomicUsize,
     entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,

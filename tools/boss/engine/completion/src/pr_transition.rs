@@ -536,7 +536,7 @@ impl WorkerCompletionHandler {
             "pr_recheck" => cs::PR_RECHECK_DETECT,
             "stop_conflict_cleared" => cs::STOP_CONFLICT_CLEARED,
             "stop_ci_cleared" => cs::STOP_CI_CLEARED,
-            "metadata_only_fix" => cs::METADATA_ONLY_FIX,
+            "metadata_only_fix" | "pr_recheck_metadata" => cs::METADATA_ONLY_FIX,
             "stop_satisfied_merged" => cs::STOP_SATISFIED_MERGED,
             "stop_satisfied_clean" => cs::STOP_SATISFIED_CLEAN,
             "run_undeclared_pr" => cs::RUN_UNDECLARED_PR,
