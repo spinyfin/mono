@@ -5,11 +5,13 @@
 # ../README.md, "Version and fork changes"). One tree serves the hub, Linux workers,
 # and macOS workers; Darwin-only code is cfg-gated on Linux.
 #
-#   build-worker.sh [--role worker|hub] --src <dir> --out <dir> [--prepare-only]
+#   build-worker.sh [--role worker|hub|both] --src <dir> --out <dir> [--prepare-only]
 #
 #   --role          Which binary's test gate and fixture to run: a worker's
-#                   (the default) or the hub's. The hub runs on Linux, so it is
-#                   built on the hub's host.
+#                   (the default), the hub's, or both. The hub runs on Linux,
+#                   so it is built on the hub's host. `both` is Linux only: one
+#                   checkout compiles the binary once, runs the hub's and the
+#                   worker's gates, and also copies the result to <out>/hub.
 #   --src           Checkout to build in. Created if missing: the pinned fork
 #                   commit is fetched and stamped. If it exists it must be that
 #                   commit with only the build stamp applied; anything different
@@ -57,7 +59,8 @@ while [[ $# -gt 0 ]]; do
     *) die "unknown argument: $1" ;;
   esac
 done
-[[ "$role" == "worker" || "$role" == "hub" ]] || die "--role must be worker or hub"
+[[ "$role" == "worker" || "$role" == "hub" || "$role" == "both" ]] ||
+  die "--role must be worker, hub or both"
 [[ -n "$src" ]] || die "--src is required"
 [[ "$prepare_only" == 1 || "$verify_only" == 1 || -n "$out" ]] || die "--out is required"
 
@@ -77,59 +80,61 @@ reported_version="${NATIVELINK_VERSION}+spinyfin.${NATIVELINK_COMMIT:0:12}"
 #     sandbox on these hosts does not let pass, so its tests are named one by
 #     one and filtered.
 #   - Linux hub: matches spinyfin/nativelink's Linux CI gate.
+hub_linux_tests=(
+  //nativelink-service:integration_tests/bytestream_server_test_test
+  //nativelink-service:integration_tests/cas_server_test_test
+  //nativelink-config:integration_tests/json5_test_test
+  //nativelink-config:unit_test
+  //nativelink-store:integration_tests/size_partitioning_store_test_test
+  //nativelink-store:integration_tests/shard_store_test_test
+  //nativelink-store:integration_tests/grpc_store_test_test
+  //nativelink-store:integration_tests/grpc_wire_test_test
+  //nativelink-store:integration_tests/zstd_store_test_test
+  //nativelink-store:integration_tests/compression_store_test_test
+  //nativelink-store:unit_test
+  //nativelink-util:integration_tests/store_trait_test_test
+  //nativelink-util:integration_tests/metrics_test_test
+  //nativelink-util:integration_tests/workload_metrics_test_test
+  //nativelink-util:integration_tests/workload_admission_test_test
+  //nativelink-scheduler:integration_tests/workload_completion_test_test
+  //nativelink-scheduler:integration_tests/execution_active_count_test_test
+  //nativelink-scheduler:integration_tests/simple_scheduler_state_manager_test_test
+  //nativelink-scheduler:integration_tests/worker_running_operations_report_test_test
+  //nativelink-service:integration_tests/ac_server_test_test
+  //nativelink-service:integration_tests/ac_server_workload_metrics_test_test
+  //nativelink-util:integration_tests/cache_size_metrics_test_test
+  //nativelink-util:integration_tests/evicting_map_test_test
+  //nativelink-store:integration_tests/cache_metrics_store_test_test
+  //nativelink-store:integration_tests/cache_metrics_remove_metrics_test_test
+  //nativelink-store:integration_tests/cache_events_test_test
+  //nativelink-store:integration_tests/filesystem_store_test_test
+  //nativelink-store:integration_tests/completeness_checking_store_test_test
+  //nativelink-service:integration_tests/hub_cpu_default_test_test
+  //nativelink-service:integration_tests/hub_store_lookups_test_test
+  //nativelink-store:integration_tests/filesystem_store_startup_test_test
+  //:nativelink_test
+  //:nativelink_signal_test
+)
+worker_darwin_tests=(
+  //nativelink-util:integration
+  //nativelink-worker:integration
+)
+worker_linux_tests=(
+  //nativelink-store:integration_tests/filesystem_store_test_test
+  //nativelink-worker:integration_tests/running_actions_manager_test_test
+  --test_arg=download_to_directory
+  --test_arg=variant
+  --test_arg=forget_if_missing
+)
+
+# Each suite is one `bazel test` invocation. A --test_arg applies to every
+# target in its invocation, so the Linux worker's filters must never share one
+# with the hub's tests: they would silently run almost none of them.
 case "${role}-${platform}" in
-  hub-Linux)
-    role_tests=(
-      //nativelink-service:integration_tests/bytestream_server_test_test
-      //nativelink-service:integration_tests/cas_server_test_test
-      //nativelink-config:integration_tests/json5_test_test
-      //nativelink-config:unit_test
-      //nativelink-store:integration_tests/size_partitioning_store_test_test
-      //nativelink-store:integration_tests/shard_store_test_test
-      //nativelink-store:integration_tests/grpc_store_test_test
-      //nativelink-store:integration_tests/grpc_wire_test_test
-      //nativelink-store:integration_tests/zstd_store_test_test
-      //nativelink-store:integration_tests/compression_store_test_test
-      //nativelink-store:unit_test
-      //nativelink-util:integration_tests/store_trait_test_test
-      //nativelink-util:integration_tests/metrics_test_test
-      //nativelink-util:integration_tests/workload_metrics_test_test
-      //nativelink-util:integration_tests/workload_admission_test_test
-      //nativelink-scheduler:integration_tests/workload_completion_test_test
-      //nativelink-scheduler:integration_tests/execution_active_count_test_test
-      //nativelink-scheduler:integration_tests/simple_scheduler_state_manager_test_test
-      //nativelink-scheduler:integration_tests/worker_running_operations_report_test_test
-      //nativelink-service:integration_tests/ac_server_test_test
-      //nativelink-service:integration_tests/ac_server_workload_metrics_test_test
-      //nativelink-util:integration_tests/cache_size_metrics_test_test
-      //nativelink-util:integration_tests/evicting_map_test_test
-      //nativelink-store:integration_tests/cache_metrics_store_test_test
-      //nativelink-store:integration_tests/cache_metrics_remove_metrics_test_test
-      //nativelink-store:integration_tests/cache_events_test_test
-      //nativelink-store:integration_tests/filesystem_store_test_test
-      //nativelink-store:integration_tests/completeness_checking_store_test_test
-      //nativelink-service:integration_tests/hub_cpu_default_test_test
-      //nativelink-service:integration_tests/hub_store_lookups_test_test
-      //nativelink-store:integration_tests/filesystem_store_startup_test_test
-      //:nativelink_test
-      //:nativelink_signal_test
-    )
-    ;;
-  worker-Darwin)
-    role_tests=(
-      //nativelink-util:integration
-      //nativelink-worker:integration
-    )
-    ;;
-  worker-Linux)
-    role_tests=(
-      //nativelink-store:integration_tests/filesystem_store_test_test
-      //nativelink-worker:integration_tests/running_actions_manager_test_test
-      --test_arg=download_to_directory
-      --test_arg=variant
-      --test_arg=forget_if_missing
-    )
-    ;;
+  hub-Linux) suites=(hub_linux_tests) ;;
+  worker-Darwin) suites=(worker_darwin_tests) ;;
+  worker-Linux) suites=(worker_linux_tests) ;;
+  both-Linux) suites=(worker_linux_tests hub_linux_tests) ;;
   *)
     die "unsupported role/platform combination: ${role} on ${platform}; workers are built on macOS and Linux, the hub on Linux"
     ;;
@@ -225,7 +230,7 @@ PY
 # as a working-tree edit so the checkout verification below covers it, written
 # here because the fork's BUILD.bazel omits version.
 stamp_version() {
-  if [[ "$role" == "hub" ]]; then
+  if [[ "$role" != "worker" ]]; then
     # Compile the real deployment config into the HTTP/2 ByteStream regression.
     # Keep one source of truth for the store stack and compression capability.
     cp "$script_dir/hub.json5" "$1/nativelink-service/tests/data/mono-hub.json5"
@@ -340,7 +345,13 @@ echo "--- [build-worker] building and running the tests for ${role} on ${platfor
   # Signing credentials are used only after Bazel has produced the binary.
   unset BOSS_DEVELOPER_ID_P12_BASE64 BOSS_DEVELOPER_ID_P12_PASSWORD
   unset BOSS_CODESIGN_KEYCHAIN_PASSWORD APP_STORE_CONNECT_PRIVATE_KEY
-  nativelink_bazel test -c opt --remote_download_outputs=toplevel "${role_tests[@]}" //:nativelink
+  # The invocations share one output base and build configuration, so
+  # //:nativelink compiles in the first and is up to date afterwards.
+  for suite in "${suites[@]}"; do
+    # macOS's bash has no namerefs.
+    eval "suite_args=(\"\${${suite}[@]}\")"
+    nativelink_bazel test -c opt --remote_download_outputs=toplevel "${suite_args[@]}" //:nativelink
+  done
 )
 [[ "$verify_only" != 1 ]] || exit 0
 
@@ -415,7 +426,16 @@ mv -f "$stage/nativelink" "$out/nativelink"
 mv -f "$stage/nativelink.sha256" "$out/nativelink.sha256"
 echo "--- [build-worker] built $out/nativelink"
 echo "${reported}, sha256 $(cut -d' ' -f1 "$out/nativelink.sha256")"
-if [[ "$role" == "hub" ]]; then
+if [[ "$role" == "both" ]]; then
+  mkdir -p "$out/hub"
+  cp -p "$out/nativelink" "$out/hub/nativelink"
+  cp -p "$out/nativelink.sha256" "$out/hub/nativelink.sha256"
+  digest="$(cut -d' ' -f1 "$out/nativelink.sha256")"
+  [[ "$(sha256sum "$out/hub/nativelink" | cut -d' ' -f1)" == "$digest" ]] ||
+    die "the hub copy differs from the worker binary"
+  echo "--- [build-worker] $out/hub/nativelink is identical to $out/nativelink, sha256 $digest"
+  echo "The hub and every ${platform} worker must run this exact file: compare the digest after copying it."
+elif [[ "$role" == "hub" ]]; then
   echo "The hub must run this exact file: compare the digest after copying it."
 else
   echo "Every ${platform} worker must run this exact file: compare the digest after copying it."
