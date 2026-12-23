@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Reading, Status, result_status};
-use crate::cell::{balanced_object_literal, js_call_sites, literal_command, object_literal_string_field};
+use crate::cell::{
+    JsToken, JsTokenKind, balanced_object_literal, js_call_sites, js_tokens, literal_command,
+    object_literal_string_field,
+};
 
 const POLL_CALL: &str = "write_stdin";
 const CALLS: &[&str] = &["exec_command", "shell", POLL_CALL];
@@ -123,7 +126,7 @@ pub fn plan_cell_script(source: &str) -> Option<CellPlan> {
     }
     let mut parser = Parser {
         source,
-        tokens: tokenize(source)?,
+        tokens: js_tokens(source)?,
         at: 0,
         plan: CellPlan {
             calls: Vec::new(),
@@ -164,96 +167,6 @@ pub fn has_multiple_command_calls(source: &str) -> bool {
     exec_sites == 1 && !crate::cell::write_stdin_session_ids_from_script(source).is_empty()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Word,
-    /// String, template or number.
-    Literal,
-    Punct(u8),
-}
-
-#[derive(Clone, Copy)]
-struct Token {
-    kind: Kind,
-    start: usize,
-    end: usize,
-}
-
-/// Tokenise, treating each string and template as one literal. `None` for
-/// anything this cannot lex reliably, including a bare `/` (regex or
-/// division) and an unterminated literal or comment.
-fn tokenize(source: &str) -> Option<Vec<Token>> {
-    let bytes = source.as_bytes();
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || !b.is_ascii();
-    let mut tokens = Vec::new();
-    let mut at = 0;
-    while at < bytes.len() {
-        let byte = bytes[at];
-        let start = at;
-        let kind = if byte.is_ascii_whitespace() {
-            at += 1;
-            continue;
-        } else if byte == b'/' {
-            match bytes.get(at + 1) {
-                Some(b'/') => at += source[at..].find('\n').unwrap_or(source.len() - at),
-                Some(b'*') => at += 2 + source[at + 2..].find("*/")? + 2,
-                _ => return None,
-            }
-            continue;
-        } else if matches!(byte, b'"' | b'\'' | b'`') {
-            at = skip_quoted(bytes, at)?;
-            Kind::Literal
-        } else if is_word(byte) {
-            while at < bytes.len() && is_word(bytes[at]) {
-                at += 1;
-            }
-            if byte.is_ascii_digit() {
-                Kind::Literal
-            } else {
-                Kind::Word
-            }
-        } else {
-            at += 1;
-            Kind::Punct(byte)
-        };
-        tokens.push(Token { kind, start, end: at });
-    }
-    Some(tokens)
-}
-
-/// The offset just past the string or template opening at `at`.
-fn skip_quoted(bytes: &[u8], mut at: usize) -> Option<usize> {
-    let quote = bytes[at];
-    at += 1;
-    while at < bytes.len() {
-        match bytes[at] {
-            b'\\' => at += 2,
-            b if b == quote => return Some(at + 1),
-            b'$' if quote == b'`' && bytes.get(at + 1) == Some(&b'{') => {
-                let mut depth = 0usize;
-                at += 1;
-                loop {
-                    match *bytes.get(at)? {
-                        b'"' | b'\'' | b'`' => {
-                            at = skip_quoted(bytes, at)?;
-                            continue;
-                        }
-                        b'{' => depth += 1,
-                        b'}' => depth -= 1,
-                        _ => {}
-                    }
-                    at += 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-            }
-            _ => at += 1,
-        }
-    }
-    None
-}
-
 #[derive(Clone)]
 enum Binding {
     One(Slot),
@@ -271,7 +184,7 @@ impl From<Binding> for Print {
 
 struct Parser<'a> {
     source: &'a str,
-    tokens: Vec<Token>,
+    tokens: Vec<JsToken>,
     at: usize,
     /// The calls and prints read so far.
     plan: CellPlan,
@@ -282,7 +195,7 @@ impl<'a> Parser<'a> {
     fn peek(&self, punct: u8) -> bool {
         self.tokens
             .get(self.at)
-            .is_some_and(|token| token.kind == Kind::Punct(punct))
+            .is_some_and(|token| token.kind == JsTokenKind::Punct(punct))
     }
 
     fn eat(&mut self, punct: u8) -> bool {
@@ -295,12 +208,15 @@ impl<'a> Parser<'a> {
         self.eat(punct).then_some(())
     }
 
-    fn text(&self, token: Token) -> &'a str {
+    fn text(&self, token: JsToken) -> &'a str {
         &self.source[token.start..token.end]
     }
 
     fn word(&mut self) -> Option<&'a str> {
-        let token = *self.tokens.get(self.at).filter(|token| token.kind == Kind::Word)?;
+        let token = *self
+            .tokens
+            .get(self.at)
+            .filter(|token| token.kind == JsTokenKind::Word)?;
         self.at += 1;
         Some(self.text(token))
     }
@@ -309,7 +225,7 @@ impl<'a> Parser<'a> {
         let found = self
             .tokens
             .get(self.at)
-            .is_some_and(|token| token.kind == Kind::Word && self.text(*token) == word);
+            .is_some_and(|token| token.kind == JsTokenKind::Word && self.text(*token) == word);
         self.at += usize::from(found);
         found
     }
@@ -323,9 +239,9 @@ impl<'a> Parser<'a> {
         let mut depth = 0usize;
         loop {
             match self.tokens.get(self.at)?.kind {
-                Kind::Punct(b'(' | b'[' | b'{') => depth += 1,
-                Kind::Punct(b')' | b']' | b'}') if depth == 0 => return Some(()),
-                Kind::Punct(b')' | b']' | b'}') => depth -= 1,
+                JsTokenKind::Punct(b'(' | b'[' | b'{') => depth += 1,
+                JsTokenKind::Punct(b')' | b']' | b'}') if depth == 0 => return Some(()),
+                JsTokenKind::Punct(b')' | b']' | b'}') => depth -= 1,
                 _ => {}
             }
             self.at += 1;
@@ -384,7 +300,9 @@ impl<'a> Parser<'a> {
             self.skip_to_close()?;
             self.at += 1;
         } else {
-            self.tokens.get(self.at).filter(|token| token.kind == Kind::Literal)?;
+            self.tokens
+                .get(self.at)
+                .filter(|token| token.kind == JsTokenKind::Literal)?;
             self.at += 1;
         }
         Some(())

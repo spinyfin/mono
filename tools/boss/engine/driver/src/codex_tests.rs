@@ -2399,3 +2399,51 @@ fn ci_watch_publication_head_survives_codex_output_envelopes() {
             .is_none()
     );
 }
+
+#[test]
+fn applying_a_replica_controls_the_batched_results_switch() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("replica.toml");
+
+    std::fs::write(&path, "codex_batched_command_results = false\n").unwrap();
+    apply_batched_command_results_flag(&path);
+    assert!(!batched_command_results_switch_enabled());
+
+    std::fs::write(&path, "").unwrap();
+    apply_batched_command_results_flag(&path);
+    assert!(batched_command_results_switch_enabled());
+}
+
+#[test]
+fn ci_watch_publication_head_survives_a_failed_batched_sibling() {
+    use boss_engine_codex_rollout::batch::{Batch, is_batch_response, plan_cell_script};
+
+    let driver = CodexDriver::default();
+    let script = r#"const results = await Promise.all([
+  tools.exec_command({cmd: "grep -q missing /dev/null"}),
+  tools.exec_command({cmd: "cube pr create --branch ci-watch"}),
+]);
+for (const result of results) text(result);"#;
+    let mut batch = Batch::new(plan_cell_script(script).expect("planned"));
+    batch.complete_cell(&[
+        serde_json::json!({"chunk_id":"a","exit_code":1,"output":""}).to_string(),
+        serde_json::json!({
+            "chunk_id":"b",
+            "exit_code":0,
+            "output":"https://github.com/example/repo/pull/41\n",
+        })
+        .to_string(),
+    ]);
+    let response = batch.response().expect("a batch response");
+    assert!(is_batch_response(&response));
+    assert_eq!(response["exit_code"], 1);
+
+    let input = serde_json::json!({
+        "command": "grep -q missing /dev/null\ncube pr create --branch ci-watch",
+    });
+    let feed = driver
+        .pr_url_capture_feed("Bash", &input, &response)
+        .expect("a failed sibling must not suppress PR URL capture");
+    assert_eq!(feed.output_text, response["output"].as_str().unwrap());
+    assert!(feed.output_text.contains("https://github.com/example/repo/pull/41"));
+}

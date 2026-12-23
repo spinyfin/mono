@@ -1023,6 +1023,7 @@ fn replica_switches_apply_codex_batched_command_results_flag() {
     let path = boss_engine_driver::github_repo_admin_guard::replica_path(&socket);
     let flags = boss_feature_flags::FeatureFlagsStore::new(path);
     assert!(!flags.peek_enabled(boss_feature_flags::CODEX_BATCHED_COMMAND_RESULTS_FLAG));
+    assert!(!boss_engine_driver::codex::batched_command_results_switch_enabled());
 
     // Restore default on for the process.
     let mut env_on = BTreeMap::from([(
@@ -1031,6 +1032,7 @@ fn replica_switches_apply_codex_batched_command_results_flag() {
     )]);
     super::materialise_feature_flags_replica(&mut env_on, Some(&socket), None).unwrap();
     super::apply_replica_switches(&env_on);
+    assert!(boss_engine_driver::codex::batched_command_results_switch_enabled());
 }
 
 #[test]

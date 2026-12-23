@@ -25,6 +25,20 @@ use serde_json::{Value, json};
 
 use crate::cell::parse_cell_output;
 
+/// Marker on the synthesized tool response for a multi-command cell. It lets
+/// consumers that gate on a single command's exit status (PR-URL capture)
+/// tell a batch response from an ordinary failed command, whose nonzero
+/// status really does make its output unreliable.
+pub const BATCH_RESPONSE_MARKER: &str = "boss_batched";
+
+/// Whether `value` is the synthesized tool response for a multi-command cell.
+pub fn is_batch_response(value: &Value) -> bool {
+    value
+        .get(BATCH_RESPONSE_MARKER)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// What one result block says about a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
@@ -198,6 +212,16 @@ impl Batch {
             .all(|command| matches!(command.state, CommandState::Exited(_)))
     }
 
+    /// How many commands have a terminal result. The driver compares this
+    /// before and after one output record to tell whether the record carried
+    /// a newly finished command.
+    pub fn exited_count(&self) -> usize {
+        self.commands
+            .iter()
+            .filter(|command| matches!(command.state, CommandState::Exited(_)))
+            .count()
+    }
+
     /// The commands not yet exited, one per line, when that is a strict and
     /// fully named subset of the cell's commands.
     pub fn open_commands(&self) -> Option<String> {
@@ -227,10 +251,12 @@ impl Batch {
         });
         let failed = codes.clone().find(|code| *code != 0);
         let all_known = codes.count() == self.commands.len();
-        Some(match failed.or(all_known.then_some(0)) {
-            Some(exit_code) => json!({"output": output, "exit_code": exit_code}),
-            None => json!({"output": output}),
-        })
+        let mut response = json!({"output": output});
+        response[BATCH_RESPONSE_MARKER] = json!(true);
+        if let Some(exit_code) = failed.or(all_known.then_some(0)) {
+            response["exit_code"] = json!(exit_code);
+        }
+        Some(response)
     }
 }
 

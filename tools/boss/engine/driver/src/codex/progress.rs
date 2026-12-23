@@ -54,6 +54,8 @@ fn canonical_rollout_tool_call(item_type: &str, payload: &Map<String, Value>) ->
             tool_input,
             issues_command,
             open_poll: None,
+            poll_printed: Vec::new(),
+            multi_origin_poll: false,
             batch: cell_plan.map(|plan| match plan {
                 boss_engine_codex_rollout::batch::CellScriptPlan::Planned(plan) => CallBatch::from_plan(plan),
                 boss_engine_codex_rollout::batch::CellScriptPlan::UnplannedMultiCommand => CallBatch::UnplannedCommands,

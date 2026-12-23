@@ -665,6 +665,23 @@ fn js_ident_boundary_at(source: &str, at: usize) -> bool {
     !preceding.is_ascii_alphanumeric() && preceding != '_' && preceding != '$'
 }
 
+/// A lexical token for the cell-script plan parser: a word, a literal
+/// (string, template or number) or one ASCII punctuation byte. Spans are byte
+/// offsets into the original source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JsTokenKind {
+    Word,
+    Literal,
+    Punct(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct JsToken {
+    pub(crate) kind: JsTokenKind,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
 /// Last significant token seen by [`JsLexer`], used only to tell a regex
 /// literal from division, and a `{` from an object literal vs a statement
 /// block.
@@ -715,6 +732,115 @@ impl<'a> JsLexer<'a> {
             last: LastJsToken::Start,
             frames: Vec::new(),
         }
+    }
+
+    /// The next token the cell-script plan parser needs. This is the same
+    /// lexer as [`Self::next_code`], but literals are reported as single
+    /// spans (a template literal is one token, substitutions included)
+    /// instead of being skipped as code.
+    fn next_token(&mut self) -> Result<Option<JsToken>, ()> {
+        while let Some((at, ch)) = self.chars.next() {
+            let kind = match ch {
+                '/' => match self.chars.peek().map(|&(_, next)| next) {
+                    Some('/') => {
+                        self.chars.next();
+                        skip_js_line_comment(&mut self.chars);
+                        continue;
+                    }
+                    Some('*') => {
+                        self.chars.next();
+                        skip_js_block_comment(&mut self.chars);
+                        continue;
+                    }
+                    _ if self.regex_allowed() => {
+                        skip_js_regex_literal(&mut self.chars);
+                        self.last = LastJsToken::Operand;
+                        JsTokenKind::Literal
+                    }
+                    _ => {
+                        self.last = LastJsToken::Punct('/');
+                        JsTokenKind::Punct(b'/')
+                    }
+                },
+                '"' | '\'' => {
+                    skip_js_quoted_string(&mut self.chars, ch, false);
+                    self.last = LastJsToken::Operand;
+                    JsTokenKind::Literal
+                }
+                '`' => {
+                    let end = template_literal_end(self.source, at).ok_or(())?;
+                    while self.chars.peek().is_some_and(|&(index, _)| index < end) {
+                        self.chars.next();
+                    }
+                    self.last = LastJsToken::Operand;
+                    return Ok(Some(JsToken {
+                        kind: JsTokenKind::Literal,
+                        start: at,
+                        end,
+                    }));
+                }
+                ch if ch.is_whitespace() => continue,
+                '{' => {
+                    self.frames.push(if self.opens_object_literal() {
+                        OpenFrame::Object
+                    } else {
+                        OpenFrame::Block
+                    });
+                    self.last = LastJsToken::Punct('{');
+                    JsTokenKind::Punct(b'{')
+                }
+                '}' => match self.frames.pop() {
+                    Some(OpenFrame::Template) => {
+                        self.skip_template_text();
+                        continue;
+                    }
+                    kind => {
+                        self.last = if kind == Some(OpenFrame::Object) {
+                            LastJsToken::Operand
+                        } else {
+                            LastJsToken::Punct('}')
+                        };
+                        JsTokenKind::Punct(b'}')
+                    }
+                },
+                ')' | ']' => {
+                    self.last = LastJsToken::Operand;
+                    JsTokenKind::Punct(ch as u8)
+                }
+                ch if is_plan_word_char(ch) => {
+                    let mut end = at + ch.len_utf8();
+                    while let Some(&(next_at, next)) = self.chars.peek() {
+                        if !is_plan_word_char(next) {
+                            break;
+                        }
+                        end = next_at + next.len_utf8();
+                        self.chars.next();
+                    }
+                    let digit = ch.is_ascii_digit();
+                    self.last = if digit {
+                        LastJsToken::Operand
+                    } else {
+                        LastJsToken::Word { start: at, end }
+                    };
+                    return Ok(Some(JsToken {
+                        kind: if digit { JsTokenKind::Literal } else { JsTokenKind::Word },
+                        start: at,
+                        end,
+                    }));
+                }
+                ch if ch.is_ascii() => {
+                    self.last = LastJsToken::Punct(ch);
+                    JsTokenKind::Punct(ch as u8)
+                }
+                _ => {
+                    self.last = LastJsToken::Operand;
+                    JsTokenKind::Punct(b'?')
+                }
+            };
+            let end = self.chars.peek().map(|&(index, _)| index).unwrap_or(self.source.len());
+            return Ok(Some(JsToken { kind, start: at, end }));
+        }
+        Ok(None)
     }
 
     /// Whether a `/` here begins a regex literal rather than a division. A
@@ -906,6 +1032,64 @@ impl<'a> JsLexer<'a> {
             }
         }
         None
+    }
+}
+
+/// Whether `ch` continues a plan-parser word. Matches the byte-oriented
+/// rule the parser used before it shared [`JsLexer`]: ASCII identifier
+/// bytes and every non-ASCII character.
+fn is_plan_word_char(ch: char) -> bool {
+    !ch.is_ascii() || ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
+}
+
+/// Byte offset just past the template literal opening at `start`. The scan
+/// uses [`JsLexer`] for `${…}` bodies, so strings, comments, regex literals
+/// and nested templates inside a substitution cannot end it early.
+fn template_literal_end(source: &str, start: usize) -> Option<usize> {
+    let mut at = start + 1;
+    loop {
+        let ch = source.get(at..)?.chars().next()?;
+        match ch {
+            '\\' => {
+                at += ch.len_utf8();
+                at += source.get(at..)?.chars().next()?.len_utf8();
+            }
+            '`' => return Some(at + 1),
+            '$' if source.get(at + 1..).is_some_and(|rest| rest.starts_with('{')) => {
+                let content = at + 2;
+                let mut lexer = JsLexer::new(source.get(content..)?);
+                let mut depth = 1usize;
+                let mut close = None;
+                while let Some((offset, ch)) = lexer.next_code() {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(content + offset + 1);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                at = close?;
+            }
+            _ => at += ch.len_utf8(),
+        }
+    }
+}
+
+/// Every token of `source`, using the shared JavaScript lexer.
+pub(crate) fn js_tokens(source: &str) -> Option<Vec<JsToken>> {
+    let mut lexer = JsLexer::new(source);
+    let mut tokens = Vec::new();
+    loop {
+        match lexer.next_token() {
+            Ok(Some(token)) => tokens.push(token),
+            Ok(None) => return Some(tokens),
+            Err(()) => return None,
+        }
     }
 }
 
