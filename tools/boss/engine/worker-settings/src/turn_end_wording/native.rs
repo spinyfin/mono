@@ -1,7 +1,8 @@
 //! Native waiting policy: strip the end-turn waiting guidance and leave
 //! command waiting to the installed runtime.
 //!
-//! This adds no instructions of its own. Each fragment that tells a worker how
+//! The one instruction it adds is to follow CI with the engine's shared wait,
+//! so that workers do not each poll GitHub. Each fragment that tells a worker how
 //! to wait (declare a wait, end the turn, read the result when next prompted)
 //! is removed, or cut down to the obligation it carried (see CI through, read
 //! the real exit code). If a worker goes idle on a running job, the engine's
@@ -10,6 +11,16 @@
 //! callback, so it is kept as written.
 
 use super::*;
+
+/// Every text that asks for CI to be followed says this. A killed wait loses
+/// nothing: the observations live in the engine, which releases the wait.
+const SHARED_CI_WAIT: &str = "Follow the required checks until they finish with `\"$BOSS_BIN\" pr checks --wait`, not by polling GitHub yourself; if your runtime stops the command first, run it again.";
+
+/// The sentence of the rules file [`SHARED_CI_RULE`] follows, and the sentence
+/// after it, so that a second render finds nothing to replace.
+const RULES_NO_BABYSIT: &str = "`gh pr view` loops either. Finish required post-push artifacts";
+
+const SHARED_CI_RULE: &str = "`gh pr view` loops either. When you are told to follow your PR's CI, use `\"$BOSS_BIN\" pr checks --wait` and do not poll GitHub yourself; a single `gh pr checks` lookup is fine only where that command cannot answer. Finish required post-push artifacts";
 
 /// Kept verbatim while the generic wait sentence inside it is removed.
 const CLAUDE_BG_SENTINEL: &str = "\u{0}claude-background-wait\u{0}";
@@ -29,13 +40,13 @@ pub(super) fn render(text: &str) -> String {
         (STILL_RUNNING_INSTEAD, "wait for a still-running command"),
         (
             QUEUE_HEAD_CI,
-            ". Every captured failed Buildkite job must pass on that exact head. Then run the delivery command below; the engine verifies the jobs itself.",
+            ". Every captured failed Buildkite job must pass on that exact head. Follow those checks until they finish with `\"$BOSS_BIN\" pr checks --wait`, not by polling GitHub yourself (run it again if your runtime stops it), then run the delivery command below; the engine verifies the jobs itself.",
         ),
         (
             CI_RERUN_WAIT,
-            "Publish the rebased head. Once the re-run's required checks have finished:",
+            "Publish the rebased head and follow the re-run with `\"$BOSS_BIN\" pr checks --wait`, not by polling GitHub yourself (run it again if your runtime stops it). Once the re-run's required checks have finished:",
         ),
-        (CI_WAIT, "Follow the required checks until they finish."),
+        (CI_WAIT, SHARED_CI_WAIT),
         (
             REPO_GATE_RUN,
             "Report the commands and their exit codes in your final response.",
@@ -45,8 +56,12 @@ pub(super) fn render(text: &str) -> String {
             "Follow the \"Long-running build and test commands\" section in the worker rules (no shell `timeout`; inspect only this invocation's logs).",
         ),
         (QUEUE_MAIN_ADVANCES, "If main advances, rebase and push again."),
-        (CI_RECHECK, "and check CI again."),
-        (CHECKLEFT_PREAMBLE_CI, "Check CI after pushing"),
+        (CI_RECHECK, "and check CI again the same way."),
+        (
+            CHECKLEFT_PREAMBLE_CI,
+            "Check CI after pushing with `\"$BOSS_BIN\" pr checks --wait`,",
+        ),
+        (RULES_NO_BABYSIT, SHARED_CI_RULE),
     ];
     let mut rendered = without_wait_protocol_section(text);
     for (old, new) in pairs {

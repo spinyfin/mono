@@ -244,11 +244,13 @@ fn live_lane_is_exactly_the_audited_local_only_set() {
             run_id: "run".into(),
             wait: false,
             timeout_secs: None,
+            pushed_head: None,
         },
         FrontendRequest::GetPrChecks {
             run_id: "run".into(),
             wait: true,
             timeout_secs: Some(60),
+            pushed_head: None,
         },
         FrontendRequest::GetCoordinatorHandoff { redeliver: false },
         FrontendRequest::SetDispatchPaused {
@@ -497,6 +499,7 @@ fn pr_checks_wait_leaves_the_bulk_lane_but_stays_replayable() {
         run_id: "run".into(),
         wait,
         timeout_secs,
+        pushed_head: None,
     };
     assert_eq!(
         replay_admission(&checks(false, None)),

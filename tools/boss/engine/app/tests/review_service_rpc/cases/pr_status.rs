@@ -1148,6 +1148,7 @@ async fn call_checks(
             run_id: run_id.to_owned(),
             wait,
             timeout_secs,
+            pushed_head: None,
         },
     )
     .await;
@@ -1851,6 +1852,167 @@ async fn checks_after_update_observes_the_new_published_head() {
 }
 
 #[tokio::test]
+async fn checks_wait_uses_the_workspace_head_when_no_publication_was_observed() {
+    let fx = PrFixture::new();
+    let waiter = tokio::spawn({
+        let server = fx.server_state.clone();
+        let execution = fx.execution_id.clone();
+        async move {
+            let sink = make_session_sink();
+            let ctx = dispatch_with_peer(&server, &sink, Some(self_pid()));
+            pr_status::handle_get_pr_checks(ctx, checks_with_workspace_head(&execution, true)).await;
+            sole_response(&sink).await
+        }
+    });
+    wait_until_declared(&fx.server_state, &fx.execution_id).await;
+    publish_for(
+        &fx.server_state,
+        &fx.pr_url,
+        settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        ),
+    );
+    let view = checks_view(waiter.await.unwrap());
+    assert_eq!(view.outcome, PrChecksOutcome::Pass);
+    assert_eq!(view.head_sha.as_deref(), Some(CHECKS_HEAD));
+    assert_eq!(
+        fx.server_state.ci_observations.announced_head(&fx.pr_url),
+        None,
+        "a caller's head is never written to the shared observations"
+    );
+}
+
+#[tokio::test]
+async fn checks_ignore_the_workspace_head_when_the_flag_is_off() {
+    let fx = PrFixture::new();
+    fx.server_state
+        .feature_flags
+        .set("pr_checks_workspace_head", false)
+        .unwrap();
+    let sink = make_session_sink();
+    let ctx = dispatch_with_peer(&fx.server_state, &sink, Some(self_pid()));
+    pr_status::handle_get_pr_checks(ctx, checks_with_workspace_head(&fx.execution_id, false)).await;
+    let view = checks_view(sole_response(&sink).await);
+    assert_eq!(view.outcome, PrChecksOutcome::NoData);
+    assert!(
+        view.error
+            .as_deref()
+            .is_some_and(|error| error.contains("head is unknown")),
+        "{:?}",
+        view.error
+    );
+}
+
+#[tokio::test]
+async fn checks_wait_fails_when_the_workspace_head_is_not_the_pr_head() {
+    let fx = PrFixture::new();
+    let waiter = tokio::spawn({
+        let server = fx.server_state.clone();
+        let execution = fx.execution_id.clone();
+        async move {
+            let sink = make_session_sink();
+            let ctx = dispatch_with_peer(&server, &sink, Some(self_pid()));
+            let request = FrontendRequest::GetPrChecks {
+                run_id: execution,
+                wait: true,
+                timeout_secs: Some(600),
+                pushed_head: Some(CHECKS_HEAD.to_owned()),
+            };
+            pr_status::handle_get_pr_checks(ctx, request).await;
+            sole_response(&sink).await
+        }
+    });
+    wait_until_declared(&fx.server_state, &fx.execution_id).await;
+    let moved = || {
+        settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD_NEW,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        )
+    };
+    publish_for(&fx.server_state, &fx.pr_url, moved());
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    assert!(!waiter.is_finished(), "a just-completed push gets an allowance");
+
+    tokio::time::pause();
+    tokio::time::advance(boss_observation_contracts::ci_observations::MIN_CI_INTERVAL).await;
+    publish_for(&fx.server_state, &fx.pr_url, moved());
+    let view = checks_view(waiter.await.unwrap());
+    assert_eq!(view.outcome, PrChecksOutcome::Error);
+    assert_eq!(view.head_sha.as_deref(), Some(CHECKS_HEAD_NEW));
+    assert!(
+        view.error
+            .as_deref()
+            .is_some_and(|error| error.contains("differs from workspace pushed head")),
+        "{:?}",
+        view.error
+    );
+}
+
+#[tokio::test]
+async fn checks_prefer_an_announced_head_over_the_callers() {
+    let fx = PrFixture::new();
+    fx.server_state
+        .ci_observations
+        .announce_head(&fx.pr_url, CHECKS_HEAD_NEW);
+    let _keep = fx.server_state.ci_observations.subscribe(&fx.pr_url);
+    publish_for(
+        &fx.server_state,
+        &fx.pr_url,
+        settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD_NEW,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        ),
+    );
+    let sink = make_session_sink();
+    let ctx = dispatch_with_peer(&fx.server_state, &sink, Some(self_pid()));
+    pr_status::handle_get_pr_checks(ctx, checks_with_workspace_head(&fx.execution_id, false)).await;
+    let view = checks_view(sole_response(&sink).await);
+    assert_eq!(view.outcome, PrChecksOutcome::Pass);
+    assert_eq!(view.head_sha.as_deref(), Some(CHECKS_HEAD_NEW));
+}
+
+#[tokio::test]
+async fn checks_ignore_a_malformed_workspace_head() {
+    let fx = PrFixture::new();
+    for head in ["abc123".to_owned(), "z".repeat(40)] {
+        let sink = make_session_sink();
+        let ctx = dispatch_with_peer(&fx.server_state, &sink, Some(self_pid()));
+        let request = FrontendRequest::GetPrChecks {
+            run_id: fx.execution_id.clone(),
+            wait: false,
+            timeout_secs: None,
+            pushed_head: Some(head.clone()),
+        };
+        pr_status::handle_get_pr_checks(ctx, request).await;
+        let view = checks_view(sole_response(&sink).await);
+        assert_eq!(view.outcome, PrChecksOutcome::NoData, "{head}");
+        assert!(
+            view.error
+                .as_deref()
+                .is_some_and(|error| error.contains("head is unknown")),
+            "{head}: {:?}",
+            view.error
+        );
+    }
+}
+
+fn checks_with_workspace_head(run_id: &str, wait: bool) -> FrontendRequest {
+    FrontendRequest::GetPrChecks {
+        run_id: run_id.to_owned(),
+        wait,
+        timeout_secs: wait.then_some(30),
+        pushed_head: Some(CHECKS_HEAD.to_owned()),
+    }
+}
+
+#[tokio::test]
 async fn checks_wait_fails_when_nudge_protection_cannot_be_declared() {
     let fx = PrFixture::new();
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -1892,6 +2054,7 @@ async fn checks_wait_reports_cancelled_when_the_sink_closes() {
             run_id: fx.execution_id.clone(),
             wait: true,
             timeout_secs: Some(30),
+            pushed_head: None,
         },
     ));
     wait_until_declared(&fx.server_state, &fx.execution_id).await;

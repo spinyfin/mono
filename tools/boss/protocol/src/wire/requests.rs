@@ -1044,6 +1044,12 @@ remaining_requests! {
         wait: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u64>,
+        /// The pushed head of the caller's workspace. Used, for this request
+        /// only, when the engine has not observed a publication for the PR:
+        /// some drivers do not report command output, and an engine restart
+        /// forgets announcements. Never replaces an announced head.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pushed_head: Option<String>,
     },
 
     /// Read-only cached fetch of a pull request's unified diff from GitHub

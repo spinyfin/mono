@@ -50,7 +50,7 @@ pub(crate) fn checkleft_preamble_for_launch(checkleft_pinned: bool, options: &cr
     } else {
         sentence.replace(
             "Check CI after pushing, behind `propose wait`,",
-            "Check CI after pushing",
+            "Check CI after pushing with `\"$BOSS_BIN\" pr checks --wait`,",
         )
     }
 }

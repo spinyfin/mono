@@ -175,6 +175,7 @@ async fn fetch_pr_checks(
         run_id: run_id.to_owned(),
         wait: wait && pushed.is_none(),
         timeout_secs: if pushed.is_none() { timeout_secs } else { None },
+        pushed_head: pushed.map(str::to_owned),
     })
     .await?;
     if let (Some(pushed), FrontendEvent::PrChecksResult { checks }) = (pushed, &response) {
@@ -189,6 +190,7 @@ async fn fetch_pr_checks(
                 run_id: run_id.to_owned(),
                 wait: true,
                 timeout_secs,
+                pushed_head: Some(pushed.to_owned()),
             })
             .await;
         }

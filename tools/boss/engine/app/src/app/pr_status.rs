@@ -720,6 +720,7 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
         run_id,
         wait,
         timeout_secs,
+        pushed_head,
     } = req
     else {
         unreachable!()
@@ -802,12 +803,52 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
         None
     };
 
+    // Request-scoped: never written back to the shared observations, so a
+    // caller on a stale checkout cannot move the head other waiters see.
+    let workspace_head = pushed_head.filter(|head| {
+        head.len() == 40
+            && head.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && server_state
+                .feature_flags
+                .is_enabled(boss_feature_flags::PR_CHECKS_WORKSPACE_HEAD_FLAG)
+    });
+    let expected_head = || {
+        server_state
+            .ci_observations
+            .announced_head(&pr_url)
+            .or_else(|| workspace_head.clone())
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let unknown_head_deadline =
         tokio::time::Instant::now() + Duration::from_secs(3).min(Duration::from_secs(timeout_secs));
     let mut last_view: Option<PrChecksView> = None;
+    // When the workspace head was first seen to differ from the observed one.
+    let mut mismatch_since: Option<tokio::time::Instant> = None;
     loop {
-        let announced = server_state.ci_observations.announced_head(&pr_url);
+        // An unannounced workspace head can simply be wrong (the PR moved on
+        // without this checkout), and then no observation will ever match it.
+        // A fetch started after the allowance that still disagrees settles it.
+        if waiting
+            && server_state.ci_observations.announced_head(&pr_url).is_none()
+            && let Some(expected) = workspace_head.as_deref()
+            && let Some((observed, fetched_at)) = interest.observed_head()
+            && observed != expected
+        {
+            let since = *mismatch_since.get_or_insert_with(tokio::time::Instant::now);
+            if fetched_at >= since + WORKSPACE_HEAD_ALLOWANCE {
+                drop(wait_guard);
+                return send_response(
+                    &sink,
+                    &request_id,
+                    FrontendEvent::PrChecksResult {
+                        checks: head_mismatch_view(&pr_url, &observed, expected),
+                    },
+                );
+            }
+        } else {
+            mismatch_since = None;
+        }
+        let announced = expected_head();
         match announced.as_deref() {
             None => {
                 if !waiting || tokio::time::Instant::now() >= unknown_head_deadline {
@@ -829,7 +870,7 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
                         let view = view_from_observation(&pr_url, &observation);
                         last_view = Some(view.clone());
                         if matches!(view.outcome, PrChecksOutcome::Pass | PrChecksOutcome::Fail) {
-                            let announced_now = server_state.ci_observations.announced_head(&pr_url);
+                            let announced_now = expected_head();
                             if announced_now != announced {
                                 continue;
                             }
@@ -909,6 +950,22 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
 }
 
 const SNAPSHOT_FETCH_SECS: u64 = 5;
+
+/// How long GitHub gets to report a just-pushed workspace head before a wait
+/// that has no announced head gives up on it. Shorter than the poll interval,
+/// so the next fetch decides.
+const WORKSPACE_HEAD_ALLOWANCE: Duration = Duration::from_secs(20);
+
+fn head_mismatch_view(pr_url: &str, observed: &str, expected: &str) -> PrChecksView {
+    PrChecksView::builder()
+        .outcome(PrChecksOutcome::Error)
+        .pr_url(pr_url)
+        .head_sha(observed)
+        .error(format!(
+            "PR head {observed} differs from workspace pushed head {expected}; fetch and move the workspace onto the PR's head before checking CI"
+        ))
+        .build()
+}
 
 fn declare_pr_checks_wait(
     server_state: &Arc<ServerState>,
