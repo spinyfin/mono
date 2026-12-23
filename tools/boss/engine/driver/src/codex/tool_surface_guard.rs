@@ -174,6 +174,18 @@ SHELL_FLAG_CLUSTER = re.compile(r"^-[A-Za-z]+$")
 
 # COMMAND_TOKENIZER_FRAGMENT
 # REVIEW_GUIDE_COMMAND_FRAGMENT
+# FEATURE_FLAG_READER_FRAGMENT
+
+# These options are interpreter actions that print information and exit,
+# unlike ordinary options (-E, -s) that still leave a stdin-driven session.
+# Only a sole action is classified here; mixed argument lists still pass
+# through the interactive/program classification below.
+EXIT_ACTIONS = {
+    "node": {"--version", "-v", "--help", "-h"},
+    "python": {"--version", "-V", "--help", "-h"},
+    "python2": {"--version", "-V", "--help", "-h"},
+    "python3": {"--version", "-V", "--help", "-h"},
+}
 
 
 def emit(decision, reason=None):
@@ -301,6 +313,10 @@ def stdin_channel_detail(group, cwd, files_proven):
     if not interpreter:
         return None
 
+    if (len(arguments) == 1 and arguments[0] in EXIT_ACTIONS.get(program, ())
+            and not feature_flag_disabled("interpreter_exit_action_classification")):
+        return None
+
     # `python3 - <<'PY'` and `sqlite3 db < script.sql` read a heredoc or file,
     # not a live session. A shell is excluded: the body it would read is a
     # script the other guards cannot attribute to a command of its own.
@@ -395,6 +411,35 @@ pub fn codex_tool_surface_guard_script() -> String {
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn informational_actions_exit_but_do_not_hide_interactive_commands() {
+        for command in [
+            "node --version",
+            "node -v",
+            "node --help",
+            "python3 -V",
+            "python3 --help",
+            "node --version; pnpm --version",
+            "env node --version",
+        ] {
+            let (decision, reason) = bash(command);
+            assert_eq!(decision, "approve", "{command}: {reason}");
+        }
+        for command in [
+            "node",
+            "node -i",
+            "node --version; node",
+            "node --version && bash",
+            "node -i --version",
+            "node -- --version",
+            "python3 -E",
+            "python3 -i -V",
+        ] {
+            let (decision, reason) = bash(command);
+            assert_eq!(decision, "block", "{command}: {reason}");
+        }
+    }
 
     /// Run the guard against a payload and return its decision.
     fn decide(payload: serde_json::Value) -> (String, String) {

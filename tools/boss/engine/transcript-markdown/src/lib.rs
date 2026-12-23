@@ -39,6 +39,8 @@ use boss_engine_codex_rollout::{
 };
 use serde_json::Value;
 
+mod correlated_calls;
+
 // ── Public types ──────────────────────────────────────────────────────────────
 
 /// A normalized event parsed from one or more lines of a Claude Code JSONL
@@ -283,7 +285,7 @@ fn parse_transcript_claude(jsonl_content: &str) -> Vec<TranscriptEvent> {
 pub fn parse_transcript_values(values: impl IntoIterator<Item = Value>) -> Vec<TranscriptEvent> {
     let mut events = Vec::new();
     let mut seq: u64 = 0;
-    for value in values {
+    for value in correlated_calls::pair(values) {
         events.extend(parse_one_value(&value, &mut seq));
     }
     events

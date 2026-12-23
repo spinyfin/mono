@@ -9,12 +9,25 @@ use boss_ssh_transport::shell_quote;
 use std::{fs, path::Path};
 /// A canonical Boss guard command and its tool matcher, shared by adapters.
 pub(crate) struct Guard {
+    pub name: &'static str,
     pub command: String,
     pub matcher: &'static str,
     /// Execution bound in seconds. Checkleft needs its longer build bound.
     pub timeout_sec: Option<u64>,
     /// Run once on the combined command forms instead of on each inspection pass.
     pub run_once: bool,
+}
+
+pub(crate) fn tool_surface_guard_command(flags: Option<&Path>) -> String {
+    let env = crate::github_repo_admin_guard::codex_extra_env(flags)
+        .into_iter()
+        .map(|(key, value)| format!("{key}={}", shell_quote(&value)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "{env} python3 -c {}",
+        shell_quote(&crate::codex::codex_tool_surface_guard_script())
+    )
 }
 
 /// The five Boss `PreToolUse` guard commands, unchanged from Claude's. Order
@@ -50,6 +63,7 @@ pub(crate) fn guard_commands_with_path_env(
             dir = shell_quote(&data_dir.display().to_string()),
         ));
         out.push(Guard {
+            name: "data-path",
             command: format!(
                 "{env} python3 {script}",
                 env = assignments.join(" "),
@@ -66,6 +80,7 @@ pub(crate) fn guard_commands_with_path_env(
     //     Grok's payload into the Claude dialect the script reads.
     if let Some(guard_script) = &config.git_store_guard_script {
         out.push(Guard {
+            name: "git-store",
             command: crate::git_store_guard::hook_command(guard_script, config.workspace_path.as_deref()),
             matcher: "Bash",
             timeout_sec: None,
@@ -75,6 +90,7 @@ pub(crate) fn guard_commands_with_path_env(
 
     // 2. Boss-launch guard. Always on, all workers.
     out.push(Guard {
+        name: "boss-launch",
         command: BOSS_LAUNCH_GUARD_COMMAND.to_owned(),
         matcher: "Bash",
         timeout_sec: None,
@@ -85,6 +101,7 @@ pub(crate) fn guard_commands_with_path_env(
     //     all workers; controlled at runtime by `github_repo_admin_guard` via
     //     `BOSS_FEATURE_FLAGS_PATH` pointing at the resolved feature-flags file.
     out.push(Guard {
+        name: "github-admin",
         command: crate::github_repo_admin_guard::hook_command(config.feature_flags_path.as_deref()),
         matcher: "Bash",
         timeout_sec: None,
@@ -94,6 +111,7 @@ pub(crate) fn guard_commands_with_path_env(
     // 3. PR-redirect guard. Standard workers only (local + remote).
     if config.is_standard_worker {
         out.push(Guard {
+            name: "pr-redirect",
             command: pr_redirect_guard_command(config.is_revision),
             matcher: "Bash",
             timeout_sec: None,
@@ -106,6 +124,7 @@ pub(crate) fn guard_commands_with_path_env(
         && let Some(checkleft_script) = &config.checkleft_guard_script
     {
         out.push(Guard {
+            name: "checkleft-push",
             command: format!(
                 "python3 {script}",
                 script = shell_quote(&checkleft_script.display().to_string())
@@ -120,6 +139,7 @@ pub(crate) fn guard_commands_with_path_env(
     // Grok's adapter and Antigravity, so these harnesses enforce the same command policy.
     if config.is_reviewer {
         out.push(Guard {
+            name: "reviewer-static-analysis",
             command: REVIEWER_STATIC_ANALYSIS_GUARD_COMMAND.to_owned(),
             matcher: "Bash",
             timeout_sec: None,
@@ -130,6 +150,7 @@ pub(crate) fn guard_commands_with_path_env(
     // 6. Revision PR guard.
     if config.is_revision {
         out.push(Guard {
+            name: "revision-pr",
             command: REVISION_PR_GUARD_COMMAND.to_owned(),
             matcher: "Bash",
             timeout_sec: None,
@@ -139,6 +160,7 @@ pub(crate) fn guard_commands_with_path_env(
 
     if config.is_review_guide {
         out.push(Guard {
+            name: "review-guide",
             command: format!(
                 "python3 -c {}",
                 shell_quote(&crate::codex::codex_review_guide_guard_script())

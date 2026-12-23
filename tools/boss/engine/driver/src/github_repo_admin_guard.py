@@ -165,40 +165,10 @@ def emit(decision, reason=None):
     sys.exit(0)
 
 
+# FEATURE_FLAG_READER_FRAGMENT
+
 def is_guard_disabled():
-    """Return True only when BOSS_FEATURE_FLAGS_PATH explicitly sets the flag false."""
-    path = os.environ.get(FEATURE_FLAGS_PATH_ENV)
-    if not path:
-        return False
-    try:
-        with open(path, "rb") as handle:
-            raw = handle.read()
-    except FileNotFoundError:
-        return False
-    except OSError:
-        # Fail closed (default ON) when the flags file cannot be read.
-        return False
-    try:
-        import tomllib
-        data = tomllib.loads(raw.decode("utf-8"))
-        return data.get(FLAG_NAME) is False
-    except ImportError:
-        pass
-    except Exception:
-        return False
-    try:
-        text = raw.decode("utf-8")
-    except Exception:
-        return False
-    for line in text.splitlines():
-        stripped = line.split("#", 1)[0].strip()
-        if not stripped or "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        key = key.strip().strip('"').strip("'")
-        if key == FLAG_NAME:
-            return value.strip().lower() == "false"
-    return False
+    return feature_flag_disabled(FLAG_NAME)
 
 
 def expand_file_substitutions(token, shell_vars, cwd, written_files):

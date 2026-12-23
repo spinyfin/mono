@@ -1,6 +1,6 @@
 // Local, dependency-free plugin for the pinned opencode ACP runtime.
 import { appendFileSync, chmodSync, readFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -41,7 +41,7 @@ function sanitizeReason(reason, secrets) {
   for (const secret of secrets) {
     if (secret) text = text.replaceAll(secret, "[REDACTED]");
   }
-  return text.length > 4000 ? text.slice(0, 4000) + "..." : text;
+  return text.length > 4000 ? text.slice(0, 2000) + "..." + text.slice(-2000) : text;
 }
 
 // The qualified SDK reads body.type, while Bedrock supplies the exception
@@ -98,6 +98,7 @@ function parseGuardEntry(entry) {
 
 function runGuard(argv, payload, cwd, env, timeoutMs) {
   return new Promise((resolvePromise) => {
+    const started = performance.now();
     const child = spawn(argv[0], argv.slice(1), {
       cwd,
       env,
@@ -105,9 +106,10 @@ function runGuard(argv, payload, cwd, env, timeoutMs) {
       detached: true,
     });
     let stdout = "";
+    let stderr = "";
     let stdoutBytes = 0;
+    let stderrBytes = 0;
     let settled = false;
-    let failed = false;
     const maxBuffer = 1024 * 1024;
     const killGroup = () => {
       if (child.pid) {
@@ -120,37 +122,60 @@ function runGuard(argv, payload, cwd, env, timeoutMs) {
         child.kill("SIGKILL");
       } catch {}
     };
-    const finish = (status) => {
+    const finish = (outcome, code = null, detail = "") => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolvePromise({ ok: !failed && status === 0, stdout });
+      resolvePromise({
+        outcome,
+        code,
+        detail,
+        stdout,
+        stderr: stderrBytes > maxBuffer ? `[guard stderr truncated]\n${stderr}` : stderr,
+        durationMs: Math.round(performance.now() - started),
+      });
     };
-    const abort = () => {
-      failed = true;
+    const abort = (outcome, detail) => {
       killGroup();
       child.stdout.destroy();
       child.stderr.destroy();
-      finish(null);
+      finish(outcome, null, detail);
     };
-    const timer = setTimeout(abort, timeoutMs);
+    const timer = setTimeout(
+      () => abort("timeout", `guard timed out after ${timeoutMs} ms`),
+      timeoutMs,
+    );
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       stdoutBytes += Buffer.byteLength(chunk, "utf8");
       if (stdoutBytes > maxBuffer) {
-        abort();
+        abort("output_limit", "guard failed: stdout exceeded 1 MiB");
         return;
       }
       stdout += chunk;
     });
-    child.stderr.resume();
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      // Stderr was previously discarded. Bound its retained diagnostics without
+      // introducing a new denial for a successful, verbose guard.
+      stderrBytes += Buffer.byteLength(chunk, "utf8");
+      const recent = Buffer.from(stderr + chunk);
+      stderr = recent.subarray(Math.max(0, recent.length - maxBuffer)).toString("utf8");
+    });
     child.stdin.on("error", () => {});
-    child.on("error", () => {
-      failed = true;
-      finish(null);
+    child.on("error", (error) => {
+      finish("crash", null, `guard failed to start: ${error.message}`);
     });
     child.on("close", (code, signal) => {
-      finish(signal ? null : code);
+      finish(
+        signal ? "crash" : code === 0 ? "success" : "exit_code",
+        code,
+        signal
+          ? `guard crashed with signal ${signal}`
+          : code
+            ? `guard exited with code ${code}`
+            : "",
+      );
     });
     child.stdin.end(payload);
   });
@@ -237,23 +262,62 @@ export default async function BossBedrockPlugin({ client, directory }) {
         const { argv, matcher, timeoutMs } = parseGuardEntry(rawEntry);
         if (!guardApplies(matcher, name)) continue;
         const result = await runGuard(argv, payload, directory, scrub(process.env), timeoutMs);
-        if (!result.ok) throw new Error("Boss PreToolUse guard denied tool execution");
+        const redact = (text) =>
+          sanitizeReason(text, [
+            process.env.AWS_BEARER_TOKEN_BEDROCK,
+            process.env.AWS_BEARER_TOKEN_BEDROCK?.trim(),
+          ]);
+        const guardName = redact(
+          typeof rawEntry.name === "string" ? rawEntry.name : basename(argv[0]),
+        );
+        const deny = (outcome, reason) => {
+          const safeReason = redact(reason) || "guard denied the tool call without a reason";
+          const diagnostic = JSON.stringify({
+            guard: guardName,
+            outcome,
+            duration_ms: result.durationMs,
+            call_id: redact(input.callID),
+            reason: safeReason,
+          });
+          console.error(`Boss PreToolUse denial ${diagnostic}`);
+          throw new Error(
+            `Boss PreToolUse guard denied tool execution (${guardName}, ${outcome}): ${safeReason}`,
+          );
+        };
+        const invalid = (reason) =>
+          deny(
+            result.outcome === "exit_code" ? "exit_code" : "invalid_response",
+            result.outcome === "exit_code"
+              ? `${result.detail}: ${result.stderr || result.stdout || reason}`
+              : reason,
+          );
+        // Inner guards emit searchable diagnostics on stderr. Preserve them in
+        // the adapter log without ever forwarding credentials or raw commands.
+        for (const line of result.stderr.split("\n")) {
+          if (line.startsWith("Boss PreToolUse denial ")) console.error(redact(line));
+        }
+        if (["timeout", "crash", "output_limit"].includes(result.outcome)) {
+          deny(
+            result.outcome,
+            `${result.detail}${result.stderr.trim() ? `: ${result.stderr}` : ""}`,
+          );
+        }
         if (result.stdout.trim()) {
           let decision;
           try {
             decision = JSON.parse(result.stdout);
           } catch {
-            throw new Error("Boss PreToolUse invalid guard response");
+            invalid("invalid guard response: expected JSON");
           }
           if (!decision || typeof decision !== "object" || Array.isArray(decision))
-            throw new Error("Boss PreToolUse invalid guard response");
+            invalid("invalid guard response: expected an object");
           if (
             decision.hookSpecificOutput !== undefined &&
             (!decision.hookSpecificOutput ||
               typeof decision.hookSpecificOutput !== "object" ||
               Array.isArray(decision.hookSpecificOutput))
           ) {
-            throw new Error("Boss PreToolUse invalid guard response");
+            invalid("invalid guard response: hookSpecificOutput must be an object");
           }
           if (
             decision.continue === false ||
@@ -265,13 +329,15 @@ export default async function BossBedrockPlugin({ client, directory }) {
               decision.reason ??
               decision.hookSpecificOutput?.permissionDecisionReason ??
               decision.stopReason;
-            const reason = sanitizeReason(rawReason, [process.env.AWS_BEARER_TOKEN_BEDROCK]);
-            throw new Error(
-              reason
-                ? `Boss PreToolUse guard denied tool execution: ${reason}`
-                : "Boss PreToolUse guard denied tool execution",
-            );
+            deny("structured_denial", rawReason || result.stderr);
           }
+        }
+        // An allow response never overrides a failed process.
+        if (result.outcome !== "success") {
+          deny(
+            result.outcome,
+            `${result.detail}${result.stderr.trim() ? `: ${result.stderr}` : ""}`,
+          );
         }
       }
     },

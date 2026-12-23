@@ -1909,6 +1909,7 @@ pub const ADAPTER_SHELL_HELPERS_PY: &str = include_str!("adapter_shell_helpers.p
 /// Insert the shared tokenizer and adapter shell-inspection helpers into a Python source template.
 pub fn with_command_tokenizer(template: &str) -> String {
     template
+        .replace("# FEATURE_FLAG_READER_FRAGMENT", include_str!("guard_feature_flags.py"))
         .replace("# COMMAND_TOKENIZER_FRAGMENT", CODEX_COMMAND_TOKENIZER_PY)
         .replace("# REVIEWER_BLOCKED_FRAGMENT", REVIEWER_BLOCKED_PROGRAMS_PY)
         .replace("# SCRATCH_SAFE_PROGRAMS_FRAGMENT", SCRATCH_SAFE_PROGRAMS_PY)

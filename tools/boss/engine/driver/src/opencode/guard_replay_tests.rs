@@ -1,0 +1,134 @@
+//! Replays inspect command strings without executing the worker commands.
+use super::*;
+use serde_json::{Value, json};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+fn invoke(argv: &[String], payload: &Value, cwd: &Path) -> Output {
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn reported_commands_through_real_guards_singly_and_in_parallel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    let home = tmp.path().join("opencode");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let path_guard = tmp.path().join("path-guard.py");
+    std::fs::write(&path_guard, crate::path_guard::PATH_GUARD_SCRIPT).unwrap();
+    let git_guard = tmp.path().join("git-store-guard.py");
+    std::fs::write(&git_guard, crate::git_store_guard::GIT_STORE_GUARD_SCRIPT).unwrap();
+    let push_guard = tmp.path().join("checkleft-guard.py");
+    std::fs::write(&push_guard, crate::CHECKLEFT_PUSH_GUARD_SCRIPT).unwrap();
+    let flags = tmp.path().join("flags.toml");
+    std::fs::write(&flags, "").unwrap();
+    let input = PermissionInput::builder()
+        .worker_kind(WorkerKind::Standard)
+        .workspace_path(workspace.clone())
+        .events_socket_path(tmp.path().join("engine/events.sock"))
+        .boss_event_path(tmp.path().join("boss-event"))
+        .run_id("guard-replay")
+        .lease_id("lease")
+        .execution_kind("revision_implementation")
+        .is_remote(false)
+        .path_guard_script(path_guard)
+        .git_store_guard_script(git_guard)
+        .checkleft_guard_script(push_guard)
+        .feature_flags_path(flags.clone())
+        .build();
+    config::permissions_in(&home, &input).unwrap();
+    let guards: Vec<Value> = serde_json::from_slice(&std::fs::read(home.join("guards.json")).unwrap()).unwrap();
+    let argv: Vec<String> = guards[0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    // The report abbreviated echo labels and trailing commands; preserve every
+    // supplied command form and use inert labels for the missing echo text.
+    let cases = [
+        "node --version; pnpm --version; ls web/node_modules >/dev/null 2>&1 && echo present || echo absent; ls web/apps/docs/node_modules",
+        "pnpm --version",
+        "test -d web/node_modules && echo present || echo absent",
+        "test -d web/apps/docs/node_modules && echo present || echo absent",
+        "sed -n '680,760p' nativelink-util/src/metrics.rs && sed -n '890,980p' nativelink-util/src/metrics.rs",
+        "jj git root; git --git-dir=\"$(jj git root)\" rev-parse --short HEAD",
+        "jj git export --help | head; jj git clone --help | head",
+    ];
+    let shared = crate::hook_guards::guard_commands(&ToolUseInterceptionConfig::from_permission_input(&input));
+    let check = |command: &str| {
+        let payload = json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": workspace});
+        let output = invoke(&argv, &payload, &workspace);
+        let response = String::from_utf8_lossy(&output.stdout);
+        eprintln!(
+            "Bedrock {command:?}: {} {response} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for guard in &shared {
+            let result = invoke(
+                &["/bin/sh".into(), "-c".into(), guard.command.clone()],
+                &payload,
+                &workspace,
+            );
+            eprintln!(
+                "Claude/shared {}: {} {} {}",
+                guard.name,
+                result.status,
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        let codex = invoke(
+            &[
+                "python3".into(),
+                "-c".into(),
+                crate::codex::codex_tool_surface_guard_script(),
+            ],
+            &payload,
+            &workspace,
+        );
+        eprintln!(
+            "Codex tool-surface: {} {}",
+            codex.status,
+            String::from_utf8_lossy(&codex.stdout)
+        );
+        if command.contains("$(") {
+            assert!(!output.status.success());
+            assert!(response.contains("command substitution is structurally denied"));
+        } else {
+            assert!(output.status.success(), "{command}: {response}");
+        }
+    };
+    for command in cases {
+        check(command);
+    }
+    std::thread::scope(|scope| {
+        for command in cases {
+            scope.spawn(move || check(command));
+        }
+    });
+    // The existing guard chain remains installed when the classifier is off.
+    std::fs::write(&flags, "interpreter_exit_action_classification = false\n").unwrap();
+    let payload = json!({"tool_name": "Bash", "tool_input": {"command": "node --version"}, "cwd": workspace});
+    let disabled = invoke(&argv, &payload, &workspace);
+    assert!(!disabled.status.success());
+    assert!(String::from_utf8_lossy(&disabled.stdout).contains("REPL"));
+    std::fs::write(&flags, "interpreter_exit_action_classification = true\n").unwrap();
+    assert!(invoke(&argv, &payload, &workspace).status.success());
+}

@@ -108,6 +108,76 @@ await assert.rejects(before, (err) => {
   return true;
 });
 
+// Nonzero exits must retain structured reasons and stderr. An allow on stdout
+// must never override a failed guard process.
+for (const [source, expected] of [
+  [
+    'console.log(JSON.stringify({decision:"block",reason:"protected path"})); process.exit(2)',
+    /protected path/,
+  ],
+  [
+    'console.error("policy refused: fake-secret"); process.exit(2)',
+    /code 2: policy refused: \[REDACTED\]/,
+  ],
+  ['console.log(JSON.stringify({decision:"allow"})); process.exit(1)', /code 1/],
+  ['throw new Error("guard crashed: fake-secret")', /guard crashed: \[REDACTED\]/],
+  ['process.kill(process.pid, "SIGKILL")', /crashed with signal SIGKILL/],
+  [
+    'console.log("null"); console.error("policy refused: fake-secret"); process.exit(2)',
+    /code 2: policy refused: \[REDACTED\]/,
+  ],
+]) {
+  guard(source, { name: "test-policy" });
+  await assert.rejects(before, expected);
+}
+
+guard(
+  'console.error("x".repeat(2 * 1024 * 1024)); console.log(JSON.stringify({decision:"allow"}))',
+);
+await before();
+
+guard(
+  'await Bun.write(Bun.stderr, "x".repeat(2 * 1024 * 1024) + "\\nfinal refusal fake-secret"); process.exit(2)',
+);
+await assert.rejects(before, (error) => {
+  assert.match(error.message, /final refusal \[REDACTED\]/);
+  assert.doesNotMatch(error.message, /fake-secret/);
+  return true;
+});
+
+// Parallel calls retain their own denial reason and searchable diagnostic.
+guard(
+  'const p = JSON.parse(await Bun.stdin.text()); await new Promise(r => setTimeout(r, p.tool_input.delay)); console.error("refused " + p.tool_use_id + " fake-secret"); process.exit(2)',
+  { name: "parallel-policy" },
+);
+const diagnostics = [];
+const originalError = console.error;
+console.error = (line) => diagnostics.push(line);
+try {
+  const results = await Promise.allSettled(
+    [100, 0, 40].map((delay, index) =>
+      hooks["tool.execute.before"](
+        { tool: "bash", sessionID: "parallel", callID: `call-${index}` },
+        { args: { command: "true", delay } },
+      ),
+    ),
+  );
+  for (const [index, result] of results.entries()) {
+    assert.equal(result.status, "rejected");
+    assert.match(result.reason.message, new RegExp(`refused call-${index} \\[REDACTED\\]`));
+    const row = diagnostics
+      .map((line) => JSON.parse(line.slice("Boss PreToolUse denial ".length)))
+      .find((row) => row.call_id === `call-${index}`);
+    assert.equal(row.guard, "parallel-policy");
+    assert.equal(row.outcome, "exit_code");
+    assert.ok(row.duration_ms >= 0);
+  }
+  assert.equal(diagnostics.length, 3);
+  assert.ok(diagnostics.every((line) => !line.includes("fake-secret")));
+} finally {
+  console.error = originalError;
+}
+
 // Payload normalization for apply_patch and bash workdir.
 guard(
   'const payload = JSON.parse(await Bun.stdin.text()); await Bun.write("payload.json", JSON.stringify(payload));',
@@ -154,7 +224,7 @@ await before("bash", { command: "true" });
 
 // Per-guard timeout enforcement and non-blocking async execution.
 guard("await new Promise(resolve => setTimeout(resolve, 60000))", { timeout_sec: 0.2 });
-await assert.rejects(before, /denied/);
+await assert.rejects(before, /timed out after 200 ms/);
 
 guard(
   'await new Promise(resolve => setTimeout(resolve, 250)); console.log(JSON.stringify({decision:"approve"}))',

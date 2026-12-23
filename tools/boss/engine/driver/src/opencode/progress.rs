@@ -51,6 +51,9 @@ fn tool_name(update: &Value) -> &str {
     if update["rawInput"]["command"].is_string() {
         return "Bash";
     }
+    if update["rawInput"]["filePath"].is_string() && update["rawInput"]["content"].is_string() {
+        return "Write";
+    }
     match update["title"].as_str().unwrap_or_default() {
         "bash" => "Bash",
         "read" => "Read",
