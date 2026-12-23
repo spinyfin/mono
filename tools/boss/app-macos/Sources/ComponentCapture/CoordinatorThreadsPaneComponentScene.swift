@@ -8,7 +8,7 @@ enum CoordinatorThreadsPaneComponentScene {
         name: "coordinator-threads-pane",
         summary: "Product-scoped Threads pane and Closed popover in the coordinator chat panel",
         defaultSize: CGSize(width: 520, height: 420),
-        states: ["empty", "single", "many", "multi-product", "attention", "reported", "closed-only", "closed-search"]
+        states: ["empty", "single", "three", "many", "multi-product", "attention", "reported", "closed-only", "closed-search"]
     ) { context in
         let state = context.state ?? "many"
         let model = CoordinatorChatModel()
@@ -110,6 +110,10 @@ enum CoordinatorThreadsPaneComponentScene {
             return []
         case "single":
             return [thread("thr_a", "Migrate cache to two CAS backends", status: "Running · claude", links: [backendLink])]
+        case "three":
+            // The first three open threads of "many", with the same header.
+            let many = fixtureThreads(for: "many")
+            return Array(many.filter { !$0.status.isArchived }.prefix(3)) + closedThreads()
         case "multi-product":
             return [
                 thread(
