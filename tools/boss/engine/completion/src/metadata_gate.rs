@@ -323,10 +323,13 @@ impl WorkerCompletionHandler {
         // `no_changes_needed` declaration directly, and a `blocked` run's
         // companion `blocked` proposal already suppresses the nudge loop.
         //
-        // Both booleans are read only by the health-alone arm, so the
-        // merged / merge-queue / conflict-cleared arms stay reachable for a
-        // run whose declaration was `no_changes_needed` or `blocked` — a PR
-        // that merged after the worker gave up still finalizes to `done`.
+        // Both booleans are read only by the health-alone arm. The merged /
+        // merge-queue / conflict-cleared arms answer to the shared authority
+        // check instead: with `pr_inference_recovery_only` on it refuses a
+        // run that declared `blocked` or `waiting_prerequisites`, or a
+        // non-revision run that declared `no_changes_needed`, even when its
+        // PR has merged. With the switch off a merged PR still finalizes such
+        // a run to `done`.
         let declaration_required = self.feature_flags.worker_terminal_policy().run_done;
         let (declared_delivered, declared_at_all) = if declaration_required {
             match self.work_db.execution_run_done_outcome(execution_id) {

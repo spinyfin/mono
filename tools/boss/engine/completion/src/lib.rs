@@ -1960,10 +1960,12 @@ pub struct WorkerCompletionHandler {
 
 /// Outcome of [`WorkerCompletionHandler::try_retire_cleared_blocking_signal`].
 enum BlockingSignalOutcome {
-    /// The blocking signal was cleared and the attempt retired; the caller
-    /// must return this outcome directly.
-    Retired(StopOutcome),
-    /// Nothing was retired. Carries whatever probe context the method
+    /// The blocking signal was cleared and this path took over the Stop; the
+    /// caller must return this outcome directly. The attempt is retired only
+    /// if the transition completed, unless `pr_inference_recovery_only` is
+    /// off.
+    Handled(StopOutcome),
+    /// The signal was not handled. Carries whatever probe context the method
     /// already gathered along the way — `None` when it never got far
     /// enough to probe (kind mismatch, no live attempt, probe failure, or
     /// the PR is merged/closed), `Some` when it probed the PR and found an

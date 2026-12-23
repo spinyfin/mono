@@ -197,13 +197,16 @@ impl WorkerCompletionHandler {
     /// method returns `NotRetired(None)` so the nudge fires as before —
     /// safe fallback.
     ///
-    /// Attempt, parent-chore, queue and lease retirement run only after
+    /// With `pr_inference_recovery_only` on, attempt, parent-chore, queue and
+    /// lease retirement run only after
     /// [`Self::finalize_pr_transition`] returns a completed PR outcome
     /// ([`StopOutcome::PrDetected`], [`StopOutcome::PrMerged`],
     /// [`StopOutcome::ReviewerEnqueued`], or [`StopOutcome::AlreadyTerminal`]).
     /// Deferrals and failures (`AwaitingRunDoneDeclaration`, `DbError`,
     /// `DetectorFailed`, and so on) leave the ledger untouched so a
-    /// concurrent sweep still sees the blocking signal.
+    /// concurrent sweep still sees the blocking signal. With the switch off,
+    /// retirement runs before the transition whatever its outcome, so a
+    /// concurrent sweep cannot dispatch a new attempt for the same signal.
     pub(super) async fn try_retire_cleared_blocking_signal(
         &self,
         execution_id: &str,
@@ -338,27 +341,23 @@ impl WorkerCompletionHandler {
                 bound_pr_url,
                 "stop event: conflict already cleared — completing only if authority allows"
             );
-            let outcome = self
-                .finalize_pr_transition(
+            let transition = self.finalize_pr_transition(
+                execution_id,
+                bound_pr_url.to_owned(),
+                WorkerPrCompletionTarget::InReview,
+                "stop_conflict_cleared",
+            );
+            let retire = async {
+                self.retire_cleared_conflict_attempt(
                     execution_id,
-                    bound_pr_url.to_owned(),
-                    WorkerPrCompletionTarget::InReview,
-                    "stop_conflict_cleared",
+                    attempt,
+                    &parent_chore_id,
+                    &product_id,
+                    bound_pr_url,
                 )
                 .await;
-            return BlockingSignalOutcome::Retired(
-                Self::retire_cleared_signal_if_transition_completed(outcome, async {
-                    self.retire_cleared_conflict_attempt(
-                        execution_id,
-                        attempt,
-                        &parent_chore_id,
-                        &product_id,
-                        bound_pr_url,
-                    )
-                    .await;
-                })
-                .await,
-            );
+            };
+            return BlockingSignalOutcome::Handled(self.retire_around_transition(transition, retire).await);
         }
 
         // --- CI signal check ---
@@ -372,21 +371,17 @@ impl WorkerCompletionHandler {
                 bound_pr_url,
                 "stop event: CI already cleared — completing only if authority allows"
             );
-            let outcome = self
-                .finalize_pr_transition(
-                    execution_id,
-                    bound_pr_url.to_owned(),
-                    WorkerPrCompletionTarget::InReview,
-                    "stop_ci_cleared",
-                )
-                .await;
-            return BlockingSignalOutcome::Retired(
-                Self::retire_cleared_signal_if_transition_completed(outcome, async {
-                    self.retire_cleared_ci_attempt(attempt, &parent_chore_id, &product_id, bound_pr_url)
-                        .await;
-                })
-                .await,
+            let transition = self.finalize_pr_transition(
+                execution_id,
+                bound_pr_url.to_owned(),
+                WorkerPrCompletionTarget::InReview,
+                "stop_ci_cleared",
             );
+            let retire = async {
+                self.retire_cleared_ci_attempt(attempt, &parent_chore_id, &product_id, bound_pr_url)
+                    .await;
+            };
+            return BlockingSignalOutcome::Handled(self.retire_around_transition(transition, retire).await);
         }
 
         // Neither signal cleared this pass — hand the caller whatever probe
@@ -410,18 +405,27 @@ impl WorkerCompletionHandler {
         )
     }
 
-    /// Retire the cleared conflict/CI ledger when finalize completed, then
-    /// map `PrDetected`/`PrMerged` onto [`StopOutcome::SignalAlreadyCleared`].
-    /// [`StopOutcome::ReviewerEnqueued`] and [`StopOutcome::AlreadyTerminal`]
-    /// stay as the caller-visible outcome.
-    async fn retire_cleared_signal_if_transition_completed(
-        outcome: StopOutcome,
+    /// Run a cleared signal's `transition` and `retire` its conflict/CI
+    /// ledger, then map `PrDetected`/`PrMerged` onto
+    /// [`StopOutcome::SignalAlreadyCleared`]. With
+    /// `pr_inference_recovery_only` on, the ledger is retired only after a
+    /// completed transition; off, it is retired first and unconditionally.
+    async fn retire_around_transition(
+        &self,
+        transition: impl std::future::Future<Output = StopOutcome>,
         retire: impl std::future::Future<Output = ()>,
     ) -> StopOutcome {
-        if !Self::cleared_signal_transition_completed(&outcome) {
-            return outcome;
-        }
-        retire.await;
+        let recovery_only = self.feature_flags.worker_terminal_policy().inference_recovery_only;
+        let outcome = if recovery_only {
+            let outcome = transition.await;
+            if Self::cleared_signal_transition_completed(&outcome) {
+                retire.await;
+            }
+            outcome
+        } else {
+            retire.await;
+            transition.await
+        };
         match outcome {
             StopOutcome::PrDetected { pr_url } | StopOutcome::PrMerged { pr_url } => {
                 StopOutcome::SignalAlreadyCleared { pr_url }
