@@ -1175,7 +1175,10 @@ fn mixed_scope_records_describe_owned_archival_candidate_removal_and_existing_ta
         id: id.into(),
         work_item_id: "task_origin".into(),
         summary: summary.into(),
+        display_id: None,
         status: status.map(str::to_owned),
+        pr_url: None,
+        reason: None,
     };
     let existing = record("task_existing", "Existing owner task", Some("existing task, todo"));
     let followup = record("task_followup", "Chain follow-up", Some("todo"));
