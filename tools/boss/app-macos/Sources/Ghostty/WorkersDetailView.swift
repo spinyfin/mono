@@ -24,6 +24,8 @@ struct WorkersDetailView: View, @MainActor Equatable {
     // Deliberately not observed: only `RemoteWorkersPanel` reads it, so a
     // snapshot must not invalidate the rest of the Agents tab.
     let remotePanes: RemotePaneViewerModel
+    // Read per slot, so a conversation change invalidates only its own pane.
+    let conversations: WorkerConversationStore?
     let isVisible: Bool
     let onRevealWorkItem: (String, String) -> Void
 
@@ -41,11 +43,13 @@ struct WorkersDetailView: View, @MainActor Equatable {
         liveStates: LiveWorkerStateStore,
         remotePanes: RemotePaneViewerModel,
         isVisible: Bool,
+        conversations: WorkerConversationStore? = nil,
         onRevealWorkItem: @escaping (String, String) -> Void = { _, _ in }
     ) {
         self.workspace = workspace
         self.liveStates = liveStates
         self.remotePanes = remotePanes
+        self.conversations = conversations
         self.isVisible = isVisible
         self.onRevealWorkItem = onRevealWorkItem
     }
@@ -54,6 +58,7 @@ struct WorkersDetailView: View, @MainActor Equatable {
         lhs.workspace === rhs.workspace
             && lhs.liveStates === rhs.liveStates
             && lhs.remotePanes === rhs.remotePanes
+            && lhs.conversations === rhs.conversations
             && lhs.isVisible == rhs.isVisible
     }
 
@@ -140,7 +145,8 @@ struct WorkersDetailView: View, @MainActor Equatable {
                         ),
                         isHighlighted: grid.highlightedRunId == runId,
                         onRevealWorkItem: onRevealWorkItem,
-                        onSlotRender: onSlotRender, terminalContent: terminalContent
+                        onSlotRender: onSlotRender, terminalContent: terminalContent,
+                        conversations: conversations
                     )
                 }
                 idleCells(area: geo.size)
@@ -205,6 +211,9 @@ struct WorkersDetailView: View, @MainActor Equatable {
             grid.setFocusedRun(String(sessionId.dropFirst("run-".count)))
         }
         Self.bindAgentReveal(grid: grid, workspace: workspace, liveStates: liveStates)
+        workspace.isConversationRun = { [conversations, liveStates] runId in
+            conversations?.isConversationRun(runId, live: liveStates.byRunID[runId].map(WorkerSlotLiveSlice.init)) == true
+        }
         grid.onViewerAttachRequested = { [weak workspace] runs in
             workspace?.requestViewerAttach(forRuns: runs, owner: "agents")
         }
@@ -268,6 +277,7 @@ private struct AgentSurfaceSlot: View {
     let onRevealWorkItem: (String, String) -> Void
     let onSlotRender: ((String, WorkerSlotSnapshot) -> Void)?
     let terminalContent: WorkerSlotView.WorkerTerminalContent?
+    let conversations: WorkerConversationStore?
     @State private var live: WorkerLiveState?
 
     init(workspace: WorkersWorkspaceModel, liveStates: LiveWorkerStateStore,
@@ -276,7 +286,8 @@ private struct AgentSurfaceSlot: View {
          isCellVisible: Bool, isHighlighted: Bool,
          onRevealWorkItem: @escaping (String, String) -> Void,
          onSlotRender: ((String, WorkerSlotSnapshot) -> Void)?,
-         terminalContent: WorkerSlotView.WorkerTerminalContent?) {
+         terminalContent: WorkerSlotView.WorkerTerminalContent?,
+         conversations: WorkerConversationStore?) {
         self.workspace = workspace
         self.liveStates = liveStates
         self.viewer = viewer
@@ -289,6 +300,7 @@ private struct AgentSurfaceSlot: View {
         self.onRevealWorkItem = onRevealWorkItem
         self.onSlotRender = onSlotRender
         self.terminalContent = terminalContent
+        self.conversations = conversations
         _live = State(initialValue: liveStates.byRunID[runId])
     }
 
@@ -296,11 +308,13 @@ private struct AgentSurfaceSlot: View {
         let _ = AppIdleMeasurement.active?.work["agent_slot_body", default: 0] += 1
         let snapshot = WorkerSlotSnapshot.render(runId: runId, viewer: viewer,
             liveState: live, cachedPersona: cachedPersona,
-            viewerAttachFailure: viewerAttachFailure, finishedLabel: finishedLabel)
+            viewerAttachFailure: viewerAttachFailure, finishedLabel: finishedLabel,
+            conversationRun: conversations?.conversationRuns.contains(runId) == true)
         let _ = onSlotRender?(runId, snapshot)
         WorkerSlotView(runtime: workspace.runtime, snapshot: snapshot, isCellVisible: isCellVisible,
             isHighlighted: isHighlighted, focusCoordinator: workspace.agentFocus, focusRunId: runId,
-            onRevealWorkItem: onRevealWorkItem, terminalContent: terminalContent)
+            onRevealWorkItem: onRevealWorkItem, terminalContent: terminalContent,
+            conversations: conversations)
             .equatable()
             .onReceive(liveStates.$byRunID.map { $0[runId] }.removeDuplicates()) { live = $0 }
     }
@@ -333,6 +347,8 @@ struct WorkerSlotView: View, @MainActor Equatable {
     var focusCoordinator: AgentFocusCoordinator?
     var focusRunId: String?
     var onRevealWorkItem: ((String, String) -> Void)? = nil
+    /// Source of the conversation body; the pane observes it itself.
+    var conversations: WorkerConversationStore?
     /// Builds the terminal surface for a slot that has a session. Production
     /// leaves this `nil` and renders `WorkerPaneTerminalView`; tests inject a
     /// counting probe to observe the representable's create/dismantle
@@ -352,7 +368,8 @@ struct WorkerSlotView: View, @MainActor Equatable {
         focusCoordinator: AgentFocusCoordinator? = nil,
         focusRunId: String? = nil,
         onRevealWorkItem: ((String, String) -> Void)? = nil,
-        terminalContent: WorkerTerminalContent? = nil
+        terminalContent: WorkerTerminalContent? = nil,
+        conversations: WorkerConversationStore? = nil
     ) {
         self.runtime = runtime
         self.snapshot = snapshot
@@ -362,6 +379,7 @@ struct WorkerSlotView: View, @MainActor Equatable {
         self.focusRunId = focusRunId
         self.onRevealWorkItem = onRevealWorkItem
         self.terminalContent = terminalContent
+        self.conversations = conversations
     }
 
     /// A cell is visible only while the Agents screen is showing and the cell
@@ -383,6 +401,7 @@ struct WorkerSlotView: View, @MainActor Equatable {
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.focusCoordinator === rhs.focusCoordinator
             && lhs.focusRunId == rhs.focusRunId
+            && lhs.conversations === rhs.conversations
     }
 
     var body: some View {
@@ -407,8 +426,32 @@ struct WorkerSlotView: View, @MainActor Equatable {
             snapshot: snapshot,
             terminal: { terminal($0) },
             placeholder: { placeholderCard },
-            viewerMissing: { viewerMissingCard }
+            viewerMissing: { viewerMissingCard },
+            conversation: { conversationBody }
         )
+    }
+
+    @ViewBuilder
+    private var conversationBody: some View {
+        Group {
+            if let conversations, let runId = snapshot.runId {
+                // Off-screen panes stop following their run, like a hidden
+                // terminal stops rendering.
+                WorkerConversationPane(store: conversations, runId: runId, live: snapshot.live, isVisible: isCellVisible)
+            } else {
+                Text("This worker's conversation is not available here.")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background { cardFocusTarget }
+    }
+
+    @ViewBuilder
+    private var cardFocusTarget: some View {
+        if let focusCoordinator, let focusRunId {
+            AgentCardFocusTarget(coordinator: focusCoordinator, runId: focusRunId)
+        }
     }
 
     private func terminal(_ session: TerminalPaneSession) -> some View {
@@ -484,11 +527,7 @@ struct WorkerSlotView: View, @MainActor Equatable {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .black))
-        .background {
-            if let focusCoordinator, let focusRunId {
-                AgentCardFocusTarget(coordinator: focusCoordinator, runId: focusRunId)
-            }
-        }
+        .background { cardFocusTarget }
     }
 
     @ViewBuilder

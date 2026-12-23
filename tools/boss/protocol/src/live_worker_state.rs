@@ -338,6 +338,13 @@ pub struct LiveWorkerState {
     /// this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux_hosted: Option<bool>,
+    /// True when this run's pane has no terminal interface of its own and
+    /// the client should draw it from the worker conversation feed
+    /// (`worker_conversation`). False for terminal-based workers, for remote
+    /// workers, and while the `worker_conversation_feed` flag is off. The
+    /// engine derives it when it builds a snapshot, not at registration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conversation_feed: bool,
     /// Badge type for the run (`"review"`, `"automation"`, `"design"`,
     /// `"coding"`, `"answer"`), derived by the engine from the execution
     /// kind via [`AgentType::for_execution`]. Kept a plain string on the
@@ -476,6 +483,7 @@ pub struct LiveWorkerMetadata {
     pub owning_work_item_id: Option<String>,
     pub owning_work_item_title: Option<String>,
     pub pr_url: Option<String>,
+    pub conversation_feed: bool,
 }
 
 impl LiveWorkerState {
@@ -493,6 +501,7 @@ impl LiveWorkerState {
         self.owning_work_item_id = metadata.owning_work_item_id;
         self.owning_work_item_title = metadata.owning_work_item_title;
         self.pr_url = metadata.pr_url;
+        self.conversation_feed = metadata.conversation_feed;
     }
 }
 
@@ -585,6 +594,7 @@ impl LiveWorkerState {
             wait_reason: None,
             wait_expires_at: None,
             tmux_hosted,
+            conversation_feed: false,
             agent_type: None,
             review_stage: None,
             project_id: None,
@@ -783,6 +793,7 @@ mod tests {
             wait_reason: None,
             wait_expires_at: None,
             tmux_hosted: Some(true),
+            conversation_feed: true,
             agent_type: Some("coding".into()),
             review_stage: None,
             project_id: Some("proj_1".into()),
@@ -858,6 +869,7 @@ mod tests {
             wait_reason: None,
             wait_expires_at: None,
             tmux_hosted: None,
+            conversation_feed: false,
             agent_type: None,
             review_stage: None,
             project_id: None,
@@ -1010,6 +1022,7 @@ mod tests {
             owning_work_item_title: None,
             work_item_short_id: Some(42),
             pr_url: Some("https://github.com/spinyfin/mono/pull/3356".into()),
+            conversation_feed: true,
         });
         assert_eq!(state.agent_type.as_deref(), Some("review"));
         assert_eq!(state.review_stage.as_deref(), Some("consolidation"));

@@ -368,6 +368,9 @@ final class WorkersWorkspaceModel: ObservableObject {
     /// grid visible and current first so a request that arrives while another
     /// mode is showing still resolves against live membership.
     var agentsRevealHandler: ((String) -> PaneRevealOutcome)?
+    /// Whether a run's cell shows its conversation; its terminal, if any, is
+    /// hidden and must not take focus.
+    var isConversationRun: ((String) -> Bool)?
 
     /// Run-keyed focus used by `bossctl agents focus` and Doing-card clicks.
     /// Reveals the run's cell in the Agents view, then focuses its terminal
@@ -384,7 +387,7 @@ final class WorkersWorkspaceModel: ObservableObject {
         }
         agentFocus.request(runId: runId) { [weak self] in
             guard let self else { return .failure(.unknownSlot) }
-            if self.viewersByRunId[runId]?.session != nil {
+            if self.viewersByRunId[runId]?.session != nil, self.isConversationRun?(runId) != true {
                 return self.focusWorkerPane(runId: runId)
             }
             return self.agentFocus.focusCard(runId: runId)

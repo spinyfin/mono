@@ -57,6 +57,9 @@ indirect enum EngineEvent {
     /// A read-only text snapshot (or the reason there is none) of a remote
     /// worker's pane, pushed on `pane_capture.<run_id>` while subscribed.
     case workerPaneCapture(RemotePaneCapture)
+    /// The conversation feed of a run whose pane shows one, and the replies to
+    /// messaging or interrupting it.
+    case workerConversation(WorkerConversationEvent)
     /// A coordinator-chat push published on `coordinator.chat`: completed item,
     /// streaming delta, or connection-state change (including a failed start).
     case coordinatorChatTopicEvent(CoordinatorChatTopicEvent)

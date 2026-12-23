@@ -1108,6 +1108,13 @@ final class EngineClient: @unchecked Sendable {
             } else if eventType == "coordinator_chat",
                       let chatEvent = parseCoordinatorChatTopicEvent(eventPayload) {
                 emit(.coordinatorChatTopicEvent(chatEvent))
+            } else if eventType == "worker_conversation",
+                      let conversation = parseWorkerConversationTopicEvent(eventPayload) {
+                emit(.workerConversation(conversation))
+            }
+        case "worker_conversation", "probe_delivered", "probe_queued", "probe_refused", "worker_pane_interrupted":
+            if let event = parseWorkerConversationReply(type: type, payload: payload, requestId: envelopeRequestId) {
+                emit(.workerConversation(event))
             }
         case "products_list":
             let products = (payload["products"] as? [[String: Any]] ?? []).compactMap(parseProduct)

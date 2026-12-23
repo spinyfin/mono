@@ -500,13 +500,23 @@ extension EngineClient {
     /// Queue `text` for a worker as an explicit probe. Not an interrupt: it is
     /// delivered at the worker's next boundary, so a probe from the read-only
     /// pane viewer never cuts a turn short (the Interrupt button does that).
-    func sendProbeRun(runId: String, text: String) {
+    @discardableResult
+    func sendProbeRun(runId: String, text: String) -> String? {
         sendLine(["type": "probe_run", "run_id": runId, "text": text, "interrupt": false])
     }
 
     /// Press Esc in the worker's pane — the engine's explicit interrupt.
-    func sendInterruptWorkerPane(runId: String) {
+    @discardableResult
+    func sendInterruptWorkerPane(runId: String) -> String? {
         sendLine(["type": "interrupt_worker_pane", "run_id": runId])
+    }
+
+    /// The latest page of a worker's conversation, or the one before `beforeSeq`.
+    /// The pane reports its own failure to load, so a drop is not reported here.
+    func sendWorkerConversationRequest(runId: String, beforeSeq: UInt64?) -> String? {
+        var payload: [String: Any] = ["type": "worker_conversation", "run_id": runId, "limit": WorkerConversationModel.pageSize]
+        if let beforeSeq { payload["before_seq"] = beforeSeq }
+        return sendLine(payload, reportIfDisconnected: false)
     }
 
     /// Tear down the worker's session and release its workspace.

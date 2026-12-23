@@ -28,7 +28,8 @@ final class AgentSurfaceCollectionTests: XCTestCase {
                 snapshot: snapshot,
                 terminal: { MountProbe(runId: $0.id, recorder: recorder) },
                 placeholder: { Color.black },
-                viewerMissing: { Color.gray }
+                viewerMissing: { Color.gray },
+                conversation: { Color.blue }
             )
         }
         // Viewer attaches before the first membership snapshot.

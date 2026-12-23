@@ -2,11 +2,12 @@ import SwiftUI
 
 /// Keeps the native terminal at one structural position across membership
 /// changes. Only removing the attached session dismantles its surface.
-struct WorkerSlotBody<Terminal: View, Placeholder: View, ViewerMissing: View>: View {
+struct WorkerSlotBody<Terminal: View, Placeholder: View, ViewerMissing: View, Conversation: View>: View {
     let snapshot: WorkerSlotSnapshot
     @ViewBuilder let terminal: (TerminalPaneSession) -> Terminal
     @ViewBuilder let placeholder: () -> Placeholder
     @ViewBuilder let viewerMissing: () -> ViewerMissing
+    @ViewBuilder let conversation: () -> Conversation
 
     var body: some View {
         ZStack {
@@ -22,6 +23,8 @@ struct WorkerSlotBody<Terminal: View, Placeholder: View, ViewerMissing: View>: V
                 placeholder()
             case .viewerMissing:
                 viewerMissing()
+            case .conversation:
+                conversation()
             case .terminal:
                 EmptyView()
             }

@@ -666,7 +666,8 @@ extension EngineClient {
             productId: payload["product_id"] as? String,
             productName: payload["product_name"] as? String,
             prURL: payload["pr_url"] as? String,
-            experiments: WorkerExperiments.parse(payload["experiments"])
+            experiments: WorkerExperiments.parse(payload["experiments"]),
+            conversationFeed: (payload["conversation_feed"] as? NSNumber)?.boolValue ?? false
         )
     }
 

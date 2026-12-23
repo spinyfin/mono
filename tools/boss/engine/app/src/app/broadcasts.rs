@@ -245,6 +245,7 @@ impl ServerState {
         for state in &mut states {
             state.hung_since = self.worker_hung_since(state, has_live_background_task(&state.run_id), now);
         }
+        super::worker_conversation::apply_feed_switch(self, &mut states);
         states
     }
 

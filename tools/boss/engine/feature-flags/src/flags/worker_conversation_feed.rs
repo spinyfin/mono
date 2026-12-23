@@ -7,7 +7,8 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: WORKER_CONVERSATION_FEED_FLAG,
     description: "Serve the conversation of an agent-hosted worker run (brief, messages, tool calls, subagents, \
              retries) to the app, read from the run's ACP journal. DEFAULT ON. Disable to stop reading journals: \
-             the view reports that it is unavailable and live updates stop. Workers are unaffected either way.",
+             live panes go back to the terminal from the next live-state push, finished ones report the \
+             conversation as unavailable, and live updates stop. Workers are unaffected either way.",
     category: "workers",
     default_enabled: true,
     capability_id: None,
