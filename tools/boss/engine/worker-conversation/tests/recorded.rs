@@ -42,6 +42,7 @@ impl RunSource for Source {
     fn lookup(&self, _run_id: &str) -> Result<RunInfo, String> {
         Ok(RunInfo {
             journal: self.journal.clone(),
+            root: self.journal.parent().map(Path::to_path_buf),
             status: if self.live { "running" } else { "completed" }.to_owned(),
             live: self.live,
             secrets: self.secrets.clone(),
@@ -514,4 +515,38 @@ async fn a_rewritten_sidecar_tells_the_viewer_to_start_again() {
 
     until("a reset", || viewer.views.lock().unwrap().iter().any(|view| view.reset)).await;
     viewer.watching.store(false, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn a_record_too_large_to_read_is_left_out_and_said_so() {
+    let dir = recorded(usize::MAX);
+    let mut lines: Vec<String> = JOURNAL.lines().map(str::to_owned).collect();
+    let huge = json!({"seq": 7, "ts_ms": 0, "dir": "from_agent", "line": "x".repeat(21 << 20)});
+    lines.insert(6, huge.to_string());
+    std::fs::write(dir.path().join("acp-journal.jsonl"), lines.join("\n") + "\n").unwrap();
+    let view = whole(source(dir.path())).await;
+    assert!(
+        notices(&view.items).iter().any(|text| text.contains("too large")),
+        "{:?}",
+        notices(&view.items)
+    );
+    // Reading carries on past it.
+    assert_eq!(
+        tool(&view.items, "call-bash-1").status,
+        CoordinatorChatToolStatus::Completed
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_journal_that_links_elsewhere_is_not_read() {
+    let real = recorded(usize::MAX);
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(
+        real.path().join("acp-journal.jsonl"),
+        dir.path().join("acp-journal.jsonl"),
+    )
+    .unwrap();
+    let view = whole(source(dir.path())).await;
+    assert!(view.items.is_empty() && view.unavailable.is_some(), "{view:?}");
 }

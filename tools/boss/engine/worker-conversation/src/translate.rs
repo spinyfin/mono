@@ -84,6 +84,19 @@ impl Translator {
         }
     }
 
+    /// A record that puts `text` in the root session's conversation.
+    pub(crate) fn notice(&self, seq: u64, ts_ms: u64, text: &str) -> WireRecord {
+        // `title` is what ACP requires; `message` is what the reducer shows.
+        let update = json!({"sessionUpdate": "notice", "severity": "info", "title": text, "message": text});
+        WireRecord {
+            seq,
+            ts_ms,
+            dir: Direction::FromAgent,
+            line: self.root_update(update),
+            invalid: None,
+        }
+    }
+
     /// The reducer creates a message for a prompt only when an intent record
     /// claims it. Every worker prompt is one the engine sent.
     fn outbound(&mut self, record: WireRecord, message: &Value) -> Vec<Step> {
@@ -208,15 +221,19 @@ impl Translator {
 
     /// A `session/update` for the root session, placed at `record`.
     fn session_update(&self, record: &WireRecord, update: Value) -> Step {
-        let line = json!({
+        Step::Wire(WireRecord {
+            line: self.root_update(update),
+            ..record.clone()
+        })
+    }
+
+    fn root_update(&self, update: Value) -> String {
+        json!({
             "jsonrpc": "2.0",
             "method": "session/update",
             "params": {"sessionId": self.root_session, "update": update},
-        });
-        Step::Wire(WireRecord {
-            line: line.to_string(),
-            ..record.clone()
         })
+        .to_string()
     }
 }
 

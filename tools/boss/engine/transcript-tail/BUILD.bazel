@@ -18,6 +18,7 @@ rust_library(
         "//tools/boss/engine/live-status-runtime:__pkg__",
         "//tools/boss/engine/run-cost-capture:__pkg__",
         "//tools/boss/engine/spoke:__pkg__",
+        "//tools/boss/engine/worker-conversation:__pkg__",
     ],
     deps = all_crate_deps(
         cargo_only = True,

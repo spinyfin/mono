@@ -9,6 +9,7 @@ boss-agent-host = { path = "../../agent-host" }
 boss-bedrock-throttle = { path = "../bedrock-throttle" }
 boss-engine-coordinator-chat = { path = "../coordinator-chat" }
 boss-engine-live-status-redact = { path = "../live-status-redact" }
+boss-transcript-tail = { path = "../transcript-tail" }
 boss-protocol = { path = "../../protocol" }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }

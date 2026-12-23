@@ -2045,6 +2045,7 @@ dependencies = [
  "boss-engine-coordinator-chat",
  "boss-engine-live-status-redact",
  "boss-protocol",
+ "boss-transcript-tail",
  "serde_json",
  "tempfile",
  "tokio",

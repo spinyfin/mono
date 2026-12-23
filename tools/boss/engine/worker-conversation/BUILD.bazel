@@ -16,6 +16,7 @@ rust_library(
         "//tools/boss/engine/bedrock-throttle",
         "//tools/boss/engine/coordinator-chat",
         "//tools/boss/engine/live-status-redact",
+        "//tools/boss/engine/transcript-tail",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,

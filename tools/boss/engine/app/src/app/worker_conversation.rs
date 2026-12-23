@@ -27,12 +27,16 @@ impl RunSource for Runs {
             .work_db
             .get_execution(run_id)
             .map_err(|_| format!("no run {run_id}"))?;
-        let conversation =
-            boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, run_id)
-                .and_then(|driver| driver.pane_conversation(run_id));
+        let driver = boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, run_id);
+        let conversation = driver.as_ref().and_then(|driver| driver.pane_conversation(run_id));
         match conversation {
             Some(PaneConversation::ConversationFeed { journal: Some(journal) }) => Ok(RunInfo {
                 journal,
+                root: driver
+                    .map(|driver| driver.transcript_containment_root(run_id))
+                    .transpose()
+                    .map_err(|_| "this run's conversation cannot be located".to_owned())?
+                    .flatten(),
                 status: execution.status.as_str().to_owned(),
                 live: !execution.status.is_terminal(),
                 secrets: boss_engine_driver::read_bedrock_bearer_token().into_iter().collect(),

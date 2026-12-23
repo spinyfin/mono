@@ -19,6 +19,7 @@ use crate::translate::{Step, Translator};
 use crate::{Limits, RunInfo, sanitize};
 
 const SIDECAR: &str = "throttle-events.jsonl";
+const SKIPPED: &str = "A record too large to show was left out of this conversation";
 /// Bytes of one message or thought the reducer keeps. At four bytes a
 /// character this is past what [`sanitize`] sends, so a credential cut here is
 /// cut again before it leaves.
@@ -84,17 +85,19 @@ impl Feed {
     }
 
     /// Takes a fresh lookup of the run. A credential not seen before may
-    /// already be in what was read, so the history is read again. Earlier
+    /// already be in what was read, so the history is read again, as it is when
+    /// the directory the files must stay inside changes. Earlier
     /// credentials stay redacted after a rotation.
     pub(crate) fn set_info(&mut self, mut info: RunInfo) {
         let added = info.secrets.iter().any(|secret| !self.info.secrets.contains(secret));
+        let moved = info.root != self.info.root;
         for secret in &self.info.secrets {
             if !info.secrets.contains(secret) {
                 info.secrets.push(secret.clone());
             }
         }
         self.info = info;
-        if added {
+        if added || moved {
             self.restart();
         }
     }
@@ -133,6 +136,7 @@ impl Feed {
             match self.tails.journal.read()? {
                 Chunk::Idle => break,
                 Chunk::Replaced => return Ok(false),
+                Chunk::TooLong => self.note_skipped(),
                 Chunk::Lines(bytes) => {
                     for record in scan_jsonl::<WireRecord>(bytes.as_slice(), "worker journal")?.records {
                         // Events older than this record are placed before it.
@@ -160,6 +164,8 @@ impl Feed {
                 match self.tails.sidecar.read()? {
                     Chunk::Idle => self.tails.drained = true,
                     Chunk::Replaced => return Ok(false),
+                    // A sidecar line is one small event; a huge one is damage.
+                    Chunk::TooLong => {}
                     Chunk::Lines(bytes) => self
                         .tails
                         .pending
@@ -182,6 +188,13 @@ impl Feed {
                 self.outbox.changed.extend(observed.changed);
             }
         }
+    }
+
+    /// Says in the conversation that an over-long record was left out of it.
+    fn note_skipped(&mut self) {
+        let seq = self.fold.reducer.state().last_seq + 1;
+        let notice = self.fold.translator.notice(seq, self.fold.last_record_ts_ms, SKIPPED);
+        self.apply(notice);
     }
 
     fn apply(&mut self, record: WireRecord) {
@@ -342,8 +355,8 @@ impl Feed {
 
 fn tails(info: &RunInfo) -> Tails {
     Tails {
-        journal: LineTail::new(info.journal.clone()),
-        sidecar: LineTail::new(info.journal.with_file_name(SIDECAR)),
+        journal: LineTail::new(info.journal.clone(), info.root.clone()),
+        sidecar: LineTail::new(info.journal.with_file_name(SIDECAR), info.root.clone()),
         pending: VecDeque::new(),
         drained: false,
     }

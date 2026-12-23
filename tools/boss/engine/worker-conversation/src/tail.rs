@@ -1,24 +1,33 @@
 //! Incremental reads of an append-only JSONL file another process writes.
 
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::path::PathBuf;
 
-/// Bytes read at once; grows only for a single line longer than this.
-const CHUNK_BYTES: u64 = 4 << 20;
-/// Leading bytes remembered to notice a truncated and rewritten file. They
-/// hold the first record's timestamp.
-const HEAD_BYTES: usize = 96;
+use boss_transcript_tail::TailError;
+use boss_transcript_tail::raw::{self, Cursor};
+
+/// Bytes read from the file at once.
+const CHUNK_BYTES: usize = 4 << 20;
+/// Longest line returned. A longer one is skipped, so one record cannot make
+/// the engine hold the file.
+const MAX_LINE_BYTES: usize = 16 << 20;
 
 pub(crate) struct LineTail {
     path: PathBuf,
-    offset: u64,
-    head: Vec<u8>,
+    /// Directory the file must resolve inside.
+    root: Option<PathBuf>,
+    cursor: Cursor,
+    /// The start of a line not yet terminated.
+    partial: Vec<u8>,
+    /// The rest of an over-long line is still to be passed over.
+    skipping: bool,
 }
 
 pub(crate) enum Chunk {
     /// Whole lines not returned before.
     Lines(Vec<u8>),
+    /// A line longer than [`MAX_LINE_BYTES`] was left out.
+    TooLong,
     /// The file was rewritten; the next read starts from its beginning.
     Replaced,
     /// Nothing new, or no file.
@@ -26,50 +35,51 @@ pub(crate) enum Chunk {
 }
 
 impl LineTail {
-    pub(crate) fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf, root: Option<PathBuf>) -> Self {
         Self {
             path,
-            offset: 0,
-            head: Vec::new(),
+            root,
+            cursor: Cursor::default(),
+            partial: Vec::new(),
+            skipping: false,
         }
     }
 
     pub(crate) fn read(&mut self) -> io::Result<Chunk> {
-        let mut file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Chunk::Idle),
-            Err(err) => return Err(err),
-        };
-        let len = file.metadata()?.len();
-        let mut head = vec![0; self.head.len()];
-        if len < self.offset || file.read_exact(&mut head).is_err() || head != self.head {
-            self.offset = 0;
-            self.head.clear();
-            return Ok(Chunk::Replaced);
-        }
-        if len == self.offset {
-            return Ok(Chunk::Idle);
-        }
-        file.seek(SeekFrom::Start(self.offset))?;
-        let mut bytes = Vec::new();
-        let mut size = CHUNK_BYTES;
         loop {
-            let wanted = size - bytes.len() as u64;
-            file.by_ref().take(wanted).read_to_end(&mut bytes)?;
-            if let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') {
-                bytes.truncate(end + 1);
-                break;
+            let chunk = match raw::read_contained_sync(&self.path, self.root.as_deref(), &self.cursor, CHUNK_BYTES) {
+                Ok(chunk) => chunk,
+                Err(TailError::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(Chunk::Idle),
+                Err(err) => return Err(io::Error::other(err)),
+            };
+            if chunk.replaced {
+                self.cursor = Cursor::default();
+                self.partial.clear();
+                self.skipping = false;
+                return Ok(Chunk::Replaced);
             }
-            if (bytes.len() as u64) < size {
-                // The final line is still being written.
+            self.cursor = chunk.cursor;
+            let mut data = chunk.data;
+            if data.is_empty() {
                 return Ok(Chunk::Idle);
             }
-            size *= 2;
+            if self.skipping {
+                let Some(end) = data.iter().position(|byte| *byte == b'\n') else {
+                    continue;
+                };
+                data.drain(..=end);
+                self.skipping = false;
+            }
+            self.partial.append(&mut data);
+            if let Some(end) = self.partial.iter().rposition(|byte| *byte == b'\n') {
+                let rest = self.partial.split_off(end + 1);
+                return Ok(Chunk::Lines(std::mem::replace(&mut self.partial, rest)));
+            }
+            if self.partial.len() > MAX_LINE_BYTES {
+                self.partial = Vec::new();
+                self.skipping = true;
+                return Ok(Chunk::TooLong);
+            }
         }
-        if self.offset == 0 {
-            self.head = bytes[..bytes.len().min(HEAD_BYTES)].to_vec();
-        }
-        self.offset += bytes.len() as u64;
-        Ok(Chunk::Lines(bytes))
     }
 }

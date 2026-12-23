@@ -29,6 +29,8 @@ const LOOKUP_EVERY: u32 = 5;
 pub struct RunInfo {
     /// The agent host's ACP journal.
     pub journal: PathBuf,
+    /// Directory the journal must resolve inside, when the driver has one.
+    pub root: Option<PathBuf>,
     /// The execution status shown with the conversation.
     pub status: String,
     /// Whether the worker may still be running.
