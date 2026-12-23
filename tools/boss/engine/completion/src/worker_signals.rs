@@ -30,8 +30,9 @@ pub enum EffortEscalationFinalizeOutcome {
 
 impl WorkerCompletionHandler {
     /// Stage a tool call that had no completion at its turn boundary, or
-    /// return `None` only for the legacy end-turn waiting policy. Native
-    /// waiting never treats a declaration as evidence of command completion.
+    /// return `None` for an agy call that cannot change files and under the
+    /// legacy end-turn waiting policy. Native waiting never treats a
+    /// declaration as evidence of command completion.
     ///
     /// Still staged regardless of a wait: a tool the harness refused, a
     /// `boss propose` submission (its result must be observed), and anything
@@ -41,6 +42,18 @@ impl WorkerCompletionHandler {
         execution_id: &str,
         command: &str,
     ) -> Option<crate::codex_unobserved_command::RecordOutcome> {
+        if driver::agy::unobserved_call_cannot_change_files(command)
+            && self
+                .feature_flags
+                .is_enabled(feature_flags::AGY_FILE_SAFE_CALLS_DO_NOT_BLOCK_NO_OP_FLAG)
+        {
+            tracing::info!(
+                execution_id,
+                command,
+                "unobserved_command: call cannot change files; not staged",
+            );
+            return None;
+        }
         let excused = self
             .feature_flags
             .is_enabled(feature_flags::END_TURN_WHILE_WAITING_FLAG)

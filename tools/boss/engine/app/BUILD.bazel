@@ -253,6 +253,7 @@ rust_test(
     timeout = "moderate",
     srcs = glob(["tests/proposal_lifecycle/**/*.rs"]),
     aliases = app_fixture_aliases(_PROPOSAL_LIFECYCLE_DEPS),
+    compile_data = ["//tools/boss/engine/driver:agy_tool_outcome_captures"],
     crate_root = "tests/proposal_lifecycle/main.rs",
     data = [
         "//tools/boss/cli:boss",

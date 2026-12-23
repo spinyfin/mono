@@ -6,6 +6,14 @@
 //! calls from every conversation are flagged at the claimed parent's idle
 //! `Stop`.
 //!
+//! How agy reports each kind of call (captured in
+//! `testdata/tool_outcomes_1.6.1/`): `search_web`, `schedule` and a
+//! `run_command` moved to the background all send `PostToolUse` when the work
+//! finishes, ahead of the fully idle `Stop`. A `run_command` started as a
+//! daemon is still running at that `Stop`, and a denied call never sends
+//! `PostToolUse` at all. [`unobserved_call_cannot_change_files`] tells the
+//! consumer which unmatched calls leave nothing unknown about the workspace.
+//!
 //! The snapshot lives in the in-memory progress-session state of the events
 //! socket (and is restored from it per hook connection). It is not persisted
 //! across engine restarts: a restart between a refused `PreToolUse` and the
@@ -20,6 +28,61 @@ use serde_json::Value;
 
 /// Identifies Antigravity evidence inside the shared unobserved-command marker.
 pub const REFUSED_TOOL_PREFIX: &str = "agy refused/unobserved tool: ";
+
+/// agy tools that only read, search, plan or set a timer. None of them can
+/// change the workspace, whether it ran, failed or was denied. Anything not
+/// listed (shell commands, edits, subagents, MCP calls, unknown tools) is
+/// assumed able to.
+const FILE_SAFE_TOOLS: &[&str] = &[
+    "find_by_name",
+    "glob",
+    "grep",
+    "grep_search",
+    "list_dir",
+    "read_file",
+    "read_url_content",
+    "schedule",
+    "search_web",
+    "update_steps",
+    "view_content_chunk",
+    "view_file",
+];
+
+/// Longest command line quoted in an unobserved-call message.
+const MAX_COMMAND_CHARS: usize = 200;
+
+/// Whether an unobserved-call message from this module names a tool that
+/// cannot change files. False for anything it cannot parse.
+pub fn unobserved_call_cannot_change_files(message: &str) -> bool {
+    message
+        .strip_prefix(REFUSED_TOOL_PREFIX)
+        .and_then(|call| call.split_once(", tool="))
+        .is_some_and(|(_, rest)| {
+            let name = rest.split_once(", ").map_or(rest, |(name, _)| name);
+            FILE_SAFE_TOOLS.contains(&name)
+        })
+}
+
+/// The shell command a call asked for, as one redacted and bounded line, so a
+/// refusal can say which command is unconfirmed.
+fn command_line(raw: &Value) -> Option<String> {
+    let args = raw.pointer("/toolCall/args")?;
+    let command = ["CommandLine", "command", "commandLine"]
+        .iter()
+        .find_map(|key| args.get(key)?.as_str())?;
+    let line = boss_engine_live_status_redact::redact_credentials(command)
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    Some(match line.char_indices().nth(MAX_COMMAND_CHARS) {
+        Some((end, _)) => format!("{}...", &line[..end]),
+        None => line,
+    })
+}
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct PendingTools {
@@ -57,8 +120,12 @@ impl PendingTools {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             self.calls.entry(call_key(session_id, id)).or_insert_with(|| {
-                // Do not retain the prompt or arbitrary tool arguments in the audit trail.
-                format!("{REFUSED_TOOL_PREFIX}conversation={session_id}, call={id}, tool={name}")
+                // Retain no prompt or tool arguments beyond a shell command's own line.
+                let call = format!("{REFUSED_TOOL_PREFIX}conversation={session_id}, call={id}, tool={name}");
+                match command_line(raw).filter(|_| name == "run_command") {
+                    Some(command) => format!("{call}, command={command}"),
+                    None => call,
+                }
             });
         } else {
             self.calls.remove(&call_key(session_id, id));

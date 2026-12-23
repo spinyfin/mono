@@ -90,16 +90,17 @@ pub enum RecordOutcome {
 ///   [`crate::WorkerCompletionHandler::detect_and_file_unobserved_command_signal`]
 ///   to file (once) as an attention item. It never clears and is bounded by
 ///   [`MAX_COMMANDS_PER_EXECUTION`].
-/// - `unresolved` is the **completion-gate signal**: "has an abandoned
-///   command been staged since the gate last consumed this flag?" It is
-///   uncapped (setting it never fails) and self-clearing — see
-///   [`UnobservedCommandTracker::consume_unresolved`].
+/// - `unresolved` is the **completion-gate signal**: the calls abandoned since
+///   the gate last consumed it, non-empty exactly when it is armed. A full
+///   audit trail does not stop it arming; it holds at most
+///   [`MAX_COMMANDS_PER_EXECUTION`] names. See
+///   [`UnobservedCommandTracker::take_unresolved`].
 /// - `proposal_needs_observation` schedules recovery of an abandoned submission,
 ///   even when its command text was already recorded or the audit trail is full.
 #[derive(Debug, Default)]
 struct ExecutionState {
     commands: Vec<String>,
-    unresolved: bool,
+    unresolved: Vec<String>,
     overflowed: bool,
     proposal_needs_observation: bool,
 }
@@ -170,7 +171,11 @@ impl UnobservedCommandTracker {
         let state = guard.entry(execution_id.to_owned()).or_default();
         // Independent of audit deduplication: the same proposal retry can
         // be abandoned again on a later turn.
-        if crate::proposal_channel_error::is_boss_propose_submit_command(&serde_json::json!({"command": command})) {
+        // An agy message is a description of the call, not a command line, so
+        // it never schedules proposal recovery.
+        if !command.starts_with(boss_engine_driver::agy::REFUSED_TOOL_PREFIX)
+            && crate::proposal_channel_error::is_boss_propose_submit_command(&serde_json::json!({"command": command}))
+        {
             state.proposal_needs_observation = true;
         }
         if state.commands.iter().any(|existing| existing == command) {
@@ -178,11 +183,15 @@ impl UnobservedCommandTracker {
         }
         if state.commands.len() >= MAX_COMMANDS_PER_EXECUTION {
             state.overflowed = true;
-            state.unresolved = true;
+            if state.unresolved.len() < MAX_COMMANDS_PER_EXECUTION {
+                state.unresolved.push(command.to_owned());
+            }
             return RecordOutcome::CapExceeded;
         }
         state.commands.push(command.to_owned());
-        state.unresolved = true;
+        if state.unresolved.len() < MAX_COMMANDS_PER_EXECUTION {
+            state.unresolved.push(command.to_owned());
+        }
         RecordOutcome::Staged
     }
 
@@ -267,11 +276,17 @@ impl UnobservedCommandTracker {
     /// [`Self::list`]) is the durable record for a human reviewer regardless
     /// of how the gate itself behaves.
     pub fn consume_unresolved(&self, execution_id: &str) -> bool {
+        !self.take_unresolved(execution_id).is_empty()
+    }
+
+    /// [`Self::consume_unresolved`], returning the abandoned calls so a refusal
+    /// can name them. Empty when the gate is not armed.
+    pub fn take_unresolved(&self, execution_id: &str) -> Vec<String> {
         let mut guard = self.inner.lock().expect("UnobservedCommandTracker mutex poisoned");
-        match guard.get_mut(execution_id) {
-            Some(state) => std::mem::take(&mut state.unresolved),
-            None => false,
-        }
+        guard
+            .get_mut(execution_id)
+            .map(|state| std::mem::take(&mut state.unresolved))
+            .unwrap_or_default()
     }
 }
 

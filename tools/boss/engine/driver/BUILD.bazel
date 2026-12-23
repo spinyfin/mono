@@ -265,6 +265,12 @@ rust_binary(
 )
 
 filegroup(
+    name = "agy_tool_outcome_captures",
+    srcs = glob(["src/agy/testdata/tool_outcomes_1.6.1/*.jsonl"]),
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+)
+
+filegroup(
     name = "agy_blocked_marker_capture",
     srcs = ["src/agy/testdata/blocked_marker_1.5.9.jsonl"],
     visibility = ["//tools/boss/engine/core:__pkg__"],

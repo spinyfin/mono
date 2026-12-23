@@ -244,12 +244,21 @@ async fn inconclusive_revision_no_op_keeps_contradiction_and_validation_guards()
         let outcome = handler.on_stop(&execution_id).await;
         assert!(!matches!(outcome, StopOutcome::NoChangesNeeded { .. }), "{outcome:?}");
         assert!(cube.release_calls.lock().await.is_empty());
-        let reason = if observed_push {
-            "this run was seen to add commits to the pull request, which contradicts having nothing to change"
+        let (reason, named) = if observed_push {
+            (
+                "this run was seen to add commits to the pull request, which contradicts having nothing to change",
+                "",
+            )
         } else {
-            "a command in this run has no confirmed result"
+            (
+                "a command in this run has no confirmed result",
+                "\n\nCalls with no confirmed result:\n- bazel test //example:test",
+            )
         };
-        assert_eq!(probes.snapshot(), [(execution_id.clone(), refused_no_op_probe(reason))]);
+        assert_eq!(
+            probes.snapshot(),
+            [(execution_id.clone(), format!("{}{named}", refused_no_op_probe(reason)))]
+        );
         assert!(
             !db.list_attention_items(&execution_id)
                 .unwrap()

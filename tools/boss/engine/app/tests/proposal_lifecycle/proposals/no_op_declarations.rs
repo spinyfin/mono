@@ -118,7 +118,7 @@ async fn agy_refused_tools_reject_repeated_no_ops_and_file_bounded_audit_with_ov
     assert!(!state.work_db.get_execution(&execution_id).unwrap().status.is_live());
 }
 
-fn stage_agy_events(
+pub(super) fn stage_agy_events(
     state: &Arc<ServerState>,
     execution_id: &str,
     events: impl IntoIterator<Item = boss_protocol::WorkerEvent>,

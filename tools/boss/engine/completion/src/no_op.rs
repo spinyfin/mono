@@ -5,6 +5,33 @@
 
 use super::*;
 
+/// Unconfirmed calls named in one refusal; the rest are only counted.
+const MAX_NAMED_CALLS: usize = 5;
+
+/// Append the calls that have no confirmed result so the worker can resolve
+/// them.
+fn append_unconfirmed_calls(mut probe: String, unconfirmed: &[String]) -> String {
+    if unconfirmed.is_empty() {
+        return probe;
+    }
+    probe.push_str("\n\nCalls with no confirmed result:");
+    for call in unconfirmed.iter().take(MAX_NAMED_CALLS) {
+        probe.push_str("\n- ");
+        probe.push_str(call);
+    }
+    if let Some(more) = unconfirmed.len().checked_sub(MAX_NAMED_CALLS).filter(|more| *more > 0) {
+        probe.push_str(&format!("\n- and {more} more"));
+    }
+    probe
+}
+
+/// Why a `no-changes-needed` declaration was refused, together with any calls
+/// that lacked a confirmed result.
+pub(super) struct NoOpRefusal {
+    reason: &'static str,
+    unconfirmed: Vec<String>,
+}
+
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct PaneParkedFailure<'a> {
@@ -31,8 +58,8 @@ impl WorkerCompletionHandler {
         if !self.worker_signalled_no_op(&execution.id) {
             return None;
         }
-        if let Some(reason) = self.refuse_no_op_declaration(execution) {
-            return Some(on_heap(|| self.nudge_refused_no_op(execution, reason)).await);
+        if let Some(refusal) = self.refuse_no_op_declaration(execution) {
+            return Some(on_heap(|| self.nudge_refused_no_op(execution, refusal)).await);
         }
         let attention = Self::revision_no_op_attention_input(bound_pr_url, contribution);
         Some(on_heap(|| self.finalize_no_op_completion_retaining(execution, Some(contribution), Some(attention))).await)
@@ -41,16 +68,17 @@ impl WorkerCompletionHandler {
     pub(super) async fn nudge_refused_no_op(
         &self,
         execution: &crate::work::WorkExecution,
-        reason: &str,
+        refusal: NoOpRefusal,
     ) -> StopOutcome {
         if self.stranded_nudge_recovery() {
-            let probe = refused_no_op_probe(reason);
+            let probe = append_unconfirmed_calls(refused_no_op_probe(refusal.reason), &refusal.unconfirmed);
             return on_heap(|| self.nudge_refused_declaration(execution, &probe, "no_op_declaration_refused")).await;
         }
+        let probe = append_unconfirmed_calls(NO_OP_DECLARATION_REFUSED_PROBE.to_owned(), &refusal.unconfirmed);
         on_heap(|| {
             self.nudge_or_park(
                 execution,
-                NO_OP_DECLARATION_REFUSED_PROBE,
+                &probe,
                 "no_op_declaration_refused",
                 None,
                 StopOutcome::AwaitingInput,
@@ -62,11 +90,11 @@ impl WorkerCompletionHandler {
     /// The one guard every `no-changes-needed` acceptance path runs before
     /// closing a run as a no-op — the Stop-boundary paths (`on_stop_inner`'s
     /// primary arm, [`Self::try_revision_no_op`], and the declaration seam).
-    /// Returns why the declaration is refused, in words for the worker, or
+    /// Returns why the declaration is refused (plus any unconfirmed calls), or
     /// `None` to accept it.
     ///
     /// Refuses when (a) an unobserved tool is staged
-    /// ([`crate::codex_unobserved_command::UnobservedCommandTracker::consume_unresolved`]:
+    /// ([`crate::codex_unobserved_command::UnobservedCommandTracker::take_unresolved`]:
     /// read-and-clear for every driver),
     /// or (b) for a revision, an observed contribution contradicts the claim
     /// (or the lookup failed, so the claim is unverifiable). Uses local DB
@@ -76,8 +104,9 @@ impl WorkerCompletionHandler {
     /// A refusal **consumes the declaration**: the durable `run_done` stamp
     /// is cleared, so a later Stop boundary cannot re-accept the same claim
     /// without the worker declaring again.
-    pub(super) fn refuse_no_op_declaration(&self, execution: &crate::work::WorkExecution) -> Option<&'static str> {
-        let (reason, told) = if self.staged_unobserved_commands.consume_unresolved(&execution.id) {
+    pub(super) fn refuse_no_op_declaration(&self, execution: &crate::work::WorkExecution) -> Option<NoOpRefusal> {
+        let unconfirmed = self.staged_unobserved_commands.take_unresolved(&execution.id);
+        let (reason, told) = if !unconfirmed.is_empty() {
             (
                 "this run has unconfirmed tool execution evidence",
                 "a command in this run has no confirmed result",
@@ -102,13 +131,16 @@ impl WorkerCompletionHandler {
                 _ => return None,
             }
         };
-        tracing::warn!(execution_id = %execution.id, kind = %execution.kind, reason,
+        tracing::warn!(execution_id = %execution.id, kind = %execution.kind, reason, ?unconfirmed,
             "no-op claim refused; consuming the declaration (the worker must declare again)");
         if let Err(err) = self.work_db.clear_no_changes_needed_declaration(&execution.id) {
             tracing::error!(execution_id = %execution.id, ?err,
                 "no-op claim refused, but clearing the declaration failed");
         }
-        Some(told)
+        Some(NoOpRefusal {
+            reason: told,
+            unconfirmed,
+        })
     }
 
     /// Finalize a sanctioned no-op by ending the execution and releasing its

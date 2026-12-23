@@ -1,0 +1,116 @@
+//! No-changes declarations after recorded agy tool calls, replayed through the
+//! agy progress session, the event dispatcher and the completion gate.
+
+use super::no_op_declarations::stage_agy_events;
+use super::*;
+use boss_engine_driver::{AgentDriver, ProgressSessionConfig};
+
+const SEARCH_WEB: &str = include_str!("../../../../driver/src/agy/testdata/tool_outcomes_1.6.1/search_web.jsonl");
+const SCHEDULE: &str = include_str!("../../../../driver/src/agy/testdata/tool_outcomes_1.6.1/schedule.jsonl");
+const BACKGROUND_COMMAND: &str =
+    include_str!("../../../../driver/src/agy/testdata/tool_outcomes_1.6.1/background_command.jsonl");
+const DAEMON_COMMAND: &str =
+    include_str!("../../../../driver/src/agy/testdata/tool_outcomes_1.6.1/daemon_command.jsonl");
+const DENIED_CALLS: &str = include_str!("../../../../driver/src/agy/testdata/tool_outcomes_1.6.1/denied_calls.jsonl");
+
+/// Recorded payloads up to and including the fully idle `Stop`.
+fn until_idle(capture: &str) -> Vec<Value> {
+    let mut events = Vec::new();
+    for line in capture.lines() {
+        let raw: Value = serde_json::from_str(line).expect("recorded hook payload");
+        let idle = raw["hookEventName"] == "Stop" && raw["fullyIdle"] == true;
+        events.push(raw);
+        if idle {
+            return events;
+        }
+    }
+    panic!("capture has no idle Stop");
+}
+
+/// The denied capture, with the failure event Boss's adapter adds per denial.
+fn denied_calls() -> Vec<Value> {
+    until_idle(DENIED_CALLS)
+        .into_iter()
+        .flat_map(|raw| {
+            let failure = (raw["hookEventName"] == "PreToolUse").then(|| {
+                let mut failure = raw.clone();
+                failure["hookEventName"] = json!("PostToolUseFailure");
+                failure["error"] = json!("Boss guard denied execution");
+                failure
+            });
+            std::iter::once(raw).chain(failure)
+        })
+        .collect()
+}
+
+/// Replay `recorded`, declare no changes needed, and stop.
+async fn declare_after(
+    state: &Arc<ServerState>,
+    execution_id: &str,
+    recorded: &[Value],
+) -> boss_engine_completion::StopOutcome {
+    let driver = boss_engine_driver::agy::AgyDriver::default();
+    let mut session = driver.progress_session(&ProgressSessionConfig::default()).unwrap();
+    for raw in recorded {
+        stage_agy_events(state, execution_id, session.normalize_progress_events(raw).unwrap());
+    }
+    submitted(
+        call_with_peer(
+            state,
+            Some(std::process::id() as libc::pid_t),
+            submit_request(
+                execution_id,
+                ProposalKind::RunDone,
+                json!({"outcome": "no_changes_needed", "summary": "Already on main"}),
+            ),
+        )
+        .await,
+    );
+    state.completion_handler.on_stop(execution_id).await
+}
+
+#[tokio::test]
+async fn observed_and_file_safe_calls_do_not_block_no_changes() {
+    for recorded in [
+        until_idle(SEARCH_WEB),
+        until_idle(SCHEDULE),
+        until_idle(BACKGROUND_COMMAND),
+        denied_calls(),
+    ] {
+        let (state, _dir, execution_id, _) = live_chore_execution();
+        let outcome = declare_after(&state, &execution_id, &recorded).await;
+        assert!(
+            matches!(outcome, boss_engine_completion::StopOutcome::NoChangesNeeded { .. }),
+            "got {outcome:?}"
+        );
+        assert!(state.staged_unobserved_commands.list(&execution_id).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn running_daemon_command_blocks_no_changes_and_is_named() {
+    let (state, _dir, execution_id, _) = live_chore_execution();
+    let outcome = declare_after(&state, &execution_id, &until_idle(DAEMON_COMMAND)).await;
+    assert_eq!(outcome, boss_engine_completion::StopOutcome::AwaitingInput);
+    let probe = state.pop_pending_probe(&execution_id).expect("refusal is explained");
+    assert!(
+        probe.text.contains("tool=run_command, command=sleep 100; echo NEVER"),
+        "{}",
+        probe.text
+    );
+}
+
+#[tokio::test]
+async fn disabled_flag_restores_the_refusal_for_denied_file_safe_calls() {
+    let (state, _dir, execution_id, _) = live_chore_execution();
+    state
+        .feature_flags
+        .set("agy_file_safe_calls_do_not_block_no_op", false)
+        .unwrap();
+    let outcome = declare_after(&state, &execution_id, &denied_calls()).await;
+    assert_eq!(outcome, boss_engine_completion::StopOutcome::AwaitingInput);
+    let probe = state.pop_pending_probe(&execution_id).expect("refusal is explained");
+    for tool in ["tool=search_web", "tool=schedule"] {
+        assert!(probe.text.contains(tool), "{}", probe.text);
+    }
+}

@@ -215,8 +215,8 @@ impl WorkerCompletionHandler {
                     }
                     Ok(Some(id)) => id,
                 };
-                if let Some(reason) = self.refuse_no_op_declaration(&execution) {
-                    return self.nudge_refused_no_op(&execution, reason).await;
+                if let Some(refusal) = self.refuse_no_op_declaration(&execution) {
+                    return self.nudge_refused_no_op(&execution, refusal).await;
                 }
                 let (contribution, attention) = self.declared_run_done_no_op_inputs(&execution);
                 self.finalize_no_op_completion_retaining_declaration(

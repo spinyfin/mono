@@ -9,6 +9,8 @@ use crate::AgentDriver;
 
 #[path = "refused_tool_tests.rs"]
 mod refused_tool_tests;
+#[path = "tool_outcome_tests.rs"]
+mod tool_outcome_tests;
 
 struct MemoryIdentityStore {
     inner: Mutex<HashMap<String, String>>,
