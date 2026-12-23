@@ -1032,7 +1032,7 @@ pub(crate) fn current_heads_sql(placeholders: &str, key: ReviewKey) -> String {
 /// newest informative verdict for that exact head wins; failing one, the
 /// newest skip. The one definition of "the verdict at the current head",
 /// shared by the card projection and [`current_head_gate_outcome`].
-fn current_head_verdict_id_sql() -> String {
+pub(crate) fn current_head_verdict_id_sql() -> String {
     verdict_id_at_head_sql("NULLIF(root.pr_head_sha, '')")
 }
 

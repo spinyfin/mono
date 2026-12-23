@@ -121,6 +121,10 @@ pub(crate) const BACKFILL_MISSING_SCOPE_DECISIONS_MIGRATION_ID: &str =
 /// `review_verdict` proposal contains `scope_expanding` findings that have no
 /// `pr_review_scope_decisions` row and no live scope-decision chore yet.
 /// Idempotent on `pr_review:scope:<cycle_root_id>:<proposal_id>`.
+/// Only the authoritative verdict for the card's current head is repaired, and
+/// only when its round never recorded a decision row. A card held for deletion
+/// sign-off is left alone, because the apply path tombstones its decision.
+/// Runs inside the migration runner's transaction.
 pub(crate) fn migrate_backfill_missing_scope_decisions(conn: &Connection) -> Result<()> {
     for table in [
         "pr_review_scope_decisions",
@@ -139,47 +143,55 @@ pub(crate) fn migrate_backfill_missing_scope_decisions(conn: &Connection) -> Res
         pr_url: String,
         payload_json: String,
     }
-    let mut stmt = conn.prepare(
-        "SELECT root.id, v.proposal_id, COALESCE(b.pr_number, root.origin_pr_number, 0),
+    let family = crate::review_badge::review_family_cte(
+        "SELECT id FROM tasks WHERE deleted_at IS NULL AND status IN ('in_review', 'blocked')",
+        crate::review_badge::ReviewKey::Owner,
+    );
+    let verdict = crate::review_badge::current_head_verdict_id_sql();
+    let mut stmt = conn.prepare(&format!(
+        "{family}
+         SELECT root.id, v.proposal_id, COALESCE(b.pr_number, root.origin_pr_number, 0),
                 COALESCE(NULLIF(b.pr_url, ''), root.pr_url), wp.payload_json
-         FROM tasks root
-         JOIN pr_review_verdicts v ON v.work_item_id = root.id
+         FROM owners o JOIN tasks root ON root.id = o.id
+         JOIN pr_review_verdicts v ON v.id = {verdict}
          JOIN worker_proposals wp ON wp.id = v.proposal_id
          LEFT JOIN pr_review_batches b ON b.id = v.batch_id
-         WHERE root.deleted_at IS NULL
-           AND root.kind != 'revision'
-           AND root.status IN ('in_review', 'blocked')
-           AND NULLIF(root.pr_url, '') IS NOT NULL
-           AND v.head_sha = NULLIF(root.pr_head_sha, '')
+         WHERE NULLIF(root.pr_url, '') IS NOT NULL
+           AND root.blocked_reason IS NOT ?2
            AND v.gate_outcome = ?1
            AND v.revision_task_id IS NULL
            AND wp.kind = 'review_verdict'
            AND wp.state = 'applied'
            AND NOT EXISTS (
+               SELECT 1 FROM pr_review_scope_decisions d
+               WHERE d.work_item_id = root.id AND d.proposal_id = v.proposal_id
+           )
+           AND NOT EXISTS (
                SELECT 1 FROM tasks d
                WHERE d.created_via = 'pr_review:scope:' || root.id || ':' || v.proposal_id
                  AND d.deleted_at IS NULL
-           )
-         ORDER BY v.created_at DESC, v.id DESC",
-    )?;
+           )"
+    ))?;
     let candidates: Vec<Candidate> = stmt
-        .query_map(params![REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS], |row| {
-            Ok(Candidate {
-                cycle_root_id: row.get(0)?,
-                proposal_id: row.get(1)?,
-                pr_number: row.get(2)?,
-                pr_url: row.get(3)?,
-                payload_json: row.get(4)?,
-            })
-        })?
+        .query_map(
+            params![
+                REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+                crate::pr_flow::DELETION_SIGNOFF_BLOCKED_REASON
+            ],
+            |row| {
+                Ok(Candidate {
+                    cycle_root_id: row.get(0)?,
+                    proposal_id: row.get(1)?,
+                    pr_number: row.get(2)?,
+                    pr_url: row.get(3)?,
+                    payload_json: row.get(4)?,
+                })
+            },
+        )?
         .collect::<rusqlite::Result<_>>()?;
     drop(stmt);
 
-    let mut seen = HashSet::new();
     for candidate in candidates {
-        if !seen.insert((candidate.cycle_root_id.clone(), candidate.proposal_id.clone())) {
-            continue;
-        }
         let payload = match serde_json::from_str::<boss_protocol::ReviewVerdictProposalPayload>(&candidate.payload_json)
         {
             Ok(payload) => payload,
@@ -218,9 +230,12 @@ pub(crate) fn migrate_backfill_missing_scope_decisions(conn: &Connection) -> Res
         } else {
             stored_pr_number(&candidate.pr_url).unwrap_or(0)
         };
-        let tx = conn.unchecked_transaction()?;
+        // The apply path releases the merge-intent hold only when an active
+        // remediation diff filter places every scoped finding outside the diff,
+        // and it records decision rows for that round. A round with none never
+        // ran the filter, so it holds the merge intent like any other.
         raise_review_scope_gate_decision_in_tx(
-            &tx,
+            conn,
             &origin,
             ScopeDecisionRound {
                 cycle_root_id: &candidate.cycle_root_id,
@@ -231,7 +246,6 @@ pub(crate) fn migrate_backfill_missing_scope_decisions(conn: &Connection) -> Res
             &candidate.pr_url,
             &scoped,
         )?;
-        tx.commit()?;
     }
     Ok(())
 }
@@ -873,8 +887,9 @@ fn insert_scope_question(
     Ok(preserved)
 }
 
+/// `tx` must already be inside a transaction.
 fn raise_review_scope_gate_decision_in_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     origin: &Task,
     round: ScopeDecisionRound<'_>,
     pr_number: i64,

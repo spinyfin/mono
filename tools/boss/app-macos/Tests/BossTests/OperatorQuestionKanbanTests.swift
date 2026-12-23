@@ -749,6 +749,23 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertEqual(model.workSections(in: .doing).map(\.title), ["Queued"])
     }
 
+    func testBoardApplySettlesAnAnswerForAQuestionAnotherItemOwns() {
+        let model = makeModel()
+        let card = awaiting(id: "task_pr")
+        model.choresByProductID = ["prod_test": [card]]
+        model.operatorAnswerInFlightByTaskID["task_pr"] = "req-1"
+        model.beginOperatorAnswerTiming(taskID: "task_pr", questionID: "oq_1", requestID: "req-1", isDismissal: false)
+
+        model.reconcileOperatorAnswers(from: [card])
+        XCTAssertEqual(model.operatorAnswerInFlightByTaskID["task_pr"], "req-1", "the question is still open")
+
+        var cleared = card
+        cleared.operatorQuestion = nil
+        model.choresByProductID = ["prod_test": [cleared]]
+        model.reconcileOperatorAnswers(from: [cleared])
+        XCTAssertNil(model.operatorAnswerInFlightByTaskID["task_pr"])
+    }
+
     /// The click-to-board path on the app side: the engine's reply alone moves
     /// the card, in the same main-actor turn it arrives in. It must not wait
     /// for the coalesced board refetch or any timer.

@@ -71,6 +71,7 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
         task.has_in_progress_revision && !task.in_revision_blocked_only,
         true,
         ReviewNextActor::Unspecified,
+        true,
     )
 }
 
@@ -79,6 +80,7 @@ fn classify_review_section_for_family(
     family_writer_live: bool,
     owner_question_priority: bool,
     wait_next_actor: ReviewNextActor,
+    waiting_in_ready: bool,
 ) -> Option<ReviewSection> {
     let writer_live = family_writer_live || (task.has_in_progress_revision && !task.in_revision_blocked_only);
     if has_open_owner_question(task) {
@@ -141,6 +143,8 @@ fn classify_review_section_for_family(
     // When `unscheduled_wait` already determined who acts next, follow it so
     // a card waiting for a person can never sit in Pending.
     let engine_owes_review_step = match (ai_state, wait_next_actor) {
+        // Kill switch off: findings and unreviewed heads always wait in Pending.
+        (Some(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS | AI_REVIEW_STATE_NOT_REVIEWED), _) if !waiting_in_ready => true,
         (Some(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS), ReviewNextActor::EngineOrExternal) => true,
         (Some(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS), ReviewNextActor::Unspecified) => {
             task.ai_review_findings_revision_id.is_some()
@@ -156,7 +160,7 @@ fn classify_review_section_for_family(
     if task.ready_for_review || is_conflicting_ready(task) {
         return Some(ReviewSection::Ready);
     }
-    if wait_next_actor == ReviewNextActor::Human {
+    if waiting_in_ready && wait_next_actor == ReviewNextActor::Human {
         return Some(ReviewSection::Ready);
     }
     Some(ReviewSection::Pending)
@@ -171,7 +175,9 @@ pub(crate) fn has_open_owner_question(task: &Task) -> bool {
 /// True when the card would sit in Review's Ready section if its
 /// queue-rejection label were absent. Settle uses this so a presentation
 /// badge cannot skip the AI-review and other Ready gates.
-pub fn would_be_ready_without_queue_rejection(task: &Task) -> bool {
+///
+/// `waiting_in_ready` is the `review_waiting_on_person_in_ready` kill switch.
+pub fn would_be_ready_without_queue_rejection(task: &Task, waiting_in_ready: bool) -> bool {
     let mut without_rejection = task.clone();
     without_rejection.merge_blocking_state = None;
     without_rejection.ready_for_review = is_ready_ignoring_mergeability(&without_rejection)
@@ -179,13 +185,21 @@ pub fn would_be_ready_without_queue_rejection(task: &Task) -> bool {
     // Unresolved review findings or unreviewed heads must never auto-settle a
     // standing merge request even when no engine revision is owed (so the card
     // sits in Ready for a person to act on them).
-    if matches!(
-        without_rejection.ai_review_state.as_deref(),
-        Some(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS | AI_REVIEW_STATE_NOT_REVIEWED)
-    ) {
+    if waiting_in_ready
+        && matches!(
+            without_rejection.ai_review_state.as_deref(),
+            Some(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS | AI_REVIEW_STATE_NOT_REVIEWED)
+        )
+    {
         return false;
     }
-    classify_review_section(&without_rejection) == Some(ReviewSection::Ready)
+    classify_review_section_for_family(
+        &without_rejection,
+        without_rejection.has_in_progress_revision && !without_rejection.in_revision_blocked_only,
+        true,
+        ReviewNextActor::Unspecified,
+        waiting_in_ready,
+    ) == Some(ReviewSection::Ready)
 }
 
 /// Shared "otherwise ready" checks that both `ready_for_review` and the
@@ -228,6 +242,7 @@ pub(crate) fn attach_review_section(
     } else {
         family_writer_live_by_id(conn, tasks, chores)
     };
+    let waiting_in_ready = crate::review_waiting::enabled_or_default(conn);
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         let budget = task
             .ci_attempt_budget
@@ -240,6 +255,7 @@ pub(crate) fn attach_review_section(
             family_writer_live.contains(&task.id),
             owner_question_priority,
             wait_next_actor,
+            waiting_in_ready,
         );
     }
 }
@@ -333,7 +349,7 @@ fn revision_implementation_writers(conn: &Connection, tasks: &[Task]) -> Result<
 
 #[cfg(test)]
 fn attach_review_card(task: &mut Task, ci_budget: Option<i64>) {
-    attach_review_card_for_family(task, ci_budget, false, true, ReviewNextActor::Unspecified);
+    attach_review_card_for_family(task, ci_budget, false, true, ReviewNextActor::Unspecified, true);
 }
 
 fn attach_review_card_for_family(
@@ -342,9 +358,15 @@ fn attach_review_card_for_family(
     family_writer_live: bool,
     owner_question_priority: bool,
     wait_next_actor: ReviewNextActor,
+    waiting_in_ready: bool,
 ) {
-    task.review_section =
-        classify_review_section_for_family(task, family_writer_live, owner_question_priority, wait_next_actor);
+    task.review_section = classify_review_section_for_family(
+        task,
+        family_writer_live,
+        owner_question_priority,
+        wait_next_actor,
+        waiting_in_ready,
+    );
     if has_open_owner_question(task) && task.review_section == Some(ReviewSection::NeedsAttention) {
         task.board_folded_revision = false;
     }
@@ -508,7 +530,7 @@ mod tests {
             active_revision_id: None,
         }));
         assert_eq!(
-            classify_review_section_for_family(&t, false, true, ReviewNextActor::Human),
+            classify_review_section_for_family(&t, false, true, ReviewNextActor::Human, true),
             Some(ReviewSection::Ready)
         );
         assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
@@ -518,7 +540,7 @@ mod tests {
             "findings warning stays on the Ready card"
         );
         assert!(
-            !would_be_ready_without_queue_rejection(&t),
+            !would_be_ready_without_queue_rejection(&t, true),
             "settled findings must stay gated off from automatic merge-intent settle"
         );
     }
@@ -531,12 +553,12 @@ mod tests {
             t.conflict_resolution_deferred = deferred;
             t.ready_for_review = mergeable == "mergeable";
             assert_eq!(
-                classify_review_section_for_family(&t, false, true, ReviewNextActor::Human),
+                classify_review_section_for_family(&t, false, true, ReviewNextActor::Human, true),
                 Some(ReviewSection::Ready),
                 "mergeable={mergeable}, deferred={deferred}"
             );
             assert_eq!(
-                classify_review_section_for_family(&t, false, true, ReviewNextActor::EngineOrExternal),
+                classify_review_section_for_family(&t, false, true, ReviewNextActor::EngineOrExternal, true),
                 Some(ReviewSection::Pending),
                 "engine-owed revision stays Pending for mergeable={mergeable}, deferred={deferred}"
             );
@@ -547,11 +569,11 @@ mod tests {
     fn not_reviewed_separates_owed_review_from_human_decision() {
         let owed = with_ai_state(ready_card(), "not_reviewed");
         assert_eq!(
-            classify_review_section_for_family(&owed, false, true, ReviewNextActor::EngineOrExternal),
+            classify_review_section_for_family(&owed, false, true, ReviewNextActor::EngineOrExternal, true),
             Some(ReviewSection::Pending)
         );
         assert_eq!(
-            classify_review_section_for_family(&owed, false, true, ReviewNextActor::Human),
+            classify_review_section_for_family(&owed, false, true, ReviewNextActor::Human, true),
             Some(ReviewSection::Ready)
         );
         for outcome in [REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP, REVIEW_GATE_OUTCOME_SKIPPED_NOOP] {
@@ -607,7 +629,8 @@ mod tests {
                             t.conflict_resolution_deferred = deferred;
                             t.ai_review_findings_revision_id = findings_rev.map(str::to_owned);
                             t.ready_for_review = ci == Some("success") && mergeable == Some("mergeable");
-                            let section = classify_review_section_for_family(&t, false, true, ReviewNextActor::Human);
+                            let section =
+                                classify_review_section_for_family(&t, false, true, ReviewNextActor::Human, true);
                             assert_ne!(
                                 section,
                                 Some(ReviewSection::Pending),
@@ -821,7 +844,10 @@ mod tests {
         );
         assert_eq!(runtime(&legacy.id).next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
 
-        assert_eq!(chore(&held_scope.id).review_section, Some(ReviewSection::Ready));
+        assert_eq!(
+            chore(&held_scope.id).review_section,
+            Some(ReviewSection::NeedsAttention)
+        );
         assert_eq!(
             runtime(&held_scope.id).dispatch_wait_label.as_deref(),
             Some("1 review finding held for your decision in Needs Attention")
@@ -839,6 +865,10 @@ mod tests {
         );
         assert_eq!(decision_chores[0].review_section, Some(ReviewSection::NeedsAttention));
         assert!(decision_chores[0].operator_question.is_some());
+        assert_eq!(
+            chore(&held_scope.id).operator_question,
+            decision_chores[0].operator_question
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1025,12 +1055,12 @@ mod tests {
         let mut revision = with_operator_question(ready_card());
         revision.kind = TaskKind::Revision;
         revision.board_folded_revision = true;
-        attach_review_card_for_family(&mut revision, None, true, false, ReviewNextActor::Unspecified);
+        attach_review_card_for_family(&mut revision, None, true, false, ReviewNextActor::Unspecified, true);
         assert_eq!(revision.review_section, None);
         assert!(revision.board_folded_revision);
 
         let mut root = with_operator_question(in_revision(ready_card()));
-        attach_review_card_for_family(&mut root, None, true, false, ReviewNextActor::Unspecified);
+        attach_review_card_for_family(&mut root, None, true, false, ReviewNextActor::Unspecified, true);
         assert_eq!(root.review_section, Some(ReviewSection::InRevision));
     }
 
@@ -1095,7 +1125,7 @@ mod tests {
         let mut t = ready_card();
         t.merge_blocking_state = Some(queue_rejected_conflict_state());
         assert_eq!(classify_review_section(&t), Some(ReviewSection::Blocked));
-        assert!(would_be_ready_without_queue_rejection(&t));
+        assert!(would_be_ready_without_queue_rejection(&t, true));
     }
 
     #[test]
@@ -1105,7 +1135,7 @@ mod tests {
             t.merge_blocking_state = Some(queue_rejected_conflict_state());
             t.ready_for_review = false;
             assert!(
-                !would_be_ready_without_queue_rejection(&t),
+                !would_be_ready_without_queue_rejection(&t, true),
                 "ai_review_state={state} must keep settle off"
             );
         }

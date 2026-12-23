@@ -513,6 +513,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::REVIEW_WAITING_ON_PERSON_IN_READY_FLAG
+                && let Err(err) = server_state.work_db.set_review_waiting_on_person_in_ready(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::HUMAN_PREREQUISITE_ANSWERS_FLAG
                 && let Err(err) = server_state.work_db.set_human_prerequisite_answers(enabled)
             {
@@ -1012,6 +1018,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             if (name == boss_feature_flags::HUMAN_ANSWER_GUARDS_FLAG
                 || name == boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG)
                 && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::REVIEW_WAITING_ON_PERSON_IN_READY_FLAG
+                && let Err(err) = server_state.work_db.set_review_waiting_on_person_in_ready(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

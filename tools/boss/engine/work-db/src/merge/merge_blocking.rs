@@ -399,6 +399,9 @@ pub(crate) struct MergeBlockingSignals {
     /// standing merge request is the engine's to resolve.
     #[builder(default)]
     pub engine_owns_conflicts: bool,
+    /// The `review_waiting_on_person_in_ready` kill switch is off.
+    #[builder(default)]
+    pub review_waiting_switched_off: bool,
     /// The unsettled conflict a queue or a refused merge reported for the
     /// standing request.
     pub owed_conflict_fix: Option<crate::merge_conflict_handoff::OwedConflictFix>,
@@ -551,6 +554,11 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
         }
     }
     attach_conflict_ownership(conn, &candidate_ids, &mut signals, caller);
+    if !crate::review_waiting::enabled_or_default(conn) {
+        for id in &candidate_ids {
+            signals.entry(id.clone()).or_default().review_waiting_switched_off = true;
+        }
+    }
 
     let ending_ids: Vec<&str> = tasks
         .iter()
@@ -1572,6 +1580,7 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
             return Some(waiting_after_conflict(
                 task,
                 signals.is_some_and(|s| s.review_admission_pending),
+                !signals.is_some_and(|s| s.review_waiting_switched_off),
             ));
         }
         let standing_request = has_active_trunk_intent
@@ -2213,7 +2222,7 @@ fn annotate_older_head_detail(detail: &str, decided: &str, current: &str) -> Str
     format!("For older head {decided_short} (current head {current_short}): {detail}")
 }
 
-fn waiting_after_conflict(task: &Task, admission_pending: bool) -> MergeBlockingState {
+fn waiting_after_conflict(task: &Task, admission_pending: bool, waiting_in_ready: bool) -> MergeBlockingState {
     let revision_in_flight = task.has_in_progress_revision && !task.in_revision_blocked_only;
     let review_in_flight =
         task.ai_reviewing || matches!(task.ai_review_state.as_deref(), Some("reviewing" | "review_queued"));
@@ -2237,7 +2246,7 @@ fn waiting_after_conflict(task: &Task, admission_pending: bool) -> MergeBlocking
     } else if task.status == TaskStatus::Blocked
         || task.blocked_reason.is_some()
         || (!matches!(task.ci_required_state.as_deref(), None | Some("in_progress"))
-            && !crate::review_section::would_be_ready_without_queue_rejection(task))
+            && !crate::review_section::would_be_ready_without_queue_rejection(task, waiting_in_ready))
     {
         Some((
             "pull request needs attention",

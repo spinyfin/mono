@@ -1621,6 +1621,7 @@ fn attach_task_projections_with_merge_presentation(
     trace: &mut boss_metrics::population_timing::PopulationTrace,
     present_merging: bool,
 ) -> Result<()> {
+    crate::review_waiting::project_scope_questions(conn, std::iter::once(&mut *task));
     let (mut tasks, mut chores) = load_chain_slices_for_projection(conn, task)?;
     trace.set_items(tasks.len() + chores.len());
     tasks = attach_revision_projections(tasks, &chores);

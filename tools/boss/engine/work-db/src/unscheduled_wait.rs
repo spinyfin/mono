@@ -636,6 +636,9 @@ pub(crate) struct ReviewAttentionHolds {
     pub(crate) capacity: HashSet<String>,
     settle_skips: bool,
     merge_request_authorized_roots: HashSet<String>,
+    /// The `review_waiting_on_person_in_ready` kill switch, read by the same
+    /// statement as the holds.
+    waiting_in_ready: bool,
 }
 
 pub(crate) fn review_attention_holds_among(
@@ -648,6 +651,7 @@ pub(crate) fn review_attention_holds_among(
         capacity: HashSet::new(),
         settle_skips: true,
         merge_request_authorized_roots: HashSet::new(),
+        waiting_in_ready: true,
     };
     if ids.is_empty() {
         return Ok(holds);
@@ -672,8 +676,10 @@ pub(crate) fn review_attention_holds_among(
          WHERE active_mi.status = 'active'
            AND NULLIF(TRIM(owner.pr_head_sha), '') IS NOT NULL
            AND {authorizes}
-         UNION ALL SELECT NULL, '', '', {enabled}",
-        enabled = super::review_skip_policy::ENABLED_SQL
+         UNION ALL SELECT NULL, '', '', {enabled}
+         UNION ALL SELECT NULL, 'waiting_in_ready', '', {waiting}",
+        enabled = super::review_skip_policy::ENABLED_SQL,
+        waiting = super::review_waiting::ENABLED_SQL
     ))?;
     let rows = stmt.query_map(
         params![
@@ -692,7 +698,11 @@ pub(crate) fn review_attention_holds_among(
     for row in rows {
         let (card, kind, title, own) = row?;
         let Some(card) = card else {
-            holds.settle_skips = own;
+            if kind == "waiting_in_ready" {
+                holds.waiting_in_ready = own;
+            } else {
+                holds.settle_skips = own;
+            }
             continue;
         };
         if kind == "merge_request_authorizes" {
@@ -1018,6 +1028,7 @@ fn classify_review(
         capacity: pool_full,
         settle_skips,
         merge_request_authorized_roots,
+        waiting_in_ready,
     } = review_attention_holds_among(conn, &ids_of(&rest), &roots)?;
 
     let mut owners: Vec<String> = rest.iter().map(|task| roots[&task.id].clone()).collect();
@@ -1211,7 +1222,7 @@ fn classify_review(
                         TaskStatus::Todo | TaskStatus::Active | TaskStatus::Blocked
                     )
             });
-        let revision_owed = review.is_some_and(|review| review.revision_owed);
+        let revision_owed = waiting_in_ready && review.is_some_and(|review| review.revision_owed);
         let merge_request_authorizes = merge_request_authorized_roots.contains(&roots[&task.id]);
         if let Some(label) = match outcome {
             Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP) if !merge_request_authorizes => {
@@ -1231,11 +1242,29 @@ fn classify_review(
         } else if task.review_required_state.as_deref() == Some("changes_requested") {
             name(waits, task, HUMAN_REVIEW);
         } else if let Some(review) = review.filter(|review| review.state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS) {
-            let label = match review.open_scope_decision_count {
-                held if held > 0 => held_scope_decision_wait_label(held),
-                _ => findings_review_wait_label(review.findings_count),
-            };
-            name_composed(waits, task, HUMAN_REVIEW, label, true, None);
+            let ci = owner_ci
+                .get(&roots[&task.id])
+                .cloned()
+                .unwrap_or_else(|| ci_names_if_outstanding(task));
+            if !waiting_in_ready {
+                name(waits, task, HUMAN_REVIEW);
+            } else if review.open_scope_decision_count > 0 {
+                let label = held_scope_decision_wait_label(review.open_scope_decision_count);
+                name_composed(waits, task, HUMAN_REVIEW, label, true, None);
+            } else if let Some(ci) = ci {
+                // Nothing for a person to do until the required checks finish.
+                name_composed(
+                    waits,
+                    task,
+                    DISPATCH_WAIT_REASON_REVIEW_COMPLETE,
+                    review_head_wait_label(Some(&ci), ReviewHeadReview::Complete),
+                    true,
+                    None,
+                );
+            } else {
+                let label = findings_review_wait_label(review.findings_count);
+                name_composed(waits, task, HUMAN_REVIEW, label, true, None);
+            }
         } else if review.is_some_and(|review| {
             matches!(
                 review.state,

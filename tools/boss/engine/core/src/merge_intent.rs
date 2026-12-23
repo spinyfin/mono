@@ -507,11 +507,13 @@ enum Settled {
 /// requires `pr_mergeable_state == mergeable`, so those cards wait.
 /// A queue-rejection badge can outlive its cause. Settle once the card
 /// would otherwise be Ready, preserving every CI, revision and AI-review gate.
-fn review_section_allows_settle(task: &Task, strip_any_queue_marker: bool) -> bool {
-    if matches!(
-        task.ai_review_state.as_deref(),
-        Some(crate::work::AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS | crate::work::AI_REVIEW_STATE_NOT_REVIEWED)
-    ) {
+fn review_section_allows_settle(task: &Task, strip_any_queue_marker: bool, waiting_in_ready: bool) -> bool {
+    if waiting_in_ready
+        && matches!(
+            task.ai_review_state.as_deref(),
+            Some(crate::work::AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS | crate::work::AI_REVIEW_STATE_NOT_REVIEWED)
+        )
+    {
         return false;
     }
     if task.merge_queue_state.as_deref() == Some("resolving_conflicts")
@@ -523,7 +525,7 @@ fn review_section_allows_settle(task: &Task, strip_any_queue_marker: bool) -> bo
         // Apply the ordinary Ready gates without that presentation marker.
         let mut review = task.clone();
         review.merge_queue_state = None;
-        return crate::work::would_be_ready_without_queue_rejection(&review);
+        return crate::work::would_be_ready_without_queue_rejection(&review, waiting_in_ready);
     }
     match task.review_section {
         Some(ReviewSection::Ready) => true,
@@ -532,7 +534,7 @@ fn review_section_allows_settle(task: &Task, strip_any_queue_marker: bool) -> bo
                 .merge_blocking_state
                 .as_ref()
                 .is_some_and(|state| state.blocks_review_progress())
-                && crate::work::would_be_ready_without_queue_rejection(task) =>
+                && crate::work::would_be_ready_without_queue_rejection(task, waiting_in_ready) =>
         {
             true
         }
@@ -929,8 +931,9 @@ async fn settle_with_remediation_options(
             && trunk.pr_url == candidate.pr_url
     });
     let review_fix_settlement = db.merge_intent_review_fix_settlement_enabled().unwrap_or(true);
-    let allows_settle = review_section_allows_settle(&task, review_fix_settlement)
-        || (parked_trunk.is_some() && crate::work::would_be_ready_without_queue_rejection(&task));
+    let waiting_in_ready = db.review_waiting_on_person_in_ready().unwrap_or(true);
+    let allows_settle = review_section_allows_settle(&task, review_fix_settlement, waiting_in_ready)
+        || (parked_trunk.is_some() && crate::work::would_be_ready_without_queue_rejection(&task, waiting_in_ready));
     let current_head = db
         .get_pr_status_snapshot(&candidate.work_item_id)?
         .and_then(|snapshot| snapshot.head_sha)

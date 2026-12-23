@@ -2,14 +2,14 @@ import SwiftUI
 
 /// Review column showing two settled `reviewed_with_findings` deferred-conflict
 /// PR cards: `before` keeps them stranded under Pending with the old generic
-/// wait text; `after` places them in Ready with actionable findings captions
-/// and preserves the orange findings warning.
+/// wait text; `after` places the settled one in Ready and the one holding a
+/// finding for the owner in Needs Attention with its question.
 @MainActor
 enum ReviewColumnFindingsComponentScene {
     static let scene = ComponentCaptureScene(
         name: "review-column-findings",
         summary: "Review column cards for settled review findings (before/after)",
-        defaultSize: CGSize(width: 420, height: 520),
+        defaultSize: CGSize(width: 420, height: 760),
         states: ["before", "after"],
         makeView: { context in AnyView(makeView(state: context.state ?? "after")) }
     )
@@ -59,7 +59,7 @@ enum ReviewColumnFindingsComponentScene {
             Spacer(minLength: 0)
         }
         .padding(20)
-        .frame(width: 420, height: 520, alignment: .topLeading)
+        .frame(width: 420, height: 760, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
@@ -86,7 +86,18 @@ enum ReviewColumnFindingsComponentScene {
                 updatedAt: "2026-12-23T10:00:00Z"
             )
             task.shortID = prNumber
-            task.reviewSection = before ? .pending : .ready
+            let isHeld = prNumber == 4600
+            task.reviewSection = before ? .pending : (isHeld ? .needsAttention : .ready)
+            if isHeld && !before {
+                task.operatorQuestion = OperatorQuestion(
+                    id: "oq_held_finding",
+                    text: "Should the review finding outside this PR's scope be fixed here?",
+                    answerType: .yesNo,
+                    explanation: "Review found work beyond what this pull request set out to do.",
+                    askedAt: "1797600000",
+                    executionID: "exec-findings-4600"
+                )
+            }
             task.reviewSectionReported = true
             task.ciRequiredState = "success"
             task.prMergeableState = "conflicting"

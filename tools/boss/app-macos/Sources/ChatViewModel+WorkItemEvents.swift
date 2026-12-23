@@ -60,6 +60,7 @@ extension ChatViewModel {
         reconcileOptimisticOverrides(from: tasks + chores)
         reconcileCIFailureBadges(from: tasks + chores)
         reconcileReviewGuideRequestErrors(from: tasks + chores)
+        reconcileOperatorAnswers(from: tasks + chores)
         finishDoneRevealLoad(productID: product.id)
         reconcileWorkSelection()
         reconcileNavigatorSelection()

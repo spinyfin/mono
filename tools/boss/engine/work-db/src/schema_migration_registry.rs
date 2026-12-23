@@ -1474,6 +1474,11 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: "20261223_1700_scope_decision_board_invalidation".into(),
+            legacy_version: None,
+            apply: crate::review_waiting::migrate_scope_decision_invalidation,
+        },
+        Migration {
             id: "20261030_0900_sol_default_full_share".into(),
             legacy_version: None,
             apply: driver_allocation::sol_selection::migrate_default_full_share,

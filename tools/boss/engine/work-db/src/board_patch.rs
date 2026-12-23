@@ -161,6 +161,9 @@ pub(super) fn attach_board_derivations(
     review_cache: Option<&BoardReviewCache>,
     runtimes: &HashMap<&str, &TaskRuntime>,
 ) -> Vec<Task> {
+    let mut tasks = tasks;
+    // Before status_reason and the Review sections, which both read the question.
+    crate::review_waiting::project_scope_questions(conn, tasks.iter_mut().chain(chores.iter_mut()));
     // Compute revision projections (revision_seq, revision_parent_pr_url)
     // for every `kind = 'revision'` task. These are derived fields —
     // not stored columns — so they are calculated fresh here. On subset

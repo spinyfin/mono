@@ -312,6 +312,7 @@ extension ChatViewModel {
             taskRuntimesByID = runtimes
         }
         reconcileOptimisticOverrides(from: patched.map(\.task))
+        reconcileOperatorAnswers(from: patched.map(\.task))
         return true
     }
 }
