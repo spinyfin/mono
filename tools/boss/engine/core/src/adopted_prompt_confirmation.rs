@@ -263,9 +263,8 @@ mod tests {
             std::fs::write(home.join("initial-prompt.txt"), "brief").unwrap();
             std::os::unix::fs::symlink(home.join("initial-prompt.txt"), config.join("initial-prompt.txt")).unwrap();
             if disk_turn {
-                let config = std::env::var_os("CLAUDE_CONFIG_DIR")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".claude"));
+                let config = boss_engine_utils::claude_config_dir()
+                    .expect("test environment must set HOME or CLAUDE_CONFIG_DIR");
                 let projects = crate::coordinator_handoff::transcript_projects_dir_in_config(&config, dir.path());
                 std::fs::create_dir_all(&projects).unwrap();
                 let path = projects.join("session.jsonl");

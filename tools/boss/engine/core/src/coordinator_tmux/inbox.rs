@@ -250,10 +250,7 @@ async fn read_registration(
     record: &CoordinatorTmuxRecord,
 ) -> Result<(libc::pid_t, PathBuf, Registration)> {
     let pane_pid = super::pane_pid(tmux, record).await?;
-    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))
-        .context("Claude config directory is unavailable")?;
+    let config = boss_engine_utils::claude_config_dir().context("Claude config directory is unavailable")?;
     let sessions = config.join("sessions");
     let pid = resolve_claude_pid(&sessions, pane_pid).await?;
     let bytes = tokio::fs::read(sessions.join(format!("{pid}.json")))

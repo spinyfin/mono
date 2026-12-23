@@ -154,9 +154,8 @@ pub fn write_settings_local_json(path: &Path) -> Result<()> {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let bytes = serde_json::to_vec_pretty(&Value::Object(root)).context("serialize settings.local.json")?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    boss_engine_utils::atomic_blob::write_blob_atomic(path, &bytes)
+        .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
 

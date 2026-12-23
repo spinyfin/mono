@@ -112,12 +112,9 @@ pub struct CoordinatorUsageContext {
 
 impl CoordinatorUsageContext {
     fn resolved_claude_config_dir(&self) -> Option<PathBuf> {
-        self.claude_config_dir.clone().or_else(|| {
-            std::env::var_os("CLAUDE_CONFIG_DIR")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))
-        })
+        self.claude_config_dir
+            .clone()
+            .or_else(boss_engine_utils::claude_config_dir)
     }
 }
 

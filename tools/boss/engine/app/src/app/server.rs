@@ -810,8 +810,10 @@ async fn serve_scoped(
     // adoption pass. Watch its singleton independently so an exited Claude
     // child or failed chat session is recreated by the engine even while the
     // app is closed. The helper never creates an absent singleton; first
-    // creation remains tied to app registration, after that app has prepared
-    // the session files.
+    // creation remains tied to app registration. With
+    // `engine_coordinator_prompt_render` enabled (the default), the engine
+    // prepares the session files in `start_new`, adoption, and preflight; the
+    // app does so only when that flag is off.
     // Pin history before generation creation can prune expired journals.
     super::coordinator_history::spawn_startup_history_import(server_state.clone(), isolation.is_test_fixture).await;
     spawn_coordinator_supervisor(server_state.clone());

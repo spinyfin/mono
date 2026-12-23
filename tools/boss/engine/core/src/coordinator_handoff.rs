@@ -31,8 +31,8 @@
 //!   off".
 //!
 //! Abrupt termination is handled on the writer side by policy, not by a
-//! shutdown hook: the coordinator prompt (`tools/boss/engine/coordinator-prompt`,
-//! grep `bossSystemPrompt`) tells the session to refresh the handoff at
+//! shutdown hook: the coordinator prompt (`tools/boss/engine/coordinator-prompt/src/prompt_template.txt`
+//! and `src/instructions.rs`; Swift fallback `bossSystemPrompt`) tells the session to refresh the handoff at
 //! natural boundaries — whenever the operator states a fact that changed
 //! the world, a decision, or a prohibition — so a handoff always exists
 //! as of the last such boundary, and the brief's writer/age stamps make

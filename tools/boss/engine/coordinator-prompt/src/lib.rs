@@ -19,13 +19,7 @@ pub use permissions::{merged_rules, write_settings_local_json};
 /// Claude Code's config directory for this process: `CLAUDE_CONFIG_DIR` when
 /// set, otherwise `$HOME/.claude`.
 pub fn default_claude_config_dir() -> PathBuf {
-    if let Ok(override_dir) = std::env::var("CLAUDE_CONFIG_DIR")
-        && !override_dir.is_empty()
-    {
-        return PathBuf::from(override_dir);
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
-    PathBuf::from(home).join(".claude")
+    boss_engine_utils::claude_config_dir().unwrap_or_else(|| PathBuf::from("/.claude"))
 }
 
 /// Existing Claude project-memory directory for `working_directory`.
@@ -53,8 +47,9 @@ pub fn render_session_directory(
     std::fs::create_dir_all(&claude_dir).with_context(|| format!("create {}", claude_dir.display()))?;
 
     let claude_md = render_instructions(InstructionDriver::Claude, direct_developer_mode, None);
-    std::fs::write(session_dir.join("CLAUDE.md"), claude_md)
-        .with_context(|| format!("write {}/CLAUDE.md", session_dir.display()))?;
+    let claude_md_path = session_dir.join("CLAUDE.md");
+    boss_engine_utils::atomic_blob::write_blob_atomic(&claude_md_path, claude_md.as_bytes())
+        .with_context(|| format!("write {}", claude_md_path.display()))?;
 
     let resolved_home = claude_home
         .map(Path::to_path_buf)
@@ -65,8 +60,9 @@ pub fn render_session_directory(
         direct_developer_mode,
         Some(memory_directory.as_path()),
     );
-    std::fs::write(session_dir.join("AGENTS.md"), agents_md)
-        .with_context(|| format!("write {}/AGENTS.md", session_dir.display()))?;
+    let agents_md_path = session_dir.join("AGENTS.md");
+    boss_engine_utils::atomic_blob::write_blob_atomic(&agents_md_path, agents_md.as_bytes())
+        .with_context(|| format!("write {}", agents_md_path.display()))?;
 
     write_settings_local_json(&claude_dir.join("settings.local.json"))?;
     Ok(())

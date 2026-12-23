@@ -851,10 +851,7 @@ fn resolve_default_transcript_sources(
     let session_dir = server_state.coordinator.resolved_session_directory().ok();
     let home = std::env::var_os("HOME").map(PathBuf::from);
 
-    let claude_config = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|h| h.join(".claude")));
+    let claude_config = boss_engine_utils::claude_config_dir();
     let claude_dir = match (&claude_config, &session_dir) {
         (Some(config), Some(cwd)) => {
             let candidate = claude_projects_dir(config, cwd);
