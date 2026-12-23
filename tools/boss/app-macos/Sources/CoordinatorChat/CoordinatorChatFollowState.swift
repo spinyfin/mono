@@ -40,7 +40,6 @@ final class CoordinatorChatFollowState {
     @ObservationIgnored private var explicitJumpScheduled = false
     @ObservationIgnored private var pendingExplicitJump: (@MainActor () -> Void)?
     @ObservationIgnored private(set) var visibleEntryIDs: Set<String> = []
-    @ObservationIgnored private(set) var lastVisibleAnchorEntryID: String?
     @ObservationIgnored var visibleAnchorResolver: (@MainActor (Set<String>) -> String?)?
 
     var shouldFollowLayout: Bool {
@@ -86,20 +85,17 @@ final class CoordinatorChatFollowState {
         liveScrollGeometry = nil
     }
 
-    func noteVisibleTargets(_ ids: [String]) {
-        let next = Set(ids)
-        visibleEntryIDs = next
-        if let resolved = visibleAnchorResolver?(next) {
-            lastVisibleAnchorEntryID = resolved
-        } else if let first = ids.first {
-            lastVisibleAnchorEntryID = first
+    /// Each timeline item row reports whether it intersects the viewport.
+    func noteRowVisibility(_ id: String, isVisible: Bool) {
+        if isVisible {
+            visibleEntryIDs.insert(id)
+        } else {
+            visibleEntryIDs.remove(id)
         }
     }
 
     func captureScrollSnapshot(fallbackEntryID: String? = nil) -> CoordinatorChatUnfilteredScrollSnapshot {
-        let resolved = visibleAnchorResolver?(visibleEntryIDs)
-            ?? lastVisibleAnchorEntryID
-            ?? fallbackEntryID
+        let resolved = visibleAnchorResolver?(visibleEntryIDs) ?? fallbackEntryID
         return CoordinatorChatUnfilteredScrollSnapshot(
             wasFollowing: isFollowing,
             anchorEntryID: resolved
@@ -410,12 +406,16 @@ struct CoordinatorChatTailFollowControl: Equatable, Sendable {
     private let id: ObjectIdentifier
     private let pause: @MainActor @Sendable () -> Void
     private let snapshot: @MainActor @Sendable () -> CoordinatorChatUnfilteredScrollSnapshot
+    private let rowVisibility: @MainActor @Sendable (String, Bool) -> Void
 
     @MainActor
     init(state: CoordinatorChatFollowState) {
         self.id = ObjectIdentifier(state)
         self.pause = { [weak state] in
             state?.pauseFollowing()
+        }
+        self.rowVisibility = { [weak state] id, isVisible in
+            state?.noteRowVisibility(id, isVisible: isVisible)
         }
         self.snapshot = { [weak state] in
             state?.captureScrollSnapshot() ?? CoordinatorChatUnfilteredScrollSnapshot(wasFollowing: true, anchorEntryID: nil)
@@ -432,8 +432,31 @@ struct CoordinatorChatTailFollowControl: Equatable, Sendable {
         snapshot()
     }
 
+    @MainActor
+    func noteRowVisibility(_ entryID: String, isVisible: Bool) {
+        rowVisibility(entryID, isVisible)
+    }
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.id == rhs.id
+    }
+}
+
+/// Reports a timeline row's viewport visibility, so entering a thread filter
+/// can remember which row the reader was on. Scroll-target visibility cannot
+/// do this: rows nested inside the transcript's stacks are not scroll targets.
+struct CoordinatorChatRowVisibility: ViewModifier {
+    @Environment(\.coordinatorChatTailFollowControl) private var control
+    let entryID: String
+
+    func body(content: Content) -> some View {
+        content
+            // A small threshold, so a row much taller than the viewport still
+            // counts while the reader is inside it.
+            .onScrollVisibilityChange(threshold: 0.01) { isVisible in
+                control?.noteRowVisibility(entryID, isVisible: isVisible)
+            }
+            .onDisappear { control?.noteRowVisibility(entryID, isVisible: false) }
     }
 }
 

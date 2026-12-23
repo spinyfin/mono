@@ -11,6 +11,7 @@ enum CoordinatorChatThreadFilterComponentScene {
         states: [
             "unfiltered-badged",
             "filtered-multi-session",
+            "filtered-activity",
             "off-filter-permission",
             "peer-turn-source",
             "background-agents",
@@ -82,6 +83,29 @@ enum CoordinatorChatThreadFilterComponentScene {
         switch state {
         case "off-filter-permission":
             liveItems = [liveAsk, liveReply, notice, permission]
+            phase = .waitingForPermission
+        case "filtered-activity":
+            let tool = CoordinatorChatItem(
+                id: "tool", seq: 3, updatedSeq: 3, tsMs: 1_700_000_350_000,
+                kind: .toolCall(CoordinatorChatToolCallItem(
+                    toolCallId: "toolu_read", blockedByAutoMode: false, status: .completed,
+                    title: "Read cache/config.toml", toolKind: .read, input: nil,
+                    nonExecutionKind: nil, output: nil, parentToolCallId: nil, toolName: "Read"
+                ))
+            )
+            let thought = CoordinatorChatItem(
+                id: "thought", seq: 4, updatedSeq: 4, tsMs: 1_700_000_360_000,
+                kind: .thought(CoordinatorChatThoughtItem(text: "Compare the two shards first."))
+            )
+            let agent = CoordinatorChatItem(
+                id: "agent", seq: 5, updatedSeq: 5, tsMs: 1_700_000_370_000,
+                kind: .agent(CoordinatorChatAgentItem(
+                    sessionId: "sess-done", name: "Verify CAS shard parity", status: .completed,
+                    parentSessionId: nil, endedTsMs: 1_700_000_380_000, latestActivity: "Shards match",
+                    launchMode: .background, durationMs: 10_000
+                ))
+            )
+            liveItems = [liveAsk, tool, thought, agent, permission]
             phase = .waitingForPermission
         case "peer-turn-source":
             let peerItem = CoordinatorChatItem(
@@ -168,9 +192,14 @@ enum CoordinatorChatThreadFilterComponentScene {
             CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:agent-run", threadIds: ["thr_a"]),
             CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:agent-done", threadIds: ["thr_b"]),
         ])
+        if state == "filtered-activity" {
+            threads.applyItemThreads(["tool", "thought", "agent", "perm"].map {
+                CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:\($0)", threadIds: ["thr_a"])
+            })
+        }
         model.invalidateThreadFilterCaches()
 
-        if state == "filtered-multi-session" || state == "off-filter-permission" {
+        if state == "filtered-multi-session" || state == "off-filter-permission" || state == "filtered-activity" {
             model.selectThreadFilter("thr_a", unfilteredFollowing: true)
             model.apply(
                 .history(CoordinatorChatHistoryPage(

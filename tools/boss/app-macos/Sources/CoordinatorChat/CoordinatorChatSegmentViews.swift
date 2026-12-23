@@ -193,7 +193,14 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
                     box: liveAgentBox,
                     coordinatorIsWaiting: row.coordinatorIsWaiting
                 )
+                .modifier(CoordinatorChatThreadJumpStrip(
+                    badges: row.threadBadges,
+                    showsJumpToFullChat: row.showsJumpToFullChat,
+                    onSelectThread: { threadId in onSelectThread(threadId, timelineItem.id) },
+                    onShowInFullChat: { onShowInFullChat(timelineItem.id) }
+                ))
                 .modifier(CoordinatorChatRowFrameProbe(id: row.entry.id))
+                .modifier(CoordinatorChatRowVisibility(entryID: row.entry.id))
                 .id(row.entry.id)
             } else {
                 CoordinatorChatItemRow(
@@ -212,6 +219,7 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
                 )
                 .equatable()
                 .modifier(CoordinatorChatRowFrameProbe(id: row.entry.id))
+                .modifier(CoordinatorChatRowVisibility(entryID: row.entry.id))
                 .id(row.entry.id)
             }
         }

@@ -3,7 +3,9 @@ import Foundation
 /// How the transcript should land after a thread-filter change.
 enum CoordinatorChatScrollJump: Equatable, Sendable {
     case pinToBottom
-    case entry(id: String)
+    /// Lands on a row: centred for a navigation jump, or at the top of the
+    /// viewport when restoring the reader's place.
+    case entry(id: String, alignTop: Bool = false)
 }
 
 /// Unfiltered follow intent captured when a thread filter is applied.
@@ -163,7 +165,7 @@ extension CoordinatorChatModel {
         } else if let snapshot = unfilteredScrollSnapshot {
             pendingScrollJump = snapshot.wasFollowing
                 ? .pinToBottom
-                : snapshot.anchorEntryID.map { .entry(id: $0) }
+                : snapshot.anchorEntryID.map { .entry(id: $0, alignTop: true) }
         }
         unfilteredScrollSnapshot = nil
         bumpScrollVersion()
@@ -172,7 +174,7 @@ extension CoordinatorChatModel {
         } else {
             refreshStaleUnfilteredHistory()
         }
-        if case let .entry(id) = pendingScrollJump {
+        if case let .entry(id, _) = pendingScrollJump {
             seekFullChatEntry(id)
         }
     }
@@ -222,7 +224,7 @@ extension CoordinatorChatModel {
         guard let target = seekingFullChatEntryID else { return }
         seekingFullChatEntryID = nil
         fullChatSeekPagesRemaining = 0
-        if pendingScrollJump == .entry(id: target) {
+        if case let .entry(id, _) = pendingScrollJump, id == target {
             consumeScrollJump()
         }
     }

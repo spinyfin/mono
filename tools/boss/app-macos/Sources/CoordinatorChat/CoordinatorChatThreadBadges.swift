@@ -71,3 +71,26 @@ struct CoordinatorChatThreadBadgeStrip: View {
         }
     }
 }
+
+/// Adds the badge strip below a tool, agent, thought or permission row while a
+/// thread filter is active. Unfiltered activity rows are left as they are.
+struct CoordinatorChatThreadJumpStrip: ViewModifier {
+    let badges: [CoordinatorChatThreadBadge]
+    let showsJumpToFullChat: Bool
+    let onSelectThread: (String) -> Void
+    let onShowInFullChat: () -> Void
+
+    func body(content: Content) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            content
+            if showsJumpToFullChat {
+                CoordinatorChatThreadBadgeStrip(
+                    badges: badges,
+                    showsJumpToFullChat: true,
+                    onSelect: onSelectThread,
+                    onShowInFullChat: onShowInFullChat
+                )
+            }
+        }
+    }
+}

@@ -43,6 +43,17 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
         return true
     }
 
+    /// Activity rows carry the thread strip only in a filtered view, where
+    /// they need a way back to the full chat.
+    private var activityJumpStrip: CoordinatorChatThreadJumpStrip {
+        CoordinatorChatThreadJumpStrip(
+            badges: threadBadges,
+            showsJumpToFullChat: showsJumpToFullChat,
+            onSelectThread: onSelectThread,
+            onShowInFullChat: onShowInFullChat
+        )
+    }
+
     var body: some View {
         switch item.kind {
         case let .message(message):
@@ -73,14 +84,19 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
             )
         case let .agent(agent):
             CoordinatorChatAgentRow(item: item, agent: agent, items: agentItems, coordinatorIsWaiting: coordinatorIsWaiting)
+                .modifier(activityJumpStrip)
         case let .toolCall(tool):
-            if let agent = CoordinatorChatAgentItem.legacy(tool) {
-                CoordinatorChatAgentRow(item: item, agent: agent, items: agentItems, coordinatorIsWaiting: coordinatorIsWaiting)
-            } else {
-                CoordinatorChatToolRow(tool: tool)
+            Group {
+                if let agent = CoordinatorChatAgentItem.legacy(tool) {
+                    CoordinatorChatAgentRow(item: item, agent: agent, items: agentItems, coordinatorIsWaiting: coordinatorIsWaiting)
+                } else {
+                    CoordinatorChatToolRow(tool: tool)
+                }
             }
+            .modifier(activityJumpStrip)
         case let .thought(thought):
             CoordinatorChatThoughtRow(thought: thought)
+                .modifier(activityJumpStrip)
         case let .permissionRequest(request):
             CoordinatorChatPermissionCard(
                 request: request,
@@ -88,6 +104,7 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
                 canAnswer: canAnswerPermission,
                 onAnswer: { onAnswerPermission(request.requestId, $0) }
             )
+            .modifier(activityJumpStrip)
         case .usage:
             EmptyView()
         case let .unknown(rawType):
@@ -98,6 +115,7 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
                 subtitle: "item #\(item.seq)",
                 detailSections: [("Metadata", "id: \(item.id)\nseq: \(item.seq)\nupdated_seq: \(item.updatedSeq)")]
             )
+            .modifier(activityJumpStrip)
         }
     }
 }

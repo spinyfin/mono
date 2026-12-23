@@ -86,9 +86,6 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                     requestTarget(trigger: "idle")
                 }
             }
-            .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.05) { ids in
-                follow.noteVisibleTargets(ids)
-            }
             .onChange(of: follow.isFollowing) { _, isFollowing in
                 onFollowStateChanged(isFollowing)
             }
@@ -127,7 +124,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
             pendingMessageTarget = nil
             requestTarget(trigger: "filter-pin", resetToTarget: true)
             onJumpConsumed()
-        case let .entry(id):
+        case let .entry(id, alignTop):
             guard canJumpToEntry(id) else {
                 follow.pauseFollowing()
                 return
@@ -139,7 +136,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
             follow.scheduleExplicitJump(
                 scroll: {
                     renderProbe?.scrollCommands += 1
-                    position.scrollTo(id: id, anchor: .center)
+                    position.scrollTo(id: id, anchor: alignTop ? .top : .center)
                 },
                 onApplied: {
                     onJumpConsumed()

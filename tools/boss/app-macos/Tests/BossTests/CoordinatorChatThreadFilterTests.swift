@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import Boss
 
@@ -227,7 +229,7 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         model.consumeScrollJump()
         model.selectThreadFilter("thr_cache")
         XCTAssertNil(model.activeFilterThreadID)
-        XCTAssertEqual(model.pendingScrollJump, .entry(id: "gen:gen-1:other"))
+        XCTAssertEqual(model.pendingScrollJump, .entry(id: "gen:gen-1:other", alignTop: true))
         XCTAssertTrue(model.timelineEntries.contains { $0.id == "gen:gen-1:other" })
     }
 
@@ -421,11 +423,96 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         let follow = CoordinatorChatFollowState()
         follow.pauseFollowing()
         follow.visibleAnchorResolver = { model.firstVisibleDurableEntryID(in: $0) }
-        follow.noteVisibleTargets(["gen:gen-1:mid", "gen:gen-2:ask"])
+        follow.noteRowVisibility("gen:gen-2:ask", isVisible: true)
+        follow.noteRowVisibility("gen:gen-1:mid", isVisible: true)
 
         let snapshot = follow.captureScrollSnapshot()
         XCTAssertFalse(snapshot.wasFollowing)
         XCTAssertEqual(snapshot.anchorEntryID, "gen:gen-1:mid")
+    }
+
+    /// Drives the hosted transcript: real row visibility has to produce the
+    /// anchor, and clearing the filter has to put that row back at the top.
+    func testClearingAFilterRestoresTheRowTheReaderScrolledTo() throws {
+        let (model, _) = connectedModel()
+        loadLongTaggedChat(model)
+        let probe = CoordinatorChatRenderProbe()
+        let host = NSHostingView(rootView: HostedCoordinatorChatPanel(model: model)
+            .environment(\.coordinatorChatRenderProbe, probe))
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 620),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        settle(host)
+        // The threads pane has its own scroll view; the transcript is the tall one.
+        let scroll = try XCTUnwrap(scrollViews(in: host).max {
+            ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0)
+        })
+        let tail = scroll.documentVisibleRect.minY
+        XCTAssertGreaterThan(tail, 1000)
+        for _ in 0..<8 {
+            try CoordinatorChatPerformanceFixture.scroll(scroll, delta: 200)
+            settle(host)
+        }
+        XCTAssertLessThan(scroll.documentVisibleRect.minY, tail - 500)
+        let anchor = try XCTUnwrap(topRow(probe, in: scroll))
+
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let badge = try XCTUnwrap(
+                AccessibilityTestHelpers.findIdentifier("coordinator-chat-thread-badge-thr_cache", in: host))
+            XCTAssertTrue(AccessibilityTestHelpers.performPress(badge))
+        }
+        settle(host)
+        XCTAssertEqual(model.activeFilterThreadID, "thr_cache")
+
+        model.clearThreadFilter()
+        settle(host)
+        XCTAssertNil(model.pendingScrollJump)
+        let restored = try XCTUnwrap(probe.rowFrames[anchor], "\(anchor) is not mounted after clearing")
+        XCTAssertEqual(restored.minY, scroll.documentVisibleRect.minY, accuracy: 4)
+    }
+
+    private func loadLongTaggedChat(_ model: CoordinatorChatModel) {
+        let items = (1...80).map { index in
+            message(id: "m\(index)", seq: UInt64(index), role: index.isMultiple(of: 2) ? .coordinator : .operator,
+                    text: "Cache migration update number \(index).", tsMs: UInt64(index * 100))
+        }
+        model.loadCrossSessionFixture(
+            historyItems: items.map { historical(sessionId: "gen:gen-1", item: $0) },
+            sessionDividers: [divider(sessionId: "gen:gen-1", startedAtMs: 90, generationId: "gen-1")],
+            liveGeneration: "gen-2",
+            liveItems: []
+        )
+        model.threads.loadFixture(
+            threads: [thread("thr_cache", title: "Cache migration", product: "prod_a")],
+            selectedProductId: "prod_a",
+            productSlugs: ["prod_a": "cache"]
+        )
+        model.threads.applyItemThreads(stride(from: 4, through: 80, by: 4).map {
+            CoordinatorChatItemThreadTags(itemUid: "gen:gen-1:m\($0)", threadIds: ["thr_cache"])
+        })
+        model.invalidateThreadFilterCaches()
+    }
+
+    private func scrollViews(in view: NSView) -> [NSScrollView] {
+        ((view as? NSScrollView).map { [$0] } ?? []) + view.subviews.flatMap { scrollViews(in: $0) }
+    }
+
+    /// The first transcript item (by sequence) that intersects the viewport.
+    private func topRow(_ probe: CoordinatorChatRenderProbe, in scroll: NSScrollView) -> String? {
+        let visible = scroll.documentVisibleRect
+        return probe.rowFrames
+            .filter { $0.key.hasPrefix("gen:gen-1:m") && $0.value.intersects(visible) }
+            .min { $0.value.minY < $1.value.minY }?
+            .key
+    }
+
+    private func settle(_ host: NSView) {
+        for _ in 0..<20 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            host.layoutSubtreeIfNeeded()
+        }
     }
 
     // MARK: - Show in full chat seeks historical target
