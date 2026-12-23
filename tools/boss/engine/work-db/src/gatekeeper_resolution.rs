@@ -705,6 +705,9 @@ pub(crate) fn ensure_human_gate_can_close_question(
     conn: &Connection,
     event: &boss_protocol::GatekeeperEvent,
 ) -> Result<()> {
+    if crate::gatekeeper_human_gate::question_guard_enabled(conn)? {
+        crate::gatekeeper_guard::ensure_autonomous_resolution_allowed(conn, event)?;
+    }
     replaceable_question(conn, event, false, true).map(drop)
 }
 
@@ -1603,12 +1606,14 @@ impl WorkDb {
                     | GatekeeperResolution::RetryWorkspace { .. }
                     | GatekeeperResolution::EnactSplit { .. }
             );
-            if autonomous
-                && !is_split
-                && event.trigger_kind != GatekeeperTriggerKind::FollowupProposals
-                && crate::gatekeeper::consecutive_autonomous_resolutions_in_tx(tx, &event.work_item_id)? >= crate::gatekeeper::MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS
+            if autonomous && !is_split {
+                crate::gatekeeper_guard::ensure_autonomous_resolution_allowed(tx, event)?;
+            }
+            if matches!(resolution, GatekeeperResolution::Forward { .. } | GatekeeperResolution::RaiseCard { .. })
+                && crate::gatekeeper_human_gate::question_guard_enabled(tx)?
+                && crate::gatekeeper_human_gate::has_human_gate_in_tx(tx, event)?
             {
-                return Err(refuse(Refusal::InvalidResolution, "The autonomous resolution limit requires forwarding or raising a human card."));
+                return Err(refuse(Refusal::InvalidResolution, "Resolve behind the existing human gate before offering another decision."));
             }
             if autonomous && !is_split && event.trigger_kind.is_live_signal() {
                 let waiting: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM work_attention_items

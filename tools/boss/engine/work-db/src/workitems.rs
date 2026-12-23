@@ -1356,6 +1356,7 @@ impl WorkDb {
         );
         for task in tasks.iter_mut().chain(chores.iter_mut()) {
             crate::finding_confirmation::refresh_scope_task_question(conn, task)?;
+            crate::human_prerequisite::present_task_question(conn, task)?;
         }
         // The Navigator projection reads every derivation above and each
         // card's runtime, so it is the last one attached.
@@ -1499,6 +1500,7 @@ impl WorkDb {
                     .filter(|task| task.deleted_at.is_none() || task.status == TaskStatus::Archived)
                     .with_context(|| format!("unknown task: {id}"))?;
                 crate::finding_confirmation::refresh_scope_task_question(&conn, &mut task)?;
+                crate::human_prerequisite::present_task_question(&conn, &mut task)?;
                 // Surface the per-task doc pointer on the single-item read
                 // path, mirroring get_work_tree's attach step. Independent
                 // of `kind`.

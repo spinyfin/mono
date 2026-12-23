@@ -124,7 +124,7 @@ struct OperatorQuestionContent: View {
             }
             questionBody
 
-            if let condition = personConfirmation {
+            if let condition = question.personConfirmation {
                 OperatorQuestionPersonConfirmationView(condition: condition, compact: isSummary)
             }
 
@@ -140,9 +140,6 @@ struct OperatorQuestionContent: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("operator-question-preparing")
-            }
-            if let gate = question.humanGate {
-                OperatorQuestionHumanGateNote(name: gate.name)
             }
             answerControls
 
@@ -191,17 +188,12 @@ struct OperatorQuestionContent: View {
                 .recommendedOption(among: question.choices)
     }
 
-    /// The step a person confirms when a yes/no/wait question is answered No.
-    private var personConfirmation: PrerequisiteTaskProposal? {
-        question.prerequisiteTask.flatMap { $0.confirmedByPerson ? $0 : nil }
-    }
-
     private var yesHelp: String {
-        personConfirmation == nil ? yesNoLabels.yes : "Continue now"
+        question.personConfirmation == nil ? yesNoLabels.yes : "Continue now"
     }
 
     private var noHelp: String {
-        personConfirmation.map { "Wait until a person confirms: \($0.name)" } ?? yesNoLabels.no
+        question.personConfirmation.map { "Wait until a person confirms: \($0.name)" } ?? yesNoLabels.no
     }
 
     /// The names the explanation's sections and recommendation use.
@@ -212,7 +204,7 @@ struct OperatorQuestionContent: View {
     /// The button names. A "not yet" question's No says that it waits for a
     /// person rather than sending the work back.
     private var yesNoLabels: (yes: String, no: String) {
-        guard question.optionLabels == nil, question.humanGate != nil else { return yesNoHeadings }
+        guard question.optionLabels == nil, question.personConfirmation != nil else { return yesNoHeadings }
         return ("Yes", "No, wait")
     }
 
@@ -478,10 +470,7 @@ struct OperatorQuestionFullView: View {
                                 section("Technical details", details, markdown: true)
                             }
                             if let proposed = question.prerequisiteTask {
-                                if proposed.humanGate {
-                                    section("Task created if you answer No", proposed.name)
-                                    section("What the person needs to do", proposed.brief, markdown: true)
-                                } else if proposed.existing {
+                                if proposed.existing {
                                     section("Existing task", proposed.name)
                                     if let pullRequest = proposed.pullRequest, !pullRequest.isEmpty {
                                         section("Pull request", pullRequest)
@@ -549,19 +538,23 @@ struct OperatorQuestionPersonConfirmationView: View {
     let condition: PrerequisiteTaskProposal
     var compact: Bool
 
+    private var sentence: String {
+        "No creates a task for a person: \(condition.name). This work waits until it is done."
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Label {
-                let lead = Text("No waits until a person confirms:").foregroundStyle(.secondary)
-                let name = Text(condition.name).foregroundStyle(.primary)
-                Text("\(lead) \(name)")
+                Text(sentence)
             } icon: {
                 Image(systemName: "person.badge.clock")
                     .foregroundStyle(.secondary)
             }
             .font(compact ? .caption : .callout)
-            .lineLimit(compact ? 2 : nil)
+            .lineLimit(nil)
             .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(sentence))
             .accessibilityIdentifier("operator-question-person-confirmation")
             if !compact {
                 Text("Yes continues now.")
@@ -694,27 +687,3 @@ struct OperatorQuestionScopeDeferralView: View {
     }
 }
 
-/// Names the task a No creates on a "not yet" question, so the answer's
-/// consequence is visible before clicking: the work waits for a person
-/// instead of starting again.
-struct OperatorQuestionHumanGateNote: View {
-    let name: String
-
-    private var sentence: String {
-        "No creates a task for a person, “\(name)”. This work waits until it is done instead of starting again."
-    }
-
-    var body: some View {
-        Label {
-            Text(sentence)
-                .fixedSize(horizontal: false, vertical: true)
-        } icon: {
-            Image(systemName: "person.badge.clock")
-        }
-        .font(.callout)
-        .foregroundStyle(.secondary)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(sentence))
-        .accessibilityIdentifier("operator-question-human-gate")
-    }
-}

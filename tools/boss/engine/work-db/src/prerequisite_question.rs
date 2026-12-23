@@ -949,6 +949,13 @@ struct PrerequisiteNote<'a> {
     actor: &'a str,
 }
 
+pub(crate) fn human_confirmation_note(question: &str, prerequisite: &Task, timestamp: &str) -> String {
+    format!(
+        "\n\n---\n\n## Waiting for human confirmation ({timestamp})\n\nHuman confirmation was required for: {question}\n\nThis work waits for **{}**: {}\n\nThe prerequisite gets no worker. Completing it with a summary releases this work through its dependency. When this work resumes after completion, the condition has been confirmed; do not ask for it again.\n",
+        prerequisite.name, prerequisite.description
+    )
+}
+
 fn prerequisite_note_with_chain(input: PrerequisiteNote<'_>) -> String {
     let PrerequisiteNote {
         question,
@@ -967,10 +974,7 @@ fn prerequisite_note_with_chain(input: PrerequisiteNote<'_>) -> String {
         question.answer_type,
         boss_protocol::OperatorAnswerType::YesNoWait { .. }
     ) {
-        return format!(
-            "\n\n---\n\n## Waiting for human confirmation ({timestamp})\n\nNo was recorded for: {}\n\nThis work waits for **{}**: {}\n\nThe prerequisite gets no worker. Completing it with a summary releases this work through its dependency.\n",
-            question.text, prerequisite.name, prerequisite.description
-        );
+        return human_confirmation_note(&question.text, prerequisite, timestamp);
     }
     // The canonical id, never the friendly short id: a worker that quotes the
     // note in a commit or PR body must not trip the work-item-id leakage check.

@@ -14,6 +14,17 @@ use super::*;
 use crate::gatekeeper_guard::{ACTOR, refuse, scoped_task};
 use boss_protocol::{FrontendEvent, GatekeeperEvent, GatekeeperRefusal as Refusal};
 
+pub(crate) fn question_guard_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
+
 /// What adding a gate did, for the caller's audited transaction.
 pub(crate) struct HumanGateAdded {
     pub response: FrontendEvent,
@@ -57,6 +68,28 @@ pub(crate) fn add_human_gate_in_tx(
         },
     )?;
     let now = now_string();
+    let question: Option<String> = tx
+        .query_row(
+            "SELECT json_extract(question_json, '$.text') FROM operator_questions WHERE id = ?1",
+            [&event.operator_question_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let timestamp = boss_engine_utils::iso8601::format_epoch_iso8601(now.parse::<i64>()?);
+    let description = format!(
+        "{}{}",
+        dependent.description,
+        crate::prerequisite_question::human_confirmation_note(
+            question.as_deref().unwrap_or(&dependent.name),
+            &gate,
+            &timestamp
+        )
+    );
+    crate::description_guard::validate_description_update(&dependent.description, &description, false)?;
+    tx.execute(
+        "UPDATE tasks SET description = ?2, updated_at = ?3 WHERE id = ?1",
+        params![dependent.id, description, now],
+    )?;
     crate::prerequisite_question::order_project_prerequisites(tx, &dependent, &gate, &now)?;
     let before = crate::gatekeeper_dependency_edges::edge_state(tx, &dependent.id, &gate.id)?;
     let (_, reaped) = crate::dep_helpers::add_dependency_edge_in_tx_as_actor(

@@ -387,6 +387,7 @@ pub(super) fn read_cards(
 
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         super::finding_confirmation::refresh_scope_task_question(conn, task)?;
+        super::human_prerequisite::present_task_question(conn, task)?;
     }
     tasks.sort_by(boss_board_projection::task_order);
     chores.sort_by(boss_board_projection::chore_order);
