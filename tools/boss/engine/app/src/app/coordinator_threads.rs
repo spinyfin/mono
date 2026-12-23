@@ -66,7 +66,11 @@ async fn push(state: &ServerState, changes: Changes) {
             update: CoordinatorChatTopicUpdate::Threads {
                 upserted: if threads_enabled { changes.threads } else { Vec::new() },
                 removed_ids: if threads_enabled { changes.removed } else { Vec::new() },
-                merged_ids: if threads_enabled { merged_ids } else { Default::default() },
+                merged_ids: if threads_enabled {
+                    merged_ids
+                } else {
+                    Default::default()
+                },
                 item_threads: if threads_enabled { changes.tags } else { Vec::new() },
                 threads_enabled,
             },

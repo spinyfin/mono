@@ -308,11 +308,8 @@ fn a_queued_item_lets_a_thread_report_only_while_grouping_is_on() {
         (false, CoordinatorThreadStatus::Active),
     ] {
         let (_dir, db, p) = fixture();
-        db.set_metadata(
-            "coordinator_thread_topic_grouping",
-            &grouping.to_string(),
-        )
-        .unwrap();
+        db.set_metadata("coordinator_thread_topic_grouping", &grouping.to_string())
+            .unwrap();
         let queued = chore(&db, &p, "Queued follow-up");
         let (turns, _) = history_at(&db, "file", &p, "File it", 100);
         let thread = promote(&db, &p, "Follow-up", &[&turns[0]], &[&queued]);
