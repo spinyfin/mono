@@ -126,7 +126,10 @@ exports_files(
 
 exports_files(
     ["nativelink/build-worker.sh"],
-    visibility = ["//.buildkite/steps/tests:__pkg__"],
+    visibility = [
+        "//.buildkite/steps/tests:__pkg__",
+        "//tools/remote-execution/runbooks:__pkg__",
+    ],
 )
 
 exports_files(

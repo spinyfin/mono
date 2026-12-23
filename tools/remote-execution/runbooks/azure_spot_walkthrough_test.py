@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import http.server
 import importlib.util
 import json
 import os
@@ -50,6 +51,17 @@ def _extract_python_heredocs(step: serve.Step) -> list[str]:
     return snippets
 
 
+def _extract_installed_script(step: serve.Step, path: str) -> str:
+    """Return the body the step writes to ``path``.
+
+    The scripts are extracted, not installed by bash: macOS bash writes heredocs to
+    /tmp, which the test sandbox denies.
+    """
+    match = re.search(re.escape(path) + r"\"? <<'SH'\n(.*?)\nSH\n", "\n".join(_step_code_texts(step)), re.DOTALL)
+    assert match is not None, f"step {step.id} does not install {path}"
+    return match.group(1) + "\n"
+
+
 def _load_module_from_source(name: str, source: str, temp_dir: Path) -> types.ModuleType:
     script_path = temp_dir / f"{name}.py"
     script_path.write_text(source, encoding="utf-8")
@@ -71,7 +83,10 @@ class RunbookAuditAndInteractiveWalkthroughTest(unittest.TestCase):
             if host.cls != "azure-spot":
                 continue
             ids = [step.id for step in self.rb.steps_for(host)]
-            for prerequisite, consumer in (("f11", "j23"), ("j23", "j24"), ("j24", "j25"), ("l7", "l9")):
+            for prerequisite, consumer in (
+                ("f11", "j23"), ("j23", "j24"), ("e8", "e9"), ("e9", "j24"),
+                ("j24", "j26"), ("j26", "j25"), ("j25", "j27"), ("j27", "l7"), ("l7", "l9"),
+            ):
                 self.assertLess(ids.index(prerequisite), ids.index(consumer))
 
     def test_azure_spot_targets_two_hosts_with_single_vm_gate_and_no_agent_or_prod_mutations(self) -> None:
@@ -239,24 +254,209 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
         self.assertIn("--output_user_root=/mnt/ephemeral/bazel-gate/output --bazelrc=.ci.bazelrc shutdown", recorded)
         self.assertNotIn("unmount", recorded)
 
-    def test_gate_commands_override_persistent_ci_cache_paths(self) -> None:
-        gate = self._step_by_marker("--remote_default_exec_properties=<reviewed-test-only-exec-properties>")
-        code = _step_code_texts(gate)[0]
+    def _fake_command(self, name: str, body: str) -> None:
+        path = self.tmp / name
+        path.write_text("#!" + sys.executable + "\nimport json, os, sys\n" + body)
+        path.chmod(0o755)
+
+    def _run_bash(self, code: str, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-c", code, "bash", *args],
+            env={**os.environ, "HOME": str(self.tmp), "TMPDIR": str(self.tmp), "PATH": str(self.tmp) + os.pathsep + os.environ["PATH"], **env},
+            capture_output=True, text=True, check=False,
+        )
+
+    def test_probe_runs_only_pinned_tests_remotely_and_requires_compile_refusal(self) -> None:
+        (self.tmp / "nativelink").mkdir()
+        (self.tmp / "mono-re").mkdir()
+        (self.tmp / "nativelink/hub-endpoint.env").write_text("NL_SPOT_HUB_HOST=fixture.invalid\n")
+        probe = self.tmp / "nativelink/spot-probe.sh"
+        probe.write_text(_extract_installed_script(self._step_by_marker("SPOT_COMPILE_REFUSED_OK $host"), "nativelink/spot-probe.sh")
+                         .replace("<host>", "azurespotalpha"))
+        probe.chmod(0o755)
+        self._fake_command("bazel", """
+with open(os.environ["BAZEL_LOG"], "a") as f:
+    f.write(json.dumps(sys.argv[1:]))
+for arg in sys.argv:
+    if arg.startswith("--build_event_json_file="):
+        with open(arg.split("=", 1)[1], "w") as f:
+            f.write(os.environ.get("BEP", ""))
+print(os.environ.get("BAZEL_OUT", ""))
+sys.exit(int(os.environ.get("BAZEL_EXIT", "0")))
+""")
         log = self.tmp / "bazel.jsonl"
-        bazel = self.tmp / "bazel"
-        bazel.write_text('#!' + sys.executable + '\nimport json, os, sys\nwith open(os.environ["BAZEL_LOG"], "a") as f: f.write(json.dumps(sys.argv[1:]) + "\\n")\n')
-        bazel.chmod(0o755)
-        # Execute the actual gate commands without host-specific source/cd/journal probes.
-        commands = code[code.index("bazel "):code.index("journalctl ")]
-        commands = commands.replace("<reviewed-test-only-exec-properties>", "fixture=test").replace("<host>", "azurespotalpha")
-        result = subprocess.run(["bash", "-c", commands], env={**os.environ, "PATH": str(self.tmp) + os.pathsep + os.environ["PATH"], "BAZEL_LOG": str(log), "NL_SPOT_HUB_HOST": "fixture.invalid"}, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for line in log.read_text().splitlines():
-            argv = json.loads(line)
+
+        def run(mode: str, **env: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+            log.write_text("")
+            result = self._run_bash('"$HOME/nativelink/spot-probe.sh" "$1"', mode, BAZEL_LOG=str(log), **env)
+            self.assertTrue(log.read_text(), result.stderr)
+            return result, json.loads(log.read_text())
+
+        def bep(**result: object) -> str:
+            return json.dumps({
+                "id": {"testResult": {"label": "//:t"}},
+                "testResult": {"status": "PASSED", "executionInfo": {"strategy": "remote"}, **result},
+            })
+
+        ok, probe_argv = run("probe", BEP=bep())
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("SPOT_PROBE_OK 1", ok.stdout)
+        self.assertGreater(probe_argv.index("--strategy=TestRunner=remote"), probe_argv.index("--config=ci-remote-linux"))
+        self.assertIn("--spawn_strategy=local", probe_argv)
+
+        # A cached or locally executed result says nothing about the Spot worker.
+        for bad in ("", bep(cachedLocally=True), bep(status="FAILED"),
+                    bep(executionInfo={"strategy": "remote cache hit", "cachedRemotely": True}),
+                    bep(executionInfo={"strategy": "linux-sandbox"})):
+            self.assertNotEqual(run("probe", BEP=bad)[0].returncode, 0, bad)
+        self.assertNotEqual(run("probe", BEP=bep(), BAZEL_EXIT="3")[0].returncode, 0)
+
+        refusal = "Action cannot be scheduled, no worker. No capable worker has been connected for 300s."
+        refused, compile_argv = run("refuse-compile", BAZEL_EXIT="1", BAZEL_OUT=refusal)
+        self.assertEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("SPOT_COMPILE_REFUSED_OK", refused.stdout)
+        self.assertIn("--spawn_strategy=remote", compile_argv)
+        self.assertNotEqual(run("refuse-compile", BAZEL_EXIT="0", BAZEL_OUT=refusal)[0].returncode, 0)
+        self.assertNotEqual(run("refuse-compile", BAZEL_EXIT="1", BAZEL_OUT="connection refused")[0].returncode, 0)
+
+        for argv in (probe_argv, compile_argv):
+            self.assertIn("--remote_default_exec_properties=worker-host=azurespotalpha", argv)
             self.assertIn("--output_user_root=/mnt/ephemeral/bazel-gate/output", argv)
-            for flag, sub in (("repository_cache", "repo_cache"), ("disk_cache", "disk_cache")):
-                option = f"--{flag}=/mnt/ephemeral/bazel-gate/{sub}"
+            for flag, directory in (("repository_cache", "repo_cache"), ("disk_cache", "disk_cache")):
+                option = f"--{flag}=/mnt/ephemeral/bazel-gate/{directory}"
                 self.assertGreater(argv.index(option), argv.index("--config=ci-linux"))
+
+    def test_expected_worker_version_follows_release_pin(self) -> None:
+        code = _step_code_texts(self._step_by_marker("EXPECTED_VERSION=$("))[0]
+        derive = code[code.index("RAW="):code.index("esac") + len("esac")]
+        self._fake_command("gh", """
+url = next(a for a in sys.argv if a.startswith("repos/"))
+if "/compare/" in url:
+    print(os.environ["COMPARE"])
+else:
+    assert url.endswith("?ref=" + "a" * 40), url
+    print(open(os.environ["PIN_FILE"]).read())
+""")
+        pin = self.tmp / "pin.sh"
+        pin.write_text(
+            'set -e\nNATIVELINK_VERSION="9.9.9"\nNATIVELINK_COMMIT="' + "b" * 40 + '"\n'
+            'reported_version="${NATIVELINK_VERSION}+fork.${NATIVELINK_COMMIT:0:12}"\nexit 1\n'
+        )
+
+        def run(pin_file: Path, compare: str) -> subprocess.CompletedProcess[str]:
+            return self._run_bash(derive, APPROVED_VER="123-" + "a" * 40, PIN_FILE=str(pin_file), COMPARE=compare)
+
+        self.assertIn("Expecting: nativelink 9.9.9+fork.bbbbbbbbbbbb\n", run(pin, "ahead").stdout)
+        # The repository's real pin has to stay readable by the same commands.
+        real = run(NATIVELINK_DIR / "build-worker.sh", "identical")
+        self.assertRegex(real.stdout, r"(?m)^Expecting: nativelink \S+$", real.stderr)
+        self.assertEqual(run(pin, "behind").returncode, 1)
+        pin.write_text("# no pin here\n")
+        self.assertNotEqual(run(pin, "ahead").returncode, 0)
+
+    def test_sustained_upload_gate_branches(self) -> None:
+        script = self.tmp / "upload.py"
+        script.write_text(_extract_python_heredocs(self._step_by_marker("SUSTAINED_UPLOAD_OK"))[0])
+        vm_ip = "100.90.0.11"
+
+        def run(mbps: float = 180, seconds: float = 1200, reverse: int = 0, remote: str = vm_ip,
+                before: str = "20.1.2.3:41641", after: str = "20.1.2.3:41641") -> subprocess.CompletedProcess[str]:
+            (self.tmp / "iperf.json").write_text(json.dumps({
+                "start": {"test_start": {"reverse": reverse}, "connected": [{"remote_host": remote}]},
+                "intervals": [{"sum": {"bits_per_second": mbps * 1e6}}],
+                "end": {"sum_received": {"bits_per_second": mbps * 1e6, "seconds": seconds}},
+            }))
+            for name, addr in (("before", before), ("after", after)):
+                (self.tmp / f"{name}.json").write_text(json.dumps(
+                    {"Peer": {"k": {"TailscaleIPs": [vm_ip], "CurAddr": addr}}}))
+            (self.tmp / "upload-gate.json").unlink(missing_ok=True)
+            return subprocess.run([sys.executable, str(script)], env={**os.environ, "OUT": str(self.tmp), "VM_IP": vm_ip},
+                                  capture_output=True, text=True, check=False)
+
+        ok = run()
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(json.loads((self.tmp / "upload-gate.json").read_text())["received_mbps"], 180)
+        for bad in ({"mbps": 155.0}, {"seconds": 600}, {"reverse": 1}, {"remote": "10.0.0.4"}, {"before": ""}, {"after": ""}):
+            self.assertNotEqual(run(**bad).returncode, 0, bad)
+            self.assertFalse((self.tmp / "upload-gate.json").exists(), bad)
+
+    def test_quarantine_release_requires_the_probed_connection(self) -> None:
+        step = self._step_by_marker("SPOT_QUARANTINE_RELEASED")
+        admin = self.tmp / "admin.py"
+        admin.write_text(_extract_python_heredocs(step)[0])
+        host = "azurespotalpha"
+        worker = {"id": f"{host}-1", "is_quarantined": True,
+                  "platform_properties": {"worker-host": host, "worker_tier": "spot", "OSFamily": "linux"}}
+        posts: list[str] = []
+
+        class Hub(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args: object) -> None:
+                pass
+
+            def _reply(self, body: bytes) -> None:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                self._reply(json.dumps([worker]).encode())
+
+            def do_POST(self) -> None:
+                posts.append(self.path.split("MAIN_SCHEDULER", 1)[1])
+                if posts[-1].endswith(f"set_spot_quarantine/{host}/0"):
+                    worker.pop("is_quarantined", None)  # the hub omits false
+                self._reply(b"ok")
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hub)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        (self.tmp / "nativelink-macos-hub").mkdir()
+        (self.tmp / "nativelink-macos-hub/hub.env").write_text(f"NL_HUB_ADMIN_LISTEN=127.0.0.1:{server.server_port}\n")
+
+        def run(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(admin), *args], env={**os.environ, "HOME": str(self.tmp)},
+                                  capture_output=True, text=True, check=False)
+
+        self.assertEqual(run("enable", host).returncode, 0)
+        self.assertEqual(run("quarantined", host).stdout.strip(), worker["id"])
+        # A reconnect since the probe is a new, unproven connection.
+        self.assertNotEqual(run("release", host, f"{host}-0").returncode, 0)
+        self.assertEqual(posts, ["/set_spot_spillover/1"])
+        worker["platform_properties"]["local_only"] = "1"
+        self.assertNotEqual(run("release", host, worker["id"]).returncode, 0)
+        del worker["platform_properties"]["local_only"]
+        released = run("release", host, worker["id"])
+        self.assertEqual(released.returncode, 0, released.stderr)
+        self.assertEqual(posts[-1], f"/set_spot_quarantine/{host}/0")
+        # Spillover is never enabled for a worker that skipped quarantine.
+        self.assertNotEqual(run("enable", host).returncode, 0)
+
+    def test_failed_probe_leaves_host_quarantined(self) -> None:
+        requalify = self.tmp / "spot-requalify.sh"
+        requalify.write_text(_extract_installed_script(self._step_by_marker("SPOT_QUARANTINE_RELEASED"), "spot-requalify.sh"))
+        requalify.chmod(0o755)
+        (self.tmp / "spot-admin.py").write_text("")
+        self._fake_command("ssh", """
+with open(os.environ["SSH_LOG"], "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "|")
+if "spot-probe.sh" in sys.argv[-1]:
+    print(os.environ["PROBE_OUTPUT"])
+    sys.exit(int(os.environ["PROBE_EXIT"]))
+print("azurespotalpha-1")
+""")
+        log = self.tmp / "ssh.log"
+        for probe_exit, output, released in (
+            ("0", "SPOT_PROBE_OK 3 tests executed remotely", True),
+            ("1", "SPOT_PROBE_OK 3 tests executed remotely", False),
+            ("0", "", False),
+        ):
+            log.write_text("")
+            result = self._run_bash('"$HOME/spot-requalify.sh" azurespotalpha',
+                                    SSH_LOG=str(log), PROBE_EXIT=probe_exit, PROBE_OUTPUT=output)
+            self.assertEqual(result.returncode == 0, released, result.stderr)
+            self.assertEqual("release azurespotalpha azurespotalpha-1" in log.read_text(), released,
+                             log.read_text() + result.stdout + result.stderr)
 
     def test_vm_imds_preflight_branches(self) -> None:
         step = self._step_by_marker("AZURE_SPOT_VM_OK")
@@ -608,7 +808,7 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
         r2 = run_render(vm2, home2, mid2, ssh2, "100.90.0.12", peer_json=peer_file)
         self.assertEqual(r2.returncode, 0, r2.stderr)
 
-        # Admission gate MUST refuse (exit 78) the default general-pool OSFamily=linux config!
+        # Admission gate MUST refuse (exit 78) the renderer's current general-pool config.
         admit_script = home1 / "nativelink/check-spot-admission.py"
         admit_script.write_text(admit_source, encoding="utf-8")
         admit_script.chmod(0o755)
@@ -620,7 +820,7 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
             check=False,
         )
         self.assertEqual(blocked.returncode, 78)
-        self.assertIn("general OSFamily=linux pool", blocked.stderr)
+        self.assertIn("worker_tier property None", blocked.stderr)
 
         # Ephemeral prestart guard MUST refuse (exit 78) when /mnt/ephemeral shares st_dev with /.
         fake_root = self.tmp / "root_fs"
@@ -675,42 +875,74 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
         finally:
             guard_mod.os.stat = orig_stat
 
-        # A changed endpoint or extra property cannot replace a reviewed contract.
+        # A Spot config still needs the reviewed producer and its attestation.
+        admit_mod = _load_module_from_source("admission", admit_source, self.tmp)
         worker_path = home1 / "nativelink/worker.json5"
         att_path = home1 / "nativelink/test-only-routing.json"
-        att_path.write_text(json.dumps({"main_commit": "a" * 40, "test_only_verified": True}))
-        admit_mod = _load_module_from_source("admission", admit_source, self.tmp)
-        extra_cfg = worker_json5.replace('cpu_count:', 'extra: { values: ["test"] }, cpu_count:')
-        worker_path.write_text(extra_cfg)
-        with self.assertRaisesRegex(RuntimeError, "missing reviewed routing contract"):
-            admit_mod.verify_test_only_worker(worker_path, vm1, att_path)
-        worker_path.write_text(worker_json5.replace(":50061", ":50062"))
-        with self.assertRaisesRegex(RuntimeError, "missing reviewed routing contract"):
-            admit_mod.verify_test_only_worker(worker_path, vm1, att_path)
+        spot_cfg = worker_json5.replace("cpu_count:", 'worker_tier: { values: ["spot"] }, cpu_count:')
+        worker_path.write_text(spot_cfg)
+        (home1 / "nativelink/release-state.json").write_text(json.dumps({"nativelink_version": "nativelink fixture"}))
+        with self.assertRaises(FileNotFoundError):
+            admit_mod.verify(home1, vm1)
+        upload_path = home1 / "nativelink/upload-gate.json"
+        upload_path.write_text(json.dumps({"received_mbps": 150, "required_mbps": 155.19}))
+        with self.assertRaisesRegex(RuntimeError, "sustained upload gate"):
+            admit_mod.verify(home1, vm1)
+        upload_path.write_text(json.dumps({"received_mbps": 180, "required_mbps": 155.19}))
+        att_path.write_text("{}")
+        with self.assertRaisesRegex(RuntimeError, "command does not exist yet"):
+            admit_mod.verify(home1, vm1)
+        producer = home1 / admit_mod.PRODUCER
+        producer.parent.mkdir(parents=True)
+        producer.write_text("# fixture producer\n")
+        att_path.unlink()
+        with self.assertRaisesRegex(RuntimeError, "missing routing attestation"):
+            admit_mod.verify(home1, vm1)
 
-        # Synthetic contract ONLY: no claim that this endpoint exists in deployment.
-        contract = home1 / "mono-re/tools/remote-execution/nativelink/spot_routing_contract.py"
-        contract.parent.mkdir(parents=True)
-        contract.write_text(
-            "def verify_test_only_worker(cfg, att):\n"
-            "    uri = cfg['workers'][0]['local']['worker_api_endpoint']['uri']\n"
-            "    if uri != 'grpc://rbe.dubh.org:50062': raise RuntimeError('wrong endpoint')\n"
-            "    return dict(worker_api_uri=uri, scheduler='TEST_SCHEDULER', excludes_general_linux=True)\n"
-        )
-        def attest():
+        def attest(**changes: object) -> None:
             att_path.write_text(json.dumps({
-                "main_commit": "a" * 40, "test_only_verified": True,
+                "schema": "nativelink-spot-routing/v1", "mono_commit": "a" * 40, "host": vm1,
+                "producer_sha256": hashlib.sha256(producer.read_bytes()).hexdigest(),
+                "scheduler": "MAIN_SCHEDULER", "worker_api_uri": "grpc://rbe.dubh.org:50061",
                 "worker_config_sha256": hashlib.sha256(worker_path.read_bytes()).hexdigest(),
-                "contract_sha256": hashlib.sha256(contract.read_bytes()).hexdigest(),
+                "hub_config_sha256": "b" * 64, "hub_version": "nativelink fixture",
+                "property_types": {key: "exact" for key in admit_mod.EXACT_KEYS},
+                "spot_spillover": {"enabled": False, "spot_hosts": [vm1, vm2], "quarantined_hosts": [], "quarantine_on_connect": True},
+                "static_workers": [{"worker-host": "static", "worker_tier": "local", "local_only": "1"}],
+                **changes,
             }))
+
         attest()
-        admit_mod.verify_test_only_worker(worker_path, vm1, att_path)
-        worker_path.write_text(extra_cfg)
-        with self.assertRaisesRegex(RuntimeError, "stale worker configuration"):
-            admit_mod.verify_test_only_worker(worker_path, vm1, att_path)
+        admit_mod.verify(home1, vm1)
+        spot = json.loads(att_path.read_text())["spot_spillover"]
+        for changes in (
+            {"hub_version": "nativelink older"},
+            {"scheduler": "OTHER"},
+            {"producer_sha256": "c" * 64},
+            {"property_types": {**{key: "exact" for key in admit_mod.EXACT_KEYS}, "worker-host": "priority"}},
+            {"spot_spillover": None},
+            {"spot_spillover": {**spot, "spot_hosts": [vm1 + "x", vm2]}},
+            {"spot_spillover": {**spot, "quarantined_hosts": ["stranger"]}},
+            {"spot_spillover": {**spot, "quarantine_on_connect": False}},
+            {"static_workers": []},
+            {"static_workers": [{"worker-host": "static", "worker_tier": "local"}]},
+        ):
+            attest(**changes)
+            with self.assertRaises(RuntimeError, msg=str(changes)):
+                admit_mod.verify(home1, vm1)
         attest()
-        with self.assertRaisesRegex(RuntimeError, "wrong endpoint"):
-            admit_mod.verify_test_only_worker(worker_path, vm1, att_path)
+        worker_path.write_text(spot_cfg + "\n")
+        with self.assertRaisesRegex(RuntimeError, "worker_config_sha256"):
+            admit_mod.verify(home1, vm1)
+        for bad_cfg, message in (
+            (spot_cfg.replace('["spot"]', '["spot", "local"]'), "worker_tier"),
+            (spot_cfg.replace("cpu_count:", 'local_only: { values: ["1"] }, cpu_count:'), "local_only"),
+            (spot_cfg.replace(f'values: ["{vm1}"]', f'values: ["{vm1}x"]'), "worker-host"),
+        ):
+            worker_path.write_text(bad_cfg)
+            attest()
+            with self.assertRaisesRegex(RuntimeError, message):
+                admit_mod.verify(home1, vm1)
 
         # Exercise main's --exec branch after mount checks, using actual admission
         # subprocesses and intercepting execv so forwarded argv remains observable.

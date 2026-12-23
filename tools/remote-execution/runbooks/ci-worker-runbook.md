@@ -188,8 +188,14 @@ Azure Spot boundaries:
 - **Post-provisioning and worker-only.** This path begins after the VM exists in Azure with Ubuntu Server 26.04 LTS (`x86_64`), Spot eviction policy **`Deallocate`** (preserving the persistent OS disk across eviction while discarding the 600 GiB local NVMe SSD), zero public inbound NSG rules, no Azure Managed Identity, and SSH key access for `bduff`. Never install or register `buildkite-agent` on a Spot VM (a preemption mid-job fails the Buildkite step outright), never place GitHub push keys or Buildkite tokens on it, and never add a Spot VM to `release/hosts.json`, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, or production agents' `CI_LINUX_SANDBOX_STATUS_URLS`:
   - **Source-verified `release/hosts.json` rollout block (`mono#5371`):** `nativelink/release/controller.py` queries every `hosts.json` entry over SSH (`installed_version` under `--ci-policy` and `annotate_installed_slots`), enforces exact set equality between connected non-draining `MAIN_SCHEDULER` workers and `hosts.json` in `fleet_ready` (before staging, before preflight, and again before draining each individual host), and runs SSH `stage` plus `preflight` across every listed host before draining any worker. A single offline or deallocated Spot VM in `hosts.json` aborts worker rollouts for the entire macOS and on-premises Linux fleet, and `worker_policy.py` increments `automatic-workers.json` `failures` before launching `controller.py` (`FAILURE_LIMIT = 2`), halting all automatic worker rollouts after two failed attempts (`nl-worker-rollout-failed`). In addition, `prometheus/validate.py` requires static `node` scrape targets in `prometheus.yml` to match `release/hosts.json` 1:1, and including an interruptible VM in `NL_HEALTH_EXPECTED_WORKERS` or `CI_LINUX_SANDBOX_STATUS_URLS` fails `hub-health.sh` or `linux-sandbox-drift.py` whenever the VM is evicted.
 - **Persistent config vs disposable local SSD, and provisional 450 GiB CAS cap (`mono#5371`).** Binaries, `worker.json5`, `action-sandbox.sh`, systemd units, `/etc/nativelink-ephemeral.conf`, `/usr/local/sbin/nativelink-ephemeral-init`, and Tailscale state live on the persistent OS disk. Only `/mnt/ephemeral/nativelink-linux-worker/v1.8/{content,tmp,work}` (and NativeLink's `<content_path>.exec` sibling) live on the 600 GiB disposable NVMe SSD. `nativelink-ephemeral.service` identifies that disk by Azure ephemeral identity on every boot/reallocation, formats it `ext4` (`-m 0 -O large_dir -L nl_ephemeral`), and writes `.ready`; `nativelink-worker.service` fails closed with exit `78` (`RestartPreventExitStatus=78`) against an unmounted `0555` `/mnt/ephemeral` root if initialization fails.
-  - **Source-verified `<content_path>.exec` non-reflink disk exhaustion risk (`mono#5371`):** In NativeLink v1.8.6 `FilesystemStore` (`nativelink-store/src/filesystem_store.rs` and `nativelink/patches/stale-entry-recovery.patch`), primary blobs in `<data>/content` are stored `0o444` and tracked by `evicting_map` against `eviction_policy.max_bytes`, whereas every executable action input (`+x`) is materialized into `<data>/content.exec` via `std::fs::copy` + `chmod 0o555`. `<data>/content.exec` is invisible to `max_bytes` and deleted only when its primary digest is evicted (`ExecutableVariantRemover`), bounding store usage to `2 * max_bytes` in the worst case. Unlike macOS APFS (`clonefile(2)`) or Copy-on-Write reflink filesystems (`xfs -m reflink=1`), **`ext4` has no reflink support**, so `std::fs::copy` allocates full separate physical blocks for every `.exec` copy. On the 600 GiB temporary SSD (~588 GiB usable `ext4 -m 0`), the proposed **450 GiB (`483,183,820,800` B) CAS cap is provisional**: `450 GiB content + ~32 GiB work + ~4 GiB tmp = 486 GiB` leaves only ~102 GiB for both `content.exec` and free headroom, exhausting the temporary disk (`ENOSPC` / `os error 28`) once uncounted executable copies exceed ~102 GiB (~23% of a 450 GiB cache, easily exceeded by linked Rust test binaries). J21 therefore defaults non-reflink `ext4` to a fail-safe **`240 GiB` (`257,698,037,760` B)** cap (`2 * 240 GiB + 36 GiB = 516 GiB <= ~588 GiB`) and blocks unacknowledged higher caps until `content.exec / content` is measured under soak or `/mnt/ephemeral` uses verified CoW reflinks.
-- **Separate connectivity and test-only routing prerequisites.** Connectivity/upload performance between Azure and `headcrash` (`mono#5371`) and NativeLink test-only routing for cloud Linux workers are separate analyses. Do not invent unreviewed scheduler properties in `worker.json5`, and do not start `nativelink-worker.service` with stock `OSFamily: "linux"` against `MAIN_SCHEDULER` (which attaches to the general production pool by default). Keep `nativelink-worker.service` disabled until verified test-only routing is active on `headcrash` (J24), and bring up `azurespotalpha` through J25 and L7–L10 before starting `azurespotbravo`.
+  - **Source-verified `<content_path>.exec` non-reflink disk exhaustion risk (`mono#5371`):** In NativeLink v1.8.6 `FilesystemStore` ([`filesystem_store.rs`](https://github.com/spinyfin/nativelink/blob/c64e4bb75ff38473caa4fcf2467885e123a1d6a7/nativelink-store/src/filesystem_store.rs) in the `spinyfin/nativelink` fork; `stale-entry-recovery` in [Version and fork changes](../README.md#version-and-fork-changes)), primary blobs in `<data>/content` are stored `0o444` and tracked by `evicting_map` against `eviction_policy.max_bytes`, whereas every executable action input (`+x`) is materialized into `<data>/content.exec` via `std::fs::copy` + `chmod 0o555`. `<data>/content.exec` is invisible to `max_bytes` and deleted only when its primary digest is evicted (`ExecutableVariantRemover`), bounding store usage to `2 * max_bytes` in the worst case. Unlike macOS APFS (`clonefile(2)`) or Copy-on-Write reflink filesystems (`xfs -m reflink=1`), **`ext4` has no reflink support**, so `std::fs::copy` allocates full separate physical blocks for every `.exec` copy. On the 600 GiB temporary SSD (~588 GiB usable `ext4 -m 0`), the proposed **450 GiB (`483,183,820,800` B) CAS cap is provisional**: `450 GiB content + ~32 GiB work + ~4 GiB tmp = 486 GiB` leaves only ~102 GiB for both `content.exec` and free headroom, exhausting the temporary disk (`ENOSPC` / `os error 28`) once uncounted executable copies exceed ~102 GiB (~23% of a 450 GiB cache, easily exceeded by linked Rust test binaries). J21 therefore defaults non-reflink `ext4` to a fail-safe **`240 GiB` (`257,698,037,760` B)** cap (`2 * 240 GiB + 36 GiB = 516 GiB <= ~588 GiB`) and blocks unacknowledged higher caps until `content.exec / content` is measured under soak or `/mnt/ephemeral` uses verified CoW reflinks.
+- **Test-only routing is the fork's `spot_spillover` policy, on the same scheduler and port.** A Spot worker registers with `MAIN_SCHEDULER` on `:50061` like every other worker. What keeps it test-only is the hub's `spot_spillover` setting ([fork PR 6](https://github.com/spinyfin/nativelink/pull/6), commit `466e6c9d54ef`; [reference](https://github.com/spinyfin/nativelink/blob/466e6c9d54ef509e215096850c05ef3233b975b8/web/apps/docs/content/docs/configuration/platform-properties.mdx)) together with exact `worker_tier` and `worker-host` values:
+  - Only an action whose Bazel request metadata says `TestRunner`, that asks for `OSFamily=linux`, and that carries no local pin can run on Spot. Compiles never run there, even when pinned to the Spot host. A caller cannot claim eligibility through its own properties.
+  - Eligible tests go to local workers first and reach Spot only when every eligible local worker is full.
+  - While spillover is off, a connected Spot worker stays registered but receives nothing, **including probes**. Without a `spot_spillover` setting the hub refuses any `worker_tier=spot` worker.
+  - With `quarantine_on_connect: true`, every connect, reconnect and replacement VM starts quarantined. A quarantined host accepts only an eligible Linux test pinned to its exact `worker-host`, until someone releases it.
+- **Order.** Connectivity (E8) and sustained upload (E9) → admission gate and first connect (J24) → turn spillover on (J26) → pinned test probe (J25) → release quarantine (J27). Repeat the probe and release after **every** reconnect: a planned restart (L7, L9), an eviction (L8) and a hub restart. Bring `azurespotalpha` through L10 before starting `azurespotbravo`.
+- **Not deployed yet.** The fork pin in `nativelink/build-worker.sh`, `nativelink/hub.json5` and the worker configs do not carry this policy at the time of writing. A15 lists what must be merged and deployed first; J20 and J24 refuse until it is.
 
 ---
 
@@ -247,10 +253,16 @@ Azure Spot boundaries:
 
   This path starts **after** an Azure `Standard_D16ads_v5` Ubuntu Server 26.04 LTS (`x86_64`) Spot VM has been provisioned externally; do not run `az vm create` or change production repo configs here. Before connecting:
 
-  1. **One then two VMs.** Onboard `azurespotalpha` end-to-end first. Do not begin `azurespotbravo` until `azurespotalpha` completes J25 and L7–L10 on the verified test-only route.
+  1. **One then two VMs.** Onboard `azurespotalpha` end-to-end first. Do not begin `azurespotbravo` until `azurespotalpha` completes J24–J27 and L7–L10 on the verified test-only route.
   2. **Provisioned VM contract.** `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB local ephemeral NVMe temp SSD), Ubuntu Server 26.04 LTS, Spot priority with eviction policy **`Deallocate`** (never `Delete`, which destroys the persistent OS disk on preemption), login user `bduff` with SSH public-key auth, no Azure Managed Identity, and zero public inbound NSG ports once on the private network.
-  3. **Single-word lowercase identity (`^[a-z]+$`).** `headcrash`'s `worker-slots-exporter.py` parses each worker ID (`<host>-<uuid>`) with `^([a-z]+)-`. A hostname containing digits maps to `host="unknown"`, and a hyphenated prefix (`az-spot-1`, `az-spot-2`) collapses both workers onto `host="az"`. Keep `azurespotalpha` and `azurespotbravo` (or, if provisioned under different names, update the `hosts:` front-matter keys to single-word `^[a-z]+$` names that do not collide with `release/hosts.json` before starting `runbooks:serve`).
-  4. **External prerequisites.** Confirm the status of the two separate analyses before J24: (a) approved private connectivity, direct WireGuard peering, and home-uplink upload budget between Azure and `headcrash` (`mono#5371`, verified in E8), and (b) reviewed NativeLink test-only routing (plus Linux worker HTTP/2 keepalive parity from `mono#5371`) for cloud Linux workers on `main` and `headcrash` (enforced in J24 before `nativelink-worker.service` is allowed to start).
+  3. **Single-word lowercase identity (`^[a-z]+$`), until mono#5401 is deployed.** `headcrash`'s deployed `worker-slots-exporter.py` parses each worker ID (`<host>-<uuid>`) with `^([a-z]+)-`. A hostname containing digits maps to `host="unknown"`, and a hyphenated prefix (`az-spot-1`, `az-spot-2`) collapses both workers onto `host="az"`. Keep `azurespotalpha` and `azurespotbravo` (or, if provisioned under different names, update the `hosts:` front-matter keys to single-word `^[a-z]+$` names that do not collide with `release/hosts.json` before starting `runbooks:serve`). **This rule becomes unnecessary once [mono#5401](https://github.com/spinyfin/mono/pull/5401) is merged and its hub release is deployed on `headcrash`:** the exporter then reads the host from the exact `worker-host` property, so hyphenated names stay distinct. Merging alone is not enough. At that point drop the `^[a-z]+$` checks here and in C24, J21 and J24; the rule against colliding with `release/hosts.json` stays.
+  4. **External prerequisites.** All of these come from separate reviewed changes. Confirm each is merged **and deployed** before J20; do not hand-edit any of them on a host:
+     - Approved private connectivity and home-upload budget between Azure and `headcrash` (`mono#5371`; checked in E8 and E9), plus the Linux worker HTTP/2 keepalive parity it calls for.
+     - `NATIVELINK_COMMIT` in `nativelink/build-worker.sh` is a fork commit that contains `466e6c9d54ef`, and the hub and every worker run that release. An older hub rejects the `spot_spillover` field.
+     - Every static worker, Linux and macOS, registers `worker_tier=local`, `local_only=1` and its own non-empty `worker-host`. Roll this out before the hub gets `spot_spillover`.
+     - `nativelink/hub.json5` declares `OSFamily`, `local_only`, `worker_tier` and `worker-host` as `exact`, and its `MAIN_SCHEDULER` simple scheduler has `spot_spillover` with `spot_hosts` listing the exact Spot `worker-host` names and `quarantine_on_connect: true`. `enabled` starts `false`. If it is bound to an environment variable, `release/hub.json` must render that variable; the hub rollout rejects unmanaged `hub.env` keys.
+     - The worker renderer produces a Spot `worker.json5` with `worker_tier=spot`, `OSFamily=linux`, the exact `worker-host` and **no** `local_only`.
+     - The routing attestation command defined in J24 exists on `main`.
 
   ```sh
   # Laptop: verify target identity before touching the VM
@@ -1157,7 +1169,7 @@ The fleet runs the Homebrew daemon, not the Mac app, so the tunnel is up before 
 
 - [ ] Verify the private connectivity prerequisite to the NativeLink hub (Azure Spot) {#e8 who=claude hosts=azure-spot}
 
-  Azure Spot VMs are off the office LAN, so `rbe.local` mDNS does not exist and NativeLink's unauthenticated hub ports (`50051`, `50061`) must never be exposed publicly. Reach `headcrash` only over the approved private link (by default `HUB_HOST='rbe.dubh.org'` over direct WireGuard `tailscale0`, or an approved RFC1918 private tunnel interface `PRIVATE_IFACE`). Fail closed if `HUB_HOST` is `.local`, loopback, or a public IP, if the kernel routes to it over the public NIC, or if `headcrash`'s loopback-only admin port (`:50071`) is reachable over the network. Persist the verified endpoint on the OS disk in `~/nativelink/hub-endpoint.env`. Home-uplink upload capacity and RTT budgets (`<= 30 ms` direct WireGuard UDP, not DERP-relayed) are governed separately by the Azure-to-hub connectivity readiness analysis (`mono#5371`) before J24 admits the worker.
+  Azure Spot VMs are off the office LAN, so `rbe.local` mDNS does not exist and NativeLink's unauthenticated hub ports (`50051`, `50061`) must never be exposed publicly. Reach `headcrash` only over the approved private link (by default `HUB_HOST='rbe.dubh.org'` over direct WireGuard `tailscale0`, or an approved RFC1918 private tunnel interface `PRIVATE_IFACE`). Fail closed if `HUB_HOST` is `.local`, loopback, or a public IP, if the kernel routes to it over the public NIC, or if `headcrash`'s loopback-only admin port (`:50071`) is reachable over the network. Persist the verified endpoint on the OS disk in `~/nativelink/hub-endpoint.env`. This step proves reachability only: E9 measures sustained upload, and the RTT budget (`<= 30 ms` direct WireGuard UDP, not DERP-relayed) comes from the Azure-to-hub connectivity readiness analysis (`mono#5371`).
 
   ```sh
   HUB_HOST='rbe.dubh.org' PRIVATE_IFACE='tailscale0' python3 - <<'PY'
@@ -1203,6 +1215,51 @@ The fleet runs the Homebrew daemon, not the Mac app, so the tunnel is up before 
   tailscale status | grep -i headcrash || true
   ping -c 5 -W 2 rbe.dubh.org || true
   ```
+
+- [ ] Gate: sustain the cold-burst upload from the hub to the Spot worker (Azure Spot) {#e9 who=laptop hosts=azure-spot}
+
+  Test inputs travel from `headcrash` to Azure, so the home **upload** direction is the constraint. Run this before the worker takes any work. The pass mark is the `mono#5371` cold-burst estimate: `21.68 GiB` in 20 minutes, `155.19 Mbps`. Send for the same 20 minutes, over `tailscale0`, on a direct WireGuard path both before and after (a DERP relay fails the gate).
+
+  The run sends up to about 30 GB (capped at 200 Mbps) and can fill the home uplink: run it while CI is quiet, and tell anyone on the home network. `headcrash` needs `iperf3` (`ssh -t headcrash 'sudo apt-get install -y iperf3'`). Passing shows that the path has the raw capacity. It does not show that 155 Mbps is within the 70% upload budget (that needs about 222 Mbps raw), nor how one NativeLink stream performs; keep watching both during L10.
+
+  ```sh
+  set -euo pipefail
+  OUT=$(mktemp -d)
+  ssh <host> 'command -v iperf3 >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iperf3'
+  ssh headcrash 'command -v iperf3 >/dev/null' || { echo 'Install iperf3 on headcrash first'; exit 1; }
+  VM_IP=$(ssh <host> 'tailscale ip -4' | head -1)
+  ssh headcrash "tailscale ping --until-direct --c 20 $VM_IP"
+  ssh headcrash 'tailscale status --json' > "$OUT/before.json"
+  # One-shot server, reachable only on the Tailscale address.
+  ssh <host> "iperf3 --server --one-off --daemon --bind $VM_IP"
+  ssh headcrash "iperf3 --client $VM_IP --parallel 8 --bitrate 25M --time 1200 --json" > "$OUT/iperf.json"
+  ssh headcrash 'tailscale status --json' > "$OUT/after.json"
+  VM_IP="$VM_IP" OUT="$OUT" python3 - <<'PY'
+  import json, os
+  from pathlib import Path
+  REQUIRED_MBPS = 155.19  # mono#5371: cold 20-minute burst, headcrash to Azure
+  out, vm_ip = Path(os.environ['OUT']), os.environ['VM_IP']
+  run = json.loads((out / 'iperf.json').read_text())
+  assert not run.get('error'), f"iperf3 failed: {run['error']}"
+  assert run['start']['test_start']['reverse'] == 0, 'Wrong direction: headcrash must send'
+  assert {c['remote_host'] for c in run['start']['connected']} == {vm_ip}, 'Test did not use the Tailscale address'
+  for when in ('before', 'after'):
+      peers = json.loads((out / f'{when}.json').read_text())['Peer'].values()
+      match = [p for p in peers if vm_ip in (p.get('TailscaleIPs') or [])]
+      assert len(match) == 1 and match[0].get('CurAddr'), f'No direct WireGuard path {when} the test (DERP relay?)'
+  got = run['end']['sum_received']
+  mbps = got['bits_per_second'] / 1e6
+  assert got['seconds'] >= 1190, f"Not sustained: received for only {got['seconds']:.0f} s"
+  assert mbps >= REQUIRED_MBPS, f'UPLOAD_TOO_SLOW {mbps:.1f} Mbps < {REQUIRED_MBPS} Mbps'
+  record = {'peer': vm_ip, 'received_mbps': round(mbps, 2), 'required_mbps': REQUIRED_MBPS, 'seconds': got['seconds']}
+  (out / 'upload-gate.json').write_text(json.dumps(record, indent=2) + '\n')
+  slowest = min((i['sum']['bits_per_second'] / 1e6 for i in run['intervals']), default=0)
+  print(f'SUSTAINED_UPLOAD_OK {mbps:.1f} Mbps (slowest interval {slowest:.1f} Mbps)')
+  PY
+  scp "$OUT/upload-gate.json" <host>:nativelink/upload-gate.json
+  ```
+
+  J24 refuses to start the worker without this record. If the gate fails, stop here and leave the worker disabled. Repeat it after any change to the home connection, the Azure region or the tailnet path.
 
 ## F. Storage
 
@@ -2411,17 +2468,29 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
 - [ ] Install and verify the active fleet release worker binary (Azure Spot) {#j20 who=laptop hosts=azure-spot}
 
-  Spot workers are excluded from `release/hosts.json`, so install the exact active approved fleet release (`<build>-<40-hex-commit>` from `~/nativelink-macos-hub/release-latest-approved.json` on `headcrash`) onto the persistent OS disk, verify the outer `.sha256` and every manifest entry with `bundle.py unpack`, confirm `~/nativelink/nativelink --version` prints `nativelink 1.8.6+stale-entry` (never install `hub/nativelink` as a worker), cross-check its SHA-256 against an active Linux fleet peer (`empiricist`), and record `~/nativelink/release-state.json`.
+  Spot workers are excluded from `release/hosts.json`, so install the exact active approved fleet release (`<build>-<40-hex-commit>` from `~/nativelink-macos-hub/release-latest-approved.json` on `headcrash`) onto the persistent OS disk, verify the outer `.sha256` and every manifest entry with `bundle.py unpack`, confirm `~/nativelink/nativelink --version` prints the version that release was built from (never install `hub/nativelink` as a worker), cross-check its SHA-256 against an active Linux fleet peer (`empiricist`), and record `~/nativelink/release-state.json`.
+
+  The expected version is read from the fork pin in `nativelink/build-worker.sh` **at the approved release's own mono commit**, so it follows pin bumps without an edit here. The step stops if that pin does not contain the Spot routing commit (`466e6c9d54ef`): the first Spot install has to wait for a release that does.
 
   ```sh
   # Laptop: read the active approved fleet release and peer worker checksum, then transfer and verify
   APPROVED_VER=$(ssh headcrash 'jq -er .version ~/nativelink-macos-hub/release-latest-approved.json')
   PEER_SHA=$(ssh empiricist 'sha256sum ~/nativelink/nativelink | awk "{print \$1}"')
   echo "Approved fleet release: $APPROVED_VER (peer worker sha256: $PEER_SHA)"
+  # Derive the expected version from the pin that release was built from
+  RAW='Accept: application/vnd.github.raw'
+  PIN=$(gh api -H "$RAW" "repos/spinyfin/mono/contents/tools/remote-execution/nativelink/build-worker.sh?ref=${APPROVED_VER##*-}" | grep -E '^(NATIVELINK_VERSION|NATIVELINK_COMMIT|reported_version)=')
+  EXPECTED_VERSION=$(bash -euc "$PIN"'; echo "nativelink $reported_version"') || exit 1
+  PIN_COMMIT=$(bash -euc "$PIN"'; echo "$NATIVELINK_COMMIT"') || exit 1
+  SPOT_COMMIT=466e6c9d54ef509e215096850c05ef3233b975b8
+  case "$(gh api "repos/spinyfin/nativelink/compare/$SPOT_COMMIT...$PIN_COMMIT" --jq .status)" in
+    ahead|identical) echo "Expecting: $EXPECTED_VERSION" ;;
+    *) echo "Release pin $PIN_COMMIT does not contain Spot routing commit $SPOT_COMMIT"; exit 1 ;;
+  esac
   # Place nativelink-artifacts/$APPROVED_VER/linux-x86_64.tar.gz and .sha256 in ~/Downloads/nativelink-release/
   ssh <host> "mkdir -p ~/nativelink-download ~/nativelink/releases"
   scp ~/Downloads/nativelink-release/linux-x86_64.tar.gz ~/Downloads/nativelink-release/linux-x86_64.tar.gz.sha256 <host>:nativelink-download/
-  ssh <host> "APPROVED_VER='$APPROVED_VER' PEER_SHA='$PEER_SHA' python3 - <<'PY'
+  ssh <host> "APPROVED_VER='$APPROVED_VER' PEER_SHA='$PEER_SHA' EXPECTED_VERSION='$EXPECTED_VERSION' python3 - <<'PY'
   import hashlib, json, os, shutil, subprocess
   from pathlib import Path
   home = Path.home()
@@ -2442,8 +2511,8 @@ Slots: start at the value for the host's class and raise only after a day of rea
   os.chmod(tmp, 0o755)
   os.replace(tmp, target)
   out = subprocess.check_output([str(target), '--version'], text=True).strip()
-  assert out == 'nativelink 1.8.6+stale-entry', f'Unexpected worker version: {out!r}'
-  (home / 'nativelink/release-state.json').write_text(json.dumps({'version': ver, 'release': str(dest), 'binary_sha256': sha}, indent=2) + '\n')
+  assert out == os.environ['EXPECTED_VERSION'], f'Unexpected worker version: {out!r}'
+  (home / 'nativelink/release-state.json').write_text(json.dumps({'version': ver, 'release': str(dest), 'binary_sha256': sha, 'nativelink_version': out}, indent=2) + '\n')
   print('FLEET_BINARY_OK', ver, out, sha)
   PY"
   ```
@@ -2451,6 +2520,8 @@ Slots: start at the value for the host's class and raise only after a day of rea
 - [ ] Verify unique worker identity and render persistent `worker.json5` (Azure Spot) {#j21 who=claude hosts=azure-spot}
 
   Confirm `<host>` has a unique `^[a-z]+$` short hostname, does not collide with `release/hosts.json` or any sibling Spot VM (`/etc/machine-id`, SSH host key, and Tailscale IPv4 must all differ when bringing up `azurespotbravo` alongside `azurespotalpha`), and render `/home/bduff/nativelink/worker.json5` on the persistent OS disk using `E8`'s verified private `NL_SPOT_HUB_HOST`, `SLOTS=16`, `remote_cache_compression=True`, `DATA=/mnt/ephemeral/nativelink-linux-worker/v1.8`, and the conservative non-reflink `ext4` cap `CAP=257698037760` (`240 GiB`). Because `FilesystemStore` `<content_path>.exec` `0o555` copies are uncounted by `max_bytes` and allocate full blocks on non-reflink `ext4` (up to `2 * max_bytes`), the proposed `450 GiB` (`483183820800` B) CAS figure is **provisional** and is refused by default on `ext4` unless `ALLOW_PROVISIONAL_CAS_CAP=1` is explicitly passed after verifying `content.exec / content` headroom or CoW reflink sharing (F11, `mono#5371`). Keep `nativelink-worker.service` stopped and disabled here.
+
+  The rendered file must also carry `worker_tier=spot` and no `local_only`. That comes from the reviewed renderer (A15), never from a hand edit. A renderer without it still produces a file here, and J24 then refuses it.
 
   ```sh
   HOST='<host>' SLOTS='16' CAP='257698037760' DATA='/mnt/ephemeral/nativelink-linux-worker/v1.8' PEER_IDENTITY_JSON='' python3 - <<'PY'
@@ -2638,26 +2709,59 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
 - [ ] Gate: verify test-only routing prerequisite before enabling the worker (Azure Spot) {#j24 who=laptop hosts=azure-spot}
 
-  **Hard admission gate.** Stock `worker.json5` declares `OSFamily: { values: ["linux"] }` against `MAIN_SCHEDULER` on port `50061`, which immediately admits general production `ci-remote-linux` jobs (`--noremote_local_fallback`). Do **not** invent unreviewed `OSFamily` values or platform properties by hand (unlisted keys do not block untagged `OSFamily=linux` actions, and unknown `OSFamily` values fail after `unsatisfiable_action_timeout_s`), and do **not** attach a Spot worker to the general `OSFamily=linux` pool by default.
+  **Hard admission gate.** The worker may start only when its own config and a routing attestation both show that the hub's `spot_spillover` policy will confine it to Linux tests. Anything missing, stale or different exits `78` and leaves `nativelink-worker.service` stopped and disabled. The same check runs on every later service start (J23).
 
-  Admission stays blocked until the separately reviewed routing change supplies `tools/remote-execution/nativelink/spot_routing_contract.py` with `verify_test_only_worker(config, attestation)`. That verifier must check the exact deployed worker API endpoint and prove that untagged production Linux actions cannot reach it; a different port or extra property alone proves nothing. Its result carries `worker_api_uri`, `scheduler`, and `excludes_general_linux=true`. The reviewed verification procedure must write `test-only-routing.json` with `main_commit`, `test_only_verified`, `worker_config_sha256` (SHA-256 of exact `worker.json5` bytes), `contract_sha256` (SHA-256 of the verifier bytes), and whatever deployment evidence that verifier requires. Re-rendering either file invalidates the record. This PR supplies no scheduler implementation or production attestation.
+  **What must be true**
 
-  Before enabling `nativelink-worker.service`:
+  - `worker.json5` has exactly `worker_tier: ["spot"]`, `OSFamily: ["linux"]` and `worker-host: ["<host>"]`, and no `local_only`. These are exact matches; prefixes never count.
+  - The hub's `MAIN_SCHEDULER` has a `spot_spillover` setting in which:
 
-  1. Confirm the separate Azure-to-hub connectivity and home-uplink upload-budget readiness analysis (`mono#5371`) is approved (direct WireGuard UDP path active, not DERP-relayed, and sustained home upload within the 70% RBE budget).
-  2. Confirm the separate reviewed NativeLink test-only routing change (and Linux `worker.json5` HTTP/2 keepalive parity noted in `mono#5371`) for cloud Linux workers has merged to `main` and is deployed on `headcrash`, then pull `~/mono-re` on `<host>` and re-render `~/nativelink/worker.json5` through that reviewed renderer so `worker.json5` carries the verified test-only pool property or dedicated test-only scheduler endpoint rather than general-pool `OSFamily: ["linux"]` on `:50061`.
-  3. Leave `CI_LINUX_SANDBOX_STATUS_URLS` on production Linux Buildkite agents untouched: adding a preemptible Spot host to production agents' fail-closed drift map would fail every production Linux CI step whenever Azure evicts the VM.
+  | Setting                 | Required value                                                                                               |
+  | ----------------------- | ------------------------------------------------------------------------------------------------------------ |
+  | `enabled`               | `true` or `false`; the config default. J26 changes the live switch, and a hub restart returns to this value. |
+  | `spot_hosts`            | contains exactly `<host>` as an entry                                                                        |
+  | `quarantined_hosts`     | a subset of `spot_hosts`; may be empty                                                                       |
+  | `quarantine_on_connect` | `true`, so no Spot worker takes ordinary tests before it is probed                                           |
+  - The hub matches `OSFamily`, `local_only`, `worker_tier` and `worker-host` as `exact`, and every connected static worker registers `worker_tier=local`, `local_only=1` and a `worker-host` that is not in `spot_hosts`.
 
-  Run the fail-closed admission check on `<host>` as `bduff`. Until reviewed test-only routing is rendered into `worker.json5`, it exits `78` and keeps `nativelink-worker.service` disabled and stopped; once verified, start the worker and confirm its registration on `headcrash`:
+  **The routing attestation.** A separate reviewed PR will add the command that produces it, `tools/remote-execution/nativelink/spot_routing_attestation.py`. **It does not exist yet, so this gate cannot pass today.** Do not write the attestation by hand, and do not edit or skip the check. The command's contract:
+
+  - _Runs on_ `headcrash`, from a clean checkout of `main` (it needs the loopback admin endpoint and the deployed hub files). It is read-only.
+  - _Inputs:_ `--host <host>`; `--worker-config <path>`, a byte-for-byte copy of `<host>`'s `~/nativelink/worker.json5`; `--hub-config` and `--hub-env`, the deployed `~/nativelink-macos-hub/hub.json5` and `hub.env`; and `--hub-binary`, the running hub executable. It reads the admin address from `hub.env` and fetches `/admin/scheduler/MAIN_SCHEDULER/workers` itself.
+  - _Checks:_ every condition above, with environment references in the hub config resolved, and that the running hub loaded this exact config and binary.
+  - _Output:_ on success, one JSON object on stdout with the fields below, and exit `0`. On any failure, an error on stderr, **nothing** on stdout, and a non-zero exit. Install the output unmodified as `<host>:~/nativelink/test-only-routing.json`.
+
+  | Field                  | Value                                                                                                         |
+  | ---------------------- | ------------------------------------------------------------------------------------------------------------- |
+  | `schema`               | `nativelink-spot-routing/v1`                                                                                  |
+  | `mono_commit`          | 40-hex mono commit the command ran from                                                                       |
+  | `producer_sha256`      | SHA-256 of the command's own file; must match the copy in `<host>`'s `~/mono-re`                              |
+  | `host`                 | exact `worker-host` being admitted                                                                            |
+  | `scheduler`            | `MAIN_SCHEDULER`                                                                                              |
+  | `worker_api_uri`       | the `worker_api_endpoint` URI in `worker.json5`                                                               |
+  | `worker_config_sha256` | SHA-256 of the exact `worker.json5` bytes                                                                     |
+  | `hub_config_sha256`    | SHA-256 of the deployed `hub.json5` bytes                                                                     |
+  | `hub_version`          | the running hub's `--version` output; must equal the worker's (J20), since hub and workers upgrade together   |
+  | `property_types`       | object giving the hub's match type for `OSFamily`, `local_only`, `worker_tier` and `worker-host`              |
+  | `spot_spillover`       | object with the four resolved settings in the table above                                                     |
+  | `static_workers`       | non-empty list with `worker-host`, `worker_tier` and `local_only` for every connected worker that is not Spot |
+
+  Produce a new attestation after re-rendering `worker.json5`, after J20, and after every hub rollout. Pull `~/mono-re` on `<host>` to the attesting commit first.
+
+  Before running the check, confirm that every A15 prerequisite is deployed and that E9 passed. Leave `CI_LINUX_SANDBOX_STATUS_URLS` on production Linux Buildkite agents untouched: a preemptible host in that fail-closed list would fail every production Linux CI step whenever Azure evicts the VM.
+
+  Then, on `<host>` as `bduff`:
 
   ```sh
   cat > "$HOME/nativelink/check-spot-admission.py" <<'PY'
   #!/usr/bin/env python3
-  """Refuse (exit 78) to start an Azure Spot worker on the general Linux pool."""
-  import json, os, re, sys
+  """Refuse (exit 78) to start an Azure Spot worker that is not confined to Linux tests."""
+  import hashlib, json, os, re, sys
   from pathlib import Path
 
   EX_CONFIG = 78
+  PRODUCER = "mono-re/tools/remote-execution/nativelink/spot_routing_attestation.py"
+  EXACT_KEYS = ("OSFamily", "local_only", "worker_tier", "worker-host")
 
   def _parse_json5(text):
       stripped = re.sub(
@@ -2678,61 +2782,75 @@ Slots: start at the value for the host's class and raise only after a day of rea
           )
       )
 
-  def verify_test_only_worker(worker_json5_path, expected_host, attestation_path):
-      cfg = _parse_json5(Path(worker_json5_path).read_text())
+  def need(ok, message):
+      if not ok:
+          raise RuntimeError(message)
+
+  def sha256(path):
+      return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+  def check_worker(cfg, host):
+      need(re.fullmatch(r"[a-z]+", host), f"invalid Spot hostname {host!r}; expected ^[a-z]+$ until mono#5401 is deployed")
       workers = cfg.get("workers") or []
-      if len(workers) != 1 or "local" not in workers[0]:
-          raise RuntimeError("expected exactly one local worker entry in worker.json5")
+      need(len(workers) == 1 and "local" in workers[0], "expected exactly one local worker entry in worker.json5")
       local = workers[0]["local"]
-      if not re.fullmatch(r"[a-z]+", expected_host):
-          raise RuntimeError(f"invalid Spot hostname {expected_host!r}; expected ^[a-z]+$")
-      if local.get("name") != f"{expected_host}-":
-          raise RuntimeError(f"worker name prefix {local.get('name')!r} must be '{expected_host}-'")
-      entrypoint = local.get("entrypoint", "")
-      if not entrypoint.endswith("/nativelink/action-sandbox.sh"):
-          raise RuntimeError(f"worker entrypoint {entrypoint!r} is not action-sandbox.sh")
+      need(local.get("name") == f"{host}-", f"worker name prefix {local.get('name')!r} must be '{host}-'")
+      need(local.get("entrypoint", "").endswith("/nativelink/action-sandbox.sh"), "worker entrypoint is not action-sandbox.sh")
       uri = (local.get("worker_api_endpoint") or {}).get("uri", "")
-      if not uri.startswith(("grpc://", "grpcs://")) or ".local:" in uri or "127.0.0.1" in uri:
-          raise RuntimeError(f"worker_api_endpoint {uri!r} must use the private non-LAN hub endpoint")
+      need(uri.startswith(("grpc://", "grpcs://")) and ".local:" not in uri and "127.0.0.1" not in uri,
+           f"worker_api_endpoint {uri!r} must use the private non-LAN hub endpoint")
       props = local.get("platform_properties") or {}
-      wh = (props.get("worker-host") or {}).get("values")
-      if wh != [expected_host]:
-          raise RuntimeError(f"worker-host property {wh!r} must equal [{expected_host!r}]")
-      # No property-name or port heuristic can establish scheduler exclusion.
-      # This module must ship in the separately reviewed routing change; absent
-      # that implementation, this runbook cannot admit any Spot worker.
-      contract = Path(worker_json5_path).parent.parent / "mono-re/tools/remote-execution/nativelink/spot_routing_contract.py"
-      if not contract.is_file():
-          raise RuntimeError("missing reviewed routing contract; general OSFamily=linux pool admission remains blocked")
-      import hashlib, importlib.util
-      spec = importlib.util.spec_from_file_location("spot_routing_contract", contract)
-      verifier = importlib.util.module_from_spec(spec)
-      spec.loader.exec_module(verifier)
-      att_file = Path(attestation_path)
-      att = json.loads(att_file.read_text())
-      if not re.fullmatch(r"[0-9a-f]{40}", str(att.get("main_commit", ""))) or att.get("test_only_verified") is not True:
-          raise RuntimeError("test-only routing attestation must record a 40-hex main_commit and test_only_verified=true")
-      if att.get("worker_config_sha256") != hashlib.sha256(Path(worker_json5_path).read_bytes()).hexdigest():
-          raise RuntimeError("stale worker configuration attestation; repeat routing verification")
-      if att.get("contract_sha256") != hashlib.sha256(contract.read_bytes()).hexdigest():
-          raise RuntimeError("stale routing contract attestation; repeat routing verification")
-      # The reviewed verifier must validate deployed endpoint AND scheduler
-      # exclusion semantics, including refusal of untagged production Linux work.
-      route = verifier.verify_test_only_worker(cfg, att)
-      if route["worker_api_uri"] != uri or route["excludes_general_linux"] is not True:
-          raise RuntimeError("routing contract did not verify exact endpoint and general Linux exclusion")
-      if not re.fullmatch(r"[A-Za-z0-9_-]+", route["scheduler"]):
-          raise RuntimeError("invalid reviewed scheduler identity")
+      for key, want in (("worker-host", host), ("OSFamily", "linux"), ("worker_tier", "spot")):
+          got = (props.get(key) or {}).get("values")
+          need(got == [want], f"{key} property {got!r} must equal [{want!r}]; the worker would not be confined to Linux tests")
+      need("local_only" not in props, "a Spot worker must not declare local_only")
+      return uri
+
+  def check_attestation(att, host, uri, worker_config, producer, version):
+      for key, want in (
+          ("schema", "nativelink-spot-routing/v1"),
+          ("host", host),
+          ("scheduler", "MAIN_SCHEDULER"),
+          ("worker_api_uri", uri),
+          ("worker_config_sha256", sha256(worker_config)),
+          ("producer_sha256", sha256(producer)),
+          ("hub_version", version),
+          ("property_types", {key: "exact" for key in EXACT_KEYS}),
+      ):
+          need(att.get(key) == want, f"routing attestation {key} is {att.get(key)!r}, expected {want!r}; produce a new attestation")
+      need(re.fullmatch(r"[0-9a-f]{40}", str(att.get("mono_commit"))), "routing attestation has no 40-hex mono_commit")
+      need(re.fullmatch(r"[0-9a-f]{64}", str(att.get("hub_config_sha256"))), "routing attestation has no hub_config_sha256")
+      spot = att.get("spot_spillover") or {}
+      hosts, held = spot.get("spot_hosts"), spot.get("quarantined_hosts")
+      need(isinstance(spot.get("enabled"), bool), "spot_spillover.enabled is not recorded")
+      need(isinstance(hosts, list) and host in hosts, f"{host!r} is not an exact entry in spot_hosts {hosts!r}")
+      need(isinstance(held, list) and set(held) <= set(hosts), "quarantined_hosts must be a subset of spot_hosts")
+      need(spot.get("quarantine_on_connect") is True, "quarantine_on_connect must be true")
+      static = att.get("static_workers")
+      need(isinstance(static, list) and static, "routing attestation lists no static workers")
+      for row in static:
+          name = row.get("worker-host")
+          need(name and name not in hosts and row.get("worker_tier") == "local" and row.get("local_only") == "1",
+               f"static worker {row!r} is not marked worker_tier=local, local_only=1 with its own worker-host")
+
+  def check_upload(record):
+      need(record.get("received_mbps", 0) >= record.get("required_mbps", 0) >= 155, "sustained upload gate (E9) has not passed")
+
+  def verify(home, host):
+      base = home / "nativelink"
+      uri = check_worker(_parse_json5((base / "worker.json5").read_text()), host)
+      check_upload(json.loads((base / "upload-gate.json").read_text()))
+      need((home / PRODUCER).is_file(), "the reviewed routing attestation command does not exist yet; Spot admission stays blocked")
+      need((base / "test-only-routing.json").is_file(), "missing routing attestation; Spot admission stays blocked")
+      check_attestation(
+          json.loads((base / "test-only-routing.json").read_text()), host, uri, base / "worker.json5",
+          home / PRODUCER, json.loads((base / "release-state.json").read_text())["nativelink_version"])
 
   if __name__ == "__main__":
       home = Path(os.environ.get("NL_CHECK_HOME", str(Path.home())))
       host = os.environ.get("NL_CHECK_HOST", "<host>")
       try:
-          verify_test_only_worker(
-              home / "nativelink/worker.json5",
-              host,
-              home / "nativelink/test-only-routing.json",
-          )
+          verify(home, host)
       except Exception as exc:
           print(f"check-spot-admission: BLOCKED: {exc}", file=sys.stderr)
           raise SystemExit(EX_CONFIG)
@@ -2744,38 +2862,181 @@ Slots: start at the value for the host's class and raise only after a day of rea
   journalctl --user -u nativelink-worker -n 20 --no-pager | grep 'Worker registered with scheduler'
   ```
 
-  Retain the verifier's `scheduler` result as `SCHEDULER` for L7, L8, and N9. On `headcrash`, verify the worker appears in `/admin/scheduler/$SCHEDULER/workers` with `worker-host="<host>"` and the test-only routing properties before running J25.
+  The worker is now connected and quarantined. It receives nothing until J26, and only the pinned probe until J27.
 
-- [ ] Gate: run per-worker sandbox, compile, and local CAS verification on the test-only route (Azure Spot) {#j25 who=laptop hosts=azure-spot}
+- [ ] Turn on Spot spillover at the hub (Azure Spot) {#j26 who=laptop hosts=azure-spot}
 
-  Only after J24 succeeds, run the behavioral sandbox suite and a real Rust compile from `<host>`'s `~/mono-re` checkout against the private hub endpoint, pinned to `worker-host=<host>` alongside the reviewed test-only routing flags (`<reviewed-test-only-exec-properties>`). Put the gate client's output root under `/mnt/ephemeral/bazel-gate/output` and repository/disk caches under its F11-prepared sibling directories so `/` stays clean, pass `--nohome_rc`, and preserve Bazel's caches (never disable caches).
+  Do this **before** the probe: while spillover is off, the hub sends a Spot worker nothing, so a pinned probe would wait and then fail. The host stays quarantined, so turning spillover on does not yet give it ordinary tests. The switch covers every Spot host.
+
+  This installs two laptop helpers in `~/.config/ci-runbook/` that J25, J27, L7–L9 and N9 reuse. `spot-admin.py` runs on `headcrash` over SSH and talks to the loopback admin endpoint. `spot-requalify.sh` probes a quarantined host and releases it only if the probe passed and the same worker connection is still there.
 
   ```sh
-  set -a; . "$HOME/nativelink/hub-endpoint.env"; set +a
-  cd "$HOME/mono-re"
-  bazel --nohome_rc --output_user_root=/mnt/ephemeral/bazel-gate/output --bazelrc=.ci.bazelrc test \
-    --config=ci-linux --config=ci-remote-linux \
-    --repository_cache=/mnt/ephemeral/bazel-gate/repo_cache \
-    --disk_cache=/mnt/ephemeral/bazel-gate/disk_cache \
-    --remote_executor="grpc://${NL_SPOT_HUB_HOST}:50051" \
-    --remote_cache="grpc://${NL_SPOT_HUB_HOST}:50051" \
-    --remote_default_exec_properties=<reviewed-test-only-exec-properties> \
-    --remote_default_exec_properties=worker-host=<host> \
-    //tools/test-sandbox/...
-  bazel --nohome_rc --output_user_root=/mnt/ephemeral/bazel-gate/output --bazelrc=.ci.bazelrc build \
-    --config=ci-linux --config=ci-remote-linux \
-    --repository_cache=/mnt/ephemeral/bazel-gate/repo_cache \
-    --disk_cache=/mnt/ephemeral/bazel-gate/disk_cache \
-    --remote_executor="grpc://${NL_SPOT_HUB_HOST}:50051" \
-    --remote_cache="grpc://${NL_SPOT_HUB_HOST}:50051" \
-    --remote_default_exec_properties=<reviewed-test-only-exec-properties> \
-    --remote_default_exec_properties=worker-host=<host> \
-    //tools/checkleft:checkleft
-  journalctl --user -u nativelink-worker --since -15m --no-pager | grep -cE 'executable-variant copy failed|ByteStream|bwrap:' || true
-  du -sh /mnt/ephemeral/nativelink-linux-worker/v1.8/*
+  mkdir -p ~/.config/ci-runbook
+  cat > ~/.config/ci-runbook/spot-admin.py <<'PY'
+  """Usage on headcrash: python3 - {enable|disable|quarantined|quarantine|release} HOST [WORKER_ID]"""
+  import json, os, sys, urllib.request
+  action, host = sys.argv[1], sys.argv[2]
+  with open(os.path.expanduser('~/nativelink-macos-hub/hub.env')) as f:
+      env = dict(line.strip().split('=', 1) for line in f if '=' in line and not line.startswith('#'))
+  base = f"http://{env['NL_HUB_ADMIN_LISTEN']}/admin/scheduler/MAIN_SCHEDULER"
+  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+  def post(path):
+      opener.open(urllib.request.Request(base + path, data=b'', method='POST'), timeout=10).read()
+
+  def quarantined_worker():
+      with opener.open(base + '/workers', timeout=10) as r:
+          rows = json.load(r)
+      found = [w for w in rows if (w.get('platform_properties') or {}).get('worker-host') == host]
+      if len(found) != 1:
+          sys.exit(f'Expected 1 registered worker for {host}, got {len(found)}')
+      props = found[0]['platform_properties']
+      if props.get('worker_tier') != 'spot' or props.get('OSFamily') != 'linux' or 'local_only' in props:
+          sys.exit(f'{host} is not registered as a Linux Spot worker: {props}')
+      # The hub omits is_quarantined when it is false.
+      return found[0]['id'], found[0].get('is_quarantined', False)
+
+  if action == 'disable':
+      post('/set_spot_spillover/0')
+      print('SPOT_SPILLOVER_OFF')
+  elif action == 'quarantine':
+      post(f'/set_spot_quarantine/{host}/1')
+      print('SPOT_QUARANTINED', host)
+  elif action in ('enable', 'quarantined', 'release'):
+      wid, held = quarantined_worker()
+      if not held:
+          sys.exit(f'{host} is not quarantined; refusing to {action}')
+      if action == 'enable':
+          post('/set_spot_spillover/1')
+          print('SPOT_SPILLOVER_ON')
+      elif action == 'quarantined':
+          print(wid)
+      else:
+          if len(sys.argv) != 4 or sys.argv[3] != wid:
+              sys.exit(f'{host} reconnected as {wid} since the probe; probe it again')
+          post(f'/set_spot_quarantine/{host}/0')
+          now, held = quarantined_worker()
+          if now != wid or held:
+              post(f'/set_spot_quarantine/{host}/1')
+              sys.exit(f'{host} changed during release; quarantined again')
+          print('SPOT_QUARANTINE_RELEASED', wid)
+  else:
+      sys.exit(__doc__)
+  PY
+  cat > ~/.config/ci-runbook/spot-requalify.sh <<'SH'
+  #!/usr/bin/env bash
+  # Probe a quarantined Spot host with pinned tests, then release that same worker.
+  set -euo pipefail
+  host=${1:?usage: spot-requalify.sh HOST}
+  dir=$(cd "$(dirname "$0")" && pwd)
+  admin() { ssh headcrash "python3 - $*" < "$dir/spot-admin.py"; }
+  wid=$(admin quarantined "$host")
+  # Require the marker as well as exit 0: a truncated probe script would exit 0 too.
+  ssh "$host" 'nativelink/spot-probe.sh probe' < /dev/null | grep '^SPOT_PROBE_OK '
+  admin release "$host" "$wid"
+  SH
+  chmod 0755 ~/.config/ci-runbook/spot-requalify.sh
+  ssh headcrash 'python3 - enable <host>' < ~/.config/ci-runbook/spot-admin.py
   ```
 
-  Require `//tools/test-sandbox/...` and `//tools/checkleft:checkleft` to succeed with `remote` execution in Bazel's process summary, zero staging/sandbox/ByteStream errors in the worker journal, populated `content` under `/mnt/ephemeral/nativelink-linux-worker/v1.8`, and zero general-pool `OSFamily=linux` actions landing on `<host>`.
+  **Off switch.** To take all Spot workers out of use at once, without touching the VMs:
+
+  ```sh
+  ssh headcrash 'python3 - disable <host>' < ~/.config/ci-runbook/spot-admin.py
+  ```
+
+  The live switch is not saved. A hub restart returns to `spot_spillover.enabled` from the deployed config, so repeat this step after a hub restart unless that default is `true`. Make a lasting change through the reviewed hub config, never by editing `hub.env` on `headcrash`.
+
+- [ ] Gate: probe the quarantined worker with pinned Linux tests, and show that a compile is refused (Azure Spot) {#j25 who=laptop hosts=azure-spot}
+
+  Only after J24 and J26. The probe is the sandbox test suite, pinned to the exact `worker-host=<host>`. Compiles can never run on this worker, so the probe builds the tests on the gate client itself (`--spawn_strategy=local`, on the VM but outside NativeLink) and sends only the test runs to the hub. A fresh `NL_SPOT_PROBE_ID` makes each run new to the caches, which stay on. The script checks Bazel's own record that every test executed remotely instead of coming from a cache.
+
+  The second mode sends a pinned Rust compile and requires the hub to refuse it. The compile stays queued until `unsatisfiable_action_timeout_s` (5 minutes) and then fails with `Action cannot be scheduled`. Any other outcome, including success or a different error, fails the gate.
+
+  Install the script on `<host>` as `bduff`:
+
+  ```sh
+  cat > "$HOME/nativelink/spot-probe.sh" <<'SH'
+  #!/usr/bin/env bash
+  # Usage: spot-probe.sh {probe|refuse-compile}
+  set -euo pipefail
+  mode=${1:?probe or refuse-compile}
+  host=${NL_CHECK_HOST:-<host>}
+  . "$HOME/nativelink/hub-endpoint.env"
+  cd "$HOME/mono-re"
+  id="$(date +%s)_$$"
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/spot-probe.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+  startup=(--nohome_rc --output_user_root=/mnt/ephemeral/bazel-gate/output --bazelrc=.ci.bazelrc)
+  flags=(
+    --config=ci-linux --config=ci-remote-linux
+    --repository_cache=/mnt/ephemeral/bazel-gate/repo_cache
+    --disk_cache=/mnt/ephemeral/bazel-gate/disk_cache
+    --remote_executor="grpc://${NL_SPOT_HUB_HOST}:50051"
+    --remote_cache="grpc://${NL_SPOT_HUB_HOST}:50051"
+    --remote_default_exec_properties="worker-host=$host"
+  )
+  case "$mode" in
+  probe)
+    bazel "${startup[@]}" test "${flags[@]}" \
+      --spawn_strategy=local --strategy=TestRunner=remote \
+      --test_env="NL_SPOT_PROBE_ID=$id" --build_event_json_file="$tmp/bep.json" \
+      //tools/test-sandbox/...
+    python3 -c '
+  import json, sys
+  with open(sys.argv[1]) as f:
+      events = [json.loads(line) for line in f if line.strip()]
+  results = [(e["id"]["testResult"]["label"], e["testResult"]) for e in events if "testResult" in e]
+  bad = [label for label, r in results
+         if r.get("status") != "PASSED" or r.get("cachedLocally")
+         or (r.get("executionInfo") or {}).get("strategy") != "remote"
+         or (r.get("executionInfo") or {}).get("cachedRemotely")]
+  if not results or bad:
+      sys.exit(f"SPOT_PROBE_FAILED: {len(results)} results; not executed remotely: {bad}")
+  print(f"SPOT_PROBE_OK {len(results)} tests executed remotely")
+  ' "$tmp/bep.json"
+    ;;
+  refuse-compile)
+    # The unique --cfg gives the compile a new digest, so no cache can answer it.
+    if bazel "${startup[@]}" build "${flags[@]}" --spawn_strategy=remote \
+      --@rules_rust//rust/settings:extra_rustc_flag="--cfg=nl_spot_refusal_$id" \
+      //tools/test-sandbox:hermeticity_guard_test > "$tmp/log" 2>&1; then
+      echo "ERROR: a compile pinned to $host succeeded"; exit 1
+    fi
+    grep 'Action cannot be scheduled' "$tmp/log" || { tail -40 "$tmp/log"; echo 'ERROR: inconclusive: the hub did not refuse the compile'; exit 1; }
+    echo "SPOT_COMPILE_REFUSED_OK $host"
+    ;;
+  *) echo "unknown mode $mode"; exit 2 ;;
+  esac
+  SH
+  chmod 0755 "$HOME/nativelink/spot-probe.sh"
+  ```
+
+  Then, from the laptop, run both checks against one unbroken worker connection. Comparing the worker ID before and after rules out a compile that was "refused" only because the worker had gone:
+
+  ```sh
+  set -euo pipefail
+  WID=$(ssh headcrash 'python3 - quarantined <host>' < ~/.config/ci-runbook/spot-admin.py)
+  ssh <host> 'nativelink/spot-probe.sh probe && nativelink/spot-probe.sh refuse-compile' < /dev/null
+  test "$(ssh headcrash 'python3 - quarantined <host>' < ~/.config/ci-runbook/spot-admin.py)" = "$WID"
+  ssh <host> 'journalctl --user -u nativelink-worker --since -30m --no-pager | grep -cE "executable-variant copy failed|ByteStream|bwrap:" || true; du -sh /mnt/ephemeral/nativelink-linux-worker/v1.8/*'
+  ```
+
+  Require `SPOT_PROBE_OK`, `SPOT_COMPILE_REFUSED_OK`, a journal count of zero, and populated `content` under `/mnt/ephemeral/nativelink-linux-worker/v1.8`. Leave the host quarantined if anything fails.
+
+- [ ] Release the probed worker from quarantine (Azure Spot) {#j27 who=laptop hosts=azure-spot}
+
+  This lets the worker take ordinary Linux tests once local workers are full. The helper probes again and releases only the worker connection it just probed. The compile check then runs once more, because quarantine is no longer what keeps other work off the host. If that check fails, the host goes straight back into quarantine.
+
+  ```sh
+  set -euo pipefail
+  ~/.config/ci-runbook/spot-requalify.sh <host>
+  if ! ssh <host> 'nativelink/spot-probe.sh refuse-compile' < /dev/null; then
+    ssh headcrash 'python3 - quarantine <host>' < ~/.config/ci-runbook/spot-admin.py
+    exit 1
+  fi
+  ```
+
+  Require `SPOT_QUARANTINE_RELEASED` and `SPOT_COMPILE_REFUSED_OK`. Every reconnect puts the host back in quarantine, so run `spot-requalify.sh <host>` again after each one (L7, L8, L9, N9).
 
 ## K. Monitoring
 
@@ -3548,11 +3809,11 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
 
 - [ ] Verify graceful scheduler drain and clean worker stop/resume (Azure Spot) {#l7 who=laptop hosts=azure-spot}
 
-  Stopping `nativelink-worker.service` directly aborts in-flight actions with `(Exit 9)`. Before any planned stop, reboot, or maintenance on `<host>`, drain its worker ID through `headcrash`'s loopback admin API (`/set_drain_worker/<worker_id>/1`), wait for `running_actions == 0`, then stop the user service and confirm removal from `/workers`. Re-start afterwards to confirm clean re-registration.
+  Stopping `nativelink-worker.service` directly aborts in-flight actions with `(Exit 9)`. Before any planned stop, reboot, or maintenance on `<host>`, drain its worker ID through `headcrash`'s loopback admin API (`/set_drain_worker/<worker_id>/1`), wait for `running_actions == 0`, then stop the user service and confirm removal from `/workers`. Re-start afterwards to confirm clean re-registration. The restarted worker comes back quarantined, so the block ends by probing and releasing it (J27).
 
   ```sh
   set -euo pipefail
-  SCHEDULER='<reviewed-scheduler>' # J24 verifier result; retain for L8 and N9.
+  SCHEDULER='MAIN_SCHEDULER'
   export SCHEDULER
   # Laptop: drain <host> on headcrash's loopback admin endpoint
   ssh headcrash "SCHEDULER='$SCHEDULER' HOST='<host>' python3 - <<'PY'
@@ -3591,6 +3852,7 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   set -euo pipefail
   set -a; . ~/nativelink-macos-hub/hub.env; set +a; curl -fsS "http://$NL_HUB_ADMIN_LISTEN/admin/scheduler/$SCHEDULER/workers" | jq -er '.[] | select(.platform_properties["worker-host"] == "<host>") | [.id, .is_draining, .running_actions] | @tsv'
   SH
+  ~/.config/ci-runbook/spot-requalify.sh <host>
   fi
   ```
 
@@ -3599,27 +3861,40 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   Azure Spot gives at most ~30 s of Scheduled Events `Preempt` notice (`169.254.169.254/metadata/scheduledevents`), shorter than many compiles, so involuntary eviction must be proven harmless directly:
 
   1. **Check forced-eviction headroom on `headcrash` first.** `hub-health.sh` marks the hub `UNHEALTHY` if **more than 2** workers are evicted for silence in a 600 s window (`NL_HEALTH_MAX_FORCED_EVICTIONS=2`). Confirm `forced evictions` is `0` before drilling an ungraceful stop, and never drill two Spot VMs simultaneously while another eviction is in the 10-minute window.
-  2. **Simulate involuntary preemption.** With `<host>` carrying no general-pool work (idle or running only a disposable test-only probe), deallocate the VM in Azure **without** running L7's drain, discarding the 600 GiB local NVMe SSD while retaining the persistent OS disk (`evictionPolicy=Deallocate`).
+  2. **Simulate involuntary preemption.** Quarantine `<host>` first so it gets no new ordinary tests, let its running ones finish, then deallocate the VM in Azure **without** running L7's drain, discarding the 600 GiB local NVMe SSD while retaining the persistent OS disk (`evictionPolicy=Deallocate`).
   3. **Verify hub eviction within ~35 s (`worker_timeout_s = 30 s`).** Confirm `<host>` disappears from `/workers` on `headcrash` and `hub-health.sh` remains `healthy` (because `NL_HEALTH_EXPECTED_WORKERS` was not incremented and forced evictions stayed `<= 2`).
-  4. **Start/reallocate the VM and verify unattended cold rejoin.** Confirm `nativelink-ephemeral.service` formatted the replacement 600 GiB NVMe SSD (`ext4`, `large_dir`, `LABEL=nl_ephemeral`), recreated `/mnt/ephemeral/nativelink-linux-worker/v1.8/{content,tmp,work}` and `.ready` with zero worker writes on `/`, brought `tailscaled`, `ufw`, `prometheus-node-exporter`, `nativelink-sandbox-sync.timer`, `nativelink-sandbox-status.service`, and `nativelink-worker.service` back active with nobody logged in (`Linger=yes`, `hostnamectl --static` preserved as `<host>`), registered a new `<host>-<uuid>` at the hub, and passes `//tools/test-sandbox/...` against the cold local CAS.
+  4. **Start/reallocate the VM and verify unattended cold rejoin.** Confirm `nativelink-ephemeral.service` formatted the replacement 600 GiB NVMe SSD (`ext4`, `large_dir`, `LABEL=nl_ephemeral`), recreated `/mnt/ephemeral/nativelink-linux-worker/v1.8/{content,tmp,work}` and `.ready` with zero worker writes on `/`, brought `tailscaled`, `ufw`, `prometheus-node-exporter`, `nativelink-sandbox-sync.timer`, `nativelink-sandbox-status.service`, and `nativelink-worker.service` back active with nobody logged in (`Linger=yes`, `hostnamectl --static` preserved as `<host>`), and registered a new `<host>-<uuid>` at the hub.
+  5. **Probe, then release quarantine.** The replacement connection is quarantined and takes no ordinary tests. `spot-requalify.sh` runs the pinned J25 test probe against the cold local CAS and releases the host only if it passes. **Do this after every real eviction too, not only in this drill.** If the hub restarted in the meantime, repeat J26 first.
 
   ```sh
   set -euo pipefail
-  SCHEDULER='<reviewed-scheduler>' # Same identity verified in J24.
+  SCHEDULER='MAIN_SCHEDULER'
   # 1. Pre-drill hub health baseline on headcrash (must show "0 forced evictions")
   ssh headcrash "SCHEDULER='$SCHEDULER' bash -s" <<'SH'
   set -euo pipefail
   set -a; . ~/nativelink-macos-hub/hub.env; set +a; ~/nativelink-macos-hub/hub-health.sh --journal-unit nativelink-macos-hub.service
   SH
-  # 2. Deallocate <host> externally in Azure (no drain), wait >=35s, then check headcrash:
+  # 2. Take ordinary tests off <host>
+  ssh headcrash 'python3 - quarantine <host>' < ~/.config/ci-runbook/spot-admin.py
+  ```
+
+  Deallocate `<host>` in Azure (no drain) and wait at least 35 seconds, then check `headcrash`:
+
+  ```sh
+  set -euo pipefail
+  SCHEDULER='MAIN_SCHEDULER'
   ssh headcrash "SCHEDULER='$SCHEDULER' bash -s" <<'SH'
   set -euo pipefail
   set -a; . ~/nativelink-macos-hub/hub.env; set +a; curl -fsS "http://$NL_HUB_ADMIN_LISTEN/admin/scheduler/$SCHEDULER/workers" | jq -e 'all(.[]; .platform_properties["worker-host"] != "<host>")'; ~/nativelink-macos-hub/hub-health.sh --journal-unit nativelink-macos-hub.service
   SH
-  # 3. Start/reallocate <host> externally in Azure, wait for Tailscale to return, then verify cold rejoin:
+  ```
+
+  Start `<host>` in Azure and wait for it to return on Tailscale, then verify the cold rejoin, probe it and release its quarantine:
+
+  ```sh
+  set -euo pipefail
   ssh <host> 'export XDG_RUNTIME_DIR=/run/user/$(id -u); test "$(hostnamectl --static)" = "<host>"; findmnt -no SOURCE,FSTYPE,LABEL /mnt/ephemeral; test -f /mnt/ephemeral/nativelink-linux-worker/.ready; systemctl is-active nativelink-ephemeral tailscaled ufw prometheus-node-exporter | tr "\n" " "; systemctl --user is-active nativelink-worker nativelink-sandbox-status nativelink-sandbox-sync.timer | tr "\n" " "; loginctl show-user bduff -p Linger; test "$(systemctl --failed --no-legend | wc -l)" -eq 0'
-  # 4. Re-run BOTH J25 commands verbatim (including the ephemeral output and cache paths):
-  #    test //tools/test-sandbox/... then build //tools/checkleft:checkleft.
+  ~/.config/ci-runbook/spot-requalify.sh <host>
   ```
 
 - [ ] Verify fail-closed refusal when the ephemeral SSD mount is absent (Azure Spot) {#l9 who=claude hosts=azure-spot}
@@ -3647,6 +3922,12 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   systemctl --user reset-failed nativelink-worker.service 2>/dev/null || true
   systemctl --user start nativelink-worker.service
   systemctl --user is-active nativelink-worker.service
+  ```
+
+  The restarted worker is quarantined again. From the laptop, probe and release it:
+
+  ```sh
+  ~/.config/ci-runbook/spot-requalify.sh <host>
   ```
 
 - [ ] Make SSH key-only {#l2 who=claude}
@@ -3712,7 +3993,7 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
 
   Complete and soak `azurespotalpha` on the verified test-only route before provisioning or starting `azurespotbravo`:
 
-  1. `azurespotalpha` passed J25 (sandbox + Rust compile on test-only route), L7 (graceful drain), L8 (ungraceful Spot deallocate + cold ephemeral SSD rejoin), and L9 (fail-closed unmounted check).
+  1. `azurespotalpha` passed E9 (sustained upload), J25 (pinned test probe, pinned compile refused), J27 (quarantine released), L7 (graceful drain), L8 (ungraceful Spot deallocate + cold ephemeral SSD rejoin + probe and release), and L9 (fail-closed unmounted check).
   2. Under representative test-only traffic, measure physical block usage of `content` and uncounted `content.exec` on `/mnt/ephemeral/nativelink-linux-worker/v1.8` (`du -sB1`: allocated blocks in bytes; never `-b` or `--apparent-size`) and confirm `/mnt/ephemeral` maintains at least `15%` (`~88 GiB`) free space with zero `No space left on device (os error 28)` lines. Keep the conservative `240 GiB` (`257698037760` B) `ext4` cap unless the observed `content.exec / content` ratio (or a verified CoW reflink filesystem) proves a higher cap within the provisional `450 GiB` (`483183820800` B) proposal cannot breach `85%` volume occupancy (`mono#5371`).
   3. Worker and hub journals show zero compressed ByteStream upload timeouts/decode errors across the private Azure-to-hub link, `headcrash` 5-minute WAN/Tailscale egress stays within the `mono#5371` 70% home-upload budget (warm `azurespotalpha`'s cache before bringing `azurespotbravo` online so two cold caches never burst simultaneously), and `hub-health.sh` on `headcrash` stayed healthy (`forced evictions <= 2` per 600 s window).
 
@@ -3792,14 +4073,16 @@ What the rollout check does: after each Mac's deploy has gone healthy, it runs a
 
 Azure Spot workers (`azurespotalpha`, `azurespotbravo`) are outside `release/hosts.json`, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, and `CI_LINUX_SANDBOX_STATUS_URLS`, and run no Buildkite agent.
 
-- **Planned maintenance or binary upgrade:** run the L7 shell block with `RESUME=0` (keep its `set -euo pipefail` and the J24-verified `SCHEDULER`), draining the worker via `headcrash`'s loopback admin API as in L7 (`POST /admin/scheduler/$SCHEDULER/set_drain_worker/<worker_id>/1`, wait for `running_actions == 0`), stop `nativelink-worker.service`, apply the update (for a NativeLink fleet upgrade, repeat J20 with the newly approved `<build>-<commit>` bundle while stopped), re-run J24's admission check, and start `nativelink-worker.service`.
-- **Involuntary Spot eviction recovery:** when Azure preempts (`Deallocate`) a Spot VM, `headcrash` evicts the silent worker after `worker_timeout_s` (30 s). Check `hub-health.sh` on `headcrash` (`forced evictions` must stay `<= 2` per 600 s; if repeated rapid preemption flaps the VM more than twice in 10 minutes, leave the VM deallocated until capacity stabilizes so `hub-health.sh` is not tripped). After starting/reallocating the VM, run L8's post-reallocation check (`findmnt /mnt/ephemeral`, `.ready`, active units, and pinned `//tools/test-sandbox/...`) before trusting the rejoined worker.
+- **Planned maintenance or binary upgrade:** run the L7 shell block with `RESUME=0` (keep its `set -euo pipefail`), draining the worker via `headcrash`'s loopback admin API as in L7 (`POST /admin/scheduler/MAIN_SCHEDULER/set_drain_worker/<worker_id>/1`, wait for `running_actions == 0`), stop `nativelink-worker.service`, apply the update (for a NativeLink fleet upgrade, repeat J20 with the newly approved `<build>-<commit>` bundle while stopped), produce a new routing attestation and re-run J24's admission check, start `nativelink-worker.service`, then run `~/.config/ci-runbook/spot-requalify.sh <host>` to probe and release it.
+- **Involuntary Spot eviction recovery:** when Azure preempts (`Deallocate`) a Spot VM, `headcrash` evicts the silent worker after `worker_timeout_s` (30 s). Check `hub-health.sh` on `headcrash` (`forced evictions` must stay `<= 2` per 600 s; if repeated rapid preemption flaps the VM more than twice in 10 minutes, leave the VM deallocated until capacity stabilizes so `hub-health.sh` is not tripped). After starting/reallocating the VM, run L8's post-reallocation check (`findmnt /mnt/ephemeral`, `.ready`, active units), then `~/.config/ci-runbook/spot-requalify.sh <host>`. The rejoined worker stays quarantined, and takes no ordinary tests, until that passes.
+- **Hub restart or rollout:** the live spillover switch returns to its config default and every Spot worker reconnects quarantined. Produce a new routing attestation (J24), repeat J26, then run `~/.config/ci-runbook/spot-requalify.sh <host>` for each Spot host.
+- **Take Spot out of use quickly:** use J26's off switch. Tests stay on local workers, and the VMs can stay connected.
 - **Permanent teardown:**
   1. If the VM is online and registered with `headcrash`, run L7 with `RESUME=0` (`running_actions == 0` and removal verified); only after that shell succeeds, disable its user units so a late reboot cannot rejoin:
      ```sh
      ssh <host> 'export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user disable --now nativelink-worker.service nativelink-sandbox-sync.timer nativelink-sandbox-status.service'
      ```
-  2. Confirm `headcrash` no longer lists `<host>` in `/admin/scheduler/$SCHEDULER/workers` and `hub-health.sh` reports `healthy`.
+  2. Confirm `headcrash` no longer lists `<host>` in `/admin/scheduler/MAIN_SCHEDULER/workers` and `hub-health.sh` reports `healthy`.
   3. Confirm no repository or fleet state references `<host>` (`release/hosts.json`, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, and Linux agents' `/etc/buildkite-agent/hooks/environment`).
   4. Log the node out of Tailscale (`ssh <host> 'sudo tailscale logout'`), delete `<host>` in the Tailscale admin console (and Beszel, if added), remove `~/.ssh/config.d/ci-<host>` on the laptop, and only then delete the Azure VM, its persistent OS disk, and its NIC.
 
