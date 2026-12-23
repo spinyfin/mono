@@ -29,6 +29,70 @@ private enum IdleBudget {
     static let eventBodies = 2.0
 }
 
+/// One budgeted event sample, kept so a CI log shows what was measured and on
+/// what host. `cpu_ms` is main-thread CPU only; the `process_*` values cover
+/// every thread of this test process and are never budgeted.
+private struct IdleCPUSample {
+    let cpuMilliseconds: Double
+    let result: [String: Double]
+
+    private var awakeMilliseconds: Double? {
+        guard let percent = result["main_awake_percent"], let seconds = result["seconds"] else { return nil }
+        return percent * seconds * 10
+    }
+
+    private static let processKeys = [
+        "process_cpu_ms", "process_pcore_cpu_ms", "process_minstructions", "process_mcycles",
+    ]
+
+    /// The one line per surface and event to search a test log for.
+    static func line(surface: String, event: Int, median: Double, samples: [IdleCPUSample]) -> String {
+        func list(_ value: (IdleCPUSample) -> Double?) -> String {
+            "[" + samples.map { value($0).map(format) ?? "unavailable" }.joined(separator: ",") + "]"
+        }
+        var host = [CChar](repeating: 0, count: 256)
+        let named = gethostname(&host, host.count - 1) == 0
+        var load = [Double](repeating: 0, count: 3)
+        let loaded = getloadavg(&load, 3) == 3
+        let process = ProcessInfo.processInfo
+        let thermal = switch process.thermalState {
+        case .nominal: "nominal"
+        case .fair: "fair"
+        case .serious: "serious"
+        case .critical: "critical"
+        @unknown default: "unknown"
+        }
+        var fields = [
+            "APPIDLE_CPU_SAMPLE", "surface=\(surface)", "event=\(event)", "cpu_scope=main-thread",
+            "median_cpu_ms=\(format(median))", "budget_ms=\(format(IdleBudget.eventCPUMilliseconds))",
+            "cpu_ms=\(list { $0.cpuMilliseconds })",
+            "wall_ms=\(list { $0.result["seconds"].map { $0 * 1000 } })",
+            "awake_ms=\(list { $0.awakeMilliseconds })",
+        ]
+        fields += processKeys.map { key in "\(key)=\(list { $0.result[key] })" }
+        fields += [
+            "host=\(named ? String(cString: host) : "unavailable")",
+            "active_processors=\(process.activeProcessorCount)",
+            "thermal=\(thermal)",
+            "load_avg=\(loaded ? "[" + load.map(format).joined(separator: ",") + "]" : "unavailable")",
+        ]
+        return fields.joined(separator: " ")
+    }
+
+    /// The nonzero deterministic work counters of each sample, on one line.
+    static func counters(_ samples: [IdleCPUSample]) -> String {
+        let measured = Set(processKeys + ["seconds", "main_cpu_percent", "main_awake_percent"])
+        return samples.enumerated().map { index, sample in
+            let work = sample.result.filter { !measured.contains($0.key) && $0.value != 0 }
+                .sorted { $0.key < $1.key }
+                .map { "\($0.key)=\(format($0.value))" }
+            return "sample\(index + 1){\(work.joined(separator: ","))}"
+        }.joined(separator: " ")
+    }
+
+    private static func format(_ value: Double) -> String { String(format: "%.2f", value) }
+}
+
 @MainActor
 final class AppIdleTests: XCTestCase {
     func testKanbanBecomesIdle() async throws { try await check(.kanban) }
@@ -60,7 +124,7 @@ final class AppIdleTests: XCTestCase {
                 XCTAssertEqual(result["engine_events"], result["offered_batches"].map { $0 * 3 }, label)
             }
         }
-        var cpuByEvent: [Int: [Double]] = [:]
+        var samplesByEvent: [Int: [IdleCPUSample]] = [:]
         for sample in 1...IdleBudget.eventSamples {
             for (index, result) in try await scenario.measureSingleUpdates(revision: sample).enumerated() {
                 let label = "\(surface.rawValue) event \(index) sample \(sample)"
@@ -68,7 +132,8 @@ final class AppIdleTests: XCTestCase {
                 XCTAssertEqual(result["engine_events"], 1, label)
                 if index == 0 { XCTAssertEqual(result["grid_sync"], 1, label) }
                 let cpuMilliseconds = try XCTUnwrap(result["main_cpu_percent"]) * XCTUnwrap(result["seconds"]) * 10
-                cpuByEvent[index, default: []].append(cpuMilliseconds)
+                samplesByEvent[index, default: []].append(
+                    IdleCPUSample(cpuMilliseconds: cpuMilliseconds, result: result))
                 XCTAssertLessThanOrEqual(result["window_layout", default: 0], IdleBudget.eventLayouts, label)
                 for counter in ["window_body", "chat_body", "agents_body", "agent_slot_body", "card_body", "navigator_navigatorBody", "navigator_rowBody"] {
                     XCTAssertLessThanOrEqual(result[counter, default: 0], IdleBudget.eventBodies, "\(label) \(counter)")
@@ -77,11 +142,14 @@ final class AppIdleTests: XCTestCase {
                 XCTAssertEqual(result["grid_date_parse", default: 0], 0, label)
             }
         }
-        for index in cpuByEvent.keys.sorted() {
-            let samples = try XCTUnwrap(cpuByEvent[index]).sorted()
-            let median = samples[samples.count / 2]
-            print("IDLE_EVENT_MEDIAN \(surface.rawValue) event \(index) cpu_ms=\(median) samples=\(samples)")
-            XCTAssertLessThanOrEqual(median, IdleBudget.eventCPUMilliseconds, "\(surface.rawValue) event \(index)")
+        for index in samplesByEvent.keys.sorted() {
+            let samples = try XCTUnwrap(samplesByEvent[index])
+            let sorted = samples.map(\.cpuMilliseconds).sorted()
+            let median = sorted[sorted.count / 2]
+            let line = IdleCPUSample.line(surface: surface.rawValue, event: index, median: median, samples: samples)
+            print(line)
+            XCTAssertLessThanOrEqual(median, IdleBudget.eventCPUMilliseconds,
+                "\(line) counters: \(IdleCPUSample.counters(samples))")
         }
         if surface == .coordinator {
             let typing = try await scenario.measureTyping()

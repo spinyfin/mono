@@ -12,6 +12,8 @@ enum NavigatorWork: Int, CaseIterable, Sendable {
     case modelPublish, presentationFlush
     /// Full `NavigatorDetailValue` builds (family scan, tabs, attention).
     case detailValueBuild
+    /// `navigatorFamily(of:)` calls, each a copying pass over every task.
+    case familyScan
 }
 
 final class NavigatorWorkCounters: Sendable {
