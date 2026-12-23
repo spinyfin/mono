@@ -594,3 +594,110 @@ fn coordinator_thread_mutations_preserve_links_and_monotonic_seen_time() {
     assert!(db.set_coordinator_thread_closed("unknown", false, 400).is_err());
     assert!(db.mark_coordinator_threads_seen(Some("unknown"), None, 400).is_err());
 }
+
+#[test]
+fn coordinator_thread_cli_helpers_list_resolve_rename_link_and_untag() {
+    let (_dir, db) = open_db();
+    let product_a = create_test_product_named(&db, "Alpha");
+    let product_b = create_test_product_named(&db, "Beta");
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(&product_b.id)
+                .name("Cache migration")
+                .no_design_task(true)
+                .build(),
+        )
+        .unwrap();
+    let chore = create_test_chore_manual(&db, product_b.id.clone(), "Roll out shard");
+
+    let mut t1 = thread("thr_alpha", &product_a.id);
+    t1.title = "Cache rollout".into();
+    t1.last_activity_at = 200;
+    let mut t2 = thread("thr_beta", &product_b.id);
+    t2.title = "Cache metrics".into();
+    t2.last_activity_at = 300;
+    db.save_coordinator_thread(&t1).unwrap();
+    db.save_coordinator_thread(&t2).unwrap();
+
+    // list_all_coordinator_threads spans both products ordered newest first.
+    let all = db.list_all_coordinator_threads(false, None, 50).unwrap();
+    assert_eq!(
+        all.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        vec!["thr_beta", "thr_alpha"]
+    );
+
+    // resolve_coordinator_thread supports exact id, exact title (case-insensitive),
+    // unique substring, and rejects ambiguous substrings.
+    assert_eq!(db.resolve_coordinator_thread("thr_alpha").unwrap().id, "thr_alpha");
+    assert_eq!(db.resolve_coordinator_thread("cache rollout").unwrap().id, "thr_alpha");
+    assert_eq!(db.resolve_coordinator_thread("metrics").unwrap().id, "thr_beta");
+    let ambiguous = db.resolve_coordinator_thread("cache").unwrap_err().to_string();
+    assert!(ambiguous.contains("ambiguous"), "{ambiguous}");
+    assert!(db.resolve_coordinator_thread("nonexistent").is_err());
+
+    // rename sets title_source='manual' and optional status_line.
+    let renamed = db
+        .rename_coordinator_thread("thr_alpha", "CAS backend migration", Some("Investigating"), 400)
+        .unwrap();
+    assert_eq!(renamed.title, "CAS backend migration");
+    assert_eq!(renamed.title_source, "manual");
+    assert_eq!(renamed.status_line, "Investigating");
+
+    // link_coordinator_thread_target attaches target + its product, and unlink removes it.
+    let linked = db
+        .link_coordinator_thread_target(
+            "thr_alpha",
+            &Link {
+                target_kind: LinkKind::WorkItem,
+                target_id: chore.id.clone(),
+                product_id: None,
+            },
+            450,
+        )
+        .unwrap();
+    assert!(linked.links.iter().any(|l| l.target_id == chore.id));
+    assert!(linked.product_ids.contains(&product_b.id));
+    let linked_proj = db
+        .link_coordinator_thread_target(
+            "thr_alpha",
+            &Link {
+                target_kind: LinkKind::Project,
+                target_id: project.id.clone(),
+                product_id: None,
+            },
+            460,
+        )
+        .unwrap();
+    assert!(linked_proj.links.iter().any(|l| l.target_id == project.id));
+
+    let unlinked = db
+        .unlink_coordinator_thread_target(
+            "thr_alpha",
+            &Link {
+                target_kind: LinkKind::WorkItem,
+                target_id: chore.id.clone(),
+                product_id: None,
+            },
+            470,
+        )
+        .unwrap();
+    assert!(!unlinked.links.iter().any(|l| l.target_id == chore.id));
+
+    // Turn tagging, counting, latest-turn lookup, and untagging.
+    let items = history(&db, "gen:s1");
+    assert_eq!(
+        db.latest_coordinator_history_turn_uid().unwrap().as_deref(),
+        Some("gen:s1:turn")
+    );
+    assert!(db.coordinator_history_turn_exists("gen:s1:turn").unwrap());
+    assert_eq!(db.coordinator_history_turn_item_uids("gen:s1:turn").unwrap(), items);
+    assert_eq!(
+        db.tag_coordinator_thread_turn("thr_alpha", "gen:s1:turn", "cli_manual", 500)
+            .unwrap(),
+        2
+    );
+    assert_eq!(db.count_coordinator_thread_items("thr_alpha").unwrap(), 2);
+    assert_eq!(db.untag_coordinator_thread_turn("thr_alpha", "gen:s1:turn").unwrap(), 2);
+    assert_eq!(db.count_coordinator_thread_items("thr_alpha").unwrap(), 0);
+}

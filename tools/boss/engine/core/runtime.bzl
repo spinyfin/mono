@@ -156,6 +156,8 @@ APP_TEST_ALIASES = TEST_ALIASES | {
     "//tools/boss/engine/rpc-session-queue:test_support": "boss_rpc_session_queue",
     "//tools/boss/engine/coordinator-thread-reconciler": "boss_coordinator_thread_reconciler_production",
     "//tools/boss/engine/coordinator-thread-reconciler:reconciler_test_support": "boss_coordinator_thread_reconciler",
+    "//tools/boss/engine/coordinator-threads-cli": "boss_coordinator_threads_cli_production",
+    "//tools/boss/engine/coordinator-threads-cli:cli_test_support": "boss_coordinator_threads_cli",
     "//tools/boss/engine/rpc-work-catalog": "boss_rpc_work_catalog_production",
     "//tools/boss/engine/rpc-work-catalog:rpc_work_catalog_test_support": "boss_rpc_work_catalog",
     "//tools/boss/engine/spoke-adapter": "boss_spoke_adapter_production",
@@ -174,6 +176,7 @@ APP_TEST_SWAPS = TEST_SWAPS + [
     "//tools/boss/engine/rpc-work-catalog",
     "//tools/boss/engine/spoke-adapter",
     "//tools/boss/engine/coordinator-thread-reconciler",
+    "//tools/boss/engine/coordinator-threads-cli",
     "//tools/boss/engine/utility-usage",
 ]
 
@@ -185,6 +188,7 @@ APP_TEST_DEPS = TEST_DEPS + [
     "//tools/boss/engine/rpc-work-catalog:rpc_work_catalog_test_support",
     "//tools/boss/engine/spoke-adapter:spoke_adapter_test_support",
     "//tools/boss/engine/coordinator-thread-reconciler:reconciler_test_support",
+    "//tools/boss/engine/coordinator-threads-cli:cli_test_support",
     "//tools/boss/engine/utility-usage:utility_usage_test_support",
     "//tools/boss/engine/core:runtime_test_support",
 ]

@@ -154,6 +154,7 @@ impl ServerState {
                             | R::RegisterAppSession
                             | R::RecreateCoordinator { .. }
                             | R::CoordinatorChat { .. }
+                            | R::CoordinatorThreads { .. }
                             | R::SetCoordinatorHandoff { .. }
                             | R::AnswerOperatorQuestion { .. }
                             | R::RequestExecution {

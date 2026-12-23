@@ -112,6 +112,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::CommentsSetStatus { .. } => on_heap(|| comments::handle_comments_set_status(ctx, r)),
         r @ FrontendRequest::CommentsUpdateAnchor { .. } => on_heap(|| comments::handle_comments_update_anchor(ctx, r)),
         r @ FrontendRequest::CoordinatorChat { .. } => on_heap(|| coordinator_chat::handle_coordinator_chat(ctx, r)),
+        r @ FrontendRequest::CoordinatorThreads { .. } => {
+            on_heap(|| coordinator_threads_cli::handle_coordinator_threads(ctx, r))
+        }
         r @ FrontendRequest::CreateAttention { .. } => on_heap(|| attentions::handle_create_attention(ctx, r)),
         r @ FrontendRequest::CreateAttentionItem { .. } => on_heap(|| attentions::handle_create_attention_item(ctx, r)),
         r @ FrontendRequest::CreateAutomation { .. } => on_heap(|| automations::handle_create_automation(ctx, r)),

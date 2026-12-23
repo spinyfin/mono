@@ -39,6 +39,7 @@ APP_DEPS = [
     "//tools/boss/engine/coordinator-chat",
     "//tools/boss/engine/coordinator-thread-classifier",
     "//tools/boss/engine/coordinator-thread-reconciler",
+    "//tools/boss/engine/coordinator-threads-cli",
     "//tools/boss/engine/design-docs",
     "//tools/boss/engine/dispatch",
     "//tools/boss/engine/dispatch-events",

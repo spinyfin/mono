@@ -1,0 +1,53 @@
+load("@mono_crates_rs//boss-coordinator-threads-cli:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "coordinator-threads-cli",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_coordinator_threads_cli",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = [
+        "//tools/boss/engine/coordinator-chat",
+        "//tools/boss/engine/utils",
+        "//tools/boss/engine/work-db",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_library(
+    name = "cli_test_support",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {"//tools/boss/engine/work-db:work_db_test_support": "boss_work_db"},
+    crate_name = "boss_coordinator_threads_cli_test_support",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = [
+        "//tools/boss/engine/coordinator-chat",
+        "//tools/boss/engine/utils",
+        "//tools/boss/engine/work-db:work_db_test_support",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "coordinator-threads-cli_test",
+    size = "small",
+    crate = ":coordinator-threads-cli",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

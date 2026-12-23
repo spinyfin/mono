@@ -11,10 +11,10 @@
 
 use super::*;
 use boss_protocol::{
-    BranchNaming, CoordinatorChatOperation, CoordinatorRecreateReason, CreateIdeaInput, ExecutionKind, ExecutionStatus,
-    FrontendEvent, FrontendRequest, Idea, IdeaGraduationKind, IdeaPatch, IdeaStatus, Product, ProposalKind, Task,
-    TaskKind, TaskStatus, WorkExecution, WorkItemDependencyDetail, WorkItemPatch, WorkRun, WorkerContextBundle,
-    WorkerTierDenialReason,
+    BranchNaming, CoordinatorChatOperation, CoordinatorRecreateReason, CoordinatorThreadsOperation, CreateIdeaInput,
+    ExecutionKind, ExecutionStatus, FrontendEvent, FrontendRequest, Idea, IdeaGraduationKind, IdeaPatch, IdeaStatus,
+    Product, ProposalKind, Task, TaskKind, TaskStatus, WorkExecution, WorkItemDependencyDetail, WorkItemPatch, WorkRun,
+    WorkerContextBundle, WorkerTierDenialReason,
 };
 use policy::variant_name;
 use serde_json::json;
@@ -410,6 +410,19 @@ fn coordinator_verbs_stay_closed() {
         },
         FrontendRequest::CoordinatorChat {
             operation: CoordinatorChatOperation::Fetch { after_seq: 0 },
+        },
+        FrontendRequest::CoordinatorThreads {
+            operation: CoordinatorThreadsOperation::List {
+                product_id: None,
+                all_products: false,
+                include_closed: false,
+                search: None,
+            },
+        },
+        FrontendRequest::CoordinatorThreads {
+            operation: CoordinatorThreadsOperation::Close {
+                thread_id: "thr_1".into(),
+            },
         },
         FrontendRequest::GetCoordinatorHandoff { redeliver: false },
         FrontendRequest::GetCoordinatorHandoff { redeliver: true },

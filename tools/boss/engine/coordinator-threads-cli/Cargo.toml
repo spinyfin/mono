@@ -1,0 +1,15 @@
+[package]
+name = "boss-coordinator-threads-cli"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = { workspace = true }
+boss-engine-coordinator-chat = { path = "../coordinator-chat" }
+boss-engine-utils = { path = "../utils" }
+boss-protocol = { path = "../../protocol" }
+boss-work-db = { path = "../work-db" }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }

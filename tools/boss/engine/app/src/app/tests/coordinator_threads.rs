@@ -338,3 +338,671 @@ async fn start_thread_service_with_driver(
     }
     (host_dir, host, service)
 }
+
+async fn send_threads_rpc(
+    state: &Arc<ServerState>,
+    peer_pid: Option<libc::pid_t>,
+    operation: boss_protocol::CoordinatorThreadsOperation,
+) -> serde_json::Value {
+    let (engine, client) = tokio::net::UnixStream::pair().unwrap();
+    let connection = tokio::spawn(handle_frontend_connection(engine, state.clone(), peer_pid));
+    let (reader, mut writer) = client.into_split();
+    let mut reader = tokio::io::BufReader::new(reader).lines();
+    let (response, _) = thread_socket_request(
+        &mut reader,
+        &mut writer,
+        "threads-rpc",
+        serde_json::to_value(FrontendRequest::CoordinatorThreads { operation }).unwrap(),
+    )
+    .await;
+    drop(writer);
+    drop(reader);
+    let _ = connection.await;
+    response
+}
+
+#[tokio::test]
+async fn coordinator_threads_rpc_enforces_tier_confinement_and_full_lifecycle() {
+    use boss_protocol::{
+        CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageItem, CoordinatorChatMessageRole,
+        CoordinatorThreadsOperation as Op, CoordinatorThreadsOutcome,
+    };
+    use boss_work_db::{
+        COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION, CoordinatorHistoryItemInput, CoordinatorHistorySessionInput,
+        CoordinatorHistoryTurnInput, PRODUCT_SOURCE_EXPLICIT,
+    };
+
+    let (state, _dir) = test_server_state();
+    let product_a = state
+        .work_db
+        .create_product(
+            CreateProductInput::builder()
+                .name("Alpha")
+                .repo_remote_url("https://github.com/example/alpha")
+                .build(),
+        )
+        .unwrap();
+    let product_b = state
+        .work_db
+        .create_product(
+            CreateProductInput::builder()
+                .name("Beta")
+                .repo_remote_url("https://github.com/example/beta")
+                .build(),
+        )
+        .unwrap();
+    let chore_b = boss_engine_runtime::test_support::create_test_chore_manual(
+        &state.work_db,
+        product_b.id.clone(),
+        "Ship dual CAS",
+    );
+
+    // Seed two durable history sessions (one containing a secret to verify
+    // fail-closed redaction on `show`).
+    state
+        .work_db
+        .record_coordinator_tmux_spawn_intent("boss-coordinator", "tok-secret-test", "opus", None)
+        .unwrap();
+    let secret = state
+        .work_db
+        .ensure_coordinator_handoff_authorization("tok-secret-test")
+        .unwrap();
+    for (gen_id, driver, ts, text) in [
+        (
+            "gen-one",
+            "claude",
+            1_700_000_000_000i64,
+            format!("First session message with secret {secret}"),
+        ),
+        (
+            "gen-two",
+            "codex",
+            1_700_000_100_000i64,
+            "Second session follow-up after driver switch".to_owned(),
+        ),
+    ] {
+        let session_id = format!("gen:{gen_id}");
+        let turn_uid = format!("{session_id}:turn:1");
+        let item = CoordinatorChatItem {
+            id: "msg-1".into(),
+            seq: 1,
+            updated_seq: 1,
+            ts_ms: ts as u64,
+            kind: CoordinatorChatItemKind::Message(
+                CoordinatorChatMessageItem::builder()
+                    .role(CoordinatorChatMessageRole::Operator)
+                    .text(text.clone())
+                    .build(),
+            ),
+        };
+        state
+            .work_db
+            .persist_coordinator_history_session(
+                &CoordinatorHistorySessionInput::builder()
+                    .session_id(&session_id)
+                    .source_kind(COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION)
+                    .generation_id(gen_id)
+                    .driver(driver)
+                    .source_key(&session_id)
+                    .started_at_ms(ts)
+                    .build(),
+                &[CoordinatorHistoryTurnInput::builder()
+                    .turn_uid(&turn_uid)
+                    .turn_seq(1)
+                    .primary_product_id(&product_a.id)
+                    .product_source(PRODUCT_SOURCE_EXPLICIT)
+                    .product_ids(vec![product_a.id.clone()])
+                    .started_at_ms(ts)
+                    .ended_at_ms(ts + 10)
+                    .items(vec![
+                        CoordinatorHistoryItemInput::builder()
+                            .item_uid(format!("{session_id}:msg-1"))
+                            .item_id("msg-1")
+                            .item_seq(1)
+                            .created_at_ms(ts)
+                            .item_kind("message")
+                            .item_json(serde_json::to_string(&item).unwrap())
+                            .searchable_text(text)
+                            .build(),
+                    ])
+                    .build()],
+            )
+            .unwrap();
+    }
+
+    let self_pid = std::process::id() as libc::pid_t;
+
+    // 1. Worker, Progression, and BackgroundCoordinator are all refused.
+    state.worker_registry.register(self_pid, "exec_worker");
+    let denied_worker = send_threads_rpc(
+        &state,
+        Some(self_pid),
+        Op::List {
+            product_id: None,
+            all_products: true,
+            include_closed: false,
+            search: None,
+        },
+    )
+    .await;
+    assert_eq!(denied_worker["type"], "worker_tier_denied", "{denied_worker}");
+    state.worker_registry.forget_run_pids("exec_worker");
+
+    state
+        .worker_registry
+        .register_for_run(self_pid, "exec_prog", true, Some(&state.work_db));
+    let denied_prog = send_threads_rpc(
+        &state,
+        Some(self_pid),
+        Op::List {
+            product_id: None,
+            all_products: true,
+            include_closed: false,
+            search: None,
+        },
+    )
+    .await;
+    assert_eq!(denied_prog["type"], "worker_tier_denied", "{denied_prog}");
+    state.worker_registry.forget_run_pids("exec_prog");
+
+    state.set_bg_coordinator_pid(Some(self_pid));
+    let denied_bg = send_threads_rpc(
+        &state,
+        Some(self_pid),
+        Op::List {
+            product_id: None,
+            all_products: true,
+            include_closed: false,
+            search: None,
+        },
+    )
+    .await;
+    assert_eq!(denied_bg["type"], "worker_tier_denied", "{denied_bg}");
+    state.set_bg_coordinator_pid(None);
+
+    // 2. Interactive coordinator (`PeerClass::Coordinator`) can create, tag, show,
+    //    rename, close, reopen, and untag.
+    state.set_boss_pid(self_pid);
+    let created = send_threads_rpc(
+        &state,
+        Some(self_pid),
+        Op::Tag {
+            thread_id: None,
+            new_title: Some("Dual CAS migration".into()),
+            product_id: Some(product_a.slug.clone()),
+            turn: Some("gen:gen-one:turn:1".into()),
+            link: Some(chore_b.id.clone()),
+        },
+    )
+    .await;
+    assert_eq!(created["type"], "coordinator_threads_result", "{created}");
+    let CoordinatorThreadsOutcome::Updated {
+        thread,
+        tagged_items,
+        threads_enabled,
+        ..
+    } = serde_json::from_value(created["outcome"].clone()).unwrap()
+    else {
+        panic!("expected updated outcome: {created}");
+    };
+    assert!(threads_enabled);
+    assert_eq!(tagged_items, 1);
+    assert!(thread.product_ids.contains(&product_a.id));
+    assert!(thread.product_ids.contains(&product_b.id));
+    let thread_id = thread.id.clone();
+
+    // Tag `--turn current` resolves to latest turn (`gen:gen-two:turn:1`).
+    let tagged_current = send_threads_rpc(
+        &state,
+        Some(self_pid),
+        Op::Tag {
+            thread_id: Some(thread_id.clone()),
+            new_title: None,
+            product_id: None,
+            turn: Some("current".into()),
+            link: None,
+        },
+    )
+    .await;
+    assert_eq!(tagged_current["type"], "coordinator_threads_result", "{tagged_current}");
+
+    // Show returns redacted cross-session excerpts from both Claude and Codex sessions.
+    let shown = send_threads_rpc(
+        &state,
+        Some(self_pid),
+        Op::Show {
+            selector: "Dual CAS".into(),
+            limit: Some(10),
+        },
+    )
+    .await;
+    let CoordinatorThreadsOutcome::Show {
+        thread: shown_thread,
+        excerpts,
+        total_items,
+        truncated,
+        ..
+    } = serde_json::from_value(shown["outcome"].clone()).unwrap()
+    else {
+        panic!("expected show outcome: {shown}");
+    };
+    assert_eq!(shown_thread.id, thread_id);
+    assert_eq!(total_items, 2);
+    assert!(!truncated);
+    assert_eq!(excerpts.len(), 2);
+    assert_eq!(excerpts[0].driver, "claude");
+    assert!(
+        !excerpts[0].text.contains(&secret),
+        "secret leaked: {:?}",
+        excerpts[0].text
+    );
+    assert_eq!(excerpts[1].driver, "codex");
+    assert!(excerpts[1].text.contains("Second session follow-up"));
+
+    // Rename, close, list (excluded unless include_closed), reopen, and untag.
+    let renamed = send_threads_rpc(
+        &state,
+        Some(self_pid),
+        Op::Rename {
+            thread_id: thread_id.clone(),
+            title: "CAS rollout".into(),
+            status_line: Some("Waiting on PR".into()),
+        },
+    )
+    .await;
+    let CoordinatorThreadsOutcome::Updated { thread, .. } = serde_json::from_value(renamed["outcome"].clone()).unwrap()
+    else {
+        panic!("expected updated");
+    };
+    assert_eq!(thread.title, "CAS rollout");
+    assert_eq!(thread.status_line, "Waiting on PR");
+
+    let closed = send_threads_rpc(
+        &state,
+        Some(self_pid),
+        Op::Close {
+            thread_id: thread_id.clone(),
+        },
+    )
+    .await;
+    assert_eq!(closed["outcome"]["thread"]["status"], "closed");
+
+    // Plain human terminal (`PeerClass::Other`) can list and reopen too.
+    state.clear_boss_pid();
+    let listed_open = send_threads_rpc(
+        &state,
+        Some(self_pid),
+        Op::List {
+            product_id: Some(product_a.id.clone()),
+            all_products: false,
+            include_closed: false,
+            search: None,
+        },
+    )
+    .await;
+    assert_eq!(listed_open["outcome"]["threads"].as_array().unwrap().len(), 0);
+
+    let listed_all = send_threads_rpc(
+        &state,
+        Some(self_pid),
+        Op::List {
+            product_id: None,
+            all_products: true,
+            include_closed: true,
+            search: Some("CAS".into()),
+        },
+    )
+    .await;
+    assert_eq!(listed_all["outcome"]["threads"].as_array().unwrap().len(), 1);
+
+    let reopened = send_threads_rpc(
+        &state,
+        Some(self_pid),
+        Op::Reopen {
+            thread_id: thread_id.clone(),
+        },
+    )
+    .await;
+    assert_eq!(reopened["outcome"]["thread"]["status"], "active");
+
+    let untagged = send_threads_rpc(
+        &state,
+        Some(self_pid),
+        Op::Untag {
+            thread_id: thread_id.clone(),
+            turn: Some("current".into()),
+            link: Some(chore_b.id.clone()),
+        },
+    )
+    .await;
+    let CoordinatorThreadsOutcome::Updated {
+        thread, untagged_items, ..
+    } = serde_json::from_value(untagged["outcome"].clone()).unwrap()
+    else {
+        panic!("expected updated");
+    };
+    assert_eq!(untagged_items, 1);
+    assert!(thread.links.is_empty());
+
+    // 3. Kill switch off: `list` returns empty with `threads_enabled: false`,
+    //    mutations return `WorkError`, durable `show` still reads with `threads_enabled: false`.
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_THREADS_FLAG, false)
+        .unwrap();
+    let disabled_list = send_threads_rpc(
+        &state,
+        Some(self_pid),
+        Op::List {
+            product_id: None,
+            all_products: true,
+            include_closed: true,
+            search: None,
+        },
+    )
+    .await;
+    assert_eq!(disabled_list["outcome"]["threads_enabled"], false);
+    assert!(disabled_list["outcome"]["threads"].as_array().unwrap().is_empty());
+
+    let disabled_close = send_threads_rpc(
+        &state,
+        Some(self_pid),
+        Op::Close {
+            thread_id: thread_id.clone(),
+        },
+    )
+    .await;
+    assert_eq!(disabled_close["type"], "work_error", "{disabled_close}");
+
+    let durable_show = send_threads_rpc(
+        &state,
+        Some(self_pid),
+        Op::Show {
+            selector: thread_id,
+            limit: None,
+        },
+    )
+    .await;
+    assert_eq!(durable_show["outcome"]["threads_enabled"], false);
+    assert_eq!(durable_show["outcome"]["excerpts"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn turn_current_uses_live_chat_and_skips_trailing_notice() {
+    use boss_engine_coordinator_chat::TurnKind;
+    use boss_protocol::{
+        CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageItem, CoordinatorChatMessageRole,
+        CoordinatorChatNoticeKind, CoordinatorThreadsOperation as Op, CoordinatorThreadsOutcome,
+    };
+    use boss_work_db::{
+        COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION, CoordinatorHistoryItemInput, CoordinatorHistorySessionInput,
+        CoordinatorHistoryTurnInput, PRODUCT_SOURCE_EXPLICIT,
+    };
+
+    let (state, _dir) = test_server_state();
+    let product = state
+        .work_db
+        .create_product(
+            CreateProductInput::builder()
+                .name("Live current")
+                .repo_remote_url("https://github.com/example/live")
+                .build(),
+        )
+        .unwrap();
+    let older_turn = "gen:archived:turn:1";
+    let older_item = CoordinatorChatItem {
+        id: "old-msg".into(),
+        seq: 1,
+        updated_seq: 1,
+        ts_ms: 9_000,
+        kind: CoordinatorChatItemKind::Message(
+            CoordinatorChatMessageItem::builder()
+                .role(CoordinatorChatMessageRole::Operator)
+                .text("older archived turn")
+                .build(),
+        ),
+    };
+    state
+        .work_db
+        .persist_coordinator_history_session(
+            &CoordinatorHistorySessionInput::builder()
+                .session_id("gen:archived")
+                .source_kind(COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION)
+                .generation_id("archived")
+                .driver("claude")
+                .source_key("gen:archived")
+                .started_at_ms(9_000)
+                .build(),
+            &[CoordinatorHistoryTurnInput::builder()
+                .turn_uid(older_turn)
+                .turn_seq(1)
+                .primary_product_id(&product.id)
+                .product_source(PRODUCT_SOURCE_EXPLICIT)
+                .product_ids(vec![product.id.clone()])
+                .started_at_ms(9_000)
+                .ended_at_ms(9_999_999_999_999i64)
+                .items(vec![
+                    CoordinatorHistoryItemInput::builder()
+                        .item_uid("gen:archived:old-msg")
+                        .item_id("old-msg")
+                        .item_seq(1)
+                        .created_at_ms(9_000)
+                        .item_kind("message")
+                        .item_json(serde_json::to_string(&older_item).unwrap())
+                        .searchable_text("older archived turn")
+                        .build(),
+                ])
+                .build()],
+        )
+        .unwrap();
+
+    let created = send_threads_rpc(
+        &state,
+        Some(std::process::id() as libc::pid_t),
+        Op::Tag {
+            thread_id: None,
+            new_title: Some("Live thread".into()),
+            product_id: Some(product.slug.clone()),
+            turn: Some(older_turn.into()),
+            link: None,
+        },
+    )
+    .await;
+    assert_eq!(created["type"], "coordinator_threads_result", "{created}");
+    let CoordinatorThreadsOutcome::Updated { thread, .. } = serde_json::from_value(created["outcome"].clone()).unwrap()
+    else {
+        panic!("expected updated: {created}");
+    };
+    let thread_id = thread.id.clone();
+    assert_eq!(state.work_db.count_coordinator_thread_items(&thread_id).unwrap(), 1);
+
+    let host_dir = tempfile::Builder::new().prefix("threads-live").tempdir().unwrap();
+    let generation = GenerationStore::new(host_dir.path().join("chat")).create().unwrap();
+    let initial = boss_engine_coordinator_chat_mock_host::session_established_records("live-session");
+    std::fs::write(
+        generation.wire_path(),
+        initial
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    std::fs::write(generation.dir().join("setup-complete"), b"").unwrap();
+    let host = boss_engine_coordinator_chat_mock_host::MockHost::start(
+        host_dir.path(),
+        generation.wire_path(),
+        initial,
+        false,
+    );
+    let service = ChatService::start(ServiceConfig {
+        endpoint: HostEndpoint {
+            socket_path: host.socket_path.clone(),
+            peer_pid: std::process::id() as i32,
+        },
+        generation,
+        redactor: CredentialRedactor::none(),
+        tuning: Default::default(),
+    })
+    .await
+    .unwrap();
+    state.set_live_coordinator_chat_service(Some(service.clone()));
+
+    service
+        .send_operator_message("current in-flight turn".to_owned(), "cm-live".to_owned())
+        .await
+        .unwrap();
+    let prompts = host.wait_for_prompt_count(1).await;
+    host.finish_prompt(prompts[0].0);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let snapshot = service.attribution_snapshot().await.unwrap();
+            if snapshot
+                .turns
+                .iter()
+                .any(|turn| turn.kind != TurnKind::Notice && turn.completed)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("operator turn completed");
+    service
+        .append_notice_once(
+            "trailing-notice".into(),
+            CoordinatorChatNoticeKind::Info,
+            "trailing notice after the live turn".into(),
+        )
+        .await
+        .unwrap();
+    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let snapshot = service.attribution_snapshot().await.unwrap();
+            if snapshot.turns.last().is_some_and(|turn| turn.kind == TurnKind::Notice)
+                && snapshot.turns.iter().any(|turn| turn.kind != TurnKind::Notice)
+            {
+                return snapshot;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("live snapshot with trailing notice");
+
+    state.set_boss_pid(std::process::id() as i32);
+    let too_early = send_threads_rpc(
+        &state,
+        Some(std::process::id() as libc::pid_t),
+        Op::Tag {
+            thread_id: Some(thread_id.clone()),
+            new_title: None,
+            product_id: None,
+            turn: Some("current".into()),
+            link: None,
+        },
+    )
+    .await;
+    assert_eq!(too_early["type"], "work_error", "{too_early}");
+    assert!(
+        too_early["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not archived yet"),
+        "{too_early}"
+    );
+    assert_eq!(state.work_db.count_coordinator_thread_items(&thread_id).unwrap(), 1);
+
+    let live = snapshot
+        .turns
+        .iter()
+        .rev()
+        .find(|turn| turn.kind != TurnKind::Notice)
+        .unwrap();
+    let generation_id = service.generation_id().to_owned();
+    let session_id = format!("gen:{generation_id}");
+    let live_turn_uid = format!("{session_id}:turn:2");
+    let live_items: Vec<_> = live
+        .item_ids
+        .iter()
+        .enumerate()
+        .map(|(i, item_id)| {
+            let item = CoordinatorChatItem {
+                id: item_id.clone(),
+                seq: i as u64 + 1,
+                updated_seq: i as u64 + 1,
+                ts_ms: 50,
+                kind: CoordinatorChatItemKind::Message(
+                    CoordinatorChatMessageItem::builder()
+                        .role(CoordinatorChatMessageRole::Operator)
+                        .text("current in-flight turn")
+                        .build(),
+                ),
+            };
+            CoordinatorHistoryItemInput::builder()
+                .item_uid(format!("{session_id}:{item_id}"))
+                .item_id(item_id)
+                .item_seq(i as i64 + 1)
+                .created_at_ms(50)
+                .item_kind("message")
+                .item_json(serde_json::to_string(&item).unwrap())
+                .searchable_text("current in-flight turn")
+                .build()
+        })
+        .collect();
+    state
+        .work_db
+        .persist_coordinator_history_session(
+            &CoordinatorHistorySessionInput::builder()
+                .session_id(&session_id)
+                .source_kind(COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION)
+                .generation_id(&generation_id)
+                .driver("claude")
+                .source_key(&session_id)
+                .started_at_ms(50)
+                .build(),
+            &[CoordinatorHistoryTurnInput::builder()
+                .turn_uid(&live_turn_uid)
+                .turn_seq(2)
+                .primary_product_id(&product.id)
+                .product_source(PRODUCT_SOURCE_EXPLICIT)
+                .product_ids(vec![product.id.clone()])
+                .started_at_ms(50)
+                .ended_at_ms(60)
+                .items(live_items)
+                .build()],
+        )
+        .unwrap();
+
+    let tagged = send_threads_rpc(
+        &state,
+        Some(std::process::id() as libc::pid_t),
+        Op::Tag {
+            thread_id: Some(thread_id.clone()),
+            new_title: None,
+            product_id: None,
+            turn: Some("current".into()),
+            link: None,
+        },
+    )
+    .await;
+    assert_eq!(tagged["type"], "coordinator_threads_result", "{tagged}");
+    let CoordinatorThreadsOutcome::Updated { tagged_items, .. } =
+        serde_json::from_value(tagged["outcome"].clone()).unwrap()
+    else {
+        panic!("expected updated: {tagged}");
+    };
+    assert!(tagged_items > 0, "{tagged}");
+    let live_item_uids = state
+        .work_db
+        .coordinator_history_turn_item_uids(&live_turn_uid)
+        .unwrap();
+    let tags = state
+        .work_db
+        .coordinator_chat_item_thread_tags(&live_item_uids)
+        .unwrap();
+    assert!(tags.iter().any(|tag| tag.thread_ids.contains(&thread_id)));
+
+    service.shutdown().await;
+    state.shutdown_coordinator_chat().await;
+}

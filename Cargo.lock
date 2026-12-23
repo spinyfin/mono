@@ -741,6 +741,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-coordinator-threads-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "boss-engine-coordinator-chat",
+ "boss-engine-utils",
+ "boss-protocol",
+ "boss-work-db",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "boss-coordinator-usage"
 version = "0.1.0"
 dependencies = [
@@ -953,6 +966,7 @@ dependencies = [
  "boss-command-runner",
  "boss-comment-anchor",
  "boss-coordinator-thread-reconciler",
+ "boss-coordinator-threads-cli",
  "boss-credential-store",
  "boss-dispatch-events",
  "boss-dispatch-reader",

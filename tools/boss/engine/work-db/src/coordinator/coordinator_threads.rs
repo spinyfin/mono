@@ -123,6 +123,273 @@ impl WorkDb {
             .collect()
     }
 
+    /// Open or closed threads across all products, ordered by most recent activity.
+    pub fn list_all_coordinator_threads(
+        &self,
+        closed: bool,
+        search: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<CoordinatorThreadSummary>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut stmt = tx.prepare(
+            "SELECT id FROM coordinator_threads
+            WHERE ((status IN ('resolved','closed','expired')) = ?1)
+            AND (?2 IS NULL OR instr(lower(title || ' ' || status_line),lower(?2)) > 0)
+            ORDER BY last_activity_at DESC,id DESC LIMIT ?3",
+        )?;
+        let ids = stmt
+            .query_map(params![closed, search, limit.clamp(1, 500)], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.iter()
+            .map(|id| read_thread(&tx, id)?.context("listed thread missing"))
+            .collect()
+    }
+
+    /// Resolve a thread by exact id, case-insensitive exact title, or unique
+    /// case-insensitive title substring.
+    pub fn resolve_coordinator_thread(&self, selector: &str) -> Result<CoordinatorThreadSummary> {
+        let selector = selector.trim();
+        anyhow::ensure!(!selector.is_empty(), "thread selector must not be empty");
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        if let Some(thread) = read_thread(&tx, selector)? {
+            return Ok(thread);
+        }
+        let exact_ids = tx
+            .prepare("SELECT id FROM coordinator_threads WHERE lower(title)=lower(?1) ORDER BY last_activity_at DESC,id DESC")?
+            .query_map([selector], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if exact_ids.len() == 1 {
+            return read_thread(&tx, &exact_ids[0])?.context("matched thread missing");
+        }
+        if exact_ids.len() > 1 {
+            let candidates = exact_ids
+                .iter()
+                .filter_map(|id| read_thread(&tx, id).ok().flatten())
+                .map(|t| format!("{} ({})", t.id, t.title))
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!("ambiguous thread title {selector:?}; matches: {candidates}");
+        }
+        let partial_ids = tx
+            .prepare(
+                "SELECT id FROM coordinator_threads WHERE instr(lower(title),lower(?1)) > 0
+                ORDER BY last_activity_at DESC,id DESC LIMIT 10",
+            )?
+            .query_map([selector], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        match partial_ids.len() {
+            0 => anyhow::bail!("unknown thread: {selector}"),
+            1 => read_thread(&tx, &partial_ids[0])?.context("matched thread missing"),
+            _ => {
+                let candidates = partial_ids
+                    .iter()
+                    .filter_map(|id| read_thread(&tx, id).ok().flatten())
+                    .map(|t| format!("{} ({})", t.id, t.title))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                anyhow::bail!("ambiguous thread selector {selector:?}; matches: {candidates}");
+            }
+        }
+    }
+
+    /// Rename a thread (marking `title_source = 'manual'`) and optionally set `status_line`.
+    pub fn rename_coordinator_thread(
+        &self,
+        id: &str,
+        title: &str,
+        status_line: Option<&str>,
+        now_ms: i64,
+    ) -> Result<CoordinatorThreadSummary> {
+        let title = title.trim();
+        anyhow::ensure!(!title.is_empty(), "thread title must not be empty");
+        let status_line = status_line.map(str::trim);
+        if let Some(line) = status_line {
+            anyhow::ensure!(line.chars().count() <= 80, "thread status line exceeds 80 characters");
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE coordinator_threads
+                SET title=?2,
+                    title_source='manual',
+                    status_line=COALESCE(?3, status_line),
+                    updated_at=?4
+              WHERE id=?1",
+            params![id, title, status_line, now_ms],
+        )?;
+        anyhow::ensure!(changed > 0, "unknown thread: {id}");
+        let thread = read_thread(&tx, id)?.context("renamed thread missing")?;
+        tx.commit()?;
+        Ok(thread)
+    }
+
+    /// Atomically add a normalized link (and its product/project memberships) to a thread.
+    pub fn link_coordinator_thread_target(
+        &self,
+        id: &str,
+        link: &CoordinatorThreadLink,
+        now_ms: i64,
+    ) -> Result<CoordinatorThreadSummary> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = link_target(&tx, id, link, now_ms)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Atomically remove a link from a thread and refresh its projected status line.
+    pub fn unlink_coordinator_thread_target(
+        &self,
+        id: &str,
+        link: &CoordinatorThreadLink,
+        now_ms: i64,
+    ) -> Result<CoordinatorThreadSummary> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = unlink_target(&tx, id, link, now_ms)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Remove every item tag belonging to `turn_uid` from `thread_id`.
+    pub fn untag_coordinator_thread_turn(&self, thread_id: &str, turn_uid: &str) -> Result<usize> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = untag_turn(&tx, thread_id, turn_uid)?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Create (optional), link (optional), and tag a turn (optional) in one transaction.
+    /// Callers must have already validated the turn and link; this is the write side.
+    pub fn tag_coordinator_thread_cli(
+        &self,
+        new_thread: Option<&CoordinatorThreadSummary>,
+        thread_id: &str,
+        link: Option<&CoordinatorThreadLink>,
+        turn_uid: Option<&str>,
+        tag_source: &str,
+        now_ms: i64,
+    ) -> Result<(CoordinatorThreadSummary, usize, Vec<CoordinatorChatItemThreadTags>)> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(thread) = new_thread {
+            save_thread(&tx, thread)?;
+        }
+        if let Some(link) = link {
+            link_target(&tx, thread_id, link, now_ms)?;
+        }
+        let tagged_items = if let Some(turn_uid) = turn_uid {
+            tag_turn(&tx, thread_id, turn_uid, tag_source, now_ms)?
+        } else {
+            0
+        };
+        let item_threads = match turn_uid {
+            Some(turn_uid) => item_thread_tags(&tx, &history_turn_item_uids(&tx, turn_uid)?)?,
+            None => Vec::new(),
+        };
+        let thread = read_thread(&tx, thread_id)?.context("tagged thread missing")?;
+        tx.commit()?;
+        Ok((thread, tagged_items, item_threads))
+    }
+
+    /// Unlink (optional) and untag a turn (optional) in one transaction.
+    pub fn untag_coordinator_thread_cli(
+        &self,
+        thread_id: &str,
+        link: Option<&CoordinatorThreadLink>,
+        turn_uid: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(CoordinatorThreadSummary, usize, Vec<CoordinatorChatItemThreadTags>)> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(link) = link {
+            unlink_target(&tx, thread_id, link, now_ms)?;
+        }
+        let mut item_threads = Vec::new();
+        let untagged_items = if let Some(turn_uid) = turn_uid {
+            let item_uids = history_turn_item_uids(&tx, turn_uid)?;
+            let removed = untag_turn(&tx, thread_id, turn_uid)?;
+            let remaining = item_thread_tags(&tx, &item_uids)?;
+            let mut by_uid: std::collections::HashMap<String, Vec<String>> = remaining
+                .into_iter()
+                .map(|tag| (tag.item_uid, tag.thread_ids))
+                .collect();
+            for uid in item_uids {
+                let thread_ids = by_uid.remove(&uid).unwrap_or_default();
+                item_threads.push(CoordinatorChatItemThreadTags {
+                    item_uid: uid,
+                    thread_ids,
+                });
+            }
+            removed
+        } else {
+            0
+        };
+        let thread = read_thread(&tx, thread_id)?.context("untagged thread missing")?;
+        tx.commit()?;
+        Ok((thread, untagged_items, item_threads))
+    }
+
+    /// All durable `item_uid`s belonging to a history turn, in chronological order.
+    pub fn coordinator_history_turn_item_uids(&self, turn_uid: &str) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        history_turn_item_uids(&conn, turn_uid)
+    }
+
+    /// Durable `turn_uid` shared by `item_uids`, if those items are archived.
+    pub fn coordinator_history_turn_uid_for_item_uids(&self, item_uids: &[String]) -> Result<Option<String>> {
+        if item_uids.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT turn_uid FROM coordinator_history_items
+             WHERE item_uid IN (SELECT value FROM json_each(?1))",
+        )?;
+        let uids = stmt
+            .query_map([serde_json::to_string(item_uids)?], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        match uids.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some(one.clone())),
+            _ => anyhow::bail!("history items belong to multiple turns"),
+        }
+    }
+
+    /// Whether a history turn with `turn_uid` exists in `coordinator_history_turns`.
+    pub fn coordinator_history_turn_exists(&self, turn_uid: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        history_turn_exists(&conn, turn_uid)
+    }
+
+    /// Most recent durable history turn uid across all sessions, if any.
+    pub fn latest_coordinator_history_turn_uid(&self) -> Result<Option<String>> {
+        let conn = self.connect()?;
+        Ok(conn
+            .query_row(
+                "SELECT turn_uid FROM coordinator_history_turns ORDER BY ended_at DESC, started_at DESC, turn_uid DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Total number of durable history items tagged to `thread_id`.
+    pub fn count_coordinator_thread_items(&self, thread_id: &str) -> Result<usize> {
+        let conn = self.connect()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM coordinator_thread_items WHERE thread_id=?1",
+            [thread_id],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count.max(0)).unwrap_or(0))
+    }
+
     /// Resolve a revision, design task or child task to open threads linked to
     /// its chain root or project. The primary-project owner sorts first.
     pub fn coordinator_threads_for_link(&self, link: &CoordinatorThreadLink) -> Result<Vec<CoordinatorThreadSummary>> {
@@ -169,28 +436,7 @@ impl WorkDb {
     ) -> Result<usize> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        anyhow::ensure!(
-            tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM coordinator_history_turns WHERE turn_uid=?1)",
-                [turn_uid],
-                |r| r.get::<_, bool>(0)
-            )?,
-            "unknown history turn"
-        );
-        anyhow::ensure!(
-            tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM coordinator_threads WHERE id=?1)",
-                [thread_id],
-                |r| r.get::<_, bool>(0)
-            )?,
-            "unknown thread"
-        );
-        let changed = tx.execute(
-            "INSERT INTO coordinator_thread_items (thread_id,item_uid,turn_uid,tag_source,created_at)
-            SELECT ?1,item_uid,turn_uid,?3,?4 FROM coordinator_history_items WHERE turn_uid=?2
-            ON CONFLICT(thread_id,item_uid) DO NOTHING",
-            params![thread_id, turn_uid, tag_source, now_ms],
-        )?;
+        let changed = tag_turn(&tx, thread_id, turn_uid, tag_source, now_ms)?;
         tx.commit()?;
         Ok(changed)
     }
@@ -270,6 +516,138 @@ impl WorkDb {
         tx.commit()?;
         Ok(line)
     }
+}
+
+fn history_turn_item_uids(conn: &Connection, turn_uid: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT item_uid FROM coordinator_history_items WHERE turn_uid=?1 ORDER BY item_seq ASC, item_uid ASC",
+    )?;
+    let ids = stmt
+        .query_map([turn_uid], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
+}
+
+fn history_turn_exists(conn: &Connection, turn_uid: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM coordinator_history_turns WHERE turn_uid=?1)",
+        [turn_uid],
+        |row| row.get(0),
+    )?)
+}
+
+fn thread_exists(conn: &Connection, thread_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM coordinator_threads WHERE id=?1)",
+        [thread_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn tag_turn(tx: &Connection, thread_id: &str, turn_uid: &str, tag_source: &str, now_ms: i64) -> Result<usize> {
+    anyhow::ensure!(history_turn_exists(tx, turn_uid)?, "unknown history turn");
+    anyhow::ensure!(thread_exists(tx, thread_id)?, "unknown thread");
+    let changed = tx.execute(
+        "INSERT INTO coordinator_thread_items (thread_id,item_uid,turn_uid,tag_source,created_at)
+            SELECT ?1,item_uid,turn_uid,?3,?4 FROM coordinator_history_items WHERE turn_uid=?2
+            ON CONFLICT(thread_id,item_uid) DO NOTHING",
+        params![thread_id, turn_uid, tag_source, now_ms],
+    )?;
+    Ok(changed)
+}
+
+fn untag_turn(tx: &Connection, thread_id: &str, turn_uid: &str) -> Result<usize> {
+    anyhow::ensure!(thread_exists(tx, thread_id)?, "unknown thread: {thread_id}");
+    let removed = tx.execute(
+        "DELETE FROM coordinator_thread_items WHERE thread_id=?1 AND turn_uid=?2",
+        params![thread_id, turn_uid],
+    )?;
+    Ok(removed)
+}
+
+fn link_target(
+    tx: &Connection,
+    id: &str,
+    link: &CoordinatorThreadLink,
+    now_ms: i64,
+) -> Result<CoordinatorThreadSummary> {
+    anyhow::ensure!(read_thread(tx, id)?.is_some(), "unknown thread: {id}");
+    let (normalized, project) = normalize_link(tx, link)?;
+    let mut links_to_add = vec![normalized];
+    if let Some(project_id) = project {
+        links_to_add.push(
+            normalize_link(
+                tx,
+                &CoordinatorThreadLink {
+                    target_kind: CoordinatorThreadLinkKind::Project,
+                    target_id: project_id,
+                    product_id: None,
+                },
+            )?
+            .0,
+        );
+    }
+    for entry in &links_to_add {
+        tx.execute(
+            "INSERT INTO coordinator_thread_links (thread_id,target_kind,target_id,product_id,created_at)
+                 VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT(thread_id,target_kind,target_id) DO UPDATE SET product_id=excluded.product_id",
+            params![
+                id,
+                entry.target_kind.as_str(),
+                entry.target_id,
+                entry.product_id,
+                now_ms
+            ],
+        )?;
+        if let Some(product_id) = &entry.product_id {
+            tx.execute(
+                "INSERT INTO coordinator_thread_products (thread_id,product_id,added_at)
+                     VALUES (?1,?2,?3) ON CONFLICT(thread_id,product_id) DO NOTHING",
+                params![id, product_id, now_ms],
+            )?;
+        }
+    }
+    let thread = read_thread(tx, id)?.context("linked thread missing")?;
+    let line = status::project(tx, &thread)?;
+    tx.execute(
+        "UPDATE coordinator_threads
+                SET status_line=?2, updated_at=?3, last_activity_at=MAX(last_activity_at,?3)
+              WHERE id=?1",
+        params![id, line, now_ms],
+    )?;
+    read_thread(tx, id)?.context("linked thread missing")
+}
+
+fn unlink_target(
+    tx: &Connection,
+    id: &str,
+    link: &CoordinatorThreadLink,
+    now_ms: i64,
+) -> Result<CoordinatorThreadSummary> {
+    anyhow::ensure!(read_thread(tx, id)?.is_some(), "unknown thread: {id}");
+    let target_id = match normalize_link(tx, link) {
+        Ok((normalized, _)) => normalized.target_id,
+        Err(_) => link.target_id.clone(),
+    };
+    tx.execute(
+        "DELETE FROM coordinator_thread_links WHERE thread_id=?1 AND target_kind=?2 AND target_id=?3",
+        params![id, link.target_kind.as_str(), target_id],
+    )?;
+    if link.target_kind == CoordinatorThreadLinkKind::Project {
+        tx.execute(
+            "UPDATE coordinator_threads SET primary_project_id=NULL
+                  WHERE id=?1 AND primary_project_id=?2",
+            params![id, target_id],
+        )?;
+    }
+    let thread = read_thread(tx, id)?.context("unlinked thread missing")?;
+    let line = status::project(tx, &thread)?;
+    tx.execute(
+        "UPDATE coordinator_threads SET status_line=?2, updated_at=?3 WHERE id=?1",
+        params![id, line, now_ms],
+    )?;
+    read_thread(tx, id)?.context("unlinked thread missing")
 }
 
 fn normalize_link(conn: &Connection, link: &CoordinatorThreadLink) -> Result<(CoordinatorThreadLink, Option<String>)> {

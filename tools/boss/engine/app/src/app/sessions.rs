@@ -541,6 +541,11 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
                         .is_enabled(boss_feature_flags::ENGINE_COORDINATOR_PROMPT_RENDER_FLAG),
                 )
                 .direct_developer_mode(server_state.settings.is_enabled("coordinator.direct_developer_mode"))
+                .threads_enabled(
+                    server_state
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG),
+                )
                 .build(),
         )
         .await
@@ -1593,6 +1598,11 @@ async fn replace_coordinator_through_handoff(
                         .is_enabled(boss_feature_flags::ENGINE_COORDINATOR_PROMPT_RENDER_FLAG),
                 )
                 .direct_developer_mode(server_state.settings.is_enabled("coordinator.direct_developer_mode"))
+                .threads_enabled(
+                    server_state
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG),
+                )
                 .build(),
         )
         .await
@@ -1844,6 +1854,11 @@ async fn replace_coordinator_through_handoff(
                     .is_enabled(boss_feature_flags::ENGINE_COORDINATOR_PROMPT_RENDER_FLAG),
             )
             .direct_developer_mode(server_state.settings.is_enabled("coordinator.direct_developer_mode"))
+            .threads_enabled(
+                server_state
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG),
+            )
             .build(),
         expected_spawn_token,
         reason,
