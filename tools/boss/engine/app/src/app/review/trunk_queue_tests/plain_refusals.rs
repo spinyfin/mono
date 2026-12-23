@@ -48,6 +48,7 @@ async fn trunk_server_failure_has_plain_reply_and_rolls_back_intent() {
         FrontendRequest::MergeWhenReady {
             work_item_id: id.clone(),
             confirmed_revisions: vec![],
+            design_plan_consent: None,
         },
     )
     .await;
@@ -77,6 +78,7 @@ async fn missing_card_reply_is_plain() {
         FrontendRequest::MergeWhenReady {
             work_item_id: "missing-card".to_owned(),
             confirmed_revisions: vec![],
+            design_plan_consent: None,
         },
     )
     .await;

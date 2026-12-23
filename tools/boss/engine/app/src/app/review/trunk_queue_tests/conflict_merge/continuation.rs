@@ -101,6 +101,7 @@ async fn blocked_conflict_press_requires_open_revision_confirmation_and_preserve
         FrontendRequest::MergeWhenReady {
             work_item_id: id.clone(),
             confirmed_revisions: revisions,
+            design_plan_consent: None,
         },
     )
     .await;
@@ -497,6 +498,7 @@ async fn confirmed_revision_survives_unknown_acceptance_and_conflict_resolution(
         FrontendRequest::MergeWhenReady {
             work_item_id: id.clone(),
             confirmed_revisions: revisions,
+            design_plan_consent: None,
         },
     )
     .await;

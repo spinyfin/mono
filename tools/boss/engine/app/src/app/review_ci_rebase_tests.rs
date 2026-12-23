@@ -453,6 +453,14 @@ fn make_session_sink() -> Arc<SessionSink> {
     ))
 }
 
+fn merge_when_ready_request(work_item_id: impl Into<String>) -> FrontendRequest {
+    FrontendRequest::MergeWhenReady {
+        work_item_id: work_item_id.into(),
+        confirmed_revisions: vec![],
+        design_plan_consent: None,
+    }
+}
+
 async fn next_reply(sink: &SessionSink, expected: &str) -> FrontendEventEnvelope {
     tokio::time::timeout(Duration::from_secs(5), sink.next())
         .await
@@ -549,14 +557,7 @@ async fn ci_failure_behind_base_rebases_and_merges_when_green_for_odd_and_even_p
         let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-fail-behind", &pr_url, false, false);
         let sink = make_session_sink();
 
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                work_item_id: chore_id.clone(),
-                confirmed_revisions: vec![],
-            },
-        )
-        .await;
+        handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
 
         expect_rebasing_reply(&sink).await;
         wait_until("direct merge armed after rebase", || {
@@ -638,14 +639,7 @@ async fn ci_failure_exhausted_behind_base_rebases_and_merges_when_green() {
         let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-exh-behind", pr_url, true, trunk);
         let sink = make_session_sink();
 
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                work_item_id: chore_id.clone(),
-                confirmed_revisions: vec![],
-            },
-        )
-        .await;
+        handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
 
         expect_rebasing_reply(&sink).await;
         wait_until("exhausted CI rebase armed", || {
@@ -723,14 +717,7 @@ async fn ci_failure_up_to_date_branch_refuses_without_rebasing() {
         let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-up-to-date", pr_url, exhausted, false);
         let sink = make_session_sink();
 
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                work_item_id: chore_id.clone(),
-                confirmed_revisions: vec![],
-            },
-        )
-        .await;
+        handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
 
         let envelope = next_reply(&sink, "expected refusal").await;
         match envelope.payload {
@@ -779,14 +766,7 @@ async fn rebased_head_still_red_returns_to_ci_failure_handling_with_reason_and_n
     let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-still-red", pr_url, true, false);
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
     expect_rebasing_reply(&sink).await;
     wait_until("rebase and direct arm complete", || {
         state
@@ -890,14 +870,7 @@ async fn rebase_conflict_hands_off_to_existing_conflict_ladder_for_odd_and_even_
             seed_ci_blocked_chore(&state.work_db, "ci-conflict-handoff", &pr_url, true, false);
         let sink = make_session_sink();
 
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                work_item_id: chore_id.clone(),
-                confirmed_revisions: vec![],
-            },
-        )
-        .await;
+        handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
 
         expect_rebasing_reply(&sink).await;
         wait_until("conflict ladder handoff recorded", || {
@@ -1035,14 +1008,7 @@ async fn merge_press_records_owner_override_when_current_head_has_no_ai_review()
         .unwrap();
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore.id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore.id.clone())).await;
 
     let envelope = next_reply(&sink, "expected reply").await;
     assert!(
@@ -1101,14 +1067,7 @@ async fn in_review_merge_path_is_unchanged() {
         .unwrap();
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore.id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore.id.clone())).await;
 
     let envelope = next_reply(&sink, "expected reply").await;
     match envelope.payload {
@@ -1183,14 +1142,7 @@ async fn rebased_head_still_red_on_trunk_cancels_the_queue_entry() {
     let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-still-red-trunk", pr_url, true, true);
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
     expect_rebasing_reply(&sink).await;
     wait_until("trunk queue submit after rebase", || {
         state
@@ -1283,14 +1235,7 @@ async fn rebase_conflict_on_trunk_records_superseded_intent_for_resubmit() {
     let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-conflict-trunk", pr_url, true, true);
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
 
     expect_rebasing_reply(&sink).await;
     wait_until("trunk conflict intent recorded", || {
@@ -1337,14 +1282,7 @@ async fn mechanical_rebase_flag_off_refuses_behind_ci_failed_merge() {
     let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-flag-off", pr_url, false, false);
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
 
     let envelope = next_reply(&sink, "expected refusal").await;
     match envelope.payload {
@@ -1379,14 +1317,7 @@ async fn lagged_github_head_after_rebase_refuses_without_arming() {
     let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-lagged-head", pr_url, false, false);
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
 
     expect_rebasing_reply(&sink).await;
     wait_until("lagged head refusal surfaced in blocked_detail", || {
@@ -1431,14 +1362,7 @@ async fn direct_merge_executor_returning_pre_rebase_head_is_refused() {
     let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-stale-executor", pr_url, false, false);
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
 
     expect_rebasing_reply(&sink).await;
     wait_until("stale executor refusal surfaced in blocked_detail", || {
@@ -1523,14 +1447,7 @@ async fn rebase_conflict_on_trunk_with_failed_intent_stamps_superseded_and_resub
         .unwrap();
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
 
     expect_rebasing_reply(&sink).await;
     wait_until("failed trunk intent stamped superseded_by_conflict", || {
@@ -1615,14 +1532,7 @@ async fn direct_merge_pins_verified_rebased_head_without_reprobing_stale_sha() {
     let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-pinned-head", pr_url, false, false);
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
 
     expect_rebasing_reply(&sink).await;
     wait_until("pinned direct merge intent recorded", || {
@@ -1662,14 +1572,7 @@ async fn retry_after_head_wait_timeout_arms_rebased_pr_without_rebasing_again() 
     let sink = make_session_sink();
 
     // First click: rebase pushes, head wait times out while GitHub lags.
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
     expect_rebasing_reply(&sink).await;
     wait_until("head-wait timeout surfaced in blocked_detail", || {
         chore_of(&state.work_db, &chore_id)
@@ -1685,14 +1588,7 @@ async fn retry_after_head_wait_timeout_arms_rebased_pr_without_rebasing_again() 
     probe.set(failing_probe(pr_url, "head-rebased", "CLEAN"), false);
 
     // Second click: must skip rebase and arm Direct merge pinned to the new head.
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
     let second = next_reply(&sink, "expected accepted reply").await;
     assert!(
         matches!(second.payload, FrontendEvent::MergeWhenReadyAccepted { .. }),
@@ -1761,14 +1657,7 @@ async fn trunk_merge_preserves_pending_cancellation_before_rebasing() {
             .expect("seeded pending cancellation");
         let sink = make_session_sink();
 
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                work_item_id: chore_id.clone(),
-                confirmed_revisions: vec![],
-            },
-        )
-        .await;
+        handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
 
         let envelope = next_reply(&sink, "expected merge response").await;
         match envelope.payload {
@@ -1865,14 +1754,7 @@ async fn trunk_retry_after_head_wait_timeout_submits_once_after_card_returns_to_
         .unwrap();
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
     expect_rebasing_reply(&sink).await;
     wait_until("trunk head-wait timeout surfaced in blocked_detail", || {
         chore_of(&state.work_db, &chore_id)
@@ -1887,14 +1769,7 @@ async fn trunk_retry_after_head_wait_timeout_submits_once_after_card_returns_to_
     move_card_to_in_review(&state.work_db, &chore_id);
     probe.set(failing_probe(pr_url, "head-rebased", "CLEAN"), false);
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
     let second = next_reply(&sink, "expected accepted reply").await;
     assert!(
         matches!(second.payload, FrontendEvent::MergeWhenReadyAccepted { .. }),
@@ -1931,14 +1806,7 @@ async fn direct_retry_after_head_wait_timeout_arms_when_card_returned_to_review(
         seed_ci_blocked_chore(&state.work_db, "ci-direct-retry-in-review", pr_url, false, false);
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
     expect_rebasing_reply(&sink).await;
     wait_until("direct head-wait timeout surfaced in blocked_detail", || {
         chore_of(&state.work_db, &chore_id)
@@ -1952,14 +1820,7 @@ async fn direct_retry_after_head_wait_timeout_arms_when_card_returned_to_review(
     move_card_to_in_review(&state.work_db, &chore_id);
     probe.set(failing_probe(pr_url, "head-rebased", "CLEAN"), false);
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
     let second = next_reply(&sink, "expected accepted reply").await;
     assert!(matches!(second.payload, FrontendEvent::MergeWhenReadyAccepted { .. }));
     assert_eq!(cube.rebase_calls(), 1);
@@ -2123,14 +1984,7 @@ async fn merge_click_replies_rebasing_onto_base_before_slow_rebase_completes() {
     let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-slow-rebase", pr_url, false, false);
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
 
     // Reply arrives while `rebase_workspace` is still blocked on `release`.
     expect_rebasing_reply(&sink).await;
@@ -2152,10 +2006,7 @@ async fn merge_click_replies_rebasing_onto_base_before_slow_rebase_completes() {
     let dup_sink = make_session_sink();
     handle_merge_when_ready(
         dispatch_ctx(&state, &dup_sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
+        merge_when_ready_request(chore_id.clone()),
     )
     .await;
     let dup = next_reply(&dup_sink, "expected duplicate click refusal").await;
@@ -2220,14 +2071,7 @@ async fn click_merge_during_conflict_resolution(
         .unwrap()
         .expect("unrelated conflict resolution row");
     let sink = make_session_sink();
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
     let envelope = next_reply(&sink, "expected a reply").await;
     assert_eq!(
         cube.rebase_calls(),
@@ -2308,14 +2152,7 @@ async fn rebased_head_still_red_with_budget_remaining_spawns_revision_and_keeps_
     let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-red-under-budget", pr_url, false, false);
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
     expect_rebasing_reply(&sink).await;
     wait_until("under-budget rebase armed", || {
         state
@@ -2399,14 +2236,7 @@ async fn rebased_head_still_red_with_opt_out_label_consumes_marker_disarms_and_s
     let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-red-opt-out", pr_url, false, false);
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
     expect_rebasing_reply(&sink).await;
     wait_until("opt-out rebase armed", || {
         state
@@ -2564,14 +2394,7 @@ async fn ci_merge_rebase_refusal_outcomes_leave_expected_card_state() {
         }
 
         let sink = make_session_sink();
-        handle_merge_when_ready(
-            dispatch_ctx(&state, &sink),
-            FrontendRequest::MergeWhenReady {
-                work_item_id: chore_id.clone(),
-                confirmed_revisions: vec![],
-            },
-        )
-        .await;
+        handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
         expect_rebasing_reply(&sink).await;
 
         wait_until("refusal outcome settled on card", || {
@@ -2732,14 +2555,7 @@ async fn late_arm_failure_after_ci_unblocks_files_attention_item() {
     let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-late-arm-fail", pr_url, false, false);
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
     expect_rebasing_reply(&sink).await;
     tokio::time::timeout(Duration::from_secs(5), rebase_entered.notified())
         .await
@@ -2780,10 +2596,7 @@ async fn late_arm_failure_after_ci_unblocks_files_attention_item() {
     let retry_sink = make_session_sink();
     handle_merge_when_ready(
         dispatch_ctx(&state, &retry_sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
+        merge_when_ready_request(chore_id.clone()),
     )
     .await;
 
@@ -2825,14 +2638,7 @@ async fn progress_write_after_ci_unblocks_files_no_attention_item() {
     let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-progress-unblocked", pr_url, false, false);
     let sink = make_session_sink();
 
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
 
     // Pause in `is_pr_behind_base`, before `publish_ci_rebase_progress` runs.
     tokio::time::timeout(Duration::from_secs(5), behind_entered.notified())
@@ -2907,10 +2713,7 @@ async fn press_merge_with_active_intent(
     let sink = make_session_sink();
     handle_merge_when_ready(
         dispatch_ctx(state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.to_owned(),
-            confirmed_revisions: vec![],
-        },
+        merge_when_ready_request(chore_id.to_owned()),
     )
     .await;
     tokio::time::timeout(Duration::from_secs(5), sink.next())

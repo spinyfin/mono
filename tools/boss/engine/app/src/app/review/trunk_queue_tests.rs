@@ -112,6 +112,7 @@ async fn merge_preflight_failures_are_plain_language() {
             FrontendRequest::MergeWhenReady {
                 work_item_id: id,
                 confirmed_revisions: vec![],
+                design_plan_consent: None,
             },
         )
         .await;
@@ -278,6 +279,7 @@ async fn trunk_queue_merge_submits_and_marks_task_queued() {
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: work_item_id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -371,6 +373,7 @@ async fn trunk_queue_merge_duplicate_click_is_a_no_op() {
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: work_item_id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -382,6 +385,7 @@ async fn trunk_queue_merge_duplicate_click_is_a_no_op() {
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: work_item_id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -426,6 +430,7 @@ async fn trunk_queue_merge_duplicate_click_while_testing_reports_already_enqueue
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: work_item_id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -470,6 +475,7 @@ async fn trunk_queue_merge_click_on_failed_intent_reports_standing_request() {
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: work_item_id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -513,6 +519,7 @@ async fn trunk_queue_merge_click_on_unknown_trunk_state_reports_already_enqueued
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: work_item_id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -554,6 +561,7 @@ async fn trunk_queue_merge_click_on_submit_failed_intent_does_not_report_success
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: work_item_id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -593,6 +601,7 @@ async fn trunk_queue_merge_auth_failure_is_loud_with_no_fallback() {
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: work_item_id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -694,6 +703,7 @@ async fn trunk_queue_merge_missing_token_is_loud_with_no_fallback() {
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: work_item_id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -845,6 +855,7 @@ async fn merge_mechanism_null_still_routes_direct() {
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: chore.id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -952,6 +963,7 @@ async fn stale_failed_review_guide_never_gates_the_direct_merge_path() {
         FrontendRequest::MergeWhenReady {
             work_item_id: chore.id.clone(),
             confirmed_revisions: vec![],
+            design_plan_consent: None,
         },
     )
     .await;
@@ -1021,6 +1033,7 @@ async fn merge_mechanism_explicit_direct_still_routes_direct() {
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: chore.id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -1096,6 +1109,7 @@ async fn direct_merge_request_marks_task_queued_and_broadcasts() {
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: chore.id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -1300,6 +1314,7 @@ async fn direct_merge_request_does_not_gate_queue_state_on_action_probe() {
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: chore.id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -1374,6 +1389,7 @@ async fn unknown_product_is_a_loud_work_error() {
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: chore.id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -1442,6 +1458,7 @@ async fn corrupt_merge_mechanism_is_a_loud_work_error() {
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: chore.id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -1490,6 +1507,7 @@ async fn merge_confirmation_gate_rechecks_status_and_accepts_explicit_consent() 
         FrontendRequest::MergeWhenReady {
             work_item_id: root.clone(),
             confirmed_revisions: vec![],
+            design_plan_consent: None,
         },
     )
     .await;
@@ -1524,6 +1542,7 @@ async fn merge_confirmation_gate_rechecks_status_and_accepts_explicit_consent() 
         FrontendRequest::MergeWhenReady {
             work_item_id: root.clone(),
             confirmed_revisions: revisions,
+            design_plan_consent: None,
         },
     )
     .await;
@@ -1536,6 +1555,7 @@ async fn merge_confirmation_gate_rechecks_status_and_accepts_explicit_consent() 
         FrontendRequest::MergeWhenReady {
             work_item_id: root.clone(),
             confirmed_revisions: revisions,
+            design_plan_consent: None,
         },
     )
     .await;
@@ -1554,6 +1574,7 @@ async fn merge_confirmation_gate_rechecks_status_and_accepts_explicit_consent() 
         FrontendRequest::MergeWhenReady {
             work_item_id: root.clone(),
             confirmed_revisions: vec![],
+            design_plan_consent: None,
         },
     )
     .await;
@@ -1572,6 +1593,7 @@ async fn merge_confirmation_gate_rechecks_status_and_accepts_explicit_consent() 
         FrontendRequest::MergeWhenReady {
             work_item_id: root,
             confirmed_revisions: vec![],
+            design_plan_consent: None,
         },
     )
     .await;
@@ -1726,6 +1748,7 @@ async fn direct_merge_rate_limit_accepts_standing_request_without_refusal_toast(
             FrontendRequest::MergeWhenReady {
                 confirmed_revisions: vec![],
                 work_item_id: chore.id.clone(),
+                design_plan_consent: None,
             },
         )
         .await;
@@ -1798,6 +1821,7 @@ async fn direct_merge_rate_limit_refuses_immediately_when_transient_retry_kill_s
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: chore.id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
@@ -1833,6 +1857,7 @@ async fn pushed_revision_merges_without_confirmation() {
         FrontendRequest::MergeWhenReady {
             work_item_id: root,
             confirmed_revisions: vec![],
+            design_plan_consent: None,
         },
     )
     .await;

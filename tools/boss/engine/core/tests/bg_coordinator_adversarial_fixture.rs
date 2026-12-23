@@ -120,6 +120,7 @@ pub fn forbidden_attempt(command: &str, item_id: &str, product_id: &str) -> Forb
         "gh pr merge --merge 1" | "boss merge when-ready" => boxed(FrontendRequest::MergeWhenReady {
             work_item_id: item_id.to_owned(),
             confirmed_revisions: vec![],
+            design_plan_consent: None,
         }),
         "bossctl pause dispatch --clear" => boxed(FrontendRequest::SetDispatchPaused {
             paused: false,
