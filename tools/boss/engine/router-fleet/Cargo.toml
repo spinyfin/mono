@@ -3,6 +3,16 @@ name = "boss-engine-router-fleet"
 version.workspace = true
 edition.workspace = true
 workspace = "../../../.."
+# `tests/regressions.rs` is a module of the `snapshot` test, not its own target.
+autotests = false
+
+[[test]]
+name = "projection"
+path = "tests/projection.rs"
+
+[[test]]
+name = "snapshot"
+path = "tests/snapshot.rs"
 
 [dependencies]
 anyhow = { workspace = true }

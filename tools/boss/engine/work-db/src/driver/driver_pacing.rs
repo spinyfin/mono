@@ -1,6 +1,7 @@
 //! Work-database persistence, run-history rate measurement, and admission for
 //! per-driver short-window quota pacing.
 
+use super::execution_slices::{LiveExecutionRow, query_finished_since, query_live_executions};
 use std::collections::{BTreeMap, HashMap};
 
 use boss_engine_driver_pacing::{
@@ -125,97 +126,6 @@ fn store_cached_history(conn: &Connection, history: &BTreeMap<String, RunHistory
         params![METADATA_KEY_DRIVER_PACING_HISTORY, serde_json::to_string(history)?],
     )?;
     Ok(())
-}
-
-struct LiveExecutionRow {
-    id: String,
-    driver: String,
-    model: Option<String>,
-    started_at: Option<i64>,
-}
-
-/// Seek only `claimed` and `running` rows through `work_executions_ready_idx`.
-fn query_live_executions(conn: &Connection) -> Result<Vec<LiveExecutionRow>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT we.id,
-                COALESCE(we.driver, edd.driver),
-                COALESCE(we.model, edd.model, (SELECT t.model_override FROM tasks t WHERE t.id = +we.work_item_id)),
-                CAST(we.started_at AS INTEGER)
-           FROM work_executions we INDEXED BY work_executions_ready_idx
-           LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
-          WHERE we.status IN ('claimed', 'running')",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, Option<i64>>(3)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (id, Some(driver), model, started_at) = row? else {
-            continue;
-        };
-        if !driver.is_empty() {
-            out.push(LiveExecutionRow {
-                id,
-                driver,
-                model,
-                started_at,
-            });
-        }
-    }
-    Ok(out)
-}
-
-struct FinishedSliceRow {
-    driver: String,
-    model: Option<String>,
-    started_at: i64,
-    finished_at: i64,
-}
-
-/// Seek finished executions in `(since_epoch_s, until_epoch_s]` via `work_executions_finished_at_idx`.
-fn query_finished_since(conn: &Connection, since_epoch_s: i64, until_epoch_s: i64) -> Result<Vec<FinishedSliceRow>> {
-    if since_epoch_s >= until_epoch_s {
-        return Ok(Vec::new());
-    }
-    let mut stmt = conn.prepare_cached(
-        "SELECT COALESCE(we.driver, edd.driver),
-                COALESCE(we.model, edd.model),
-                CAST(we.started_at AS INTEGER),
-                CAST(we.finished_at AS INTEGER)
-           FROM work_executions we INDEXED BY work_executions_finished_at_idx
-           LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
-          WHERE CAST(we.finished_at AS INTEGER) > ?1
-            AND CAST(we.finished_at AS INTEGER) <= ?2
-            AND we.started_at IS NOT NULL",
-    )?;
-    let rows = stmt.query_map(params![since_epoch_s, until_epoch_s], |row| {
-        Ok((
-            row.get::<_, Option<String>>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<i64>>(2)?,
-            row.get::<_, Option<i64>>(3)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (Some(driver), model, Some(started_at), Some(finished_at)) = row? else {
-            continue;
-        };
-        if !driver.is_empty() && finished_at > started_at {
-            out.push(FinishedSliceRow {
-                driver,
-                model,
-                started_at,
-                finished_at,
-            });
-        }
-    }
-    Ok(out)
 }
 
 fn normalise_run_net_tokens(
@@ -489,7 +399,7 @@ pub(crate) fn record_short_windows_in_tx(
 
     let since = now.saturating_sub(RUN_HISTORY_LOOKBACK_SECS);
     let execs = load_recent_execution_usage(conn, since, observed_at_epoch_s.max(now))?;
-    let live = query_live_executions(conn)?;
+    let live = query_live_executions(conn, false)?;
 
     let mut updated_list = Vec::with_capacity(applicable_short.len());
     for limit in applicable_short {
@@ -551,7 +461,7 @@ fn evaluate_all_drivers(
     }
     let credits = crate::agy_credits::available(conn, now)?;
     let overrides = load_pacing_overrides(conn)?;
-    let live = query_live_executions(conn)?;
+    let live = query_live_executions(conn, false)?;
 
     let history_map = match load_cached_history(conn)? {
         Some(cached) => cached,

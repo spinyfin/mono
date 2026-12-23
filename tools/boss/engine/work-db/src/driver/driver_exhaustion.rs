@@ -66,7 +66,7 @@ pub struct DriverExhaustion {
 }
 
 impl DriverExhaustion {
-    fn covered_by_credits(&self) -> bool {
+    pub(crate) fn covered_by_credits(&self) -> bool {
         self.credits_available
             && !self.refusal_on_credits
             && !boss_engine_driver::provider_limit::is_auth_refusal_text(self.effective_refusal_message())
@@ -297,6 +297,10 @@ impl std::fmt::Display for DriverAllocationWait {
 impl std::error::Error for DriverAllocationWait {}
 
 pub(crate) fn load_exhaustion(conn: &Connection) -> Result<BTreeMap<String, DriverExhaustion>> {
+    load_exhaustion_at(conn, boss_engine_utils::epoch_time::now_epoch_secs())
+}
+
+pub(crate) fn load_exhaustion_at(conn: &Connection, now: i64) -> Result<BTreeMap<String, DriverExhaustion>> {
     let raw: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [KEY], |r| r.get(0))
         .optional()?;
@@ -304,7 +308,7 @@ pub(crate) fn load_exhaustion(conn: &Connection) -> Result<BTreeMap<String, Driv
         .map(|raw| serde_json::from_str(&raw))
         .transpose()?
         .unwrap_or_default();
-    let credits = crate::agy_credits::available(conn, boss_engine_utils::epoch_time::now_epoch_secs())?;
+    let credits = crate::agy_credits::available(conn, now)?;
     for (driver, entry) in &mut entries {
         entry.credits_available = credits.get(driver).copied().unwrap_or(false);
     }
@@ -450,9 +454,12 @@ fn probe_owner_state(conn: &Connection, execution_id: &str) -> Result<ProbeOwner
 /// Pure projection of the stored exhaustion map after applying probe-owner
 /// reconciliation; the flag says whether the projection differs from storage.
 /// It never writes, so presentation reads cannot race transactional writers.
-fn reconcile_view(conn: &Connection) -> Result<(BTreeMap<String, DriverExhaustion>, bool)> {
-    let mut entries = load_exhaustion(conn)?;
-    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+pub(crate) fn reconcile_view(conn: &Connection) -> Result<(BTreeMap<String, DriverExhaustion>, bool)> {
+    reconcile_view_at(conn, boss_engine_utils::epoch_time::now_epoch_secs())
+}
+
+pub(crate) fn reconcile_view_at(conn: &Connection, now: i64) -> Result<(BTreeMap<String, DriverExhaustion>, bool)> {
+    let mut entries = load_exhaustion_at(conn, now)?;
     let mut changed = false;
     let mut clear = Vec::new();
     for (driver, entry) in entries.iter_mut() {

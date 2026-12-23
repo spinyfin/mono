@@ -801,6 +801,15 @@ pub(crate) fn status(conn: &Connection, now: i64) -> Result<Option<KiroConcurren
     Ok(Some(snapshot(&state, occupancy)))
 }
 
+/// Recover the cap in memory for observational snapshots, without writing metadata.
+pub(crate) fn projected_status(conn: &Connection, now: i64) -> Result<Option<KiroConcurrencyLimit>> {
+    let config = load_config(conn)?;
+    let Some(state) = load_state(conn)?.and_then(|state| recover(state, now, &config)) else {
+        return Ok(None);
+    };
+    Ok(Some(snapshot(&state, kiro_occupancy(conn, None)?)))
+}
+
 /// True when `execution_id` must not newly start as Kiro.
 pub(crate) fn at_limit(
     conn: &Connection,

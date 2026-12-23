@@ -526,7 +526,7 @@ fn projected_usage(
         .map(|total| total.saturating_add(extra_milli));
     let mut used_bps = window.used_bps;
     if window.status == SampleStatus::Stale {
-        let seconds = consumers_worker_seconds(fleet, id, policy);
+        let seconds = consumers_worker_seconds(fleet, id, window, policy);
         if id == AllowanceId::KiroPlan {
             if let (Some(used), Some(burn)) = (used_milli, credit_burn(id, window, fleet, policy)) {
                 let added = u64::from(burn).saturating_mul(seconds) / 3_600;
@@ -552,18 +552,24 @@ fn projected_usage(
     (used_bps, used_milli, effective_total)
 }
 
-fn consumers_worker_seconds(fleet: &FleetSnapshot, id: AllowanceId, policy: &Policy) -> u64 {
+fn consumers_worker_seconds(fleet: &FleetSnapshot, id: AllowanceId, window: &QuotaWindow, policy: &Policy) -> u64 {
     id.consumers()
         .iter()
         .filter(|driver| {
             !(id == AllowanceId::Gemini && **driver == "agy-3p" && !policy.capacity.auxiliary_gemini_unmeasured)
         })
         .map(|driver| {
-            fleet
-                .drivers
-                .get(*driver)
-                .map(|state| state.worker_seconds_since_reading)
-                .unwrap_or(0)
+            window
+                .worker_seconds_by_consumer
+                .as_ref()
+                .map(|seconds| seconds.get(*driver).copied().unwrap_or(0))
+                .unwrap_or_else(|| {
+                    fleet
+                        .drivers
+                        .get(*driver)
+                        .map(|state| state.worker_seconds_since_reading)
+                        .unwrap_or(0)
+                })
         })
         .sum()
 }
