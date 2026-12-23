@@ -237,13 +237,20 @@ async fn classify_followup_sends_a_fenced_prompt_and_parses_the_reply() {
     let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert_eq!(body["model"], "claude-haiku-4-5-20251001");
     assert_eq!(body["max_tokens"], 1024);
-    assert_eq!(body["output_config"]["effort"], "low");
+    assert!(body.get("output_config").is_none(), "{body}");
     assert!(body.get("temperature").is_none(), "{body}");
     assert!(body.get("thinking").is_none(), "{body}");
     assert_eq!(body["messages"][0]["role"], "user");
     let prompt = body["messages"][0]["content"].as_str().unwrap();
     assert!(prompt.contains("File three cleanup chores"));
     assert!(prompt.contains(&format!("<<<END {}>>>", nonce_of(prompt))));
+}
+
+#[test]
+fn classifier_request_omits_effort_for_haiku_4_5() {
+    let body = serde_json::to_value(classifier_request("claude-haiku-4-5-20251001", "classify this")).unwrap();
+    assert_eq!(body["model"], "claude-haiku-4-5-20251001");
+    assert!(body.get("output_config").is_none(), "{body}");
 }
 
 #[test]

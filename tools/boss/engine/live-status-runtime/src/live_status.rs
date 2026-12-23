@@ -628,7 +628,7 @@ pub fn summary_request(model: &str, system: String, user: String) -> MessagesReq
         .messages(vec![Message::user(user)])
         .tools(status_tool_definitions())
         .tool_choice(serde_json::json!({"type": "tool", "name": STATUS_TOOL_NAME}))
-        .output_config(serde_json::json!({ "effort": "low" }))
+        .maybe_output_config(claude_client::low_effort_output_config(model))
         .build()
 }
 
@@ -1126,6 +1126,14 @@ mod tests {
         assert!(body.get("thinking").is_none(), "{body}");
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["model"], SUMMARY_MODEL);
+    }
+
+    #[test]
+    fn summary_request_omits_effort_for_haiku_4_5() {
+        let request = summary_request("claude-haiku-4-5-20251001", "system".into(), "user".into());
+        let body = serde_json::to_value(request).unwrap();
+        assert_eq!(body["model"], "claude-haiku-4-5-20251001");
+        assert!(body.get("output_config").is_none(), "{body}");
     }
 
     #[test]

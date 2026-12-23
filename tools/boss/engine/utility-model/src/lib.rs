@@ -83,14 +83,16 @@ use std::sync::{Arc, OnceLock};
 
 pub mod anthropic;
 mod error;
+mod haiku_switch;
 pub mod selection;
 mod task;
 mod usage;
 
 pub use anthropic::AnthropicUtilityModel;
 pub use error::UtilityModelError;
+pub use haiku_switch::HaikuSwitchUtilityModel;
 pub use selection::{ProviderSelection, ProviderSource, select};
-pub use task::{ALL_TASKS, UtilityModelFamily, UtilityTask};
+pub use task::{ALL_TASKS, PREVIOUS_HAIKU_MODEL, UtilityModelFamily, UtilityTask};
 pub use usage::{CallMeter, MeteredCall, MeteredUtilityModel, UtilityAttribution, UtilityUsageSink};
 
 /// A resolved utility call: everything needed to issue one short completion,
@@ -134,6 +136,12 @@ pub trait UtilityModel: std::fmt::Debug + Send + Sync {
 
     /// Resolve endpoint + model + credential for one task.
     fn resolve(&self, task: UtilityTask) -> Result<UtilityCall, UtilityModelError>;
+
+    /// Whether an operator chose `task`'s model explicitly, so that nothing
+    /// downstream may replace it.
+    fn overrides_model(&self, _task: UtilityTask) -> bool {
+        false
+    }
 }
 
 static PROVIDER: OnceLock<Arc<dyn UtilityModel>> = OnceLock::new();

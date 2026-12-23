@@ -128,6 +128,10 @@ impl UtilityTask {
     }
 }
 
+/// The Haiku id that Haiku-family tasks fall back to while the current Haiku
+/// is switched off (see [`crate::HaikuSwitchUtilityModel`]).
+pub const PREVIOUS_HAIKU_MODEL: &str = "claude-haiku-4-5-20251001";
+
 /// A model family whose current exact Messages API id lives in one place.
 ///
 /// The Messages API accepts only exact ids, not a bare family name, so
@@ -177,6 +181,14 @@ mod tests {
             let expected = format!("BOSS_UTILITY_MODEL_{}", task.slug().to_uppercase());
             assert_eq!(task.model_env(), expected, "{task} model env drifted from its slug");
         }
+    }
+
+    /// Guards a Haiku id bump: without this, the new id would silently run at
+    /// the model's default effort.
+    #[test]
+    fn current_haiku_is_sent_low_effort() {
+        let model = UtilityModelFamily::Haiku.current_model();
+        assert!(boss_claude_client::low_effort_output_config(model).is_some(), "{model}");
     }
 
     #[test]

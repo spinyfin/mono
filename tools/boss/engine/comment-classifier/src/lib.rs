@@ -216,7 +216,7 @@ pub fn classifier_request(model: &str, prompt: String) -> MessagesRequest {
         .model(model)
         .max_tokens(CLASSIFIER_MAX_TOKENS)
         .messages(vec![Message::user(prompt)])
-        .output_config(serde_json::json!({ "effort": "low" }))
+        .maybe_output_config(claude_client::low_effort_output_config(model))
         .build()
 }
 
@@ -491,6 +491,13 @@ mod tests {
 
     fn parse_response(value: serde_json::Value) -> claude_client::MessagesResponse {
         serde_json::from_value(value).expect("valid MessagesResponse")
+    }
+
+    #[test]
+    fn classifier_request_omits_effort_for_haiku_4_5() {
+        let body = serde_json::to_value(classifier_request("claude-haiku-4-5-20251001", "classify this".into())).unwrap();
+        assert_eq!(body["model"], "claude-haiku-4-5-20251001");
+        assert!(body.get("output_config").is_none(), "{body}");
     }
 
     #[test]

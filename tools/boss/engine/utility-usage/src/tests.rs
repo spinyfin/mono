@@ -4,8 +4,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use boss_engine_utility_model::{AnthropicUtilityModel, UtilityAttribution, UtilityModel, UtilityTask};
-use boss_feature_flags::{FeatureFlagsStore, UTILITY_CALL_USAGE_RECORDING_FLAG};
+use boss_engine_utility_model::{
+    AnthropicUtilityModel, PREVIOUS_HAIKU_MODEL, UtilityAttribution, UtilityModel, UtilityTask,
+};
+use boss_feature_flags::{FeatureFlagsStore, UTILITY_CALL_USAGE_RECORDING_FLAG, UTILITY_HAIKU_5_5_FLAG};
 use boss_protocol::{CreateChoreInput, CreateProductInput};
 use boss_work_db::WorkDb;
 use boss_work_db_fixtures::WorkDbFixtures;
@@ -158,4 +160,17 @@ fn dropping_the_database_does_not_keep_it_alive_through_the_metered_wrapper() {
     drop(db);
     assert_eq!(weak.strong_count(), 0);
     let _held = utility;
+}
+
+#[tokio::test]
+async fn the_haiku_flag_moves_an_already_built_provider() {
+    let fixture = fixture().await;
+    let model = || fixture.utility.resolve(UtilityTask::LiveStatus).unwrap().model;
+    assert_eq!(model(), UtilityTask::LiveStatus.default_model());
+
+    fixture.flags.set(UTILITY_HAIKU_5_5_FLAG, false).unwrap();
+    assert_eq!(model(), PREVIOUS_HAIKU_MODEL);
+
+    fixture.flags.set(UTILITY_HAIKU_5_5_FLAG, true).unwrap();
+    assert_eq!(model(), UtilityTask::LiveStatus.default_model());
 }

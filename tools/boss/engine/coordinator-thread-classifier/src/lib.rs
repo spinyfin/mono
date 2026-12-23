@@ -263,7 +263,7 @@ pub fn classifier_request(model: &str, prompt: &str) -> MessagesRequest {
         .model(model)
         .max_tokens(MAX_TOKENS)
         .messages(vec![Message::user(prompt.to_owned())])
-        .output_config(serde_json::json!({ "effort": "low" }))
+        .maybe_output_config(claude_client::low_effort_output_config(model))
         .build()
 }
 

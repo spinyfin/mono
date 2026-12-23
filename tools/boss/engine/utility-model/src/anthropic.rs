@@ -34,6 +34,8 @@ pub const ENDPOINT_ENV: &str = "BOSS_UTILITY_MODEL_ENDPOINT";
 #[derive(Clone)]
 struct Entry {
     model: String,
+    /// `model` came from the task's `BOSS_UTILITY_MODEL_<TASK>`.
+    overridden: bool,
     api_key: Option<String>,
     /// Credential env vars consulted, in order, for this task. Carried so a
     /// missing-key error can name them instead of guessing.
@@ -75,9 +77,9 @@ impl AnthropicUtilityModel {
         let entries = ALL_TASKS
             .into_iter()
             .map(|task| {
-                let model = lookup(task.model_env())
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or_else(|| task.default_model().to_owned());
+                let chosen = lookup(task.model_env()).filter(|value| !value.trim().is_empty());
+                let overridden = chosen.is_some();
+                let model = chosen.unwrap_or_else(|| task.default_model().to_owned());
 
                 let mut tried: Vec<String> = Vec::with_capacity(2);
                 if let Some(name) = task.key_env() {
@@ -95,7 +97,15 @@ impl AnthropicUtilityModel {
                     claude_client::resolve_api_key_from(task.key_env(), claude_client::DEFAULT_API_KEY_ENV, &lookup)
                         .or_else(|| base_api_key.clone());
 
-                (task, Entry { model, api_key, tried })
+                (
+                    task,
+                    Entry {
+                        model,
+                        overridden,
+                        api_key,
+                        tried,
+                    },
+                )
             })
             .collect();
 
@@ -130,6 +140,10 @@ impl fmt::Debug for AnthropicUtilityModel {
 impl UtilityModel for AnthropicUtilityModel {
     fn provider_id(&self) -> &str {
         PROVIDER_ID
+    }
+
+    fn overrides_model(&self, task: UtilityTask) -> bool {
+        self.entries.get(&task).is_some_and(|entry| entry.overridden)
     }
 
     fn resolve(&self, task: UtilityTask) -> Result<UtilityCall, UtilityModelError> {
