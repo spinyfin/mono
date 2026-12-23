@@ -65,7 +65,7 @@ enum CoordinatorChatGrowingRowsFixture {
         let model = CoordinatorChatModel(publishInterval: .zero)
         model.appSessionRegistered()
         model.loadFixture(items: sessionItems(count: historyItems), failureReason: failureReason)
-        model.sendMessage = { _, clientMessageId, _ in "request-\(clientMessageId)" }
+        model.sendMessage = { _, clientMessageId, _, _ in "request-\(clientMessageId)" }
         return model
     }
 

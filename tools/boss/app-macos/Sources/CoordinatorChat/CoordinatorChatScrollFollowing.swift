@@ -18,7 +18,11 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
     let appendedMessageTarget: String?
     let contentVersion: UInt64
     let sendVersion: UInt64
+    var pendingJump: CoordinatorChatScrollJump?
+    var canJumpToEntry: (String) -> Bool = { _ in true }
+    var onJumpConsumed: @MainActor () -> Void = {}
     var onNearTop: @MainActor () -> Void = {}
+    var onFollowStateChanged: @MainActor (Bool) -> Void = { _ in }
 
     func body(content: Content) -> some View {
         content
@@ -47,6 +51,10 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 renderProbe?.scrollToEdge = { edge in
                     follow.trace("probe anchor=\(edge)")
                     position.scrollTo(edge: edge)
+                }
+                onFollowStateChanged(follow.isFollowing)
+                if let pendingJump {
+                    applyJump(pendingJump)
                 }
             }
             .onDisappear {
@@ -78,8 +86,15 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                     requestTarget(trigger: "idle")
                 }
             }
+            .onChange(of: follow.isFollowing) { _, isFollowing in
+                onFollowStateChanged(isFollowing)
+            }
             .onChange(of: contentVersion, initial: true) { _, next in
                 latestContentVersion = next
+                if let pendingJump {
+                    applyJump(pendingJump)
+                    return
+                }
                 pendingMessageTarget = appendedMessageTarget
                 requestTarget(trigger: "content", resetToTarget: true)
             }
@@ -95,6 +110,39 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
             .onChange(of: position) { _, next in
                 follow.trace("positionChanged viewID=\(next.viewID(type: String.self) ?? "nil") edge=\(String(describing: next.edge)) byUser=\(next.isPositionedByUser)")
             }
+            .onChange(of: pendingJump) { _, jump in
+                guard let jump else { return }
+                applyJump(jump)
+            }
+    }
+
+    private func applyJump(_ jump: CoordinatorChatScrollJump) {
+        follow.trace("jump \(String(describing: jump))")
+        switch jump {
+        case .pinToBottom:
+            follow.pinToBottom()
+            pendingMessageTarget = nil
+            requestTarget(trigger: "filter-pin", resetToTarget: true)
+            onJumpConsumed()
+        case let .entry(id, alignTop):
+            guard canJumpToEntry(id) else {
+                follow.pauseFollowing()
+                return
+            }
+            follow.pauseFollowing()
+            pendingMessageTarget = nil
+            followsMeasuredEdge = false
+            catchUpAtMeasuredEdge = false
+            follow.scheduleExplicitJump(
+                scroll: {
+                    renderProbe?.scrollCommands += 1
+                    position.scrollTo(id: id, anchor: alignTop ? .top : .center)
+                },
+                onApplied: {
+                    onJumpConsumed()
+                }
+            )
+        }
     }
 
     private func requestTarget(trigger: String, resetToTarget: Bool = false) {

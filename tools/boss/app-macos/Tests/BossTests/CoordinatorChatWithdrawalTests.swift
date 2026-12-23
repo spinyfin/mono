@@ -158,7 +158,7 @@ final class CoordinatorChatWithdrawalTests: XCTestCase {
             )
         )), requestId: nil)
         model.fetch = { _ in XCTFail("Acknowledgement must not fetch an intact stream"); return nil }
-        model.sendMessage = { _, _, _ in "send" }
+        model.sendMessage = { _, _, _, _ in "send" }
         model.makeClientMessageId = { "new-message" }
         XCTAssertTrue(model.send(text: "One more message"))
         model.apply(.sent(clientMessageId: "new-message"), requestId: "send")
@@ -172,7 +172,7 @@ final class CoordinatorChatWithdrawalTests: XCTestCase {
         var fetches = 0
         model.fetch = { _ in fetches += 1; return "fetch-\(fetches)" }
         model.appSessionRegistered()
-        model.sendMessage = { _, _, _ in "send" }
+        model.sendMessage = { _, _, _, _ in "send" }
         model.makeClientMessageId = { "new-message" }
         XCTAssertTrue(model.send(text: "One more message"))
         model.apply(.sent(clientMessageId: "new-message"), requestId: "send")

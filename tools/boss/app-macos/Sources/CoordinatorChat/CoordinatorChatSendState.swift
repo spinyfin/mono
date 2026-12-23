@@ -33,6 +33,8 @@ struct CoordinatorChatOutgoingMessage: Identifiable, Equatable, Sendable {
     var cancellationAllowed = false
     var generation: String? = nil
     var attachments: [CoordinatorChatDraftAttachment] = []
+    /// Thread the composer was filtering to when this send left, if any.
+    var threadId: String? = nil
 
     var id: String { clientMessageId }
 }
@@ -76,7 +78,8 @@ struct CoordinatorChatSendLedger: Equatable, Sendable {
         clientMessageId: String,
         text: String,
         attachments: [CoordinatorChatDraftAttachment] = [],
-        generation: String? = nil
+        generation: String? = nil,
+        threadId: String? = nil
     ) {
         if let index = messages.firstIndex(where: { $0.clientMessageId == clientMessageId }) {
             messages[index].status = .pending
@@ -84,13 +87,17 @@ struct CoordinatorChatSendLedger: Equatable, Sendable {
             if !attachments.isEmpty {
                 messages[index].attachments = attachments
             }
+            if threadId != nil {
+                messages[index].threadId = threadId
+            }
         } else {
             messages.append(CoordinatorChatOutgoingMessage(
                 clientMessageId: clientMessageId,
                 text: text,
                 status: .pending,
                 generation: generation,
-                attachments: attachments
+                attachments: attachments,
+                threadId: threadId
             ))
         }
     }

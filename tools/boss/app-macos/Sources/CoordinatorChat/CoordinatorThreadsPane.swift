@@ -10,6 +10,10 @@ import SwiftUI
 /// bar keeps the "Closed" popover reachable.
 struct CoordinatorThreadsPane: View {
     @ObservedObject var threads: CoordinatorThreadsModel
+    /// Thread currently filtering the timeline, when one is selected.
+    var selectedThreadID: String? = nil
+    /// Owner tap on a pane row. Defaults to marking a reported thread seen.
+    var onSelectThread: ((CoordinatorThreadSummary) -> Void)? = nil
     /// Reveals a linked project or work item in the board (canonical id).
     var onReveal: (String) -> Void = { _ in }
 
@@ -70,7 +74,14 @@ struct CoordinatorThreadsPane: View {
                                     isProject: link.kind == .project
                                 )
                             },
-                            onSelect: { threads.markSeen(thread) },
+                            isSelected: thread.id == selectedThreadID,
+                            onSelect: {
+                                if let onSelectThread {
+                                    onSelectThread(thread)
+                                } else {
+                                    threads.markSeen(thread)
+                                }
+                            },
                             onReveal: { id in
                                 threads.markSeen(thread)
                                 onReveal(id)
@@ -114,7 +125,10 @@ struct CoordinatorThreadsPane: View {
         .help("Search and reopen closed threads")
         .accessibilityIdentifier("coordinator-threads-closed-button")
         .popover(isPresented: $showingClosed, arrowEdge: .bottom) {
-            CoordinatorClosedThreadsPopover(threads: threads)
+            CoordinatorClosedThreadsPopover(
+                threads: threads,
+                onSelectThread: onSelectThread
+            )
         }
     }
 
@@ -157,6 +171,7 @@ struct CoordinatorThreadRow: View {
     /// Slugs of the other products this thread belongs to, for `+ <slug>`.
     let otherProducts: [String]
     let chips: [Chip]
+    var isSelected = false
     var onSelect: () -> Void = {}
     var onReveal: (String) -> Void = { _ in }
     var onClose: () -> Void = {}
@@ -219,6 +234,7 @@ struct CoordinatorThreadRow: View {
         }
         .padding(.horizontal, 10)
         .frame(height: CoordinatorThreadsPane.rowHeight)
+        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
         .accessibilityElement(children: .contain)
@@ -275,12 +291,18 @@ struct CoordinatorThreadRow: View {
 /// Reopen action.
 struct CoordinatorClosedThreadsPopover: View {
     @ObservedObject var threads: CoordinatorThreadsModel
+    var onSelectThread: ((CoordinatorThreadSummary) -> Void)? = nil
     @State private var search: String
 
     private static let searchDebounce: Duration = .milliseconds(250)
 
-    init(threads: CoordinatorThreadsModel, initialSearch: String = "") {
+    init(
+        threads: CoordinatorThreadsModel,
+        initialSearch: String = "",
+        onSelectThread: ((CoordinatorThreadSummary) -> Void)? = nil
+    ) {
         self.threads = threads
+        self.onSelectThread = onSelectThread
         _search = State(initialValue: initialSearch)
     }
 
@@ -357,6 +379,11 @@ struct CoordinatorClosedThreadsPopover: View {
             .accessibilityIdentifier("coordinator-thread-reopen-\(thread.id)")
         }
         .frame(height: Self.rowHeight)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onSelectThread?(thread)
+        }
+        .accessibilityIdentifier("coordinator-thread-closed-row-\(thread.id)")
     }
 
     private func detail(for thread: CoordinatorThreadSummary) -> String {

@@ -13,6 +13,8 @@ struct CoordinatorChatBackgroundAgentEntry: Identifiable, Equatable, Sendable {
     let endedTsMs: UInt64?
     let durationMs: UInt64?
     let latestActivity: String?
+    /// Durable chat identity of the agent item, for thread pills.
+    var itemUid: String? = nil
 
     var isRunning: Bool { status == .running }
 
@@ -85,7 +87,7 @@ struct CoordinatorChatBackgroundAgentsSnapshot: Equatable, Sendable {
     var isEmpty: Bool { running.isEmpty && recent.isEmpty }
 
     /// Lists the agents the status row counts (`isBackgroundListed`).
-    static func make(items: [CoordinatorChatItem], nowMs: UInt64) -> Self {
+    static func make(items: [CoordinatorChatItem], nowMs: UInt64, liveSessionId: String? = nil) -> Self {
         var running: [CoordinatorChatBackgroundAgentEntry] = []
         var recent: [CoordinatorChatBackgroundAgentEntry] = []
         for item in items {
@@ -110,7 +112,8 @@ struct CoordinatorChatBackgroundAgentsSnapshot: Equatable, Sendable {
                 latestActivity: agent.latestActivity
                     ?? CoordinatorChatAgentItem.latestToolTitle(
                         in: CoordinatorChatAgentItem.descendants(of: item, in: items)
-                    )
+                    ),
+                itemUid: liveSessionId.map { "\($0):\(item.id)" }
             )
             if isFinished { recent.append(entry) } else { running.append(entry) }
         }
@@ -122,7 +125,12 @@ struct CoordinatorChatBackgroundAgentsSnapshot: Equatable, Sendable {
 
 extension CoordinatorChatModel {
     func backgroundAgentsSnapshot(now: Date = .now) -> CoordinatorChatBackgroundAgentsSnapshot {
-        .make(items: items, nowMs: UInt64(max(0, now.timeIntervalSince1970 * 1_000)))
+        let liveSessionId = generation.flatMap { $0.isEmpty ? nil : "gen:\($0)" }
+        return .make(
+            items: items,
+            nowMs: UInt64(max(0, now.timeIntervalSince1970 * 1_000)),
+            liveSessionId: liveSessionId
+        )
     }
 }
 
@@ -131,13 +139,25 @@ extension CoordinatorChatModel {
 /// Live popover content for the status row's "N background agents running"
 /// control. Reads the model on every tick so rows update while it is open.
 struct CoordinatorChatBackgroundAgentsPopover: View {
+    @Environment(\.coordinatorChatTailFollowControl) private var tailFollowControl
     @ObservedObject var model: CoordinatorChatModel
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             CoordinatorChatBackgroundAgentsList(
                 snapshot: model.backgroundAgentsSnapshot(now: context.date),
-                now: context.date
+                now: context.date,
+                badgesFor: { uid in model.threadBadges(forItemUid: uid) },
+                onSelectThread: { threadId in
+                    if let tailFollowControl {
+                        model.selectThreadFilter(
+                            threadId,
+                            unfilteredSnapshot: tailFollowControl.captureScrollSnapshot()
+                        )
+                    } else {
+                        model.selectThreadFilter(threadId)
+                    }
+                }
             )
         }
     }
@@ -177,6 +197,8 @@ struct CoordinatorChatBackgroundAgentsList: View {
 
     let snapshot: CoordinatorChatBackgroundAgentsSnapshot
     let now: Date
+    var badgesFor: (String) -> [CoordinatorChatThreadBadge] = { _ in [] }
+    var onSelectThread: (String) -> Void = { _ in }
 
     var body: some View {
         ScrollView {
@@ -191,7 +213,13 @@ struct CoordinatorChatBackgroundAgentsList: View {
                 }
                 ForEach(Array(snapshot.running.enumerated()), id: \.element.id) { index, entry in
                     if index > 0 { Divider() }
-                    CoordinatorChatBackgroundAgentRowView(entry: entry, now: now, isDimmed: false)
+                    CoordinatorChatBackgroundAgentRowView(
+                        entry: entry,
+                        now: now,
+                        isDimmed: false,
+                        badges: entry.itemUid.map(badgesFor) ?? [],
+                        onSelectThread: onSelectThread
+                    )
                 }
                 if !snapshot.recent.isEmpty {
                     if !snapshot.running.isEmpty { Divider() }
@@ -203,7 +231,13 @@ struct CoordinatorChatBackgroundAgentsList: View {
                         .padding(.bottom, 2)
                     ForEach(Array(snapshot.recent.enumerated()), id: \.element.id) { index, entry in
                         if index > 0 { Divider() }
-                        CoordinatorChatBackgroundAgentRowView(entry: entry, now: now, isDimmed: true)
+                        CoordinatorChatBackgroundAgentRowView(
+                            entry: entry,
+                            now: now,
+                            isDimmed: true,
+                            badges: entry.itemUid.map(badgesFor) ?? [],
+                            onSelectThread: onSelectThread
+                        )
                     }
                 }
             }
@@ -220,6 +254,8 @@ struct CoordinatorChatBackgroundAgentRowView: View {
     let entry: CoordinatorChatBackgroundAgentEntry
     let now: Date
     let isDimmed: Bool
+    var badges: [CoordinatorChatThreadBadge] = []
+    var onSelectThread: (String) -> Void = { _ in }
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
@@ -247,6 +283,10 @@ struct CoordinatorChatBackgroundAgentRowView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
+                CoordinatorChatThreadBadgeStrip(
+                    badges: badges,
+                    onSelect: onSelectThread
+                )
             }
             Spacer(minLength: 0)
         }

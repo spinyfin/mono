@@ -22,7 +22,7 @@ final class CoordinatorChatSendStateTests: XCTestCase {
             wire.fetches.append(afterSeq)
             return "fetch-\(wire.fetches.count)"
         }
-        model.sendMessage = { text, id, attachments in
+        model.sendMessage = { text, id, attachments, _ in
             if wire.failSends { return nil }
             counter += 1
             let requestId = "send-\(counter)"
@@ -171,7 +171,7 @@ final class CoordinatorChatSendStateTests: XCTestCase {
     func testSendRefusedWithoutLiveBackendKeepsTheDraft() {
         let model = CoordinatorChatModel()
         var sendCount = 0
-        model.sendMessage = { _, _, _ in
+        model.sendMessage = { _, _, _, _ in
             sendCount += 1
             return "r"
         }

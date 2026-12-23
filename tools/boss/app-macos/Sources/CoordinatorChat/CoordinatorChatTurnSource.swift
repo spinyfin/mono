@@ -284,6 +284,10 @@ struct CoordinatorChatTurnSource: Equatable {
 struct CoordinatorChatTurnSourceView: View {
     let source: CoordinatorChatTurnSource
     var hasResponse = true
+    var threadBadges: [CoordinatorChatThreadBadge] = []
+    var showsJumpToFullChat = false
+    var onSelectThread: (String) -> Void = { _ in }
+    var onShowInFullChat: () -> Void = {}
     @Environment(\.coordinatorChatDetailsStartExpanded) private var startsExpanded
     @State private var expansion: Bool?
     private var expanded: Bool { expansion ?? startsExpanded }
@@ -310,6 +314,12 @@ struct CoordinatorChatTurnSourceView: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            CoordinatorChatThreadBadgeStrip(
+                badges: threadBadges,
+                showsJumpToFullChat: showsJumpToFullChat,
+                onSelect: onSelectThread,
+                onShowInFullChat: onShowInFullChat
+            )
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)

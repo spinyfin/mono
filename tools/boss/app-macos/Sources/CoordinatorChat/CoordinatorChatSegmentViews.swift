@@ -31,6 +31,8 @@ struct CoordinatorChatRenderedTimelineRow: Identifiable, Equatable {
     let generation: String?
     let permissionAnswer: CoordinatorChatPermissionAnswerState?
     let canAnswerPermission: Bool
+    var threadBadges: [CoordinatorChatThreadBadge] = []
+    var showsJumpToFullChat = false
 
     var id: String { entry.id }
 
@@ -40,6 +42,8 @@ struct CoordinatorChatRenderedTimelineRow: Identifiable, Equatable {
                 && lhsBox === rhsBox
                 && lhs.coordinatorIsWaiting == rhs.coordinatorIsWaiting
                 && lhs.generation == rhs.generation
+                && lhs.threadBadges == rhs.threadBadges
+                && lhs.showsJumpToFullChat == rhs.showsJumpToFullChat
         }
         guard lhs.entry == rhs.entry
             && lhs.liveAgentBox === rhs.liveAgentBox
@@ -49,6 +53,8 @@ struct CoordinatorChatRenderedTimelineRow: Identifiable, Equatable {
             && lhs.coordinatorIsWaiting == rhs.coordinatorIsWaiting
             && lhs.generation == rhs.generation
             && lhs.permissionAnswer == rhs.permissionAnswer
+            && lhs.threadBadges == rhs.threadBadges
+            && lhs.showsJumpToFullChat == rhs.showsJumpToFullChat
         else { return false }
         if case let .item(timelineItem) = lhs.entry,
            case .permissionRequest = timelineItem.item.kind
@@ -89,6 +95,8 @@ struct CoordinatorChatSegmentActions {
     var onRetryCoordinatorStart: () -> Void
     var onReturnToClaudeCoordinator: () -> Void
     var onSwitchToTerminalCoordinator: () -> Void
+    var onSelectThread: (String, String) -> Void = { _, _ in }
+    var onShowInFullChat: (String) -> Void = { _ in }
 }
 
 /// Renders one virtualized `.lazy` transcript segment.
@@ -149,13 +157,20 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
     }
 
     private func rowView(_ row: CoordinatorChatRenderedTimelineRow) -> some View {
-        CoordinatorChatTimelineRowView(row: row, onAnswerPermission: actions.onAnswerPermission)
+        CoordinatorChatTimelineRowView(
+            row: row,
+            onAnswerPermission: actions.onAnswerPermission,
+            onSelectThread: actions.onSelectThread,
+            onShowInFullChat: actions.onShowInFullChat
+        )
     }
 }
 
 struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
     let row: CoordinatorChatRenderedTimelineRow
     var onAnswerPermission: (String, String) -> Void
+    var onSelectThread: (String, String) -> Void = { _, _ in }
+    var onShowInFullChat: (String) -> Void = { _ in }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.row == rhs.row
@@ -178,7 +193,14 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
                     box: liveAgentBox,
                     coordinatorIsWaiting: row.coordinatorIsWaiting
                 )
+                .modifier(CoordinatorChatThreadJumpStrip(
+                    badges: row.threadBadges,
+                    showsJumpToFullChat: row.showsJumpToFullChat,
+                    onSelectThread: { threadId in onSelectThread(threadId, timelineItem.id) },
+                    onShowInFullChat: { onShowInFullChat(timelineItem.id) }
+                ))
                 .modifier(CoordinatorChatRowFrameProbe(id: row.entry.id))
+                .modifier(CoordinatorChatRowVisibility(entryID: row.entry.id))
                 .id(row.entry.id)
             } else {
                 CoordinatorChatItemRow(
@@ -189,10 +211,15 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
                     generation: row.generation,
                     permissionAnswer: row.permissionAnswer,
                     canAnswerPermission: row.canAnswerPermission,
-                    onAnswerPermission: onAnswerPermission
+                    onAnswerPermission: onAnswerPermission,
+                    threadBadges: row.threadBadges,
+                    showsJumpToFullChat: row.showsJumpToFullChat,
+                    onSelectThread: { threadId in onSelectThread(threadId, timelineItem.id) },
+                    onShowInFullChat: { onShowInFullChat(timelineItem.id) }
                 )
                 .equatable()
                 .modifier(CoordinatorChatRowFrameProbe(id: row.entry.id))
+                .modifier(CoordinatorChatRowVisibility(entryID: row.entry.id))
                 .id(row.entry.id)
             }
         }

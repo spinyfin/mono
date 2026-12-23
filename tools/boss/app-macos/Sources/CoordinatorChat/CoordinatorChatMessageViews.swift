@@ -21,6 +21,10 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
     /// Sends the chosen option for a permission request: (requestId, optionId).
     /// Not part of equality: the closure only forwards to the model.
     var onAnswerPermission: (String, String) -> Void = { _, _ in }
+    var threadBadges: [CoordinatorChatThreadBadge] = []
+    var showsJumpToFullChat = false
+    var onSelectThread: (String) -> Void = { _ in }
+    var onShowInFullChat: () -> Void = {}
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         guard lhs.item == rhs.item
@@ -30,11 +34,24 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
             && lhs.coordinatorIsWaiting == rhs.coordinatorIsWaiting
             && lhs.generation == rhs.generation
             && lhs.permissionAnswer == rhs.permissionAnswer
+            && lhs.threadBadges == rhs.threadBadges
+            && lhs.showsJumpToFullChat == rhs.showsJumpToFullChat
         else { return false }
         if case .permissionRequest = lhs.item.kind {
             return lhs.canAnswerPermission == rhs.canAnswerPermission
         }
         return true
+    }
+
+    /// Activity rows carry the thread strip only in a filtered view, where
+    /// they need a way back to the full chat.
+    private var activityJumpStrip: CoordinatorChatThreadJumpStrip {
+        CoordinatorChatThreadJumpStrip(
+            badges: threadBadges,
+            showsJumpToFullChat: showsJumpToFullChat,
+            onSelectThread: onSelectThread,
+            onShowInFullChat: onShowInFullChat
+        )
     }
 
     var body: some View {
@@ -43,22 +60,43 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
             CoordinatorChatMessageCard(
                 message: message,
                 peerAgent: peerAgent,
-                generation: generation
+                generation: generation,
+                threadBadges: threadBadges,
+                showsJumpToFullChat: showsJumpToFullChat,
+                onSelectThread: onSelectThread,
+                onShowInFullChat: onShowInFullChat
             )
         case let .turnBoundary(boundary):
-            CoordinatorChatTurnBoundaryView(boundary: boundary)
+            CoordinatorChatTurnBoundaryView(
+                boundary: boundary,
+                threadBadges: threadBadges,
+                showsJumpToFullChat: showsJumpToFullChat,
+                onSelectThread: onSelectThread,
+                onShowInFullChat: onShowInFullChat
+            )
         case let .notice(notice):
-            CoordinatorChatNoticeView(notice: notice)
+            CoordinatorChatNoticeView(
+                notice: notice,
+                threadBadges: threadBadges,
+                showsJumpToFullChat: showsJumpToFullChat,
+                onSelectThread: onSelectThread,
+                onShowInFullChat: onShowInFullChat
+            )
         case let .agent(agent):
             CoordinatorChatAgentRow(item: item, agent: agent, items: agentItems, coordinatorIsWaiting: coordinatorIsWaiting)
+                .modifier(activityJumpStrip)
         case let .toolCall(tool):
-            if let agent = CoordinatorChatAgentItem.legacy(tool) {
-                CoordinatorChatAgentRow(item: item, agent: agent, items: agentItems, coordinatorIsWaiting: coordinatorIsWaiting)
-            } else {
-                CoordinatorChatToolRow(tool: tool)
+            Group {
+                if let agent = CoordinatorChatAgentItem.legacy(tool) {
+                    CoordinatorChatAgentRow(item: item, agent: agent, items: agentItems, coordinatorIsWaiting: coordinatorIsWaiting)
+                } else {
+                    CoordinatorChatToolRow(tool: tool)
+                }
             }
+            .modifier(activityJumpStrip)
         case let .thought(thought):
             CoordinatorChatThoughtRow(thought: thought)
+                .modifier(activityJumpStrip)
         case let .permissionRequest(request):
             CoordinatorChatPermissionCard(
                 request: request,
@@ -66,6 +104,7 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
                 canAnswer: canAnswerPermission,
                 onAnswer: { onAnswerPermission(request.requestId, $0) }
             )
+            .modifier(activityJumpStrip)
         case .usage:
             EmptyView()
         case let .unknown(rawType):
@@ -76,6 +115,7 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
                 subtitle: "item #\(item.seq)",
                 detailSections: [("Metadata", "id: \(item.id)\nseq: \(item.seq)\nupdated_seq: \(item.updatedSeq)")]
             )
+            .modifier(activityJumpStrip)
         }
     }
 }
@@ -87,6 +127,10 @@ private struct CoordinatorChatMessageCard: View {
     let message: CoordinatorChatMessageItem
     var peerAgent: CoordinatorChatAgentItem? = nil
     var generation: String? = nil
+    var threadBadges: [CoordinatorChatThreadBadge] = []
+    var showsJumpToFullChat = false
+    var onSelectThread: (String) -> Void = { _ in }
+    var onShowInFullChat: () -> Void = {}
 
     var body: some View {
         let _ = renderProbe.map { $0.messageEvaluations += 1 }
@@ -98,6 +142,7 @@ private struct CoordinatorChatMessageCard: View {
                     CoordinatorChatCollapsibleMessageBody(rawText: message.text)
                 }
                 CoordinatorChatSentImageStrip(urls: storedImageURLs)
+                badgeStrip
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -116,6 +161,7 @@ private struct CoordinatorChatMessageCard: View {
                     roleHeader(label: "Coordinator", icon: "sparkles", tint: .secondary)
                 }
                 CoordinatorChatCollapsibleMessageBody(rawText: message.text, linkify: true)
+                badgeStrip
             }
             .padding(.vertical, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -124,6 +170,7 @@ private struct CoordinatorChatMessageCard: View {
             VStack(alignment: .leading, spacing: 6) {
                 roleHeader(label: "Engine", icon: "gearshape", tint: .secondary)
                 CoordinatorChatCollapsibleMessageBody(rawText: message.text)
+                badgeStrip
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -139,13 +186,18 @@ private struct CoordinatorChatMessageCard: View {
         case .peer:
             CoordinatorChatTurnSourceView(
                 source: CoordinatorChatTurnSource(peerMessage: message, agent: peerAgent),
-                hasResponse: false
+                hasResponse: false,
+                threadBadges: threadBadges,
+                showsJumpToFullChat: showsJumpToFullChat,
+                onSelectThread: onSelectThread,
+                onShowInFullChat: onShowInFullChat
             )
 
         case .unknown:
             VStack(alignment: .leading, spacing: 6) {
                 roleHeader(label: "Message", icon: "text.bubble", tint: .secondary)
                 CoordinatorChatCollapsibleMessageBody(rawText: message.text)
+                badgeStrip
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -160,6 +212,16 @@ private struct CoordinatorChatMessageCard: View {
         message.images.compactMap {
             CoordinatorChatImagePaths.fileURL(generation: generation, relativePath: $0.path)
         }
+    }
+
+    @ViewBuilder
+    private var badgeStrip: some View {
+        CoordinatorChatThreadBadgeStrip(
+            badges: threadBadges,
+            showsJumpToFullChat: showsJumpToFullChat,
+            onSelect: onSelectThread,
+            onShowInFullChat: onShowInFullChat
+        )
     }
 
     private func roleHeader(label: String, icon: String, tint: Color) -> some View {
@@ -351,6 +413,10 @@ struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
 
 private struct CoordinatorChatTurnBoundaryView: View {
     let boundary: CoordinatorChatTurnBoundaryItem
+    var threadBadges: [CoordinatorChatThreadBadge] = []
+    var showsJumpToFullChat = false
+    var onSelectThread: (String) -> Void = { _ in }
+    var onShowInFullChat: () -> Void = {}
 
     private var label: String {
         var parts: [String] = []
@@ -379,8 +445,14 @@ private struct CoordinatorChatTurnBoundaryView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if CoordinatorChatTurnSource.isExternal(boundary) {
-                CoordinatorChatTurnSourceView(source: CoordinatorChatTurnSource(boundary: boundary),
-                    hasResponse: boundary.sourceHasResponse)
+                CoordinatorChatTurnSourceView(
+                    source: CoordinatorChatTurnSource(boundary: boundary),
+                    hasResponse: boundary.sourceHasResponse,
+                    threadBadges: threadBadges,
+                    showsJumpToFullChat: showsJumpToFullChat,
+                    onSelectThread: onSelectThread,
+                    onShowInFullChat: onShowInFullChat
+                )
             } else {
                 HStack(spacing: 8) {
                     VStack { Divider() }
@@ -407,6 +479,14 @@ private struct CoordinatorChatTurnBoundaryView: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if !CoordinatorChatTurnSource.isExternal(boundary) {
+                CoordinatorChatThreadBadgeStrip(
+                    badges: threadBadges,
+                    showsJumpToFullChat: showsJumpToFullChat,
+                    onSelect: onSelectThread,
+                    onShowInFullChat: onShowInFullChat
+                )
+            }
         }
         .padding(.vertical, 2)
     }
@@ -416,44 +496,57 @@ private struct CoordinatorChatTurnBoundaryView: View {
 
 private struct CoordinatorChatNoticeView: View {
     let notice: CoordinatorChatNoticeItem
+    var threadBadges: [CoordinatorChatThreadBadge] = []
+    var showsJumpToFullChat = false
+    var onSelectThread: (String) -> Void = { _ in }
+    var onShowInFullChat: () -> Void = {}
 
     var body: some View {
-        switch notice.noticeKind {
-        case .sessionStarted:
-            CoordinatorChatDividerPill(
-                icon: "play.circle",
-                text: notice.text.isEmpty ? "Coordinator session started" : notice.text,
-                tint: .secondary
+        VStack(alignment: .leading, spacing: 4) {
+            switch notice.noticeKind {
+            case .sessionStarted:
+                CoordinatorChatDividerPill(
+                    icon: "play.circle",
+                    text: notice.text.isEmpty ? "Coordinator session started" : notice.text,
+                    tint: .secondary
+                )
+            case .compaction:
+                CoordinatorChatDividerPill(
+                    icon: "scissors",
+                    text: compactionText,
+                    tint: .accentColor
+                )
+            case .error:
+                calloutNotice(
+                    icon: "exclamationmark.triangle.fill",
+                    title: "Error",
+                    detail: notice.text,
+                    hint: nil,
+                    tint: .red
+                )
+            case .loginRequired:
+                calloutNotice(
+                    icon: "person.crop.circle.badge.exclamationmark",
+                    title: "Claude login required",
+                    detail: notice.text,
+                    hint: "Run `claude login` in a terminal, then reset the coordinator.",
+                    tint: .orange
+                )
+            case .info, .unknown:
+                CoordinatorChatDividerPill(
+                    icon: "info.circle",
+                    text: notice.text,
+                    tint: .secondary,
+                    linkify: true
+                )
+            }
+            CoordinatorChatThreadBadgeStrip(
+                badges: threadBadges,
+                showsJumpToFullChat: showsJumpToFullChat,
+                onSelect: onSelectThread,
+                onShowInFullChat: onShowInFullChat
             )
-        case .compaction:
-            CoordinatorChatDividerPill(
-                icon: "scissors",
-                text: compactionText,
-                tint: .accentColor
-            )
-        case .error:
-            calloutNotice(
-                icon: "exclamationmark.triangle.fill",
-                title: "Error",
-                detail: notice.text,
-                hint: nil,
-                tint: .red
-            )
-        case .loginRequired:
-            calloutNotice(
-                icon: "person.crop.circle.badge.exclamationmark",
-                title: "Claude login required",
-                detail: notice.text,
-                hint: "Run `claude login` in a terminal, then reset the coordinator.",
-                tint: .orange
-            )
-        case .info, .unknown:
-            CoordinatorChatDividerPill(
-                icon: "info.circle",
-                text: notice.text,
-                tint: .secondary,
-                linkify: true
-            )
+            .padding(.horizontal, 12)
         }
     }
 

@@ -113,7 +113,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
         let model = CoordinatorChatModel()
         model.appSessionRegistered()
         model.loadFixture(items: [])
-        model.sendMessage = { _, _, _ in "send" }
+        model.sendMessage = { _, _, _, _ in "send" }
         XCTAssertEqual(model.sendScrollVersion, 0)
         XCTAssertFalse(model.send(text: "  "))
         XCTAssertEqual(model.sendScrollVersion, 0)
@@ -122,7 +122,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
         let outgoing = try XCTUnwrap(model.outgoing.first)
         model.apply(.sent(clientMessageId: outgoing.clientMessageId), requestId: "send")
         XCTAssertEqual(model.sendScrollVersion, 1)
-        model.sendMessage = { _, _, _ in nil }
+        model.sendMessage = { _, _, _, _ in nil }
         XCTAssertFalse(model.send(text: "cannot deliver"))
         XCTAssertEqual(model.sendScrollVersion, 1)
     }

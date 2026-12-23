@@ -533,7 +533,7 @@ final class CoordinatorChatAttachmentTests: XCTestCase {
             wire.fetches.append(afterSeq)
             return "fetch-\(wire.fetches.count)"
         }
-        model.sendMessage = { text, id, attachments in
+        model.sendMessage = { text, id, attachments, _ in
             counter += 1
             let requestId = "send-\(counter)"
             wire.sends.append((text, id, attachments, requestId))

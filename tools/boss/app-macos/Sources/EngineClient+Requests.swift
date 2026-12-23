@@ -1618,6 +1618,7 @@ extension EngineClient {
     func sendCoordinatorChatFetchHistory(
         beforeCursor: String? = nil,
         productId: String? = nil,
+        threadId: String? = nil,
         limit: UInt32 = 100
     ) -> String? {
         var payload: [String: Any] = [
@@ -1630,6 +1631,9 @@ extension EngineClient {
         }
         if let productId, !productId.isEmpty {
             payload["product_id"] = productId
+        }
+        if let threadId, !threadId.isEmpty {
+            payload["thread_id"] = threadId
         }
         return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }
@@ -1705,7 +1709,8 @@ extension EngineClient {
     func sendCoordinatorChatSend(
         text: String,
         clientMessageId: String,
-        attachments: [CoordinatorChatSendAttachment] = []
+        attachments: [CoordinatorChatSendAttachment] = [],
+        activeThreadId: String? = nil
     ) -> String? {
         var payload: [String: Any] = [
             "type": "coordinator_chat",
@@ -1715,6 +1720,9 @@ extension EngineClient {
         ]
         if !attachments.isEmpty {
             payload["attachments"] = attachments.map { ["path": $0.path] }
+        }
+        if let activeThreadId, !activeThreadId.isEmpty {
+            payload["active_thread_id"] = activeThreadId
         }
         return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }

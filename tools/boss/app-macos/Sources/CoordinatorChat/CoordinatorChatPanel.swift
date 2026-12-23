@@ -30,15 +30,31 @@ struct CoordinatorChatPanel: View {
         VStack(spacing: 0) {
             CoordinatorThreadsPane(
                 threads: model.threads,
+                selectedThreadID: model.activeFilterThreadID,
+                onSelectThread: { thread in
+                    model.selectThreadFilter(
+                        thread.id,
+                        unfilteredSnapshot: follow.captureScrollSnapshot()
+                    )
+                },
                 onReveal: { model.requestRevealWorkItem($0) }
             )
+
+            if let filter = model.activeThreadFilter {
+                threadFilterBanner(filter)
+                Divider()
+            }
 
             if model.revealErrorMessage != nil || !model.revealChoices.isEmpty {
                 revealErrorBanner
                 Divider()
             }
 
-            if model.timelineEntries.isEmpty && model.streamingDisplay == nil && model.outgoing.isEmpty {
+            if model.activeFilterThreadID == nil
+                && model.timelineEntries.isEmpty
+                && model.visibleStreamingDisplay == nil
+                && model.visibleOutgoing.isEmpty
+            {
                 if let failureReason = model.failureReason {
                     ScrollView {
                         CoordinatorChatFailureCardView(
@@ -61,6 +77,10 @@ struct CoordinatorChatPanel: View {
                 }
             } else {
                 conversationList
+            }
+
+            if model.offFilterPendingPermissionEntryID != nil {
+                offFilterPermissionBanner
             }
 
             Divider()
@@ -110,7 +130,9 @@ struct CoordinatorChatPanel: View {
                             case let .mounted(entry):
                                 CoordinatorChatTimelineRowView(
                                     row: renderedRow(for: entry, waitingAgentIds: waitingAgentIds),
-                                    onAnswerPermission: actions.onAnswerPermission
+                                    onAnswerPermission: actions.onAnswerPermission,
+                                    onSelectThread: actions.onSelectThread,
+                                    onShowInFullChat: actions.onShowInFullChat
                                 )
                                 .equatable()
                             case let .lazy(entries, anchorAtEnd):
@@ -159,8 +181,17 @@ struct CoordinatorChatPanel: View {
                 appendedMessageTarget: appendedMessageTarget,
                 contentVersion: model.scrollVersion,
                 sendVersion: model.sendScrollVersion,
-                onNearTop: { model.loadOlderHistoryIfNeeded() }
+                pendingJump: model.pendingScrollJump,
+                canJumpToEntry: { model.canJumpToTimelineEntry($0) },
+                onJumpConsumed: { model.consumeScrollJump() },
+                onNearTop: { model.loadOlderHistoryIfNeeded() },
+                onFollowStateChanged: { model.noteViewportFollowing($0) }
             ))
+            .onAppear {
+                follow.visibleAnchorResolver = { ids in
+                    model.firstVisibleDurableEntryID(in: ids)
+                }
+            }
 
             if showsJumpToLatest {
                 Button {
@@ -182,7 +213,7 @@ struct CoordinatorChatPanel: View {
     }
 
     private var appendedMessageTarget: String? {
-        guard model.streamingDisplay == nil, model.outgoing.isEmpty, model.failureReason == nil,
+        guard model.visibleStreamingDisplay == nil, model.visibleOutgoing.isEmpty, model.failureReason == nil,
               case let .item(entry)? = model.timelineEntries.last,
               entry.isLive, case .message = entry.item.kind else { return nil }
         return entry.id
@@ -194,8 +225,8 @@ struct CoordinatorChatPanel: View {
     /// completed markdown reply that grew after its initial layout.
     private var currentLiveTailState: CoordinatorChatLiveTailState? {
         let state = CoordinatorChatLiveTailState(
-            streamingDisplay: model.streamingDisplay,
-            outgoing: model.outgoing,
+            streamingDisplay: model.visibleStreamingDisplay,
+            outgoing: model.visibleOutgoing,
             queuedMessageLabel: model.queuedMessageLabel,
             failureCard: model.failureReason.map(failureCardState(reason:))
         )
@@ -237,6 +268,15 @@ struct CoordinatorChatPanel: View {
             },
             onSwitchToTerminalCoordinator: {
                 model.requestSwitchToTerminalCoordinator()
+            },
+            onSelectThread: { threadId, entryId in
+                model.selectThreadFilter(
+                    threadId,
+                    unfilteredSnapshot: follow.captureScrollSnapshot(fallbackEntryID: entryId)
+                )
+            },
+            onShowInFullChat: { entryId in
+                model.showInFullChat(itemUid: entryId)
             }
         )
     }
@@ -334,7 +374,9 @@ struct CoordinatorChatPanel: View {
                 && (timelineItem.item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false),
             generation: timelineItem.generationId ?? (timelineItem.isLive ? model.generation : nil),
             permissionAnswer: timelineItem.isLive ? permissionAnswer(for: timelineItem.item) : nil,
-            canAnswerPermission: timelineItem.isLive && canAnswerPermission(for: timelineItem.item)
+            canAnswerPermission: timelineItem.isLive && canAnswerPermission(for: timelineItem.item),
+            threadBadges: model.threadBadges(forItemUid: timelineItem.id),
+            showsJumpToFullChat: model.activeFilterThreadID != nil
         )
     }
 
@@ -400,6 +442,61 @@ struct CoordinatorChatPanel: View {
             return "Conversation updates will resume automatically when the engine reconnects."
         }
         return "The session-start brief and the coordinator's reply will appear here."
+    }
+
+    // MARK: - Thread Filter Banners
+
+    private func threadFilterBanner(_ thread: CoordinatorThreadSummary) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: thread.status.isArchived ? "archivebox" : "line.3.horizontal.decrease.circle.fill")
+                .font(.caption)
+                .foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(thread.title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Text(thread.status.isArchived ? "Closed thread · filtered view" : "Filtered to this thread")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            Button("Show all") {
+                model.clearThreadFilter()
+            }
+            .controlSize(.mini)
+            .accessibilityIdentifier("coordinator-chat-clear-thread-filter")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.accentColor.opacity(0.08))
+        .accessibilityIdentifier("coordinator-chat-thread-filter-banner")
+    }
+
+    private var offFilterPermissionBanner: some View {
+        Button {
+            model.showOffFilterPermission()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Waiting for permission outside this thread")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text("Show in full chat")
+                        .font(.caption2)
+                        .foregroundStyle(Color.accentColor)
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.16))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("coordinator-chat-off-filter-permission")
     }
 
     // MARK: - Inline Reveal Error Banner
