@@ -828,6 +828,50 @@ fn out_of_diff_scope_expanding_finding_awaits_the_owner_without_holding_the_merg
         scene.db.merge_intent_delta_findings_wait(&intent).unwrap(),
         boss_work_db::MergeIntentDeltaFindingsWait::Waiting,
     );
+
+    // The projected question stays visible on the PR card, but running the
+    // settle sweep must still proceed past it because holds_merge_intent = 0.
+    let WorkItem::Chore(card) = scene
+        .db
+        .get_work_item_for_merge_readiness(&scene.candidate.work_item_id)
+        .unwrap()
+    else {
+        panic!("expected root chore");
+    };
+    assert!(card.operator_question.is_some(), "question stays visible on PR card");
+    assert_eq!(card.review_section, Some(ReviewSection::NeedsAttention));
+    assert!(!scene.db.operator_question_holds_merge_intent(&card).unwrap());
+
+    let executor = RecordingMergeExecutor::new();
+    let review = FixedDecisionReview::new(Decision::Equivalent("conflict fix only".to_owned()));
+    let delta_review = RecordingDeltaReviewDispatcher::new();
+    let publisher = NoopExecutionPublisher;
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(settle_after_clean_probe_with_options(
+            &scene.db,
+            &publisher,
+            &scene.candidate,
+            &executor,
+            &review,
+            Some(&delta_review),
+            SettleOptions {
+                auto_review_bounce: true,
+                review_wakeup: true,
+                ..Default::default()
+            },
+        ));
+    assert!(
+        !executor.merges().is_empty()
+            || !delta_review.dispatched().is_empty()
+            || scene
+                .db
+                .active_merge_intent(&scene.candidate.work_item_id, PR_URL)
+                .unwrap()
+                .and_then(|i| i.head_bounce)
+                .is_some(),
+        "settle sweep must not stall on a non-holding projected scope question"
+    );
 }
 
 #[test]

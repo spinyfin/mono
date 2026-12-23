@@ -932,8 +932,22 @@ async fn settle_with_remediation_options(
     });
     let review_fix_settlement = db.merge_intent_review_fix_settlement_enabled().unwrap_or(true);
     let waiting_in_ready = db.review_waiting_on_person_in_ready().unwrap_or(true);
-    let allows_settle = review_section_allows_settle(&task, review_fix_settlement, waiting_in_ready)
-        || (parked_trunk.is_some() && crate::work::would_be_ready_without_queue_rejection(&task, waiting_in_ready));
+    let non_holding_question = task.operator_question.is_some() && !db.operator_question_holds_merge_intent(&task)?;
+    let mut merge_task = task.clone();
+    if non_holding_question {
+        // Keep the question visible on the card, but let merge-intent settle
+        // and bounce ignore a question projected solely from non-holding scope
+        // decisions.
+        merge_task.operator_question = None;
+        if merge_task.review_section == Some(ReviewSection::NeedsAttention)
+            && crate::work::would_be_ready_without_queue_rejection(&merge_task, waiting_in_ready)
+        {
+            merge_task.review_section = Some(ReviewSection::Ready);
+        }
+    }
+    let allows_settle = review_section_allows_settle(&merge_task, review_fix_settlement, waiting_in_ready)
+        || (parked_trunk.is_some()
+            && crate::work::would_be_ready_without_queue_rejection(&merge_task, waiting_in_ready));
     let current_head = db
         .get_pr_status_snapshot(&candidate.work_item_id)?
         .and_then(|snapshot| snapshot.head_sha)
@@ -945,9 +959,9 @@ async fn settle_with_remediation_options(
             .is_some_and(|approved| approved != head)
     });
     let bounce_may_apply = options.auto_review_bounce
-        && !task.has_in_progress_revision
+        && !merge_task.has_in_progress_revision
         && delta_review.is_some()
-        && bounce::automatic_bounce_ready(&task)
+        && bounce::automatic_bounce_ready(&merge_task)
         && head_moved;
     if !bounce_may_apply
         && !allows_settle
@@ -1038,7 +1052,7 @@ async fn settle_with_remediation_options(
             db,
             &intent,
             bounce::ReconcileInput {
-                task: &task,
+                task: &merge_task,
                 head,
                 allows_settle,
             },

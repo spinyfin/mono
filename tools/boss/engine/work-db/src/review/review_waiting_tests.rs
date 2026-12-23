@@ -246,3 +246,55 @@ fn findings_with_required_checks_running_stay_pending_and_name_them() {
     let label = runtime.dispatch_wait_label.unwrap_or_default();
     assert!(label.contains("bazel-build-test"), "label must name the check: {label}");
 }
+
+#[test]
+fn non_holding_projected_question_stays_visible_without_holding_merge_intent_or_review_fix_copy() {
+    let mut held = unraised_held_finding("non-holding");
+    held.upgrade();
+    held.sql("UPDATE pr_review_scope_decisions SET holds_merge_intent = 0");
+
+    let (card, _, _) = held.board();
+    assert_eq!(card.review_section, Some(ReviewSection::NeedsAttention));
+    assert!(
+        card.operator_question.is_some(),
+        "non-holding question must stay visible on the PR card"
+    );
+    assert!(
+        !held.db.operator_question_holds_merge_intent(&card).unwrap(),
+        "a question projected solely from non-holding decisions must not hold merge intent"
+    );
+
+    // Review-fix hold text must not claim a non-holding projected question blocks checking the fix.
+    held.db
+        .record_merge_intent(&held.card_id, PR_URL, Some("h-prev"))
+        .unwrap();
+    held.sql(
+        "UPDATE merge_intents SET status = 'active', reason = 'waiting_for_review_fix',
+                detail = 'Waiting for the review fix to be verified.'
+         WHERE work_item_id = (SELECT work_item_id FROM pr_review_scope_decisions LIMIT 1)",
+    );
+    let (card_with_hold, _, _) = held.board();
+    let blocking_text = card_with_hold
+        .merge_blocking_state
+        .as_ref()
+        .map(|s| s.status_line.as_str())
+        .unwrap_or_default();
+    assert!(
+        !blocking_text.contains("open question on this card"),
+        "non-holding projected question must not be blamed for the review-fix hold: {blocking_text}"
+    );
+
+    // Once a holding decision is also open, it takes priority on the card and holds merge intent.
+    held.sql("UPDATE pr_review_scope_decisions SET holds_merge_intent = 1");
+    let (card_holding, _, _) = held.board();
+    assert!(held.db.operator_question_holds_merge_intent(&card_holding).unwrap());
+    let holding_text = card_holding
+        .merge_blocking_state
+        .as_ref()
+        .map(|s| s.status_line.as_str())
+        .unwrap_or_default();
+    assert!(
+        holding_text.contains("open question on this card"),
+        "holding projected question must still explain the review-fix hold: {holding_text}"
+    );
+}

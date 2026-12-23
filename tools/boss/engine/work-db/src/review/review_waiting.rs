@@ -1,5 +1,5 @@
 //! Runtime policy and projections for Review cards that wait on a person.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use boss_protocol::{Task, TaskKind, TaskStatus};
 
@@ -45,6 +45,60 @@ impl WorkDb {
         tx.commit()?;
         Ok(())
     }
+
+    /// Whether `task`'s open question holds a standing merge request.
+    ///
+    /// A card's own question and any unanswered scope decision with
+    /// `holds_merge_intent = 1` on a live chore hold the request. A question
+    /// projected solely from non-holding scope decisions stays visible on the
+    /// card without blocking merge-intent settle or bounce.
+    pub fn operator_question_holds_merge_intent(&self, task: &Task) -> Result<bool> {
+        if task.operator_question.is_none() {
+            return Ok(false);
+        }
+        let conn = self.connect()?;
+        Ok(!non_holding_projected_question_ids(&conn, &[task.id.as_str()])?.contains(&task.id))
+    }
+}
+
+/// Ids among `card_ids` whose open `operator_question` is only a projected
+/// scope decision that does not hold the merge request.
+///
+/// A card's own open question, and any unanswered scope decision with
+/// `holds_merge_intent = 1` on a live chore, are excluded so they keep
+/// blocking merge-intent progress.
+pub(crate) fn non_holding_projected_question_ids(conn: &Connection, card_ids: &[&str]) -> Result<HashSet<String>> {
+    if card_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids = serde_json::to_string(card_ids)?;
+    let mut stmt = conn.prepare(
+        "SELECT input.value
+         FROM json_each(?1) input
+         WHERE NOT EXISTS (
+                 SELECT 1 FROM open_operator_questions own
+                 WHERE own.work_item_id = input.value
+               )
+           AND EXISTS (
+                 SELECT 1
+                 FROM pr_review_scope_decisions d
+                 JOIN tasks chore ON chore.id = d.decision_task_id AND chore.deleted_at IS NULL
+                 JOIN open_operator_questions q ON q.work_item_id = chore.id
+                 WHERE d.work_item_id = input.value AND d.answer = 'unanswered'
+               )
+           AND NOT EXISTS (
+                 SELECT 1
+                 FROM pr_review_scope_decisions d
+                 JOIN tasks chore ON chore.id = d.decision_task_id AND chore.deleted_at IS NULL
+                 WHERE d.work_item_id = input.value
+                   AND d.answer = 'unanswered'
+                   AND d.holds_merge_intent = 1
+               )",
+    )?;
+    let rows = stmt
+        .query_map([ids], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(rows)
 }
 
 /// Show a PR card the open scope question that holds its review findings.
@@ -75,14 +129,16 @@ pub(crate) fn project_scope_questions<'a>(conn: &Connection, cards: impl Iterato
 
 fn attach_held_questions(conn: &Connection, cards: &mut HashMap<String, &mut Task>) -> Result<()> {
     let ids = serde_json::to_string(&cards.keys().collect::<Vec<_>>())?;
-    // Oldest first: a card holding several rounds asks them one at a time.
+    // Holding decisions first, then oldest: a card holding several rounds
+    // asks them one at a time without hiding a holding question behind a
+    // non-holding one.
     let mut stmt = conn.prepare(
         "SELECT d.work_item_id, q.view_json
          FROM pr_review_scope_decisions d
          JOIN tasks chore ON chore.id = d.decision_task_id AND chore.deleted_at IS NULL
          JOIN open_operator_questions q ON q.work_item_id = chore.id
          WHERE d.answer = 'unanswered' AND d.work_item_id IN (SELECT value FROM json_each(?1))
-         ORDER BY d.raised_at, chore.id",
+         ORDER BY d.holds_merge_intent DESC, d.raised_at, chore.id",
     )?;
     let rows = stmt
         .query_map([ids], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
