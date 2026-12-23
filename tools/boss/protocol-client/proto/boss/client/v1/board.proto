@@ -1,0 +1,66 @@
+syntax = "proto3";
+package boss.client.v1;
+
+import "boss/client/v1/common.proto";
+
+// Read-only v1 surface. No screenshot blob or thread mutation RPCs.
+service BoardService {
+  rpc WatchNavigator(WatchNavigatorRequest) returns (stream NavigatorFrame);
+  rpc GetWorkItem(GetWorkItemRequest) returns (WorkItem);
+}
+enum NavigatorSection {
+  NAVIGATOR_SECTION_UNSPECIFIED = 0;
+  NAVIGATOR_SECTION_READY = 1;
+  NAVIGATOR_SECTION_WORKING = 2;
+}
+message WatchNavigatorRequest {
+  string product_id = 1;
+  repeated NavigatorSection sections = 2; // Empty selects both v1 sections.
+  Cursor resume_cursor = 3; // Valid only for the same product/section filter.
+}
+// Same replay/reset rules as ConversationFrame; apply each frame atomically.
+message NavigatorFrame {
+  Cursor cursor = 1;
+  oneof body {
+    NavigatorSnapshot snapshot = 2;
+    NavigatorDelta delta = 3;
+    CaughtUp caught_up = 4;
+  }
+}
+message NavigatorSnapshot {
+  repeated NavigatorCard cards = 1;
+  ResetReason reset_reason = 2;
+}
+message NavigatorDelta {
+  uint64 base_seq = 1; // Must match local revision, otherwise reopen the stream.
+  repeated NavigatorCard upserted_cards = 2;
+  repeated string removed_root_ids = 3; // Includes cards leaving the requested sections.
+}
+message NavigatorCard {
+  string root_id = 1;
+  string product_id = 2;
+  string title = 3;
+  NavigatorSection section = 4;
+  string sort_key = 5; // Sort ascending byte-wise; authored by engine.
+  string reason_label = 6;
+  repeated NavigatorActivity activities = 7;
+  optional string pr_url = 8;
+  string ci_status = 9;
+  string merge_readiness = 10;
+}
+message NavigatorActivity {
+  string execution_id = 1;
+  string work_item_id = 2;
+  optional string run_id = 3;
+  string label = 4;
+}
+message GetWorkItemRequest { string work_item_id = 1; }
+message WorkItem {
+  string work_item_id = 1;
+  string root_id = 2;
+  string product_id = 3;
+  string title = 4;
+  string description_markdown = 5;
+  string status = 6;
+  NavigatorCard card = 7;
+}

@@ -1,0 +1,83 @@
+syntax = "proto3";
+package boss.client.v1;
+
+import "boss/client/v1/common.proto";
+
+// RedeemPairingToken is the only unauthenticated RPC, over pinned TLS.
+// All other calls require bearer authentication; authorization remains server-side.
+service SessionService {
+  rpc RedeemPairingToken(RedeemPairingTokenRequest) returns (RedeemPairingTokenResponse);
+  rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+  rpc ListPairedDevices(ListPairedDevicesRequest) returns (ListPairedDevicesResponse);
+  rpc RevokePairedDevice(RevokePairedDeviceRequest) returns (Empty);
+  rpc WatchEngineStatus(WatchEngineStatusRequest) returns (stream EngineStatus);
+}
+
+message RedeemPairingTokenRequest {
+  string pairing_token = 1; // Single-use secret; never log.
+  string device_name = 2;
+  string client_platform = 3;
+  string client_version = 4;
+}
+message RedeemPairingTokenResponse {
+  string device_id = 1;
+  string bearer_token = 2; // Secret; store in the device keychain, never log.
+}
+
+// Fields 1..15 are permanently frozen across wire epochs, including reservations.
+message HandshakeRequest {
+  uint32 min_wire_epoch = 1;
+  uint32 max_wire_epoch = 2;
+  string client_platform = 3;
+  string client_version = 4;
+  repeated string client_capabilities = 5; // Versioned names, e.g. chat-images/1.
+  reserved 6 to 15;
+}
+message HandshakeResponse {
+  oneof outcome {
+    HandshakeAccepted accepted = 1;
+    HandshakeReject rejected = 2;
+  }
+  reserved 3 to 15;
+}
+message HandshakeAccepted {
+  uint32 wire_epoch = 1; // Send as x-boss-wire-epoch metadata on subsequent RPCs.
+  string engine_version = 2;
+  repeated string server_capabilities = 3; // Available features, not an intersection.
+  reserved 4 to 15;
+}
+message HandshakeReject {
+  uint32 min_supported_epoch = 1;
+  uint32 max_supported_epoch = 2;
+  string engine_version = 3;
+  string upgrade_message = 4;
+  reserved 5 to 15;
+}
+
+message ListPairedDevicesRequest {}
+message PairedDevice {
+  string device_id = 1;
+  string name = 2;
+  string client_platform = 3;
+  string last_client_version = 4;
+  uint64 paired_at_ms = 5;
+  optional uint64 last_seen_at_ms = 6;
+  optional uint64 revoked_at_ms = 7;
+}
+message ListPairedDevicesResponse { repeated PairedDevice devices = 1; }
+message RevokePairedDeviceRequest { string device_id = 1; }
+message WatchEngineStatusRequest {}
+
+enum EngineHealth {
+  ENGINE_HEALTH_UNSPECIFIED = 0;
+  ENGINE_HEALTH_HEALTHY = 1;
+  ENGINE_HEALTH_DEGRADED = 2;
+}
+message EngineStatus {
+  // Each frame replaces the entire previous status, including the product list.
+  EngineHealth health = 1;
+  string health_message = 2;
+  bool dispatch_paused = 3;
+  repeated ProductSummary products = 4;
+  string engine_version = 5;
+}

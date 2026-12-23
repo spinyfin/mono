@@ -1,0 +1,101 @@
+use boss_protocol_client::{Validate, ValidationError, v1};
+
+fn send() -> v1::SendMessageRequest {
+    v1::SendMessageRequest {
+        instance_id: "device:phone".into(),
+        client_message_id: "durable-retry-key".into(),
+        text: "hello\nworld".into(),
+        images: vec![],
+    }
+}
+
+#[test]
+fn text_and_image_only_messages_work_but_empty_or_unkeyed_sends_do_not() {
+    let mut request = send();
+    request.validate().unwrap();
+    request.client_message_id.clear();
+    assert_eq!(request.validate(), Err(ValidationError::Missing("client_message_id")));
+    request = send();
+    request.text = "  ".into();
+    assert!(request.validate().is_err());
+    request.images.push(v1::ChatImageInput {
+        source: Some(v1::chat_image_input::Source::UploadedImageId("opaque-id".into())),
+    });
+    request.validate().unwrap();
+    request.images[0].source = None;
+    assert!(request.validate().is_err());
+    request.images[0].source = Some(v1::chat_image_input::Source::UploadedImageId("".into()));
+    assert!(request.validate().is_err());
+}
+
+#[test]
+fn image_upload_requires_bytes_media_type_and_retry_key() {
+    let mut upload = v1::UploadChatImageRequest {
+        instance_id: "main".into(),
+        client_upload_id: "upload-key".into(),
+        image: Some(v1::InlineChatImage {
+            data: vec![1],
+            mime_type: "image/png".into(),
+            filename: None,
+        }),
+    };
+    upload.validate().unwrap(); // Structural only; ingestion must decode the image.
+    upload.image.as_mut().unwrap().data.clear();
+    assert!(upload.validate().is_err());
+    upload.image.as_mut().unwrap().data.push(1);
+    for mime in ["text/plain", "image/", "image/png\n", "image/png;path=/tmp/a"] {
+        upload.image.as_mut().unwrap().mime_type = mime.into();
+        assert!(upload.validate().is_err());
+    }
+    upload.image = None;
+    assert!(upload.validate().is_err());
+}
+
+#[test]
+fn cold_start_and_zero_sequence_are_valid_but_missing_epoch_is_not() {
+    let mut watch = v1::WatchConversationRequest {
+        instance_id: "main".into(),
+        resume_cursor: None,
+    };
+    watch.validate().unwrap();
+    watch.resume_cursor = Some(v1::Cursor {
+        epoch_id: "generation".into(),
+        seq: 0,
+    });
+    watch.validate().unwrap();
+    watch.resume_cursor.as_mut().unwrap().epoch_id.clear();
+    assert!(watch.validate().is_err());
+}
+
+#[test]
+fn board_filters_reject_unknown_mutation_intent_without_rejecting_future_response_values() {
+    let mut watch = v1::WatchNavigatorRequest {
+        product_id: "product".into(),
+        ..Default::default()
+    };
+    watch.validate().unwrap();
+    watch.sections = vec![v1::NavigatorSection::Ready as i32, v1::NavigatorSection::Working as i32];
+    watch.validate().unwrap();
+    watch.sections.push(99);
+    assert_eq!(watch.validate(), Err(ValidationError::Unsupported("sections")));
+    watch.sections = vec![0];
+    assert!(watch.validate().is_err());
+}
+
+#[test]
+fn permission_answers_and_recreation_require_generation_guards() {
+    let mut answer = v1::AnswerPermissionRequest {
+        instance_id: "main".into(),
+        generation_id: "generation".into(),
+        request_id: "permission".into(),
+        option_id: "allow".into(),
+    };
+    answer.validate().unwrap();
+    answer.generation_id.clear();
+    assert!(answer.validate().is_err());
+    let recreate = v1::RecreateInstanceRequest {
+        instance_id: "main".into(),
+        expected_generation_id: "".into(),
+    };
+    assert!(recreate.validate().is_err());
+}

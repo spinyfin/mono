@@ -139,6 +139,7 @@ checks:
     scope: files-including-removed
     include:
       - "tools/boss/protocol-spoke/proto/**/*.proto"
+      - "tools/boss/protocol-client/proto/**/*.proto"
     policy:
       severity: error
 

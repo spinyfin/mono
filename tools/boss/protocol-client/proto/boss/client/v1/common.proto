@@ -1,0 +1,26 @@
+syntax = "proto3";
+package boss.client.v1;
+
+// Application errors use gRPC status. Empty is only an acknowledged success.
+message Empty {}
+
+// An opaque epoch plus a sequence within that epoch, never a wall-clock time.
+// Chat uses the generation id and journal seq; board uses process epoch/revision.
+message Cursor {
+  string epoch_id = 1;
+  uint64 seq = 2;
+}
+
+enum ResetReason {
+  RESET_REASON_UNSPECIFIED = 0; // Cold start.
+  RESET_REASON_EPOCH_CHANGED = 1;
+  RESET_REASON_CURSOR_EXPIRED = 2;
+}
+
+// Marks the replay watermark. Live changes follow; it does not end the stream.
+message CaughtUp {}
+
+message ProductSummary {
+  string product_id = 1;
+  string name = 2;
+}

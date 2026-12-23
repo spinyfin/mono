@@ -1,0 +1,160 @@
+//! Structural request validation, separate from authentication and authorization.
+//! Servers still enforce ownership, idempotency, image decoding and measured
+//! transport limits. Response enums/oneofs must tolerate future unknown values.
+
+use crate::v1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidationError {
+    Missing(&'static str),
+    Invalid(&'static str),
+    Unsupported(&'static str),
+}
+
+impl std::fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(field) => write!(f, "missing {field}"),
+            Self::Invalid(field) => write!(f, "invalid {field}"),
+            Self::Unsupported(field) => write!(f, "unsupported {field}"),
+        }
+    }
+}
+impl std::error::Error for ValidationError {}
+
+pub trait Validate {
+    fn validate(&self) -> Result<(), ValidationError>;
+}
+
+fn required(value: &str, field: &'static str) -> Result<(), ValidationError> {
+    if value.trim().is_empty() {
+        Err(ValidationError::Missing(field))
+    } else if value.chars().any(char::is_control) {
+        Err(ValidationError::Invalid(field))
+    } else {
+        Ok(())
+    }
+}
+
+macro_rules! required_fields {
+    ($($ty:ident { $($field:ident),* $(,)? }),* $(,)?) => {$(
+        impl Validate for v1::$ty {
+            fn validate(&self) -> Result<(), ValidationError> {
+                $(required(&self.$field, stringify!($field))?;)*
+                Ok(())
+            }
+        }
+    )*};
+}
+
+required_fields! {
+    RedeemPairingTokenRequest { pairing_token, device_name, client_platform, client_version },
+    RevokePairedDeviceRequest { device_id },
+    EnsureInstanceRequest { instance_id },
+    GetChatImageRequest { instance_id, generation_id, image_id },
+    AnswerPermissionRequest { instance_id, generation_id, request_id, option_id },
+    CancelTurnRequest { instance_id, generation_id },
+    RecreateInstanceRequest { instance_id, expected_generation_id },
+    ListHistoryRequest { instance_id },
+    GetWorkItemRequest { work_item_id },
+    Cursor { epoch_id },
+    ListInstancesRequest {},
+    ListPairedDevicesRequest {},
+    WatchEngineStatusRequest {},
+}
+
+impl Validate for v1::HandshakeRequest {
+    fn validate(&self) -> Result<(), ValidationError> {
+        crate::negotiate::validate_range(self)?;
+        required(&self.client_platform, "client_platform")?;
+        required(&self.client_version, "client_version")?;
+        for capability in &self.client_capabilities {
+            required(capability, "client_capabilities")?;
+        }
+        Ok(())
+    }
+}
+
+impl Validate for v1::WatchConversationRequest {
+    fn validate(&self) -> Result<(), ValidationError> {
+        required(&self.instance_id, "instance_id")?;
+        if let Some(cursor) = &self.resume_cursor {
+            cursor.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl Validate for v1::WatchNavigatorRequest {
+    fn validate(&self) -> Result<(), ValidationError> {
+        required(&self.product_id, "product_id")?;
+        for section in &self.sections {
+            match v1::NavigatorSection::try_from(*section) {
+                Ok(v1::NavigatorSection::Ready | v1::NavigatorSection::Working) => {}
+                Ok(v1::NavigatorSection::Unspecified) => return Err(ValidationError::Missing("sections")),
+                Err(_) => return Err(ValidationError::Unsupported("sections")),
+            }
+        }
+        if let Some(cursor) = &self.resume_cursor {
+            cursor.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl Validate for v1::InlineChatImage {
+    fn validate(&self) -> Result<(), ValidationError> {
+        if self.data.is_empty() {
+            return Err(ValidationError::Missing("image.data"));
+        }
+        // Actual type sniffing/decoding belongs to image ingestion. This only
+        // rejects structurally invalid media types, without inventing size limits.
+        let subtype = self
+            .mime_type
+            .strip_prefix("image/")
+            .ok_or(ValidationError::Invalid("image.mime_type"))?;
+        if subtype.is_empty()
+            || !subtype
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".+-".contains(&c))
+        {
+            return Err(ValidationError::Invalid("image.mime_type"));
+        }
+        if let Some(filename) = &self.filename {
+            required(filename, "image.filename")?;
+        }
+        Ok(())
+    }
+}
+
+impl Validate for v1::ChatImageInput {
+    fn validate(&self) -> Result<(), ValidationError> {
+        match &self.source {
+            Some(v1::chat_image_input::Source::InlineImage(image)) => image.validate(),
+            Some(v1::chat_image_input::Source::UploadedImageId(id)) => required(id, "uploaded_image_id"),
+            None => Err(ValidationError::Missing("image.source")),
+        }
+    }
+}
+
+impl Validate for v1::SendMessageRequest {
+    fn validate(&self) -> Result<(), ValidationError> {
+        required(&self.instance_id, "instance_id")?;
+        required(&self.client_message_id, "client_message_id")?;
+        if self.text.trim().is_empty() && self.images.is_empty() {
+            return Err(ValidationError::Missing("message content"));
+        }
+        for image in &self.images {
+            image.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl Validate for v1::UploadChatImageRequest {
+    fn validate(&self) -> Result<(), ValidationError> {
+        required(&self.instance_id, "instance_id")?;
+        required(&self.client_upload_id, "client_upload_id")?;
+        self.image.as_ref().ok_or(ValidationError::Missing("image"))?.validate()
+    }
+}

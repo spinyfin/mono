@@ -1,0 +1,61 @@
+load("@mono_crates_rs//boss-protocol-client:data.bzl", "all_crate_deps")
+load("@rules_proto//proto:defs.bzl", "proto_library")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust_prost//:defs.bzl", "rust_prost_library")
+
+exports_files(["Cargo.toml"])
+
+proto_library(
+    name = "client_v1_proto",
+    srcs = glob(["proto/boss/client/v1/*.proto"]),
+    strip_import_prefix = "proto",
+)
+
+# Uses the registered //third_party/prost:prost_toolchain, sharing the
+# Cargo.lock runtime and generators with all other protobuf crates.
+rust_prost_library(
+    name = "client_v1_rust_proto",
+    proto = ":client_v1_proto",
+)
+
+# Keep private until a concrete consumer is implemented.
+rust_library(
+    name = "protocol-client",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_protocol_client",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [":client_v1_rust_proto"],
+)
+
+rust_test(
+    name = "compat_test",
+    size = "small",
+    srcs = ["tests/compat.rs"],
+    edition = "2024",
+    deps = [":protocol-client"] + all_crate_deps(
+        cargo_only = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "validation_test",
+    size = "small",
+    srcs = ["tests/validation.rs"],
+    edition = "2024",
+    deps = [":protocol-client"],
+)
+
+rust_test(
+    name = "schema_rules_test",
+    size = "small",
+    srcs = ["tests/schema_rules.rs"],
+    data = [":client_v1_proto"],
+    edition = "2024",
+    env = {"CLIENT_V1_DESCRIPTOR": "$(rootpath :client_v1_proto)"},
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal_dev = True,
+    ),
+)
