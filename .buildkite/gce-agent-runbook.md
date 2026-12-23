@@ -284,9 +284,9 @@ sudo -u buildkite-agent ssh -T git@github.com
 
 **Push capability is required for the release pipelines**, not just read — the release script pushes the tag on the ambient credential. A read-only key gets you `bazel-build-test` and `checks` but leaves the release steps failing at the push.
 
-### `gh` — release pipelines only
+### `gh` — `bazel-build-test` and release pipelines
 
-The release scripts call `gh release` and `gh api`. `checkleft` also calls `gh auth token`, but that path is best-effort and fails silently, so `checks` works without it.
+`bazel-build-test` reads and writes commit statuses with `gh api` in pull request builds (`steps/flaky_test_gate.py`) and fails if it cannot. The release scripts call `gh release` and `gh api`. `checkleft` also calls `gh auth token`, but that path is best-effort and fails silently, so `checks` works without it.
 
 ```sh
 sudo mkdir -p -m 755 /etc/apt/keyrings
@@ -498,7 +498,8 @@ If you ever have root on a surviving Linux agent, capturing those four things an
 - AppArmor userns restriction off (Ubuntu)
 - `/mnt/ssd/bazel` owned by `buildkite-agent`
 - bazelisk as `/usr/bin/bazel`
+- `gh`, authenticated as `buildkite-agent` with commit-status write (§ `gh`)
 - cluster token and `tags="queue=bazel-any,os=linux,arch=amd64"`
 - SSH credential at `/var/lib/buildkite-agent/.ssh/`, mode 0600, plus `known_hosts`
 
-**Not required to run at all:** `gh` (release pipelines only), Azure CLI (flunge deploy), tailnet / passwordless SSH, `/etc/bazel.bazelrc`, rustup, pnpm, npm-as-a-package-manager.
+**Not required to run at all:** Azure CLI (flunge deploy), tailnet / passwordless SSH, `/etc/bazel.bazelrc`, rustup, pnpm, npm-as-a-package-manager.

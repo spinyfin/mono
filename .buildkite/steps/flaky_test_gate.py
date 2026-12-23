@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""Fail a pull request build when a test it adds or changes passed only on retry.
+
+bazel-build-test retries a failed test once, so a test that fails and then
+passes is FLAKY and the test command succeeds. This runs after it, in pull
+request builds only, and fails the step when a FLAKY target is a test the pull
+request adds or changes. A target is changed when, compared with the merge base
+with the pull request's base branch:
+
+* a file it lists in `srcs` or `data` changed, directly or through a filegroup
+  or alias. A test that runs another target's code (`rust_test(crate = ...)`,
+  `twin_test(binary = ...)`) lists that target's `srcs` and `data` too. Other
+  dependencies do not count; or
+* its own rule differs: the rule class, or any attribute the rule was given,
+  after macros ran. So a BUILD or macro edit counts for the targets whose rules
+  it rewrites and no others. An edit to a rule's implementation does not count.
+  A target the merge base does not have is added.
+
+The failure is recorded as a commit status, because Bazel caches the passing
+retry: a rebuild of the same commit reports the test PASSED, not FLAKY. Every
+later build of the commit reads those records and fails on them.
+
+Anything this cannot determine fails the step.
+"""
+
+import contextlib
+import html
+import json
+import os
+import posixpath
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+_STEPS_DIR = str(Path(__file__).resolve().parent)
+if _STEPS_DIR not in sys.path:
+    sys.path.insert(0, _STEPS_DIR)
+
+import bep_test_events
+import mac_app_build_decision as decision
+from nativelink_grafana_publish import parse_repo_slug
+
+CannotDecide = decision.CannotDecide
+
+# One status per target: `failure` is final for the commit; `error` says the
+# target was FLAKY but could not be classified, and the next build tries again.
+CONTEXT_PREFIX = 'flaky-changed-test: '
+DESCRIPTION_LIMIT = 140
+UNCHECKED_SUFFIX = ' (changed-test check failed)'
+QUEUE_BRANCH_PREFIXES = ('gh-readonly-queue/', 'trunk-merge/', 'trunk-temp/')
+
+# Attributes naming files of the test itself, and attributes naming the target
+# whose compiled code the test runs.
+FILE_ATTRIBUTES = ('srcs', 'data')
+CODE_ATTRIBUTES = ('crate', 'binary')
+GROUP_RULES = ('filegroup', 'alias')
+# Attributes that differ without the target differing.
+IGNORED_ATTRIBUTES = ('generator_function', 'generator_location', 'generator_name', 'visibility')
+
+QUERY_TIMEOUT_SECS = 600
+GH_TIMEOUT_SECS = 60
+READ_RETRY_DELAYS_SECS = (5, 15)
+
+
+def is_pull_request_build(env):
+    """Whether this builds a pull request's branch, not a merge queue or main."""
+    branch = env.get('BUILDKITE_BRANCH', '')
+    return (env.get('BUILDKITE_PULL_REQUEST', '').isdigit()
+            and env.get('BUILDKITE_GITHUB_EVENT') != 'merge_group'
+            and not branch.startswith(QUEUE_BRANCH_PREFIXES)
+            and branch != (env.get('BUILDKITE_PIPELINE_DEFAULT_BRANCH') or 'main'))
+
+
+def flaky_targets(bep):
+    """The labels Bazel marked FLAKY in this test run."""
+    try:
+        events = bep_test_events.load_test_events(bep)
+    except (OSError, ValueError, KeyError) as error:
+        raise CannotDecide('cannot read the test events: %s' % error)
+    if not events.finished:
+        raise CannotDecide('the test events are incomplete: %s' % bep)
+    return sorted({label for (label, _), summary in events.summaries.items()
+                   if summary.get('overallStatus') == 'FLAKY'})
+
+
+# --- The records kept on the commit -----------------------------------------
+
+
+def _gh(run, arguments):
+    try:
+        result = run(['gh', 'api'] + arguments, stdout=subprocess.PIPE,
+                     stderr=subprocess.PIPE, timeout=GH_TIMEOUT_SECS)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CannotDecide('gh api could not run: %s' % error)
+    if result.returncode != 0:
+        tail = result.stderr.decode('utf-8', 'replace').strip().splitlines()[-5:]
+        raise CannotDecide('gh api failed with exit status %s:\n%s' % (result.returncode, '\n'.join(tail)))
+    return result.stdout.decode('utf-8', 'replace')
+
+
+def read_records(slug, sha, run, sleep):
+    """{target: status} recorded on `sha`: any failure, else the newest status."""
+    arguments = ['--paginate', 'repos/%s/%s/commits/%s/statuses?per_page=100' % (slug + (sha,)),
+                 '--jq', '.[] | select(.context | startswith("%s")) | @json' % CONTEXT_PREFIX]
+    delays = list(READ_RETRY_DELAYS_SECS)
+    while True:
+        try:
+            output = _gh(run, arguments)
+            break
+        except CannotDecide:
+            if not delays:
+                raise
+            sleep(delays.pop(0))
+    records = {}
+    for line in output.splitlines():  # newest first
+        status = json.loads(line)
+        target = status['context'][len(CONTEXT_PREFIX):]
+        if target not in records or status['state'] == 'failure':
+            records[target] = status
+    return records
+
+
+def write_record(slug, sha, target, state, description, url, run):
+    _gh(run, ['repos/%s/%s/statuses/%s' % (slug + (sha,)),
+              '-f', 'state=' + state,
+              '-f', 'context=' + CONTEXT_PREFIX + target,
+              '-f', 'description=' + description[:DESCRIPTION_LIMIT],
+              '-f', 'target_url=' + url])
+
+
+# --- Whether the pull request changes a target ------------------------------
+
+
+def query_targets(workspace, expressions):
+    """{label: rule, or None for a source file} for `set(expressions)`."""
+    output = workspace.query('set(%s)' % ' '.join('"%s"' % e for e in expressions),
+                             '--output=streamed_jsonproto')
+    targets = {}
+    for line in output.splitlines():
+        entry = json.loads(line)
+        if entry['type'] == 'RULE':
+            targets[entry['rule']['name']] = entry['rule']
+        elif entry['type'] == 'SOURCE_FILE':
+            targets[entry['sourceFile']['name']] = None
+    return targets
+
+
+def _labels(attribute):
+    values = attribute.get('stringListValue') or [attribute.get('stringValue')]
+    return [value for value in values if value and value.startswith('//')]
+
+
+def own_sources(workspace, target):
+    """The head rule of `target` and the source files that are its own."""
+    rule, files = None, set()
+    # (label, whether it is code the test runs rather than a file it lists)
+    pending, seen = {(target, True)}, set()
+    while pending:
+        seen |= pending
+        targets = query_targets(workspace, sorted({label for label, _ in pending}))
+        following = set()
+        for label, is_code in pending:
+            if label not in targets:
+                raise CannotDecide('bazel query did not report %s' % label)
+            found = targets[label]
+            if found is None:
+                files.add(label)
+                continue
+            if label == target:
+                rule = found
+            if not is_code and found['ruleClass'] not in GROUP_RULES:
+                continue
+            for attribute in found.get('attribute', []):
+                name = attribute['name']
+                if name in FILE_ATTRIBUTES:
+                    following.update((value, False) for value in _labels(attribute))
+                elif name in CODE_ATTRIBUTES:
+                    following.update((value, True) for value in _labels(attribute))
+                elif name == 'actual' and found['ruleClass'] == 'alias':
+                    following.update((value, is_code) for value in _labels(attribute))
+        pending = following - seen
+    if rule is None:
+        raise CannotDecide('%s is not a rule' % target)
+    return rule, files
+
+
+def rule_definition(rule):
+    """What makes two versions of a rule the same target."""
+    attributes = {}
+    for attribute in rule.get('attribute', []):
+        name = attribute['name']
+        if (attribute.get('explicitlySpecified') and not name.startswith(('$', ':'))
+                and name not in IGNORED_ATTRIBUTES):
+            attributes[name] = {key: value for key, value in attribute.items()
+                                if key not in ('explicitlySpecified', 'nodep')}
+    return rule['ruleClass'], attributes
+
+
+@contextlib.contextmanager
+def base_checkout(workspace, sha, bazel):
+    """A checkout of `sha` beside the build's own, so Bazel can load it."""
+    # A fixed path, so a later build on this agent reuses its output base.
+    path = workspace.root.rstrip(os.sep) + '-flaky-base'
+    shutil.rmtree(path, ignore_errors=True)
+    workspace.git('worktree', 'prune')
+    workspace.git('worktree', 'add', '--force', '--detach', path, sha)
+    try:
+        yield decision.Workspace(path, bazel=bazel, run=workspace.run,
+                                 query_timeout=workspace.query_timeout, log=workspace.log)
+    finally:
+        workspace.run(bazel + ['shutdown'], cwd=path, check=False)
+        shutil.rmtree(path, ignore_errors=True)
+        workspace.git('worktree', 'prune')
+
+
+def changed_targets(workspace, base_branch, targets, base_bazel):
+    """{target: why the pull request adds or changes it}, omitting the others."""
+    base, changes = decision.changed_files(workspace, base_branch)
+    changed_paths = sorted(change.path for change in changes)
+    reasons, unchanged_sources = {}, {}
+    for target in targets:
+        rule, files = own_sources(workspace, target)
+        touched = [path for path in changed_paths
+                   if any(decision.under(path, decision.label_path(label)) for label in files)]
+        if touched:
+            reasons[target] = 'it changes %s' % ', '.join(touched[:3])
+        else:
+            unchanged_sources[target] = rule
+    if not unchanged_sources:
+        return reasons
+    with base_checkout(workspace, base, base_bazel) as at_base:
+        packages = {decision.label_package(target) for target in unchanged_sources}
+        existing = sorted(
+            package for package in packages
+            if any(at_base.is_file(posixpath.join(package, name)) for name in decision.BUILD_FILE_NAMES))
+        before = query_targets(at_base, ['//%s:*' % package for package in existing]) if existing else {}
+    for target, rule in unchanged_sources.items():
+        if before.get(target) is None:
+            reasons[target] = 'it adds this target'
+        elif rule_definition(before[target]) != rule_definition(rule):
+            reasons[target] = "it changes this target's rule"
+    return reasons
+
+
+def base_startup_flags(flags, root):
+    """The startup flags for a Bazel run outside `root`, which holds the rc files they name."""
+    return ['--bazelrc=' + os.path.join(root, flag[len('--bazelrc='):])
+            if flag.startswith('--bazelrc=') else flag for flag in flags]
+
+
+# --- Reporting ----------------------------------------------------------------
+
+
+def flaky_details(report_dir, target):
+    """The failing cases and first failed attempts' logs from the flaky report."""
+    try:
+        report = json.loads((report_dir / 'flaky-tests.json').read_text())
+    except (OSError, ValueError):
+        return [], []
+    cases, logs = set(), []
+    for test in report['tests']:
+        if test['target'] != target:
+            continue
+        cases.update(test['test_cases'])
+        failed = [a['log_paths'] for a in test['attempts'] if a['status'] == 'FAILED']
+        failed += [s['log_paths'] for s in test['summary_logs'] if s['status'] == 'FAILED']
+        found = [path for paths in failed for path in paths if path.endswith('.log')]
+        logs.extend(found[:1])
+    return sorted(cases), logs
+
+
+def publish_failure(failures, problems, sha, run, env, log):
+    """Say what failed in the step's log and in an error annotation."""
+    lines = ['+++ [flaky-gate] failed']
+    markdown = []
+    if failures:
+        title = 'A test this pull request adds or changes passed only on retry'
+        advice = ('It failed, then passed on the retry. Fix the test or the code it tests; '
+                  'another run will not clear this. The result is recorded against commit %s, '
+                  'so rebuilding that commit stays red.' % sha[:12])
+        lines += ['  %s.' % title, '  ' + advice]
+        markdown += ['### ' + title, '', advice, '']
+        for failure in failures:
+            lines.append('  %s: %s' % (failure['target'], failure['why']))
+            markdown.append('- <code>%s</code>: %s' % (html.escape(failure['target']), html.escape(failure['why'])))
+            for case in failure['cases']:
+                lines.append('    failing case: ' + case)
+                markdown.append('  - Failing case: <code>%s</code>' % html.escape(case))
+            for path in failure['logs']:
+                lines.append("    first attempt's log: " + path)
+                markdown.append('  - <a href="artifact://%s">First attempt\'s log</a>' % html.escape(path))
+            if failure['url']:
+                lines.append('    recorded by: ' + failure['url'])
+                markdown.append('  - <a href="%s">The build that saw it fail</a>' % html.escape(failure['url']))
+    for problem in problems:
+        lines.append('  error: ' + problem)
+        markdown += ['', '**Error:** ' + html.escape(problem)]
+    log('\n'.join(lines))
+    try:
+        run(['buildkite-agent', 'annotate', '--style', 'error', '--context',
+             'bazel-flaky-gate-' + env.get('BUILDKITE_JOB_ID', 'step'), '\n'.join(markdown)], check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        log('[flaky-gate] could not annotate the build: %s' % error)
+
+
+# --- The gate -----------------------------------------------------------------
+
+
+def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
+         log=lambda message: print(message, flush=True)):
+    """Return the step's exit status: 0 to leave it as it is, 1 to fail it."""
+    if not is_pull_request_build(env):
+        log('[flaky-gate] not a pull request build: retried tests do not fail this step')
+        return 0
+    startup = shlex.split(env.get('CI_BAZEL_STARTUP_FLAGS', ''))
+    workspace = decision.Workspace(root, bazel=['bazel'] + startup, run=run,
+                                   query_timeout=QUERY_TIMEOUT_SECS, log=log)
+    problems = []
+    try:
+        sha = workspace.git('rev-parse', 'HEAD').decode('ascii').strip()
+        url = env.get('BUILDKITE_REPO') or workspace.git('remote', 'get-url', 'origin').decode().strip()
+        slug = parse_repo_slug(url)
+        if slug is None:
+            raise CannotDecide('cannot determine the GitHub repository from %r' % url)
+    except CannotDecide as error:
+        publish_failure([], [str(error)], env.get('BUILDKITE_COMMIT', ''), run, env, log)
+        return 1
+
+    records = {}
+    try:
+        records = read_records(slug, sha, run, sleep)
+    except (CannotDecide, ValueError, KeyError) as error:
+        problems.append('cannot read what earlier builds of this commit recorded: %s' % error)
+    flaky = []
+    try:
+        flaky = flaky_targets(bep)
+    except CannotDecide as error:
+        problems.append(str(error))
+
+    failures = [{'target': target, 'why': record.get('description', ''), 'cases': [], 'logs': [],
+                 'url': record.get('target_url', '')}
+                for target, record in sorted(records.items()) if record['state'] == 'failure']
+    recorded = {failure['target'] for failure in failures}
+    unclassified = {target for target, record in records.items() if record['state'] == 'error'}
+    pending = sorted((set(flaky) | unclassified) - recorded)
+    # A target recorded earlier and FLAKY again still gets this run's cases and logs.
+    for failure in failures:
+        if failure['target'] in flaky:
+            failure['cases'], failure['logs'] = flaky_details(report_dir, failure['target'])
+
+    reasons, undetermined = {}, None
+    if pending:
+        try:
+            base_branch = (env.get('BUILDKITE_PULL_REQUEST_BASE_BRANCH')
+                           or env.get('BUILDKITE_PIPELINE_DEFAULT_BRANCH') or 'main')
+            reasons = changed_targets(workspace, base_branch, pending,
+                                      ['bazel'] + base_startup_flags(startup, root))
+        except (CannotDecide, OSError, ValueError, KeyError) as error:
+            undetermined = str(error)
+            problems.append('cannot tell whether this pull request adds or changes %s, which '
+                            'passed only on retry: %s' % (', '.join(pending), undetermined))
+
+    job_url = '%s#%s' % (env.get('BUILDKITE_BUILD_URL', ''), env.get('BUILDKITE_JOB_ID', ''))
+
+    def record(target, state, description, url):
+        try:
+            write_record(slug, sha, target, state, description, url, run)
+        except CannotDecide as error:
+            problems.append('could not record %s on the commit, so a rebuild may report it as '
+                            'passed: %s' % (target, error))
+
+    for target in pending:
+        cases, logs = flaky_details(report_dir, target)
+        summary = 'Passed only on retry' + (': ' + ', '.join(cases) if cases else '')
+        url, earlier_url = job_url, ''
+        if target not in flaky:
+            # Only an earlier build saw it fail, so keep that record's cases and link.
+            summary = records[target].get('description', '').replace(UNCHECKED_SUFFIX, '') or summary
+            url = earlier_url = records[target].get('target_url') or job_url
+        if undetermined is not None:
+            record(target, 'error',
+                   summary[:DESCRIPTION_LIMIT - len(UNCHECKED_SUFFIX)] + UNCHECKED_SUFFIX, url)
+        elif target in reasons:
+            record(target, 'failure', summary, url)
+            failures.append({'target': target, 'why': reasons[target], 'cases': cases,
+                             'logs': logs, 'url': earlier_url})
+        else:
+            log('[flaky-gate] %s is flaky, but this pull request does not add or change it' % target)
+            if target in unclassified:
+                record(target, 'success', 'Not a test this pull request adds or changes', url)
+
+    if not failures and not problems:
+        log('[flaky-gate] ok: no test this pull request adds or changes passed only on retry')
+        return 0
+    publish_failure(failures, problems, sha, run, env, log)
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(gate(Path(sys.argv[1]), Path(sys.argv[2]), os.getcwd(), os.environ))

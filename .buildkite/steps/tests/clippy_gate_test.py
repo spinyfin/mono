@@ -99,7 +99,8 @@ class ClippyGateTest(unittest.TestCase):
                     stub.parent.mkdir(parents=True)
                     stub.write_text('#!/bin/bash\nexit 0\n')
                     stub.chmod(0o755)
-                    for report in ('report-flaky-tests.py', 'upload-failed-test-logs.py'):
+                    for report in ('report-flaky-tests.py', 'upload-failed-test-logs.py',
+                                   'flaky_test_gate.py'):
                         (root / report).write_text(
                             'import os\nfrom pathlib import Path\n'
                             'Path(os.environ["REPORT"]).touch()\n')
@@ -193,6 +194,7 @@ bazel_verify_only() {
 }
 ''')
                         (root / 'report-flaky-tests.py').write_text('')
+                        (root / 'flaky_test_gate.py').write_text('')
                         (root / 'upload-failed-test-logs.py').write_text(
                             'import os, sys; sys.exit(int(os.environ.get("UPLOAD_STATUS", "0")))\n')
                         stub = root / 'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh'

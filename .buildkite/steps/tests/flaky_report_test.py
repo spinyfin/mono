@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -15,6 +16,212 @@ spec = importlib.util.spec_from_file_location(
     'report', Path(__file__).resolve().parents[1] / 'report-flaky-tests.py')
 reporter = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reporter)
+
+spec = importlib.util.spec_from_file_location(
+    'gate', Path(__file__).resolve().parents[1] / 'flaky_test_gate.py')
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+
+PR_BUILD = dict(BUILDKITE_PULL_REQUEST='7', BUILDKITE_BRANCH='feature', BUILDKITE_JOB_ID='job',
+                BUILDKITE_BUILD_URL='https://ci.example/builds/1',
+                BUILDKITE_REPO='https://github.com/owner/repo.git')
+
+
+def rule(label, kind='sh_test', **attributes):
+    encoded = [dict(name=name, explicitlySpecified=True,
+                    **{'stringListValue' if isinstance(value, list) else 'stringValue': value})
+               for name, value in attributes.items()]
+    return label, dict(type='RULE', rule=dict(name=label, ruleClass=kind, attribute=encoded))
+
+
+def source(label):
+    return label, dict(type='SOURCE_FILE', sourceFile=dict(name=label))
+
+
+class World:
+    """The repository, Bazel, GitHub and Buildkite agent behind the gate's `run`."""
+
+    def __init__(self, temp, head, base=None, changed=()):
+        self.root = Path(temp) / 'repo'
+        self.root.mkdir()
+        self.head = dict(head)
+        self.base = self.head if base is None else dict(base)
+        self.changed = list(changed)
+        self.statuses, self.annotations, self.broken = [], [], set()
+        self.report_dir = Path(temp) / 'report'
+        self.report_dir.mkdir()
+
+    def run(self, argv, cwd=None, **kwargs):
+        def done(output='', code=0):
+            return subprocess.CompletedProcess(argv, code, output.encode(), b'it broke')
+
+        program = argv[0]
+        if program == 'git':
+            command = argv[1]
+            if command in self.broken:
+                return done(code=128)
+            if command == 'worktree' and argv[2] == 'add':
+                for label in self.base:
+                    package = Path(argv[-2]) / label[2:].split(':')[0]
+                    package.mkdir(parents=True, exist_ok=True)
+                    (package / 'BUILD.bazel').touch()
+            return done({'rev-parse': 'c0ffee\n', 'merge-base': 'ba5e\n',
+                         'diff': ''.join(f'M\0{path}\0' for path in self.changed)}.get(command, ''))
+        if program == 'bazel':
+            if argv[-1] == 'shutdown':
+                return done()
+            graph = self.head if Path(cwd) == self.root else self.base
+            query = Path(argv[-1].partition('=')[2]).read_text()
+            entries = []
+            for word in re.findall(r'"([^"]+)"', query):
+                if word.endswith(':*'):
+                    entries += [v for k, v in graph.items() if k.startswith(word[:-1])]
+                elif word in graph:
+                    entries.append(graph[word])
+            return done(''.join(json.dumps(entry) + '\n' for entry in entries))
+        if program == 'gh':
+            if 'gh' in self.broken:
+                return done(code=1)
+            if '--paginate' in argv:
+                return done(''.join(json.dumps(s) + '\n' for s in reversed(self.statuses)))
+            self.statuses.append(dict(value.split('=', 1) for flag, value in zip(argv, argv[1:])
+                                      if flag == '-f'))
+            return done()
+        assert program == 'buildkite-agent', argv
+        self.annotations.append(argv[-1])
+        return done()
+
+    def build(self, env=PR_BUILD, **summaries):
+        """Run the gate after a test run with these `target=status` summaries."""
+        events = [dict(id=dict(testSummary=dict(label='//pkg:' + name)),
+                       testSummary=dict(overallStatus=status))
+                  for name, status in summaries.items()]
+        events.append(dict(finished={}))
+        bep = self.report_dir / 'events.json'
+        bep.write_text('\n'.join(map(json.dumps, events)))
+        tests = [dict(target='//pkg:' + name, test_cases=['case_one'], summary_logs=[],
+                      attempts=[dict(status='FAILED', log_paths=[f'flaky-logs/{name}/0-test.log'])])
+                 for name, status in summaries.items() if status == 'FLAKY']
+        (self.report_dir / 'flaky-tests.json').write_text(json.dumps(dict(tests=tests)))
+        self.output = []
+        return gate.gate(bep, self.report_dir, str(self.root), env, run=self.run,
+                         sleep=lambda seconds: None, log=self.output.append)
+
+
+def shell_test(**attributes):
+    return [rule('//pkg:t', srcs=['//pkg:t.sh'], **attributes), source('//pkg:t.sh')]
+
+
+class GateTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.temp = temp.name
+
+    def world(self, *args, **kwargs):
+        temp = tempfile.mkdtemp(dir=self.temp)
+        return World(temp, *args, **kwargs)
+
+    def test_new_flaky_test_fails_with_its_cases_and_first_log(self):
+        world = self.world(shell_test(), base=[])
+        self.assertEqual(world.build(t='FLAKY'), 1)
+        for text in ('//pkg:t', 'case_one', 'passed only on retry', 'another run will not clear',
+                     'artifact://flaky-logs/t/0-test.log', 'it adds this target'):
+            self.assertIn(text, world.annotations[-1])
+        self.assertEqual([(s['state'], s['context']) for s in world.statuses],
+                         [('failure', 'flaky-changed-test: //pkg:t')])
+        self.assertEqual(world.statuses[0]['description'], 'Passed only on retry: case_one')
+        self.assertEqual(world.statuses[0]['target_url'], 'https://ci.example/builds/1#job')
+
+    def test_a_target_added_to_an_existing_package_is_new(self):
+        world = self.world(shell_test(), base=[rule('//pkg:other')])
+        self.assertEqual(world.build(t='FLAKY'), 1)
+        self.assertIn('it adds this target', world.annotations[-1])
+
+    def test_changed_flaky_test_fails(self):
+        grouped = [rule('//pkg:t', srcs=['//pkg:t.sh'], data=['//pkg:files']), source('//pkg:t.sh'),
+                   rule('//pkg:files', 'filegroup', srcs=['//pkg:fixture']), source('//pkg:fixture')]
+        unit = [rule('//pkg:t', 'rust_test', crate='//pkg:lib'),
+                rule('//pkg:lib', 'rust_library', srcs=['//pkg:src/lib.rs']), source('//pkg:src/lib.rs')]
+        twin = [rule('//pkg:t', 'twin_test', binary='//pkg:unit'), *unit[1:],
+                rule('//pkg:unit', 'rust_test', crate='//pkg:lib')]
+        directory = [rule('//pkg:t', data=['//pkg:testdata']), source('//pkg:testdata')]
+        for head, changed in ((shell_test(), 'pkg/t.sh'), (grouped, 'pkg/fixture'),
+                              (unit, 'pkg/src/lib.rs'), (twin, 'pkg/src/lib.rs'),
+                              (directory, 'pkg/testdata/case.txt')):
+            world = self.world(head, changed=[changed])
+            self.assertEqual(world.build(t='FLAKY'), 1, changed)
+            self.assertIn('it changes ' + changed, world.annotations[-1])
+
+    def test_a_build_file_edit_counts_only_when_it_rewrites_the_rule(self):
+        base = shell_test(size='small', generator_location='pkg/BUILD.bazel:1', visibility=['//a:b'])
+        moved = shell_test(size='small', generator_location='pkg/BUILD.bazel:9', visibility=['//c:d'])
+        world = self.world(moved, base=base, changed=['pkg/BUILD.bazel'])
+        self.assertEqual(world.build(t='FLAKY'), 0)
+        world = self.world(shell_test(size='large'), base=shell_test(size='small'),
+                           changed=['pkg/defs.bzl'])
+        self.assertEqual(world.build(t='FLAKY'), 1)
+        self.assertIn("it changes this target&#x27;s rule", world.annotations[-1])
+
+    def test_unrelated_flaky_test_passes_and_records_nothing(self):
+        # A dependency and a tool built from a changed file are not the test's own sources.
+        head = shell_test(data=['//pkg:tool'], deps=['//pkg:lib']) + [
+            rule('//pkg:tool', 'rust_binary', srcs=['//pkg:tool.rs']), source('//pkg:tool.rs'),
+            rule('//pkg:lib', 'sh_library', srcs=['//pkg:lib.sh']), source('//pkg:lib.sh')]
+        world = self.world(head, changed=['pkg/tool.rs', 'pkg/lib.sh'])
+        self.assertEqual(world.build(t='FLAKY'), 0)
+        self.assertEqual((world.statuses, world.annotations), ([], []))
+
+    def test_cached_replay_of_the_same_commit_stays_red(self):
+        world = self.world(shell_test(), changed=['pkg/t.sh'])
+        self.assertEqual(world.build(t='FLAKY'), 1)
+        # Bazel cached the passing retry, so the rebuild sees nothing flaky.
+        self.assertEqual(world.build(t='PASSED'), 1)
+        self.assertIn('Passed only on retry: case_one', world.annotations[-1])
+        self.assertIn('https://ci.example/builds/1#job', world.annotations[-1])
+        self.assertEqual(len(world.statuses), 1)
+        # A replay that does still say FLAKY is one failure, not two.
+        self.assertEqual(world.build(t='FLAKY'), 1)
+        self.assertEqual(world.annotations[-1].count('<code>//pkg:t</code>'), 1)
+
+    def test_undeterminable_targets_fail_and_are_decided_by_a_later_build(self):
+        for changed, expected, state in (([], 0, 'success'), (['pkg/t.sh'], 1, 'failure')):
+            world = self.world(shell_test(), changed=changed)
+            world.broken.add('fetch')
+            self.assertEqual(world.build(t='FLAKY'), 1)
+            self.assertIn('cannot tell whether this pull request adds or changes //pkg:t',
+                          world.annotations[-1])
+            self.assertEqual(world.statuses[-1]['state'], 'error')
+            # Still unreadable: still red, though the test now reports PASSED.
+            self.assertEqual(world.build(t='PASSED'), 1)
+            world.broken.clear()
+            self.assertEqual(world.build(t='PASSED'), expected)
+            self.assertEqual(world.statuses[-1]['state'], state)
+            self.assertEqual(world.build(t='PASSED'), expected)
+
+    def test_missing_records_or_events_fail_closed(self):
+        world = self.world(shell_test())
+        world.broken.add('gh')
+        self.assertEqual(world.build(t='PASSED'), 1)
+        self.assertIn('cannot read what earlier builds', world.annotations[-1])
+        world.broken.clear()
+        bep = world.report_dir / 'events.json'
+        for content in (None, '', '{'):
+            bep.unlink(missing_ok=True)
+            if content is not None:
+                bep.write_text(content)
+            self.assertEqual(gate.gate(bep, world.report_dir, str(world.root), PR_BUILD,
+                                       run=world.run, log=lambda message: None), 1, content)
+
+    def test_merge_queue_and_main_builds_are_left_alone(self):
+        world = self.world(shell_test(), changed=['pkg/t.sh'])
+        world.run = lambda *args, **kwargs: self.fail('the gate ran a command')
+        for env in (dict(BUILDKITE_PULL_REQUEST='false', BUILDKITE_BRANCH='main'),
+                    dict(PR_BUILD, BUILDKITE_BRANCH='main'),
+                    dict(PR_BUILD, BUILDKITE_BRANCH='trunk-merge/pr-7/abc'),
+                    dict(PR_BUILD, BUILDKITE_BRANCH='gh-readonly-queue/main/pr-7-abc'),
+                    dict(PR_BUILD, BUILDKITE_GITHUB_EVENT='merge_group')):
+            self.assertEqual(world.build(env=env, t='FLAKY'), 0, env)
 
 
 class ReportTest(unittest.TestCase):
@@ -246,18 +453,25 @@ sys.exit(int(os.environ['REPORT_STATUS']))
             query_bazel = folder / 'real-bazel'
             query_bazel.write_text('#!/bin/bash\nexit 0\n')
             query_bazel.chmod(0o755)
-            marker = folder / 'reported'
-            for test_status, report_status, upload_status, expected in (
-                    (0, 0, 0, 0), (1, 0, 0, 1), (0, 1, 0, 1), (1, 1, 0, 1),
-                    (0, 0, 1, 1), (1, 0, 1, 1)):
+            (folder / 'flaky_test_gate.py').write_text('''import os, pathlib, sys
+pathlib.Path(os.environ['GATE_MARKER']).touch()
+sys.exit(int(os.environ['GATE_STATUS']))
+''')
+            marker, gate_marker = folder / 'reported', folder / 'gated'
+            for test_status, report_status, upload_status, gate_status, expected in (
+                    (0, 0, 0, 0, 0), (1, 0, 0, 0, 1), (0, 1, 0, 0, 1), (1, 1, 0, 0, 1),
+                    (0, 0, 1, 0, 1), (1, 0, 1, 0, 1), (0, 0, 0, 1, 1), (1, 0, 0, 1, 1)):
                 marker.unlink(missing_ok=True)
+                gate_marker.unlink(missing_ok=True)
                 env = dict(os.environ, TEST_STATUS=str(test_status),
                            REPORT_STATUS=str(report_status), REPORT_MARKER=str(marker),
                            UPLOAD_STATUS=str(upload_status),
+                           GATE_STATUS=str(gate_status), GATE_MARKER=str(gate_marker),
                            CI_REAL_BAZEL=str(query_bazel))
                 result = subprocess.run(['bash', str(script)], env=env, capture_output=True)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 self.assertTrue(marker.exists())
+                self.assertTrue(gate_marker.exists())
 
 
 if __name__ == '__main__':

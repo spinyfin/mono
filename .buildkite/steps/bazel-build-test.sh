@@ -55,7 +55,11 @@ python3 "$(dirname "${BASH_SOURCE[0]}")/upload-failed-test-logs.py" "${report_di
 
 report_status=0
 python3 "$(dirname "${BASH_SOURCE[0]}")/report-flaky-tests.py" "${report_dir}/events.json" "${report_dir}" || report_status=$?
-if ((report_status == 0 && upload_status == 0)); then
+# A pull request build fails when a test it adds or changes passed only on retry,
+# whatever else happened: the gate also records that against the commit.
+gate_status=0
+python3 "$(dirname "${BASH_SOURCE[0]}")/flaky_test_gate.py" "${report_dir}/events.json" "${report_dir}" || gate_status=$?
+if ((report_status == 0 && upload_status == 0 && gate_status == 0)); then
   rm -rf "$report_dir"
 fi
 # A reporting error must stay visible, and must never hide a test failure.
@@ -72,5 +76,11 @@ fi
 if ((report_status != 0)); then
   echo "[bazel-test] flaky reporting FAILED"
   exit "$report_status"
+fi
+
+if ((gate_status != 0)); then
+  echo "^^^ +++"
+  echo "[bazel-test] FAILED: flaky-test gate (see above)"
+  exit "$gate_status"
 fi
 echo "[bazel-test] ok"

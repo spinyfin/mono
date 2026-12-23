@@ -22,6 +22,7 @@ The full design is at [`tools/boss/docs/designs/boss-ci-buildkite-pipeline-mirro
   trunk-temp-branch-filter.json       # Buildkite trunk-temp/* branch/PR filter payload (apply via API)
   steps/
     bazel-build-test.sh    # bazel build + Clippy, then test //... (one agent, reuses build outputs)
+    flaky_test_gate.py     # PR builds: fails bazel-build-test when a test the PR adds or changes passed only on retry
     mac-app-build.sh       # macOS app build + shared manual-target Clippy (lint only)
     mac-app-build-decide.sh    # decides, on any agent, whether a branch build runs mac-app-build, and uploads the step
     mac_app_build_decision.py  # the rule mac-app-build-decide.sh acts on: changed files against Bazel's dependency graph
@@ -196,6 +197,8 @@ This pairs equal source-change footprints with warmed baseline dependencies whil
 `integrity-bazel.sh` uses the same aspect and output group over its full macOS `//...` build, including app and installer targets. Both PR/queue `checks` and scheduled `integrity-checkleft` read mono's root `CHECKS.yaml`, where `lint/rust` is disabled. The bundled check remains available unchanged to other repositories. Other checkleft checks retain their existing scopes, including the scheduled `--all` run.
 
 A test that fails and then passes is retried once (`--flaky_test_attempts=2`), and Bazel counts it as passed: the summary reads "N tests pass" and the step is green. `report-flaky-tests.py` is what keeps such a run from looking clean. It reads the test phase's build events and, for every target Bazel marked `FLAKY`, uploads each attempt's `test.log` and `test.xml` under `flaky-logs/`, uploads `flaky-tests.json`, adds a warning annotation to the build page, and prints an open `+++ [bazel-test] N flaky test target(s)` group in the step's log. Both name the failing test case. For a Rust target that name comes from the failed attempt's log, because the `test.xml` Bazel writes for a test binary names only the wrapper script.
+
+In a pull request build, `flaky_test_gate.py` then fails the step if one of those `FLAKY` targets is a test the pull request adds or changes. Other flaky tests keep the warning and stay green. The rule, and how the failure survives a rebuild that replays the passing retry from cache, are in `REQUIRED_CHECKS.md` under "Test retries and flaky reports".
 
 ### Deciding whether mac-app-build runs
 

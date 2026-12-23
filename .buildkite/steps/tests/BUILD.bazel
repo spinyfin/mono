@@ -78,6 +78,9 @@ sh_test(
         "//.buildkite/steps:bazel-build-test.sh",
         "//.buildkite/steps:bep_test_events.py",
         "//.buildkite/steps:clippy-manual-targets.sh",
+        "//.buildkite/steps:flaky_test_gate.py",
+        "//.buildkite/steps:mac_app_build_decision.py",
+        "//.buildkite/steps:nativelink_grafana_publish.py",
         "//.buildkite/steps:report-flaky-tests.py",
     ],
 )

@@ -59,8 +59,9 @@ For a NativeLink failure, inspect the corresponding `nativelink-verify-linux` or
 `bazel-build-test` passes `--flaky_test_attempts=2` on its test command:
 each failed test gets one retry in PR, merge-queue and `main` builds. Developer
 defaults in `.bazelrc` are unchanged. A test that passes on retry is `FLAKY`
-and does not fail the required check; a test that fails both attempts still
-fails `buildkite/mono/bazel-build-test`.
+and does not fail the required check, except in a pull request build when the
+pull request adds or changes that test (below). A test that fails both attempts
+still fails `buildkite/mono/bazel-build-test`.
 
 After testing, `bazel-build-test` reads Bazel's JSON Build Event Protocol,
 including on failed builds. A warning annotation lists every `FLAKY` target,
@@ -79,6 +80,50 @@ retry defaults and do not inherit this retry policy.
 
 The reporting step explicitly downloads test-log and XML outputs, including
 earlier retry attempts, while retaining minimal downloads for other remote outputs.
+
+### A test the pull request adds or changes
+
+In a pull request build, `flaky_test_gate.py` fails
+`buildkite/mono/bazel-build-test` when a `FLAKY` target is a test the pull
+request adds or changes. It names the target and failing cases, says where each
+failed attempt's log is, and records the result (below). The fix is to the test
+or the code it tests; running the build again does not clear it. Merge-queue
+and `main` builds are not affected.
+
+Compared with the merge base with the pull request's base branch, a test target
+is added or changed when:
+
+- the merge base has no target of that name;
+- a file in its `srcs` or `data` changed, listed directly or through a
+  `filegroup` or `alias`. A test that runs another target's code
+  (`rust_test(crate = ...)`, `twin_test(binary = ...)`) counts that target's
+  `srcs` and `data` too, so editing any source of a crate changes the crate's
+  unit tests; or
+- its own rule differs, as `bazel query` reports it after macros run: the rule
+  class, or any attribute the rule was given (`args`, `deps`, `tags`, `size`
+  and so on; not `visibility`).
+
+So a `BUILD` file or macro edit counts for the targets whose rules it rewrites,
+and not for every target in the package or every user of the macro. A test
+that only depends on changed code through `deps` or `compile_data` is not
+changed, and neither is one whose rule _implementation_ (the Starlark behind
+the rule class) was edited.
+
+**Rebuilds.** Bazel caches the passing retry, so the same commit rebuilt
+reports the test `PASSED (cached)` rather than `FLAKY`. The gate therefore
+records each failure as a commit status named `flaky-changed-test: <target>` on
+the built commit (it appears among the pull request's checks), and every later
+pull request build of that commit fails on it whatever Bazel then reports. Only
+a new commit is judged afresh. The record belongs to the commit, so a new commit
+that leaves the test's inputs untouched can still be served the cached passing
+retry: push a fix, not an empty commit.
+
+**When it cannot tell.** If the merge base, the changed files or Bazel's answer
+cannot be had, the step fails with the reason rather than passing. The affected
+targets are recorded as `error`, and a later build of the commit decides them
+again, so a transient fault is cleared by rebuilding once it is gone. A failure
+to read or write the records also fails the step. The gate needs an
+authenticated `gh` with permission to write commit statuses on the agent.
 
 ## Rollout: rename complete (`bazel-build` + `bazel-test` → `bazel-build-test`)
 
