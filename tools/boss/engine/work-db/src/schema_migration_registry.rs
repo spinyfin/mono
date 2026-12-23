@@ -1534,6 +1534,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: board_projection_schema::refine_triggers,
         },
         Migration {
+            id: attachments::REPLAY_KEY_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: attachments::migrate_caption_replay_key,
+        },
+        Migration {
             id: recurring_read_indexes::PERIODIC_SWEEP_MIGRATION_ID.into(),
             legacy_version: None,
             apply: recurring_read_indexes::migrate_periodic_sweep,

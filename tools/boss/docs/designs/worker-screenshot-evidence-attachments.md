@@ -44,7 +44,7 @@ Because the engine reads a path the _worker_ chose, that is a confused-deputy sh
 
 1. **Path confinement.** The path is canonicalised (so a symlink out of the workspace is resolved and _then_ caught, not followed blindly) and must land under the _attributed_ execution's own cube workspace, one of its `bazel-*` symlink targets, or a system temp dir. The execution is peer-resolved, so a worker cannot borrow another run's workspace by claiming its id.
 2. **Format sniffing.** The bytes must be a real PNG or JPEG by magic number, with dimensions read from the header. The filename extension is never consulted — it is a claim, the header is evidence. No database, key file, or transcript passes.
-3. **Caps.** 8 MiB per image, 1..=10000 px per side, 24 per execution, 96 per work item. Count caps are checked _before_ any bytes are written, so a looping worker never leaves a blob behind.
+3. **Caps.** 8 MiB per image, 1..=10000 px per side, 24 per execution, 96 per work item. Count caps are checked _before_ any bytes are written, so a looping worker never leaves a blob behind. The image is inspected first to obtain its digest, so an exact replay is recognised and accepted even at a cap.
 
 Every breach is a typed refusal naming the offending field. Oversize is refused, never downscaled: storing something other than what the worker rendered would make the evidence a lie.
 
@@ -53,7 +53,7 @@ Every breach is a typed refusal naming the offending field. Oversize is refused,
 `<state_root>/attachments/<first two hex chars>/<sha256>.<png|jpg>`, with metadata in a new `work_attachments` table.
 
 - **Why the state root:** a cube workspace is ephemeral scratch, released at the end of a run and re-leased by unrelated work. Evidence there would be gone before a reviewer looked. The state root's lifetime is the install's.
-- **Why content addressing:** deduplication falls out (a revision chain that re-renders an unchanged view stores one blob), and ingest is idempotent without a separate key — `UNIQUE (execution_id, content_digest)` makes resubmitting the same image a replay rather than a duplicate. The bytes already are an idempotency key.
+- **Why content addressing:** deduplication falls out (a revision chain that re-renders an unchanged view — or a "before" and "after" capture that are byte-identical — stores one blob), and ingest is idempotent without a separate key: `UNIQUE (execution_id, content_digest, caption)` makes resubmitting the same image with the same caption inside one run a replay rather than a duplicate, while attaching the same bytes under a different caption creates its own row sharing the single blob. An exact replay is not charged against the count caps; a new caption counts as a new attachment.
 - **Why not in SQLite:** a screenshot is not a database row, and keeping bytes outside means retention can reclaim them while leaving the row.
 
 ### Association — both execution and work item

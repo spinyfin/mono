@@ -16,7 +16,7 @@
 
 use super::super::attachments;
 use super::super::*;
-use boss_protocol::{ProposalErrorCode, WorkAttachment};
+use boss_protocol::{ATTACHMENT_CAP_PER_EXECUTION, ProposalErrorCode, WorkAttachment};
 
 /// A worker session with a real cube-workspace directory on disk, since
 /// confinement is the behaviour under test.
@@ -85,6 +85,16 @@ impl AttachFixture {
             },
         )
         .await
+    }
+
+    /// Number of blob files the engine's store holds.
+    fn blob_count(&self) -> usize {
+        std::fs::read_dir(self.server_state.attachment_store.root())
+            .unwrap()
+            .map(|shard| shard.unwrap().path())
+            .filter(|shard| shard.is_dir())
+            .map(|shard| std::fs::read_dir(shard).unwrap().count())
+            .sum()
     }
 
     async fn call(&self, peer_pid: Option<libc::pid_t>, req: FrontendRequest) -> FrontendEvent {
@@ -167,6 +177,70 @@ async fn re_attaching_the_same_image_replays_instead_of_duplicating() {
     assert!(!first_already);
     assert!(second_already, "a retried command is a replay, not an error");
     assert_eq!(first.id, second.id);
+}
+
+#[tokio::test]
+async fn same_image_with_different_captions_shows_both_in_app_listing_with_one_blob() {
+    let fixture = AttachFixture::new();
+    let png = fixture.write_png(&fixture.workspace, "shot.png", 400, 300);
+
+    let (before, before_already) = expect_stored(fixture.attach(&png, Some("Before: 3 threads")).await);
+    let (after, after_already) = expect_stored(fixture.attach(&png, Some("After: 6 threads")).await);
+
+    assert!(!before_already);
+    assert!(!after_already);
+    assert_ne!(before.id, after.id);
+    assert_eq!(before.content_digest, after.content_digest);
+
+    assert_eq!(fixture.blob_count(), 1, "both rows must share one stored blob");
+
+    for include_revision_chain in [false, true] {
+        let response = fixture
+            .call(
+                None,
+                FrontendRequest::ListAttachmentsForWorkItem {
+                    work_item_id: fixture.work_item_id.clone(),
+                    include_revision_chain,
+                },
+            )
+            .await;
+        match response {
+            FrontendEvent::AttachmentsList { attachments, .. } => {
+                let captions: Vec<_> = attachments.iter().map(|a| a.caption.as_str()).collect();
+                assert_eq!(captions.len(), 2, "include_revision_chain={include_revision_chain}");
+                assert!(captions.contains(&"Before: 3 threads"));
+                assert!(captions.contains(&"After: 6 threads"));
+            }
+            other => panic!("expected AttachmentsList, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn at_the_cap_an_exact_replay_succeeds_and_new_attachments_are_refused() {
+    let fixture = AttachFixture::new();
+    let png = fixture.write_png(&fixture.workspace, "first.png", 1, 1);
+    let (first, _) = expect_stored(fixture.attach(&png, Some("original")).await);
+    for n in 1..ATTACHMENT_CAP_PER_EXECUTION {
+        let other = fixture.write_png(&fixture.workspace, &format!("{n}.png"), n as u32 + 1, 1);
+        expect_stored(fixture.attach(&other, Some("original")).await);
+    }
+
+    let (replay, already_stored) = expect_stored(fixture.attach(&png, Some("original")).await);
+    assert!(already_stored);
+    assert_eq!(replay.id, first.id);
+
+    let error = expect_rejection(fixture.attach(&png, Some("new caption")).await);
+    assert_eq!(error.code, ProposalErrorCode::RateLimited);
+
+    let unseen = fixture.write_png(&fixture.workspace, "unseen.png", 500, 500);
+    let error = expect_rejection(fixture.attach(&unseen, Some("original")).await);
+    assert_eq!(error.code, ProposalErrorCode::RateLimited);
+    assert_eq!(
+        fixture.blob_count(),
+        ATTACHMENT_CAP_PER_EXECUTION,
+        "a refused submission must write no blob"
+    );
 }
 
 #[tokio::test]

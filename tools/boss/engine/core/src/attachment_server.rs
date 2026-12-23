@@ -220,6 +220,16 @@ mod tests {
             })
             .unwrap()
             .unwrap();
+        let before_same_bytes = db
+            .submit_work_attachment(SubmitAttachmentInput {
+                execution_id: &execution.id,
+                work_item_id: &chore.id,
+                image: &image,
+                caption: "wide table, before the fix",
+            })
+            .unwrap()
+            .unwrap();
+        assert_ne!(stored.attachment.id, before_same_bytes.attachment.id);
 
         // The workspace is released and recycled after a run; the evidence
         // must not depend on it.
@@ -258,14 +268,23 @@ mod tests {
             html.contains("wide table, after the fix"),
             "the caption renders: {html}"
         );
+        assert!(
+            html.contains("wide table, before the fix"),
+            "a second caption sharing the same bytes renders alongside it: {html}"
+        );
         assert!(html.contains(&execution.id), "the producing run is named: {html}");
         let image_path = boss_protocol::attachment_image_path(&stored.attachment.id);
+        let before_image_path = boss_protocol::attachment_image_path(&before_same_bytes.attachment.id);
         assert!(html.contains(&format!("src=\"{image_path}\"")), "{html}");
+        assert!(html.contains(&format!("src=\"{before_image_path}\"")), "{html}");
 
         // 2. The image the page embeds — byte-for-byte what was rendered.
         let (head, bytes) = fetch(port, &image_path).await;
         assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
         assert!(head.contains("Content-Type: image/png"), "{head}");
         assert_eq!(bytes, png, "the reviewer sees exactly the bytes the worker rendered");
+        let (before_head, before_bytes) = fetch(port, &before_image_path).await;
+        assert!(before_head.starts_with("HTTP/1.1 200 OK"), "{before_head}");
+        assert_eq!(before_bytes, png, "both captions serve the shared blob bytes");
     }
 }

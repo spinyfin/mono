@@ -31,8 +31,10 @@ use crate::{
 ///
 /// Submission is synchronous: the engine validates and stores the bytes
 /// before the command exits, then prints the gallery URL. Idempotent by
-/// content — re-attaching the same image inside one run replays the existing
-/// record rather than duplicating it, so a retried command is safe.
+/// content and caption — re-attaching the same image with the same caption
+/// inside one run replays the existing record rather than duplicating it, so
+/// a retried command is safe. Re-attaching the same image with a different
+/// caption records a separate entry sharing the stored blob.
 #[derive(Debug, Clone, Args)]
 pub(crate) struct AttachArgs {
     /// Path to a PNG or JPEG to attach. Must be a file this run wrote —

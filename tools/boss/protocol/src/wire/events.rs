@@ -49,9 +49,9 @@ pub enum FrontendEvent {
     /// in the engine's content-addressed store and the row is durable.
     ///
     /// `already_stored` distinguishes "this call ingested the image" from "an
-    /// identical image was already stored for this execution and this call
-    /// was a no-op". Both are successes — content-addressed replay safety is
-    /// the point.
+    /// identical image with the same caption was already stored for this
+    /// execution and this call was a no-op". Both are successes — replay
+    /// safety is the point.
     ///
     /// `evidence_base_url` is the origin the evidence HTTP surface is served
     /// on (`http://127.0.0.1:<port>`). `None` means the surface is disabled

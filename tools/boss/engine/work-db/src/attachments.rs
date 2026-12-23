@@ -39,12 +39,75 @@ pub struct SubmitAttachmentInput<'a> {
     pub caption: &'a str,
 }
 
+/// Migration id replacing `UNIQUE (execution_id, content_digest)` with
+/// `UNIQUE (execution_id, content_digest, caption)` on `work_attachments`.
+pub(crate) const REPLAY_KEY_MIGRATION_ID: &str = "20261223_1412_work_attachments_caption_replay_key";
+
+const OLD_REPLAY_UNIQUE: &str = "UNIQUE (execution_id, content_digest)";
+const NEW_REPLAY_UNIQUE: &str = "UNIQUE (execution_id, content_digest, caption)";
+
+/// Rebuild `work_attachments` so its unique replay key includes `caption`,
+/// while preserving every existing row, index, and trigger attached to the
+/// table.
+pub(crate) fn migrate_caption_replay_key(conn: &Connection) -> Result<()> {
+    let schema: String = conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'work_attachments'",
+        [],
+        |row| row.get(0),
+    )?;
+    if schema.contains(NEW_REPLAY_UNIQUE) {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        schema.contains(OLD_REPLAY_UNIQUE),
+        "work_attachments unique constraint is not the expected clause: {schema}"
+    );
+
+    let indexes = conn
+        .prepare(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'work_attachments' AND sql IS NOT NULL",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let triggers = conn
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'work_attachments' AND sql IS NOT NULL")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    // SQLite stores the table name quoted once it has been through
+    // `ALTER TABLE ... RENAME`, so accept both spellings.
+    let renamed = ["CREATE TABLE work_attachments", "CREATE TABLE \"work_attachments\""]
+        .iter()
+        .find_map(|head| {
+            schema
+                .starts_with(head)
+                .then(|| schema.replacen(head, "CREATE TABLE work_attachments_new", 1))
+        })
+        .ok_or_else(|| anyhow::anyhow!("work_attachments has an unexpected CREATE statement: {schema}"))?;
+    let new_schema = renamed.replacen(OLD_REPLAY_UNIQUE, NEW_REPLAY_UNIQUE, 1);
+
+    conn.execute_batch(&new_schema)?;
+    conn.execute_batch(
+        "INSERT INTO work_attachments_new SELECT * FROM work_attachments;
+         DROP TABLE work_attachments;
+         ALTER TABLE work_attachments_new RENAME TO work_attachments;",
+    )?;
+    for index in indexes {
+        conn.execute_batch(&index)?;
+    }
+    for trigger in triggers {
+        conn.execute_batch(&trigger)?;
+    }
+    Ok(())
+}
+
 /// What [`WorkDb::submit_work_attachment`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmitAttachmentOutcome {
     pub attachment: WorkAttachment,
-    /// `true` when this execution had already stored these exact bytes and
-    /// the call returned the existing row untouched. A success either way.
+    /// `true` when this execution had already stored these exact bytes under
+    /// the same caption and the call returned the existing row untouched. A
+    /// success either way.
     pub already_stored: bool,
 }
 
@@ -82,35 +145,46 @@ fn map_work_attachment(row: &Row<'_>) -> rusqlite::Result<WorkAttachment> {
     })
 }
 
-fn find_by_digest(conn: &Connection, execution_id: &str, content_digest: &str) -> Result<Option<WorkAttachment>> {
-    let sql = format!("{SELECT_WORK_ATTACHMENT} WHERE execution_id = ?1 AND content_digest = ?2");
-    conn.query_row(&sql, params![execution_id, content_digest], map_work_attachment)
-        .optional()
-        .map_err(Into::into)
+fn find_by_replay_key(
+    conn: &Connection,
+    execution_id: &str,
+    content_digest: &str,
+    caption: &str,
+) -> Result<Option<WorkAttachment>> {
+    let sql = format!("{SELECT_WORK_ATTACHMENT} WHERE execution_id = ?1 AND content_digest = ?2 AND caption = ?3");
+    conn.query_row(
+        &sql,
+        params![execution_id, content_digest, caption],
+        map_work_attachment,
+    )
+    .optional()
+    .map_err(Into::into)
 }
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Count live attachments this run and this work item have already stored.
+    /// Whether [`Self::submit_work_attachment`] would currently accept these
+    /// bytes and caption: an exact replay, or a new attachment under both caps.
     ///
-    /// Reclaimed tombstones are excluded: the caps are runaway-loop protection
-    /// against bytes landing on disk, not a lifetime ledger. Read before the
-    /// store writes any bytes, so a worker at its cap is refused without a
-    /// blob ever landing on disk. The transaction below re-checks; this is
-    /// the cheap pre-flight, not the authority.
-    pub fn attachment_counts(&self, execution_id: &str, work_item_id: &str) -> Result<(usize, usize)> {
+    /// Asked before the store writes any bytes, so a worker at its cap is
+    /// refused without a blob ever landing on disk. The insert transaction
+    /// re-checks; this is the cheap pre-flight, not the authority.
+    pub fn preflight_work_attachment(
+        &self,
+        input: &SubmitAttachmentInput<'_>,
+    ) -> Result<std::result::Result<(), ProposalSubmissionError>> {
         let conn = self.connect()?;
-        count_attachments(&conn, execution_id, work_item_id)
+        Ok(admit_attachment(&conn, input)?.map(|_replay| ()))
     }
 
     /// Insert an attachment row, or return the existing one when this
-    /// execution already stored these exact bytes.
+    /// execution already stored these exact bytes under the same caption.
     ///
-    /// Ordering inside the transaction mirrors `submit_worker_proposal`:
-    /// replay lookup first (a resubmission is not charged against the caps —
-    /// a worker whose connection dropped mid-reply must not retry itself out
-    /// of its own budget for work it already did), then the caps, then the
-    /// insert.
+    /// Identical bytes submitted under a different caption get their own row
+    /// while sharing the single content-addressed blob on disk.
+    ///
+    /// The replay and cap decision is [`admit_attachment`], made inside the
+    /// same transaction as the insert.
     ///
     /// Returns `Err` for a storage failure and `Ok(Err(_))` for a cap
     /// refusal, which is a normal typed outcome the worker is meant to read.
@@ -121,16 +195,15 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        if let Some(existing) = find_by_digest(&tx, input.execution_id, &input.image.content_digest)? {
-            return Ok(Ok(SubmitAttachmentOutcome {
-                attachment: existing,
-                already_stored: true,
-            }));
-        }
-
-        let (for_execution, for_work_item) = count_attachments(&tx, input.execution_id, input.work_item_id)?;
-        if let Err(refusal) = check_attachment_caps(for_execution, for_work_item) {
-            return Ok(Err(refusal));
+        match admit_attachment(&tx, &input)? {
+            Ok(Some(existing)) => {
+                return Ok(Ok(SubmitAttachmentOutcome {
+                    attachment: existing,
+                    already_stored: true,
+                }));
+            }
+            Ok(None) => {}
+            Err(refusal) => return Ok(Err(refusal)),
         }
 
         let id = next_id("atc");
@@ -313,6 +386,28 @@ impl WorkDb {
     }
 }
 
+/// Decide one submission: `Ok(Some(row))` for an exact replay, `Ok(None)` for a
+/// new attachment under both caps, `Err` for a cap refusal.
+///
+/// The replay lookup comes first, mirroring `submit_worker_proposal`: an exact
+/// resubmission is not charged against the caps, because a worker whose
+/// connection dropped mid-reply must be able to retry work it already did. A
+/// new caption counts as a new attachment.
+fn admit_attachment(
+    conn: &Connection,
+    input: &SubmitAttachmentInput<'_>,
+) -> Result<std::result::Result<Option<WorkAttachment>, ProposalSubmissionError>> {
+    if let Some(existing) = find_by_replay_key(conn, input.execution_id, &input.image.content_digest, input.caption)? {
+        return Ok(Ok(Some(existing)));
+    }
+    let (for_execution, for_work_item) = count_attachments(conn, input.execution_id, input.work_item_id)?;
+    Ok(check_attachment_caps(for_execution, for_work_item).map(|()| None))
+}
+
+/// Count live attachments this run and this work item have already stored.
+///
+/// Reclaimed tombstones are excluded: the caps are runaway-loop protection
+/// against bytes landing on disk, not a lifetime ledger.
 fn count_attachments(conn: &Connection, execution_id: &str, work_item_id: &str) -> Result<(usize, usize)> {
     let for_execution: i64 = conn.query_row(
         "SELECT COUNT(*) FROM work_attachments
@@ -333,7 +428,7 @@ fn count_attachments(conn: &Connection, execution_id: &str, work_item_id: &str) 
 /// scarcity — a run that legitimately needs two dozen renders is already an
 /// unusually visual PR — so the message says what is going on rather than
 /// inviting a retry that cannot succeed.
-pub fn check_attachment_caps(
+fn check_attachment_caps(
     for_execution: usize,
     for_work_item: usize,
 ) -> std::result::Result<(), ProposalSubmissionError> {
@@ -407,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn resubmitting_identical_bytes_is_a_replay_not_a_duplicate() {
+    fn resubmitting_identical_bytes_and_caption_is_a_replay_not_a_duplicate() {
         let (_dir, db) = open_db();
         let (execution_id, work_item_id) = seed(&db);
 
@@ -425,7 +520,7 @@ mod tests {
                 execution_id: &execution_id,
                 work_item_id: &work_item_id,
                 image: &image("same"),
-                caption: "ignored on replay",
+                caption: "one",
             })
             .unwrap()
             .unwrap();
@@ -434,6 +529,287 @@ mod tests {
         assert!(second.already_stored);
         assert_eq!(first.attachment.id, second.attachment.id);
         assert_eq!(db.list_work_attachments_for_work_item(&work_item_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn same_image_with_different_captions_stores_distinct_rows() {
+        let (_dir, db) = open_db();
+        let (execution_id, work_item_id) = seed(&db);
+
+        let before = db
+            .submit_work_attachment(SubmitAttachmentInput {
+                execution_id: &execution_id,
+                work_item_id: &work_item_id,
+                image: &image("same"),
+                caption: "Before: 3 threads",
+            })
+            .unwrap()
+            .unwrap();
+        let after = db
+            .submit_work_attachment(SubmitAttachmentInput {
+                execution_id: &execution_id,
+                work_item_id: &work_item_id,
+                image: &image("same"),
+                caption: "After: 6 threads",
+            })
+            .unwrap()
+            .unwrap();
+
+        assert!(!before.already_stored);
+        assert!(!after.already_stored);
+        assert_ne!(before.attachment.id, after.attachment.id);
+        assert_eq!(before.attachment.content_digest, after.attachment.content_digest);
+
+        let for_item: Vec<String> = db
+            .list_work_attachments_for_work_item(&work_item_id)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.caption)
+            .collect();
+        assert_eq!(for_item.len(), 2);
+        assert!(for_item.contains(&"Before: 3 threads".to_owned()));
+        assert!(for_item.contains(&"After: 6 threads".to_owned()));
+
+        let for_chain: Vec<String> = db
+            .list_work_attachments_for_chain(&work_item_id)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.caption)
+            .collect();
+        assert_eq!(for_chain.len(), 2);
+        assert!(for_chain.contains(&"Before: 3 threads".to_owned()));
+        assert!(for_chain.contains(&"After: 6 threads".to_owned()));
+    }
+
+    #[test]
+    fn reclaiming_one_of_two_captions_keeps_the_shared_blob_referenced() {
+        let (_dir, db) = open_db();
+        let (execution_id, work_item_id) = seed(&db);
+
+        let before = db
+            .submit_work_attachment(SubmitAttachmentInput {
+                execution_id: &execution_id,
+                work_item_id: &work_item_id,
+                image: &image("shared"),
+                caption: "Before: view",
+            })
+            .unwrap()
+            .unwrap();
+        let after = db
+            .submit_work_attachment(SubmitAttachmentInput {
+                execution_id: &execution_id,
+                work_item_id: &work_item_id,
+                image: &image("shared"),
+                caption: "After: view",
+            })
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            db.mark_attachments_reclaimed(std::slice::from_ref(&before.attachment.id))
+                .unwrap(),
+            1
+        );
+        assert!(
+            db.referenced_attachment_digests().unwrap().contains("shared"),
+            "the surviving caption row still references the shared blob"
+        );
+        assert_eq!(
+            db.mark_attachments_reclaimed(std::slice::from_ref(&after.attachment.id))
+                .unwrap(),
+            1
+        );
+        assert!(
+            db.referenced_attachment_digests().unwrap().is_empty(),
+            "once every row sharing the blob is reclaimed, the digest is no longer referenced"
+        );
+    }
+
+    #[test]
+    fn exact_replay_is_not_charged_against_caps_but_new_caption_is() {
+        let (_dir, db) = open_db();
+        let (execution_id, work_item_id) = seed(&db);
+
+        for n in 0..ATTACHMENT_CAP_PER_EXECUTION {
+            db.submit_work_attachment(SubmitAttachmentInput {
+                execution_id: &execution_id,
+                work_item_id: &work_item_id,
+                image: &image(&format!("digest-{n}")),
+                caption: "original",
+            })
+            .unwrap()
+            .unwrap();
+        }
+
+        let replay = db
+            .submit_work_attachment(SubmitAttachmentInput {
+                execution_id: &execution_id,
+                work_item_id: &work_item_id,
+                image: &image("digest-0"),
+                caption: "original",
+            })
+            .unwrap()
+            .expect("an exact replay must not be charged against the cap");
+        assert!(replay.already_stored);
+
+        let refusal = db
+            .submit_work_attachment(SubmitAttachmentInput {
+                execution_id: &execution_id,
+                work_item_id: &work_item_id,
+                image: &image("digest-0"),
+                caption: "new caption",
+            })
+            .unwrap()
+            .expect_err("a new caption counts as a new attachment and must hit the cap");
+        assert_eq!(refusal.code, ProposalErrorCode::RateLimited);
+    }
+
+    #[test]
+    fn caption_replay_key_migration_preserves_rows_indexes_and_triggers() {
+        let (dir, db) = open_db();
+        let path = db.path().to_path_buf();
+        let (execution_id, work_item_id) = seed(&db);
+        let index_definitions = |conn: &Connection| -> Vec<String> {
+            conn.prepare(
+                "SELECT sql FROM sqlite_master
+                 WHERE type = 'index' AND tbl_name = 'work_attachments' AND sql IS NOT NULL
+                 ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        let indexes_before;
+        {
+            let conn = db.connect().unwrap();
+            indexes_before = index_definitions(&conn);
+            let triggers: Vec<String> = conn
+                .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'work_attachments' AND sql IS NOT NULL")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(!indexes_before.is_empty());
+            assert!(!triggers.is_empty());
+
+            // Recreate the pre-migration table shape with existing rows.
+            conn.execute_batch(&format!(
+                "DROP TABLE work_attachments;
+                 CREATE TABLE work_attachments (
+                     id             TEXT PRIMARY KEY,
+                     execution_id   TEXT NOT NULL,
+                     work_item_id   TEXT NOT NULL,
+                     caption        TEXT NOT NULL DEFAULT '',
+                     content_digest TEXT NOT NULL,
+                     media_type     TEXT NOT NULL,
+                     pixel_width    INTEGER NOT NULL,
+                     pixel_height   INTEGER NOT NULL,
+                     size_bytes     INTEGER NOT NULL,
+                     source_name    TEXT NOT NULL,
+                     created_at     TEXT NOT NULL,
+                     reclaimed_at   TEXT,
+                     UNIQUE (execution_id, content_digest)
+                 );
+                 INSERT INTO work_attachments
+                     (id, execution_id, work_item_id, caption, content_digest, media_type,
+                      pixel_width, pixel_height, size_bytes, source_name, created_at)
+                 VALUES
+                     ('atc_existing_1', '{execution_id}', '{work_item_id}', 'Before: 3 threads', 'digest_a', 'png', 800, 600, 4096, 'before.png', '1700000001'),
+                     ('atc_existing_2', '{execution_id}', '{work_item_id}', 'Other view', 'digest_b', 'png', 640, 480, 2048, 'other.png', '1700000002');
+                 DELETE FROM schema_migrations WHERE id = '{REPLAY_KEY_MIGRATION_ID}';"
+            ))
+            .unwrap();
+            for sql in &indexes_before {
+                conn.execute_batch(sql).unwrap();
+            }
+            for sql in triggers {
+                conn.execute_batch(&sql).unwrap();
+            }
+        }
+        drop(db);
+
+        let upgraded = open_with_cached_schema(path.clone()).unwrap();
+        let before_rows = upgraded.list_work_attachments_for_work_item(&work_item_id).unwrap();
+        assert_eq!(before_rows.len(), 2);
+        assert!(
+            before_rows
+                .iter()
+                .any(|a| a.id == "atc_existing_1" && a.caption == "Before: 3 threads")
+        );
+        assert!(
+            before_rows
+                .iter()
+                .any(|a| a.id == "atc_existing_2" && a.caption == "Other view")
+        );
+
+        let max_seq_before: i64 = upgraded
+            .connect()
+            .unwrap()
+            .query_row("SELECT COALESCE(MAX(sequence), 0) FROM board_changes", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+
+        let after = upgraded
+            .submit_work_attachment(SubmitAttachmentInput {
+                execution_id: &execution_id,
+                work_item_id: &work_item_id,
+                image: &image("digest_a"),
+                caption: "After: 6 threads",
+            })
+            .unwrap()
+            .unwrap();
+        assert!(!after.already_stored);
+        assert_eq!(
+            upgraded
+                .list_work_attachments_for_work_item(&work_item_id)
+                .unwrap()
+                .len(),
+            3
+        );
+
+        {
+            let conn = upgraded.connect().unwrap();
+            let max_seq_after: i64 = conn
+                .query_row("SELECT COALESCE(MAX(sequence), 0) FROM board_changes", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert!(
+                max_seq_after > max_seq_before,
+                "board_changes trigger must survive table rebuild"
+            );
+            assert_eq!(
+                index_definitions(&conn),
+                indexes_before,
+                "every index must survive table rebuild"
+            );
+            let dup = conn.execute(
+                "INSERT INTO work_attachments
+                     (id, execution_id, work_item_id, caption, content_digest, media_type,
+                      pixel_width, pixel_height, size_bytes, source_name, created_at)
+                 VALUES ('atc_dup', ?1, ?2, 'Before: 3 threads', 'digest_a', 'png', 800, 600, 4096, 'before.png', '1700000003')",
+                params![execution_id, work_item_id],
+            );
+            assert!(
+                dup.is_err(),
+                "exact (execution_id, content_digest, caption) duplicate must fail"
+            );
+        }
+        drop(upgraded);
+
+        let reopened = open_with_cached_schema(path).unwrap();
+        assert_eq!(
+            reopened
+                .list_work_attachments_for_work_item(&work_item_id)
+                .unwrap()
+                .len(),
+            3
+        );
+        drop(dir);
     }
 
     #[test]
@@ -486,7 +862,10 @@ mod tests {
             db.mark_attachments_reclaimed(&ids).unwrap(),
             ATTACHMENT_CAP_PER_EXECUTION
         );
-        assert_eq!(db.attachment_counts(&execution_id, &work_item_id).unwrap(), (0, 0));
+        assert_eq!(
+            count_attachments(&db.connect().unwrap(), &execution_id, &work_item_id).unwrap(),
+            (0, 0)
+        );
 
         db.submit_work_attachment(SubmitAttachmentInput {
             execution_id: &execution_id,

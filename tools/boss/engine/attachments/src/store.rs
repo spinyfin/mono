@@ -12,9 +12,10 @@
 //! ## Why content addressing
 //!
 //! `<root>/<first two hex chars>/<sha256>.<ext>`. Deduplication falls out for
-//! free — a revision chain that re-renders an unchanged view stores one blob,
-//! not five — and it makes ingest idempotent without a separate key: the same
-//! bytes from the same execution are the same attachment.
+//! free — a revision chain that re-renders an unchanged view, or a "before"
+//! and "after" pair that are byte-identical, stores one blob, not two — and
+//! makes ingest idempotent without a separate key: the same bytes and caption
+//! from the same execution are the same attachment.
 //!
 //! ## Why the submitted path is confined
 //!
@@ -138,8 +139,8 @@ impl fmt::Display for IngestRejection {
     }
 }
 
-/// A validated image, ready to be recorded in `work_attachments`. Produced by
-/// [`AttachmentStore::ingest`] *after* the bytes are durably in the store.
+/// A validated image, ready to be recorded in `work_attachments` once
+/// [`AttachmentStore::persist`] has put its bytes durably in the store.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct IngestedImage {
@@ -151,6 +152,21 @@ pub struct IngestedImage {
     /// Basename only — the directory named a workspace that will not exist
     /// by the time anyone reads this row.
     pub source_name: String,
+}
+
+/// A validated image whose bytes are not in the store yet. Produced by
+/// [`AttachmentStore::inspect`] so that a caller can learn the digest, and
+/// decide whether to admit the image, before anything is written.
+#[derive(Debug, Clone)]
+pub struct InspectedImage {
+    image: IngestedImage,
+    bytes: Vec<u8>,
+}
+
+impl InspectedImage {
+    pub fn image(&self) -> &IngestedImage {
+        &self.image
+    }
 }
 
 /// The set of directories one execution may attach from.
@@ -292,13 +308,19 @@ impl AttachmentStore {
             .join(format!("{content_digest}.{}", media_type.extension()))
     }
 
-    /// Validate `path` and copy it into the store.
+    /// Validate `path` and copy it into the store: [`Self::inspect`] followed
+    /// by [`Self::persist`].
+    pub fn ingest(&self, submitted: &Path, allowed: &AllowedRoots) -> Result<IngestedImage, IngestRejection> {
+        self.persist(self.inspect(submitted, allowed)?)
+    }
+
+    /// Validate `path` and read it, writing nothing.
     ///
     /// Ordered cheapest-refusal-first: containment, then size (from metadata,
     /// before reading anything), then format and dimensions from a bounded
-    /// header read, and only then the full read and write. A worker that
-    /// submits a 40 MB file never causes 40 MB to be read.
-    pub fn ingest(&self, submitted: &Path, allowed: &AllowedRoots) -> Result<IngestedImage, IngestRejection> {
+    /// header read, and only then the full read. A worker that submits a
+    /// 40 MB file never causes 40 MB to be read.
+    pub fn inspect(&self, submitted: &Path, allowed: &AllowedRoots) -> Result<InspectedImage, IngestRejection> {
         let canonical = confine_path(submitted, allowed)?;
         let shown = submitted.display().to_string();
 
@@ -337,14 +359,8 @@ impl AttachmentStore {
             path: shown.clone(),
             detail: err.to_string(),
         })?;
-        let content_digest = digest_hex(&bytes);
-        self.write_blob(&content_digest, sniffed.media_type, &bytes)
-            .map_err(|err| IngestRejection::StoreWriteFailed {
-                detail: format!("{err:#}"),
-            })?;
-
-        Ok(IngestedImage {
-            content_digest,
+        let image = IngestedImage {
+            content_digest: digest_hex(&bytes),
             media_type: sniffed.media_type,
             pixel_width: sniffed.pixel_width,
             pixel_height: sniffed.pixel_height,
@@ -353,7 +369,18 @@ impl AttachmentStore {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "image".to_owned()),
-        })
+        };
+        Ok(InspectedImage { image, bytes })
+    }
+
+    /// Write an inspected image's bytes into the store.
+    pub fn persist(&self, inspected: InspectedImage) -> Result<IngestedImage, IngestRejection> {
+        let InspectedImage { image, bytes } = inspected;
+        self.write_blob(&image.content_digest, image.media_type, &bytes)
+            .map_err(|err| IngestRejection::StoreWriteFailed {
+                detail: format!("{err:#}"),
+            })?;
+        Ok(image)
     }
 
     /// Write bytes at their content address. Idempotent: an existing blob
