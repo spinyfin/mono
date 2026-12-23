@@ -43,6 +43,14 @@ mod home;
 mod hooks;
 mod model_menu;
 mod model_menu_3p;
+
+/// Every model family either Antigravity quota group accepts, including
+/// those no role selector currently picks.
+pub fn catalogue_families() -> impl Iterator<Item = &'static str> {
+    let gemini = model_menu::FAMILIES.iter().map(|(family, _)| *family);
+    let third_party = model_menu_3p::FAMILIES.iter().map(|(family, _)| *family);
+    gemini.chain(third_party)
+}
 mod pane_command;
 mod pending_tools;
 pub mod permissions;

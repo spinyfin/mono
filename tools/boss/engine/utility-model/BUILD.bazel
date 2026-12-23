@@ -15,6 +15,7 @@ rust_library(
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/coordinator-thread-classifier:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/cost-pricing:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/finding-decision:__pkg__",
         "//tools/boss/engine/live-status-runtime:__pkg__",

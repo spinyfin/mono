@@ -56,6 +56,11 @@ fn established_model_rates_price_known_usage() {
         ("claude-opus-4-8", 5., 25., Some(6.25), Some(10.), 0.5),
         ("claude-sonnet-5", 2., 10., Some(2.5), Some(4.), 0.2),
         ("claude-haiku-5-5", 0.1, 0.5, Some(0.125), Some(0.2), 0.01),
+        ("claude-haiku-4-5", 1., 5., Some(1.25), Some(2.), 0.10),
+        ("claude-sonnet-4-6", 3., 15., Some(3.75), Some(6.), 0.30),
+        ("claude-sonnet-5-6", 2., 10., Some(2.5), Some(4.), 0.10),
+        ("claude-opus-5-6", 4., 20., Some(5.), Some(8.), 0.20),
+        ("gpt-6.3-astra", 8., 40., Some(10.), Some(20.), 0.40),
         ("gpt-6-astra", 10., 50., Some(12.5), Some(25.), 1.),
         ("gpt-6.1-sol", 2., 10., Some(2.5), Some(5.), 0.1),
         ("gemini-helium", 1.5, 7.5, None, None, 0.075),
@@ -87,6 +92,11 @@ fn matching_is_version_specific_and_independent_of_table_order() {
     assert_eq!(price_for_model("CLAUDE-FABLE-5-1").unwrap().input, 10.);
     assert_eq!(price_for_model("claude-fable-5-2-20261101").unwrap().input, 8.);
     assert!(model_pricing("grok-4.6-build").unwrap().proxy);
+    assert_eq!(
+        price_for_model("claude-haiku-4-5-20251001"),
+        price_for_model("claude-haiku-4-5")
+    );
+    assert!(price_for_model("claude-haiku-4-5-20251001").is_some());
     for suffix in ["low", "medium", "high", "xhigh"] {
         assert_eq!(
             price_for_model(&format!("gemini-helium-{suffix}")),
@@ -101,7 +111,8 @@ fn matching_is_version_specific_and_independent_of_table_order() {
         "fable",
         "claude-fable-5-3",
         "claude-opus-6",
-        "claude-haiku-4-5",
+        "claude-haiku-4-6",
+        "claude-haiku-4-5-2025100",
         "claude-fable-5-20",
         "gpt-6-astra-law",
         "prefix-gpt-6-astra",
@@ -118,6 +129,7 @@ fn context_tier_boundaries_and_missing_prompt_are_explicit() {
     for (model, boundary, base, long) in [
         ("gpt-6-astra", 272_001, 61., 97.),
         ("gpt-6.1-sol", 272_001, 12.1, 19.2),
+        ("gpt-6.3-astra", 272_001, 48.4, 76.8),
         ("claude-haiku-5-5", 100_001, 0.61, 3.05),
         ("grok-4.6", 200_000, 8.5, 17.),
         ("grok-4.6-build", 200_000, 8.5, 17.),

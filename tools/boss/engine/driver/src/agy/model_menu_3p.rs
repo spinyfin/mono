@@ -7,7 +7,7 @@ use boss_protocol::{EffortLevel, ReasoningMode, ReviewModelTier};
 
 pub(super) const SONNET: &str = "claude-sonnet-5-5";
 pub(super) const OPUS: &str = "claude-opus-5-5";
-const FAMILIES: [(&str, &str); 2] = [(SONNET, "sonnet"), (OPUS, "opus")];
+pub(super) const FAMILIES: [(&str, &str); 2] = [(SONNET, "sonnet"), (OPUS, "opus")];
 const RUNGS: [&str; 3] = ["low", "medium", "high"];
 
 fn entry(model: &str) -> Option<(&'static str, Option<&'static str>)> {

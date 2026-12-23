@@ -51,6 +51,7 @@ rust_library(
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/cost-pricing:__pkg__",
         "//tools/boss/engine/effort:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/host-execution:__pkg__",

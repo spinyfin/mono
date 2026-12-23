@@ -55,7 +55,7 @@ pub(super) const LEGACY_LIGHT_FAMILY: &str = FAMILY_HYDROGEN;
 /// advertised id suffix. Helium, Hydrogen, and Neon reach `xhigh`;
 /// Carbon, Argon, and Flash stop at `high`. `max` is a CLI `--effort`
 /// value, not a model-id suffix, and is treated as `xhigh` before clamp.
-const FAMILIES: &[(&str, &str)] = &[
+pub(super) const FAMILIES: &[(&str, &str)] = &[
     (FAMILY_HELIUM, "xhigh"),
     (FAMILY_HYDROGEN, "xhigh"),
     (FAMILY_NEON, "xhigh"),
