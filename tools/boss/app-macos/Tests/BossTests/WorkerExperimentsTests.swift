@@ -51,6 +51,28 @@ final class WorkerExperimentsTests: XCTestCase {
         XCTAssertEqual(live.experiments.caption, "Experiment: terse output (treatment, no launch record)")
     }
 
+    func testAppliedUnsplitTreatmentIsShownAsApplied() throws {
+        let live = try parse([
+            "arms": ["terse_worker_output": "unsplit"],
+            "launch": ["launch_id": 3, "applications": ["terse_worker_output": ["applied": true]]],
+        ])
+        XCTAssertEqual(live.experiments.caption, "Experiment: terse output (unsplit, applied)")
+    }
+
+    func testUnsplitTreatmentNotAppliedNamesTheReason() throws {
+        let live = try parse([
+            "arms": ["delta_rereview": "unsplit"],
+            "launch": [
+                "launch_id": 1,
+                "applications": ["delta_rereview": ["applied": false, "reason": "review_role"]],
+            ],
+        ])
+        XCTAssertEqual(
+            live.experiments.caption,
+            "Experiment: delta re-review (unsplit, not applied: only applies to a specific review role; this run is not one)"
+        )
+    }
+
     func testFamilyAttributionAppearsInTooltip() throws {
         let live = try parse([
             "arms": ["terse_worker_output": "treatment"],
