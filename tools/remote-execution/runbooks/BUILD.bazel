@@ -1,4 +1,5 @@
 load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 
 py_binary(
@@ -17,4 +18,61 @@ py_test(
     imports = ["."],
     main = "serve_test.py",
     deps = [":serve"],
+)
+
+py_library(
+    name = "fake_commands",
+    testonly = True,
+    srcs = ["fake_commands.py"],
+    imports = ["."],
+)
+
+py_test(
+    name = "fake_commands_test",
+    size = "small",
+    srcs = ["fake_commands_test.py"],
+    imports = ["."],
+    main = "fake_commands_test.py",
+    deps = [":fake_commands"],
+)
+
+py_library(
+    name = "runbook_snippets",
+    testonly = True,
+    srcs = ["runbook_snippets.py"],
+    imports = ["."],
+    deps = [":serve"],
+)
+
+py_test(
+    name = "azure_spot_vm_lifecycle_test",
+    size = "medium",
+    srcs = ["azure_spot_vm_lifecycle_test.py"],
+    data = ["ci-worker-runbook.md"],
+    imports = ["."],
+    main = "azure_spot_vm_lifecycle_test.py",
+    deps = [
+        ":fake_commands",
+        ":runbook_snippets",
+        ":serve",
+    ],
+)
+
+py_test(
+    name = "azure_spot_walkthrough_test",
+    size = "small",
+    srcs = ["azure_spot_walkthrough_test.py"],
+    data = [
+        "ci-worker-order-audit.md",
+        "ci-worker-runbook.md",
+        "//tools/remote-execution:nativelink/build-worker.sh",
+        "//tools/remote-execution:release_files",
+    ],
+    imports = ["."],
+    main = "azure_spot_walkthrough_test.py",
+    deps = [
+        ":fake_commands",
+        ":runbook_snippets",
+        ":serve",
+    ],
 )

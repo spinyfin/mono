@@ -27,6 +27,7 @@ filegroup(
         "nativelink/worker-slots-exporter.py",
         "//tools/remote-execution/grafana:alerting/nativelink-hub.yaml",
     ],
+    visibility = ["//tools/remote-execution/runbooks:__pkg__"],
 )
 
 # Same TCP implementation, with and without standalone privacy metadata,
@@ -126,7 +127,10 @@ exports_files(
 
 exports_files(
     ["nativelink/build-worker.sh"],
-    visibility = ["//.buildkite/steps/tests:__pkg__"],
+    visibility = [
+        "//.buildkite/steps/tests:__pkg__",
+        "//tools/remote-execution/runbooks:__pkg__",
+    ],
 )
 
 exports_files(

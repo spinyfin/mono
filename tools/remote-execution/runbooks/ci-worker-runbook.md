@@ -11,6 +11,11 @@ classes:
   beelink-ser:
     { os: linux, notes: "AMD Beelink SER mini PC; ships reserving 32 GB of RAM for the iGPU" }
   nuc11: { os: linux, notes: "Intel NUC11PAHi5 (board NUC11PABi5)" }
+  azure-spot:
+    {
+      os: linux,
+      notes: "Azure Spot Standard_D16ads_v5 (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe SSD); remote-execution worker only",
+    }
 hosts:
   gravitas: { class: mac-studio, os: mac, notes: "28 slots, 4 macos-arm64 + 2 bazel-any agents" }
   killingtime: { class: mac-studio, os: mac, notes: "28 slots, 4 macos-arm64 + 2 bazel-any agents" }
@@ -53,11 +58,25 @@ hosts:
       status: onboarding,
       notes: "4 TB; being set up as a Linux worker + Buildkite agents (no hub role)",
     }
+  horza:
+    {
+      class: azure-spot,
+      os: linux,
+      status: planned,
+      notes: "First D16ads v5 Spot Linux worker (16 slots, 600 GiB disposable NVMe, 240 GiB initial ext4 CAS cap / provisional 450 GiB target; test-only routing gate, no Buildkite agent)",
+    }
+  balveda:
+    {
+      class: azure-spot,
+      os: linux,
+      status: planned,
+      notes: "Second D16ads v5 Spot Linux worker (onboard only after horza passes test-only routing, drain, and eviction/rejoin gates)",
+    }
 ---
 
 # CI worker host runbook (macOS and Linux)
 
-How to bring a new machine into the CI build farm, as a Buildkite agent host, a NativeLink remote-execution worker for the hub on `headcrash`, and a monitored node on the tailnet. It covers both platforms: Apple silicon Macs (Mac minis and Mac Studios) and x86-64 Linux mini PCs on Ubuntu Server. Each section has a macOS part and a Linux part where they differ; per-host values are in tables rather than repeated sections.
+How to bring a new machine into the CI build farm, as a Buildkite agent host, a NativeLink remote-execution worker for the hub on `headcrash`, and a monitored node on the tailnet. It covers Apple silicon Macs (Mac minis and Mac Studios), local x86-64 Linux mini PCs on Ubuntu Server (`beelink-ser`, `nuc11`), and an Azure Spot Linux worker path (`azure-spot`: creating one then two `Standard_D16ads_v5` VMs that run a NativeLink remote-execution worker only, with persistent OS-disk configuration, fail-closed ephemeral local SSD initialization, private hub connectivity, and a verified test-only routing gate before admitting any work, plus pausing and deleting the VMs). Each section has a macOS part and a Linux part where they differ; per-host values are in tables rather than repeated sections.
 
 Fleet state recorded here was last reconciled on 2026-12-09 against the hosts and against `main`. Where this runbook and a file in the repository disagree, the repository is the reference:
 
@@ -145,7 +164,7 @@ Common to every Mac:
 | `diziet`         | Intel NUC11PAHi5                                                                           | Linux worker + agent                                  | 2                          | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `diziet-1`                     |
 | `ethicsgradient` | Beelink SER (AMD), 4 TB                                                                    | Being onboarded (2026-12-09): Linux worker + agents   | 24 (J14 36G/40G exception) | 150 GB    | to be chosen (F7)                       | `rbe.local`                  | 6 (`spawn=6`; agent 28G/32G)   |
 
-Common to every Linux host:
+Common to every local Linux host (`beelink-ser`, `nuc11`):
 
 | Item              | Value                                                                                                                                                                                                                                                 |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -156,6 +175,27 @@ Common to every Linux host:
 | NativeLink worker | `~/nativelink/nativelink`, `nativelink 1.8.6+spinyfin.c64e4bb75ff3`, user unit `nativelink-worker.service` plus a `90-release.conf` drop-in written by the release pipeline. Every action runs through `~/nativelink/action-sandbox.sh` (bubblewrap). |
 | CI paths          | `/mnt/ssd/bazel/{output_base,disk_cache,repo_cache}` (`.ci.linux.startup.bazelrc`, `.ci.bazelrc`), on an ext4 filesystem mounted `nofail`.                                                                                                            |
 | Monitoring        | Beszel agent (system unit) on the Tailscale address, port 45876. node_exporter on the Tailscale address, port 9100.                                                                                                                                   |
+
+Azure Spot Linux worker hosts (`azure-spot`, remote-execution worker only):
+
+| Host      | Hardware                                                                              | Role                                                                | Worker slots                    | Local CAS cap (`max_bytes`)                                                                     | Worker data                                   | Hub address in worker config                    | Buildkite agents |
+| --------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------- | ---------------- |
+| `horza`   | Azure Spot `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe) | Planned first cloud Linux worker (gated on verified test-only pool) | 16 (`MemoryHigh=32G`/`Max=36G`) | Provisional 450 GiB (`483183820800` B); start at 240 GiB (`257698037760` B) on non-reflink ext4 | `/mnt/ephemeral/nativelink-linux-worker/v1.8` | Private endpoint (`rbe.dubh.org` via Tailscale) | none             |
+| `balveda` | Azure Spot `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe) | Planned second cloud Linux worker (only after `horza` L10)          | 16 (`MemoryHigh=32G`/`Max=36G`) | Provisional 450 GiB (`483183820800` B); start at 240 GiB (`257698037760` B) on non-reflink ext4 | `/mnt/ephemeral/nativelink-linux-worker/v1.8` | Private endpoint (`rbe.dubh.org` via Tailscale) | none             |
+
+Azure Spot boundaries:
+
+- **Worker-only, one resource group per VM.** A16–A20 create each VM in the "Boss" subscription, E10 pauses and restarts it, and N10 deletes it. Each VM has Ubuntu Server 26.04 LTS (`x86_64`), Spot eviction policy **`Deallocate`** (preserving the persistent OS disk across eviction while discarding the 600 GiB local NVMe SSD), no inbound NSG rule from the internet, no Azure Managed Identity, and SSH key access for `bduff` over Tailscale only. Never install or register `buildkite-agent` on a Spot VM (a preemption mid-job fails the Buildkite step outright), never place GitHub push keys or Buildkite tokens on it, and never add a Spot VM to `release/hosts.json`, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, or production agents' `CI_LINUX_SANDBOX_STATUS_URLS`:
+  - **Source-verified `release/hosts.json` rollout block (`mono#5371`):** `nativelink/release/controller.py` queries every `hosts.json` entry over SSH (`installed_version` under `--ci-policy` and `annotate_installed_slots`), enforces exact set equality between connected non-draining `MAIN_SCHEDULER` workers and `hosts.json` in `fleet_ready` (before staging, before preflight, and again before draining each individual host), and runs SSH `stage` plus `preflight` across every listed host before draining any worker. A single offline or deallocated Spot VM in `hosts.json` aborts worker rollouts for the entire macOS and on-premises Linux fleet, and `worker_policy.py` increments `automatic-workers.json` `failures` before launching `controller.py` (`FAILURE_LIMIT = 2`), halting all automatic worker rollouts after two failed attempts (`nl-worker-rollout-failed`). In addition, `prometheus/validate.py` requires static `node` scrape targets in `prometheus.yml` to match `release/hosts.json` 1:1, and including an interruptible VM in `NL_HEALTH_EXPECTED_WORKERS` or `CI_LINUX_SANDBOX_STATUS_URLS` fails `hub-health.sh` or `linux-sandbox-drift.py` whenever the VM is evicted.
+- **Persistent config vs disposable local SSD, and provisional 450 GiB CAS cap (`mono#5371`).** Binaries, `worker.json5`, `action-sandbox.sh`, systemd units, `/etc/nativelink-ephemeral.conf`, `/usr/local/sbin/nativelink-ephemeral-init`, and Tailscale state live on the persistent OS disk. Only `/mnt/ephemeral/nativelink-linux-worker/v1.8/{content,tmp,work}` (and NativeLink's `<content_path>.exec` sibling) live on the 600 GiB disposable NVMe SSD. `nativelink-ephemeral.service` identifies that disk by Azure ephemeral identity on every boot/reallocation, formats it `ext4` (`-m 0 -O large_dir -L nl_ephemeral`), and writes `.ready`; `nativelink-worker.service` fails closed with exit `78` (`RestartPreventExitStatus=78`) against an unmounted `0555` `/mnt/ephemeral` root if initialization fails.
+  - **Source-verified `<content_path>.exec` non-reflink disk exhaustion risk (`mono#5371`):** In NativeLink v1.8.6 `FilesystemStore` ([`filesystem_store.rs`](https://github.com/spinyfin/nativelink/blob/c64e4bb75ff38473caa4fcf2467885e123a1d6a7/nativelink-store/src/filesystem_store.rs) in the `spinyfin/nativelink` fork; `stale-entry-recovery` in [Version and fork changes](../README.md#version-and-fork-changes)), primary blobs in `<data>/content` are stored `0o444` and tracked by `evicting_map` against `eviction_policy.max_bytes`, whereas every executable action input (`+x`) is materialized into `<data>/content.exec` via `std::fs::copy` + `chmod 0o555`. `<data>/content.exec` is invisible to `max_bytes` and deleted only when its primary digest is evicted (`ExecutableVariantRemover`), bounding store usage to `2 * max_bytes` in the worst case. Unlike macOS APFS (`clonefile(2)`) or Copy-on-Write reflink filesystems (`xfs -m reflink=1`), **`ext4` has no reflink support**, so `std::fs::copy` allocates full separate physical blocks for every `.exec` copy. On the 600 GiB temporary SSD (~588 GiB usable `ext4 -m 0`), the proposed **450 GiB (`483,183,820,800` B) CAS cap is provisional**: `450 GiB content + ~32 GiB work + ~4 GiB tmp = 486 GiB` leaves only ~102 GiB for both `content.exec` and free headroom, exhausting the temporary disk (`ENOSPC` / `os error 28`) once uncounted executable copies exceed ~102 GiB (~23% of a 450 GiB cache, easily exceeded by linked Rust test binaries). J21 therefore defaults non-reflink `ext4` to a fail-safe **`240 GiB` (`257,698,037,760` B)** cap (`2 * 240 GiB + 36 GiB = 516 GiB <= ~588 GiB`) and blocks unacknowledged higher caps until `content.exec / content` is measured under soak or `/mnt/ephemeral` uses verified CoW reflinks.
+- **Test-only routing is the fork's `spot_spillover` policy, on the same scheduler and port.** A Spot worker registers with `MAIN_SCHEDULER` on `:50061` like every other worker. What keeps it test-only is the hub's `spot_spillover` setting ([fork PR 6](https://github.com/spinyfin/nativelink/pull/6), commit `466e6c9d54ef`; [reference](https://github.com/spinyfin/nativelink/blob/466e6c9d54ef509e215096850c05ef3233b975b8/web/apps/docs/content/docs/configuration/platform-properties.mdx)) together with exact `worker_tier` and `worker-host` values:
+  - Only an action whose Bazel request metadata says `TestRunner`, that asks for `OSFamily=linux`, and that carries no local pin can run on Spot. Compiles never run there, even when pinned to the Spot host. A caller cannot claim eligibility through its own properties.
+  - Eligible tests go to local workers first and reach Spot only when every eligible local worker is full.
+  - While spillover is off, a connected Spot worker stays registered but receives nothing, **including probes**. Without a `spot_spillover` setting the hub refuses any `worker_tier=spot` worker.
+  - With `quarantine_on_connect: true`, every connect, reconnect and replacement VM starts quarantined. A quarantined host accepts only an eligible Linux test pinned to its exact `worker-host`, until someone releases it.
+- **Order.** Create and verify the VM (A16–A20) → connectivity (E8) and sustained upload (E9) → pause until the hub release is deployed (E10) → admission gate and first connect (J24) → turn spillover on (J26) → pinned test probe (J25) → release quarantine (J27). Repeat the probe and release after **every** reconnect: a planned restart (L7, L9), an eviction (L8) and a hub restart. Bring `horza` through L10 before creating `balveda`.
+- **Not deployed yet.** The fork pin in `nativelink/build-worker.sh`, `nativelink/hub.json5` and the worker configs do not carry this policy at the time of writing. A15 lists what must be merged and deployed before J20; J20 and J24 refuse until it is. Creating the VM and running E8 and E9 do not have to wait for it.
 
 ---
 
@@ -209,7 +249,346 @@ Common to every Linux host:
 
 ### Linux
 
-- [ ] Set power-on after AC loss {#a8 who=at-mac hosts=linux}
+- [ ] Check the Azure subscription, Spot quota and existing resources (read-only) {#a16 who=laptop hosts=azure-spot}
+
+  A16–A20 create this host's VM. They need the Azure CLI (`brew install azure-cli`, then `az login`) and Tailscale signed in on the laptop. Every command names the subscription **"Boss"** itself, because the laptop's default subscription is a different one with only 3 Spot vCPUs. Never rely on `az account set`.
+
+  **Order for the first VM.** The hub release that the worker needs is not required to create the VM or test its network:
+
+  1. A16–A20: create the VM, join Tailscale and verify it.
+  2. A15, then B7, B3, B4, E5, E6 and E3: SSH access, setup `sudo` and the tailnet settings. A15's release prerequisites do not have to be deployed yet.
+  3. E8 and E9: hub connectivity and sustained upload.
+  4. E10: deallocate the VM. Once A15's release prerequisites are deployed, start it again and continue from C22. They block J20 and everything after it.
+
+  This step changes nothing in Azure. It prints the subscription, the Spot vCPU limit and usage, and whether this host's VM or resource group already exists. Stop on any `STOP` line and find out why before continuing. A group left behind by a failed A18 is reported here too; in that case go back to A18, which can be run again.
+
+  ```sh
+  HOST='<host>' python3 - <<'PY'
+  import json, os, re, subprocess, sys
+  SUB, REGION, SIZE, IMAGE = 'Boss', 'eastus', 'Standard_D16ads_v5', 'Canonical:ubuntu-26_04-lts:server:latest'
+  host = os.environ['HOST']
+  assert re.fullmatch(r'[a-z]+', host), f'{host!r} must be lowercase letters only (A15)'
+  group = f'ci-spot-{host}'
+
+  def az(*args):
+      run = subprocess.run(['az', *args, '--subscription', SUB, '--only-show-errors', '-o', 'json'], stdout=subprocess.PIPE, text=True)
+      if run.returncode:
+          sys.exit(f'STOP: az {" ".join(args[:3])} failed (exit {run.returncode})')
+      return json.loads(run.stdout) if run.stdout.strip() else None
+
+  problems = []
+  account = az('account', 'show')
+  print(f"Subscription: {account['name']} ({account['id']}), {account['state']}")
+  if account['name'] != SUB or account['state'] != 'Enabled':
+      problems.append(f'expected the enabled subscription {SUB!r}')
+  usage = [u for u in az('vm', 'list-usage', '--location', REGION) if u['name']['value'] == 'lowPriorityCores']
+  if len(usage) != 1:
+      problems.append('no single Spot vCPU quota entry (lowPriorityCores) found')
+  else:
+      limit, used = int(usage[0]['limit']), int(usage[0]['currentValue'])
+      print(f'Spot vCPUs in {REGION}: {used} used of {limit} (32 approved; one VM needs 16)')
+      if limit < 32:
+          problems.append(f'Spot vCPU limit is {limit}, expected the approved 32')
+      if limit - used < 16:
+          problems.append(f'only {limit - used} Spot vCPUs free, one VM needs 16')
+  skus = [s for s in az('vm', 'list-skus', '--location', REGION, '--size', SIZE) if s['name'] == SIZE]
+  print(f'{SIZE} offered in {REGION}: {bool(skus)}')
+  if not skus or any(r.get('type') == 'Location' for s in skus for r in s.get('restrictions') or []):
+      problems.append(f'{SIZE} is not available to this subscription in {REGION}')
+  image = az('vm', 'image', 'show', '--location', REGION, '--urn', IMAGE)
+  print(f"Image: {image['id'].split('/Publishers/')[-1]} ({image['architecture']})")
+  if image['architecture'] != 'x64':
+      problems.append('image is not x86_64')
+  if az('group', 'exists', '--name', group):
+      problems.append(f'resource group {group} already exists')
+  else:
+      print(f'Resource group {group}: does not exist')
+  vms = [(v['name'], v['resourceGroup']) for v in az('vm', 'list')]
+  print(f'VMs in the subscription: {vms or "none"}')
+  if host in [name for name, _ in vms]:
+      problems.append(f'a VM named {host} already exists')
+  for problem in problems:
+      print('STOP:', problem)
+  if problems:
+      sys.exit(1)
+  print('AZURE_PREFLIGHT_OK', host)
+  PY
+  ```
+
+- [ ] Create `<host>`'s resource group and its cost alert {#a17 who=laptop hosts=azure-spot}
+
+  Everything for `<host>` lives in its own resource group, `ci-spot-<host>`, so it can be deleted without touching the other Spot VM. The group and the budget cost nothing.
+
+  **A budget alert does not stop spending.** Azure keeps running, and charging for, everything after the budget is exceeded. Cost data arrives 8–24 hours late and budgets are evaluated about once a day, so the email can be more than a day behind. Only E10 (deallocate) or N10 (teardown) stops the charges. The budget covers this host's group only; each VM gets its own.
+
+  Fill in the monthly amount, in the subscription's billing currency, and the address to alert. Do not commit either. Emails go out at 50%, 80% and 100% of the amount. See Microsoft's [budget documentation](https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/tutorial-acm-create-budgets).
+
+  ```sh
+  HOST='<host>' BUDGET_AMOUNT='' BUDGET_EMAIL='' python3 - <<'PY'
+  import datetime, json, os, re, subprocess, sys
+  SUB, REGION = 'Boss', 'eastus'
+  host, amount, email = os.environ['HOST'], os.environ['BUDGET_AMOUNT'].strip(), os.environ['BUDGET_EMAIL'].strip()
+  assert re.fullmatch(r'[a-z]+', host), f'bad host name {host!r}'
+  if not re.fullmatch(r'[1-9][0-9]*', amount) or not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
+      sys.exit('STOP: set BUDGET_AMOUNT (whole number) and BUDGET_EMAIL first; nothing was created')
+  group, budget = f'ci-spot-{host}', f'ci-spot-{host}-monthly'
+
+  def az(*args, missing_ok=False):
+      run = subprocess.run(['az', *args, '--subscription', SUB, '--only-show-errors', '-o', 'json'], stdout=subprocess.PIPE, text=True)
+      if missing_ok and run.returncode == 3:  # the CLI's "not found" exit code
+          return None
+      if run.returncode:
+          sys.exit(f'STOP: az {" ".join(args[:3])} failed (exit {run.returncode})')
+      return json.loads(run.stdout) if run.stdout.strip() else None
+
+  if az('group', 'exists', '--name', group):
+      if (az('group', 'show', '--name', group).get('tags') or {}).get('ci-host') != host:
+          sys.exit(f'STOP: {group} exists but is not tagged ci-host={host}; it was not made by this runbook')
+  else:
+      az('group', 'create', '--name', group, '--location', REGION, '--tags', 'purpose=ci-spot-worker', f'ci-host={host}')
+  where = ('--resource-group', group, '--budget-name', budget)
+  if az('consumption', 'budget', 'show-with-rg', *where, missing_ok=True) is None:
+      start = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-01T00:00:00Z')
+      alerts = {f'actual{pct}': {'enabled': True, 'operator': 'GreaterThanOrEqualTo', 'threshold': pct, 'contact-emails': [email]} for pct in (50, 80, 100)}
+      az('consumption', 'budget', 'create-with-rg', *where, '--amount', amount, '--category', 'Cost', '--time-grain', 'Monthly',
+         '--time-period', json.dumps({'start-date': start}), '--notifications', json.dumps(alerts))
+  made = az('consumption', 'budget', 'show-with-rg', *where)
+  alerts = [n for n in (made.get('notifications') or {}).values() if n['enabled'] and email in n['contactEmails']]
+  if float(made['amount']) != float(amount) or not alerts:
+      sys.exit(f'STOP: {budget} exists with a different amount or address; delete it with "az consumption budget delete-with-rg --subscription {SUB} -g {group} --budget-name {budget}" and run this again')
+  print(f'BUDGET_ALERT_OK {budget}: {len(alerts)} email alerts. This does not stop spending.')
+  PY
+  ```
+
+- [ ] Review the plan, get approval, then create the VM {#a18 who=laptop hosts=azure-spot}
+
+  **This is the first step that costs money, and creating each VM needs the repo owner's approval.** Run it once as it stands: it prints the exact commands and stops without changing anything. When the plan is approved, put the phrase it prints in `CONFIRM` and run it again. Create `horza` first. `balveda`'s phrase also states that `horza` has passed its soak (L10).
+
+  Current prices: [Linux VMs](https://azure.microsoft.com/en-us/pricing/details/virtual-machines/linux/) (East US, `D16ads v5`, Spot column), [managed disks](https://azure.microsoft.com/en-us/pricing/details/managed-disks/), [public IPs](https://azure.microsoft.com/en-us/pricing/details/ip-addresses/), [bandwidth](https://azure.microsoft.com/en-us/pricing/details/bandwidth/). On 2026-12-23 the list prices were about USD 0.17/hour for the VM on Spot, USD 9.60/month for the disk and USD 0.005/hour for the public IP. Spot prices move: `--max-price -1` accepts up to the pay-as-you-go price, then USD 0.82/hour, rather than evicting the VM over price.
+
+  Why the network is built this way:
+
+  - **Explicit outbound.** Azure's implicit outbound access is not a supported path to depend on, and new networks default to having none. The subnet turns it off, and the VM gets its own Standard static public IP for outbound traffic ([Microsoft's list of explicit methods](https://learn.microsoft.com/en-us/azure/virtual-network/ip-services/default-outbound-access)).
+  - **Direct Tailscale.** That address maps one-to-one to the VM, so Tailscale can normally open a direct connection from the inside, with no inbound rule. A NAT gateway would hide the address too, but it varies the source port per destination, which tends to force Tailscale onto its slower relays, and it costs more. E9 fails if the path is relayed.
+  - **Nothing inbound from the internet.** A public IP is not an open port. The security group has no allow rules of its own, so Azure's default `DenyAllInBound` drops everything the VM did not start. Do not add an SSH rule, even briefly; A19 does not need one.
+
+  If creation stops part-way, for example because Azure has no Spot capacity, fix the cause and run this again. Otherwise run N10: the public IP is charged even without a VM.
+
+  ```sh
+  HOST='<host>' CONFIRM='' python3 - <<'PY'
+  import json, os, re, shlex, subprocess, sys
+  from pathlib import Path
+  SUB, REGION, SIZE, IMAGE = 'Boss', 'eastus', 'Standard_D16ads_v5', 'Canonical:ubuntu-26_04-lts:server:latest'
+  host = os.environ['HOST']
+  assert re.fullmatch(r'[a-z]+', host), f'bad host name {host!r}'
+  group = f'ci-spot-{host}'
+  key = Path.home() / '.ssh/home_id_ed25519.pub'
+  assert key.read_text().startswith('ssh-ed25519 '), f'{key} is not an ed25519 public key'
+  phrase = f'create {host}' + ('' if host == 'horza' else ' after horza passed L10')
+
+  def az(*args, missing_ok=False):
+      run = subprocess.run(['az', *args, '--subscription', SUB, '--only-show-errors', '-o', 'json'], stdout=subprocess.PIPE, text=True)
+      if missing_ok and run.returncode == 3:  # the CLI's "not found" exit code
+          return None
+      if run.returncode:
+          sys.exit(f'STOP: az {" ".join(args[:3])} failed (exit {run.returncode})')
+      return json.loads(run.stdout) if run.stdout.strip() else None
+
+  tags = ('--tags', 'purpose=ci-spot-worker', f'ci-host={host}')
+  at = ('--resource-group', group, '--location', REGION)
+  plan = [
+      ('network', 'nsg', 'create', *at, '--name', f'{host}-nsg', *tags),
+      ('network', 'vnet', 'create', *at, '--name', f'{host}-vnet', '--address-prefixes', '10.90.0.0/24', *tags),
+      ('network', 'vnet', 'subnet', 'create', '--resource-group', group, '--vnet-name', f'{host}-vnet', '--name', 'worker',
+       '--address-prefixes', '10.90.0.0/27', '--network-security-group', f'{host}-nsg', '--default-outbound', 'false'),
+      ('network', 'public-ip', 'create', *at, '--name', f'{host}-ip', '--sku', 'Standard', '--allocation-method', 'Static', '--version', 'IPv4', *tags),
+      ('network', 'nic', 'create', *at, '--name', f'{host}-nic', '--vnet-name', f'{host}-vnet', '--subnet', 'worker',
+       '--network-security-group', f'{host}-nsg', '--public-ip-address', f'{host}-ip', *tags),
+      ('vm', 'create', *at, '--name', host, '--computer-name', host, '--size', SIZE, '--image', IMAGE,
+       '--priority', 'Spot', '--eviction-policy', 'Deallocate', '--max-price', '-1', '--nics', f'{host}-nic',
+       '--admin-username', 'bduff', '--authentication-type', 'ssh', '--ssh-key-values', str(key),
+       '--os-disk-name', f'{host}-os', '--os-disk-size-gb', '128', '--storage-sku', 'StandardSSD_LRS', '--os-disk-delete-option', 'Delete', *tags),
+  ]
+  print(f'Will create in subscription {SUB}, region {REGION}, resource group {group}:')
+  print(f'  - VM {host}: {SIZE}, Ubuntu Server 26.04 LTS x86_64, Spot, evicted by Deallocate, no managed identity')
+  print(f'  - 128 GiB Standard SSD OS disk {host}-os, Standard static public IP {host}-ip')
+  print(f'  - security group with no inbound allow rules, network and network interface (no charge)')
+  for command in plan:
+      print('  az', shlex.join([*command, '--subscription', SUB]))
+  print('Prices: https://azure.microsoft.com/en-us/pricing/details/virtual-machines/linux/')
+  if os.environ['CONFIRM'] != phrase:
+      sys.exit(f"NOT CONFIRMED, nothing was created. With the repo owner's approval, set CONFIRM='{phrase}' and run this again.")
+  if az('account', 'show')['name'] != SUB:
+      sys.exit(f'STOP: wrong subscription, expected {SUB}')
+  if not az('group', 'exists', '--name', group) or (az('group', 'show', '--name', group).get('tags') or {}).get('ci-host') != host:
+      sys.exit(f'STOP: {group} from A17 is missing or not tagged for {host}')
+  if az('consumption', 'budget', 'show-with-rg', '--resource-group', group, '--budget-name', f'{group}-monthly', missing_ok=True) is None:
+      sys.exit('STOP: the cost alert from A17 is missing')
+  if az('vm', 'list', '--resource-group', group):
+      sys.exit(f'STOP: {group} already has a VM; continue with A19 or A20')
+  for command in plan:
+      print('Running: az', ' '.join(command[:4]), flush=True)
+      az(*command)
+  print('AZURE_VM_CREATED', host)
+  PY
+  ```
+
+- [ ] Join `<host>` to Tailscale without opening SSH {#a19 who=laptop hosts=azure-spot}
+
+  The VM accepts nothing from the internet, so the first login does not use SSH. Azure's [Run Command](https://learn.microsoft.com/en-us/azure/virtual-machines/linux/run-command) passes a script through Azure's own management service to the agent already in the VM, which makes only outbound connections. The script installs Tailscale and starts `tailscale up`, which prints a one-time login link. You approve that link in the browser as yourself, so there is **no auth key** to leak through custom data, shell history, logs or this repository.
+
+  The link only adds this machine, and only once approved. Still, do not paste it into a PR or a log. Run Command can take a few minutes. If the link expires, run the block again; it says `ALREADY_JOINED` when there is nothing to do.
+
+  ```sh
+  HOST='<host>' python3 - <<'PY'
+  import json, os, re, subprocess, sys
+  host = os.environ['HOST']
+  assert re.fullmatch(r'[a-z]+', host), f'bad host name {host!r}'
+  GUEST = r'''
+  set -eu
+  cloud-init status --wait >/dev/null || test $? -eq 2
+  if ! command -v tailscale >/dev/null; then
+    curl -fsSL https://tailscale.com/install.sh -o /tmp/tailscale-install.sh
+    sh /tmp/tailscale-install.sh >/dev/null
+  fi
+  state() { tailscale status --json 2>/dev/null | python3 -c 'import json, sys; s = json.load(sys.stdin); print(s["BackendState"], s.get("AuthURL") or "-")'; }
+  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+  case "$(state)" in "Running "*) echo ALREADY_JOINED; exit 0;; esac
+  systemctl stop tailscale-first-login 2>/dev/null || true
+  systemd-run --quiet --collect --unit=tailscale-first-login tailscale up --hostname=@HOST@ --operator=bduff --timeout=30m
+  tries=0
+  while [ "$tries" -lt 60 ]; do
+    now=$(state || true)
+    case "$now" in *" https://"*) echo "LOGIN_URL ${now#* }"; exit 0;; esac
+    tries=$((tries + 1)); sleep 2
+  done
+  echo NO_LOGIN_URL; exit 1
+  '''.replace('@HOST@', host)
+  run = subprocess.run(['az', 'vm', 'run-command', 'invoke', '--resource-group', f'ci-spot-{host}', '--name', host,
+                        '--command-id', 'RunShellScript', '--scripts', GUEST,
+                        '--subscription', 'Boss', '--only-show-errors', '-o', 'json'], stdout=subprocess.PIPE, text=True)
+  if run.returncode:
+      sys.exit(f'STOP: Run Command failed (exit {run.returncode})')
+  output = '\n'.join(v.get('message') or '' for v in json.loads(run.stdout)['value'])
+  fingerprint = re.search(r'SHA256:\S+', output)
+  link = re.search(r'^LOGIN_URL (https://login\.tailscale\.com/\S+)$', output, re.MULTILINE)
+  if not fingerprint or not (link or re.search(r'^ALREADY_JOINED$', output, re.MULTILINE)):
+      sys.exit(f'STOP: no Tailscale login link came back:\n{output}')
+  print('SSH host key of the VM:', fingerprint.group(0))
+  print(f'Open this link and approve {host}: {link.group(1)}' if link else f'TAILNET_ALREADY_JOINED {host}')
+  PY
+  ```
+
+  After approving, connect from the laptop over Tailscale. At the first-connection prompt, compare the fingerprint with the one printed above before answering `yes`.
+
+  ```sh
+  tailscale ping --c 5 <host>
+  ssh -i ~/.ssh/home_id_ed25519 bduff@<host> hostname
+  ```
+
+- [ ] Verify the new VM against the contract {#a20 who=laptop hosts=azure-spot}
+
+  Compares what Azure actually created with A15's contract, checks from the laptop that SSH works over Tailscale, and checks that SSH does not answer on the public address. Every mismatch is printed and fails the step. Do not continue past a `MISMATCH`: size, Spot priority, eviction policy and image cannot be corrected here, so use N10 and create the VM again.
+
+  ```sh
+  HOST='<host>' python3 - <<'PY'
+  import json, os, re, socket, subprocess, sys
+  from pathlib import Path
+  SUB, host = 'Boss', os.environ['HOST']
+  assert re.fullmatch(r'[a-z]+', host), f'bad host name {host!r}'
+  group = f'ci-spot-{host}'
+
+  def az(*args):
+      run = subprocess.run(['az', *args, '--resource-group', group, '--subscription', SUB, '--only-show-errors', '-o', 'json'], stdout=subprocess.PIPE, text=True)
+      if run.returncode:
+          sys.exit(f'STOP: az {" ".join(args[:3])} failed (exit {run.returncode})')
+      return json.loads(run.stdout)
+
+  def name(ref):
+      return ref['id'].rsplit('/', 1)[-1] if ref else None
+
+  bad = []
+  def check(what, got, want):
+      print(f'{what}: {got}')
+      if got != want:
+          bad.append(f'{what}: got {got!r}, want {want!r}')
+
+  vm = az('vm', 'show', '--name', host)
+  image, login = vm['storageProfile']['imageReference'], vm['osProfile']
+  check('region', vm['location'], 'eastus')
+  check('size', vm['hardwareProfile']['vmSize'], 'Standard_D16ads_v5')
+  check('priority', vm.get('priority'), 'Spot')
+  check('eviction policy', vm.get('evictionPolicy'), 'Deallocate')
+  check('image', [image.get('publisher'), image.get('offer'), image.get('sku')], ['Canonical', 'ubuntu-26_04-lts', 'server'])
+  check('managed identity', vm.get('identity'), None)
+  check('hostname', login['computerName'], host)
+  check('login user', login['adminUsername'], 'bduff')
+  check('password login disabled', login['linuxConfiguration']['disablePasswordAuthentication'], True)
+  key = (Path.home() / '.ssh/home_id_ed25519.pub').read_text().split()[:2]
+  check('only the expected SSH key', [k['keyData'].split()[:2] for k in login['linuxConfiguration']['ssh']['publicKeys']] == [key], True)
+  check('network interfaces', [name(n) for n in vm['networkProfile']['networkInterfaces']], [f'{host}-nic'])
+  nic = az('network', 'nic', 'show', '--name', f'{host}-nic')
+  check('interface security group', name(nic.get('networkSecurityGroup')), f'{host}-nsg')
+  check('public addresses', [name(c.get('publicIPAddress')) for c in nic['ipConfigurations']], [f'{host}-ip'])
+  subnet = az('network', 'vnet', 'subnet', 'show', '--vnet-name', f'{host}-vnet', '--name', 'worker')
+  check('subnet security group', name(subnet.get('networkSecurityGroup')), f'{host}-nsg')
+  check('default outbound access', subnet.get('defaultOutboundAccess'), False)
+  nsg = az('network', 'nsg', 'show', '--name', f'{host}-nsg')
+  check('inbound allow rules', [r['name'] for r in nsg['securityRules'] if r['direction'] == 'Inbound' and r['access'] == 'Allow'], [])
+  check('default inbound deny', any(r['name'] == 'DenyAllInBound' and r['access'] == 'Deny' for r in nsg['defaultSecurityRules']), True)
+  address = az('network', 'public-ip', 'show', '--name', f'{host}-ip')
+  check('public IP type', [address['sku']['name'], address['publicIPAllocationMethod']], ['Standard', 'Static'])
+
+  peers = (json.loads(subprocess.check_output(['tailscale', 'status', '--json'], text=True)).get('Peer') or {}).values()
+  check('online in Tailscale under this name', [p['Online'] for p in peers if p['DNSName'].split('.')[0] == host], [True])
+  ssh = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-i', str(Path.home() / '.ssh/home_id_ed25519'), f'bduff@{host}', 'hostname'], stdout=subprocess.PIPE, text=True)
+  check('SSH over Tailscale', ssh.stdout.strip(), host)
+  try:
+      socket.create_connection((address['ipAddress'], 22), timeout=5).close()
+      answered = True
+  except ConnectionRefusedError:  # the packet reached the VM, so nothing filtered it
+      answered = True
+  except OSError:
+      answered = False
+  check('SSH port answers on the public address', answered, False)
+  for problem in bad:
+      print('MISMATCH', problem)
+  if bad:
+      sys.exit(1)
+  print('AZURE_VM_CONTRACT_OK', host)
+  PY
+  ```
+
+- [ ] Confirm the Azure Spot VM contract, release prerequisites and single-then-dual rollout order {#a15 who=laptop hosts=azure-spot}
+
+  Requires the VM created in A16–A20. Do not change production repo configs here. Before connecting:
+
+  1. **One then two VMs.** Onboard `horza` end-to-end first. Do not create `balveda` until `horza` completes J24–J27 and L7–L10 on the verified test-only route.
+  2. **VM contract.** A18 creates the VM to this contract and A20 checks it. The VMs belong in the Azure subscription named **"Boss"**, in **East US** (`eastus`): `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB local ephemeral NVMe temp SSD), Ubuntu Server 26.04 LTS, Spot priority with eviction policy **`Deallocate`** (never `Delete`, which destroys the persistent OS disk on preemption), login user `bduff` with SSH public-key auth, no Azure Managed Identity, and no inbound NSG rule from the internet at any time. Azure CLI commands must select that subscription explicitly (for example `az ... --subscription "Boss"`): the CLI default on the laptop is a different subscription with only 3 Spot vCPUs, while `"Boss"` has 32 approved.
+  3. **Single-word lowercase identity (`^[a-z]+$`), until mono#5401 is deployed.** `headcrash`'s deployed `worker-slots-exporter.py` parses each worker ID (`<host>-<uuid>`) with `^([a-z]+)-`. A hostname containing digits maps to `host="unknown"`, and a hyphenated prefix (`az-spot-1`, `az-spot-2`) collapses both workers onto `host="az"`. Keep `horza` and `balveda` (or, if provisioned under different names, update the `hosts:` front-matter keys to single-word `^[a-z]+$` names that do not collide with `release/hosts.json` before starting `runbooks:serve`), keeping each name identical across the guest hostname, `worker-host`, and `spot_hosts`. **This rule becomes unnecessary once [mono#5401](https://github.com/spinyfin/mono/pull/5401) is merged and its hub release is deployed on `headcrash`:** the exporter then reads the host from the exact `worker-host` property, so hyphenated names stay distinct. Merging alone is not enough. At that point drop the `^[a-z]+$` checks here and in C24, J21 and J24; the rule against colliding with `release/hosts.json` stays.
+  4. **Release prerequisites, blocking J20 onwards.** All of these come from separate reviewed changes. They do not block creating the VM (A16–A20), E8, E9 or any other step before J20. Confirm each is merged **and deployed** before J20, and leave the VM deallocated (E10) while you wait; do not hand-edit any of them on a host:
+     - Approved private connectivity and home-upload budget between Azure and `headcrash` (`mono#5371`; checked in E8 and E9), plus the Linux worker HTTP/2 keepalive parity it calls for.
+     - `NATIVELINK_COMMIT` in `nativelink/build-worker.sh` is a fork commit that contains `466e6c9d54ef`, and the hub and every worker run that release. An older hub rejects the `spot_spillover` field.
+     - Every static worker, Linux and macOS, registers `worker_tier=local`, `local_only=1` and its own non-empty `worker-host`. Roll this out before the hub gets `spot_spillover`.
+     - `nativelink/hub.json5` declares `OSFamily`, `local_only`, `worker_tier` and `worker-host` as `exact`, and its `MAIN_SCHEDULER` simple scheduler has `spot_spillover` with `spot_hosts` listing the exact Spot `worker-host` names and `quarantine_on_connect: true`. `enabled` starts `false`. If it is bound to an environment variable, `release/hub.json` must render that variable; the hub rollout rejects unmanaged `hub.env` keys.
+     - The worker renderer produces a Spot `worker.json5` with `worker_tier=spot`, `OSFamily=linux`, the exact `worker-host` and **no** `local_only`.
+     - The routing attestation command defined in J24 exists on `main`.
+
+  ```sh
+  # Laptop: verify target identity before touching the VM
+  HOST='<host>' REPO='<absolute-mono-checkout>' python3 - <<'PY'
+  import json, os, re
+  from pathlib import Path
+  host = os.environ['HOST']
+  repo = Path(os.environ['REPO'])
+  assert re.fullmatch(r'[a-z]+', host), f'Spot worker hostname {host!r} must be lowercase letters only (^[a-z]+$) for worker-slots-exporter.py'
+  fleet = {h['name'] for h in json.loads((repo / 'tools/remote-execution/nativelink/release/hosts.json').read_text())['hosts']}
+  assert host not in fleet, f'{host!r} collides with release/hosts.json'
+  print('IDENTITY_PRECHECK_OK', host)
+  PY
+  ```
+
+- [ ] Set power-on after AC loss {#a8 who=at-mac hosts=beelink-ser,nuc11}
 
   The setting cannot be read or changed from the OS and no host has a management controller; after the 2026-08-23 power cut the Linux hosts stayed off for ten days because of it. Choose **Power On** (or **S0 State**), never **Last State**.
 
@@ -224,11 +603,11 @@ Common to every Linux host:
 
   The Beelink SER ships reserving 32 GB of RAM for the iGPU, which a headless server never uses. Advanced › AMD CBS › NBIO Common Options › GFX Configuration › **UMA Frame Buffer Size** → 512M (anything from 512M to 2G is fine). On headcrash this raised usable memory from about 30 to about 61 GiB (2026-12-08); the memory budgets in J and the repo's `memory.conf` assume it. On empiricist it would recover a few GiB more and has not been done. While in setup, check that Secure Boot does not block the install (guess: may need to be off on a new Beelink; diziet and zoologist boot with it on).
 
-- [ ] Install Ubuntu Server 26.04 LTS {#a10 who=at-mac hosts=linux}
+- [ ] Install Ubuntu Server 26.04 LTS {#a10 who=at-mac hosts=beelink-ser,nuc11}
 
   No desktop, tick **Install OpenSSH server**, choose server name `<host>` and account `bduff` (with sudo), and use LVM on the boot disk. Install wired on the built-in port if possible. If installation used Wi-Fi or a removable network adapter, complete A13 at the console before leaving the machine. The worker and Buildkite agents in sections I and J must never run over Wi-Fi.
 
-- [ ] Enable Linux mDNS before SSH setup {#a12 who=at-mac hosts=linux}
+- [ ] Enable Linux mDNS before SSH setup {#a12 who=at-mac hosts=beelink-ser,nuc11}
 
   At the new machine's console, with working Internet access:
 
@@ -248,7 +627,7 @@ Common to every Linux host:
   ping -c1 <host>.local
   ```
 
-- [ ] Give the built-in network port an IPv4 address {#c12 who=at-mac hosts=linux}
+- [ ] Give the built-in network port an IPv4 address {#c12 who=at-mac hosts=beelink-ser,nuc11}
 
   Do this at the console while the installer connection still works. Replace the interface and MAC placeholders using `ip -br link`. This adds the built-in wired port, matched by its MAC, next to whatever the installer configured; it does not remove the installer's Wi-Fi or adapter entry (C20 does that, only after wired reachability is verified). `optional: true` stops boot from waiting for a lease on this port when the cable is unplugged. `netplan set` replaces an existing value as well as adding a missing one. If other definitions match this same Ethernet MAC, resolve them at the console before applying.
 
@@ -284,11 +663,11 @@ Common to every Linux host:
 
   Expect the wired port to have a `192.168.4.x/22` address and carry the default route. Keep any temporary adapter and the Wi-Fi entry until this succeeds.
 
-- [ ] Note the second disk {#a11 who=at-mac hosts=linux}
+- [ ] Note the second disk {#a11 who=at-mac hosts=beelink-ser,nuc11}
 
   If the machine has a second NVMe/SATA SSD, it becomes `/mnt/ssd` (F6). Do not use a USB disk for anything the worker or the hub writes.
 
-- [ ] Establish wired Ethernet before handing off the console {#a13 who=at-mac hosts=linux}
+- [ ] Establish wired Ethernet before handing off the console {#a13 who=at-mac hosts=beelink-ser,nuc11}
 
   Connect the built-in Ethernet port to the hub's LAN. If the installer used Wi-Fi or a USB adapter, complete C12 at the console, confirm the route below, run C20 to remove the installer's Wi-Fi entry, then disconnect Wi-Fi/the temporary adapter and repeat A12's laptop resolution check. Do not unplug the only working connection while depending on SSH to fix it. C11 later verifies this setup remotely.
 
@@ -300,7 +679,7 @@ Common to every Linux host:
 
   The default route must use wired Ethernet, with a `192.168.4.x/22` address on the hub's LAN, before B and before any I/J services start.
 
-- [ ] Remove the installer's Wi-Fi configuration {#c20 who=at-mac hosts=linux}
+- [ ] Remove the installer's Wi-Fi configuration {#c20 who=at-mac hosts=beelink-ser,nuc11}
 
   Only after C12 and A13 showed the wired port carrying the default route. Skip if the install was wired and there is no `wifis` section in `sudo netplan get`. The guard refuses to continue while the default route is on a wireless port; the worker and agents must never run over Wi-Fi.
 
@@ -317,7 +696,7 @@ Common to every Linux host:
   ip -4 route show default
   ```
 
-- [ ] Join the tailnet at the console, if the laptop will be remote {#a14 who=at-mac hosts=linux}
+- [ ] Join the tailnet at the console, if the laptop will be remote {#a14 who=at-mac hosts=beelink-ser,nuc11}
 
   Do this when the laptop is not on the hub's LAN, so B6 can reach the host by its tailnet name (MagicDNS) instead of `<host>.local`. It needs working Internet from A12/C12. The install script is the same one E5 uses and E5/E6 repeat harmlessly afterwards. The command prints a login URL; open it in the laptop browser and approve the machine. Skip it when the laptop is on the same LAN.
 
@@ -355,7 +734,7 @@ Common to every Linux host:
   ssh -G <host> | grep -E '^(hostname|user|identityfile) '
   ```
 
-- [ ] Add the host to your SSH config {#b6 who=laptop hosts=linux}
+- [ ] Add the host to your SSH config {#b6 who=laptop hosts=beelink-ser,nuc11}
 
   Requires A10 (OpenSSH and hostname), A12 (Avahi) and C12/A13 (wired reachability). The account is `bduff`, written literally. Choose the route in `ROUTE`: `lan` (laptop on the hub's LAN) writes `HostName <host>.local`; `tailnet` (laptop remote) writes no `HostName` line at all, because once the host has joined the tailnet (A14 at the console) MagicDNS resolves the bare name `<host>`, and the laptop must be on the same tailnet. L4 later drops the `.local` line the same way. Keep this managed entry first so it wins over wildcard defaults.
 
@@ -381,12 +760,39 @@ Common to every Linux host:
   ssh -G <host> | grep -E '^(hostname|user|identityfile) '
   ```
 
-- [ ] Install your public key {#b2 who=laptop}
+- [ ] Install your public key {#b2 who=laptop hosts=mac,beelink-ser,nuc11}
 
   Requires B1 (macOS) or B6 (Linux): the managed `ci-<host>` entry that names the host, the account and the key. Answer `yes` to the host key question, then type the account password once.
 
   ```sh
   ssh-copy-id -i ~/.ssh/home_id_ed25519.pub <host>
+  ```
+
+- [ ] Add the Azure Spot VM to your SSH config and wait for cloud-init {#b7 who=laptop hosts=azure-spot}
+
+  Requires A15 and A20. The VM joined Tailscale in A19 and has no other way in, so `BOOTSTRAP_ADDR='tailnet'` uses its Tailscale name. Verify `cloud-init` finished cleanly before editing packages or mounts.
+
+  ```sh
+  HOST='<host>' BOOTSTRAP_ADDR='tailnet' python3 - <<'PY'
+  import os, re
+  from pathlib import Path
+  host, addr = os.environ['HOST'], os.environ['BOOTSTRAP_ADDR'].strip()
+  assert re.fullmatch(r'[a-z]+', host) and '<' not in addr and addr
+  hostname = '' if addr == 'tailnet' else f'  HostName {addr}\n'
+  directory = Path.home() / '.ssh/config.d'
+  directory.mkdir(parents=True, exist_ok=True)
+  entry = directory / ('ci-' + host)
+  entry.write_text(f'Host {host}\n{hostname}  User bduff\n  IdentityFile ~/.ssh/home_id_ed25519\n  AddKeysToAgent yes\n  UseKeychain yes\n')
+  entry.chmod(0o600)
+  config = Path.home() / '.ssh/config'
+  include = 'Include ~/.ssh/config.d/ci-*'
+  lines = config.read_text().splitlines() if config.exists() else []
+  config.write_text(include + '\n' + '\n'.join(line for line in lines if line.strip() != include) + '\n')
+  config.chmod(0o600)
+  print(entry.read_text())
+  PY
+  ssh -G <host> | grep -E '^(hostname|user|identityfile) '
+  ssh <host> 'cloud-init status --wait'
   ```
 
 - [ ] Confirm passwordless login {#b3 who=laptop}
@@ -535,7 +941,45 @@ Common to every Linux host:
 
 ### Linux
 
-- [ ] Record the firmware version {#a7 who=claude hosts=linux}
+- [ ] Verify the provisioned Azure Spot VM shape and `Deallocate` eviction policy (Azure Spot) {#c22 who=claude hosts=azure-spot}
+
+  Fail closed before configuring anything if the VM is the wrong architecture, Ubuntu release, SKU, vCPU/RAM tier, or Spot eviction policy. `evictionPolicy` **must** be `Deallocate` (not `Delete`) so Spot preemption preserves the persistent OS disk while resetting only the 600 GiB local NVMe SSD.
+
+  ```sh
+  python3 - <<'PY'
+  import json, os, platform, re, subprocess, urllib.request
+  from pathlib import Path
+  arch = platform.machine()
+  assert arch == 'x86_64', f'Expected x86_64, got {arch}'
+  os_rel = dict(re.findall(r'^([A-Z_]+)="?([^"\n]+)"?$', Path('/etc/os-release').read_text(), re.M))
+  assert os_rel.get('ID') == 'ubuntu' and os_rel.get('VERSION_ID') == '26.04', os_rel
+  cpus = os.cpu_count() or 0
+  assert cpus == 16, f'Expected 16 vCPUs on Standard_D16ads_v5, got {cpus}'
+  mem_kb = int(re.search(r'^MemTotal:\s+(\d+)\s+kB$', Path('/proc/meminfo').read_text(), re.M).group(1))
+  ram_gib = mem_kb / (1024 * 1024)
+  assert ram_gib >= 60.0, f'Expected ~64 GiB RAM class (>=60 GiB MemTotal), got {ram_gib:.1f} GiB'
+  if os.environ.get('IMDS_FIXTURE_JSON'):
+      compute = json.loads(Path(os.environ['IMDS_FIXTURE_JSON']).read_text())
+  else:
+      opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+      req = urllib.request.Request(
+          'http://169.254.169.254/metadata/instance/compute?api-version=2021-02-01',
+          headers={'Metadata': 'true'},
+      )
+      with opener.open(req, timeout=5) as resp:
+          compute = json.load(resp)
+  vm_size = compute.get('vmSize')
+  priority = compute.get('priority')
+  eviction = compute.get('evictionPolicy')
+  assert vm_size == 'Standard_D16ads_v5', f'Expected vmSize=Standard_D16ads_v5, got {vm_size!r}'
+  assert priority == 'Spot', f'Expected priority=Spot, got {priority!r}'
+  assert eviction == 'Deallocate', f'Expected evictionPolicy=Deallocate (persistent OS disk), got {eviction!r}'
+  print(f'AZURE_SPOT_VM_OK size={vm_size} cpus={cpus} ram_gib={ram_gib:.1f} eviction={eviction}')
+  PY
+  lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,MOUNTPOINTS,MODEL
+  ```
+
+- [ ] Record the firmware version {#a7 who=claude hosts=beelink-ser,nuc11}
 
   After B4, record the firmware from the installed OS:
 
@@ -545,7 +989,7 @@ Common to every Linux host:
 
   Boards of one model should ideally run one BIOS, but no update is required for this runbook: zoologist runs `PATGL357.0058` and diziet `PATGL357.0051` (its power setting is reachable on 0051, further down the same page). headcrash runs `GPT.4xx.SERM2.V105`, empiricist `HPT.2xx.SERMP.V035`.
 
-- [ ] Record what the machine is {#c11 who=claude hosts=linux}
+- [ ] Record what the machine is {#c11 who=claude hosts=beelink-ser,nuc11}
 
   The board model gives the BIOS menu path for A8.
 
@@ -576,7 +1020,7 @@ Common to every Linux host:
   ssh <host> 'locale 2>&1 | head -n 3'
   ```
 
-- [ ] Update and install the base packages {#c13 who=claude hosts=linux}
+- [ ] Update and install the base packages {#c13 who=claude hosts=beelink-ser,nuc11}
 
   ```sh
   sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get -y full-upgrade
@@ -588,7 +1032,21 @@ Common to every Linux host:
 
   `bubblewrap` is required by the worker's action sandbox. `tmux` is on headcrash only today; install it everywhere so a test that needs it does not fail on one worker.
 
-- [ ] Hostname, time zone and locale {#c14 who=claude hosts=linux}
+- [ ] Update and install worker base packages without mDNS or Buildkite agent (Azure Spot) {#c23 who=claude hosts=azure-spot}
+
+  Install the same compiler (`build-essential`), bubblewrap sandbox, and host runtime/disk tools as the Linux worker fleet, omitting `avahi-daemon`/`libnss-mdns` (no `.local` LAN broadcast on an Azure VNet) and omitting `buildkite-agent`.
+
+  ```sh
+  sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get -y full-upgrade
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    build-essential git perl python3 unzip zip jq curl ca-certificates gnupg patch coreutils \
+    pkg-config libssl-dev tmux bubblewrap netcat-openbsd \
+    ufw htop nvme-cli parted e2fsprogs util-linux lsof sysstat locales
+  /usr/bin/gcc --version | head -n 1
+  /usr/bin/bwrap --version
+  ```
+
+- [ ] Hostname, time zone and locale {#c14 who=claude hosts=beelink-ser,nuc11}
 
   The locale is inherited by the Buildkite agent and changes sort order in builds.
 
@@ -600,6 +1058,23 @@ Common to every Linux host:
 
   ```sh
   hostnamectl --static; timedatectl show -p Timezone
+  cat /etc/default/locale
+  ```
+
+- [ ] Pin unique `[a-z]+` hostname across cloud-init reallocations, time zone, and locale (Azure Spot) {#c24 who=claude hosts=azure-spot}
+
+  Without `preserve_hostname: true`, Azure `cloud-init` resets the guest hostname back to the Azure VM resource name on reallocation, breaking `sandbox-status.py` (`socket.gethostname().split(".")[0]`) and worker identity checks.
+
+  ```sh
+  python3 -c 'import re; assert re.fullmatch(r"[a-z]+", "<host>"), "Spot hostname must match ^[a-z]+$"'
+  sudo mkdir -p /etc/cloud/cloud.cfg.d
+  printf 'preserve_hostname: true\n' | sudo tee /etc/cloud/cloud.cfg.d/90-ci-preserve-hostname.cfg >/dev/null
+  sudo hostnamectl set-hostname <host>
+  sudo timedatectl set-timezone America/Los_Angeles
+  sudo locale-gen en_US.UTF-8 && sudo update-locale LANG=en_US.UTF-8
+  hostnamectl --static
+  cat /etc/cloud/cloud.cfg.d/90-ci-preserve-hostname.cfg
+  timedatectl show -p Timezone
   cat /etc/default/locale
   ```
 
@@ -632,7 +1107,7 @@ Common to every Linux host:
   if [ -d /etc/needrestart ]; then cat /etc/needrestart/conf.d/50-ci.conf; fi
   ```
 
-- [ ] Answer as `<host>.local` on IPv4 only {#c17 who=claude hosts=linux}
+- [ ] Answer as `<host>.local` on IPv4 only {#c17 who=claude hosts=beelink-ser,nuc11}
 
   Keep Avahi on IPv4. This updates active or commented values in their correct sections and adds missing sections/keys; running it again produces the same configuration.
 
@@ -660,7 +1135,7 @@ Common to every Linux host:
   systemctl is-active avahi-daemon
   ```
 
-- [ ] Firewall {#c18 who=claude hosts=linux}
+- [ ] Firewall {#c18 who=claude hosts=beelink-ser,nuc11}
 
   Workers need no inbound ports beyond SSH, the tailnet and the sandbox status reporter (TCP 9787, from the LAN).
 
@@ -676,7 +1151,23 @@ Common to every Linux host:
   sudo ufw status verbose
   ```
 
-- [ ] Swap {#c19 who=claude hosts=linux}
+- [ ] Lock firewall to private connectivity (`tailscale0`) (Azure Spot) {#c25 who=claude hosts=azure-spot}
+
+  Spot workers do not use mDNS (`5353/udp`) or the office `192.168.4.0/22` subnet, and must never expose TCP 9787 (`sandbox-status`) or TCP 9100 (`node_exporter`) on the Azure VNet interface. Allow inbound traffic on `tailscale0`; if the current bootstrap SSH session has not yet moved to Tailscale, keep a temporary rule scoped strictly to the current SSH client IP so enabling `ufw` cannot drop the session, and remove that rule in L4.
+
+  ```sh
+  sudo ufw default deny incoming
+  sudo ufw default allow outgoing
+  sudo ufw allow in on tailscale0
+  CLIENT_IP=$(printf '%s' "${SSH_CLIENT:-}" | awk '{print $1}')
+  if [ -n "$CLIENT_IP" ] && ! python3 -c "import ipaddress,sys; sys.exit(0 if ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network('100.64.0.0/10') else 1)" "$CLIENT_IP"; then
+    sudo ufw allow from "$CLIENT_IP" to any port 22 proto tcp comment 'ci-bootstrap-ssh'
+  fi
+  sudo ufw --force enable
+  sudo ufw status verbose
+  ```
+
+- [ ] Swap {#c19 who=claude hosts=beelink-ser,nuc11}
 
   First lower `vm.swappiness` from the default 60 to 10 and persist it: the workers hold large tmpfs mounts and action peaks, and a high value pushes anonymous pages to swap while page cache and RAM headroom are still available. Repeating it rewrites the same file.
 
@@ -700,6 +1191,21 @@ Common to every Linux host:
   grep -qE '^/swap2\.img[[:space:]]' /etc/fstab || printf '/swap2.img none swap sw 0 0\n' | sudo tee -a /etc/fstab
   swapon --show
   grep '^/swap2.img ' /etc/fstab
+  ```
+
+- [ ] Tune swappiness and keep swap off the disposable SSD (Azure Spot) {#c26 who=claude hosts=azure-spot}
+
+  `Standard_D16ads_v5` provides 64 GiB RAM for a 16-slot worker capped at `MemoryHigh=32G`/`MemoryMax=36G` with zero Buildkite agents, leaving ~26 GiB for the OS, page cache, and per-action tmpfs peaks. Lower `vm.swappiness` to 10, keep large swap files off the persistent OS disk, and never place swap on the disposable local SSD (where preemption wipes the device).
+
+  ```sh
+  printf 'vm.swappiness = 10\n' | sudo tee /etc/sysctl.d/90-ci-swappiness.conf
+  sudo sysctl --system >/dev/null
+  if [ -f /etc/waagent.conf ]; then
+    sudo sed -i -E 's/^ResourceDisk\.EnableSwap=.*/ResourceDisk.EnableSwap=n/' /etc/waagent.conf
+    grep -E '^ResourceDisk\.(Format|EnableSwap)=' /etc/waagent.conf || true
+  fi
+  sysctl vm.swappiness
+  swapon --show
   ```
 
 ## D. Packages and tools
@@ -776,7 +1282,7 @@ Common to every Linux host:
 
 ### Linux
 
-- [ ] Install buildkite-agent 3.127.1 and hold it {#i8 who=claude hosts=linux}
+- [ ] Install buildkite-agent 3.127.1 and hold it {#i8 who=claude hosts=beelink-ser,nuc11}
 
   ```sh
   sudo systemctl mask buildkite-agent.service
@@ -793,7 +1299,7 @@ Common to every Linux host:
   apt-mark showhold | grep -x buildkite-agent
   ```
 
-- [ ] Allow unprivileged user namespaces {#d6 who=claude hosts=linux}
+- [ ] Allow unprivileged user namespaces {#d6 who=claude hosts=beelink-ser,nuc11}
 
   Ubuntu blocks them through AppArmor; without them Bazel's `linux-sandbox` is silently never registered on the agent, and the worker's bubblewrap sandbox cannot start. Check as the agent user and as `bduff`.
 
@@ -804,7 +1310,19 @@ Common to every Linux host:
   sudo -u buildkite-agent -H unshare -Urm true && echo AGENT_SANDBOX_OK
   ```
 
-- [ ] Install bazelisk as `bazel`, and the tools release jobs call {#d7 who=claude hosts=linux}
+- [ ] Allow unprivileged user namespaces and verify bubblewrap as `bduff` (Azure Spot) {#d10 who=claude hosts=azure-spot}
+
+  Persist the AppArmor user-namespace sysctl on the OS disk and verify **strictly as unprivileged `bduff`** (never under `sudo`, which has `CAP_SYS_ADMIN` and succeeds even when unprivileged namespaces are blocked). There is no `buildkite-agent` account on Azure Spot workers.
+
+  ```sh
+  [ "$(id -u)" -ne 0 ] && [ "$(id -un)" = bduff ] || { echo 'Run as unprivileged bduff, not root'; exit 1; }
+  echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/60-bazel-linux-sandbox.conf
+  sudo sysctl --system >/dev/null
+  sysctl kernel.apparmor_restrict_unprivileged_userns user.max_user_namespaces
+  unshare -Urm true && /usr/bin/bwrap --ro-bind / / --unshare-net --unshare-pid --proc /proc --dev /dev --tmpfs /tmp /bin/true && echo BDUFF_BWRAP_OK
+  ```
+
+- [ ] Install bazelisk as `bazel`, and the tools release jobs call {#d7 who=claude hosts=beelink-ser,nuc11}
 
   Install Bazelisk 1.29.0, GitHub CLI, Node 26 and Azure CLI. Run as `bduff` with setup sudo. The apt sources are written out explicitly (no vendor install scripts): GitHub CLI `stable main`, NodeSource `node_26.x`, and the Azure CLI repository with suite `resolute` (Ubuntu 26.04). Keyrings and source files are overwritten, so a repeat run produces the same files.
 
@@ -852,7 +1370,7 @@ Common to every Linux host:
 
   Add diziet to both `for peer` lists after O3 restores it; it is offline now, so it is not in the lists above.
 
-- [ ] Prepare the Linux checkout and disk tools {#d9 who=claude hosts=linux}
+- [ ] Prepare the Linux checkout and disk tools {#d9 who=claude hosts=beelink-ser,nuc11}
 
   As `bduff`, create the public main checkout used by I11, J12–J14 and K10. Later Linux commands use `~/mono-re` (`$HOME/mono-re`); refresh it before maintenance. Disk partitioning in F6 requires `parted` and `lvm2`; O11/O12 need `lsof` and `iostat` (`sysstat`). These are not guaranteed by the base package list.
 
@@ -868,6 +1386,20 @@ Common to every Linux host:
 
   ```sh
   sudo -u buildkite-agent -H bash -c 'test -d ~/mono-gate/.git || git clone --depth 1 --branch main https://github.com/spinyfin/mono.git ~/mono-gate; git -C ~/mono-gate pull --ff-only; git -C ~/mono-gate log -1 --format="%h %s"'
+  ```
+
+- [ ] Prepare `~/mono-re` and `bazelisk` for remote verification gates (Azure Spot) {#d11 who=claude hosts=azure-spot}
+
+  Keep a public HTTPS checkout of `main` at `/home/bduff/mono-re` on the persistent OS disk (no GitHub SSH keys, tokens, or `buildkite-agent` user). Install `bazelisk` 1.29.0 as `/usr/bin/bazel` so J25 and L8 can drive native `linux-x86_64` per-worker gate builds from `~/mono-re` (a macOS laptop client targets `darwin-arm64` and cannot submit `linux-x86_64` `//tools/test-sandbox/...` actions directly).
+
+  ```sh
+  curl -fL https://github.com/bazelbuild/bazelisk/releases/download/v1.29.0/bazelisk-amd64.deb -o /tmp/bazelisk-amd64.deb
+  sudo apt-get install -y /tmp/bazelisk-amd64.deb && rm -f /tmp/bazelisk-amd64.deb
+  test -e /usr/bin/bazel || sudo ln -s bazelisk /usr/bin/bazel
+  test -d ~/mono-re/.git || git clone --depth 1 --branch main https://github.com/spinyfin/mono.git ~/mono-re
+  git -C ~/mono-re pull --ff-only
+  git -C ~/mono-re log -1 --format='%h %s'
+  bazelisk --version
   ```
 
 ## E. Tailscale
@@ -896,7 +1428,7 @@ The fleet runs the Homebrew daemon, not the Mac app, so the tunnel is up before 
 
 - [ ] Install `tailscaled` {#e5 who=claude hosts=linux}
 
-  A14 already does this at the console when the laptop is remote; this step then only confirms it. It needs the setup sudo rule from B4, which is why a remote laptop must use A14 first.
+  A14 already does this at the console when the laptop is remote, and A19 does it for an Azure Spot VM; this step then only confirms it. It needs the setup sudo rule from B4, which is why a remote laptop must use A14 first.
 
   ```sh
   command -v tailscale >/dev/null || { curl -fsSL https://tailscale.com/install.sh -o /tmp/tailscale-install.sh && sh /tmp/tailscale-install.sh; }
@@ -906,7 +1438,7 @@ The fleet runs the Homebrew daemon, not the Mac app, so the tunnel is up before 
 
 - [ ] Join the tailnet {#e6 who=browser hosts=linux}
 
-  Run on the host, then approve the printed URL in the laptop browser. Repeating with the same options retains the joined node (A14 may already have joined it). With the laptop on the same tailnet, MagicDNS resolves the bare name `<host>`, so L4 can drop the `HostName` line from the managed SSH entry.
+  Run on the host, then approve the printed URL in the laptop browser. Repeating with the same options retains the joined node (A14, or A19 on Azure Spot, may already have joined it). With the laptop on the same tailnet, MagicDNS resolves the bare name `<host>`, so L4 can drop the `HostName` line from the managed SSH entry.
 
   ```sh
   sudo tailscale up --hostname=<host> --operator=bduff
@@ -935,7 +1467,7 @@ The fleet runs the Homebrew daemon, not the Mac app, so the tunnel is up before 
   nc -z -G 5 rbe.local 50061 && echo WORKER_PORT_OK
   ```
 
-- [ ] Check that the hub answers over Tailscale and on the LAN {#e7 who=claude hosts=linux}
+- [ ] Check that the hub answers over Tailscale and on the LAN {#e7 who=claude hosts=beelink-ser,nuc11}
 
   CI on this host reaches the hub as `rbe.dubh.org` (DNS A record for headcrash's Tailscale address, 100.125.86.125); the worker reaches it as `rbe.local`, published by headcrash's `rbe-alias.service`. If `rbe.local` does not resolve, the host is not on the hub's LAN.
 
@@ -943,6 +1475,146 @@ The fleet runs the Homebrew daemon, not the Mac app, so the tunnel is up before 
   getent ahostsv4 rbe.dubh.org | head -1
   curl -s --max-time 10 -o /dev/null -w 'tailnet %{http_code}\n' http://rbe.dubh.org:50051/status
   getent ahostsv4 rbe.local | head -1; nc -z -w 5 rbe.local 50061 && echo WORKER_PORT_OK
+  ```
+
+- [ ] Verify the private connectivity prerequisite to the NativeLink hub (Azure Spot) {#e8 who=claude hosts=azure-spot}
+
+  Azure Spot VMs are off the office LAN, so `rbe.local` mDNS does not exist and NativeLink's unauthenticated hub ports (`50051`, `50061`) must never be exposed publicly. Reach `headcrash` only over the approved private link (by default `HUB_HOST='rbe.dubh.org'` over direct WireGuard `tailscale0`, or an approved RFC1918 private tunnel interface `PRIVATE_IFACE`). Fail closed if `HUB_HOST` is `.local`, loopback, or a public IP, if the kernel routes to it over the public NIC, or if `headcrash`'s loopback-only admin port (`:50071`) is reachable over the network. Persist the verified endpoint on the OS disk in `~/nativelink/hub-endpoint.env`. This step proves reachability only: E9 measures sustained upload, and the RTT budget (`<= 30 ms` direct WireGuard UDP, not DERP-relayed) comes from the Azure-to-hub connectivity readiness analysis (`mono#5371`).
+
+  ```sh
+  HUB_HOST='rbe.dubh.org' PRIVATE_IFACE='tailscale0' python3 - <<'PY'
+  import ipaddress, json, os, socket, subprocess, urllib.request
+  from pathlib import Path
+  hub = os.environ['HUB_HOST'].strip()
+  expected_iface = os.environ['PRIVATE_IFACE'].strip()
+  assert hub and not hub.endswith('.local') and hub not in ('localhost', '127.0.0.1'), f'Refusing LAN-only or loopback hub host: {hub!r}'
+  if os.environ.get('CONNECTIVITY_FIXTURE_JSON'):
+      fx = json.loads(Path(os.environ['CONNECTIVITY_FIXTURE_JSON']).read_text())
+      addrs, route_out, status_code, worker_port_ok = fx['addrs'], fx['route'], fx['status_code'], fx['worker_port_ok']
+      admin_port_reachable = bool(fx.get('admin_port_reachable', False))
+  else:
+      infos = socket.getaddrinfo(hub, 50051, socket.AF_INET, socket.SOCK_STREAM)
+      addrs = sorted({info[4][0] for info in infos})
+      assert addrs, f'{hub!r} resolved no IPv4 addresses'
+      route_out = subprocess.check_output(['ip', '-4', 'route', 'get', addrs[0]], text=True).strip()
+      opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+      with opener.open(f'http://{hub}:50051/status', timeout=10) as resp:
+          status_code = resp.status
+      with socket.create_connection((hub, 50061), timeout=5):
+          worker_port_ok = True
+      try:
+          with socket.create_connection((hub, 50071), timeout=3):
+              admin_port_reachable = True
+      except OSError:
+          admin_port_reachable = False
+  tailscale_net = ipaddress.ip_network('100.64.0.0/10')
+  for raw in addrs:
+      ip = ipaddress.ip_address(raw)
+      assert not ip.is_loopback and (ip in tailscale_net or ip.is_private), f'Hub {hub!r} resolved to non-private IPv4 {raw}'
+  tokens = route_out.split()
+  dev = tokens[tokens.index('dev') + 1] if 'dev' in tokens else ''
+  assert dev == expected_iface, f'Expected route to {addrs[0]} via {expected_iface!r}, got {dev!r} ({route_out})'
+  assert status_code == 200, f'Hub /status returned HTTP {status_code}'
+  assert worker_port_ok, 'Worker scheduler port 50061 unreachable'
+  assert not admin_port_reachable, 'Hub admin port 50071 must stay loopback-only on headcrash and never answer over the network'
+  out_dir = Path(os.environ.get('NL_CONFIG_DIR', str(Path.home() / 'nativelink')))
+  out_dir.mkdir(parents=True, exist_ok=True)
+  (out_dir / 'hub-endpoint.env').write_text(f'NL_SPOT_HUB_HOST={hub}\nNL_SPOT_PRIVATE_IFACE={expected_iface}\n')
+  print(f'PRIVATE_HUB_OK host={hub} ip={addrs[0]} dev={dev} status={status_code}')
+  PY
+  tailscale status | grep -i headcrash || true
+  ping -c 5 -W 2 rbe.dubh.org || true
+  ```
+
+- [ ] Gate: sustain the cold-burst upload from the hub to the Spot worker (Azure Spot) {#e9 who=laptop hosts=azure-spot}
+
+  Test inputs travel from `headcrash` to Azure, so the home **upload** direction is the constraint. Run this before the worker takes any work. The pass mark is the `mono#5371` cold-burst estimate: `21.68 GiB` in 20 minutes, `155.19 Mbps`. Send for the same 20 minutes, over `tailscale0`, on a direct WireGuard path both before and after (a DERP relay fails the gate).
+
+  The run sends up to about 30 GB (capped at 200 Mbps) and can fill the home uplink: run it while CI is quiet, and tell anyone on the home network. `headcrash` needs `iperf3` (`ssh -t headcrash 'sudo apt-get install -y iperf3'`). Passing shows that the path has the raw capacity. It does not show that 155 Mbps is within the 70% upload budget (that needs about 222 Mbps raw), nor how one NativeLink stream performs; keep watching both during L10.
+
+  ```sh
+  set -euo pipefail
+  OUT=$(mktemp -d)
+  ssh <host> 'command -v iperf3 >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iperf3'
+  ssh headcrash 'command -v iperf3 >/dev/null' || { echo 'Install iperf3 on headcrash first'; exit 1; }
+  VM_IP=$(ssh <host> 'tailscale ip -4' | head -1)
+  ssh headcrash "tailscale ping --until-direct --c 20 $VM_IP"
+  ssh headcrash 'tailscale status --json' > "$OUT/before.json"
+  # One-shot server, reachable only on the Tailscale address.
+  ssh <host> "iperf3 --server --one-off --daemon --bind $VM_IP"
+  ssh headcrash "iperf3 --client $VM_IP --parallel 8 --bitrate 25M --time 1200 --json" > "$OUT/iperf.json"
+  ssh headcrash 'tailscale status --json' > "$OUT/after.json"
+  VM_IP="$VM_IP" OUT="$OUT" python3 - <<'PY'
+  import json, os
+  from pathlib import Path
+  REQUIRED_MBPS = 155.19  # mono#5371: cold 20-minute burst, headcrash to Azure
+  out, vm_ip = Path(os.environ['OUT']), os.environ['VM_IP']
+  run = json.loads((out / 'iperf.json').read_text())
+  assert not run.get('error'), f"iperf3 failed: {run['error']}"
+  assert run['start']['test_start']['reverse'] == 0, 'Wrong direction: headcrash must send'
+  assert {c['remote_host'] for c in run['start']['connected']} == {vm_ip}, 'Test did not use the Tailscale address'
+  for when in ('before', 'after'):
+      peers = json.loads((out / f'{when}.json').read_text())['Peer'].values()
+      match = [p for p in peers if vm_ip in (p.get('TailscaleIPs') or [])]
+      assert len(match) == 1 and match[0].get('CurAddr'), f'No direct WireGuard path {when} the test (DERP relay?)'
+  got = run['end']['sum_received']
+  mbps = got['bits_per_second'] / 1e6
+  assert got['seconds'] >= 1190, f"Not sustained: received for only {got['seconds']:.0f} s"
+  assert mbps >= REQUIRED_MBPS, f'UPLOAD_TOO_SLOW {mbps:.1f} Mbps < {REQUIRED_MBPS} Mbps'
+  record = {'peer': vm_ip, 'received_mbps': round(mbps, 2), 'required_mbps': REQUIRED_MBPS, 'seconds': got['seconds']}
+  (out / 'upload-gate.json').write_text(json.dumps(record, indent=2) + '\n')
+  slowest = min((i['sum']['bits_per_second'] / 1e6 for i in run['intervals']), default=0)
+  print(f'SUSTAINED_UPLOAD_OK {mbps:.1f} Mbps (slowest interval {slowest:.1f} Mbps)')
+  PY
+  scp "$OUT/upload-gate.json" <host>:nativelink/upload-gate.json
+  ```
+
+  J24 refuses to start the worker without this record. If the gate fails, stop here and leave the worker disabled. Repeat it after any change to the home connection, the Azure region or the tailnet path.
+
+- [ ] Pause the VM between tests, and start it again (Azure Spot) {#e10 who=laptop hosts=azure-spot}
+
+  After E8 and E9, deallocate the VM if the hub release listed in A15 is not deployed yet. Tick this step when the VM is running again and you are ready to go on; if there is nothing to wait for, skip both blocks and tick it. The same two blocks pause and resume the VM at any later time. If its worker is already taking tests, drain it first (L7 with `RESUME=0`). L8 is the one place that deallocates without draining, on purpose.
+
+  **While deallocated:**
+
+  - VM compute is not charged.
+  - The 128 GiB OS disk and the static public IP **still cost money** (about USD 13/month at the 2026-12-23 list prices), and the VM still counts against the Spot vCPU quota. Only N10 ends all charges.
+  - Everything on the OS disk survives, including the Tailscale login and `upload-gate.json`. The **600 GiB local temporary disk is lost** and comes back empty.
+
+  Shutting down from inside the VM is not enough: a VM that is stopped but not deallocated is still charged.
+
+  ```sh
+  HOST='<host>' python3 - <<'PY'
+  import os, subprocess, sys
+  host = os.environ['HOST']
+  vm = ['--resource-group', f'ci-spot-{host}', '--name', host, '--subscription', 'Boss', '--only-show-errors']
+  subprocess.run(['az', 'vm', 'deallocate', *vm], check=True)
+  state = subprocess.check_output(['az', 'vm', 'show', '--show-details', *vm, '--query', 'powerState', '-o', 'tsv'], text=True).strip()
+  if state != 'VM deallocated':
+      sys.exit(f'STOP: {host} is {state!r}, so it may still be charged')
+  print('VM_DEALLOCATED_OK', host)
+  PY
+  ```
+
+  To resume, start it. This restarts compute charges. Azure can refuse when it has no Spot capacity; try again later.
+
+  ```sh
+  HOST='<host>' python3 - <<'PY'
+  import os, subprocess, sys, time
+  host = os.environ['HOST']
+  vm = ['--resource-group', f'ci-spot-{host}', '--name', host, '--subscription', 'Boss', '--only-show-errors']
+  subprocess.run(['az', 'vm', 'start', *vm], check=True)
+  state = subprocess.check_output(['az', 'vm', 'show', '--show-details', *vm, '--query', 'powerState', '-o', 'tsv'], text=True).strip()
+  if state != 'VM running':
+      sys.exit(f'STOP: {host} is {state!r}')
+  for attempt in range(20):
+      if subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', f'bduff@{host}', 'true']).returncode == 0:
+          print('VM_STARTED_OK', host)
+          break
+      time.sleep(10)
+  else:
+      sys.exit(f'STOP: {host} is running but does not answer over Tailscale')
+  PY
   ```
 
 ## F. Storage
@@ -1079,7 +1751,7 @@ CI hard-codes `/Volumes/ssd/bazel/{disk_cache,repo_cache}` and `/private/var/tmp
 
 ### Linux
 
-- [ ] `/mnt/ssd` for the agent's Bazel directories {#f6 who=claude hosts=linux}
+- [ ] `/mnt/ssd` for the agent's Bazel directories {#f6 who=claude hosts=beelink-ser,nuc11}
 
   I8 has created `buildkite-agent`. Choose a second internal SSD or an LVM volume on the boot disk. Use ext4 with no root reservation and `nofail`; do not put worker writes on USB. Inspect the device and capacity first. Formatting is only for a verified empty partition/LV; an existing filesystem must be retained.
 
@@ -1137,7 +1809,7 @@ CI hard-codes `/Volumes/ssd/bazel/{disk_cache,repo_cache}` and `/private/var/tmp
   ls -ld /mnt/ssd/bazel
   ```
 
-- [ ] A directory for the worker's store {#f7 who=claude hosts=linux}
+- [ ] A directory for the worker's store {#f7 who=claude hosts=beelink-ser,nuc11}
 
   The worker runs as `bduff`. Choose a disk with room for roughly twice the content cap (executable copies are not counted). Use the F6 SSD path below, or replace it with `/home/bduff/nativelink/worker-v1.8` for an adequately sized boot disk. Record this same absolute path in J13.
 
@@ -1152,7 +1824,7 @@ CI hard-codes `/Volumes/ssd/bazel/{disk_cache,repo_cache}` and `/private/var/tmp
 
   For a boot-disk path, omit the `/mnt/ssd` mount check; do not create an SSD mount-point directory on the boot filesystem when the expected disk is absent.
 
-- [ ] Move the Buildkite agent's cache off `/` {#f8 who=claude hosts=linux}
+- [ ] Move the Buildkite agent's cache off `/` {#f8 who=claude hosts=beelink-ser,nuc11}
 
   On a small root filesystem, put the agent cache on F6's mounted SSD before the agent starts. I8 has created its home and kept the service masked. This preserves an existing cache; a repeat run verifies the symlink. Do not run while any agent/Bazel process uses the cache.
 
@@ -1184,6 +1856,306 @@ CI hard-codes `/Volumes/ssd/bazel/{disk_cache,repo_cache}` and `/private/var/tmp
   ```
 
   Keep `.cache.before-ssd` until the smoke build succeeds; its presence is intentional recovery space, not an active cache.
+
+- [ ] Neutralize cloud-init / walinuxagent ephemeral mounts and lock `/mnt/ephemeral` (Azure Spot) {#f10 who=claude hosts=azure-spot}
+
+  Never put the `Standard_D16ads_v5` 600 GiB local NVMe temp SSD in `/etc/fstab` by `UUID=` or `/dev/nvmeXn1`: Spot deallocation/reallocation replaces the physical temp disk with a fresh device (wiping any prior UUID), and NVMe controller indices can swap across boots. First disable `cloud-init`'s default `ephemeral0 -> /mnt` rule and `walinuxagent`'s `ResourceDisk.Format`, remove any `comment=cloudconfig` `/mnt` line from `/etc/fstab`, and unmount `/mnt` if it currently holds the Azure temp disk (refusing if `/mnt` holds anything else). Keep the underlying unmounted `/mnt/ephemeral` directory on `/` owned by `root:root` mode `0555` and empty so `bduff` can never write to `/` when unmounted.
+
+  ```sh
+  sudo mkdir -p /etc/cloud/cloud.cfg.d
+  printf 'mounts:\n  - [ ephemeral0, null ]\n' | sudo tee /etc/cloud/cloud.cfg.d/90-nativelink-ephemeral.cfg >/dev/null
+  if [ -f /etc/waagent.conf ]; then
+    sudo sed -i -E 's/^ResourceDisk\.Format=.*/ResourceDisk.Format=n/; s/^ResourceDisk\.EnableSwap=.*/ResourceDisk.EnableSwap=n/' /etc/waagent.conf
+  fi
+  sudo python3 - <<'PY'
+  import os, subprocess
+  from pathlib import Path
+  fstab = Path('/etc/fstab')
+  lines = [
+      line for line in fstab.read_text().splitlines()
+      if line.lstrip().startswith('#')
+      or len(line.split()) < 2
+      or not (line.split()[1] == '/mnt' and 'cloudconfig' in line)
+      and line.split()[1] != '/mnt/ephemeral'
+  ]
+  fstab.write_text('\n'.join(lines) + '\n')
+  if subprocess.run(['mountpoint', '-q', '/mnt'], check=False).returncode == 0:
+      src = subprocess.check_output(['findmnt', '-n', '-o', 'SOURCE', '/mnt'], text=True).strip()
+      allowed = set()
+      for link in ('/dev/disk/azure/resource', '/dev/disk/azure/resource-part1', '/dev/disk/cloud/azure_resource', '/dev/disk/cloud/azure_resource-part1'):
+          if os.path.exists(link):
+              allowed.add(os.path.realpath(link))
+      real_src = os.path.realpath(src)
+      model_ok = False
+      pk = subprocess.check_output(['lsblk', '-no', 'PKNAME', real_src], text=True).strip().splitlines()
+      whole = '/dev/' + pk[0].strip() if pk and pk[0].strip() else real_src
+      model = subprocess.check_output(['lsblk', '-dn', '-o', 'MODEL', whole], text=True).strip()
+      if model in ('Microsoft NVMe Direct Disk', 'Microsoft NVMe Direct Disk v2'):
+          model_ok = True
+      assert real_src in allowed or model_ok, f'Refusing to unmount unexpected /mnt source {src} (model={model!r})'
+      subprocess.run(['umount', '/mnt'], check=True)
+  mp = Path('/mnt/ephemeral')
+  if subprocess.run(['mountpoint', '-q', str(mp)], check=False).returncode != 0:
+      mp.mkdir(parents=True, exist_ok=True)
+      assert not any(mp.iterdir()), '/mnt/ephemeral on root disk must be empty while unmounted'
+      os.chown(mp, 0, 0)
+      os.chmod(mp, 0o555)
+  PY
+  sudo systemctl daemon-reload
+  ls -ld /mnt/ephemeral
+  ```
+
+- [ ] Install fail-closed boot/reallocation initializer for the 600 GiB disposable SSD (Azure Spot) {#f11 who=claude hosts=azure-spot}
+
+  Install `/etc/nativelink-ephemeral.conf`, `/usr/local/sbin/nativelink-ephemeral-init`, and `nativelink-ephemeral.service` on the persistent OS disk so every boot and post-eviction reallocation deterministically identifies and prepares the 600 GiB disposable local NVMe SSD before `bduff`'s user units start:
+
+  - **Positive identification + protected-disk exclusion:** matches only the whole disk resolved from `/dev/disk/azure/resource` or `/dev/disk/cloud/azure_resource`, or an NVMe disk whose `MODEL` is `Microsoft NVMe Direct Disk` / `Microsoft NVMe Direct Disk v2`; excludes any disk or parent backing `/`, `/boot`, `/boot/efi`, `/home`, `/var`, `/usr`, `/etc`, swap, or LVM/RAID/crypt holders; requires a **single** matching disk of at least `550 GiB` (`590,558,003,200` B).
+  - **Safe format vs retain:** retains and `fsck`s an existing `ext4` filesystem labelled `nl_ephemeral` across warm in-place reboots; formats fresh post-reallocation blank disks or Azure `"Temporary Storage"` disks with `mkfs.ext4 -F -m 0 -O large_dir -L nl_ephemeral` (`large_dir` prevents ext4 two-level htree `ENOSPC` at millions of small CAS blobs); **refuses fail-closed** if any other filesystem, label, or mountpoint is present.
+  - **600 GiB SSD / provisional 450 GiB CAS budget vs non-reflink `ext4` (`mono#5371`):** `ext4 -m 0` on 600 GiB yields ~588 GiB usable. In NativeLink v1.8.6 `FilesystemStore` (`nativelink-store/src/filesystem_store.rs`), `eviction_policy.max_bytes` tracks only `0o444` blobs in `content`, while `create_executable_variant` runs `std::fs::copy` to create `0o555` executable copies in sibling `content.exec` (uncounted by `evicting_map` and removed only by `ExecutableVariantRemover` when the primary digest is evicted, up to `2 * max_bytes` total). Because `ext4` has no Copy-on-Write reflinks, every `content.exec` copy consumes full physical blocks: the proposed **`450 GiB` (`483,183,820,800` B) CAS figure is strictly provisional**, as `450 GiB content + ~32 GiB work + ~4 GiB tmp = 486 GiB` leaves only ~102 GiB before `ENOSPC` (`os error 28`) and will exhaust the temporary disk once uncounted executable copies exceed ~102 GiB (~23% of a 450 GiB store). Start J21 at the conservative non-reflink `ext4` cap of **`240 GiB` (`257,698,037,760` B)** (`2 * 240 GiB + 36 GiB = 516 GiB <= ~588 GiB`, keeping ~72 GiB free even if 100% of cached blobs are executable); raise above 240 GiB toward the provisional 450 GiB target only after measuring `du -sB1 content content.exec` under test-only soak (keeping `content + content.exec + 36 GiB <= 85%` of `/mnt/ephemeral`) or switching `/mnt/ephemeral` to a verified CoW reflink filesystem (`xfs -m reflink=1`).
+
+  ```sh
+  sudo tee /etc/nativelink-ephemeral.conf >/dev/null <<'EOF'
+  {
+    "mountpoint": "/mnt/ephemeral",
+    "min_bytes": 590558003200,
+    "min_fs_bytes": 569083166720,
+    "owner": "bduff",
+    "fs_label": "nl_ephemeral",
+    "worker_rel": "nativelink-linux-worker/v1.8",
+    "ready_rel": "nativelink-linux-worker/.ready"
+  }
+  EOF
+  sudo tee /usr/local/sbin/nativelink-ephemeral-init >/dev/null <<'PY'
+  #!/usr/bin/env python3
+  """Deterministic, fail-closed Azure Spot ephemeral NVMe initializer."""
+  import argparse, json, os, pwd, subprocess, sys, tempfile
+  from pathlib import Path
+
+  PROTECTED_MOUNTS = {"/", "/boot", "/boot/efi", "/home", "/var", "/usr", "/etc"}
+  PROTECTED_TYPES = {"lvm", "raid0", "raid1", "raid5", "raid10", "crypt"}
+  AZURE_NVME_MODELS = {"Microsoft NVMe Direct Disk", "Microsoft NVMe Direct Disk v2"}
+  AZURE_RESOURCE_LINKS = ("/dev/disk/azure/resource", "/dev/disk/cloud/azure_resource")
+  DISPOSABLE_LABELS = {"", "Temporary Storage"}
+
+  def plan_ephemeral(inv, cfg):
+      devices = inv["blockdevices"]
+      by_name = {d["name"]: d for d in devices}
+      swap_paths = set(inv.get("swaps", []))
+      resource_targets = set(inv.get("resource_targets", []))
+      mountpoint = cfg["mountpoint"]
+      fs_label = cfg["fs_label"]
+
+      children = {d["name"]: [] for d in devices}
+      for d in devices:
+          pk = d.get("pkname")
+          if pk and pk in children:
+              children[pk].append(d)
+
+      def root_ancestor(name):
+          seen = set()
+          cur = name
+          while cur in by_name and by_name[cur].get("pkname") and cur not in seen:
+              seen.add(cur)
+              parent = by_name[cur]["pkname"]
+              if parent not in by_name:
+                  break
+              cur = parent
+          return cur
+
+      protected_disks = set()
+      for d in devices:
+          mps = {m for m in (d.get("mountpoints") or []) if m}
+          dtype = (d.get("type") or "").lower()
+          path = d.get("path") or f"/dev/{d['name']}"
+          if (mps & PROTECTED_MOUNTS) or ("[SWAP]" in mps) or (path in swap_paths) or (dtype in PROTECTED_TYPES):
+              protected_disks.add(root_ancestor(d["name"]))
+
+      candidates = []
+      for d in devices:
+          if (d.get("type") or "").lower() != "disk":
+              continue
+          if d["name"] in protected_disks:
+              continue
+          path = d.get("path") or f"/dev/{d['name']}"
+          model = (d.get("model") or "").strip()
+          if path in resource_targets or model in AZURE_NVME_MODELS:
+              candidates.append(d)
+
+      if not candidates:
+          raise RuntimeError("No Azure ephemeral local SSD candidate found; verify VM is Standard_D16ads_v5")
+      if len(candidates) > 1:
+          names = ", ".join(sorted((c.get("path") or c["name"]) for c in candidates))
+          raise RuntimeError(f"Ambiguous ephemeral SSD candidates ({len(candidates)}): {names}")
+
+      disk = candidates[0]
+      disk_path = disk.get("path") or f"/dev/{disk['name']}"
+      size = int(disk.get("size") or 0)
+      if size < int(cfg["min_bytes"]):
+          raise RuntimeError(f"Ephemeral disk {disk_path} size {size} B is below required {cfg['min_bytes']} B")
+
+      subtree = [disk]
+      queue = list(children.get(disk["name"], []))
+      while queue:
+          node = queue.pop(0)
+          subtree.append(node)
+          queue.extend(children.get(node["name"], []))
+
+      for node in subtree:
+          for mp in (node.get("mountpoints") or []):
+              if mp and mp != mountpoint:
+                  raise RuntimeError(f"Ephemeral device {node.get('path') or node['name']} is mounted at {mp!r}; expected only {mountpoint!r}")
+
+      parts = [n for n in subtree[1:] if (n.get("type") or "").lower() == "part"]
+      if len(parts) > 1:
+          raise RuntimeError(f"Refusing ephemeral disk {disk_path} with {len(parts)} partitions")
+
+      for node in (disk, *parts):
+          if (node.get("fstype") or "") == "ext4" and (node.get("label") or "") == fs_label:
+              target = node.get("path") or f"/dev/{node['name']}"
+              mps = {m for m in (node.get("mountpoints") or []) if m}
+              return {"action": "verify_mounted" if mountpoint in mps else "fsck_and_mount", "device": target, "disk": disk_path, "size": size}
+
+      for node in subtree:
+          fstype = (node.get("fstype") or "").strip()
+          label = (node.get("label") or "").strip()
+          if fstype and label not in DISPOSABLE_LABELS:
+              raise RuntimeError(f"Refusing to overwrite unexpected filesystem on {node.get('path') or node['name']} (fstype={fstype!r}, label={label!r})")
+          if fstype and fstype not in ("ext4", "ntfs", "vfat") and label == "":
+              raise RuntimeError(f"Refusing to overwrite unlabelled {fstype!r} on {node.get('path') or node['name']}")
+
+      return {"action": "format_and_mount", "device": disk_path, "disk": disk_path, "size": size, "partitions": [n.get("path") or f"/dev/{n['name']}" for n in parts]}
+
+  def live_inventory():
+      raw = subprocess.check_output(
+          ["lsblk", "-J", "-b", "-o", "NAME,PATH,PKNAME,SIZE,TYPE,FSTYPE,LABEL,MOUNTPOINTS,MODEL"],
+          text=True,
+      )
+      doc = json.loads(raw)
+      flat = []
+      def walk(items, pk=None):
+          for item in items:
+              entry = dict(item)
+              if pk and not entry.get("pkname"):
+                  entry["pkname"] = pk
+              kids = entry.pop("children", None) or []
+              flat.append(entry)
+              walk(kids, entry["name"])
+      walk(doc.get("blockdevices") or [])
+      swaps = []
+      if Path("/proc/swaps").exists():
+          for line in Path("/proc/swaps").read_text().splitlines()[1:]:
+              if line.strip():
+                  swaps.append(os.path.realpath(line.split()[0]))
+      targets = []
+      for link in AZURE_RESOURCE_LINKS:
+          if os.path.exists(link):
+              real = os.path.realpath(link)
+              pk = subprocess.check_output(["lsblk", "-no", "PKNAME", real], text=True).strip().splitlines()
+              targets.append("/dev/" + pk[0].strip() if pk and pk[0].strip() else real)
+      return {"blockdevices": flat, "swaps": swaps, "resource_targets": targets}
+
+  def apply_plan(plan, cfg):
+      mp = Path(cfg["mountpoint"])
+      dev = plan["device"]
+      if plan["action"] == "format_and_mount":
+          for child in plan["partitions"]:
+              subprocess.run(["wipefs", "-a", child], check=True)
+          subprocess.run(["wipefs", "-a", dev], check=True)
+          subprocess.run(["partprobe", dev], check=True)
+          subprocess.run(["udevadm", "settle"], check=True)
+          subprocess.run(["mkfs.ext4", "-F", "-m", "0", "-O", "large_dir", "-L", cfg["fs_label"], dev], check=True)
+      elif plan["action"] == "fsck_and_mount":
+          rc = subprocess.run(["fsck.ext4", "-p", dev], check=False).returncode
+          if rc not in (0, 1):
+              raise RuntimeError(f"fsck.ext4 failed on {dev} with exit {rc}")
+      if plan["action"] != "verify_mounted":
+          mp.mkdir(parents=True, exist_ok=True)
+          subprocess.run(["mount", "-t", "ext4", "-o", "noatime", dev, str(mp)], check=True)
+      if os.stat(mp).st_dev == os.stat("/").st_dev:
+          raise RuntimeError(f"{mp} shares st_dev with /; mount did not take effect")
+      mounted_src = os.path.realpath(subprocess.check_output(["findmnt", "-n", "-o", "SOURCE", "--mountpoint", str(mp)], text=True).strip())
+      if mounted_src != os.path.realpath(dev):
+          raise RuntimeError(f"{mp} mounted {mounted_src}, expected {os.path.realpath(dev)}")
+      features = subprocess.check_output(["tune2fs", "-l", mounted_src], text=True)
+      if "large_dir" not in features:
+          raise RuntimeError(f"{mounted_src} is missing required ext4 large_dir feature")
+      vfs = os.statvfs(mp)
+      fs_bytes = vfs.f_blocks * vfs.f_frsize
+      if fs_bytes < int(cfg["min_fs_bytes"]):
+          raise RuntimeError(f"{mp} capacity {fs_bytes} B is below {cfg['min_fs_bytes']} B")
+      pw = pwd.getpwnam(cfg["owner"])
+      os.chown(mp, 0, 0)
+      os.chmod(mp, 0o755)
+      worker_root = mp / cfg["worker_rel"]
+      for sub in ("content", "tmp", "work"):
+          target = worker_root / sub
+          target.mkdir(parents=True, exist_ok=True)
+      for cur in (worker_root.parent, worker_root, worker_root / "content", worker_root / "tmp", worker_root / "work"):
+          os.chown(cur, pw.pw_uid, pw.pw_gid)
+          os.chmod(cur, 0o755)
+      # Only these subtrees are user-writable; the mount root stays root-owned.
+      gate = mp / "bazel-gate"
+      for cur in (gate, gate / "output", gate / "repo_cache", gate / "disk_cache"):
+          cur.mkdir(parents=True, exist_ok=True)
+          os.chown(cur, pw.pw_uid, pw.pw_gid)
+          os.chmod(cur, 0o755)
+      ready = mp / cfg["ready_rel"]
+      with tempfile.NamedTemporaryFile("w", dir=ready.parent, delete=False) as tmp:
+          tmp.write(json.dumps({"device": mounted_src, "fs_bytes": fs_bytes}) + "\n")
+          tmp_name = tmp.name
+      os.chown(tmp_name, pw.pw_uid, pw.pw_gid)
+      os.chmod(tmp_name, 0o644)
+      os.replace(tmp_name, ready)
+
+  def main(argv=None):
+      ap = argparse.ArgumentParser()
+      ap.add_argument("--config", default="/etc/nativelink-ephemeral.conf")
+      ap.add_argument("--plan-from-fixture", default="")
+      ap.add_argument("--dry-run", action="store_true")
+      args = ap.parse_args(argv)
+      cfg = json.loads(Path(args.config).read_text())
+      inv = json.loads(Path(args.plan_from_fixture).read_text()) if args.plan_from_fixture else live_inventory()
+      plan = plan_ephemeral(inv, cfg)
+      if args.plan_from_fixture or args.dry_run:
+          print(json.dumps(plan, sort_keys=True))
+          return 0
+      apply_plan(plan, cfg)
+      print(json.dumps(plan, sort_keys=True))
+      return 0
+
+  if __name__ == "__main__":
+      try:
+          raise SystemExit(main())
+      except Exception as exc:
+          print(f"nativelink-ephemeral-init: ERROR: {exc}", file=sys.stderr)
+          raise SystemExit(1)
+  PY
+  sudo chmod 0755 /usr/local/sbin/nativelink-ephemeral-init
+  sudo tee /etc/systemd/system/nativelink-ephemeral.service >/dev/null <<'EOF'
+  [Unit]
+  Description=Initialize disposable Azure Spot NVMe SSD for NativeLink worker
+  DefaultDependencies=no
+  After=local-fs.target systemd-udevd.service
+  Before=systemd-user-sessions.service user@.service
+  Conflicts=shutdown.target
+
+  [Service]
+  Type=oneshot
+  RemainAfterExit=yes
+  ExecStart=/usr/local/sbin/nativelink-ephemeral-init
+
+  [Install]
+  WantedBy=multi-user.target
+  EOF
+  sudo mkdir -p /etc/systemd/system/user@.service.d
+  printf '[Unit]\nAfter=nativelink-ephemeral.service\nWants=nativelink-ephemeral.service\n' | sudo tee /etc/systemd/system/user@.service.d/50-nativelink-ephemeral.conf >/dev/null
+  sudo systemctl daemon-reload
+  sudo /usr/local/sbin/nativelink-ephemeral-init --dry-run
+  sudo systemctl enable --now nativelink-ephemeral.service
+  findmnt /mnt/ephemeral
+  ls -la /mnt/ephemeral/nativelink-linux-worker /mnt/ephemeral/nativelink-linux-worker/v1.8
+  df -h /mnt/ephemeral /
+  ```
 
 ## G. Xcode (macOS)
 
@@ -1268,7 +2240,7 @@ Buildkite checks out over SSH as you, and release steps push tags with the same 
 
 ### Linux
 
-- [ ] Generate the agent's key {#h5 who=claude hosts=linux}
+- [ ] Generate the agent's key {#h5 who=claude hosts=beelink-ser,nuc11}
 
   As `buildkite-agent` (created by I8, now in section D):
 
@@ -1276,7 +2248,7 @@ Buildkite checks out over SSH as you, and release steps push tags with the same 
   sudo -u buildkite-agent -H bash -c 'mkdir -p -m 700 ~/.ssh && { test -f ~/.ssh/id_ed25519 || ssh-keygen -q -t ed25519 -N "" -C "buildkite-agent@<host>" -f ~/.ssh/id_ed25519; } && ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null; cat ~/.ssh/id_ed25519.pub'
   ```
 
-- [ ] Add it to your GitHub account {#h6 who=laptop hosts=linux}
+- [ ] Add it to your GitHub account {#h6 who=laptop hosts=beelink-ser,nuc11}
 
   From the laptop with GitHub key-management access, add the H5 public key if it is not already registered. Repeating with the same key makes no change.
 
@@ -1287,13 +2259,13 @@ Buildkite checks out over SSH as you, and release steps push tags with the same 
   ssh-keygen -lf /tmp/ci-agent-key.pub
   ```
 
-- [ ] Verify {#h7 who=claude hosts=linux}
+- [ ] Verify {#h7 who=claude hosts=beelink-ser,nuc11}
 
   ```sh
   sudo -u buildkite-agent -H git ls-remote git@github.com:spinyfin/mono.git HEAD
   ```
 
-- [ ] Sign `gh` in as the agent user {#h8 who=laptop hosts=linux}
+- [ ] Sign `gh` in as the agent user {#h8 who=laptop hosts=beelink-ser,nuc11}
 
   From the laptop, sign in as the agent only if it has no valid login. Linux stores the token in the agent's home; it does not need a GUI keychain.
 
@@ -1411,7 +2383,7 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
 
 ### Linux
 
-- [ ] Create an agent token {#i9 who=claude hosts=linux}
+- [ ] Create an agent token {#i9 who=claude hosts=beelink-ser,nuc11}
 
   From the laptop, mint a Default-cluster token described `<host> (Linux)` and write it straight to the host. If the staging file is already present, print its length and skip. If I10 has already consumed it into the agent config, skip rather than minting a second token. The Agents › Default cluster › Agent Tokens UI is a fallback only when `bk` cannot create a token; pipe that value the same way and never print it. Repeating this replaces only the staging file. I10 consumes it.
 
@@ -1432,7 +2404,7 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
   fi
   ```
 
-- [ ] Write the agent config and environment hook {#i10 who=laptop hosts=linux}
+- [ ] Write the agent config and environment hook {#i10 who=laptop hosts=beelink-ser,nuc11}
 
   Replace `<agent-count>` with the count from the I table, sized by RAM (a rustc can peak at 2–3 GB). On a host that also runs a worker, `ethicsgradient` (60 GB) runs `spawn=6` with the agent cgroup capped at `28G`/`32G`, while `headcrash` runs `spawn=2` because it also hosts the hub. `priority=10` gives Linux agents higher priority than Mac agents (which stay at the default) so Buildkite hands `bazel-any` jobs to Linux first and only spills to Macs when every Linux agent is busy.
 
@@ -1491,7 +2463,7 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
 
   Repeat configuration only while the agent is stopped; it deliberately returns the new agent to the test queue. Do not run with shell tracing enabled: the token must remain secret.
 
-- [ ] Limit the agent's resources on a host that also runs a worker {#i11 who=claude hosts=linux}
+- [ ] Limit the agent's resources on a host that also runs a worker {#i11 who=claude hosts=beelink-ser,nuc11}
 
   Choose absolute limits so agent + worker + OS fit in RAM (headcrash uses 16G/20G; ethicsgradient uses 28G/32G; do not copy those limits to a NUC). The following writes only the coordinator drop-in, including commented or missing settings, without editing the repository template.
 
@@ -1527,12 +2499,13 @@ For the worker kill switch, set `NATIVELINK_WORKER_AUTO_ROLLOUT=0` in the Buildk
 
 Slots: start at the value for the host's class and raise only after a day of real traffic on the Workers dashboard (throughput still rising at full load, nothing failing). A changed plist takes effect only after `launchctl bootout` + `bootstrap`; a kickstart keeps the old values. After the host is in `hosts.json`, change slots only through `hosts.json` and the gated rollout.
 
-| Host class                | Starting slots                                                                                     | Store cap                           | Notes                                                                                         |
-| ------------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------- | --------------------------------------------------------------------------------------------- |
-| 10-core M4 mini, 16 GB    | 12                                                                                                 | 40 GB (25 GB on a full 228 GB disk) |                                                                                               |
-| 12-core M6 mini, 16 GB    | 10                                                                                                 | 40 GB                               | determinist was cut from 18 on 2026-12-02                                                     |
-| 18-core Mac Studio, 64 GB | 22, then 28                                                                                        | 40 GB                               | cores are the limit, not memory                                                               |
-| Linux                     | by RAM: reserve 3 GiB OS + 2 GiB/agent (+ 8 GiB on headcrash), then 1 slot per 2 GiB (matches J14) | 150 GB                              | headcrash 16, empiricist 20, zoologist 3, diziet 2, ethicsgradient 24 (J14 36G/40G exception) |
+| Host class                | Starting slots                                                                                     | Store cap                                                                       | Notes                                                                                                                            |
+| ------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| 10-core M4 mini, 16 GB    | 12                                                                                                 | 40 GB (25 GB on a full 228 GB disk)                                             |                                                                                                                                  |
+| 12-core M6 mini, 16 GB    | 10                                                                                                 | 40 GB                                                                           | determinist was cut from 18 on 2026-12-02                                                                                        |
+| 18-core Mac Studio, 64 GB | 22, then 28                                                                                        | 40 GB                                                                           | cores are the limit, not memory                                                                                                  |
+| Linux                     | by RAM: reserve 3 GiB OS + 2 GiB/agent (+ 8 GiB on headcrash), then 1 slot per 2 GiB (matches J14) | 150 GB                                                                          | headcrash 16, empiricist 20, zoologist 3, diziet 2, ethicsgradient 24 (J14 36G/40G exception)                                    |
+| Azure Spot `D16ads_v5`    | 16 (1 per vCPU; 0 Buildkite agents → `MemoryHigh=32G`, `MemoryMax=36G`)                            | 240 GiB initial ext4 (`257698037760` B); 450 GiB (`483183820800` B) provisional | `/mnt/ephemeral` 600 GiB disposable NVMe; non-reflink ext4 duplicates uncounted `content.exec` up to `2x` `max_bytes` (F11, J21) |
 
 ### macOS
 
@@ -1681,7 +2654,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   loginctl show-user bduff -p Linger
   ```
 
-- [ ] Fetch the Linux worker binary {#j11 who=laptop hosts=linux}
+- [ ] Fetch the Linux worker binary {#j11 who=laptop hosts=beelink-ser,nuc11}
 
   On the laptop, download `linux-x86_64.tar.gz` and its `.sha256` from an approved release build's Artifacts tab into `~/Downloads/nativelink-release`. It must be the Ubuntu 26.04 x86_64 build; the upstream musl binary cannot resolve `.local` names. This uses laptop Buildkite credentials, not a missing CLI/token on the new host.
 
@@ -1694,7 +2667,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
   Expect `nativelink 1.8.6+spinyfin.c64e4bb75ff3`. Repeating the same bootstrap release is safe while the worker is stopped. Once inventoried, use N1 instead of copying a binary.
 
-- [ ] Write `worker.json5` for this host {#j13 who=claude hosts=linux}
+- [ ] Write `worker.json5` for this host {#j13 who=claude hosts=beelink-ser,nuc11}
 
   As `bduff`, choose the F7 path, slots and cap. Use the repository renderer so the sandbox, Linux routing and compression match release behavior. This overwrites only the initial config and saves its inventory record. After J17, use N2 for changes.
 
@@ -1718,7 +2691,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   PY
   ```
 
-- [ ] Install the action sandbox and its sync units {#j12 who=claude hosts=linux}
+- [ ] Install the action sandbox and its sync units {#j12 who=claude hosts=beelink-ser,nuc11}
 
   The worker runs every action through `~/nativelink/action-sandbox.sh` (bubblewrap); `ci-remote-linux` sends tests to any Linux worker on the strength of it. A worker without it must never register with the hub. The script must be identical to `tools/test-sandbox/linux_remote_action_sandbox.sh` on main (it carries the `bwrap --chdir` fix of December 2026). Install the sync timer and status reporter from a main checkout, as `.buildkite/linux-agents-runbook.md`, "Automatic Linux sandbox sync and drift reporting", describes:
 
@@ -1748,7 +2721,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
   Complete J16 after recovery; identical hashes do not substitute for the behavior gate.
 
-- [ ] Install the user unit and a memory cap {#j14 who=claude hosts=linux}
+- [ ] Install the user unit and a memory cap {#j14 who=claude hosts=beelink-ser,nuc11}
 
   Copy `nativelink/headcrash-worker/nativelink-worker.service` and the `60-v1.8.conf` drop-in from `$HOME/mono-re`, then compute and write `memory.conf` using the single per-slot rule so a burst of compiles is killed inside the worker's cgroup instead of the agent or OS:
 
@@ -1800,7 +2773,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   systemctl --user cat nativelink-worker
   ```
 
-- [ ] Add the host to every Linux agent's sandbox map, then start the worker {#j15 who=laptop hosts=linux}
+- [ ] Add the host to every Linux agent's sandbox map, then start the worker {#j15 who=laptop hosts=beelink-ser,nuc11}
 
   **No Linux agent hook exports `CI_LINUX_SANDBOX_STATUS_URLS` today** (as of 2026-12-09). Until the fleet-wide gate is enabled per `.buildkite/linux-agents-runbook.md`, the script below is a safe no-op that prints `Sandbox map is unset` and exits 0; it never silently enables a partial map. Once any Linux agent exports the map, this adds the new worker without dropping existing entries.
 
@@ -1839,7 +2812,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   journalctl --user -u nativelink-worker -n 20 --no-pager | grep 'Worker registered with scheduler'
   ```
 
-- [ ] Gate: run the per-worker sandbox gate {#j16 who=laptop hosts=linux}
+- [ ] Gate: run the per-worker sandbox gate {#j16 who=laptop hosts=beelink-ser,nuc11}
 
   From the laptop, run the gate using D9's Linux main checkout and D7's Bazel on the new host. Run as `buildkite-agent`, whose SSD paths and GitHub credentials are ready. This preserves `OSFamily=linux` and adds the worker selector; it never disables Bazel caches.
 
@@ -1848,6 +2821,578 @@ Slots: start at the value for the host's class and raise only after a day of rea
   ```
 
   D9 prepares this separate agent-owned checkout because Ubuntu may deny traversal of bduff's home. Expect the sandbox guards and network opt-in tests to pass. Read the execution summary: remote execution is live evidence; a cached result remains valid but does not prove a new execution. J12's sandbox self-test and J15's reporter/registration checks remain required. Do not bypass a cache to manufacture evidence.
+
+- [ ] Install and verify the active fleet release worker binary (Azure Spot) {#j20 who=laptop hosts=azure-spot}
+
+  Spot workers are excluded from `release/hosts.json`, so install the exact active approved fleet release (`<build>-<40-hex-commit>` from `~/nativelink-macos-hub/release-latest-approved.json` on `headcrash`) onto the persistent OS disk, verify the outer `.sha256` and every manifest entry with `bundle.py unpack`, confirm `~/nativelink/nativelink --version` prints the version that release was built from (never install `hub/nativelink` as a worker), cross-check its SHA-256 against an active Linux fleet peer (`empiricist`), and record `~/nativelink/release-state.json`.
+
+  The expected version is read from the fork pin in `nativelink/build-worker.sh` **at the approved release's own mono commit**, so it follows pin bumps without an edit here. The step stops if that pin does not contain the Spot routing commit (`466e6c9d54ef`): the first Spot install has to wait for a release that does.
+
+  ```sh
+  # Laptop: read the active approved fleet release and peer worker checksum, then transfer and verify
+  APPROVED_VER=$(ssh headcrash 'jq -er .version ~/nativelink-macos-hub/release-latest-approved.json')
+  PEER_SHA=$(ssh empiricist 'sha256sum ~/nativelink/nativelink | awk "{print \$1}"')
+  echo "Approved fleet release: $APPROVED_VER (peer worker sha256: $PEER_SHA)"
+  # Derive the expected version from the pin that release was built from
+  RAW='Accept: application/vnd.github.raw'
+  PIN=$(gh api -H "$RAW" "repos/spinyfin/mono/contents/tools/remote-execution/nativelink/build-worker.sh?ref=${APPROVED_VER##*-}" | grep -E '^(NATIVELINK_VERSION|NATIVELINK_COMMIT|reported_version)=')
+  EXPECTED_VERSION=$(bash -euc "$PIN"'; echo "nativelink $reported_version"') || exit 1
+  PIN_COMMIT=$(bash -euc "$PIN"'; echo "$NATIVELINK_COMMIT"') || exit 1
+  SPOT_COMMIT=466e6c9d54ef509e215096850c05ef3233b975b8
+  case "$(gh api "repos/spinyfin/nativelink/compare/$SPOT_COMMIT...$PIN_COMMIT" --jq .status)" in
+    ahead|identical) echo "Expecting: $EXPECTED_VERSION" ;;
+    *) echo "Release pin $PIN_COMMIT does not contain Spot routing commit $SPOT_COMMIT"; exit 1 ;;
+  esac
+  # Place nativelink-artifacts/$APPROVED_VER/linux-x86_64.tar.gz and .sha256 in ~/Downloads/nativelink-release/
+  ssh <host> "mkdir -p ~/nativelink-download ~/nativelink/releases"
+  scp ~/Downloads/nativelink-release/linux-x86_64.tar.gz ~/Downloads/nativelink-release/linux-x86_64.tar.gz.sha256 <host>:nativelink-download/
+  ssh <host> "APPROVED_VER='$APPROVED_VER' PEER_SHA='$PEER_SHA' EXPECTED_VERSION='$EXPECTED_VERSION' python3 - <<'PY'
+  import hashlib, json, os, shutil, subprocess
+  from pathlib import Path
+  home = Path.home()
+  dl = home / 'nativelink-download'
+  ver = os.environ['APPROVED_VER']
+  peer_sha = os.environ['PEER_SHA']
+  expected_archive_sha = (dl / 'linux-x86_64.tar.gz.sha256').read_text().split()[0]
+  dest = home / 'nativelink/releases' / ver
+  subprocess.run(['python3', str(home / 'mono-re/tools/remote-execution/nativelink/release/bundle.py'), 'unpack', str(dl / 'linux-x86_64.tar.gz'), expected_archive_sha, str(dest)], check=True)
+  manifest = json.loads((dest / 'manifest.json').read_text())
+  assert manifest['version'] == ver and manifest['platform'] == 'linux-x86_64', manifest
+  worker_bin = dest / 'nativelink'
+  sha = hashlib.sha256(worker_bin.read_bytes()).hexdigest()
+  assert sha == peer_sha, f'Worker binary sha256 {sha} does not match active Linux peer {peer_sha}'
+  target = home / 'nativelink/nativelink'
+  tmp = home / 'nativelink/.nativelink.tmp'
+  shutil.copy2(worker_bin, tmp)
+  os.chmod(tmp, 0o755)
+  os.replace(tmp, target)
+  out = subprocess.check_output([str(target), '--version'], text=True).strip()
+  assert out == os.environ['EXPECTED_VERSION'], f'Unexpected worker version: {out!r}'
+  (home / 'nativelink/release-state.json').write_text(json.dumps({'version': ver, 'release': str(dest), 'binary_sha256': sha, 'nativelink_version': out}, indent=2) + '\n')
+  print('FLEET_BINARY_OK', ver, out, sha)
+  PY"
+  ```
+
+- [ ] Verify unique worker identity and render persistent `worker.json5` (Azure Spot) {#j21 who=claude hosts=azure-spot}
+
+  Confirm `<host>` has a unique `^[a-z]+$` short hostname, does not collide with `release/hosts.json` or any sibling Spot VM (`/etc/machine-id`, SSH host key, and Tailscale IPv4 must all differ when bringing up `balveda` alongside `horza`), and render `/home/bduff/nativelink/worker.json5` on the persistent OS disk using `E8`'s verified private `NL_SPOT_HUB_HOST`, `SLOTS=16`, `remote_cache_compression=True`, `DATA=/mnt/ephemeral/nativelink-linux-worker/v1.8`, and the conservative non-reflink `ext4` cap `CAP=257698037760` (`240 GiB`). Because `FilesystemStore` `<content_path>.exec` `0o555` copies are uncounted by `max_bytes` and allocate full blocks on non-reflink `ext4` (up to `2 * max_bytes`), the proposed `450 GiB` (`483183820800` B) CAS figure is **provisional** and is refused by default on `ext4` unless `ALLOW_PROVISIONAL_CAS_CAP=1` is explicitly passed after verifying `content.exec / content` headroom or CoW reflink sharing (F11, `mono#5371`). Keep `nativelink-worker.service` stopped and disabled here.
+
+  The rendered file must also carry `worker_tier=spot` and no `local_only`. That comes from the reviewed renderer (A15), never from a hand edit. A renderer without it still produces a file here, and J24 then refuses it.
+
+  ```sh
+  HOST='<host>' SLOTS='16' CAP='257698037760' DATA='/mnt/ephemeral/nativelink-linux-worker/v1.8' PEER_IDENTITY_JSON='' python3 - <<'PY'
+  import json, os, re, socket, subprocess, sys
+  from pathlib import Path
+  home = Path(os.environ.get('NL_TEST_HOME', str(Path.home())))
+  source = Path(os.environ.get('NL_REPO_NATIVELINK', str(home / 'mono-re/tools/remote-execution/nativelink')))
+  sys.path.insert(0, str(source / 'release'))
+  import config
+  name = os.environ['HOST'].strip()
+  static_host = os.environ.get('NL_TEST_HOSTNAME') or socket.gethostname().split('.', 1)[0]
+  assert re.fullmatch(r'[a-z]+', name), f'Spot worker name {name!r} must match ^[a-z]+$'
+  assert static_host == name, f'Runtime hostname {static_host!r} does not match {name!r}'
+  fleet = {h['name'] for h in json.loads((source / 'release/hosts.json').read_text())['hosts']}
+  assert name not in fleet, f'{name!r} collides with release/hosts.json'
+  dest = home / 'nativelink'
+  env_lines = dict(
+      line.split('=', 1)
+      for line in (dest / 'hub-endpoint.env').read_text().splitlines()
+      if '=' in line and not line.startswith('#')
+  )
+  hub_host = env_lines['NL_SPOT_HUB_HOST'].strip()
+  assert hub_host and not hub_host.endswith('.local') and hub_host != '127.0.0.1', f'Invalid private hub_host: {hub_host!r}'
+  my_identity = {
+      'name': name,
+      'machine_id': Path(os.environ.get('NL_TEST_MACHINE_ID', '/etc/machine-id')).read_text().strip(),
+      'ssh_host_key': Path(os.environ.get('NL_TEST_SSH_PUB', '/etc/ssh/ssh_host_ed25519_key.pub')).read_text().split()[1],
+      'tailscale_ip': (os.environ.get('NL_TEST_TAILSCALE_IP') or subprocess.check_output(['tailscale', 'ip', '-4'], text=True).splitlines()[0]).strip(),
+  }
+  if os.environ.get('PEER_IDENTITY_JSON'):
+      peer = json.loads(Path(os.environ['PEER_IDENTITY_JSON']).read_text())
+      for field in ('name', 'machine_id', 'ssh_host_key', 'tailscale_ip'):
+          assert my_identity[field] != peer[field], f'Cloned VM collision with peer on {field}: {my_identity[field]!r}'
+  SAFE_EXT4_MAX_BYTES = 257_698_037_760    # 240 GiB: 2*240 + 36 GiB work/tmp = 516 GiB <= ~588 GiB ext4
+  PROVISIONAL_MAX_BYTES = 483_183_820_800  # 450 GiB provisional ceiling
+  slots, cap = int(os.environ['SLOTS']), int(os.environ['CAP'])
+  assert slots == 16 and 100_000_000_000 <= cap <= PROVISIONAL_MAX_BYTES, (slots, cap)
+  if cap > SAFE_EXT4_MAX_BYTES and os.environ.get('ALLOW_PROVISIONAL_CAS_CAP') != '1':
+      raise RuntimeError(
+          f'CAP={cap} exceeds conservative non-reflink ext4 cap {SAFE_EXT4_MAX_BYTES} (240 GiB): '
+          'NativeLink <content_path>.exec copies are uncounted by max_bytes (up to 2*max_bytes on ext4) '
+          'and can exhaust the 600 GiB temporary SSD near the provisional 450 GiB target. '
+          'Keep CAP=257698037760 until content.exec ratio or CoW reflink sharing is verified, '
+          'then set ALLOW_PROVISIONAL_CAS_CAP=1 if raising within budget'
+      )
+  host = dict(
+      name=name,
+      platform='linux-x86_64',
+      user='bduff',
+      home=str(home),
+      hub_host=hub_host,
+      remote_cache_compression=True,
+      slots=slots,
+      store_cap=cap,
+      data=os.environ['DATA'],
+  )
+  rendered = config.render(host, source)['worker.json5']
+  (dest / 'worker.json5').write_bytes(rendered)
+  (dest / 'bootstrap-host.json').write_text(json.dumps(host, indent=2) + '\n')
+  (dest / 'spot-identity.json').write_text(json.dumps(my_identity, indent=2) + '\n')
+  print('SPOT_WORKER_CONFIG_OK', name, hub_host, slots, cap)
+  PY
+  ```
+
+  When onboarding `balveda`, first copy `horza:nativelink/spot-identity.json` to `/tmp/peer-spot-identity.json` on `balveda` and pass `PEER_IDENTITY_JSON=/tmp/peer-spot-identity.json` so a cloned OS image is caught immediately.
+
+- [ ] Install the isolated action sandbox, sync timer, and Tailscale-bound status reporter (Azure Spot) {#j22 who=claude hosts=azure-spot}
+
+  Install `sandbox-sync.py`, `sandbox-status.py`, and the three user units onto the persistent OS disk, binding port 9787 strictly to `tailscale0`'s IPv4 (`100.x.y.z`, never `0.0.0.0` or the Azure VNet address). Run `nativelink-sandbox-sync.service` once and require its build- and test-mode `bubblewrap` self-test to pass before enabling the timer and reporter.
+
+  ```sh
+  checkout="$HOME/mono-re"
+  ts_ip="$(tailscale ip -4 | head -n1)"
+  python3 -c "import ipaddress,sys; assert ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network('100.64.0.0/10')" "$ts_ip"
+  install -d -m 755 "$HOME/nativelink" "$HOME/.config/systemd/user" "$HOME/.config"
+  install -m 755 "$checkout/tools/remote-execution/nativelink/sandbox-sync.py" "$checkout/tools/remote-execution/nativelink/sandbox-status.py" "$HOME/nativelink/"
+  install -m 644 "$checkout"/tools/remote-execution/nativelink/nativelink-sandbox-{sync.service,sync.timer,status.service} "$HOME/.config/systemd/user/"
+  printf 'NL_SANDBOX_STATUS_BIND=%s\n' "$ts_ip" > "$HOME/.config/nativelink-sandbox-status.env"
+  systemctl --user daemon-reload
+  systemctl --user start nativelink-sandbox-sync.service
+  journalctl --user -u nativelink-sandbox-sync.service -n 20 --no-pager
+  test -x "$HOME/nativelink/action-sandbox.sh"
+  systemctl --user enable --now nativelink-sandbox-sync.timer nativelink-sandbox-status.service
+  curl --fail --noproxy '*' "http://$ts_ip:9787/sandbox"
+  ```
+
+- [ ] Install the worker user unit, `32G`/`36G` memory cap, and fail-closed ephemeral launcher (keep disabled) (Azure Spot) {#j23 who=claude hosts=azure-spot}
+
+  Install `nativelink-worker.service`, `60-v1.8.conf`, `memory.conf` (`AGENTS=0`, `SLOTS=16` on 64 GiB RAM → `MemoryHigh=32G`, `MemoryMax=36G`, `OOMScoreAdjust=300`), and `70-spot-ephemeral.conf` (ordered after `60-v1.8.conf`) plus `/home/bduff/nativelink/check-ephemeral-ready.py` on the persistent OS disk. `[Unit]` `AssertPathIsMountPoint=/mnt/ephemeral` refuses to start the unit at all when unmounted, and `check-ephemeral-ready.py --exec` runs as the main `ExecStart` process before `os.execv`ing `nativelink`: if `/mnt/ephemeral` shares `st_dev` with `/`, `.ready` or `v1.8/{content,tmp,work}` is missing/unwritable, or `action-sandbox.sh` is missing/non-executable, the main process exits `78` so `RestartPreventExitStatus=78` stops `Restart=always` fail-closed without crash-looping (`RestartPreventExitStatus=` applies only to `ExecStart=`, not `ExecStartPre=`). Keep `nativelink-worker.service` **disabled and stopped** until J24 verifies test-only routing.
+
+  ```sh
+  W="$HOME/mono-re/tools/remote-execution/nativelink/headcrash-worker"
+  install -d -m 755 "$HOME/nativelink" "$HOME/.config/systemd/user/nativelink-worker.service.d"
+  install -m 644 "$W/nativelink-worker.service" "$HOME/.config/systemd/user/"
+  install -m 644 "$W/nativelink-worker.service.d/60-v1.8.conf" "$HOME/.config/systemd/user/nativelink-worker.service.d/"
+  cat > "$HOME/nativelink/check-ephemeral-ready.py" <<'PY'
+  #!/usr/bin/env python3
+  """Fail closed (exit 78) unless the disposable SSD mount and sandbox are ready."""
+  import argparse, os, sys
+  from pathlib import Path
+
+  EX_CONFIG = 78
+
+  def check(root=Path("/"), mountpoint=Path("/mnt/ephemeral"), home=None):
+      home = Path(home) if home is not None else Path.home()
+      if not mountpoint.is_dir():
+          raise RuntimeError(f"missing mountpoint: {mountpoint}")
+      root_dev = os.stat(root).st_dev
+      mp_dev = os.stat(mountpoint).st_dev
+      if mp_dev == root_dev:
+          raise RuntimeError(f"{mountpoint} is not a separate mounted filesystem (shares st_dev with {root})")
+      ready = mountpoint / "nativelink-linux-worker/.ready"
+      if not ready.is_file() or ready.is_symlink() or os.stat(ready).st_dev != mp_dev:
+          raise RuntimeError(f"missing or unverified ephemeral readiness marker: {ready}")
+      store = mountpoint / "nativelink-linux-worker/v1.8"
+      for sub in (store, store / "content", store / "tmp", store / "work"):
+          if not sub.is_dir() or sub.is_symlink() or os.stat(sub).st_dev != mp_dev:
+              raise RuntimeError(f"missing store directory on ephemeral filesystem: {sub}")
+          if not os.access(sub, os.W_OK | os.X_OK):
+              raise RuntimeError(f"store directory is not writable: {sub}")
+      sandbox = home / "nativelink/action-sandbox.sh"
+      if not sandbox.is_file() or sandbox.is_symlink() or not os.access(sandbox, os.X_OK):
+          raise RuntimeError(f"missing or non-executable action sandbox: {sandbox}")
+
+  def main(argv=None):
+      ap = argparse.ArgumentParser()
+      ap.add_argument("--exec", dest="exec_argv", nargs=argparse.REMAINDER)
+      args = ap.parse_args(argv)
+      home = Path(os.environ.get("NL_CHECK_HOME") or Path.home())
+      check(
+          root=Path(os.environ.get("NL_CHECK_ROOT", "/")),
+          mountpoint=Path(os.environ.get("NL_CHECK_MOUNTPOINT", "/mnt/ephemeral")),
+          home=home,
+      )
+      if args.exec_argv:
+          import subprocess
+          admission = home / "nativelink/check-spot-admission.py"
+          if not admission.is_file() or not os.access(admission, os.X_OK):
+              raise RuntimeError(f"missing executable {admission}; complete J24 before starting worker")
+          rc = subprocess.run([sys.executable, str(admission)], check=False).returncode
+          if rc != 0:
+              raise RuntimeError(f"test-only routing admission check failed (exit {rc})")
+          os.execv(args.exec_argv[0], args.exec_argv)
+      return 0
+
+  if __name__ == "__main__":
+      try:
+          raise SystemExit(main())
+      except Exception as exc:
+          print(f"check-ephemeral-ready: REFUSED: {exc}", file=sys.stderr)
+          raise SystemExit(EX_CONFIG)
+  PY
+  chmod 0755 "$HOME/nativelink/check-ephemeral-ready.py"
+  cat > "$HOME/.config/systemd/user/nativelink-worker.service.d/70-spot-ephemeral.conf" <<'EOF'
+  [Unit]
+  AssertPathIsMountPoint=/mnt/ephemeral
+  AssertFileNotEmpty=/mnt/ephemeral/nativelink-linux-worker/.ready
+
+  [Service]
+  ExecStart=
+  ExecStart=/usr/bin/python3 %h/nativelink/check-ephemeral-ready.py --exec %h/nativelink/nativelink %h/nativelink/worker.json5
+  RestartPreventExitStatus=78
+  EOF
+  AGENTS=0 SLOTS=16 python3 - <<'PY'
+  import os, re
+  from pathlib import Path
+  slots, agents = int(os.environ['SLOTS']), int(os.environ['AGENTS'])
+  mem_kb = int(re.search(r'^MemTotal:\s+(\d+)\s+kB$', Path('/proc/meminfo').read_text(), re.M).group(1))
+  ram_gib = mem_kb // (1024 * 1024)
+  reserve = 3 + 2 * agents
+  budget = ram_gib - reserve
+  high = 2 * slots
+  hard = high + min(4, max(2, slots // 4))
+  assert hard <= budget, f'MemoryMax={hard}G exceeds RAM budget {budget}G'
+  conf = Path.home() / '.config/systemd/user/nativelink-worker.service.d/memory.conf'
+  conf.write_text(f'[Service]\nMemoryHigh={high}G\nMemoryMax={hard}G\nOOMScoreAdjust=300\n')
+  print(f'MemoryHigh={high}G MemoryMax={hard}G (budget={budget}G)')
+  PY
+  systemctl --user daemon-reload
+  systemctl --user disable --now nativelink-worker.service 2>/dev/null || true
+  "$HOME/nativelink/check-ephemeral-ready.py" && echo EPHEMERAL_PRECHECK_OK
+  test "$(systemctl --user is-enabled nativelink-worker.service 2>/dev/null || echo disabled)" = disabled
+  test "$(systemctl --user is-active nativelink-worker.service 2>/dev/null || echo inactive)" = inactive
+  ```
+
+- [ ] Gate: verify test-only routing prerequisite before enabling the worker (Azure Spot) {#j24 who=laptop hosts=azure-spot}
+
+  **Hard admission gate.** The worker may start only when its own config and a routing attestation both show that the hub's `spot_spillover` policy will confine it to Linux tests. Anything missing, stale or different exits `78` and leaves `nativelink-worker.service` stopped and disabled. The same check runs on every later service start (J23).
+
+  **What must be true**
+
+  - `worker.json5` has exactly `worker_tier: ["spot"]`, `OSFamily: ["linux"]` and `worker-host: ["<host>"]`, and no `local_only`. These are exact matches; prefixes never count.
+  - The hub's `MAIN_SCHEDULER` has a `spot_spillover` setting in which:
+
+  | Setting                 | Required value                                                                                               |
+  | ----------------------- | ------------------------------------------------------------------------------------------------------------ |
+  | `enabled`               | `true` or `false`; the config default. J26 changes the live switch, and a hub restart returns to this value. |
+  | `spot_hosts`            | contains exactly `<host>` as an entry                                                                        |
+  | `quarantined_hosts`     | a subset of `spot_hosts`; may be empty                                                                       |
+  | `quarantine_on_connect` | `true`, so no Spot worker takes ordinary tests before it is probed                                           |
+  - The hub matches `OSFamily`, `local_only`, `worker_tier` and `worker-host` as `exact`, and every connected static worker registers `worker_tier=local`, `local_only=1` and a `worker-host` that is not in `spot_hosts`.
+
+  **The routing attestation.** A separate reviewed PR will add the command that produces it, `tools/remote-execution/nativelink/spot_routing_attestation.py`. **It does not exist yet, so this gate cannot pass today.** Do not write the attestation by hand, and do not edit or skip the check. The command's contract:
+
+  - _Runs on_ `headcrash`, from a clean checkout of `main` (it needs the loopback admin endpoint and the deployed hub files). It is read-only.
+  - _Inputs:_ `--host <host>`; `--worker-config <path>`, a byte-for-byte copy of `<host>`'s `~/nativelink/worker.json5`; `--hub-config` and `--hub-env`, the deployed `~/nativelink-macos-hub/hub.json5` and `hub.env`; and `--hub-binary`, the running hub executable. It reads the admin address from `hub.env` and fetches `/admin/scheduler/MAIN_SCHEDULER/workers` itself.
+  - _Checks:_ every condition above, with environment references in the hub config resolved, and that the running hub loaded this exact config and binary.
+  - _Output:_ on success, one JSON object on stdout with the fields below, and exit `0`. On any failure, an error on stderr, **nothing** on stdout, and a non-zero exit. Install the output unmodified as `<host>:~/nativelink/test-only-routing.json`.
+
+  | Field                  | Value                                                                                                         |
+  | ---------------------- | ------------------------------------------------------------------------------------------------------------- |
+  | `schema`               | `nativelink-spot-routing/v1`                                                                                  |
+  | `mono_commit`          | 40-hex mono commit the command ran from                                                                       |
+  | `producer_sha256`      | SHA-256 of the command's own file; must match the copy in `<host>`'s `~/mono-re`                              |
+  | `host`                 | exact `worker-host` being admitted                                                                            |
+  | `scheduler`            | `MAIN_SCHEDULER`                                                                                              |
+  | `worker_api_uri`       | the `worker_api_endpoint` URI in `worker.json5`                                                               |
+  | `worker_config_sha256` | SHA-256 of the exact `worker.json5` bytes                                                                     |
+  | `hub_config_sha256`    | SHA-256 of the deployed `hub.json5` bytes                                                                     |
+  | `hub_version`          | the running hub's `--version` output; must equal the worker's (J20), since hub and workers upgrade together   |
+  | `property_types`       | object giving the hub's match type for `OSFamily`, `local_only`, `worker_tier` and `worker-host`              |
+  | `spot_spillover`       | object with the four resolved settings in the table above                                                     |
+  | `static_workers`       | non-empty list with `worker-host`, `worker_tier` and `local_only` for every connected worker that is not Spot |
+
+  Produce a new attestation after re-rendering `worker.json5`, after J20, and after every hub rollout. Pull `~/mono-re` on `<host>` to the attesting commit first.
+
+  Before running the check, confirm that every A15 prerequisite is deployed and that E9 passed. Leave `CI_LINUX_SANDBOX_STATUS_URLS` on production Linux Buildkite agents untouched: a preemptible host in that fail-closed list would fail every production Linux CI step whenever Azure evicts the VM.
+
+  Then, on `<host>` as `bduff`:
+
+  ```sh
+  cat > "$HOME/nativelink/check-spot-admission.py" <<'PY'
+  #!/usr/bin/env python3
+  """Refuse (exit 78) to start an Azure Spot worker that is not confined to Linux tests."""
+  import hashlib, json, os, re, sys
+  from pathlib import Path
+
+  EX_CONFIG = 78
+  PRODUCER = "mono-re/tools/remote-execution/nativelink/spot_routing_attestation.py"
+  EXACT_KEYS = ("OSFamily", "local_only", "worker_tier", "worker-host")
+
+  def _parse_json5(text):
+      stripped = re.sub(
+          r'"(?:\\.|[^"\\])*"|(//[^\n]*)',
+          lambda m: "" if m.group(1) else m.group(0),
+          text,
+      )
+      quoted = re.sub(
+          r'"(?:\\.|[^"\\])*"|([\{,]\s*)([a-zA-Z_][a-zA-Z_0-9]*)(\s*:)',
+          lambda m: f'{m.group(1)}"{m.group(2)}"{m.group(3)}' if m.group(2) else m.group(0),
+          stripped,
+      )
+      return json.loads(
+          re.sub(
+              r'"(?:\\.|[^"\\])*"|,\s*([}\]])',
+              lambda m: m.group(1) if m.group(1) else m.group(0),
+              quoted,
+          )
+      )
+
+  def need(ok, message):
+      if not ok:
+          raise RuntimeError(message)
+
+  def sha256(path):
+      return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+  def check_worker(cfg, host):
+      need(re.fullmatch(r"[a-z]+", host), f"invalid Spot hostname {host!r}; expected ^[a-z]+$ until mono#5401 is deployed")
+      workers = cfg.get("workers") or []
+      need(len(workers) == 1 and "local" in workers[0], "expected exactly one local worker entry in worker.json5")
+      local = workers[0]["local"]
+      need(local.get("name") == f"{host}-", f"worker name prefix {local.get('name')!r} must be '{host}-'")
+      need(local.get("entrypoint", "").endswith("/nativelink/action-sandbox.sh"), "worker entrypoint is not action-sandbox.sh")
+      uri = (local.get("worker_api_endpoint") or {}).get("uri", "")
+      need(uri.startswith(("grpc://", "grpcs://")) and ".local:" not in uri and "127.0.0.1" not in uri,
+           f"worker_api_endpoint {uri!r} must use the private non-LAN hub endpoint")
+      props = local.get("platform_properties") or {}
+      for key, want in (("worker-host", host), ("OSFamily", "linux"), ("worker_tier", "spot")):
+          got = (props.get(key) or {}).get("values")
+          need(got == [want], f"{key} property {got!r} must equal [{want!r}]; the worker would not be confined to Linux tests")
+      need("local_only" not in props, "a Spot worker must not declare local_only")
+      return uri
+
+  def check_attestation(att, host, uri, worker_config, producer, version):
+      for key, want in (
+          ("schema", "nativelink-spot-routing/v1"),
+          ("host", host),
+          ("scheduler", "MAIN_SCHEDULER"),
+          ("worker_api_uri", uri),
+          ("worker_config_sha256", sha256(worker_config)),
+          ("producer_sha256", sha256(producer)),
+          ("hub_version", version),
+          ("property_types", {key: "exact" for key in EXACT_KEYS}),
+      ):
+          need(att.get(key) == want, f"routing attestation {key} is {att.get(key)!r}, expected {want!r}; produce a new attestation")
+      need(re.fullmatch(r"[0-9a-f]{40}", str(att.get("mono_commit"))), "routing attestation has no 40-hex mono_commit")
+      need(re.fullmatch(r"[0-9a-f]{64}", str(att.get("hub_config_sha256"))), "routing attestation has no hub_config_sha256")
+      spot = att.get("spot_spillover") or {}
+      hosts, held = spot.get("spot_hosts"), spot.get("quarantined_hosts")
+      need(isinstance(spot.get("enabled"), bool), "spot_spillover.enabled is not recorded")
+      need(isinstance(hosts, list) and host in hosts, f"{host!r} is not an exact entry in spot_hosts {hosts!r}")
+      need(isinstance(held, list) and set(held) <= set(hosts), "quarantined_hosts must be a subset of spot_hosts")
+      need(spot.get("quarantine_on_connect") is True, "quarantine_on_connect must be true")
+      static = att.get("static_workers")
+      need(isinstance(static, list) and static, "routing attestation lists no static workers")
+      for row in static:
+          name = row.get("worker-host")
+          need(name and name not in hosts and row.get("worker_tier") == "local" and row.get("local_only") == "1",
+               f"static worker {row!r} is not marked worker_tier=local, local_only=1 with its own worker-host")
+
+  def check_upload(record):
+      need(record.get("received_mbps", 0) >= record.get("required_mbps", 0) >= 155, "sustained upload gate (E9) has not passed")
+
+  def verify(home, host):
+      base = home / "nativelink"
+      uri = check_worker(_parse_json5((base / "worker.json5").read_text()), host)
+      check_upload(json.loads((base / "upload-gate.json").read_text()))
+      need((home / PRODUCER).is_file(), "the reviewed routing attestation command does not exist yet; Spot admission stays blocked")
+      need((base / "test-only-routing.json").is_file(), "missing routing attestation; Spot admission stays blocked")
+      check_attestation(
+          json.loads((base / "test-only-routing.json").read_text()), host, uri, base / "worker.json5",
+          home / PRODUCER, json.loads((base / "release-state.json").read_text())["nativelink_version"])
+
+  if __name__ == "__main__":
+      home = Path(os.environ.get("NL_CHECK_HOME", str(Path.home())))
+      host = os.environ.get("NL_CHECK_HOST", "<host>")
+      try:
+          verify(home, host)
+      except Exception as exc:
+          print(f"check-spot-admission: BLOCKED: {exc}", file=sys.stderr)
+          raise SystemExit(EX_CONFIG)
+      print(f"SPOT_TEST_ONLY_ADMISSION_OK host={host}")
+  PY
+  chmod 0755 "$HOME/nativelink/check-spot-admission.py"
+  "$HOME/nativelink/check-spot-admission.py" || exit 1
+  systemctl --user enable --now nativelink-worker.service
+  journalctl --user -u nativelink-worker -n 20 --no-pager | grep 'Worker registered with scheduler'
+  ```
+
+  The worker is now connected and quarantined. It receives nothing until J26, and only the pinned probe until J27.
+
+- [ ] Turn on Spot spillover at the hub (Azure Spot) {#j26 who=laptop hosts=azure-spot}
+
+  Do this **before** the probe: while spillover is off, the hub sends a Spot worker nothing, so a pinned probe would wait and then fail. The host stays quarantined, so turning spillover on does not yet give it ordinary tests. The switch covers every Spot host.
+
+  This installs two laptop helpers in `~/.config/ci-runbook/` that J25, J27, L7–L9 and N9 reuse. `spot-admin.py` runs on `headcrash` over SSH and talks to the loopback admin endpoint. `spot-requalify.sh` probes a quarantined host and releases it only if the probe passed and the same worker connection is still there.
+
+  ```sh
+  mkdir -p ~/.config/ci-runbook
+  cat > ~/.config/ci-runbook/spot-admin.py <<'PY'
+  """Usage on headcrash: python3 - {enable|disable|quarantined|quarantine|release} HOST [WORKER_ID]"""
+  import json, os, sys, urllib.request
+  action, host = sys.argv[1], sys.argv[2]
+  with open(os.path.expanduser('~/nativelink-macos-hub/hub.env')) as f:
+      env = dict(line.strip().split('=', 1) for line in f if '=' in line and not line.startswith('#'))
+  base = f"http://{env['NL_HUB_ADMIN_LISTEN']}/admin/scheduler/MAIN_SCHEDULER"
+  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+  def post(path):
+      opener.open(urllib.request.Request(base + path, data=b'', method='POST'), timeout=10).read()
+
+  def quarantined_worker():
+      with opener.open(base + '/workers', timeout=10) as r:
+          rows = json.load(r)
+      found = [w for w in rows if (w.get('platform_properties') or {}).get('worker-host') == host]
+      if len(found) != 1:
+          sys.exit(f'Expected 1 registered worker for {host}, got {len(found)}')
+      props = found[0]['platform_properties']
+      if props.get('worker_tier') != 'spot' or props.get('OSFamily') != 'linux' or 'local_only' in props:
+          sys.exit(f'{host} is not registered as a Linux Spot worker: {props}')
+      # The hub omits is_quarantined when it is false.
+      return found[0]['id'], found[0].get('is_quarantined', False)
+
+  if action == 'disable':
+      post('/set_spot_spillover/0')
+      print('SPOT_SPILLOVER_OFF')
+  elif action == 'quarantine':
+      post(f'/set_spot_quarantine/{host}/1')
+      print('SPOT_QUARANTINED', host)
+  elif action in ('enable', 'quarantined', 'release'):
+      wid, held = quarantined_worker()
+      if not held:
+          sys.exit(f'{host} is not quarantined; refusing to {action}')
+      if action == 'enable':
+          post('/set_spot_spillover/1')
+          print('SPOT_SPILLOVER_ON')
+      elif action == 'quarantined':
+          print(wid)
+      else:
+          if len(sys.argv) != 4 or sys.argv[3] != wid:
+              sys.exit(f'{host} reconnected as {wid} since the probe; probe it again')
+          post(f'/set_spot_quarantine/{host}/0')
+          now, held = quarantined_worker()
+          if now != wid or held:
+              post(f'/set_spot_quarantine/{host}/1')
+              sys.exit(f'{host} changed during release; quarantined again')
+          print('SPOT_QUARANTINE_RELEASED', wid)
+  else:
+      sys.exit(__doc__)
+  PY
+  cat > ~/.config/ci-runbook/spot-requalify.sh <<'SH'
+  #!/usr/bin/env bash
+  # Probe a quarantined Spot host with pinned tests, then release that same worker.
+  set -euo pipefail
+  host=${1:?usage: spot-requalify.sh HOST}
+  dir=$(cd "$(dirname "$0")" && pwd)
+  admin() { ssh headcrash "python3 - $*" < "$dir/spot-admin.py"; }
+  wid=$(admin quarantined "$host")
+  # Require the marker as well as exit 0: a truncated probe script would exit 0 too.
+  ssh "$host" 'nativelink/spot-probe.sh probe' < /dev/null | grep '^SPOT_PROBE_OK '
+  admin release "$host" "$wid"
+  SH
+  chmod 0755 ~/.config/ci-runbook/spot-requalify.sh
+  ssh headcrash 'python3 - enable <host>' < ~/.config/ci-runbook/spot-admin.py
+  ```
+
+  **Off switch.** To take all Spot workers out of use at once, without touching the VMs:
+
+  ```sh
+  ssh headcrash 'python3 - disable <host>' < ~/.config/ci-runbook/spot-admin.py
+  ```
+
+  The live switch is not saved. A hub restart returns to `spot_spillover.enabled` from the deployed config, so repeat this step after a hub restart unless that default is `true`. Make a lasting change through the reviewed hub config, never by editing `hub.env` on `headcrash`.
+
+- [ ] Gate: probe the quarantined worker with pinned Linux tests, and show that a compile is refused (Azure Spot) {#j25 who=laptop hosts=azure-spot}
+
+  Only after J24 and J26. The probe is the sandbox test suite, pinned to the exact `worker-host=<host>`. Compiles can never run on this worker, so the probe builds the tests on the gate client itself (`--spawn_strategy=local`, on the VM but outside NativeLink) and sends only the test runs to the hub. A fresh `NL_SPOT_PROBE_ID` makes each run new to the caches, which stay on. The script checks Bazel's own record that every test executed remotely instead of coming from a cache.
+
+  The second mode sends a pinned Rust compile and requires the hub to refuse it. The compile stays queued until `unsatisfiable_action_timeout_s` (5 minutes) and then fails with `Action cannot be scheduled`. Any other outcome, including success or a different error, fails the gate.
+
+  Install the script on `<host>` as `bduff`:
+
+  ```sh
+  cat > "$HOME/nativelink/spot-probe.sh" <<'SH'
+  #!/usr/bin/env bash
+  # Usage: spot-probe.sh {probe|refuse-compile}
+  set -euo pipefail
+  mode=${1:?probe or refuse-compile}
+  host=${NL_CHECK_HOST:-<host>}
+  . "$HOME/nativelink/hub-endpoint.env"
+  cd "$HOME/mono-re"
+  id="$(date +%s)_$$"
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/spot-probe.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+  startup=(--nohome_rc --output_user_root=/mnt/ephemeral/bazel-gate/output --bazelrc=.ci.bazelrc)
+  flags=(
+    --config=ci-linux --config=ci-remote-linux
+    --repository_cache=/mnt/ephemeral/bazel-gate/repo_cache
+    --disk_cache=/mnt/ephemeral/bazel-gate/disk_cache
+    --remote_executor="grpc://${NL_SPOT_HUB_HOST}:50051"
+    --remote_cache="grpc://${NL_SPOT_HUB_HOST}:50051"
+    --remote_default_exec_properties="worker-host=$host"
+  )
+  case "$mode" in
+  probe)
+    bazel "${startup[@]}" test "${flags[@]}" \
+      --spawn_strategy=local --strategy=TestRunner=remote \
+      --test_env="NL_SPOT_PROBE_ID=$id" --build_event_json_file="$tmp/bep.json" \
+      //tools/test-sandbox/...
+    python3 -c '
+  import json, sys
+  with open(sys.argv[1]) as f:
+      events = [json.loads(line) for line in f if line.strip()]
+  results = [(e["id"]["testResult"]["label"], e["testResult"]) for e in events if "testResult" in e]
+  bad = [label for label, r in results
+         if r.get("status") != "PASSED" or r.get("cachedLocally")
+         or (r.get("executionInfo") or {}).get("strategy") != "remote"
+         or (r.get("executionInfo") or {}).get("cachedRemotely")]
+  if not results or bad:
+      sys.exit(f"SPOT_PROBE_FAILED: {len(results)} results; not executed remotely: {bad}")
+  print(f"SPOT_PROBE_OK {len(results)} tests executed remotely")
+  ' "$tmp/bep.json"
+    ;;
+  refuse-compile)
+    # The unique --cfg gives the compile a new digest, so no cache can answer it.
+    if bazel "${startup[@]}" build "${flags[@]}" --spawn_strategy=remote \
+      --@rules_rust//rust/settings:extra_rustc_flag="--cfg=nl_spot_refusal_$id" \
+      //tools/test-sandbox:hermeticity_guard_test > "$tmp/log" 2>&1; then
+      echo "ERROR: a compile pinned to $host succeeded"; exit 1
+    fi
+    grep 'Action cannot be scheduled' "$tmp/log" || { tail -40 "$tmp/log"; echo 'ERROR: inconclusive: the hub did not refuse the compile'; exit 1; }
+    echo "SPOT_COMPILE_REFUSED_OK $host"
+    ;;
+  *) echo "unknown mode $mode"; exit 2 ;;
+  esac
+  SH
+  chmod 0755 "$HOME/nativelink/spot-probe.sh"
+  ```
+
+  Then, from the laptop, run both checks against one unbroken worker connection. Comparing the worker ID before and after rules out a compile that was "refused" only because the worker had gone:
+
+  ```sh
+  set -euo pipefail
+  WID=$(ssh headcrash 'python3 - quarantined <host>' < ~/.config/ci-runbook/spot-admin.py)
+  ssh <host> 'nativelink/spot-probe.sh probe && nativelink/spot-probe.sh refuse-compile' < /dev/null
+  test "$(ssh headcrash 'python3 - quarantined <host>' < ~/.config/ci-runbook/spot-admin.py)" = "$WID"
+  ssh <host> 'journalctl --user -u nativelink-worker --since -30m --no-pager | grep -cE "executable-variant copy failed|ByteStream|bwrap:" || true; du -sh /mnt/ephemeral/nativelink-linux-worker/v1.8/*'
+  ```
+
+  Require `SPOT_PROBE_OK`, `SPOT_COMPILE_REFUSED_OK`, a journal count of zero, and populated `content` under `/mnt/ephemeral/nativelink-linux-worker/v1.8`. Leave the host quarantined if anything fails.
+
+- [ ] Release the probed worker from quarantine (Azure Spot) {#j27 who=laptop hosts=azure-spot}
+
+  This lets the worker take ordinary Linux tests once local workers are full. The helper probes again and releases only the worker connection it just probed. The compile check then runs once more, because quarantine is no longer what keeps other work off the host. If that check fails, the host goes straight back into quarantine.
+
+  ```sh
+  set -euo pipefail
+  ~/.config/ci-runbook/spot-requalify.sh <host>
+  if ! ssh <host> 'nativelink/spot-probe.sh refuse-compile' < /dev/null; then
+    ssh headcrash 'python3 - quarantine <host>' < ~/.config/ci-runbook/spot-admin.py
+    exit 1
+  fi
+  ```
+
+  Require `SPOT_QUARANTINE_RELEASED` and `SPOT_COMPILE_REFUSED_OK`. Every reconnect puts the host back in quarantine, so run `spot-requalify.sh <host>` again after each one (L7, L8, L9, N9).
 
 ## K. Monitoring
 
@@ -2150,7 +3695,7 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
 
 ### Linux
 
-- [ ] Install the Beszel agent {#k8 who=claude hosts=linux}
+- [ ] Install the Beszel agent {#k8 who=claude hosts=beelink-ser,nuc11}
 
   Copy the binary and its three units from an existing Linux host (they carry the hub's public key and the daily self-update timer), then set this host's listen address. The extra filesystem is added only when `/mnt/ssd` is mounted (after F6), so run this step after F6 on a host that gets a second disk. Older hosts name the device instead of the mount point (`sda1__ssd`).
 
@@ -2173,11 +3718,11 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   sudo systemctl show beszel-agent -p Environment
   ```
 
-- [ ] Add the host to Beszel {#k9 who=browser hosts=linux}
+- [ ] Add the host to Beszel {#k9 who=browser hosts=beelink-ser,nuc11}
 
   [zakalwe.taildbc1e.ts.net](https://zakalwe.taildbc1e.ts.net) › Add System, Name `<host>`, Host `<host>`, Port 45876.
 
-- [ ] Install node_exporter {#k10 who=claude hosts=linux}
+- [ ] Install node_exporter {#k10 who=claude hosts=beelink-ser,nuc11}
 
   As a system unit bound to the Tailscale address, with a drop-in that waits for Tailscale and keeps retrying:
 
@@ -2193,7 +3738,7 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
 
   (The older Linux workers still run a user unit `node-exporter.service` on 9100; disable it before running the script on them, as `prometheus/README.md` describes.)
 
-- [ ] Add the host to `release/hosts.json` and raise `NL_HEALTH_EXPECTED_WORKERS` {#j17 who=laptop hosts=linux}
+- [ ] Add the host to `release/hosts.json` and raise `NL_HEALTH_EXPECTED_WORKERS` {#j17 who=laptop hosts=beelink-ser,nuc11}
 
   After the worker gate and exporters are healthy, prepare the inventory and Prometheus changes in **one** PR. Do not publish the inventory alone: validation requires matching monitoring entries. Run from the laptop main checkout, using the bootstrap record saved on the host by J13:
 
@@ -2238,7 +3783,7 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
 
   After K11 merges and publishes monitoring, run the hub-count commands shown in K11; do not increment a count blindly on a repeat run.
 
-- [ ] Authorize the deploy key and pin the host keys {#j19 who=claude hosts=linux}
+- [ ] Authorize the deploy key and pin the host keys {#j19 who=claude hosts=beelink-ser,nuc11}
 
   From the laptop, authorize the existing deploy public key on this host (the public half of `NATIVELINK_DEPLOY_SSH_KEY` from the credential store; never generate a replacement). Then rebuild `NATIVELINK_DEPLOY_KNOWN_HOSTS` from each inventoried host's own `/etc/ssh/ssh_host_ed25519_key.pub` over the already-trusted B3 SSH session, including this host. Cross-check fingerprints, validate every entry with strict host-key checking and the deploy private key, upload with `bk api`, and confirm `updated_at` changed. Stop if any key cannot be verified. Do not use `ssh-keyscan` as the trust root. Every inventoried host must answer SSH.
 
@@ -2327,7 +3872,7 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   test "$AFTER" != "$BEFORE"
   ```
 
-- [ ] Add the host to Prometheus {#k11 who=laptop hosts=linux}
+- [ ] Add the host to Prometheus {#k11 who=laptop hosts=beelink-ser,nuc11}
 
   After the exporters are responding, update the same laptop checkout as the inventory step. Set the Tailscale IPv4 printed by E; for headcrash's existing hub node exporter retain `127.0.0.1`. This edits only this host's static entries, preserving other hosts and comments. Run it twice to confirm the second diff is unchanged.
 
@@ -2394,7 +3939,7 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   ~/nativelink-macos-hub/hub-health.sh --journal-unit nativelink-macos-hub.service
   ```
 
-- [ ] Confirm the Prometheus target is up {#k12 who=claude hosts=linux}
+- [ ] Confirm the Prometheus target is up {#k12 who=claude hosts=beelink-ser,nuc11}
 
   After the inventory/Prometheus PR from K11 merges and Buildkite publishes `prometheus.yml`, query Prometheus on headcrash for this host; the `node` target must show `up`. The host also appears on the NativeLink Workers dashboard in Grafana (`http://headcrash:3000`).
 
@@ -2404,6 +3949,18 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
     | jq -er --arg host '<host>' '.data.activeTargets[] | select(.labels.instance == $host and .labels.job == "node") | [.labels.job, .scrapeUrl, .health] | @tsv' \
     | tee /dev/stderr \
     | grep -q $'\tup$'
+  ```
+
+- [ ] Install local Tailscale-bound `node_exporter` and verify production fleet configs remain untouched (Azure Spot) {#k13 who=claude hosts=azure-spot}
+
+  Install `prometheus-node-exporter` bound strictly to `<host>`'s Tailscale IPv4 (`setup-ubuntu.sh --mode worker`) so `/mnt/ephemeral` free space, memory, and PSI metrics can be queried over Tailscale during soak without adding static targets to `prometheus/prometheus.yml`, `release/hosts.json`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, or `NL_HEALTH_EXPECTED_WORKERS`. Adding an interruptible Spot VM to `release/hosts.json` blocks every fleet worker rollout whenever the VM is offline (`controller.py` SSH `installed_version`/`annotate_installed_slots`, `fleet_ready` exact worker set equality, and `stage`/`preflight`) and trips `worker_policy.py`'s `FAILURE_LIMIT = 2` automatic rollout stop, while `prometheus/validate.py` requires static `node` targets to match `release/hosts.json` 1:1.
+
+  ```sh
+  sudo bash "$HOME/mono-re/tools/remote-execution/node_exporter/setup-ubuntu.sh" --mode worker
+  ADDR=$(tailscale ip -4 | head -n1)
+  curl -fsS --noproxy '*' --retry 15 --retry-connrefused --retry-delay 1 -o /tmp/node-exporter.metrics "http://$ADDR:9100/metrics"
+  grep 'mountpoint="/mnt/ephemeral"' /tmp/node-exporter.metrics | head -n 3
+  sudo ss -ltnp 'sport = :9100'
   ```
 
 ## M. Signing certificate for flunge (macOS)
@@ -2543,7 +4100,7 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   launchctl list | grep buildkite
   ```
 
-- [ ] Start at boot and smoke-test {#i12 who=laptop hosts=linux}
+- [ ] Start at boot and smoke-test {#i12 who=laptop hosts=beelink-ser,nuc11}
 
   `buildkite-agent.service` is a system unit: it starts at boot with nobody logged in, and must stay that way (no lingering for `buildkite-agent`).
 
@@ -2563,7 +4120,7 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
 
   Confirm `bazel-build-test` and `checks` are green on this host's test agent before I13.
 
-- [ ] Go live {#i13 who=claude hosts=linux}
+- [ ] Go live {#i13 who=claude hosts=beelink-ser,nuc11}
 
   After I12's smoke build is green, while the agent is idle:
 
@@ -2591,7 +4148,7 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
 
   Expect console owner `brianduff`, eight launchd jobs with a PID (two Buildkite, the worker, the volume probe, Beszel, node_exporter, the fseventsd monitor, SwiftBar's launcher), the watchdog running, external disks mounted, `sleep 0`, a `Worker registered` line stamped after the restart (this is what proves the Local Network grant), and every agent connected.
 
-- [ ] Reboot and check that everything comes back unattended {#l5 who=claude hosts=linux}
+- [ ] Reboot and check that everything comes back unattended {#l5 who=claude hosts=beelink-ser,nuc11}
 
   When the agents are idle, initiate the restart from the laptop (SSH may disconnect). Wait for the machine to return, then run the checks:
 
@@ -2605,6 +4162,129 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   ```
 
   Expect everything active with nobody logged in, `Linger=yes`, no failed units, and every agent connected.
+
+- [ ] Verify graceful scheduler drain and clean worker stop/resume (Azure Spot) {#l7 who=laptop hosts=azure-spot}
+
+  Stopping `nativelink-worker.service` directly aborts in-flight actions with `(Exit 9)`. Before any planned stop, reboot, or maintenance on `<host>`, drain its worker ID through `headcrash`'s loopback admin API (`/set_drain_worker/<worker_id>/1`), wait for `running_actions == 0`, then stop the user service and confirm removal from `/workers`. Re-start afterwards to confirm clean re-registration. The restarted worker comes back quarantined, so the block ends by probing and releasing it (J27).
+
+  ```sh
+  set -euo pipefail
+  SCHEDULER='MAIN_SCHEDULER'
+  export SCHEDULER
+  # Laptop: drain <host> on headcrash's loopback admin endpoint
+  ssh headcrash "SCHEDULER='$SCHEDULER' HOST='<host>' python3 - <<'PY'
+  import json, os, time, urllib.parse, urllib.request
+  host = os.environ['HOST']
+  env = dict(line.split('=', 1) for line in open(os.path.expanduser('~/nativelink-macos-hub/hub.env')) if '=' in line and not line.startswith('#'))
+  base = f\"http://{env['NL_HUB_ADMIN_LISTEN'].strip()}/admin/scheduler/{os.environ['SCHEDULER']}\"
+  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+  def workers():
+      with opener.open(base + '/workers', timeout=10) as r:
+          return json.load(r)
+  matches = [w for w in workers() if (w.get('platform_properties') or {}).get('worker-host') == host]
+  assert len(matches) == 1, f'Expected 1 registered worker for {host}, got {len(matches)}'
+  wid = matches[0]['id']
+  path = f'/set_drain_worker/{urllib.parse.quote(wid, safe=\"\")}/1'
+  opener.open(urllib.request.Request(base + path, data=b'', method='POST'), timeout=10).read()
+  deadline = time.monotonic() + 2700
+  while time.monotonic() < deadline:
+      cur = [w for w in workers() if w['id'] == wid]
+      assert len(cur) == 1 and cur[0]['is_draining'], cur
+      if cur[0]['running_actions'] == 0:
+          print('DRAINED_OK', wid)
+          break
+      time.sleep(2)
+  else:
+      raise SystemExit('Timed out waiting 45m for worker drain')
+  PY"
+  ssh <host> 'export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user stop nativelink-worker.service'
+  ssh headcrash "SCHEDULER='$SCHEDULER' bash -s" <<'SH'
+  set -euo pipefail
+  set -a; . ~/nativelink-macos-hub/hub.env; set +a; curl -fsS "http://$NL_HUB_ADMIN_LISTEN/admin/scheduler/$SCHEDULER/workers" | jq -e 'all(.[]; .platform_properties["worker-host"] != "<host>")'
+  SH
+  if [ "${RESUME:-1}" = 1 ]; then
+  ssh <host> 'export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user start nativelink-worker.service'
+  ssh headcrash "SCHEDULER='$SCHEDULER' bash -s" <<'SH'
+  set -euo pipefail
+  set -a; . ~/nativelink-macos-hub/hub.env; set +a; curl -fsS "http://$NL_HUB_ADMIN_LISTEN/admin/scheduler/$SCHEDULER/workers" | jq -er '.[] | select(.platform_properties["worker-host"] == "<host>") | [.id, .is_draining, .running_actions] | @tsv'
+  SH
+  ~/.config/ci-runbook/spot-requalify.sh <host>
+  fi
+  ```
+
+- [ ] Verify involuntary Spot eviction (deallocate) and cold ephemeral SSD rejoin (Azure Spot) {#l8 who=laptop hosts=azure-spot}
+
+  Azure Spot gives at most ~30 s of Scheduled Events `Preempt` notice (`169.254.169.254/metadata/scheduledevents`), shorter than many compiles, so involuntary eviction must be proven harmless directly:
+
+  1. **Check forced-eviction headroom on `headcrash` first.** `hub-health.sh` marks the hub `UNHEALTHY` if **more than 2** workers are evicted for silence in a 600 s window (`NL_HEALTH_MAX_FORCED_EVICTIONS=2`). Confirm `forced evictions` is `0` before drilling an ungraceful stop, and never drill two Spot VMs simultaneously while another eviction is in the 10-minute window.
+  2. **Simulate involuntary preemption.** Quarantine `<host>` first so it gets no new ordinary tests, let its running ones finish, then deallocate the VM (E10, first block) **without** running L7's drain, discarding the 600 GiB local NVMe SSD while retaining the persistent OS disk (`evictionPolicy=Deallocate`).
+  3. **Verify hub eviction within ~35 s (`worker_timeout_s = 30 s`).** Confirm `<host>` disappears from `/workers` on `headcrash` and `hub-health.sh` remains `healthy` (because `NL_HEALTH_EXPECTED_WORKERS` was not incremented and forced evictions stayed `<= 2`).
+  4. **Start/reallocate the VM and verify unattended cold rejoin.** Confirm `nativelink-ephemeral.service` formatted the replacement 600 GiB NVMe SSD (`ext4`, `large_dir`, `LABEL=nl_ephemeral`), recreated `/mnt/ephemeral/nativelink-linux-worker/v1.8/{content,tmp,work}` and `.ready` with zero worker writes on `/`, brought `tailscaled`, `ufw`, `prometheus-node-exporter`, `nativelink-sandbox-sync.timer`, `nativelink-sandbox-status.service`, and `nativelink-worker.service` back active with nobody logged in (`Linger=yes`, `hostnamectl --static` preserved as `<host>`), and registered a new `<host>-<uuid>` at the hub.
+  5. **Probe, then release quarantine.** The replacement connection is quarantined and takes no ordinary tests. `spot-requalify.sh` runs the pinned J25 test probe against the cold local CAS and releases the host only if it passes. **Do this after every real eviction too, not only in this drill.** If the hub restarted in the meantime, repeat J26 first.
+
+  ```sh
+  set -euo pipefail
+  SCHEDULER='MAIN_SCHEDULER'
+  # 1. Pre-drill hub health baseline on headcrash (must show "0 forced evictions")
+  ssh headcrash "SCHEDULER='$SCHEDULER' bash -s" <<'SH'
+  set -euo pipefail
+  set -a; . ~/nativelink-macos-hub/hub.env; set +a; ~/nativelink-macos-hub/hub-health.sh --journal-unit nativelink-macos-hub.service
+  SH
+  # 2. Take ordinary tests off <host>
+  ssh headcrash 'python3 - quarantine <host>' < ~/.config/ci-runbook/spot-admin.py
+  ```
+
+  Deallocate `<host>` with the first block of E10 (no drain) and wait at least 35 seconds, then check `headcrash`:
+
+  ```sh
+  set -euo pipefail
+  SCHEDULER='MAIN_SCHEDULER'
+  ssh headcrash "SCHEDULER='$SCHEDULER' bash -s" <<'SH'
+  set -euo pipefail
+  set -a; . ~/nativelink-macos-hub/hub.env; set +a; curl -fsS "http://$NL_HUB_ADMIN_LISTEN/admin/scheduler/$SCHEDULER/workers" | jq -e 'all(.[]; .platform_properties["worker-host"] != "<host>")'; ~/nativelink-macos-hub/hub-health.sh --journal-unit nativelink-macos-hub.service
+  SH
+  ```
+
+  Start `<host>` with the second block of E10, which waits for it to return on Tailscale, then verify the cold rejoin, probe it and release its quarantine:
+
+  ```sh
+  set -euo pipefail
+  ssh <host> 'export XDG_RUNTIME_DIR=/run/user/$(id -u); test "$(hostnamectl --static)" = "<host>"; findmnt -no SOURCE,FSTYPE,LABEL /mnt/ephemeral; test -f /mnt/ephemeral/nativelink-linux-worker/.ready; systemctl is-active nativelink-ephemeral tailscaled ufw prometheus-node-exporter | tr "\n" " "; systemctl --user is-active nativelink-worker nativelink-sandbox-status nativelink-sandbox-sync.timer | tr "\n" " "; loginctl show-user bduff -p Linger; test "$(systemctl --failed --no-legend | wc -l)" -eq 0'
+  ~/.config/ci-runbook/spot-requalify.sh <host>
+  ```
+
+- [ ] Verify fail-closed refusal when the ephemeral SSD mount is absent (Azure Spot) {#l9 who=claude hosts=azure-spot}
+
+  Prove that if the disposable SSD ever fails to mount after reallocation, `nativelink-worker.service` refuses to start (`AssertPathIsMountPoint=/mnt/ephemeral` fails at the unit boundary and `check-ephemeral-ready.py` exits `78` with `RestartPreventExitStatus=78`), writes nothing to `/`, and never registers a broken worker with `headcrash`. Drain via L7 first if the worker is carrying actions.
+
+  ```sh
+  set -euo pipefail
+  export XDG_RUNTIME_DIR=/run/user/$(id -u)
+  systemctl --user stop nativelink-worker.service
+  # Match J25's workspace and startup options to address the same server.
+  cd "$HOME/mono-re"
+  bazel --nohome_rc --output_user_root=/mnt/ephemeral/bazel-gate/output --bazelrc=.ci.bazelrc shutdown || exit 1
+  sudo umount /mnt/ephemeral || exit 1
+  if "$HOME/nativelink/check-ephemeral-ready.py" 2>/dev/null; then
+    echo 'ERROR: check-ephemeral-ready.py accepted unmounted /mnt/ephemeral'; exit 1
+  fi
+  if systemctl --user start nativelink-worker.service 2>/dev/null; then
+    echo 'ERROR: worker started without /mnt/ephemeral mounted'; exit 1
+  fi
+  test "$(systemctl --user is-active nativelink-worker.service || true)" != active
+  test ! -e /mnt/ephemeral/nativelink-linux-worker
+  sudo systemctl restart nativelink-ephemeral.service
+  findmnt -no SOURCE,FSTYPE,LABEL /mnt/ephemeral
+  systemctl --user reset-failed nativelink-worker.service 2>/dev/null || true
+  systemctl --user start nativelink-worker.service
+  systemctl --user is-active nativelink-worker.service
+  ```
+
+  The restarted worker is quarantined again. From the laptop, probe and release it:
+
+  ```sh
+  ~/.config/ci-runbook/spot-requalify.sh <host>
+  ```
 
 - [ ] Make SSH key-only {#l2 who=claude}
 
@@ -2623,7 +4303,7 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   ssh -o BatchMode=yes <host> 'hostname; id -un'
   ```
 
-- [ ] Remove the setup sudo rule {#l3 who=claude}
+- [ ] Remove the setup sudo rule {#l3 who=claude hosts=mac,beelink-ser,nuc11}
 
   (As of 2026-12-09 headcrash still has its `ci-bootstrap` rule.)
 
@@ -2634,9 +4314,17 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
 
   If `sudo -n true` still succeeds, inspect the remaining sudo rules interactively; do not tick this step while another unrestricted setup grant remains.
 
+- [ ] Remove `/etc/sudoers.d/ci-bootstrap` safely on a cloud image (Azure Spot) {#l6 who=laptop hosts=azure-spot}
+
+  Remove B4's `/etc/sudoers.d/ci-bootstrap`. On Ubuntu cloud images, `/etc/sudoers.d/90-cloud-init-users` also grants `NOPASSWD:ALL` because SSH-key-provisioned accounts start with no password (`NP` or `L` in `passwd -S bduff`). Never delete `90-cloud-init-users` unless `passwd -S bduff` confirms an interactive password (`P`) is set first, or `bduff` will permanently lose `sudo`.
+
+  ```sh
+  ssh -t <host> 'sudo rm -f /etc/sudoers.d/ci-bootstrap; STATUS=$(sudo passwd -S bduff | awk "{print \$2}"); echo "bduff password status: $STATUS"; if [ "$STATUS" = "P" ]; then sudo rm -f /etc/sudoers.d/90-cloud-init-users && sudo -k && { sudo -n true 2>/dev/null && exit 1 || echo "PASSWORD_SUDO_LOCKED_OK"; }; else echo "Retaining 90-cloud-init-users until an interactive password is set with sudo passwd bduff"; fi'
+  ```
+
 - [ ] Point SSH at the Tailscale name {#l4 who=laptop}
 
-  After E has joined the tailnet and the reboot check (L1 or L5) passed, update the managed entry from B1 or B6 on the laptop. With the laptop on the same tailnet, MagicDNS resolves the bare name `<host>`, so the default (`MODE='magicdns'`) removes the `HostName` line and the entry's `Host <host>` name does the work. Use `MODE='fqdn'` only if the bare name does not resolve; it sets `HostName <host>.taildbc1e.ts.net`. Either way only this host's entry changes and a repeat run gives the same file. Verify the effective name and connectivity before considering the switch complete.
+  After E has joined the tailnet and the reboot check (L1, L5, or L8) passed, update the managed entry from B1, B6, or B7 on the laptop. With the laptop on the same tailnet, MagicDNS resolves the bare name `<host>`, so the default (`MODE='magicdns'`) removes the `HostName` line and the entry's `Host <host>` name does the work. Use `MODE='fqdn'` only if the bare name does not resolve; it sets `HostName <host>.taildbc1e.ts.net`. Either way only this host's entry changes and a repeat run gives the same file. Verify the effective name and connectivity before considering the switch complete. On Azure Spot hosts, remove any temporary `ci-bootstrap-ssh` UFW rule once Tailscale SSH login succeeds; A20 already checked that the Azure security group allows nothing in.
 
   ```sh
   HOST='<host>' MODE='magicdns' python3 - <<'PY'
@@ -2646,7 +4334,7 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   assert mode in ('magicdns', 'fqdn')
   p = Path.home() / '.ssh/config.d' / ('ci-' + host)
   text = p.read_text()
-  assert text.startswith('Host ' + host + '\n'), 'Expected the managed entry from B1 or B6'
+  assert text.startswith('Host ' + host + '\n'), 'Expected the managed entry from B1, B6, or B7'
   text = re.sub(r'(?mi)^\s*#?\s*HostName\s+.*\n', '', text)
   if mode == 'fqdn':
       text = text.replace('Host ' + host + '\n', 'Host ' + host + '\n  HostName ' + host + '.taildbc1e.ts.net\n', 1)
@@ -2655,6 +4343,22 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   PY
   ssh -G <host> | grep '^hostname '
   ssh -o BatchMode=yes <host> hostname
+  ```
+
+- [ ] Single-VM soak gate before onboarding `balveda` (Azure Spot) {#l10 who=laptop hosts=horza}
+
+  Complete and soak `horza` on the verified test-only route before creating `balveda`:
+
+  1. `horza` passed E9 (sustained upload), J25 (pinned test probe, pinned compile refused), J27 (quarantine released), L7 (graceful drain), L8 (ungraceful Spot deallocate + cold ephemeral SSD rejoin + probe and release), and L9 (fail-closed unmounted check).
+  2. Under representative test-only traffic, measure physical block usage of `content` and uncounted `content.exec` on `/mnt/ephemeral/nativelink-linux-worker/v1.8` (`du -sB1`: allocated blocks in bytes; never `-b` or `--apparent-size`) and confirm `/mnt/ephemeral` maintains at least `15%` (`~88 GiB`) free space with zero `No space left on device (os error 28)` lines. Keep the conservative `240 GiB` (`257698037760` B) `ext4` cap unless the observed `content.exec / content` ratio (or a verified CoW reflink filesystem) proves a higher cap within the provisional `450 GiB` (`483183820800` B) proposal cannot breach `85%` volume occupancy (`mono#5371`).
+  3. Worker and hub journals show zero compressed ByteStream upload timeouts/decode errors across the private Azure-to-hub link, `headcrash` 5-minute WAN/Tailscale egress stays within the `mono#5371` 70% home-upload budget (warm `horza`'s cache before bringing `balveda` online so two cold caches never burst simultaneously), and `hub-health.sh` on `headcrash` stayed healthy (`forced evictions <= 2` per 600 s window).
+
+  ```sh
+  ssh horza 'df -h /mnt/ephemeral /; du -sh /mnt/ephemeral/nativelink-linux-worker/v1.8/*; du -sB1 /mnt/ephemeral/nativelink-linux-worker/v1.8/content /mnt/ephemeral/nativelink-linux-worker/v1.8/content.exec 2>/dev/null || true; journalctl --user -u nativelink-worker --since -1h --no-pager | grep -cE "os error 28|executable-variant copy failed|ByteStream" || true'
+  ssh headcrash "bash -s" <<'SH'
+  set -euo pipefail
+  set -a; . ~/nativelink-macos-hub/hub.env; set +a; ~/nativelink-macos-hub/hub-health.sh --journal-unit nativelink-macos-hub.service
+  SH
   ```
 
 ## N. Keeping hosts current
@@ -2720,6 +4424,84 @@ Cause: macOS security-assesses the first execution of every new executable, and 
 Fix, on the named Mac (Screen Sharing): System Settings › Privacy & Security › Developer Tools › **+** › ⌘⇧G › `/Users/brianduff/nativelink/nativelink` › switch on, then restart the worker with `launchctl kickstart -k gui/$(id -u)/com.brianduff.nativelink`. Re-run the check from J5 item 1 step 6 to confirm; it does not need a new rollout.
 
 What the rollout check does: after each Mac's deploy has gone healthy, it runs a batch of 100 freshly written, uniquely signed executables as an action on that exact worker and compares the `syspolicyd` plus `XprotectService` CPU time. More than 10 ms of net daemon CPU per executable (best of three attempts) means assessments are still running. The deploy is not rolled back and the other hosts still roll out; the step then fails and annotates the build. A Mac whose measurement cannot be taken (no `ps` output, `syspolicyd` restarted mid-measurement, the batch action failed) fails the same way, with that reason in the log, rather than being skipped. If the annotation appears on the first release after a grant, the grant did not survive the binary replacement: re-grant and restart as above, and check that `codesign -dv ~/nativelink/nativelink` still shows `TeamIdentifier=6ZYE3S7J62` and identifier `com.brianduff.nativelink`.
+
+### N9. Drain, post-eviction check, and teardown of an Azure Spot worker (Linux)
+
+Azure Spot workers (`horza`, `balveda`) are outside `release/hosts.json`, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, and `CI_LINUX_SANDBOX_STATUS_URLS`, and run no Buildkite agent.
+
+- **Planned maintenance or binary upgrade:** run the L7 shell block with `RESUME=0` (keep its `set -euo pipefail`), draining the worker via `headcrash`'s loopback admin API as in L7 (`POST /admin/scheduler/MAIN_SCHEDULER/set_drain_worker/<worker_id>/1`, wait for `running_actions == 0`), stop `nativelink-worker.service`, apply the update (for a NativeLink fleet upgrade, repeat J20 with the newly approved `<build>-<commit>` bundle while stopped), produce a new routing attestation and re-run J24's admission check, start `nativelink-worker.service`, then run `~/.config/ci-runbook/spot-requalify.sh <host>` to probe and release it.
+- **Involuntary Spot eviction recovery:** when Azure preempts (`Deallocate`) a Spot VM, `headcrash` evicts the silent worker after `worker_timeout_s` (30 s). Check `hub-health.sh` on `headcrash` (`forced evictions` must stay `<= 2` per 600 s; if repeated rapid preemption flaps the VM more than twice in 10 minutes, leave the VM deallocated until capacity stabilizes so `hub-health.sh` is not tripped). After starting/reallocating the VM, run L8's post-reallocation check (`findmnt /mnt/ephemeral`, `.ready`, active units), then `~/.config/ci-runbook/spot-requalify.sh <host>`. The rejoined worker stays quarantined, and takes no ordinary tests, until that passes.
+- **Hub restart or rollout:** the live spillover switch returns to its config default and every Spot worker reconnects quarantined. Produce a new routing attestation (J24), repeat J26, then run `~/.config/ci-runbook/spot-requalify.sh <host>` for each Spot host.
+- **Take Spot out of use quickly:** use J26's off switch. Tests stay on local workers, and the VMs can stay connected.
+- **Permanent teardown:**
+  1. If the VM is online and registered with `headcrash`, run L7 with `RESUME=0` (`running_actions == 0` and removal verified); only after that shell succeeds, disable its user units so a late reboot cannot rejoin:
+     ```sh
+     ssh <host> 'export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user disable --now nativelink-worker.service nativelink-sandbox-sync.timer nativelink-sandbox-status.service'
+     ```
+  2. Confirm `headcrash` no longer lists `<host>` in `/admin/scheduler/MAIN_SCHEDULER/workers` and `hub-health.sh` reports `healthy`.
+  3. Confirm no repository or fleet state references `<host>` (`release/hosts.json`, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, and Linux agents' `/etc/buildkite-agent/hooks/environment`).
+  4. Log the node out of Tailscale (`ssh <host> 'sudo tailscale logout'`), delete `<host>` in the Tailscale admin console (and Beszel, if added), remove `~/.ssh/config.d/ci-<host>` on the laptop, and only then delete the Azure resources with N10.
+
+### N10. Delete an Azure Spot VM and everything it costs (Linux)
+
+Deletes `<host>`'s resource group, `ci-spot-<host>`: the VM, OS disk, public IP, network and cost alert. This cannot be undone, and the OS disk goes with it. The other Spot VM has its own group and is not touched. If the worker was ever connected to the hub, do N9's permanent teardown first. If it only got as far as the network checks, log it out of Tailscale (`ssh <host> 'sudo tailscale logout'`), then delete `<host>` in the Tailscale admin console and `~/.ssh/config.d/ci-<host>` on the laptop.
+
+Run the block once as it stands: it lists every resource it would delete and stops. Check the list, put the phrase it prints in `CONFIRM` and run it again. The phrase depends on the list, so it stops working if the contents of the group change in between. The block refuses a group that this runbook did not make or that holds anything not named after `<host>`. After deleting, it checks that nothing of `<host>`'s is left in the subscription.
+
+```sh
+HOST='<host>' CONFIRM='' python3 - <<'PY'
+import hashlib, json, os, re, subprocess, sys, time
+SUB, host = 'Boss', os.environ['HOST']
+assert re.fullmatch(r'[a-z]+', host), f'bad host name {host!r}'
+group = f'ci-spot-{host}'
+budget = ('--resource-group', group, '--budget-name', f'{group}-monthly')
+
+def az(*args, missing_ok=False):
+    run = subprocess.run(['az', *args, '--subscription', SUB, '--only-show-errors', '-o', 'json'], stdout=subprocess.PIPE, text=True)
+    if missing_ok and run.returncode == 3:  # the CLI's "not found" exit code
+        return None
+    if run.returncode:
+        sys.exit(f'STOP: az {" ".join(args[:3])} failed (exit {run.returncode})')
+    return json.loads(run.stdout) if run.stdout.strip() else None
+
+def leftovers():
+    """Anything of this host's, anywhere in the subscription."""
+    return sorted(r['id'] for r in az('resource', 'list')
+                  if r['resourceGroup'].lower() == group or (r.get('tags') or {}).get('ci-host') == host)
+
+if az('group', 'exists', '--name', group):
+    if (az('group', 'show', '--name', group).get('tags') or {}).get('ci-host') != host:
+        sys.exit(f'STOP: {group} is not tagged ci-host={host}; it was not made by this runbook')
+    resources = az('resource', 'list', '--resource-group', group)
+    foreign = [r['id'] for r in resources if not re.fullmatch(re.escape(host) + r'([-_/].*)?', r['name'], re.IGNORECASE)]
+    if foreign:
+        sys.exit('STOP: the group holds resources that are not named after this host:\n  ' + '\n  '.join(foreign))
+    has_budget = az('consumption', 'budget', 'show-with-rg', *budget, missing_ok=True) is not None
+    listing = sorted(f"{r['type']}  {r['name']}" for r in resources)
+    listing += [f'Microsoft.Consumption/budgets  {group}-monthly'] * has_budget + [f'Resource group  {group}']
+    print(f'Will permanently delete from subscription {SUB}:')
+    print('\n'.join('  ' + line for line in listing))
+    phrase = f"delete {host} {hashlib.sha256(chr(10).join(listing).encode()).hexdigest()[:6]}"
+    if os.environ['CONFIRM'] != phrase:
+        sys.exit(f"NOT CONFIRMED, nothing was deleted. To delete all of the above, set CONFIRM='{phrase}' and run this again.")
+    if has_budget:
+        az('consumption', 'budget', 'delete-with-rg', *budget)
+    az('group', 'delete', '--name', group, '--yes')
+else:
+    print(f'Resource group {group} does not exist; checking for leftovers')
+
+for attempt in range(10):  # Azure's resource list can lag behind a deletion
+    left = leftovers()
+    if not left:
+        break
+    time.sleep(15)
+if left or az('group', 'exists', '--name', group):
+    sys.exit('STOP: still present, and possibly charged:\n  ' + '\n  '.join(left or [group]))
+print('AZURE_TEARDOWN_OK', host)
+PY
+```
+
+Charges already incurred can still appear on the bill for a day or two. Azure may also have created a `NetworkWatcherRG` group for the subscription; it is shared by both VMs, so leave it alone.
 
 ## O. Open remediation (current hosts)
 

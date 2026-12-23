@@ -1,6 +1,6 @@
 # Linux CI agent host runbook
 
-For standing up a **new** Linux agent from scratch, including on GCE, see [`gce-agent-runbook.md`](gce-agent-runbook.md).
+For standing up a **new** Linux agent from scratch, including on GCE, see [`gce-agent-runbook.md`](gce-agent-runbook.md). For interactive host onboarding across macOS, local Linux mini PCs, and Azure Spot Linux remote-execution workers, see [`../tools/remote-execution/runbooks/ci-worker-runbook.md`](../tools/remote-execution/runbooks/ci-worker-runbook.md) (`bazel run //tools/remote-execution/runbooks:serve`).
 
 This runbook documents the configuration of the Linux hosts backing the `bazel-any` Buildkite queue, and the maintenance procedures for touching them safely. It exists because a 2026-07-27 incident (below) cost hours to diagnose purely because none of this was written down anywhere durable — it lived only in a person's head and in an incident thread.
 
