@@ -21,6 +21,22 @@ py_test(
 )
 
 py_library(
+    name = "fake_commands",
+    testonly = True,
+    srcs = ["fake_commands.py"],
+    imports = ["."],
+)
+
+py_test(
+    name = "fake_commands_test",
+    size = "small",
+    srcs = ["fake_commands_test.py"],
+    imports = ["."],
+    main = "fake_commands_test.py",
+    deps = [":fake_commands"],
+)
+
+py_library(
     name = "runbook_snippets",
     testonly = True,
     srcs = ["runbook_snippets.py"],
@@ -36,6 +52,7 @@ py_test(
     imports = ["."],
     main = "azure_spot_vm_lifecycle_test.py",
     deps = [
+        ":fake_commands",
         ":runbook_snippets",
         ":serve",
     ],
@@ -54,6 +71,7 @@ py_test(
     imports = ["."],
     main = "azure_spot_walkthrough_test.py",
     deps = [
+        ":fake_commands",
         ":runbook_snippets",
         ":serve",
     ],

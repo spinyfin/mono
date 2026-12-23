@@ -24,6 +24,7 @@ import types
 import unittest
 from unittest import mock
 
+from fake_commands import write_fake_command
 from runbook_snippets import extract_python_heredocs, step_code_texts
 import serve
 
@@ -238,9 +239,7 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
         self.assertNotIn("unmount", recorded)
 
     def _fake_command(self, name: str, body: str) -> None:
-        path = self.tmp / name
-        path.write_text("#!" + sys.executable + "\nimport json, os, sys\n" + body)
-        path.chmod(0o755)
+        write_fake_command(self.tmp, name, body)
 
     def _run_bash(self, code: str, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(

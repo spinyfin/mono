@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 
+from fake_commands import write_fake_command
 from runbook_snippets import extract_python_heredocs, python_heredocs
 import serve
 
@@ -144,9 +145,7 @@ class AzureVmLifecycleTest(unittest.TestCase):
         self._world()
 
     def _fake(self, name: str, body: str) -> None:
-        path = self.tmp / name
-        path.write_text(f"#!{sys.executable} -IS\nimport json, os, sys\n{body}")
-        path.chmod(0o755)
+        write_fake_command(self.tmp, name, body)
 
     def _world(self, **changes: object) -> None:
         self.world_path.write_text(json.dumps({
