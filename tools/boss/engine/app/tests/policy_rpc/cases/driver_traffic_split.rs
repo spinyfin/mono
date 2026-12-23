@@ -590,6 +590,8 @@ async fn bedrock_allocation_flag_updates_live_routing_and_unset_restores_it() {
 
 #[tokio::test]
 async fn set_driver_pacing_override_updates_routing_and_publishes_to_subscribers() {
+    // The reply and subscriber snapshot must observe the same quota countdown.
+    let _clock = boss_engine_utils::epoch_time::NowGuard::set(boss_engine_utils::epoch_time::now_epoch_secs());
     let (state, _dir) = test_server_state();
     let caller = make_session_sink();
     let subscriber = make_session_sink();
