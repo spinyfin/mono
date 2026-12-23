@@ -16,6 +16,7 @@ rust_library(
         "//tools/boss/engine/driver:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/observation-contracts:__pkg__",
+        "//tools/boss/engine/propose-agent:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
         "//tools/boss/engine/worker-settings:__pkg__",
     ],

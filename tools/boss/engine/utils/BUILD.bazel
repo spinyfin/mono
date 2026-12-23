@@ -48,6 +48,7 @@ rust_library(
         "//tools/boss/engine/pane-summary:__pkg__",
         "//tools/boss/engine/pr-diff:__pkg__",
         "//tools/boss/engine/progression-network-gate:__pkg__",
+        "//tools/boss/engine/propose-agent:__pkg__",
         "//tools/boss/engine/rpc-read-admission:__pkg__",
         "//tools/boss/engine/rpc-reporting:__pkg__",
         "//tools/boss/engine/run-cost-capture:__pkg__",

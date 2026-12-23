@@ -1,0 +1,40 @@
+load("@mono_crates_rs//boss-engine-propose-agent:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+DEPS = [
+    "//tools/boss/command-runner",
+    "//tools/boss/engine/driver",
+    "//tools/boss/engine/run-cost-capture",
+    "//tools/boss/engine/utils",
+    "//tools/boss/engine/worker-bin",
+    "//tools/boss/protocol",
+]
+
+rust_library(
+    name = "propose-agent",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = ["src/guard.py"],
+    crate_name = "boss_engine_propose_agent",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "propose-agent_test",
+    size = "small",
+    compile_data = ["src/guard.py"],
+    crate = ":propose-agent",
+    edition = "2024",
+    deps = DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

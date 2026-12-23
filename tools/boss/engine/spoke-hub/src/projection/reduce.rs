@@ -375,6 +375,11 @@ fn proposal_request(proposal: &v1::Proposal) -> ProposalRequest {
             "review guides need a host-local git store and are not accepted from a spoke".into(),
         );
     }
+    if envelope.kind == ProposalKind::FindingDecision {
+        return ProposalRequest::Refused(
+            "finding decisions run on the engine host and are not accepted from a spoke".into(),
+        );
+    }
     ProposalRequest::Standard {
         kind: envelope.kind,
         payload: envelope.payload,

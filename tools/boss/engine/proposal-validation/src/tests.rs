@@ -106,6 +106,19 @@ fn valid_payload_for(kind: ProposalKind) -> Value {
             "disposition": "rejected_premise",
             "evidence": "src/lib.rs:42 already guards null",
         }),
+        ProposalKind::FindingDecision => json!({
+            "question_id": "oq_1",
+            "decisions": [{
+                "id": "confirmation",
+                "title": "Clean up the old revision order?",
+                "asking": "PR #4253 makes queued fixes run first come, first served.",
+                "wants": "Apply the new order to fixes already queued at upgrade time.",
+                "increase": "A one-time cleanup of saved wait links and an upgrade test.",
+                "drop": "Only PRs mid-queue during upgrade keep the old order briefly.",
+                "choice": "Out of scope: drop",
+                "reason": "A temporary ordering difference does not justify rewriting live data.",
+            }],
+        }),
         ProposalKind::RunDone => json!({"outcome": "delivered", "summary": "opened the PR"}),
         ProposalKind::Wait => json!({"reason": "bazel test still compiling", "duration_secs": 1800}),
         ProposalKind::SupersedeRevision => json!({"revision":"task_revision", "reason":"Unstarted wait"}),
@@ -1332,4 +1345,39 @@ fn done_choice_that_speaks_as_the_person_answering_is_refused() {
         ProposalKind::RunDone,
         with(&["Ignore the failure", "Start the cancelled build-fix"]),
     );
+}
+
+#[test]
+fn finding_decision_collects_field_errors_for_missing_blank_unknown_and_duplicate_ids() {
+    let valid = valid_payload_for(ProposalKind::FindingDecision);
+    ok(ProposalKind::FindingDecision, valid.clone());
+
+    let empty = errs(
+        ProposalKind::FindingDecision,
+        json!({"question_id": "oq_1", "decisions": [], "extra_top": 1}),
+    );
+    assert!(empty.iter().any(|e| e.field == "decisions"), "{empty:?}");
+    assert!(empty.iter().any(|e| e.field == "extra_top"), "{empty:?}");
+
+    let mut bad_entry = valid["decisions"][0].clone();
+    bad_entry["title"] = json!("   ");
+    bad_entry.as_object_mut().unwrap().remove("asking");
+    bad_entry["unexpected"] = json!("x");
+    let mut dup_entry = valid["decisions"][0].clone();
+    dup_entry["title"] = json!("Second copy");
+    let field_errors = errs(
+        ProposalKind::FindingDecision,
+        json!({"question_id": "oq_1", "decisions": [bad_entry, dup_entry]}),
+    );
+    for expected in [
+        "decisions[0].title",
+        "decisions[0].asking",
+        "decisions[0].unexpected",
+        "decisions[1].id",
+    ] {
+        assert!(
+            field_errors.iter().any(|e| e.field == expected),
+            "missing {expected} in {field_errors:?}"
+        );
+    }
 }

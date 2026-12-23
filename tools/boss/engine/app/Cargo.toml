@@ -17,6 +17,7 @@ boss-coordinator-thread-reconciler = { path = "../coordinator-thread-reconciler"
 boss-coordinator-threads-cli = { path = "../coordinator-threads-cli" }
 boss-bedrock-throttle = { path = "../bedrock-throttle" }
 boss-finding-decision = { path = "../finding-decision" }
+boss-engine-propose-agent = { path = "../propose-agent" }
 boss-spoke-adapter = { path = "../spoke-adapter" }
 boss-command-runner = { path = "../../command-runner" }
 boss-engine-runtime = { path = "../core/runtime" }

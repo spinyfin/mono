@@ -1816,6 +1816,19 @@ async fn every_kind_can_be_submitted() {
                 "disposition": "rejected_premise",
                 "evidence": "src/lib.rs:42 already guards null",
             }),
+            ProposalKind::FindingDecision => json!({
+                "question_id": "oq_1",
+                "decisions": [{
+                    "id": "confirmation",
+                    "title": "Clean up?",
+                    "asking": "PR changes order.",
+                    "wants": "Apply to queued items.",
+                    "increase": "Small cleanup.",
+                    "drop": "Temporary order difference.",
+                    "choice": "Accept",
+                    "reason": "Low impact.",
+                }],
+            }),
             ProposalKind::ReviewReport => {
                 json!({
                     "batch_id": "rvb_missing",
@@ -1897,6 +1910,16 @@ async fn every_kind_can_be_submitted() {
             assert_eq!(error.code, ProposalErrorCode::NotAccepted);
             assert!(
                 error.message.contains("not listed in this revision's description"),
+                "{}",
+                error.message
+            );
+            continue;
+        }
+        if kind == ProposalKind::FindingDecision {
+            let error = rejected(response);
+            assert_eq!(error.code, ProposalErrorCode::NotAccepted);
+            assert!(
+                error.message.contains("not a finding-decision run"),
                 "{}",
                 error.message
             );

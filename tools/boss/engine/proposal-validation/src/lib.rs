@@ -37,13 +37,14 @@ pub use boss_engine_planner_validation::{
 use boss_protocol::{
     ArchiveRevisionProposalPayload, AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
     CLEARABLE_BLOCK_REASONS, ClearSignalProposalPayload, DeferredScopeBlockerKind, DeferredScopeCategory,
-    DeferredScopeProposalPayload, DependProposalPayload, EffortEscalationProposalPayload, FindingDisposition,
-    FindingDispositionProposalPayload, FollowupTaskProposalPayload, PROPOSAL_CAP_PER_KIND_PER_EXECUTION,
-    PROPOSAL_CAP_TOTAL_PER_EXECUTION, PrCreatedProposalPayload, PrecursorProposalPayload, ProgressionQuestionCriterion,
-    ProjectPlan, ProjectPlanProposalPayload, ProjectPlanValidationContext, ProposalErrorCode, ProposalFieldError,
-    ProposalKind, ProposalSubmissionError, RedispatchProposalPayload, ReviewReportProposalPayload,
-    ReviewVerdictProposalPayload, ReviseProposalPayload, RunDoneOutcome, RunDoneProposalPayload,
-    UnblockProposalPayload, UndependProposalPayload, WAIT_MAX_DURATION_SECS, WaitProposalPayload,
+    DeferredScopeProposalPayload, DependProposalPayload, EffortEscalationProposalPayload, FindingDecisionEntry,
+    FindingDecisionProposalPayload, FindingDisposition, FindingDispositionProposalPayload, FollowupTaskProposalPayload,
+    PROPOSAL_CAP_PER_KIND_PER_EXECUTION, PROPOSAL_CAP_TOTAL_PER_EXECUTION, PrCreatedProposalPayload,
+    PrecursorProposalPayload, ProgressionQuestionCriterion, ProjectPlan, ProjectPlanProposalPayload,
+    ProjectPlanValidationContext, ProposalErrorCode, ProposalFieldError, ProposalKind, ProposalSubmissionError,
+    RedispatchProposalPayload, ReviewReportProposalPayload, ReviewVerdictProposalPayload, ReviseProposalPayload,
+    RunDoneOutcome, RunDoneProposalPayload, UnblockProposalPayload, UndependProposalPayload, WAIT_MAX_DURATION_SECS,
+    WaitProposalPayload,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -384,6 +385,15 @@ pub fn validate_payload_with_options(
                 finding_id: finding_id.unwrap_or_default(),
                 disposition: disposition.unwrap_or(FindingDisposition::RejectedPremise),
                 evidence: evidence.unwrap_or_default(),
+            })
+        }
+        ProposalKind::FindingDecision => {
+            let question_id = reader.required_text("question_id", MAX_SHORT_FIELD_CHARS);
+            let decisions = read_finding_decisions(&mut reader);
+            reader.finish()?;
+            to_json(&FindingDecisionProposalPayload {
+                question_id: question_id.unwrap_or_default(),
+                decisions,
             })
         }
         ProposalKind::RunDone => {
@@ -940,6 +950,83 @@ fn read_automation_outcome(reader: &mut PayloadReader<'_>) -> Option<AutomationO
             Some(AutomationOutcomeProposalPayload::Skip { reason })
         }
     }
+}
+
+fn read_finding_decisions(reader: &mut PayloadReader<'_>) -> Vec<FindingDecisionEntry> {
+    const ENTRY_FIELDS: &[(&str, usize)] = &[
+        ("id", MAX_SHORT_FIELD_CHARS),
+        ("title", MAX_SHORT_FIELD_CHARS),
+        ("asking", MAX_LONG_FIELD_CHARS),
+        ("wants", MAX_LONG_FIELD_CHARS),
+        ("increase", MAX_LONG_FIELD_CHARS),
+        ("drop", MAX_LONG_FIELD_CHARS),
+        ("choice", MAX_SHORT_FIELD_CHARS),
+        ("reason", MAX_LONG_FIELD_CHARS),
+    ];
+    let Some(raw) = reader.raw("decisions") else {
+        reader.error("decisions", "required field is missing");
+        return Vec::new();
+    };
+    let Some(items) = raw.as_array() else {
+        reader.error(
+            "decisions",
+            format!("expected an array of decision objects, got {}", json_type_name(raw)),
+        );
+        return Vec::new();
+    };
+    if items.is_empty() {
+        reader.error("decisions", "must list at least one decision");
+        return Vec::new();
+    }
+    let mut seen_ids = BTreeSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let Some(object) = item.as_object() else {
+            reader.error(
+                &format!("decisions[{index}]"),
+                format!("expected a JSON object, got {}", json_type_name(item)),
+            );
+            continue;
+        };
+        for key in object.keys() {
+            if !ENTRY_FIELDS.iter().any(|(known, _)| *known == key.as_str()) {
+                reader.error(
+                    &format!("decisions[{index}].{key}"),
+                    "unknown field for a finding decision entry",
+                );
+            }
+        }
+        let mut values = Vec::with_capacity(ENTRY_FIELDS.len());
+        for &(field, max_chars) in ENTRY_FIELDS {
+            let path = format!("decisions[{index}].{field}");
+            let parsed = match object.get(field).filter(|v| !v.is_null()) {
+                Some(value) => reader.text_from(&path, value, max_chars),
+                None => {
+                    reader.error(&path, "required field is missing");
+                    None
+                }
+            };
+            values.push(parsed.unwrap_or_default());
+        }
+        let id = values[0].clone();
+        if !id.is_empty() && !seen_ids.insert(id.clone()) {
+            reader.error(
+                &format!("decisions[{index}].id"),
+                format!("duplicate decision id `{id}`; return every decision once"),
+            );
+        }
+        out.push(FindingDecisionEntry {
+            id,
+            title: values[1].clone(),
+            asking: values[2].clone(),
+            wants: values[3].clone(),
+            increase: values[4].clone(),
+            drop: values[5].clone(),
+            choice: values[6].clone(),
+            reason: values[7].clone(),
+        });
+    }
+    out
 }
 
 /// Field-by-field reader over one payload object.

@@ -71,6 +71,7 @@ const NON_WORK_ITEM_ARG_IDS: &[&str] = &[
     "capability_id",
     "group_id",
     "revision_task_id",
+    "question_id", // operator_questions id (oq_…), not a work-item selector
 ];
 
 /// Full surface paths (`"subcmd … arg"`) for id-shaped args that are

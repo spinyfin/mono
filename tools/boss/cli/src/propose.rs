@@ -163,6 +163,13 @@ pub(crate) enum ProposeCommand {
     /// Example: `boss propose finding-disposition --finding f_1 --disposition
     /// rejected_premise --evidence "src/lib.rs:42 already guards null"`
     FindingDisposition(FindingDispositionArgs),
+    /// Submit plain-language finding-decision explanations and recommendations
+    /// for the pending operator question this short finding-decision run was
+    /// started for.
+    ///
+    /// Example: `boss propose finding-decision --question-id oq_abc --file
+    /// scratch/decisions.json`
+    FindingDecision(FindingDecisionArgs),
     /// Submit one structured outcome for every assigned review finding.
     ReviewOutcomes(ReviewOutcomesArgs),
     /// Declare that this run is finished — your terminal statement to the
@@ -728,6 +735,20 @@ pub(crate) struct ReviewVerdictArgs {
     common: IdempotencyArgs,
 }
 
+#[derive(Debug, Clone, Args)]
+pub(crate) struct FindingDecisionArgs {
+    /// Pending finding-decision operator question id this run was started for.
+    #[arg(long = "question-id")]
+    question_id: String,
+
+    /// Path to a JSON object carrying the `decisions` array.
+    #[arg(long = "file", value_name = "PATH")]
+    file: PathBuf,
+
+    #[command(flatten)]
+    common: IdempotencyArgs,
+}
+
 /// Exactly one of `--explanation` / `--explanation-file` supplies the labelled
 /// explanation. Grouped so `--answer-type` can require the pair without
 /// naming one flag.
@@ -1022,6 +1043,7 @@ pub(crate) enum ProposalKindArg {
     ReviewReport,
     ReviewVerdict,
     FindingDisposition,
+    FindingDecision,
     ReviewOutcomes,
     RunDone,
     Wait,
@@ -1052,6 +1074,7 @@ impl From<ProposalKindArg> for ProposalKind {
             ProposalKindArg::ReviewOutcomes => ProposalKind::ReviewOutcomes,
             ProposalKindArg::ReviewVerdict => ProposalKind::ReviewVerdict,
             ProposalKindArg::FindingDisposition => ProposalKind::FindingDisposition,
+            ProposalKindArg::FindingDecision => ProposalKind::FindingDecision,
             ProposalKindArg::RunDone => ProposalKind::RunDone,
             ProposalKindArg::Wait => ProposalKind::Wait,
             ProposalKindArg::Revise => ProposalKind::Revise,
@@ -1377,6 +1400,23 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
             .map_err(CliError::internal)?,
             args.common.idempotency_key,
         ),
+        ProposeCommand::FindingDecision(args) => {
+            let mut body = read_json_object_file("--file", args.file)?;
+            if let Some(object) = body.as_object_mut() {
+                match object.get("question_id") {
+                    None => {
+                        object.insert("question_id".to_owned(), serde_json::Value::String(args.question_id));
+                    }
+                    Some(existing) if existing.as_str() != Some(args.question_id.as_str()) => {
+                        return Err(CliError::usage(
+                            "question_id in --file does not match --question-id; omit question_id in --file or pass the same value",
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            (ProposalKind::FindingDecision, body, args.common.idempotency_key)
+        }
         ProposeCommand::Done(args) => {
             let criterion = args.criterion.clone();
             let same_as = args.same_as.clone();
@@ -2174,6 +2214,8 @@ fn flag_hint_for_field(kind: ProposalKind, field: &str) -> Option<&'static str> 
         (ProposalKind::ReviewReport, "report") => Some("--body-file"),
         (ProposalKind::ReviewVerdict, "batch_id") => Some("--batch-id"),
         (ProposalKind::ReviewVerdict, "verdict") => Some("--verdict-file"),
+        (ProposalKind::FindingDecision, "question_id") => Some("--question-id"),
+        (ProposalKind::FindingDecision, _) => Some("--file"),
         (ProposalKind::ReviewOutcomes, "outcomes") => Some("--body-file"),
         (ProposalKind::RunDone, "outcome") => Some("--outcome"),
         (ProposalKind::RunDone, "summary") => Some("--summary"),
