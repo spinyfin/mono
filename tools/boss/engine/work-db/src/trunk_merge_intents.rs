@@ -210,8 +210,8 @@ impl WorkDb {
     /// work item a queue-level attention item attaches to — is stable
     /// across sweeps rather than hash-order dependent.
     ///
-    /// Tombstoned tasks are excluded outright (nothing to render or
-    /// remediate). Tasks that reached a terminal status are deliberately
+    /// Tombstoned tasks are excluded (nothing to render or remediate) unless
+    /// their submission still has to be withdrawn. Tasks that reached a terminal status are deliberately
     /// *included* so the poller can retire their now-moot intents; it
     /// filters them out before deciding which queues to probe.
     ///
@@ -226,16 +226,19 @@ impl WorkDb {
         // `map_trunk_merge_intent` reads by ordinal, so the join's two extra
         // columns must land at index 13/14 and the intent's own must stay in
         // exactly their declared order.
-        let mut stmt = conn.prepare(
+        let ended_cards = crate::merge_end_withdrawal::ENABLED_SQL;
+        let mut stmt = conn.prepare(&format!(
             "SELECT i.id, i.work_item_id, i.pr_url, i.pr_number, i.repo, i.target_branch, i.status,
                     i.last_trunk_state, i.last_trunk_state_at, i.submit_count, i.created_at,
                     i.adopted_at_head_sha, i.adopted_at_check_completed_at,
                     t.product_id, t.status
              FROM trunk_merge_intents i
              JOIN tasks t ON t.id = i.work_item_id
-             WHERE i.status = 'active' AND t.deleted_at IS NULL
-             ORDER BY i.created_at ASC, i.id ASC",
-        )?;
+             WHERE i.status = 'active'
+               AND (t.deleted_at IS NULL
+                 OR (i.last_trunk_state = '{TRUNK_INTENT_WITHDRAW}' AND {ended_cards}))
+             ORDER BY i.created_at ASC, i.id ASC"
+        ))?;
         let rows = stmt.query_map([], |row| {
             Ok(ActiveTrunkMergeIntent {
                 intent: map_trunk_merge_intent(row)?,

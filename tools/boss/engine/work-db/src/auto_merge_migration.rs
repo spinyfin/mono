@@ -279,6 +279,7 @@ pub(crate) fn drop_for_upgrade_test(conn: &Connection) {
          DROP TRIGGER IF EXISTS auto_merge_decision_guard_revision_state;
          DROP TRIGGER IF EXISTS merge_intents_end_on_revision;
          DROP TRIGGER IF EXISTS merge_intents_end_automatic_on_head_move;
+         DROP TRIGGER IF EXISTS merge_intents_withdraw_submission_on_end;
          DROP TRIGGER IF EXISTS auto_merge_intent_lifecycle;",
     )
     .unwrap();
@@ -312,8 +313,12 @@ pub(crate) fn drop_for_upgrade_test(conn: &Connection) {
     .unwrap();
     crate::merge_intent_audit::migrate(conn).unwrap();
     conn.execute(
-        "DELETE FROM schema_migrations WHERE id IN (?1, '20261209_0145_auto_merge_decision_guards', ?2)",
-        [MIGRATION_ID, REVISION_HOLD_MIGRATION_ID],
+        "DELETE FROM schema_migrations WHERE id IN (?1, '20261209_0145_auto_merge_decision_guards', ?2, ?3)",
+        [
+            MIGRATION_ID,
+            REVISION_HOLD_MIGRATION_ID,
+            crate::merge_end_withdrawal::MIGRATION_ID,
+        ],
     )
     .unwrap();
 }

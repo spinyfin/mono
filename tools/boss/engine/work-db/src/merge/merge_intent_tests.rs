@@ -899,6 +899,7 @@ fn upgrading_to_lasting_endings_keeps_sentences_and_marks_history_traced() {
             "merge_intents_end_automatic_on_head_move",
             "merge_intents_end_on_revision",
             "merge_intents_follow_task",
+            "merge_intents_withdraw_submission_on_end",
         ],
         "the card-clearing head-move trigger is gone, dequeue-clear remains, and the board journal is whole"
     );

@@ -1030,6 +1030,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::merge_intent_continuation::migrate_review_attempts,
         },
         Migration {
+            id: crate::merge_end_withdrawal::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::merge_end_withdrawal::migrate,
+        },
+        Migration {
             id: crate::merge_request_ended::MIGRATION_ID.into(),
             legacy_version: None,
             apply: crate::merge_request_ended::migrate,

@@ -361,6 +361,14 @@ fn is_terminal_task_status(status: &str) -> bool {
     matches!(status, "done" | "archived")
 }
 
+/// An archived card's request was ended, but its Trunk submission is still
+/// live: it has to be cancelled remotely, not just forgotten locally.
+fn still_owes_withdrawal(ctx: &TrunkSweepContext<'_>, member: &ActiveTrunkMergeIntent) -> bool {
+    member.task_status == "archived"
+        && is_withdrawing(member)
+        && ctx.work_db.merge_request_end_withdraws_submission().unwrap_or(true)
+}
+
 /// Backoff before the next `getQueue` after `consecutive_failures`
 /// consecutive failures (1-based): 30 s, 60 s, 120 s, 240 s, then capped
 /// at 5 min.
@@ -579,7 +587,7 @@ impl TrunkQueueProbe {
         let mut product_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for intent in intents {
             product_ids.insert(intent.product_id.clone());
-            if is_terminal_task_status(&intent.task_status) {
+            if is_terminal_task_status(&intent.task_status) && !still_owes_withdrawal(ctx, &intent) {
                 retire_moot_intent(ctx, &intent, &mut outcome);
                 continue;
             }

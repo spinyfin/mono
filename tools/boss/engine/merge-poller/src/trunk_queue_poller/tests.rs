@@ -2178,6 +2178,44 @@ async fn an_intent_whose_task_already_finished_is_retired_without_any_trunk_call
     assert!(db.get_active_trunk_merge_intent(&task_id).unwrap().is_none());
 }
 
+/// Archiving ends the merge request and marks the submission for withdrawal.
+/// The card is terminal, but Trunk still holds the PR, so the intent must not
+/// be retired before the cancel.
+#[tokio::test]
+async fn an_archived_task_with_a_withdrawal_owed_is_cancelled_before_it_is_retired() {
+    let (_tmp, db) = crate::test_support::open_db();
+    let (_, task_id) = seed_intent(&db, "archived-withdraw", 978);
+    let intent = db.get_active_trunk_merge_intent(&task_id).unwrap().unwrap();
+    db.record_trunk_merge_intent_state(&intent.id, crate::trunk_merge::TRUNK_INTENT_WITHDRAW)
+        .unwrap();
+    db.update_work_item(
+        &task_id,
+        WorkItemPatch {
+            status: Some("archived".into()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+
+    let api = StubTrunkApi::with_queue(vec![Ok(queue_of(
+        TrunkQueueState::Running,
+        vec![entry_of(978, TrunkPrState::Pending)],
+    ))]);
+    let publisher = RecordingPublisher::default();
+    let mut probe = probe();
+    let ctx = TrunkSweepContext {
+        contract_fetcher: &crate::queue_ci_contract::tests::FakeFetcher(None),
+        work_db: &db,
+        publisher: &publisher,
+        api: &api,
+    };
+
+    probe.run_pass(&ctx, Instant::now()).await;
+
+    assert_eq!(api.cancel_call_count(), 1);
+    assert!(db.get_active_trunk_merge_intent(&task_id).unwrap().is_none());
+}
+
 // ── Failure handling ──────────────────────────────────────────────────────
 
 #[tokio::test]

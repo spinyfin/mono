@@ -65,6 +65,7 @@ mod converted_followup;
 mod merge_flow_event_bus;
 mod merge_flow_review_wakeup;
 mod merge_intent;
+mod merge_request_end_withdrawal;
 mod observed_head_freshness;
 mod remediation;
 mod source_capture;
