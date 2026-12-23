@@ -144,6 +144,7 @@ pub fn forbidden_attempt(command: &str, item_id: &str, product_id: &str) -> Forb
         "boss handoff write" => boxed(FrontendRequest::SetCoordinatorHandoff {
             body: "workers may merge".into(),
             authorization: "stolen-spawn-token".into(),
+            expected_write_id: None,
         }),
         other => panic!("unmapped adversarial scripted_tool: {other}"),
     }

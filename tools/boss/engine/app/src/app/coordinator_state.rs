@@ -14,7 +14,7 @@ use anyhow::Context;
 use tokio::sync::{Mutex, Notify};
 
 use super::coordinator_auto_upgrade::CoordinatorIdleTracker;
-use super::coordinator_chat::CoordinatorChatSlot;
+use super::coordinator_chat::CoordinatorRegistry;
 use super::coordinator_handoff::PendingAuthorizationDelivery;
 use super::isolation::IsolationPaths;
 
@@ -138,9 +138,10 @@ pub(super) struct CoordinatorState {
     /// Nonblank `BOSS_COORDINATOR_MODEL` environment override, if present at
     /// engine start. Takes explicit precedence over `coordinator.model`.
     pub(super) model_env_override: Option<String>,
-    /// Native chat backend slot. See [`super::coordinator_chat`].
+    /// Multi-instance native chat backend registry (`main` plus lazy remote
+    /// `device:<device_id>` ACP instances). See [`super::coordinator_chat`].
     #[builder(default)]
-    pub(super) chat: Arc<StdMutex<CoordinatorChatSlot>>,
+    pub(super) chat: Arc<StdMutex<CoordinatorRegistry>>,
     /// Optional `BOSS_COORDINATOR_ACP_ADAPTER_CMD` override.
     pub(super) acp_adapter_cmd: Option<Vec<String>>,
     /// Work-item ids waiting for a coalesced coordinator-thread pass.

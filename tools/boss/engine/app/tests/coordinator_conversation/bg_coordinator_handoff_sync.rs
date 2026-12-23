@@ -220,6 +220,7 @@ async fn write_interactive_handoff(state: &TestServer, body: &str) -> String {
         FrontendRequest::SetCoordinatorHandoff {
             body: body.to_owned(),
             authorization: auth,
+            expected_write_id: None,
         },
     )
     .await;
@@ -525,6 +526,7 @@ async fn background_coordinator_has_readonly_handoff_access_and_neither_bg_nor_w
         FrontendRequest::SetCoordinatorHandoff {
             body: "direct bg hijack".into(),
             authorization: real_interactive_auth.clone(),
+            expected_write_id: None,
         },
     )
     .await;

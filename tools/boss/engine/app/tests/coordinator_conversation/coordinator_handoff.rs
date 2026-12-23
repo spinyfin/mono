@@ -115,6 +115,7 @@ async fn set(state: &TestServer, body: &str) -> FrontendEvent {
         FrontendRequest::SetCoordinatorHandoff {
             body: body.to_owned(),
             authorization: state.work_db.coordinator_handoff_authorization().unwrap().unwrap(),
+            expected_write_id: None,
         },
     )
     .await;
@@ -177,6 +178,7 @@ async fn write_as(state: &TestServer, peer: Option<libc::pid_t>, authorization: 
         FrontendRequest::SetCoordinatorHandoff {
             body: "unauthorized replacement".to_owned(),
             authorization: authorization.to_owned(),
+            expected_write_id: None,
         },
     )
     .await;

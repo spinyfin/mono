@@ -142,8 +142,8 @@ fn is_non_work_item_surface(surface: &str) -> bool {
     if surface.contains("probe") || surface.ends_with(" host_id") {
         return true;
     }
-    // Engine-held reset / authorization-delivery id, not a work-item selector.
-    if surface == "handoff verify id" {
+    // Engine-held reset / authorization-delivery / handoff CAS write ids, not work-item selectors.
+    if surface == "handoff verify id" || surface == "handoff write expected_write_id" {
         return true;
     }
     // Coordinator thread namespace (`thr_…` or thread title), not work-item T/P short ids.

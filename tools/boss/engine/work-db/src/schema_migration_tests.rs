@@ -551,6 +551,7 @@ fn coordinator_history_migration_creates_tables_indexes_and_fts_on_upgrade() {
              DROP TABLE coordinator_history_turn_products;
              DROP TABLE coordinator_history_turns;
              DROP TABLE coordinator_history_sessions;
+             DELETE FROM schema_migrations WHERE id = '20261223_1015_coordinator_history_instance_id';
              DELETE FROM schema_migrations WHERE id = '20261215_0403_coordinator_history';",
         )
         .unwrap();
@@ -581,7 +582,57 @@ fn coordinator_history_migration_creates_tables_indexes_and_fts_on_upgrade() {
             )
             .unwrap();
         assert_eq!(applied, 1);
+        assert!(
+            super::super::table_has_column(&conn, "coordinator_history_sessions", "instance_id").unwrap(),
+            "upgraded coordinator_history_sessions must gain instance_id"
+        );
     }
     drop(upgraded);
+
+    // Also verify an existing pre-instance_id database backfills rows to 'main'.
+    let pre_instance = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
+    {
+        let conn = pre_instance.connect().unwrap();
+        conn.execute_batch(
+            "DELETE FROM schema_migrations WHERE id = '20261223_1015_coordinator_history_instance_id';
+             DROP INDEX IF EXISTS idx_coord_hist_sessions_instance;
+             CREATE TABLE coordinator_history_sessions_old (
+                 session_id          TEXT PRIMARY KEY,
+                 source_kind         TEXT NOT NULL,
+                 generation_id       TEXT UNIQUE,
+                 provider_session_id TEXT,
+                 driver              TEXT NOT NULL,
+                 spawn_token         TEXT,
+                 start_reason        TEXT,
+                 handoff_write_id    TEXT,
+                 source_key          TEXT NOT NULL UNIQUE,
+                 started_at          INTEGER NOT NULL,
+                 ended_at            INTEGER
+             );
+             INSERT INTO coordinator_history_sessions_old VALUES (
+                 'gen:legacy', 'chat_generation', 'legacy', NULL, 'claude', 'tok', NULL, NULL, 'gen:legacy', 1000, NULL
+             );
+             PRAGMA foreign_keys = OFF;
+             DROP TABLE coordinator_history_sessions;
+             ALTER TABLE coordinator_history_sessions_old RENAME TO coordinator_history_sessions;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+        assert!(!super::super::table_has_column(&conn, "coordinator_history_sessions", "instance_id").unwrap());
+    }
+    drop(pre_instance);
+
+    let migrated = crate::test_support::open_with_cached_schema(path).unwrap();
+    let conn = migrated.connect().unwrap();
+    let instance_id: String = conn
+        .query_row(
+            "SELECT instance_id FROM coordinator_history_sessions WHERE session_id = 'gen:legacy'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(instance_id, "main");
+    drop(conn);
+    drop(migrated);
     drop(dir);
 }

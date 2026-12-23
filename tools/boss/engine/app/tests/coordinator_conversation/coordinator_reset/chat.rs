@@ -205,6 +205,7 @@ async fn chat_handoff_write_replaces_coordinator_with_fresh_brief() {
         FrontendRequest::SetCoordinatorHandoff {
             body: "- fresh facts from chat coordinator".to_owned(),
             authorization: auth,
+            expected_write_id: None,
         },
     )
     .await;
@@ -314,6 +315,7 @@ async fn chat_reset_made_mid_turn_waits_for_active_turn_then_succeeds() {
         FrontendRequest::SetCoordinatorHandoff {
             body: "- saved after mid-turn reset".to_owned(),
             authorization: f.state.work_db.coordinator_handoff_authorization().unwrap().unwrap(),
+            expected_write_id: None,
         },
     )
     .await;
@@ -861,6 +863,7 @@ async fn chat_idle_auto_upgrade_replaces_coordinator_with_fresh_handoff_and_appe
         FrontendRequest::SetCoordinatorHandoff {
             body: "- fresh handoff before idle auto-upgrade".to_owned(),
             authorization: auth,
+            expected_write_id: None,
         },
     )
     .await;
@@ -1185,6 +1188,7 @@ async fn chat_idle_auto_upgrade_aborts_when_handoff_turn_stays_open_after_write(
         FrontendRequest::SetCoordinatorHandoff {
             body: "- handoff written while turn stays active".to_owned(),
             authorization: auth,
+            expected_write_id: None,
         },
     )
     .await;
@@ -1304,6 +1308,7 @@ async fn chat_idle_auto_upgrade_aborts_without_losing_operator_message_sent_duri
         FrontendRequest::SetCoordinatorHandoff {
             body: "- handoff written while operator queued a message".to_owned(),
             authorization: auth,
+            expected_write_id: None,
         },
     )
     .await;
@@ -1411,6 +1416,7 @@ async fn chat_idle_auto_upgrade_aborts_when_desired_backend_switches_to_terminal
         FrontendRequest::SetCoordinatorHandoff {
             body: "- handoff before backend flip".to_owned(),
             authorization: auth,
+            expected_write_id: None,
         },
     )
     .await;

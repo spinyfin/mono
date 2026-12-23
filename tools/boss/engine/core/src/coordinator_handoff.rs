@@ -379,6 +379,8 @@ pub fn handoff_view(
     CoordinatorHandoffView::builder()
         .age_secs(now_epoch_secs.saturating_sub(handoff.written_at))
         .body(handoff.body.clone())
+        .write_id(handoff.write_id.clone())
+        .writer_instance_id(handoff.writer_instance_id.clone())
         .writer_spawn_token(handoff.writer_spawn_token.clone())
         .written_at(handoff.written_at)
         .written_at_iso8601(format_epoch_iso8601(handoff.written_at))
@@ -386,6 +388,22 @@ pub fn handoff_view(
             !handoff.writer_spawn_token.is_empty() && current_spawn_token == Some(handoff.writer_spawn_token.as_str()),
         )
         .build()
+}
+
+/// Format the `[Boss handoff update ...]` notice queued onto sibling live
+/// coordinator instances when another instance advances `coordinator.handoff`.
+pub fn compose_sibling_handoff_delta(handoff: &CoordinatorHandoff, now_epoch_secs: i64) -> String {
+    let written = when(handoff.written_at, now_epoch_secs);
+    format!(
+        "[Boss handoff update write_id={write_id} from={instance_id}]\n\
+         Another coordinator instance ({instance_id}) updated `coordinator.handoff` ({written}). \
+         Treat this as the current operator-stated handoff and pass `--expected-write-id {write_id}` \
+         on your next `boss handoff write`:\n\
+         --- handoff begins ---\n{body}\n--- handoff ends ---\n",
+        write_id = handoff.write_id,
+        instance_id = handoff.writer_instance_id,
+        body = handoff.body.trim_end(),
+    )
 }
 
 /// Everything [`compose_start_brief`] needs; kept as a struct so the
@@ -885,6 +903,7 @@ mod tests {
             body: "- greyarea is shut down (operator, 19:22 PDT)\n- tmux hosting re-enabled\n".to_owned(),
             written_at,
             writer_spawn_token: writer.to_owned(),
+            writer_instance_id: "main".to_owned(),
         })
     }
 
@@ -929,6 +948,7 @@ mod tests {
             write_id: String::new(),
             written_at: NOW - 240,
             writer_spawn_token: "token-a".to_owned(),
+            writer_instance_id: "main".to_owned(),
         };
         let view = handoff_view(&handoff, Some("token-a"), NOW);
         assert!(view.written_by_current_session);

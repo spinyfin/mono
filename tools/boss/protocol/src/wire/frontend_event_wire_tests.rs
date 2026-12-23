@@ -1668,6 +1668,14 @@ fn tag_cases_6() -> Vec<TagCase> {
             expected_tag: "coordinator_handoff_set",
         },
         TagCase {
+            label: "CoordinatorHandoffConflict",
+            event: FrontendEvent::CoordinatorHandoffConflict {
+                current_write_id: "write-2".into(),
+                current_body: "- latest operator note".into(),
+            },
+            expected_tag: "coordinator_handoff_conflict",
+        },
+        TagCase {
             label: "CoordinatorGuidanceList",
             event: FrontendEvent::CoordinatorGuidanceList {
                 guidance: vec![
@@ -2662,6 +2670,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::CoordinatorConversationResult { .. }
         | FrontendEvent::CoordinatorHandoffResult { .. }
         | FrontendEvent::CoordinatorHandoffSet { .. }
+        | FrontendEvent::CoordinatorHandoffConflict { .. }
         | FrontendEvent::CoordinatorResetRequestStatus { .. }
         | FrontendEvent::CoordinatorThreadsResult { .. }
         | FrontendEvent::CoordinatorGuidanceList { .. }

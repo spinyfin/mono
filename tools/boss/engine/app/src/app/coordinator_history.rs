@@ -123,11 +123,20 @@ pub(super) fn coordinator_chat_media_root(server_state: &ServerState) -> Option<
 /// Snapshot current session provenance (`driver`, `spawn_token`,
 /// `CoordinatorStartReason`, `handoff_write_id`, `started_at_ms`) when a live
 /// `ChatService` is installed or adopted.
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn live_session_metadata(server_state: &ServerState, generation_id: &str) -> CoordinatorHistorySessionInput {
+    live_session_metadata_for_instance(server_state, boss_work_db::MAIN_COORDINATOR_INSTANCE_ID, generation_id)
+}
+
+pub(super) fn live_session_metadata_for_instance(
+    server_state: &ServerState,
+    instance_id: &str,
+    generation_id: &str,
+) -> CoordinatorHistorySessionInput {
     let now_ms = now_epoch_ms();
     let record = server_state
         .work_db
-        .coordinator_tmux_record()
+        .coordinator_tmux_record_for_instance(instance_id)
         .ok()
         .flatten()
         .filter(|r| r.chat_generation_id.as_deref() == Some(generation_id));
@@ -148,6 +157,7 @@ pub(super) fn live_session_metadata(server_state: &ServerState, generation_id: &
     let session_id = format!("gen:{generation_id}");
     CoordinatorHistorySessionInput::builder()
         .session_id(session_id.clone())
+        .instance_id(instance_id)
         .source_kind(COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION)
         .generation_id(generation_id)
         .driver(driver)
@@ -174,6 +184,7 @@ pub(super) async fn capture_send_selected_product(server_state: &ServerState, cl
             .chat
             .lock()
             .expect("coordinator_chat lock")
+            .main_mut()
             .send_products
             .record(client_message_id.to_owned(), product_id);
     }
@@ -266,11 +277,21 @@ pub struct LiveHistoryArchiver {
 }
 
 impl LiveHistoryArchiver {
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
     pub(super) fn new(server_state: Arc<ServerState>, generation_id: &str) -> (Self, tokio::task::JoinHandle<()>) {
+        Self::new_for_instance(server_state, boss_work_db::MAIN_COORDINATOR_INSTANCE_ID, generation_id)
+    }
+
+    pub(super) fn new_for_instance(
+        server_state: Arc<ServerState>,
+        instance_id: &str,
+        generation_id: &str,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
         let snapshot = ArchiveSnapshot {
-            session: live_session_metadata(&server_state, generation_id),
+            session: live_session_metadata_for_instance(&server_state, instance_id, generation_id),
             generation_dir: server_state
-                .coordinator_chat_store_root()
+                .coordinator_chat_store_root_for_instance(instance_id)
                 .map(|root| root.join(generation_id)),
             items: Vec::new(),
             thread_bindings: BTreeMap::new(),
@@ -517,7 +538,7 @@ impl ArchiveSnapshot {
         let work_db = &server_state.work_db;
         let redactor = server_state.conversation_redactor();
         let authorization = work_db
-            .coordinator_handoff_authorization()
+            .coordinator_handoff_authorization_for_instance(&self.session.instance_id)
             .context("fail-closed: loading history authorization")?;
         if authorization != progress.redaction.authorization {
             progress.redaction.items.clear();
@@ -602,8 +623,9 @@ impl ArchiveSnapshot {
             .chat
             .lock()
             .expect("coordinator_chat lock")
-            .send_products
-            .snapshot();
+            .slot(&self.session.instance_id)
+            .map(|slot| slot.send_products.snapshot())
+            .unwrap_or_default();
         let inputs = build_turn_inputs(
             work_db,
             index,
@@ -786,8 +808,8 @@ pub(super) async fn run_startup_history_import(
         .chat
         .lock()
         .expect("coordinator_chat lock")
-        .test_history_import_override
-        .clone();
+        .main()
+        .and_then(|slot| slot.test_history_import_override.clone());
     #[cfg(not(any(test, feature = "test-support")))]
     let test_overrides: Option<()> = None;
 

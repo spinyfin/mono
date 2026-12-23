@@ -202,6 +202,9 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                     } else {
                         coordinator_supervisor_state.clear_boss_pid();
                     }
+                    coordinator_supervisor_state
+                        .refresh_secondary_coordinator_pids(&tmux)
+                        .await;
                     // Capture runs in the background so a slow transcript read
                     // never delays attach and liveness handling.
                     coordinator_supervisor_state.spawn_coordinator_usage_refresh();

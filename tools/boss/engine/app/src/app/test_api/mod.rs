@@ -59,7 +59,7 @@ use super::ServerState;
 
 pub use super::app_session::{APP_CHANNEL_UNHEALTHY_STREAK, AppSessionHandle};
 pub use super::broker_publisher::BrokerExecutionPublisher;
-pub use super::coordinator_chat::CoordinatorChatSlot;
+pub use super::coordinator_chat::{CoordinatorChatSlot, CoordinatorRegistry};
 pub use super::pane_ops::RetirePaneError;
 pub use super::process_signals::{current_parent_pid, pid_is_alive};
 pub use super::tmux_teardown::ServerStatePaneReleaser;
@@ -129,7 +129,7 @@ pub struct TestCoordinator {
     pub handoff_written: Arc<tokio::sync::Notify>,
     pub attached_spawn_token: Arc<std::sync::Mutex<Option<String>>>,
     pub reset_in_flight: Arc<std::sync::atomic::AtomicBool>,
-    pub chat: Arc<std::sync::Mutex<CoordinatorChatSlot>>,
+    pub chat: Arc<std::sync::Mutex<CoordinatorRegistry>>,
     pub authorization_delivery_pending:
         Arc<std::sync::Mutex<Option<crate::app::coordinator_handoff::PendingAuthorizationDelivery>>>,
     pub model: String,

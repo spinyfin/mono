@@ -672,11 +672,19 @@ pub struct CoordinatorChatHistoricalItem {
     pub primary_product_id: Option<String>,
 }
 
+fn default_coordinator_instance_id() -> String {
+    "main".to_owned()
+}
+
 /// Session-boundary metadata for one session appearing in a history page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CoordinatorChatSessionDivider {
     pub session_id: String,
+    /// Coordinator instance id owning this session (`"main"` or `"device:<id>"`).
+    #[serde(default = "default_coordinator_instance_id")]
+    #[builder(default = default_coordinator_instance_id())]
+    pub instance_id: String,
     /// Coordinator driver (`"claude"` or `"codex"`).
     pub driver: String,
     /// Origin of this session (`"chat_generation"`, `"claude_transcript"`, or `"codex_transcript"`).

@@ -80,6 +80,8 @@ impl CoordinatorHistoryCursor {
 #[builder(on(String, into))]
 pub struct CoordinatorHistorySessionInput {
     pub session_id: String,
+    #[builder(default = crate::MAIN_COORDINATOR_INSTANCE_ID.to_owned())]
+    pub instance_id: String,
     pub driver: String,
     pub source_key: String,
     pub source_kind: String,
@@ -253,6 +255,7 @@ impl WorkDb {
                         spawn_token = COALESCE(spawn_token, ?3),
                         start_reason = COALESCE(start_reason, ?4),
                         handoff_write_id = COALESCE(handoff_write_id, ?5),
+                        instance_id = COALESCE(NULLIF(instance_id, ''), ?9),
                         started_at = CASE WHEN ?6 < started_at AND ?6 > 0 THEN ?6 ELSE started_at END,
                         ended_at = CASE
                             WHEN ?7 IS NULL THEN ended_at
@@ -270,6 +273,7 @@ impl WorkDb {
                     session.started_at_ms,
                     session.ended_at_ms,
                     session.provider_session_id.as_deref(),
+                    session.instance_id.as_str(),
                 ],
             )?;
             (existing_id, false)
@@ -278,8 +282,9 @@ impl WorkDb {
                 "INSERT INTO coordinator_history_sessions (
                      session_id, source_kind, generation_id, driver,
                      spawn_token, start_reason, handoff_write_id,
-                     source_key, started_at, ended_at, provider_session_id
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                     source_key, started_at, ended_at, provider_session_id,
+                     instance_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     session.session_id.as_str(),
                     session.source_kind.as_str(),
@@ -292,6 +297,7 @@ impl WorkDb {
                     session.started_at_ms,
                     session.ended_at_ms,
                     session.provider_session_id.as_deref(),
+                    session.instance_id.as_str(),
                 ],
             )?;
             (session.session_id.clone(), true)
@@ -546,6 +552,19 @@ impl WorkDb {
         thread_id: Option<&str>,
         limit: u32,
     ) -> Result<CoordinatorChatHistoryPage> {
+        self.fetch_coordinator_instance_history_page(before, product_id, thread_id, None, limit)
+    }
+
+    /// Fetch a chronological page of durable coordinator history items,
+    /// optionally scoped to `product_id`, `thread_id`, and/or `instance_id`.
+    pub fn fetch_coordinator_instance_history_page(
+        &self,
+        before: Option<&CoordinatorHistoryCursor>,
+        product_id: Option<&str>,
+        thread_id: Option<&str>,
+        instance_id: Option<&str>,
+        limit: u32,
+    ) -> Result<CoordinatorChatHistoryPage> {
         let effective_limit = if limit == 0 {
             DEFAULT_COORDINATOR_HISTORY_LIMIT
         } else {
@@ -562,6 +581,7 @@ impl WorkDb {
                     (SELECT MIN(i2.item_seq) FROM coordinator_history_items i2 WHERE i2.turn_uid = i.turn_uid)
                FROM coordinator_history_items i
                JOIN coordinator_history_turns t ON t.turn_uid = i.turn_uid
+               JOIN coordinator_history_sessions s ON s.session_id = i.session_id
               WHERE 1 = 1",
         );
         let mut bound: Vec<SqlValue> = Vec::new();
@@ -598,6 +618,12 @@ impl WorkDb {
                     WHERE ti.item_uid = i.item_uid AND ti.thread_id = ?{p})"
             ));
             bound.push(SqlValue::Text(thread_id.to_owned()));
+        }
+
+        if let Some(instance_id) = instance_id.filter(|id| !id.trim().is_empty()) {
+            let p = bound.len() + 1;
+            sql.push_str(&format!(" AND s.instance_id = ?{p}"));
+            bound.push(SqlValue::Text(instance_id.to_owned()));
         }
 
         let limit_param = bound.len() + 1;
@@ -702,7 +728,7 @@ impl WorkDb {
             let mut sess_stmt = tx.prepare(&format!(
                 "SELECT session_id, source_kind, generation_id, driver,
                         spawn_token, start_reason, handoff_write_id,
-                        started_at, ended_at
+                        started_at, ended_at, instance_id
                    FROM coordinator_history_sessions
                   WHERE session_id IN ({placeholders})
                   ORDER BY started_at ASC, session_id ASC"
@@ -720,6 +746,7 @@ impl WorkDb {
                     .maybe_handoff_write_id(row.get::<_, Option<String>>(6)?)
                     .started_at_ms(u64::try_from(started_at.max(0)).unwrap_or(0))
                     .maybe_ended_at_ms(ended_at.map(|v| u64::try_from(v.max(0)).unwrap_or(0)))
+                    .instance_id(row.get::<_, String>(9)?)
                     .build())
             })?;
             for divider in sess_rows {
@@ -938,5 +965,65 @@ mod tests {
         let only_b = db.fetch_coordinator_history_page(None, Some(&prod_b.id), 10).unwrap();
         assert_eq!(only_b.items.len(), 2);
         assert!(only_b.items.iter().all(|i| i.session_id == "gen:g2"));
+    }
+
+    #[test]
+    fn history_sessions_stamp_and_filter_by_instance_id() {
+        let db = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
+        let main_item = msg_item("m1", 1, 1000, CoordinatorChatMessageRole::Operator, "from desktop");
+        let main_session = CoordinatorHistorySessionInput::builder()
+            .session_id("gen:main-1")
+            .source_kind(COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION)
+            .generation_id("main-1")
+            .driver("claude")
+            .source_key("gen:main-1")
+            .started_at_ms(1000)
+            .build();
+        let main_turn = CoordinatorHistoryTurnInput::builder()
+            .turn_uid("gen:main-1:t1")
+            .turn_seq(1)
+            .product_source(PRODUCT_SOURCE_UNSCOPED)
+            .started_at_ms(1000)
+            .ended_at_ms(1100)
+            .items(vec![item_input("gen:main-1", &main_item)])
+            .build();
+        db.persist_coordinator_history_session(&main_session, &[main_turn])
+            .unwrap();
+
+        let dev_item = msg_item("d1", 1, 2000, CoordinatorChatMessageRole::Operator, "from phone");
+        let dev_session = CoordinatorHistorySessionInput::builder()
+            .session_id("gen:dev-1")
+            .instance_id("device:iphone-1")
+            .source_kind(COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION)
+            .generation_id("dev-1")
+            .driver("claude")
+            .source_key("gen:dev-1")
+            .started_at_ms(2000)
+            .build();
+        let dev_turn = CoordinatorHistoryTurnInput::builder()
+            .turn_uid("gen:dev-1:t1")
+            .turn_seq(1)
+            .product_source(PRODUCT_SOURCE_UNSCOPED)
+            .started_at_ms(2000)
+            .ended_at_ms(2100)
+            .items(vec![item_input("gen:dev-1", &dev_item)])
+            .build();
+        db.persist_coordinator_history_session(&dev_session, &[dev_turn])
+            .unwrap();
+
+        let unified = db
+            .fetch_coordinator_instance_history_page(None, None, None, None, 10)
+            .unwrap();
+        assert_eq!(unified.items.len(), 2);
+        assert_eq!(unified.session_dividers.len(), 2);
+        assert_eq!(unified.session_dividers[0].instance_id, "main");
+        assert_eq!(unified.session_dividers[1].instance_id, "device:iphone-1");
+
+        let only_phone = db
+            .fetch_coordinator_instance_history_page(None, None, None, Some("device:iphone-1"), 10)
+            .unwrap();
+        assert_eq!(only_phone.items.len(), 1);
+        assert_eq!(only_phone.items[0].session_id, "gen:dev-1");
+        assert_eq!(only_phone.session_dividers[0].instance_id, "device:iphone-1");
     }
 }

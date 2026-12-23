@@ -191,8 +191,8 @@ impl ServerState {
             return self.classify_peer(peer_pid).is_coordinator();
         }
         let app_pid = self.current_app_pid();
-        let boss_pid = self.current_boss_pid();
-        if app_pid.is_none() && boss_pid.is_none() {
+        let boss_pids = self.all_coordinator_pids();
+        if app_pid.is_none() && boss_pids.is_empty() {
             // No trust roots are configured at all — treat as
             // permissive (used by in-process tests).
             return true;
@@ -210,7 +210,10 @@ impl ServerState {
                 // (boss_pid descendant), the app shell (app_pid
                 // descendant), or a worker pane (also app_pid descendant
                 // — workers are siblings under the app).
-                let trust_set: Vec<libc::pid_t> = [app_pid, boss_pid].into_iter().flatten().collect();
+                let mut trust_set = boss_pids;
+                if let Some(app_pid) = app_pid {
+                    trust_set.push(app_pid);
+                }
                 if !trust_set.is_empty() && is_descendant_of_any(peer_pid, &trust_set) {
                     return true;
                 }
@@ -230,8 +233,8 @@ impl ServerState {
                 !is_descendant_of_any(peer_pid, &worker_pids)
             }
             RpcTier::BossOnly => {
-                if let Some(boss_pid) = boss_pid {
-                    return is_descendant_of_any(peer_pid, &[boss_pid]);
+                if !boss_pids.is_empty() {
+                    return is_descendant_of_any(peer_pid, &boss_pids);
                 }
                 // No Boss pid registered. Trust descendants of the
                 // app, but reject anyone descending from a registered
@@ -279,12 +282,7 @@ impl ServerState {
             {
                 PeerClass::BackgroundCoordinator
             }
-            None if self
-                .current_boss_pid()
-                .is_some_and(|pid| is_descendant_of_any(peer_pid, &[pid])) =>
-            {
-                PeerClass::Coordinator
-            }
+            None if self.coordinator_instance_for_pid(Some(peer_pid)).is_some() => PeerClass::Coordinator,
             None => PeerClass::Other,
         }
     }
@@ -393,10 +391,7 @@ impl ServerState {
             && boss_protocol::request_contract(request)
                 .coordinator
                 .is_coordinator_gated()
-            && self
-                .current_boss_pid()
-                .zip(peer_pid)
-                .is_some_and(|(root, pid)| is_descendant_of_any(pid, &[root]));
+            && peer_pid.is_some_and(|pid| is_descendant_of_any(pid, &self.all_coordinator_pids()));
         if gated_under_coordinator {
             // HumanOnly is denied by the coordinator policy itself. The
             // conditional variant is allowed for the interactive coordinator,

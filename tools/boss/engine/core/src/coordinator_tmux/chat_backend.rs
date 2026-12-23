@@ -1320,10 +1320,15 @@ pub async fn start_and_wait_for_service(
     }
 }
 
-/// Build the credential redactor for the current coordinator generation from
+/// Build the credential redactor for the `main` coordinator generation from
 /// `WorkDb`.
 pub fn redactor_for_work_db(work_db: &WorkDb) -> Result<CredentialRedactor> {
-    let auth = work_db.coordinator_handoff_authorization()?;
+    redactor_for_instance(work_db, crate::work::MAIN_COORDINATOR_INSTANCE_ID)
+}
+
+/// Build the credential redactor for `instance_id` from `WorkDb`.
+pub fn redactor_for_instance(work_db: &WorkDb, instance_id: &str) -> Result<CredentialRedactor> {
+    let auth = work_db.coordinator_handoff_authorization_for_instance(instance_id)?;
     Ok(match auth.filter(|s| !s.is_empty()) {
         Some(secret) => CredentialRedactor::new(secret),
         None => CredentialRedactor::none(),
@@ -1409,6 +1414,25 @@ pub async fn adopt_chat_session(
     working_directory: &Path,
     chat_ctx: Option<&ChatLaunchContext>,
 ) -> Result<ChatService> {
+    adopt_chat_session_for_instance(
+        work_db,
+        tmux,
+        crate::work::MAIN_COORDINATOR_INSTANCE_ID,
+        record,
+        working_directory,
+        chat_ctx,
+    )
+    .await
+}
+
+pub async fn adopt_chat_session_for_instance(
+    work_db: &WorkDb,
+    tmux: &Tmux,
+    instance_id: &str,
+    record: &CoordinatorTmuxRecord,
+    working_directory: &Path,
+    chat_ctx: Option<&ChatLaunchContext>,
+) -> Result<ChatService> {
     let generation_id = record
         .chat_generation_id
         .as_deref()
@@ -1431,7 +1455,7 @@ pub async fn adopt_chat_session(
         .context("reading pane PID for chat coordinator adoption")?;
     let redactor = match chat_ctx.and_then(|ctx| ctx.redactor_override.clone()) {
         Some(redactor) => redactor,
-        None => redactor_for_work_db(work_db)?,
+        None => redactor_for_instance(work_db, instance_id)?,
     };
     let mut tuning = chat_ctx.map(|ctx| ctx.service_tuning.clone()).unwrap_or_default();
     if tuning.stale_prompt_filter.is_none() {
@@ -1623,9 +1647,12 @@ pub(super) async fn prepare_chat_launch(
 /// Complete ACP session initialization, start [`ChatService`], and queue the
 /// private session-start brief for a newly launched `boss-agent-host` pane.
 /// Kills the newly created tmux session by token if any step fails.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn complete_chat_launch(
     work_db: &WorkDb,
     tmux: &Tmux,
+    instance_id: &str,
+    session_name: &str,
     spawn_token: &str,
     model: &str,
     working_directory: &Path,
@@ -1634,7 +1661,7 @@ pub(super) async fn complete_chat_launch(
 ) -> Result<ChatService> {
     let setup_result: Result<ChatService> = async {
         let raw_pid = tmux
-            .display_message(super::COORDINATOR_SESSION_NAME, boss_tmux::DisplayField::PanePid)
+            .display_message(session_name, boss_tmux::DisplayField::PanePid)
             .await?;
         let peer_pid = raw_pid
             .trim()
@@ -1654,7 +1681,9 @@ pub(super) async fn complete_chat_launch(
                 initialize_acp_session(&endpoint, working_directory, model, inbound_settings, setup_timeout).await?;
             }
             PreparedRuntime::Codex(codex) => {
-                let effort = work_db.coordinator_tmux_record()?.and_then(|record| record.effort);
+                let effort = work_db
+                    .coordinator_tmux_record_for_instance(instance_id)?
+                    .and_then(|record| record.effort);
                 codex_backend::initialize(
                     &endpoint,
                     working_directory,
@@ -1672,7 +1701,7 @@ pub(super) async fn complete_chat_launch(
             .open(prepared.generation.dir().join("setup-complete"))?;
         marker.sync_all()?;
         std::fs::File::open(prepared.generation.dir())?.sync_all()?;
-        let redactor = redactor_for_work_db(work_db)?;
+        let redactor = redactor_for_instance(work_db, instance_id)?;
         let mut tuning = chat_ctx.map(|ctx| ctx.service_tuning.clone()).unwrap_or_default();
         if tuning.stale_prompt_filter.is_none() {
             let is_auth_pending = chat_ctx.and_then(|ctx| ctx.is_authorization_pending.clone());
@@ -1700,14 +1729,12 @@ pub(super) async fn complete_chat_launch(
         Ok(service) => Ok(service),
         Err(error) => {
             if chat_ctx.is_some_and(|ctx| ctx.driver == CoordinatorDriver::Codex)
-                && let Ok(Some(record)) = work_db.coordinator_tmux_record()
+                && let Ok(Some(record)) = work_db.coordinator_tmux_record_for_instance(instance_id)
                 && let Err(close_error) = codex_backend::close_session(tmux, &record, chat_ctx).await
             {
                 tracing::warn!(%close_error, "closing partially initialized Codex session failed");
             }
-            let _ = tmux
-                .kill_session_verified(super::COORDINATOR_SESSION_NAME, spawn_token)
-                .await;
+            let _ = tmux.kill_session_verified(session_name, spawn_token).await;
             Err(error)
         }
     }
@@ -1736,6 +1763,7 @@ pub(super) enum LiveChatCheck {
 pub(super) async fn evaluate_live_chat_session(
     work_db: &WorkDb,
     tmux: &Tmux,
+    instance_id: &str,
     record: &CoordinatorTmuxRecord,
     working_directory: &Path,
     chat_ctx: Option<&ChatLaunchContext>,
@@ -1761,7 +1789,7 @@ pub(super) async fn evaluate_live_chat_session(
             },
         }
     } else {
-        match adopt_chat_session(work_db, tmux, record, working_directory, chat_ctx).await {
+        match adopt_chat_session_for_instance(work_db, tmux, instance_id, record, working_directory, chat_ctx).await {
             Ok(service) => LiveChatCheck::Adopted(service),
             Err(error) => LiveChatCheck::NeedsRecreate {
                 failed_check: "chat_adoption",

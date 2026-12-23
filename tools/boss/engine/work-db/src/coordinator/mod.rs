@@ -10,7 +10,7 @@ pub mod coordinator_usage;
 pub use coordinator_guidance_cache::{
     COORDINATOR_GUIDANCE_CACHE_NAMESPACE, CachedGuidance, REPO_BOSS_GUIDANCE_CACHE_NAMESPACE,
 };
-pub use coordinator_handoff_store::HANDOFF_METADATA_KEY;
+pub use coordinator_handoff_store::{HANDOFF_METADATA_KEY, HandoffWriteOutcome};
 pub use coordinator_history::{
     COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION, COORDINATOR_HISTORY_SOURCE_CLAUDE_TRANSCRIPT,
     COORDINATOR_HISTORY_SOURCE_CODEX_TRANSCRIPT, CoordinatorHistoryCursor, CoordinatorHistoryItemInput,
@@ -22,7 +22,7 @@ pub use coordinator_threads::CoordinatorTurnExcerpt;
 pub use coordinator_threads::reconciliation::{
     CoordinatorThreadAgentEvidence, CoordinatorThreadNotice, CoordinatorThreadRpc,
 };
-pub use coordinator_tmux::{CoordinatorDriver, CoordinatorTmuxRecord};
+pub use coordinator_tmux::{CoordinatorDriver, CoordinatorTmuxRecord, MAIN_COORDINATOR_INSTANCE_ID};
 pub use coordinator_usage::{
     COORDINATOR_EXECUTION_ID_PREFIX, COORDINATOR_UNREADABLE_SPAWN_PREFIX, CoordinatorSessionSnapshot,
     CoordinatorUsageSlice, coordinator_slice_id,

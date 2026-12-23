@@ -70,6 +70,9 @@ pub(crate) struct HandoffWriteArgs {
     /// Private authorization for the live coordinator session.
     #[arg(long, default_value = "")]
     pub(crate) authorization: String,
+    /// Optional compare-and-swap write id from the last handoff this session saw.
+    #[arg(long, value_name = "WRITE_ID")]
+    pub(crate) expected_write_id: Option<String>,
 }
 
 pub(crate) async fn run_handoff_command(command: HandoffCommand, ctx: &RunContext) -> Result<(), CliError> {
@@ -118,17 +121,35 @@ async fn run_write(ctx: &RunContext, args: HandoffWriteArgs) -> Result<(), CliEr
         (None, None) => return Err(CliError::usage("give the handoff as FILE, `-` for stdin, or --text")),
     };
     let mut client = connect_for_work(ctx).await?;
-    let handoff: CoordinatorHandoffView = rpc_call!(
-        client,
-        FrontendRequest::SetCoordinatorHandoff { body, authorization: args.authorization },
-        "handoff write",
+    let reply = client
+        .send_request(&FrontendRequest::SetCoordinatorHandoff {
+            body,
+            authorization: args.authorization,
+            expected_write_id: args.expected_write_id,
+        })
+        .await
+        .map_err(|e| CliError::internal(anyhow::anyhow!("handoff write: {e}")))?;
+    let handoff: CoordinatorHandoffView = match reply {
         FrontendEvent::CoordinatorHandoffSet { handoff } => handoff,
-    )?;
+        FrontendEvent::CoordinatorHandoffConflict {
+            current_write_id,
+            current_body,
+        } => {
+            return Err(CliError::conflict(format!(
+                "coordinator handoff changed concurrently (current write_id: {current_write_id:?}). \
+                 Merge your update into the current handoff below and retry with `--expected-write-id {current_write_id}`:\n\
+                 --- handoff begins ---\n{}\n--- handoff ends ---",
+                current_body.trim_end()
+            )));
+        }
+        other => return Err(unexpected_event("handoff write", &other)),
+    };
     print_entity(ctx, &handoff, || {
         println!(
-            "Coordinator handoff written: {} bytes at {}.",
+            "Coordinator handoff written: {} bytes at {} (write_id: {}).",
             handoff.body.len(),
-            handoff.written_at_iso8601
+            handoff.written_at_iso8601,
+            handoff.write_id,
         );
         if !handoff.written_by_current_session {
             println!(
@@ -224,6 +245,12 @@ fn print_handoff(handoff: &Option<CoordinatorHandoffView>) {
             let written =
                 crate::time_fmt::format_epoch(handoff.written_at, &crate::time_fmt::resolve_display_tz(false));
             println!("Written: {written} ({age}) by {writer}");
+            if !handoff.write_id.is_empty() {
+                println!(
+                    "Write ID: {} (instance: {})",
+                    handoff.write_id, handoff.writer_instance_id
+                );
+            }
             println!("---");
             println!("{}", handoff.body);
         }
@@ -292,6 +319,23 @@ mod tests {
         };
         assert_eq!(args.file.as_deref(), Some("-"));
         assert!(args.authorization.is_empty());
+        assert!(args.expected_write_id.is_none());
+    }
+
+    #[test]
+    fn write_accepts_expected_write_id() {
+        let args = parse_write(&[
+            "boss",
+            "handoff",
+            "write",
+            "--authorization",
+            "a",
+            "--expected-write-id",
+            "w-42",
+            "-",
+        ])
+        .unwrap();
+        assert_eq!(args.expected_write_id.as_deref(), Some("w-42"));
     }
 
     fn parse_write(arguments: &[&str]) -> Result<super::HandoffWriteArgs, clap::Error> {

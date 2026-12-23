@@ -248,6 +248,14 @@ pub enum RunReconcileVerdict {
     Unknown,
 }
 
+fn default_writer_instance_id() -> String {
+    "main".to_owned()
+}
+
+fn is_main_writer_instance_id(instance_id: &str) -> bool {
+    instance_id == "main"
+}
+
 /// The stored handoff record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoordinatorHandoff {
@@ -261,6 +269,12 @@ pub struct CoordinatorHandoff {
     /// Empty when no coordinator record existed (a handoff written from a
     /// plain terminal before any coordinator ever ran).
     pub writer_spawn_token: String,
+    /// Coordinator instance id that wrote this handoff (`"main"` or `"device:<id>"`).
+    #[serde(
+        default = "default_writer_instance_id",
+        skip_serializing_if = "is_main_writer_instance_id"
+    )]
+    pub writer_instance_id: String,
 }
 
 /// What the engine found when it looked for a handoff. `Missing` and

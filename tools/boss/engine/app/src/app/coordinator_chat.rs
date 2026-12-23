@@ -1,10 +1,13 @@
-//! App-only coordinator-chat RPC and `coordinator.chat` topic forwarding.
+//! App-only coordinator-chat RPC, multi-instance [`CoordinatorRegistry`], and
+//! `main` `coordinator.chat` topic forwarding.
 //!
-//! The conversation operations are served by the live [`ChatService`] in
-//! `boss_engine_coordinator_chat`; this module owns the `ServerState` slot
-//! holding that service, forwards its [`ChatPush`] events and fatal status
-//! transitions onto [`TOPIC_COORDINATOR_CHAT`], records startup/runtime failure
-//! reasons, and maps service answers onto the app protocol.
+//! The conversation operations are served by the live [`ChatService`] instances
+//! in `boss_engine_coordinator_chat`; this module owns the `ServerState` registry
+//! holding `main` plus lazy per-device `device:<device_id>` ACP instances (gated
+//! by `remote_coordinator_instances`, with no automatic idle reaper until
+//! traffic/RSS is measured), forwards `main`'s [`ChatPush`] events and fatal
+//! status transitions onto [`TOPIC_COORDINATOR_CHAT`], records startup/runtime
+//! failure reasons per instance, and maps service answers onto the app protocol.
 //!
 //! The session check below is the authoritative app-only gate. The request
 //! contract only excludes worker and progression tiers (as for
@@ -14,16 +17,18 @@
 use super::*;
 use boss_engine_coordinator_chat::{ChatBackend, ChatError, ChatService, ConnectionStatus};
 use boss_engine_runtime::coordinator_tmux::chat_backend::{ChatLaunchContext, ChatReplacementCause};
+use boss_engine_runtime::coordinator_tmux::{CoordinatorInstanceId, CoordinatorInstancePaths};
 use boss_protocol::{
     CoordinatorBackend, CoordinatorChatAuthState, CoordinatorChatConnectionPhase, CoordinatorChatConnectionState,
     CoordinatorChatOutcome, CoordinatorChatTopicUpdate, TOPIC_COORDINATOR_CHAT, TopicEventPayload,
 };
+use boss_work_db::MAIN_COORDINATOR_INSTANCE_ID;
+use std::collections::BTreeMap;
 
 /// Answer while there is no chat service and no recorded startup/runtime error.
 const NOT_RUNNING: &str = "the chat backend is not running";
 
-/// Live state for the engine's coordinator chat backend, kept inside
-/// [`ServerState`].
+/// Live state for one interactive coordinator instance (`main` or `device:<id>`).
 #[derive(Default, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CoordinatorChatSlot {
@@ -31,8 +36,11 @@ pub struct CoordinatorChatSlot {
     pub backend: Option<Arc<dyn ChatBackend>>,
     /// Concrete `ChatService` handle when owned by the coordinator lifecycle.
     pub live_service: Option<ChatService>,
+    /// Detached tmux pane PID for secondary instances (`main` keeps its PID in
+    /// `ServerState::boss_pid`).
+    pub(super) pane_pid: Option<libc::pid_t>,
     /// Background task forwarding `ChatService::subscribe()` and stop events
-    /// onto `TOPIC_COORDINATOR_CHAT`.
+    /// onto `TOPIC_COORDINATOR_CHAT` (and archiving history stamped with `instance_id`).
     pub forwarder: Option<tokio::task::JoinHandle<()>>,
     pub history_worker: Option<tokio::task::JoinHandle<()>>,
     /// Latest startup, preflight, ACP initialization, login, or runtime failure
@@ -43,6 +51,9 @@ pub struct CoordinatorChatSlot {
     /// Test-only overrides merged into `coordinator_chat_launch_context`.
     #[cfg(any(test, feature = "test-support"))]
     pub test_launch_overrides: Option<ChatLaunchContext>,
+    /// Test-only Claude config home override for memory-symlink tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_claude_home_override: Option<PathBuf>,
     /// Product selected in the app at `CoordinatorChatOperation::Send` time,
     /// keyed by `client_message_id`, for live history attribution.
     #[builder(skip)]
@@ -52,18 +63,120 @@ pub struct CoordinatorChatSlot {
     pub test_history_import_override: Option<super::coordinator_history::HistoryImportSourceOverrides>,
 }
 
-struct AppChatReplacementObserver(std::sync::Weak<ServerState>);
+/// Registry holding `main` plus lazy per-device `device:<device_id>` ACP
+/// coordinator instances, keyed by `instance_id`.
+///
+/// Secondary instances do not have an idle-reap timer yet; reaping waits for
+/// measured traffic/RSS bounds under `client_api_limits`.
+#[derive(Default)]
+pub struct CoordinatorRegistry {
+    slots: BTreeMap<String, CoordinatorChatSlot>,
+    instance_locks: BTreeMap<String, Arc<Mutex<()>>>,
+}
+
+struct LiveChatHandles {
+    service: Option<ChatService>,
+    forwarder: Option<tokio::task::JoinHandle<()>>,
+    history_worker: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl CoordinatorRegistry {
+    pub fn main(&self) -> Option<&CoordinatorChatSlot> {
+        self.slots.get(MAIN_COORDINATOR_INSTANCE_ID)
+    }
+
+    pub fn main_mut(&mut self) -> &mut CoordinatorChatSlot {
+        self.slot_mut(MAIN_COORDINATOR_INSTANCE_ID)
+    }
+
+    pub fn slot(&self, instance_id: &str) -> Option<&CoordinatorChatSlot> {
+        self.slots.get(instance_id)
+    }
+
+    pub fn slot_mut(&mut self, instance_id: &str) -> &mut CoordinatorChatSlot {
+        self.slots.entry(instance_id.to_owned()).or_default()
+    }
+
+    pub(super) fn instance_lock(&mut self, instance_id: &str) -> Arc<Mutex<()>> {
+        self.instance_locks
+            .entry(instance_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub(super) fn instance_ids(&self) -> Vec<String> {
+        let mut ids = vec![MAIN_COORDINATOR_INSTANCE_ID.to_owned()];
+        for id in self.slots.keys() {
+            if id != MAIN_COORDINATOR_INSTANCE_ID {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+
+    pub(super) fn secondary_pane_pids(&self) -> Vec<(String, libc::pid_t)> {
+        self.slots
+            .iter()
+            .filter(|(id, _)| id.as_str() != MAIN_COORDINATOR_INSTANCE_ID)
+            .filter_map(|(id, slot)| slot.pane_pid.map(|pid| (id.clone(), pid)))
+            .collect()
+    }
+
+    pub(super) fn live_services_except(&self, excluded_instance_id: &str) -> Vec<(String, ChatService)> {
+        self.slots
+            .iter()
+            .filter(|(id, _)| id.as_str() != excluded_instance_id)
+            .filter_map(|(id, slot)| slot.live_service.clone().map(|svc| (id.clone(), svc)))
+            .collect()
+    }
+
+    fn take_all_live(&mut self) -> Vec<LiveChatHandles> {
+        self.slots
+            .values_mut()
+            .map(|slot| {
+                slot.backend = None;
+                slot.pane_pid = None;
+                LiveChatHandles {
+                    service: slot.live_service.take(),
+                    forwarder: slot.forwarder.take(),
+                    history_worker: slot.history_worker.take(),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Snapshot summary of one coordinator instance tracked by [`CoordinatorRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub(super) struct CoordinatorInstanceSummary {
+    pub(super) instance_id: String,
+    pub(super) session_name: String,
+    pub(super) has_live_chat: bool,
+    pub(super) generation_id: Option<String>,
+    pub(super) pane_pid: Option<libc::pid_t>,
+    pub(super) failure_reason: Option<String>,
+}
+
+struct AppChatReplacementObserver {
+    state: std::sync::Weak<ServerState>,
+    instance_id: String,
+}
 
 #[async_trait::async_trait]
 impl boss_engine_runtime::coordinator_tmux::chat_backend::ChatReplacementObserver for AppChatReplacementObserver {
     async fn replacing(&self, cause: ChatReplacementCause) {
-        if let Some(state) = self.0.upgrade() {
+        if let Some(state) = self.state.upgrade() {
             match cause.published_failure() {
                 Some((reason, auth_state)) => {
-                    state.record_coordinator_chat_failure(reason, auth_state).await;
+                    state
+                        .record_coordinator_chat_failure_for_instance(&self.instance_id, reason, auth_state)
+                        .await;
                 }
                 None => {
-                    state.abort_coordinator_chat_replacement_without_failure().await;
+                    state
+                        .abort_coordinator_chat_replacement_without_failure_for_instance(&self.instance_id)
+                        .await;
                 }
             }
         }
@@ -71,12 +184,369 @@ impl boss_engine_runtime::coordinator_tmux::chat_backend::ChatReplacementObserve
 }
 
 impl ServerState {
-    async fn drain_history_worker(&self) {
+    pub(super) fn coordinator_state_root(&self) -> Option<PathBuf> {
+        self.tmux
+            .socket_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                self.work_db
+                    .path()
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            })
+    }
+
+    pub(super) fn coordinator_instance_lock(&self, instance_id: &str) -> Arc<Mutex<()>> {
+        if instance_id == MAIN_COORDINATOR_INSTANCE_ID {
+            self.coordinator.tmux_lock.clone()
+        } else {
+            self.coordinator
+                .chat
+                .lock()
+                .expect("coordinator_chat lock")
+                .instance_lock(instance_id)
+        }
+    }
+
+    pub(super) fn coordinator_instance_paths(
+        &self,
+        instance_id: &CoordinatorInstanceId,
+    ) -> anyhow::Result<CoordinatorInstancePaths> {
+        let main_dir = self.coordinator.resolved_session_directory()?;
+        let state_root = self
+            .coordinator_state_root()
+            .ok_or_else(|| anyhow::anyhow!("cannot determine state root for coordinator instance paths"))?;
+        Ok(instance_id.resolve_paths(&state_root, &main_dir))
+    }
+
+    /// Resolve the effective instance for a remote client request. When the
+    /// default-on `remote_coordinator_instances` kill switch is turned off,
+    /// remote requests route to `main` instead of spawning `device:<id>`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired by client-grpc CoordinatorService in the next PR")
+    )]
+    pub(super) fn resolve_remote_coordinator_instance(
+        &self,
+        requested: &CoordinatorInstanceId,
+    ) -> CoordinatorInstanceId {
+        if requested.is_main()
+            || self
+                .feature_flags
+                .is_enabled(boss_feature_flags::REMOTE_COORDINATOR_INSTANCES_FLAG)
+        {
+            requested.clone()
+        } else {
+            CoordinatorInstanceId::Main
+        }
+    }
+
+    pub(super) fn set_secondary_coordinator_pid(&self, instance_id: &str, pid: Option<libc::pid_t>) {
+        if instance_id == MAIN_COORDINATOR_INSTANCE_ID {
+            match pid {
+                Some(pid) => self.set_boss_pid(pid),
+                None => self.clear_boss_pid(),
+            }
+            return;
+        }
+        self.coordinator
+            .chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .slot_mut(instance_id)
+            .pane_pid = pid;
+    }
+
+    /// Return the PID of every live interactive coordinator instance (`main`
+    /// plus all active secondary `device:<id>` instances).
+    pub(super) fn all_coordinator_pids(&self) -> Vec<libc::pid_t> {
+        let mut pids: Vec<libc::pid_t> = self.current_boss_pid().into_iter().collect();
+        let secondary = self
+            .coordinator
+            .chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .secondary_pane_pids();
+        for (_, pid) in secondary {
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+        pids
+    }
+
+    /// Identify which registered interactive coordinator instance owns
+    /// `peer_pid` (returning `None` for workers, progression agents,
+    /// background coordinators, and non-coordinator callers). Snapshots PIDs
+    /// before walking ancestry upward so no mutex is held during `proc_pidinfo`
+    /// and the nearest matching instance ancestor wins if one PID happens to
+    /// descend from another (as in unit tests).
+    pub(super) fn coordinator_instance_for_pid(&self, peer_pid: Option<libc::pid_t>) -> Option<String> {
+        let mut current = peer_pid?;
+        let main_pid = self.current_boss_pid();
+        let secondary = self
+            .coordinator
+            .chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .secondary_pane_pids();
+        let mut visited = Vec::new();
+        for _ in 0..32 {
+            if current <= 0 || visited.contains(&current) {
+                break;
+            }
+            if let Some((instance_id, _)) = secondary.iter().find(|(_, pid)| *pid == current) {
+                return Some(instance_id.clone());
+            }
+            if main_pid == Some(current) {
+                return Some(MAIN_COORDINATOR_INSTANCE_ID.to_owned());
+            }
+            visited.push(current);
+            match boss_engine_runtime::worker_registry::parent_pid(current) {
+                Ok(Some(parent)) if parent != current => current = parent,
+                _ => break,
+            }
+        }
+        None
+    }
+
+    /// Refresh pane PIDs for any persisted secondary `device:<id>` instances
+    /// whose detached tmux sessions are still alive, preserving their
+    /// `PeerClass::Coordinator` trust root across engine restarts.
+    pub(super) async fn refresh_secondary_coordinator_pids(&self, tmux: &boss_tmux::Tmux) {
+        for summary in self.list_coordinator_instances() {
+            if summary.instance_id == MAIN_COORDINATOR_INSTANCE_ID {
+                continue;
+            }
+            let Ok(Some(record)) = self.work_db.coordinator_tmux_record_for_instance(&summary.instance_id) else {
+                continue;
+            };
+            match boss_engine_runtime::coordinator_tmux::pane_pid(tmux, &record).await {
+                Ok(pid) => self.set_secondary_coordinator_pid(&summary.instance_id, Some(pid)),
+                Err(_) => self.set_secondary_coordinator_pid(&summary.instance_id, None),
+            }
+        }
+    }
+
+    /// Lazily create or adopt a coordinator instance. Secondary `device:<id>`
+    /// instances always run on `CoordinatorBackend::Chat` and are gated by
+    /// `remote_coordinator_instances` (no idle reaper yet).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired by client-grpc CoordinatorService in the next PR")
+    )]
+    pub(super) async fn ensure_coordinator_instance(
+        self: &Arc<Self>,
+        instance_id: &CoordinatorInstanceId,
+    ) -> anyhow::Result<boss_engine_runtime::coordinator_tmux::CoordinatorLifecycleOutcome> {
+        let id_str = instance_id.as_id_string();
+        if !instance_id.is_main()
+            && !self
+                .feature_flags
+                .is_enabled(boss_feature_flags::REMOTE_COORDINATOR_INSTANCES_FLAG)
+        {
+            anyhow::bail!(
+                "remote coordinator instances are disabled by feature flag `{}`",
+                boss_feature_flags::REMOTE_COORDINATOR_INSTANCES_FLAG
+            );
+        }
+        let program = match &*self
+            .tmux
+            .preflight
+            .read()
+            .map_err(|_| anyhow::anyhow!("tmux preflight lock poisoned"))?
+        {
+            boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready { program, .. }
+            | boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown { program } => program.clone(),
+            boss_engine_runtime::tmux_preflight::TmuxPreflight::Unavailable { reason } => {
+                anyhow::bail!("tmux is unavailable: {reason}")
+            }
+        };
+        let tmux = self.tmux_from_program(program)?;
+        let paths = self.coordinator_instance_paths(instance_id)?;
+        let lock = self.coordinator_instance_lock(&id_str);
+        let guard = lock.lock().await;
+        let chat_ctx = self.coordinator_chat_launch_context_for_instance(&id_str, &guard);
+        let claude_home_override = {
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                self.coordinator
+                    .chat
+                    .lock()
+                    .expect("coordinator_chat lock")
+                    .slot(&id_str)
+                    .and_then(|slot| slot.test_claude_home_override.clone())
+            }
+            #[cfg(not(any(test, feature = "test-support")))]
+            {
+                None::<PathBuf>
+            }
+        };
+        let launch_experiments = crate::app::sessions::coordinator_launch_experiments(&self.feature_flags);
+        let desired_model = self.effective_coordinator_model();
+        let desired_effort = self.effective_coordinator_effort();
+        let backend = if instance_id.is_main() {
+            self.coordinator_desired_backend()
+        } else {
+            CoordinatorBackend::Chat
+        };
+        let engine_prompt_render = if instance_id.is_main() {
+            self.feature_flags
+                .is_enabled(boss_feature_flags::ENGINE_COORDINATOR_PROMPT_RENDER_FLAG)
+        } else {
+            true
+        };
+        let outcome = boss_engine_runtime::coordinator_tmux::ensure_for_attach_with_chat(
+            &boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
+                .work_db(self.work_db.as_ref())
+                .tmux(&tmux)
+                .create_tmux(&tmux)
+                .instance_id(&id_str)
+                .session_name(&paths.session_name)
+                .model(&desired_model)
+                .effort(&desired_effort)
+                .working_directory(&paths.working_directory)
+                .main_working_directory(&paths.main_working_directory)
+                .maybe_claude_home_override(claude_home_override.as_deref())
+                .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
+                .design_docs(&self.design_docs)
+                .maybe_engine_socket_path(self.coordinator_engine_socket())
+                .maybe_app_pid(self.current_app_pid())
+                .experiment_arms(launch_experiments.experiment_arms.as_str())
+                .maybe_auto_compact_window(launch_experiments.auto_compact_window)
+                .backend(backend)
+                .chat(&chat_ctx)
+                .engine_prompt_render(engine_prompt_render)
+                .direct_developer_mode(self.settings.is_enabled("coordinator.direct_developer_mode"))
+                .build(),
+        )
+        .await;
+        match outcome {
+            Ok(outcome) => {
+                match boss_engine_runtime::coordinator_tmux::pane_pid(&tmux, &outcome.record).await {
+                    Ok(pid) => self.set_secondary_coordinator_pid(&id_str, Some(pid)),
+                    Err(error) => {
+                        self.set_secondary_coordinator_pid(&id_str, None);
+                        tracing::warn!(instance_id = %id_str, %error, "could not refresh coordinator instance pane pid");
+                    }
+                }
+                match outcome.chat_service.clone() {
+                    Some(service) => {
+                        self.install_coordinator_chat_service_for_instance(&id_str, service, &guard)
+                            .await;
+                    }
+                    None => self.clear_coordinator_chat_service_for_instance(&id_str).await,
+                }
+                Ok(outcome)
+            }
+            Err(error) => {
+                if backend == CoordinatorBackend::Chat {
+                    self.record_coordinator_chat_failure_for_instance(
+                        &id_str,
+                        format!("{error:#}"),
+                        boss_engine_runtime::coordinator_tmux::chat_backend::failure_auth_state(&error),
+                    )
+                    .await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Tear down a live coordinator instance (e.g. when a paired device is
+    /// revoked): shuts down its `ChatService`, clears its registered PID, and
+    /// kills its verified tmux session.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired by client-grpc CoordinatorService in the next PR")
+    )]
+    pub(super) async fn stop_coordinator_instance(&self, instance_id: &CoordinatorInstanceId) -> anyhow::Result<()> {
+        let id_str = instance_id.as_id_string();
+        let lock = self.coordinator_instance_lock(&id_str);
+        let _guard = lock.lock().await;
+        self.clear_coordinator_chat_service_for_instance(&id_str).await;
+        self.set_secondary_coordinator_pid(&id_str, None);
+        if let Some(record) = self.work_db.coordinator_tmux_record_for_instance(&id_str)?
+            && let Ok(program) = self
+                .tmux
+                .preflight
+                .read()
+                .map_err(|_| anyhow::anyhow!("tmux preflight lock poisoned"))
+                .and_then(|preflight| match &*preflight {
+                    boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready { program, .. }
+                    | boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown { program } => {
+                        Ok(program.clone())
+                    }
+                    boss_engine_runtime::tmux_preflight::TmuxPreflight::Unavailable { reason } => {
+                        anyhow::bail!("tmux unavailable: {reason}")
+                    }
+                })
+        {
+            let tmux = self.tmux_from_program(program)?;
+            let _ = tmux
+                .kill_session_verified(&record.session_name, &record.spawn_token)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Live and persisted coordinator instances known to this engine.
+    pub(super) fn list_coordinator_instances(&self) -> Vec<CoordinatorInstanceSummary> {
+        let mut ids = std::collections::BTreeSet::new();
+        ids.insert(MAIN_COORDINATOR_INSTANCE_ID.to_owned());
+        if let Ok(persisted) = self.work_db.list_coordinator_instance_ids() {
+            ids.extend(persisted);
+        }
+        let main_pid = self.current_boss_pid();
+        let registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
+        for id in registry.instance_ids() {
+            ids.insert(id);
+        }
+        ids.into_iter()
+            .map(|instance_id| {
+                let slot = registry.slot(&instance_id);
+                let session_name = CoordinatorInstanceId::parse(&instance_id)
+                    .map(|id| id.session_name())
+                    .unwrap_or_else(|_| instance_id.clone());
+                let pane_pid = if instance_id == MAIN_COORDINATOR_INSTANCE_ID {
+                    main_pid
+                } else {
+                    slot.and_then(|s| s.pane_pid)
+                };
+                CoordinatorInstanceSummary::builder()
+                    .has_live_chat(slot.is_some_and(|s| s.live_service.is_some()))
+                    .maybe_generation_id(
+                        slot.and_then(|s| s.live_service.as_ref())
+                            .map(|svc| svc.generation_id().to_owned()),
+                    )
+                    .maybe_pane_pid(pane_pid)
+                    .maybe_failure_reason(slot.and_then(|s| s.failure_reason.clone()))
+                    .instance_id(instance_id)
+                    .session_name(session_name)
+                    .build()
+            })
+            .collect()
+    }
+
+    /// Live `(instance_id, ChatService)` handles except `excluded_instance_id`.
+    pub(super) fn live_sibling_chat_services(&self, excluded_instance_id: &str) -> Vec<(String, ChatService)> {
+        self.coordinator
+            .chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .live_services_except(excluded_instance_id)
+    }
+
+    async fn drain_history_worker_for_instance(&self, instance_id: &str) {
         let worker = self
             .coordinator
             .chat
             .lock()
             .expect("coordinator_chat lock")
+            .slot_mut(instance_id)
             .history_worker
             .take();
         if let Some(worker) = worker {
@@ -84,18 +554,26 @@ impl ServerState {
         }
     }
 
-    /// The running coordinator chat service, if there is one.
+    /// The running `main` coordinator chat service, if there is one.
     pub(super) fn coordinator_chat(&self) -> Option<Arc<dyn ChatBackend>> {
+        self.coordinator_chat_for_instance(MAIN_COORDINATOR_INSTANCE_ID)
+    }
+
+    pub(super) fn coordinator_chat_for_instance(&self, instance_id: &str) -> Option<Arc<dyn ChatBackend>> {
         self.coordinator
             .chat
             .lock()
             .expect("coordinator_chat lock")
-            .backend
-            .clone()
+            .slot(instance_id)
+            .and_then(|slot| slot.backend.clone())
     }
 
-    /// The generation store root for the interactive coordinator chat backend.
+    /// The generation store root for the `main` interactive coordinator chat backend.
     pub(super) fn coordinator_chat_store_root(&self) -> Option<PathBuf> {
+        self.coordinator_chat_store_root_for_instance(MAIN_COORDINATOR_INSTANCE_ID)
+    }
+
+    pub(super) fn coordinator_chat_store_root_for_instance(&self, instance_id: &str) -> Option<PathBuf> {
         #[cfg(any(test, feature = "test-support"))]
         {
             if let Some(root) = self
@@ -103,31 +581,43 @@ impl ServerState {
                 .chat
                 .lock()
                 .expect("coordinator_chat lock")
-                .test_launch_overrides
-                .as_ref()
+                .slot(instance_id)
+                .and_then(|slot| slot.test_launch_overrides.as_ref())
                 .and_then(|overrides| overrides.generation_store_root_override.clone())
             {
                 return Some(root);
             }
         }
+        if instance_id != MAIN_COORDINATOR_INSTANCE_ID
+            && let Ok(parsed) = CoordinatorInstanceId::parse(instance_id)
+            && let Ok(paths) = self.coordinator_instance_paths(&parsed)
+            && let Some(root) = paths.generation_store_root
+        {
+            return Some(root);
+        }
         boss_engine_runtime::coordinator_tmux::chat_backend::chat_generation_store_root(&self.tmux.socket_path).ok()
     }
 
-    /// The currently attached live [`ChatService`], if the coordinator runs on
+    /// The currently attached live `main` [`ChatService`], if the coordinator runs on
     /// the chat backend.
     pub(super) fn live_coordinator_chat_service(&self) -> Option<ChatService> {
+        self.live_coordinator_chat_service_for_instance(MAIN_COORDINATOR_INSTANCE_ID)
+    }
+
+    pub(super) fn live_coordinator_chat_service_for_instance(&self, instance_id: &str) -> Option<ChatService> {
         self.coordinator
             .chat
             .lock()
             .expect("coordinator_chat lock")
-            .live_service
-            .clone()
+            .slot(instance_id)
+            .and_then(|slot| slot.live_service.clone())
     }
 
     /// Makes `backend` the chat service the `CoordinatorChat` RPC talks to.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_coordinator_chat(&self, backend: Option<Arc<dyn ChatBackend>>) {
-        let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
+        let mut registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
+        let slot = registry.main_mut();
         slot.backend = backend;
         slot.live_service = None;
         slot.failure_reason = None;
@@ -140,7 +630,17 @@ impl ServerState {
     /// spawning the topic forwarder.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_live_coordinator_chat_service(&self, service: Option<ChatService>) {
-        let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
+        self.set_live_coordinator_chat_service_for_instance(MAIN_COORDINATOR_INSTANCE_ID, service);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn set_live_coordinator_chat_service_for_instance(
+        &self,
+        instance_id: &str,
+        service: Option<ChatService>,
+    ) {
+        let mut registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
+        let slot = registry.slot_mut(instance_id);
         slot.backend = service
             .as_ref()
             .map(|svc| Arc::new(svc.clone()) as Arc<dyn ChatBackend>);
@@ -156,10 +656,11 @@ impl ServerState {
             .chat
             .lock()
             .expect("coordinator_chat lock")
+            .main_mut()
             .test_launch_overrides = overrides;
     }
 
-    /// Backend selected for the next freshly created coordinator session.
+    /// Backend selected for the next freshly created `main` coordinator session.
     pub(super) fn coordinator_desired_backend(&self) -> CoordinatorBackend {
         if self
             .feature_flags
@@ -171,20 +672,32 @@ impl ServerState {
         }
     }
 
-    /// Build the [`ChatLaunchContext`] for the current coordinator lifecycle
+    /// Build the [`ChatLaunchContext`] for the current `main` coordinator lifecycle
     /// pass (adapter command from config + any currently attached live service).
     pub(super) fn coordinator_chat_launch_context(
         self: &Arc<Self>,
+        lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> ChatLaunchContext {
+        self.coordinator_chat_launch_context_for_instance(MAIN_COORDINATOR_INSTANCE_ID, lifecycle_guard)
+    }
+
+    pub(super) fn coordinator_chat_launch_context_for_instance(
+        self: &Arc<Self>,
+        instance_id: &str,
         _lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> ChatLaunchContext {
         let (live_service, test_overrides) = {
-            let slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
+            let registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
+            let slot = registry.slot(instance_id);
             #[cfg(any(test, feature = "test-support"))]
-            let overrides = slot.test_launch_overrides.clone();
+            let overrides = slot.and_then(|s| s.test_launch_overrides.clone());
             #[cfg(not(any(test, feature = "test-support")))]
             let overrides: Option<ChatLaunchContext> = None;
-            (slot.live_service.clone(), overrides)
+            (slot.and_then(|s| s.live_service.clone()), overrides)
         };
+        let instance_paths = CoordinatorInstanceId::parse(instance_id)
+            .ok()
+            .and_then(|id| self.coordinator_instance_paths(&id).ok());
         let pending_auth = self.coordinator.authorization_delivery_pending.clone();
         let is_authorization_pending: boss_engine_runtime::coordinator_tmux::chat_delivery::AuthorizationPendingChecker =
             Arc::new(move |id, spawn_token| {
@@ -205,9 +718,14 @@ impl ServerState {
                     .is_enabled(boss_feature_flags::COORDINATOR_CODEX_ROUTINE_ACCESS_FLAG),
             )
             .maybe_adapter_cmd(self.coordinator.acp_adapter_cmd.clone())
+            .maybe_host_socket_path_override(instance_paths.as_ref().and_then(|p| p.host_socket_path.clone()))
+            .maybe_generation_store_root_override(instance_paths.as_ref().and_then(|p| p.generation_store_root.clone()))
             .maybe_live_service(live_service)
             .history_import_barrier(self.coordinator.history_import_lock.clone())
-            .replacement_observer(Arc::new(AppChatReplacementObserver(Arc::downgrade(self))))
+            .replacement_observer(Arc::new(AppChatReplacementObserver {
+                state: Arc::downgrade(self),
+                instance_id: instance_id.to_owned(),
+            }))
             .is_authorization_pending(is_authorization_pending)
             .build();
         if let Some(overrides) = test_overrides {
@@ -216,8 +734,10 @@ impl ServerState {
             }
             ctx.codex_runtime = overrides.codex_runtime;
             ctx.adapter_cmd = overrides.adapter_cmd.or(ctx.adapter_cmd);
-            ctx.host_socket_path_override = overrides.host_socket_path_override;
-            ctx.generation_store_root_override = overrides.generation_store_root_override;
+            ctx.host_socket_path_override = overrides.host_socket_path_override.or(ctx.host_socket_path_override);
+            ctx.generation_store_root_override = overrides
+                .generation_store_root_override
+                .or(ctx.generation_store_root_override);
             ctx.preflight_override = overrides.preflight_override;
             ctx.service_tuning = overrides.service_tuning;
             ctx.setup_timeout = overrides.setup_timeout;
@@ -247,26 +767,43 @@ impl ServerState {
         ctx
     }
 
-    /// Latest recorded chat backend failure reason, if any.
+    /// Latest recorded chat backend failure reason for `main`, if any.
     pub(super) fn coordinator_chat_failure_reason(&self) -> Option<String> {
+        self.coordinator_chat_failure_reason_for_instance(MAIN_COORDINATOR_INSTANCE_ID)
+    }
+
+    pub(super) fn coordinator_chat_failure_reason_for_instance(&self, instance_id: &str) -> Option<String> {
         self.coordinator
             .chat
             .lock()
             .expect("coordinator_chat lock")
-            .failure_reason
-            .clone()
+            .slot(instance_id)
+            .and_then(|slot| slot.failure_reason.clone())
     }
 
-    /// Install a newly started or adopted [`ChatService`], wiring its live push
-    /// stream and status watcher onto [`TOPIC_COORDINATOR_CHAT`].
+    /// Install a newly started or adopted [`ChatService`] for `main`.
     pub(super) async fn install_coordinator_chat_service(
         self: &Arc<Self>,
+        service: ChatService,
+        lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) {
+        self.install_coordinator_chat_service_for_instance(MAIN_COORDINATOR_INSTANCE_ID, service, lifecycle_guard)
+            .await;
+    }
+
+    /// Install a newly started or adopted [`ChatService`] for `instance_id`,
+    /// wiring its live push stream (only `main` publishes to the legacy
+    /// `TOPIC_COORDINATOR_CHAT` topic) and history archiver.
+    pub(super) async fn install_coordinator_chat_service_for_instance(
+        self: &Arc<Self>,
+        instance_id: &str,
         service: ChatService,
         _lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
     ) {
         let generation_id = service.generation_id().to_owned();
         let (previous_service, previous_forwarder) = {
-            let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
+            let mut registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
+            let slot = registry.slot_mut(instance_id);
             let same_generation = slot
                 .live_service
                 .as_ref()
@@ -289,26 +826,41 @@ impl ServerState {
             handle.abort();
             let _ = handle.await;
         }
-        self.drain_history_worker().await;
+        self.drain_history_worker_for_instance(instance_id).await;
         if let Some(prev) = previous_service {
             super::coordinator_history::mark_generation_ended_now(self, prev.generation_id().to_owned());
             prev.shutdown().await;
         }
 
-        let (history_archiver, worker) =
-            super::coordinator_history::LiveHistoryArchiver::new(self.clone(), &generation_id);
+        let (history_archiver, worker) = super::coordinator_history::LiveHistoryArchiver::new_for_instance(
+            self.clone(),
+            instance_id,
+            &generation_id,
+        );
         self.coordinator
             .chat
             .lock()
             .expect("coordinator_chat lock")
+            .slot_mut(instance_id)
             .history_worker = Some(worker);
         let state = Arc::clone(self);
         let forward_service = service.clone();
         let pushes = service.subscribe();
+        let owned_instance_id = instance_id.to_owned();
+        let publish_legacy_topic = instance_id == MAIN_COORDINATOR_INSTANCE_ID;
         let handle = boss_task_scope::spawn(async move {
-            forward_chat_service_events(state, forward_service, pushes, history_archiver).await;
+            forward_chat_service_events_for_instance(
+                state,
+                owned_instance_id,
+                publish_legacy_topic,
+                forward_service,
+                pushes,
+                history_archiver,
+            )
+            .await;
         });
-        let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
+        let mut registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
+        let slot = registry.slot_mut(instance_id);
         if slot
             .live_service
             .as_ref()
@@ -320,12 +872,10 @@ impl ServerState {
         }
     }
 
-    /// Abort the topic forwarder and clear the slot without publishing Failed.
-    /// Used on operator-confirmed replacement so a reset does not surface as a
-    /// chat failure. The recreate path still shuts down the live service.
-    pub(super) async fn abort_coordinator_chat_replacement_without_failure(&self) {
+    pub(super) async fn abort_coordinator_chat_replacement_without_failure_for_instance(&self, instance_id: &str) {
         let (previous_service, previous_forwarder) = {
-            let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
+            let mut registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
+            let slot = registry.slot_mut(instance_id);
             slot.backend = None;
             slot.failure_reason = None;
             (slot.live_service.take(), slot.forwarder.take())
@@ -334,17 +884,22 @@ impl ServerState {
             handle.abort();
             let _ = handle.await;
         }
-        self.drain_history_worker().await;
+        self.drain_history_worker_for_instance(instance_id).await;
         if let Some(service) = previous_service {
             super::coordinator_history::mark_generation_ended_now(self, service.generation_id().to_owned());
         }
     }
 
-    /// Remove any active chat service and clear its failure state (used when
-    /// running on or switching back to the terminal backend).
+    /// Remove the `main` chat service and clear its failure state.
     pub(super) async fn clear_coordinator_chat_service(&self) {
+        self.clear_coordinator_chat_service_for_instance(MAIN_COORDINATOR_INSTANCE_ID)
+            .await;
+    }
+
+    pub(super) async fn clear_coordinator_chat_service_for_instance(&self, instance_id: &str) {
         let (previous_service, previous_forwarder) = {
-            let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
+            let mut registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
+            let slot = registry.slot_mut(instance_id);
             slot.backend = None;
             slot.failure_reason = None;
             (slot.live_service.take(), slot.forwarder.take())
@@ -353,20 +908,28 @@ impl ServerState {
             handle.abort();
             let _ = handle.await;
         }
-        self.drain_history_worker().await;
+        self.drain_history_worker_for_instance(instance_id).await;
         if let Some(prev) = previous_service {
             super::coordinator_history::mark_generation_ended_now(self, prev.generation_id().to_owned());
             prev.shutdown().await;
         }
     }
 
-    /// Record a chat backend failure (preflight, ACP `initialize` /
-    /// `session/new`, `login_required`, or runtime failure) and publish a
-    /// [`CoordinatorChatConnectionPhase::Failed`] state update on
-    /// [`TOPIC_COORDINATOR_CHAT`].
+    /// Record a `main` chat backend failure and publish `Failed` on [`TOPIC_COORDINATOR_CHAT`].
     pub(super) async fn record_coordinator_chat_failure(&self, reason: String, auth_state: CoordinatorChatAuthState) {
+        self.record_coordinator_chat_failure_for_instance(MAIN_COORDINATOR_INSTANCE_ID, reason, auth_state)
+            .await;
+    }
+
+    pub(super) async fn record_coordinator_chat_failure_for_instance(
+        &self,
+        instance_id: &str,
+        reason: String,
+        auth_state: CoordinatorChatAuthState,
+    ) {
         let (generation, previous_service, previous_forwarder) = {
-            let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
+            let mut registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
+            let slot = registry.slot_mut(instance_id);
             let generation = slot
                 .live_service
                 .as_ref()
@@ -380,36 +943,48 @@ impl ServerState {
             handle.abort();
             let _ = handle.await;
         }
-        self.drain_history_worker().await;
+        self.drain_history_worker_for_instance(instance_id).await;
         if let Some(prev) = previous_service {
             super::coordinator_history::mark_generation_ended_now(self, prev.generation_id().to_owned());
             prev.shutdown().await;
         }
-        self.publish_coordinator_chat_payload(TopicEventPayload::CoordinatorChat {
-            generation,
-            update: CoordinatorChatTopicUpdate::State {
-                state: failed_connection_state(reason, auth_state),
-            },
-        })
-        .await;
+        if instance_id == MAIN_COORDINATOR_INSTANCE_ID {
+            self.publish_coordinator_chat_payload(TopicEventPayload::CoordinatorChat {
+                generation,
+                update: CoordinatorChatTopicUpdate::State {
+                    state: failed_connection_state(reason, auth_state),
+                },
+            })
+            .await;
+        }
     }
 
-    /// Flush the active [`ChatService`]'s final reducer snapshot on graceful
-    /// engine shutdown while leaving the tmux pane and `boss-agent-host`
-    /// running for the next engine to adopt.
+    /// Flush every active [`ChatService`]'s final reducer snapshot on graceful
+    /// engine shutdown while leaving the tmux panes and `boss-agent-host`
+    /// processes running for the next engine to adopt.
     pub(super) async fn shutdown_coordinator_chat(&self) {
-        let (service, forwarder) = {
-            let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
-            slot.backend = None;
-            (slot.live_service.take(), slot.forwarder.take())
-        };
-        if let Some(handle) = forwarder {
-            handle.abort();
-            let _ = handle.await;
-        }
-        self.drain_history_worker().await;
-        if let Some(service) = service {
-            service.shutdown().await;
+        let entries = self
+            .coordinator
+            .chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .take_all_live();
+        for LiveChatHandles {
+            service,
+            forwarder,
+            history_worker,
+        } in entries
+        {
+            if let Some(handle) = forwarder {
+                handle.abort();
+                let _ = handle.await;
+            }
+            if let Some(worker) = history_worker {
+                let _ = worker.await;
+            }
+            if let Some(service) = service {
+                service.shutdown().await;
+            }
         }
     }
 
@@ -427,8 +1002,28 @@ impl ServerState {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(super) async fn forward_chat_service_events(
     server_state: Arc<ServerState>,
+    service: ChatService,
+    pushes: tokio::sync::broadcast::Receiver<boss_engine_coordinator_chat::ChatPush>,
+    history_archiver: super::coordinator_history::LiveHistoryArchiver,
+) {
+    forward_chat_service_events_for_instance(
+        server_state,
+        MAIN_COORDINATOR_INSTANCE_ID.to_owned(),
+        true,
+        service,
+        pushes,
+        history_archiver,
+    )
+    .await;
+}
+
+pub(super) async fn forward_chat_service_events_for_instance(
+    server_state: Arc<ServerState>,
+    instance_id: String,
+    publish_legacy_topic: bool,
     service: ChatService,
     mut pushes: tokio::sync::broadcast::Receiver<boss_engine_coordinator_chat::ChatPush>,
     mut history_archiver: super::coordinator_history::LiveHistoryArchiver,
@@ -441,12 +1036,14 @@ pub(super) async fn forward_chat_service_events(
     // and seed perpetual history with any recovered items from this generation.
     if let Ok(snapshot) = service.fetch(0).await {
         history_archiver.provider_session_id(snapshot.state.session_id.clone());
-        server_state
-            .publish_coordinator_chat_payload(TopicEventPayload::CoordinatorChat {
-                generation: generation_id.clone(),
-                update: CoordinatorChatTopicUpdate::State { state: snapshot.state },
-            })
-            .await;
+        if publish_legacy_topic {
+            server_state
+                .publish_coordinator_chat_payload(TopicEventPayload::CoordinatorChat {
+                    generation: generation_id.clone(),
+                    update: CoordinatorChatTopicUpdate::State { state: snapshot.state },
+                })
+                .await;
+        }
         record_thread_bindings(&server_state, &service, &mut history_archiver).await;
         history_archiver.replace_items(snapshot.items);
     }
@@ -470,7 +1067,9 @@ pub(super) async fn forward_chat_service_events(
                             CoordinatorChatTopicUpdate::Item { item } => Some(item.clone()),
                             _ => None,
                         };
-                        server_state.publish_coordinator_chat_payload(push.into()).await;
+                        if publish_legacy_topic {
+                            server_state.publish_coordinator_chat_payload(push.into()).await;
+                        }
                         if let Some(item) = archived_item {
                             // Learn a new prompt's binding before it can be archived.
                             if matches!(&item.kind, boss_protocol::CoordinatorChatItemKind::Message(message)
@@ -490,6 +1089,7 @@ pub(super) async fn forward_chat_service_events(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                         tracing::warn!(
+                            instance_id = %instance_id,
                             generation = %generation_id,
                             missed,
                             "coordinator chat topic forwarder lagged behind service pushes; app will recover via fetch"
@@ -509,7 +1109,8 @@ pub(super) async fn forward_chat_service_events(
                         let status = status_rx.borrow().clone();
                         if let ConnectionStatus::Stopped { reason } = status {
                             let still_current = {
-                                let mut slot = server_state.coordinator.chat.lock().expect("coordinator_chat lock");
+                                let mut registry = server_state.coordinator.chat.lock().expect("coordinator_chat lock");
+                                let slot = registry.slot_mut(&instance_id);
                                 let current = slot
                                     .live_service
                                     .as_ref()
@@ -519,7 +1120,7 @@ pub(super) async fn forward_chat_service_events(
                                 }
                                 current
                             };
-                            if still_current {
+                            if still_current && publish_legacy_topic {
                                 server_state
                                     .publish_coordinator_chat_payload(TopicEventPayload::CoordinatorChat {
                                         generation: generation_id.clone(),
@@ -1046,5 +1647,244 @@ mod failure_publication_tests {
             }
             other => panic!("expected Failed CoordinatorChat topic state push, got {other:?}"),
         }
+    }
+
+    async fn sole_handoff_response(sink: &SessionSink) -> FrontendEvent {
+        sink.close();
+        let response = sink.next().await.expect("handler must send a response").payload;
+        assert!(sink.next().await.is_none(), "handler must send exactly one response");
+        response
+    }
+
+    fn handoff_dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>, peer_pid: libc::pid_t) -> Dispatch {
+        Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(sink.clone())
+            .session_id("session-test")
+            .request_id("req-handoff")
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .peer_pid(peer_pid)
+            .build()
+    }
+
+    async fn send_handoff_write(
+        state: &Arc<ServerState>,
+        peer_pid: libc::pid_t,
+        body: &str,
+        authorization: &str,
+        expected_write_id: Option<String>,
+    ) -> FrontendEvent {
+        let sink = make_session_sink();
+        super::super::coordinator_handoff::handle_set_coordinator_handoff(
+            handoff_dispatch(state, &sink, peer_pid),
+            FrontendRequest::SetCoordinatorHandoff {
+                body: body.to_owned(),
+                authorization: authorization.to_owned(),
+                expected_write_id,
+            },
+        )
+        .await;
+        sole_handoff_response(&sink).await
+    }
+
+    #[tokio::test]
+    async fn secondary_instance_gets_coordinator_peer_class_and_cas_handoff_with_sibling_delta() {
+        let (state, dir) = test_server_state();
+        let self_pid = std::process::id() as libc::pid_t;
+        state.set_boss_pid(self_pid);
+        state
+            .work_db
+            .record_coordinator_tmux_spawn_intent("boss-coordinator", "main-token", "opus", None)
+            .unwrap();
+
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let secondary_child = KillOnDrop(std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap());
+        let secondary_pid = secondary_child.0.id() as libc::pid_t;
+        let instance_id = "device:iphone-1";
+        state
+            .work_db
+            .record_coordinator_tmux_spawn_intent_with_driver_for_instance(
+                instance_id,
+                "boss-coordinator-dev_test",
+                "phone-token",
+                ("opus", None),
+                (boss_work_db::CoordinatorDriver::Claude, None),
+                CoordinatorBackend::Chat,
+                (Some("gen-phone"), None, Some("first_creation")),
+            )
+            .unwrap();
+        state.set_secondary_coordinator_pid(instance_id, Some(secondary_pid));
+        assert_eq!(state.classify_peer(Some(secondary_pid)), PeerClass::Coordinator);
+        assert_eq!(
+            state.coordinator_instance_for_pid(Some(secondary_pid)).as_deref(),
+            Some(instance_id)
+        );
+        assert!(state.authorize_rpc(RpcTier::BossOnly, Some(secondary_pid)));
+        assert!(state.authorize_rpc(RpcTier::Coordinator, Some(secondary_pid)));
+
+        let generation = boss_engine_coordinator_chat::GenerationStore::new(dir.path().join("phone-chat"))
+            .create()
+            .unwrap();
+        let intent_path = generation.intent_path();
+        let secondary_service = ChatService::start(boss_engine_coordinator_chat::ServiceConfig {
+            endpoint: boss_engine_coordinator_chat::HostEndpoint {
+                socket_path: generation.dir().join("absent.sock"),
+                peer_pid: self_pid as i32,
+            },
+            generation,
+            redactor: boss_engine_coordinator_chat::CredentialRedactor::none(),
+            tuning: boss_engine_coordinator_chat::ServiceTuning::default(),
+        })
+        .await
+        .unwrap();
+        state.set_live_coordinator_chat_service_for_instance(instance_id, Some(secondary_service));
+
+        let main_auth = state.work_db.coordinator_handoff_authorization().unwrap().unwrap();
+        let phone_auth = state
+            .work_db
+            .coordinator_handoff_authorization_for_instance(instance_id)
+            .unwrap()
+            .unwrap();
+
+        let first = match send_handoff_write(&state, self_pid, "- greyarea is down", &main_auth, None).await {
+            FrontendEvent::CoordinatorHandoffSet { handoff } => handoff,
+            other => panic!("expected CoordinatorHandoffSet, got {other:?}"),
+        };
+        assert_eq!(first.writer_instance_id, "main");
+        assert!(!first.write_id.is_empty());
+
+        let intents = boss_engine_coordinator_chat::read_intent_file_if_exists(&intent_path).unwrap();
+        let delta_text = serde_json::to_string(&intents).unwrap();
+        assert!(
+            delta_text.contains(&format!("[Boss handoff update write_id={} from=main]", first.write_id)),
+            "secondary sibling must receive handoff delta notice, got: {delta_text}"
+        );
+        assert_eq!(
+            state
+                .work_db
+                .coordinator_last_delivered_handoff_write_id(instance_id, "phone-token")
+                .unwrap()
+                .as_deref(),
+            Some(first.write_id.as_str())
+        );
+
+        match send_handoff_write(&state, secondary_pid, "- wrong cred", &main_auth, None).await {
+            FrontendEvent::WorkError { message } => {
+                assert!(message.contains("private session credential"), "{message}");
+            }
+            other => panic!("expected WorkError, got {other:?}"),
+        }
+
+        match send_handoff_write(
+            &state,
+            secondary_pid,
+            "- stale mobile write",
+            &phone_auth,
+            Some("outdated-write-id".to_owned()),
+        )
+        .await
+        {
+            FrontendEvent::CoordinatorHandoffConflict {
+                current_write_id,
+                current_body,
+            } => {
+                assert_eq!(current_write_id, first.write_id);
+                assert_eq!(current_body, "- greyarea is down");
+            }
+            other => panic!("expected CoordinatorHandoffConflict, got {other:?}"),
+        }
+
+        let second = match send_handoff_write(
+            &state,
+            secondary_pid,
+            "- greyarea is down\n- mobile note",
+            &phone_auth,
+            Some(first.write_id.clone()),
+        )
+        .await
+        {
+            FrontendEvent::CoordinatorHandoffSet { handoff } => handoff,
+            other => panic!("expected CoordinatorHandoffSet, got {other:?}"),
+        };
+        assert_eq!(second.writer_instance_id, instance_id);
+        assert_ne!(second.write_id, first.write_id);
+
+        match send_handoff_write(&state, self_pid, "- main blind overwrite", &main_auth, None).await {
+            FrontendEvent::CoordinatorHandoffConflict {
+                current_write_id,
+                current_body,
+            } => {
+                assert_eq!(current_write_id, second.write_id);
+                assert_eq!(current_body, "- greyarea is down\n- mobile note");
+            }
+            other => panic!("expected implicit CAS conflict for stale main cursor, got {other:?}"),
+        }
+
+        let intents_before = boss_engine_coordinator_chat::read_intent_file_if_exists(&intent_path)
+            .unwrap()
+            .len();
+        state
+            .feature_flags
+            .set(boss_feature_flags::COORDINATOR_HANDOFF_CAS_FLAG, false)
+            .unwrap();
+        let third = match send_handoff_write(
+            &state,
+            self_pid,
+            "- unconditional overwrite",
+            &main_auth,
+            Some("definitely-stale".to_owned()),
+        )
+        .await
+        {
+            FrontendEvent::CoordinatorHandoffSet { handoff } => handoff,
+            other => panic!("expected CoordinatorHandoffSet, got {other:?}"),
+        };
+        assert_eq!(third.body, "- unconditional overwrite");
+        let intents_after = boss_engine_coordinator_chat::read_intent_file_if_exists(&intent_path)
+            .unwrap()
+            .len();
+        assert_eq!(
+            intents_after, intents_before,
+            "kill switch off must skip sibling handoff delta injection"
+        );
+
+        let parsed_device_id = CoordinatorInstanceId::parse(instance_id).unwrap();
+        state.stop_coordinator_instance(&parsed_device_id).await.unwrap();
+        assert!(state.live_coordinator_chat_service_for_instance(instance_id).is_none());
+        assert_eq!(
+            state.coordinator_instance_for_pid(Some(secondary_pid)).as_deref(),
+            Some("main")
+        );
+        drop(secondary_child);
+        state.shutdown_coordinator_chat().await;
+    }
+
+    #[tokio::test]
+    async fn remote_coordinator_instances_kill_switch_routes_to_main_and_blocks_spawn() {
+        let (state, _dir) = test_server_state();
+        let device_id = CoordinatorInstanceId::parse("device:iphone-9").unwrap();
+        assert_eq!(state.resolve_remote_coordinator_instance(&device_id), device_id);
+
+        state
+            .feature_flags
+            .set(boss_feature_flags::REMOTE_COORDINATOR_INSTANCES_FLAG, false)
+            .unwrap();
+        assert_eq!(
+            state.resolve_remote_coordinator_instance(&device_id),
+            CoordinatorInstanceId::Main
+        );
+        let err = state.ensure_coordinator_instance(&device_id).await.unwrap_err();
+        assert!(
+            err.to_string().contains("remote_coordinator_instances"),
+            "expected kill-switch refusal, got: {err:#}"
+        );
     }
 }

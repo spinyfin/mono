@@ -478,6 +478,12 @@ macro_rules! remaining_requests {
                 /// Session credential from the private start brief, never an environment variable.
                 #[serde(default)]
                 authorization: String,
+                /// Optional compare-and-swap token matching the last `write_id`
+                /// seen by the caller. When omitted and `coordinator_handoff_cas`
+                /// is enabled, the engine checks the latest `write_id` delivered
+                /// to the calling spawn token.
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                expected_write_id: Option<String>,
             },
 
             /// Set the interactive-pool concurrency cap that `drain_ready_queue`

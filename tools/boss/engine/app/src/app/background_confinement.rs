@@ -44,10 +44,7 @@ impl ServerState {
         let interactive = !background
             && !peer.is_agent()
             && (matches!(peer, PeerClass::Coordinator)
-                || self
-                    .current_boss_pid()
-                    .zip(peer_pid)
-                    .is_some_and(|(root, pid)| is_descendant_of_any(pid, &[root])));
+                || peer_pid.is_some_and(|pid| is_descendant_of_any(pid, &self.all_coordinator_pids())));
         let (reason, message) = match boss_protocol::request_contract(request).coordinator {
             CoordinatorAccess::InteractiveConditional if background => (
                 WorkerTierDenialReason::HumanOnly,
