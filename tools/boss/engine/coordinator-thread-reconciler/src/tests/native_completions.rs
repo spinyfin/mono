@@ -84,7 +84,7 @@ impl NativeChat {
             build_archived_turns_with_redaction("gen:native", self.reducer.items(), |i| Ok(Some(i.clone()))).unwrap();
         persist(db, "native", product, &history);
         self.reconciler
-            .reconcile(db, "native", &self.reducer.attribution_snapshot(), &history, 3000)
+            .reconcile(db, "native", &self.reducer.attribution_snapshot(), &history, 3000, true)
             .unwrap();
         if enabled {
             reconcile_completed_agents(db, Some("native")).unwrap();

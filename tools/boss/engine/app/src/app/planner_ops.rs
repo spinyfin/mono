@@ -330,7 +330,7 @@ pub(super) async fn handle_unpopulate_project(ctx: Dispatch, req: FrontendReques
             });
             continue;
         }
-        match work_db.delete_work_item(task_id) {
+        match work_db.delete_work_item_as_actor(task_id, boss_protocol::LAST_STATUS_ACTOR_ENGINE) {
             Ok(tombstoned_ids) => {
                 boss_engine_runtime::audit::record_event(
                     "work_item_deleted",

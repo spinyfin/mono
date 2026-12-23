@@ -19,7 +19,7 @@ fn reconcile(
     history: &[ImportedHistoryTurn],
     now: i64,
 ) -> Result<Changes> {
-    Reconciler::default().reconcile(db, generation, snapshot, history, now)
+    Reconciler::default().reconcile(db, generation, snapshot, history, now, true)
 }
 
 fn fixture() -> (tempfile::TempDir, WorkDb, Product) {
@@ -473,9 +473,9 @@ fn an_unchanged_turn_is_not_reprocessed() {
     let (turns, mut snapshot) = history(&db, "one", &p, "Start work");
     rpc(&db, "one", &mut snapshot, &task, true, true);
     let mut reconciler = Reconciler::default();
-    let first = reconciler.reconcile(&db, "one", &snapshot, &turns, 200).unwrap();
+    let first = reconciler.reconcile(&db, "one", &snapshot, &turns, 200, true).unwrap();
     assert!(!first.tags.is_empty());
-    let second = reconciler.reconcile(&db, "one", &snapshot, &turns, 201).unwrap();
+    let second = reconciler.reconcile(&db, "one", &snapshot, &turns, 201, true).unwrap();
     assert!(second.threads.is_empty());
     assert!(second.tags.is_empty());
 }
@@ -569,7 +569,9 @@ fn a_notice_arriving_mid_turn_does_not_pull_the_turn_into_its_thread() {
     };
     let mut reconciler = Reconciler::default();
     let open = archive(&items);
-    reconciler.reconcile(&db, "other", &span(false), &open, 400).unwrap();
+    reconciler
+        .reconcile(&db, "other", &span(false), &open, 400, true)
+        .unwrap();
     items.push(item(
         "other-reply",
         3,
@@ -577,7 +579,9 @@ fn a_notice_arriving_mid_turn_does_not_pull_the_turn_into_its_thread() {
     ));
     let done = archive(&items);
     assert_eq!(done[0].turn_uid, open[0].turn_uid);
-    let changes = reconciler.reconcile(&db, "other", &span(true), &done, 500).unwrap();
+    let changes = reconciler
+        .reconcile(&db, "other", &span(true), &done, 500, true)
+        .unwrap();
     assert!(
         changes
             .tags

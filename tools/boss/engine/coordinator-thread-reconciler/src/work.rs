@@ -105,6 +105,20 @@ struct WorkSnapshot {
     completed_at: String,
 }
 
+fn actor_label(actor: &str) -> &str {
+    match actor {
+        "human" => "the owner",
+        "boss" | "coordinator" | "bg_coordinator" => "the coordinator",
+        "boothby" => "Boothby",
+        "engine" | "progression" => "Boss",
+        other => other,
+    }
+}
+
+fn is_deliberate_delete_actor(actor: &str) -> bool {
+    matches!(actor, "human" | "boss" | "coordinator" | "bg_coordinator" | "boothby")
+}
+
 fn work_snapshot(db: &WorkDb, id: &str, provenance_notices: bool) -> Result<Option<WorkSnapshot>> {
     let item = match db.get_work_item(id) {
         Ok(item) => item,
@@ -117,23 +131,18 @@ fn work_snapshot(db: &WorkDb, id: &str, provenance_notices: bool) -> Result<Opti
         WorkItem::Task(t) | WorkItem::Chore(t) => {
             let deleted = t.deleted_at.is_some();
             let archived = t.status == TaskStatus::Archived && !deleted;
-            let actor = match t.last_status_actor.as_str() {
-                "human" => "the owner",
-                "boss" | "coordinator" | "boothby" => "the coordinator",
-                "engine" | "progression" => "Boss",
-                other => other,
-            };
+            let actor = actor_label(t.last_status_actor.as_str());
             let description = if t.status == TaskStatus::Archived || deleted {
-                let action = if deleted
-                    && matches!(
-                        t.last_status_actor.as_str(),
-                        "human" | "boss" | "coordinator" | "boothby"
-                    ) {
+                let action = if deleted && is_deliberate_delete_actor(t.last_status_actor.as_str()) {
                     "deleted"
                 } else {
                     "archived"
                 };
-                let reason = t.archived_reason.as_deref().filter(|reason| !reason.trim().is_empty());
+                let reason = t
+                    .archived_reason
+                    .as_deref()
+                    .map(|reason| reason.trim().trim_end_matches('.').trim())
+                    .filter(|reason| !reason.is_empty());
                 format!(
                     "was {action} by {actor}{}",
                     reason.map(|reason| format!(": {reason}")).unwrap_or_default()
@@ -168,14 +177,7 @@ fn work_snapshot(db: &WorkDb, id: &str, provenance_notices: bool) -> Result<Opti
             WorkSnapshot {
                 automatic_revision: false,
                 verb: if archived && provenance_notices {
-                    format!(
-                        "was archived by {}",
-                        match p.last_status_actor.as_str() {
-                            "human" => "the owner",
-                            "boss" | "boothby" => "the coordinator",
-                            _ => "Boss",
-                        }
-                    )
+                    format!("was archived by {}", actor_label(p.last_status_actor.as_str()))
                 } else if archived {
                     "was archived".to_owned()
                 } else {

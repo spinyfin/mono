@@ -1903,8 +1903,15 @@ pub(super) async fn handle_delete_work_item(ctx: Dispatch, req: FrontendRequest)
         tracing::warn!(?err, work_item_id = %id, "failed to read dependency peers before delete");
         Vec::new()
     });
+    // Worker panes do not descend from `boss_pid`, so `resolve_status_actor`
+    // would report them as `human`; classify them as `engine` explicitly.
+    let status_actor = if server_state.classify_peer(peer_pid).is_worker() {
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE
+    } else {
+        resolve_status_actor(&server_state, peer_pid)
+    };
     match work_db.get_work_item(&id) {
-        Ok(item) => match work_db.delete_work_item(&id) {
+        Ok(item) => match work_db.delete_work_item_as_actor(&id, status_actor) {
             Ok(tombstoned_ids) => {
                 // If the deleted task/chore (or any revision cascade-
                 // deleted alongside it — `delete_work_item` tombstones
