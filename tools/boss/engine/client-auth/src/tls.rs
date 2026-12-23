@@ -110,6 +110,18 @@ impl ClientTlsIdentity {
     pub fn server_config(&self) -> Result<ServerConfig, TlsError> {
         build_server_config(&self.server_cert_pem, &self.server_key_pem)
     }
+
+    /// The leaf's first non-wildcard DNS SAN: the hostname a client relying on
+    /// system trust (operator override certificates) must dial.
+    pub fn leaf_dns_name(&self) -> Option<String> {
+        let certs = parse_cert_chain(&self.server_cert_pem).ok()?;
+        let (_, leaf) = x509_parser::parse_x509_certificate(certs.first()?.as_ref()).ok()?;
+        let san = leaf.subject_alternative_name().ok()??;
+        san.value.general_names.iter().find_map(|name| match name {
+            GeneralName::DNSName(dns) if !dns.contains('*') => Some((*dns).to_owned()),
+            _ => None,
+        })
+    }
 }
 
 /// Load or initialize the engine-owned ECDSA P-256 CA and server leaf cert in `dir`.

@@ -1,6 +1,7 @@
 //! Client session gRPC router, independent of the legacy frontend socket.
 
 pub mod auth_interceptor;
+mod pairing_invite;
 pub mod session_service;
 pub mod tailscale;
 mod transport;
@@ -14,6 +15,7 @@ use boss_client_auth::{
 use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, FeatureFlagsStore};
 use boss_protocol_client::v1::session_service_server::SessionServiceServer;
 use futures::{StreamExt, stream};
+use pairing_invite::RemoteEndpoint;
 use session_service::Sessions;
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -79,23 +81,35 @@ impl ClientServer {
             ensure_private_parent(parent)?;
         }
         let plan = config.listener_plan(fixture)?;
+        let (endpoint_tx, endpoint_rx) = watch::channel(None);
         let (remote_address, remote_incoming) = match plan {
-            Some(plan) if flags.is_enabled(CLIENT_NETWORK_API_FLAG) => match bind_remote(&plan, fixture).await {
-                Ok((listener, tls)) => match listener.local_addr() {
-                    Ok(address) => (Some(address), transport::remote(listener, tls, flags.clone(), fixture)),
+            Some(plan) if flags.is_enabled(CLIENT_NETWORK_API_FLAG) => {
+                match bind_remote(&plan, fixture, &endpoint_tx).await {
+                    Ok((listener, tls)) => match listener.local_addr() {
+                        Ok(address) => (Some(address), transport::remote(listener, tls, flags.clone(), fixture)),
+                        Err(error) => {
+                            tracing::warn!(%error, "client API remote listener address unavailable; serving local socket only");
+                            (
+                                None,
+                                transport::deferred_remote(plan, flags.clone(), fixture, endpoint_tx.clone()),
+                            )
+                        }
+                    },
                     Err(error) => {
-                        tracing::warn!(%error, "client API remote listener address unavailable; serving local socket only");
-                        (None, transport::deferred_remote(plan, flags.clone(), fixture))
+                        tracing::warn!(%error, "client API remote TLS listener unavailable; serving local socket only");
+                        (
+                            None,
+                            transport::deferred_remote(plan, flags.clone(), fixture, endpoint_tx.clone()),
+                        )
                     }
-                },
-                Err(error) => {
-                    tracing::warn!(%error, "client API remote TLS listener unavailable; serving local socket only");
-                    (None, transport::deferred_remote(plan, flags.clone(), fixture))
                 }
-            },
+            }
             Some(plan) => {
                 tracing::info!("client_network_api disabled; deferring remote listener setup");
-                (None, transport::deferred_remote(plan, flags.clone(), fixture))
+                (
+                    None,
+                    transport::deferred_remote(plan, flags.clone(), fixture, endpoint_tx.clone()),
+                )
             }
             None => (None, stream::pending().boxed()),
         };
@@ -108,6 +122,7 @@ impl ClientServer {
             status,
             status_watchers: status_watchers_tx,
             shutdown: shutdown_rx.clone(),
+            endpoint: endpoint_rx,
         };
         let cleanup = path.clone();
         let task = tokio::spawn(async move {
@@ -139,6 +154,7 @@ impl ClientServer {
 pub(crate) async fn bind_remote(
     plan: &ClientListenerPlan,
     fixture: bool,
+    endpoint: &watch::Sender<Option<RemoteEndpoint>>,
 ) -> Result<(TcpListener, tokio_rustls::TlsAcceptor)> {
     let address = tailscale::resolve(plan.listen, fixture).await?;
     let spec = TlsIdentitySpec::builder().ip_sans(vec![address.ip()]).build();
@@ -152,6 +168,9 @@ pub(crate) async fn bind_remote(
     let listener = TcpListener::bind(address)
         .await
         .context("bind client API TLS listener")?;
+    // The bound address, not the planned one: a fixture may ask for port 0.
+    let bound = listener.local_addr().context("read client API listener address")?;
+    endpoint.send_replace(Some(RemoteEndpoint::new(bound, &identity)));
     Ok((listener, tls))
 }
 

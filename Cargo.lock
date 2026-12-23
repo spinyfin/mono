@@ -3296,14 +3296,20 @@ dependencies = [
  "boss-host-enrollment",
  "boss-log-files",
  "boss-protocol",
+ "boss-protocol-client",
  "boss-work-db-fixtures",
  "clap",
+ "hyper-util",
+ "qrcode",
  "rcgen",
  "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-stream",
+ "tonic",
+ "tower 0.4.13",
 ]
 
 [[package]]
@@ -6649,6 +6655,12 @@ dependencies = [
  "quote",
  "syn 2.0.117",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quote"

@@ -546,3 +546,68 @@ async fn rejected_handshake_does_not_store_client_version() {
     assert_eq!(device.last_client_version, "1");
     fixture.server.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_local_operator_invite_pairs_a_device_over_the_bound_listener() {
+    let mut fixture = Fixture::start(LocalPeerClass::Operator).await;
+    let invite = fixture
+        .local
+        .create_pairing_invite(request(CreatePairingInviteRequest { name: "Phone".into() }, None))
+        .await
+        .unwrap()
+        .into_inner();
+    let uri = boss_client_auth::PairingUri::decode(&invite.pairing_uri).unwrap();
+    assert_eq!(uri.endpoint, fixture.server.remote_address.unwrap().to_string());
+    assert!(uri.ca_der.is_some());
+    assert!(invite.expires_at_ms > u64::try_from(now_epoch_s()).unwrap() * 1000);
+    let paired = fixture
+        .remote
+        .redeem_pairing_token(RedeemPairingTokenRequest {
+            pairing_token: uri.invite_secret.encode(),
+            device_name: "Phone".into(),
+            client_platform: "ios".into(),
+            client_version: "1".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    // A paired device cannot enroll further devices.
+    let error = fixture
+        .remote
+        .create_pairing_invite(request(
+            CreatePairingInviteRequest { name: "Another".into() },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::PermissionDenied);
+
+    let error = fixture
+        .local
+        .create_pairing_invite(request(CreatePairingInviteRequest { name: " ".into() }, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+
+    fixture.flags.set(CLIENT_NETWORK_API_FLAG, false).unwrap();
+    let error = fixture
+        .local
+        .create_pairing_invite(request(CreatePairingInviteRequest { name: "Phone".into() }, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_coordinator_cannot_create_invites() {
+    let mut fixture = Fixture::start(LocalPeerClass::Coordinator).await;
+    let error = fixture
+        .local
+        .create_pairing_invite(request(CreatePairingInviteRequest { name: "Phone".into() }, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::PermissionDenied);
+    fixture.server.shutdown().await;
+}

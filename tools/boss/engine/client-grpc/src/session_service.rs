@@ -9,7 +9,8 @@ use futures::stream::BoxStream;
 use tokio::sync::watch;
 use tonic::{Request, Response, Status};
 
-use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor};
+use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerClass};
+use crate::pairing_invite::{self, RemoteEndpoint};
 
 #[derive(Clone)]
 pub struct Sessions {
@@ -17,6 +18,7 @@ pub struct Sessions {
     pub status: watch::Receiver<EngineStatus>,
     pub status_watchers: watch::Sender<usize>,
     pub shutdown: watch::Receiver<bool>,
+    pub(crate) endpoint: watch::Receiver<Option<RemoteEndpoint>>,
 }
 
 struct WatcherGuard(watch::Sender<usize>);
@@ -121,6 +123,46 @@ impl session_service_server::SessionService for Sessions {
         };
         self.touch(&caller, version).await.map_err(|error| *error)?;
         Ok(Response::new(result))
+    }
+
+    async fn create_pairing_invite(
+        &self,
+        mut request: Request<CreatePairingInviteRequest>,
+    ) -> Result<Response<CreatePairingInviteResponse>, Status> {
+        let caller = self
+            .auth
+            .authorize(&mut request, false, false)
+            .map_err(|error| *error)?;
+        // Narrower than `require_operator`: a paired device must not be able
+        // to enroll further devices.
+        if !matches!(
+            caller,
+            CallerIdentity::LocalUnix {
+                peer_class: LocalPeerClass::Operator,
+                ..
+            }
+        ) {
+            return Err(Status::permission_denied("pairing invites require a local operator"));
+        }
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        self.auth.network_watch().map_err(|_| {
+            Status::failed_precondition("the client_network_api feature flag is off; enable it before pairing")
+        })?;
+        let Some(endpoint) = self.endpoint.borrow().clone() else {
+            return Err(Status::failed_precondition(
+                "the engine has no remote listener; set client_api.listen, check Tailscale, and restart the engine",
+            ));
+        };
+        let store = self.auth.store.clone();
+        let name = request.into_inner().name;
+        let response = tokio::task::spawn_blocking(move || pairing_invite::create(&store, &endpoint, &name))
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+        Ok(Response::new(response))
     }
 
     async fn list_paired_devices(

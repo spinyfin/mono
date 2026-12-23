@@ -8,6 +8,8 @@ import "boss/client/v1/common.proto";
 service SessionService {
   rpc RedeemPairingToken(RedeemPairingTokenRequest) returns (RedeemPairingTokenResponse);
   rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+  // Local operator only (Unix socket): paired devices cannot invite more devices.
+  rpc CreatePairingInvite(CreatePairingInviteRequest) returns (CreatePairingInviteResponse);
   rpc ListPairedDevices(ListPairedDevicesRequest) returns (ListPairedDevicesResponse);
   rpc RevokePairedDevice(RevokePairedDeviceRequest) returns (Empty);
   rpc WatchEngineStatus(WatchEngineStatusRequest) returns (stream EngineStatus);
@@ -52,6 +54,14 @@ message HandshakeReject {
   string engine_version = 3;
   string upgrade_message = 4;
   reserved 5 to 15;
+}
+
+message CreatePairingInviteRequest {
+  string name = 1; // Label recorded on the invite.
+}
+message CreatePairingInviteResponse {
+  string pairing_uri = 1; // boss-pair://v1 URI embedding a single-use secret; never log.
+  uint64 expires_at_ms = 2;
 }
 
 message ListPairedDevicesRequest {}

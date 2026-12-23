@@ -50,6 +50,7 @@ macro_rules! required_fields {
 required_fields! {
     RedeemPairingTokenRequest { pairing_token, device_name, client_platform, client_version },
     RevokePairedDeviceRequest { device_id },
+    CreatePairingInviteRequest { name },
     EnsureInstanceRequest { instance_id },
     GetChatImageRequest { instance_id, generation_id, image_id },
     AnswerPermissionRequest { instance_id, generation_id, request_id, option_id },

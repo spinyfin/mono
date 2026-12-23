@@ -12,6 +12,8 @@ rust_library(
         "src/ci.rs",
         "src/command_types.rs",
         "src/comments.rs",
+        "src/devices.rs",
+        "src/devices_tests.rs",
         "src/dispatch_concurrency.rs",
         "src/dispatch_stats.rs",
         "src/doctor.rs",
@@ -58,6 +60,7 @@ rust_library(
         "//tools/boss/github",
         "//tools/boss/log-files",
         "//tools/boss/protocol",
+        "//tools/boss/protocol-client",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -99,6 +102,7 @@ rust_test(
         "//tools/boss/github",
         "//tools/boss/log-files",
         "//tools/boss/protocol",
+        "//tools/boss/protocol-client",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,

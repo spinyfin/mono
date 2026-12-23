@@ -1,5 +1,9 @@
 # Operational docs workers should know
 
+- Connecting a phone to the laptop engine over Tailscale (turning on the
+  client API listener, pairing, listing and revoking devices, turning remote
+  access off):
+  [`tools/boss/docs/runbooks/ios-tailscale-setup-and-device-install.md`](runbooks/ios-tailscale-setup-and-device-install.md)
 - Boss macOS app rules (no modal dialogs for non-actionable status or
   error messages; which inline/banner/log surface to use instead):
   [`tools/boss/app-macos/AGENTS.md`](../app-macos/AGENTS.md)

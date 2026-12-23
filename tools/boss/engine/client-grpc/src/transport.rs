@@ -1,6 +1,7 @@
 //! A single tonic incoming stream carries Unix and TLS connections.
 
 use crate::auth_interceptor::{LocalPeerClass, TransportIdentity};
+use crate::pairing_invite::RemoteEndpoint;
 use boss_client_auth::ClientListenerPlan;
 use boss_engine_utils::host::{effective_uid, unix_peer_cred};
 use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, FeatureFlagsStore};
@@ -138,6 +139,7 @@ pub(crate) fn deferred_remote(
     plan: ClientListenerPlan,
     flags: Arc<FeatureFlagsStore>,
     fixture: bool,
+    endpoint: tokio::sync::watch::Sender<Option<RemoteEndpoint>>,
 ) -> BoxStream<'static, io::Result<Connection>> {
     Box::pin(async_stream::stream! {
         let Some(mut changes) = flags.subscribe(CLIENT_NETWORK_API_FLAG) else {
@@ -146,7 +148,7 @@ pub(crate) fn deferred_remote(
         };
         loop {
             if flags.is_enabled(CLIENT_NETWORK_API_FLAG) {
-                match crate::bind_remote(&plan, fixture).await {
+                match crate::bind_remote(&plan, fixture, &endpoint).await {
                     Ok((listener, tls)) => {
                         let mut stream = remote(listener, tls, flags.clone(), fixture);
                         while let Some(item) = stream.next().await {
