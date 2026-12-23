@@ -6,7 +6,6 @@ use boss_protocol::*;
 use boss_work_db::{
     CoordinatorHistoryItemInput, CoordinatorHistorySessionInput, CoordinatorHistoryTurnInput, CoordinatorThreadRpc,
 };
-use boss_work_db_fixtures::WorkDbFixtures;
 
 mod grouping;
 mod native_completions;
@@ -41,13 +40,23 @@ fn product(db: &WorkDb, name: &str) -> Product {
     )
     .unwrap()
 }
+fn test_trigger() -> boss_protocol::CreationTrigger {
+    boss_protocol::CreationTrigger::DirectRequest {
+        actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE.to_string(),
+        created_via: "test".to_string(),
+    }
+}
 fn chore(db: &WorkDb, product: &Product, name: &str) -> Task {
-    db.fixture_chore(
+    db.create_chore_with_creation_provenance(
         CreateChoreInput::builder()
             .product_id(&product.id)
             .name(name)
             .autostart(false)
             .build(),
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+        None,
+        None,
+        test_trigger(),
     )
     .unwrap()
 }
@@ -609,23 +618,30 @@ fn a_notice_arriving_mid_turn_does_not_pull_the_turn_into_its_thread() {
 fn work_finished_before_its_project_thread_existed_is_quiet() {
     let (_dir, db, p) = fixture();
     let project = db
-        .fixture_project(
+        .create_project_as_actor_with_provenance(
             CreateProjectInput::builder()
                 .product_id(&p.id)
                 .name("Rollout")
                 .autostart(false)
                 .no_design_task(true)
                 .build(),
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            None,
+            test_trigger(),
         )
         .unwrap();
     let task = db
-        .fixture_task(
+        .create_task_with_creation_provenance(
             CreateTaskInput::builder()
                 .product_id(&p.id)
                 .project_id(&project.id)
                 .name("Shipped earlier")
                 .autostart(false)
                 .build(),
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            None,
+            None,
+            test_trigger(),
         )
         .unwrap();
     db.update_work_item(&task.id, WorkItemPatch::builder().status("done").build())
@@ -660,24 +676,31 @@ fn kickoff_in_a_project_never_copies_links_between_threads() {
     for attached_closed_in_project in [false, true] {
         let (_dir, db, p) = fixture();
         let project = db
-            .fixture_project(
+            .create_project_as_actor_with_provenance(
                 CreateProjectInput::builder()
                     .product_id(&p.id)
                     .name("Rollout")
                     .autostart(false)
                     .no_design_task(true)
                     .build(),
+                boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+                None,
+                test_trigger(),
             )
             .unwrap();
         let unrelated = chore(&db, &p, "Unrelated chore");
         let task = db
-            .fixture_task(
+            .create_task_with_creation_provenance(
                 CreateTaskInput::builder()
                     .product_id(&p.id)
                     .project_id(&project.id)
                     .name("New task")
                     .autostart(false)
                     .build(),
+                boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+                None,
+                None,
+                test_trigger(),
             )
             .unwrap();
         let (turns, mut snapshot) = history(&db, "one", &p, "Start the task");
@@ -742,13 +765,16 @@ fn kickoff_in_a_project_never_copies_links_between_threads() {
 fn many_filings_in_one_project_share_one_thread_in_one_turn() {
     let (_dir, db, p) = fixture();
     let project = db
-        .fixture_project(
+        .create_project_as_actor_with_provenance(
             CreateProjectInput::builder()
                 .product_id(&p.id)
                 .name("Rollout")
                 .autostart(false)
                 .no_design_task(true)
                 .build(),
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            None,
+            test_trigger(),
         )
         .unwrap();
     let (turns, mut snapshot) = history(&db, "one", &p, "Start the rollout");
@@ -756,13 +782,17 @@ fn many_filings_in_one_project_share_one_thread_in_one_turn() {
     let tasks = (0..32)
         .map(|index| {
             let task = db
-                .fixture_task(
+                .create_task_with_creation_provenance(
                     CreateTaskInput::builder()
                         .product_id(&p.id)
                         .project_id(&project.id)
                         .name(format!("Step {index}"))
                         .autostart(false)
                         .build(),
+                    boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+                    None,
+                    None,
+                    test_trigger(),
                 )
                 .unwrap();
             rpc(&db, "one", &mut snapshot, &task, true, true);
