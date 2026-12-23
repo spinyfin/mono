@@ -236,9 +236,34 @@ async fn classify_followup_sends_a_fenced_prompt_and_parses_the_reply() {
     assert_eq!(requests.len(), 1);
     let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert_eq!(body["model"], "claude-haiku-4-5-20251001");
+    assert_eq!(body["max_tokens"], 1024);
+    assert!(body.get("output_config").is_none(), "{body}");
+    assert!(body.get("temperature").is_none(), "{body}");
+    assert!(body.get("thinking").is_none(), "{body}");
+    assert_eq!(body["messages"][0]["role"], "user");
     let prompt = body["messages"][0]["content"].as_str().unwrap();
     assert!(prompt.contains("File three cleanup chores"));
     assert!(prompt.contains(&format!("<<<END {}>>>", nonce_of(prompt))));
+}
+
+#[test]
+fn classifier_request_omits_effort_for_haiku_4_5() {
+    let body = serde_json::to_value(classifier_request("claude-haiku-4-5-20251001", "classify this")).unwrap();
+    assert_eq!(body["model"], "claude-haiku-4-5-20251001");
+    assert!(body.get("output_config").is_none(), "{body}");
+}
+
+#[test]
+fn classifier_request_is_haiku_5_5_safe() {
+    let body = serde_json::to_value(classifier_request("claude-haiku-5-5", "prompt")).unwrap();
+    assert_eq!(body["model"], "claude-haiku-5-5");
+    assert_eq!(body["max_tokens"], 1024);
+    assert_eq!(body["output_config"]["effort"], "low");
+    assert!(body.get("temperature").is_none());
+    assert!(body.get("top_p").is_none());
+    assert!(body.get("top_k").is_none());
+    assert!(body.get("thinking").is_none());
+    assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["role"], "user");
 }
 
 #[tokio::test]
@@ -262,6 +287,62 @@ async fn persistent_garbage_is_an_error() {
             .is_err()
     );
     assert_eq!(server.received_requests().await.unwrap().len(), MAX_ATTEMPTS as usize);
+}
+
+#[tokio::test]
+async fn leading_thinking_block_still_reads_the_text() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "content": [
+                { "type": "thinking", "thinking": "", "signature": "sig" },
+                { "type": "text", "text": "{\"action\":\"none\",\"confidence\":1.0}" }
+            ],
+            "stop_reason": "end_turn",
+        })))
+        .mount(&server)
+        .await;
+    assert_eq!(
+        classify_followup(&call_for(&server), &unattributed(), &input())
+            .await
+            .unwrap(),
+        FollowupDecision::None
+    );
+}
+
+#[tokio::test]
+async fn refusal_is_unavailable_not_an_empty_decision() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "content": [],
+            "stop_reason": "refusal",
+        })))
+        .mount(&server)
+        .await;
+    let err = classify_followup(&call_for(&server), &unattributed(), &input())
+        .await
+        .unwrap_err();
+    assert_eq!(err, "model stopped with stop_reason=refusal");
+}
+
+#[tokio::test]
+async fn max_tokens_stop_is_unavailable_not_an_empty_decision() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "content": [{ "type": "thinking", "thinking": "" }],
+            "stop_reason": "max_tokens",
+        })))
+        .mount(&server)
+        .await;
+    let err = classify_followup(&call_for(&server), &unattributed(), &input())
+        .await
+        .unwrap_err();
+    assert_eq!(err, "model stopped with stop_reason=max_tokens");
 }
 
 #[tokio::test]

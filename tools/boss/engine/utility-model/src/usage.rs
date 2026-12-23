@@ -149,6 +149,10 @@ impl UtilityModel for MeteredUtilityModel {
         self.inner.provider_id()
     }
 
+    fn overrides_model(&self, task: UtilityTask) -> bool {
+        self.inner.overrides_model(task)
+    }
+
     fn resolve(&self, task: UtilityTask) -> Result<UtilityCall, UtilityModelError> {
         let mut call = self.inner.resolve(task)?;
         call.meter = CallMeter {

@@ -41,8 +41,10 @@ pub const MAX_STATUS_LINE_CHARS: usize = 80;
 /// Longest excerpt rendered into a prompt, per field.
 pub const MAX_EXCERPT_CHARS: usize = 400;
 
-/// The reply is one small JSON object; this is generous headroom.
-const MAX_TOKENS: u32 = 300;
+/// The reply is one small JSON object. Adaptive thinking shares this budget
+/// on Haiku 5.5, so the ceiling leaves room for a thinking block plus the
+/// object.
+const MAX_TOKENS: u32 = 1024;
 /// Per-attempt ceiling. The call is detached from every request.
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Attempts for an unparseable reply. Transport failures are already retried
@@ -247,15 +249,30 @@ Respond with ONLY a JSON object, no explanation and no markdown fences, of the s
 }
 
 async fn send(call: &UtilityCall, attribution: &UtilityAttribution, prompt: &str) -> Result<String, String> {
-    let request = MessagesRequest::builder()
-        .model(call.model.clone())
-        .max_tokens(MAX_TOKENS)
-        .messages(vec![Message::user(prompt.to_owned())])
-        .build();
+    let request = classifier_request(&call.model, prompt);
     let config = call.config(TIMEOUT, attribution.clone());
     let response = claude_client::send_messages(&call.api_key, &request, &config)
         .await
         .map_err(|err| err.to_string())?;
+    text_from_response(&response)
+}
+
+/// Messages API body for one coordinator-thread classification.
+pub fn classifier_request(model: &str, prompt: &str) -> MessagesRequest {
+    MessagesRequest::builder()
+        .model(model)
+        .max_tokens(MAX_TOKENS)
+        .messages(vec![Message::user(prompt.to_owned())])
+        .maybe_output_config(claude_client::low_effort_output_config(model))
+        .build()
+}
+
+/// Interpret one Messages API response. A `refusal` or `max_tokens` stop
+/// is unavailable, not an empty classification.
+fn text_from_response(response: &claude_client::MessagesResponse) -> Result<String, String> {
+    if let Some(stop_reason) = response.unavailable_stop_reason() {
+        return Err(format!("model stopped with stop_reason={stop_reason}"));
+    }
     Ok(response.first_text().unwrap_or_default().to_owned())
 }
 

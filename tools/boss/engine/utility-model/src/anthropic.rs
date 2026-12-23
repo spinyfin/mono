@@ -1,10 +1,9 @@
 //! The default [`UtilityModel`] provider: Anthropic's Messages API.
 //!
-//! This provider reproduces, exactly, what the four call sites did before the
-//! seam existed — the same endpoint, the same pinned model per task, and the
-//! same credential precedence (per-feature billing env var, then the engine's
-//! `ANTHROPIC_API_KEY`). Introducing the seam is a shape change; the model
-//! choice is deliberately untouched.
+//! Resolves the Anthropic Messages endpoint, the current exact model id for
+//! each task's family (or a per-task `BOSS_UTILITY_MODEL_<TASK>` override),
+//! and the same credential precedence the call sites used before the seam
+//! (per-feature billing env var, then the engine's `ANTHROPIC_API_KEY`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -35,6 +34,8 @@ pub const ENDPOINT_ENV: &str = "BOSS_UTILITY_MODEL_ENDPOINT";
 #[derive(Clone)]
 struct Entry {
     model: String,
+    /// `model` came from the task's `BOSS_UTILITY_MODEL_<TASK>`.
+    overridden: bool,
     api_key: Option<String>,
     /// Credential env vars consulted, in order, for this task. Carried so a
     /// missing-key error can name them instead of guessing.
@@ -76,9 +77,9 @@ impl AnthropicUtilityModel {
         let entries = ALL_TASKS
             .into_iter()
             .map(|task| {
-                let model = lookup(task.model_env())
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or_else(|| task.default_model().to_owned());
+                let chosen = lookup(task.model_env()).filter(|value| !value.trim().is_empty());
+                let overridden = chosen.is_some();
+                let model = chosen.unwrap_or_else(|| task.default_model().to_owned());
 
                 let mut tried: Vec<String> = Vec::with_capacity(2);
                 if let Some(name) = task.key_env() {
@@ -96,7 +97,15 @@ impl AnthropicUtilityModel {
                     claude_client::resolve_api_key_from(task.key_env(), claude_client::DEFAULT_API_KEY_ENV, &lookup)
                         .or_else(|| base_api_key.clone());
 
-                (task, Entry { model, api_key, tried })
+                (
+                    task,
+                    Entry {
+                        model,
+                        overridden,
+                        api_key,
+                        tried,
+                    },
+                )
             })
             .collect();
 
@@ -131,6 +140,10 @@ impl fmt::Debug for AnthropicUtilityModel {
 impl UtilityModel for AnthropicUtilityModel {
     fn provider_id(&self) -> &str {
         PROVIDER_ID
+    }
+
+    fn overrides_model(&self, task: UtilityTask) -> bool {
+        self.entries.get(&task).is_some_and(|entry| entry.overridden)
     }
 
     fn resolve(&self, task: UtilityTask) -> Result<UtilityCall, UtilityModelError> {

@@ -1377,7 +1377,8 @@ async fn run_slot_loop(cfg: SlotConfig, mut rx: mpsc::UnboundedReceiver<Trigger>
             | SummarizerOutcome::Transport(_)
             | SummarizerOutcome::PostFilterDropped
             | SummarizerOutcome::InsufficientInput { .. }
-            | SummarizerOutcome::MalformedReply(_) => {}
+            | SummarizerOutcome::MalformedReply(_)
+            | SummarizerOutcome::Unavailable { .. } => {}
         }
     }
 }

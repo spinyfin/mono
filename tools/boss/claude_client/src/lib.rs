@@ -159,6 +159,41 @@ pub struct MessagesRequest {
     pub output_config: Option<Value>,
 }
 
+/// Model ids documented to accept `output_config.effort`
+/// (<https://platform.claude.com/docs/en/build-with-claude/effort>). Other
+/// models, Haiku 4.5 among them, do not take the field.
+const EFFORT_MODELS: &[&str] = &[
+    "claude-fable-5-2",
+    "claude-mythos-5-2",
+    "claude-fable-5-1",
+    "claude-mythos-5-1",
+    "claude-fable-5",
+    "claude-mythos-5",
+    "claude-mythos-preview",
+    "claude-opus-5-6",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-sonnet-5-6",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5",
+    "claude-haiku-5-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "claude-opus-4-5-20251101",
+];
+
+/// The `output_config` for a short call that should run at low effort, or
+/// `None` when `model` is not known to support effort. An unrecognised id
+/// (for example an operator's override) gets no `output_config`, which every
+/// model accepts.
+pub fn low_effort_output_config(model: &str) -> Option<Value> {
+    EFFORT_MODELS
+        .contains(&model)
+        .then(|| serde_json::json!({ "effort": "low" }))
+}
+
 // ── Response types ────────────────────────────────────────────────────────────
 
 /// A parsed Anthropic Messages API response. Fields default so a minimal
@@ -199,13 +234,22 @@ pub struct Usage {
 }
 
 impl MessagesResponse {
-    /// The text of the first `text` content block, if any. This is the
-    /// first-text-block extraction shared by every free-text caller.
+    /// The text of the first `text` content block, if any. Selects by
+    /// `type`, never by position, so a leading `thinking` block is skipped.
     pub fn first_text(&self) -> Option<&str> {
         self.content
             .iter()
             .find(|b| b.block_type == "text")
             .map(|b| b.text.as_str())
+    }
+
+    /// `refusal` and `max_tokens` mean the model produced no usable answer.
+    /// Callers must treat these as unavailable rather than as empty text.
+    pub fn unavailable_stop_reason(&self) -> Option<&str> {
+        match self.stop_reason.as_deref() {
+            Some("refusal" | "max_tokens") => self.stop_reason.as_deref(),
+            _ => None,
+        }
     }
 
     /// The `input` of the first `tool_use` block whose `name` matches
@@ -553,9 +597,41 @@ mod tests {
     }
 
     #[test]
+    fn first_text_skips_a_leading_thinking_block() {
+        let resp = parse(json!({
+            "content": [
+                { "type": "thinking", "thinking": "", "signature": "sig" },
+                { "type": "text", "text": "{\"ok\":true}" },
+            ],
+        }));
+        assert_eq!(resp.first_text(), Some("{\"ok\":true}"));
+    }
+
+    #[test]
     fn first_text_is_none_without_a_text_block() {
         let resp = parse(json!({ "content": [{ "type": "tool_use", "name": "x", "input": {} }] }));
         assert_eq!(resp.first_text(), None);
+    }
+
+    #[test]
+    fn unavailable_stop_reason_is_refusal_or_max_tokens() {
+        let refusal = parse(json!({ "content": [], "stop_reason": "refusal" }));
+        assert_eq!(refusal.unavailable_stop_reason(), Some("refusal"));
+        let capped = parse(json!({
+            "content": [{ "type": "thinking", "thinking": "" }],
+            "stop_reason": "max_tokens",
+        }));
+        assert_eq!(capped.unavailable_stop_reason(), Some("max_tokens"));
+        let ok = parse(json!({
+            "content": [{ "type": "text", "text": "hi" }],
+            "stop_reason": "end_turn",
+        }));
+        assert_eq!(ok.unavailable_stop_reason(), None);
+        let tool = parse(json!({
+            "content": [{ "type": "tool_use", "name": "x", "input": {} }],
+            "stop_reason": "tool_use",
+        }));
+        assert_eq!(tool.unavailable_stop_reason(), None);
     }
 
     #[test]

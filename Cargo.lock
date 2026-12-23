@@ -1990,6 +1990,7 @@ name = "boss-engine-utility-model"
 version = "0.1.0"
 dependencies = [
  "boss-claude-client",
+ "boss-cost-pricing",
  "thiserror 1.0.69",
  "tracing",
 ]
