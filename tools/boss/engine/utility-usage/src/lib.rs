@@ -16,7 +16,9 @@ use boss_claude_client::ReportedUsage;
 use boss_engine_utility_model::{
     HaikuSwitchUtilityModel, MeteredCall, MeteredUtilityModel, UtilityAttribution, UtilityModel, UtilityUsageSink,
 };
-use boss_feature_flags::{FeatureFlagsStore, UTILITY_CALL_USAGE_RECORDING_FLAG, UTILITY_HAIKU_5_5_FLAG};
+use boss_feature_flags::{
+    FeatureFlagsStore, UTILITY_CALL_USAGE_RECORDING_FLAG, UTILITY_HAIKU_5_5_FLAG, UTILITY_SONNET_5_6_FLAG,
+};
 use boss_work_db::StoredExperimentArms;
 use boss_work_db::WorkDb;
 use boss_work_db::utility_call_usage::UtilityCallUsageInput;
@@ -24,8 +26,9 @@ use boss_work_db::utility_call_usage::UtilityCallUsageInput;
 #[cfg(test)]
 mod tests;
 
-/// `inner`, with every call it resolves recorded in `work_db`'s usage ledger
-/// and the `utility_haiku_5_5` flag applied to its Haiku model.
+/// `inner`, with every call it resolves recorded in `work_db`'s usage ledger,
+/// the `utility_haiku_5_5` flag applied to its Haiku model, and the
+/// `utility_sonnet_5_6` flag applied to `PaneSummary` only.
 ///
 /// The sink holds a [`Weak`] so the process-wide [`boss_engine_utility_model::install`]
 /// cell (first winner, never replaced) cannot keep a dropped engine's database
@@ -36,10 +39,12 @@ pub fn metered(
     work_db: Arc<WorkDb>,
     flags: Arc<FeatureFlagsStore>,
 ) -> Arc<dyn UtilityModel> {
-    let switch_flags = flags.clone();
-    let inner = Arc::new(HaikuSwitchUtilityModel::new(inner, move || {
-        switch_flags.is_enabled(UTILITY_HAIKU_5_5_FLAG)
-    }));
+    let haiku_flags = flags.clone();
+    let sonnet_flags = flags.clone();
+    let inner = Arc::new(
+        HaikuSwitchUtilityModel::new(inner, move || haiku_flags.is_enabled(UTILITY_HAIKU_5_5_FLAG))
+            .with_pane_summary_switch(move || sonnet_flags.is_enabled(UTILITY_SONNET_5_6_FLAG)),
+    );
     Arc::new(MeteredUtilityModel::new(
         inner,
         Arc::new(LedgerUsageSink {

@@ -50,6 +50,10 @@ use boss_work_db::{WorkDb, WorkItem};
 // family model. An operator can retarget it (`BOSS_UTILITY_MODEL_PANE_SUMMARY`)
 // independently of any work item's driver.
 
+/// Legacy cap for `PREVIOUS_SONNET_MODEL` (`claude-sonnet-4-6`), which does
+/// not have always-on thinking eating into `max_tokens`.
+pub const LEGACY_SUMMARY_MAX_TOKENS: u32 = 60;
+
 /// Thinking is always on for current Sonnet and counts toward `max_tokens`, so
 /// a 60-token cap would truncate before text is emitted. 1024 matches the
 /// other short utility calls while bounding runaway output.
@@ -587,7 +591,16 @@ fn build_prompt(name: &str, description: &str) -> String {
 }
 
 /// Messages API body for one pane summary. Public for request-shape tests.
+/// Falls back to the legacy 60-token, no-`output_config` shape when
+/// `model` is [`boss_engine_utility_model::PREVIOUS_SONNET_MODEL`].
 pub fn summary_request(model: &str, name: &str, description: &str) -> MessagesRequest {
+    if model == boss_engine_utility_model::PREVIOUS_SONNET_MODEL {
+        return MessagesRequest::builder()
+            .model(model)
+            .max_tokens(LEGACY_SUMMARY_MAX_TOKENS)
+            .messages(vec![Message::user(build_prompt(name, description))])
+            .build();
+    }
     MessagesRequest::builder()
         .model(model)
         .max_tokens(SUMMARY_MAX_TOKENS)
@@ -1193,7 +1206,10 @@ mod tests {
         let model = UtilityTask::PaneSummary.default_model();
         let req = summary_request(model, "Fix scraper", "desc");
         let body = serde_json::to_value(&req).unwrap();
-        assert_eq!(body["model"], model);
+        assert_eq!(
+            body["model"],
+            boss_engine_utility_model::UtilityModelFamily::Sonnet.current_model()
+        );
         assert_eq!(body["max_tokens"], SUMMARY_MAX_TOKENS);
         assert_eq!(body["output_config"]["effort"], "low");
         for forbidden in ["temperature", "top_p", "top_k", "thinking"] {
@@ -1203,6 +1219,16 @@ mod tests {
 
         let unknown = serde_json::to_value(summary_request("custom-override", "Fix", "")).unwrap();
         assert!(unknown.get("output_config").is_none(), "{unknown}");
+    }
+
+    #[test]
+    fn summary_request_uses_legacy_shape_for_previous_sonnet_model() {
+        let model = boss_engine_utility_model::PREVIOUS_SONNET_MODEL;
+        let req = summary_request(model, "Fix scraper", "desc");
+        let body = serde_json::to_value(&req).unwrap();
+        assert_eq!(body["model"], model);
+        assert_eq!(body["max_tokens"], LEGACY_SUMMARY_MAX_TOKENS);
+        assert!(body.get("output_config").is_none(), "{body}");
     }
 
     #[tokio::test]

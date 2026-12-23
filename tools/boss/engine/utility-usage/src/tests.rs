@@ -5,9 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use boss_engine_utility_model::{
-    AnthropicUtilityModel, PREVIOUS_HAIKU_MODEL, UtilityAttribution, UtilityModel, UtilityTask,
+    AnthropicUtilityModel, PREVIOUS_HAIKU_MODEL, PREVIOUS_SONNET_MODEL, UtilityAttribution, UtilityModel,
+    UtilityModelFamily, UtilityTask,
 };
-use boss_feature_flags::{FeatureFlagsStore, UTILITY_CALL_USAGE_RECORDING_FLAG, UTILITY_HAIKU_5_5_FLAG};
+use boss_feature_flags::{
+    FeatureFlagsStore, UTILITY_CALL_USAGE_RECORDING_FLAG, UTILITY_HAIKU_5_5_FLAG, UTILITY_SONNET_5_6_FLAG,
+};
 use boss_protocol::{CreateChoreInput, CreateProductInput};
 use boss_work_db::WorkDb;
 use boss_work_db_fixtures::WorkDbFixtures;
@@ -173,4 +176,24 @@ async fn the_haiku_flag_moves_an_already_built_provider() {
 
     fixture.flags.set(UTILITY_HAIKU_5_5_FLAG, true).unwrap();
     assert_eq!(model(), UtilityTask::LiveStatus.default_model());
+}
+
+#[tokio::test]
+async fn the_sonnet_flag_moves_only_pane_summary_on_an_already_built_provider() {
+    let fixture = fixture().await;
+    let model = |task| fixture.utility.resolve(task).unwrap().model;
+    let current_sonnet = UtilityModelFamily::Sonnet.current_model();
+    assert_eq!(model(UtilityTask::PaneSummary), current_sonnet);
+    assert_eq!(model(UtilityTask::ReviewGuide), current_sonnet);
+
+    fixture.flags.set(UTILITY_SONNET_5_6_FLAG, false).unwrap();
+    assert_eq!(model(UtilityTask::PaneSummary), PREVIOUS_SONNET_MODEL);
+    assert_eq!(
+        model(UtilityTask::ReviewGuide),
+        current_sonnet,
+        "utility_sonnet_5_6 must not move ReviewGuide"
+    );
+
+    fixture.flags.set(UTILITY_SONNET_5_6_FLAG, true).unwrap();
+    assert_eq!(model(UtilityTask::PaneSummary), current_sonnet);
 }

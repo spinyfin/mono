@@ -209,18 +209,13 @@ mod tests {
     }
 
     #[test]
-    fn default_model_is_the_family_current_id() {
-        for task in ALL_TASKS {
-            let expected = match task {
-                UtilityTask::MergeIntentReview | UtilityTask::FindingDecision => PREVIOUS_SONNET_MODEL,
-                _ => task.default_family().current_model(),
-            };
-            assert_eq!(
-                task.default_model(),
-                expected,
-                "{task} default_model drifted from its expected id"
-            );
-        }
+    fn migrated_sonnet_tasks_use_current_and_legacy_tasks_stay_on_previous() {
+        let current_sonnet = UtilityModelFamily::Sonnet.current_model();
+        assert_ne!(current_sonnet, PREVIOUS_SONNET_MODEL);
+        assert_eq!(UtilityTask::PaneSummary.default_model(), current_sonnet);
+        assert_eq!(UtilityTask::ReviewGuide.default_model(), current_sonnet);
+        assert_eq!(UtilityTask::MergeIntentReview.default_model(), PREVIOUS_SONNET_MODEL);
+        assert_eq!(UtilityTask::FindingDecision.default_model(), PREVIOUS_SONNET_MODEL);
     }
 
     /// Cost accounting records the exact id a call sent. A family whose

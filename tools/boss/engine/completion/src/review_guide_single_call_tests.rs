@@ -474,7 +474,10 @@ fn review_guide_request_sets_effort_and_omits_forbidden_fields() {
     let model = UtilityTask::ReviewGuide.default_model();
     let req = review_guide_request(model, "system instructions", "prompt text");
     let body = serde_json::to_value(&req).unwrap();
-    assert_eq!(body["model"], model);
+    assert_eq!(
+        body["model"],
+        boss_engine_utility_model::UtilityModelFamily::Sonnet.current_model()
+    );
     assert_eq!(body["max_tokens"], MAX_OUTPUT_TOKENS);
     assert_eq!(body["system"], "system instructions");
     assert_eq!(body["output_config"]["effort"], "medium");
