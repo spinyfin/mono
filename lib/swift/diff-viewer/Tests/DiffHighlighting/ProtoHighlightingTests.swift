@@ -156,6 +156,51 @@ final class ProtoHighlightingTests: XCTestCase {
         assertColor(oneofResult, line: 3, sourceLine: oneofTail[2], token: "repeated", color: .keyword)
     }
 
+    func testHunkReopensEnumInsideNestedMessages() async throws {
+        for depth in 0...3 {
+            let hunk = [
+                "    STATUS_UNKNOWN = 0;",
+                "    STATUS_READY = 1;",
+                "  }",
+                "  string title = 2;",
+            ] + Array(repeating: "}", count: depth)
+            let result = try await HunkHighlighter().highlightHunk(lines: hunk, language: .proto)
+            assertColor(result, line: 1, sourceLine: hunk[0], token: "STATUS_UNKNOWN", color: .constant)
+            assertColor(result, line: 2, sourceLine: hunk[1], token: "STATUS_READY", color: .constant)
+            assertColor(result, line: 4, sourceLine: hunk[3], token: "title", color: .property)
+        }
+    }
+
+    func testHunkReopensRPCInsideService() async throws {
+        let hunk = [
+            "    option deprecated = true;",
+            "  }",
+            "  rpc ListCards(ListCardsRequest) returns (Card);",
+            "  rpc WatchCards(ListCardsRequest) returns (stream Card);",
+            "}",
+        ]
+        let result = try await HunkHighlighter().highlightHunk(lines: hunk, language: .proto)
+        assertColor(result, line: 1, sourceLine: hunk[0], token: "option", color: .keyword)
+        assertColor(result, line: 3, sourceLine: hunk[2], token: "rpc", color: .keyword)
+        assertColor(result, line: 4, sourceLine: hunk[3], token: "stream", color: .keyword)
+    }
+
+    func testSyntheticBracesIgnoreQuotedAndCommentedDelimiters() async throws {
+        let fields = [
+            #"  string title = 1 [default = "} \" { //"];"#,
+            #"  string label = 2 [default = '} \' { //'];"#,
+            "  // } { ] )",
+            "  bool archived = 3;",
+        ]
+        // Exercise both synthetic closing and reopening with the same lexical edge cases.
+        for hunk in [["message Card {"] + fields, fields + ["}"]] {
+            let result = try await HunkHighlighter().highlightHunk(lines: hunk, language: .proto)
+            let fieldLine = hunk.count - (hunk.last == "}" ? 1 : 0)
+            assertColor(result, line: fieldLine, sourceLine: "  bool archived = 3;",
+                        token: "archived", color: .property)
+        }
+    }
+
     func testHunkCrossingBlockCommentDelimiterStaysPlain() async throws {
         let highlighter = HunkHighlighter()
         for hunk in [["/* Card", "message Card {}"], [" ends here */", "message Card {}"]] {

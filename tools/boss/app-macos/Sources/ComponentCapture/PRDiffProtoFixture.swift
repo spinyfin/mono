@@ -69,7 +69,7 @@ enum ProtoFixture {
 
         """
 
-    /// The first hunk opens inside a message and the second inside a service.
+    /// Hunks begin inside a message, nested enum, RPC body, and service.
     static let partialPatch = """
         @@ -8,3 +8,4 @@
            string title = 2;
@@ -77,7 +77,19 @@ enum ProtoFixture {
         +  int64 priority = 3 [deprecated = true];
         +  repeated string labels = 5;
            bool archived = 4;
-        @@ -40,3 +41,4 @@ service CardService {
+        @@ -20,4 +21,5 @@ enum Status {
+           STATUS_UNKNOWN = 0;
+        +  STATUS_READY = 1;
+          }
+          string title = 2;
+         }
+        @@ -30,4 +32,5 @@ rpc GetCard(GetCardRequest) returns (Card) {
+           option deprecated = true;
+          }
+        +  rpc ListCards(ListCardsRequest) returns (Card);
+          rpc WatchCards(ListCardsRequest) returns (stream Card);
+         }
+        @@ -40,3 +43,4 @@ service CardService {
            // Reads one card.
            rpc GetCard(GetCardRequest) returns (Card);
         +  rpc WatchCards(ListCardsRequest) returns (stream Card);

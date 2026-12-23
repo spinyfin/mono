@@ -207,7 +207,7 @@ enum PRDiffComponentScene {
                            omissionReason: nil, patch: ProtoFixture.cardPatch, previousPath: nil),
             ]
         case "proto-hunk":
-            return [PRDiffFile(path: "proto/card.proto", additions: 3, deletions: 1, status: "modified",
+            return [PRDiffFile(path: "proto/card.proto", additions: 5, deletions: 1, status: "modified",
                                omissionReason: nil, patch: ProtoFixture.partialPatch, previousPath: nil)]
         default:
             return nil
