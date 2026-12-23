@@ -34,7 +34,7 @@ fn agent(name: &str) -> SubagentSnapshot {
 }
 
 fn open_threads(db: &WorkDb, p: &Product) -> Vec<Thread> {
-    db.list_coordinator_threads(&p.id, false, None, 50).unwrap()
+    db.list_coordinator_threads(Some(&p.id), false, None, 50).unwrap()
 }
 
 fn only_thread(db: &WorkDb, p: &Product) -> Thread {

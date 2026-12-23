@@ -22,7 +22,7 @@ pub(super) fn link(kind: LinkKind, id: &str) -> Link {
         product_id: None,
     }
 }
-fn project(db: &WorkDb, product: &str) -> Project {
+pub(super) fn project(db: &WorkDb, product: &str) -> Project {
     db.create_project(
         CreateProjectInput::builder()
             .product_id(product)
@@ -59,11 +59,14 @@ fn revision(db: &WorkDb, product: &str, parent: &str) -> Task {
     revision
 }
 pub(super) fn history(db: &WorkDb, session: &str) -> Vec<String> {
+    history_of(db, session, 2)
+}
+fn history_of(db: &WorkDb, session: &str, count: usize) -> Vec<String> {
     use crate::{CoordinatorHistoryItemInput, CoordinatorHistorySessionInput, CoordinatorHistoryTurnInput};
     use boss_protocol::{
         CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageItem, CoordinatorChatMessageRole,
     };
-    let ids: Vec<_> = (1..=2).map(|i| format!("{session}:item:{i}")).collect();
+    let ids: Vec<_> = (1..=count).map(|i| format!("{session}:item:{i}")).collect();
     let items = ids
         .iter()
         .enumerate()
@@ -148,7 +151,7 @@ fn coordinator_threads_normalize_nested_revisions_and_project_lineage_across_pro
     assert!(saved.product_ids.contains(&a.id) && saved.product_ids.contains(&b.id));
     for product in [&a.id, &b.id] {
         assert_eq!(
-            db.list_coordinator_threads(product, false, None, 10).unwrap(),
+            db.list_coordinator_threads(Some(product), false, None, 10).unwrap(),
             vec![saved.clone()]
         );
     }
@@ -209,16 +212,19 @@ fn coordinator_threads_crud_closed_search_and_canonical_project_uniqueness() {
     );
     drop(conn);
     assert_eq!(
-        db.list_coordinator_threads(&a.id, true, Some("100%_READY"), 10)
+        db.list_coordinator_threads(Some(&a.id), true, Some("100%_READY"), 10)
             .unwrap(),
         vec![saved.clone()]
     );
     assert!(
-        db.list_coordinator_threads(&a.id, true, Some("missing"), 10)
+        db.list_coordinator_threads(Some(&a.id), true, Some("missing"), 10)
             .unwrap()
             .is_empty()
     );
-    assert_eq!(db.list_coordinator_threads(&a.id, false, None, 10).unwrap().len(), 1);
+    assert_eq!(
+        db.list_coordinator_threads(Some(&a.id), false, None, 10).unwrap().len(),
+        1
+    );
     assert!(db.delete_coordinator_thread(&duplicate.id).unwrap());
     assert!(!db.delete_coordinator_thread(&duplicate.id).unwrap());
     saved.status = Status::Active;
@@ -226,7 +232,7 @@ fn coordinator_threads_crud_closed_search_and_canonical_project_uniqueness() {
     saved.close_reason = None;
     db.save_coordinator_thread(&saved).unwrap();
     assert_eq!(
-        db.list_coordinator_threads(&a.id, false, None, 10).unwrap(),
+        db.list_coordinator_threads(Some(&a.id), false, None, 10).unwrap(),
         vec![saved]
     );
 }
@@ -477,7 +483,8 @@ fn coordinator_threads_upgrade_preserves_history_and_reopens_idempotently() {
     conn.execute_batch(
         "DROP TABLE coordinator_thread_items; DROP TABLE coordinator_thread_links;
         DROP TABLE coordinator_thread_products; DROP TABLE coordinator_threads;
-        DELETE FROM schema_migrations WHERE id='20261215_0639_coordinator_threads';",
+        DELETE FROM schema_migrations WHERE id IN
+            ('20261215_0639_coordinator_threads', '20261223_1800_coordinator_thread_overrides');",
     )
     .unwrap();
     drop(conn);
@@ -554,7 +561,7 @@ fn coordinator_thread_history_filters_before_pagination_and_keeps_all_badges() {
             .is_empty()
     );
     assert_eq!(
-        db.coordinator_active_filter_threads_batch(&["gen:second:turn".to_owned()])
+        db.coordinator_turn_tag_threads_batch(&["gen:second:turn".to_owned()])
             .unwrap()
             .remove("gen:second:turn"),
         Some(vec!["thr_a".to_owned()])
@@ -620,8 +627,8 @@ fn coordinator_thread_cli_helpers_list_resolve_rename_link_and_untag() {
     db.save_coordinator_thread(&t1).unwrap();
     db.save_coordinator_thread(&t2).unwrap();
 
-    // list_all_coordinator_threads spans both products ordered newest first.
-    let all = db.list_all_coordinator_threads(false, None, 50).unwrap();
+    // Listing without a product spans both products ordered newest first.
+    let all = db.list_coordinator_threads(None, false, None, 50).unwrap();
     assert_eq!(
         all.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
         vec!["thr_beta", "thr_alpha"]
@@ -644,52 +651,26 @@ fn coordinator_thread_cli_helpers_list_resolve_rename_link_and_untag() {
     assert_eq!(renamed.title_source, "manual");
     assert_eq!(renamed.status_line, "Investigating");
 
-    // link_coordinator_thread_target attaches target + its product, and unlink removes it.
-    let linked = db
-        .link_coordinator_thread_target(
-            "thr_alpha",
-            &Link {
-                target_kind: LinkKind::WorkItem,
-                target_id: chore.id.clone(),
-                product_id: None,
-            },
-            450,
-        )
+    // Linking attaches the target and its product; unlinking removes it.
+    let work_item = link(LinkKind::WorkItem, &chore.id);
+    let (linked, _, _) = db
+        .tag_coordinator_thread_cli(None, "thr_alpha", Some(&work_item), None, "cli_manual", 450)
         .unwrap();
     assert!(linked.links.iter().any(|l| l.target_id == chore.id));
     assert!(linked.product_ids.contains(&product_b.id));
-    let linked_proj = db
-        .link_coordinator_thread_target(
-            "thr_alpha",
-            &Link {
-                target_kind: LinkKind::Project,
-                target_id: project.id.clone(),
-                product_id: None,
-            },
-            460,
-        )
+    let project_link = link(LinkKind::Project, &project.id);
+    let (linked_proj, _, _) = db
+        .tag_coordinator_thread_cli(None, "thr_alpha", Some(&project_link), None, "cli_manual", 460)
         .unwrap();
     assert!(linked_proj.links.iter().any(|l| l.target_id == project.id));
 
-    let unlinked = db
-        .unlink_coordinator_thread_target(
-            "thr_alpha",
-            &Link {
-                target_kind: LinkKind::WorkItem,
-                target_id: chore.id.clone(),
-                product_id: None,
-            },
-            470,
-        )
+    let (unlinked, _, _) = db
+        .untag_coordinator_thread_cli("thr_alpha", Some(&work_item), None, 470)
         .unwrap();
     assert!(!unlinked.links.iter().any(|l| l.target_id == chore.id));
 
-    // Turn tagging, counting, latest-turn lookup, and untagging.
+    // Turn tagging, counting, and untagging.
     let items = history(&db, "gen:s1");
-    assert_eq!(
-        db.latest_coordinator_history_turn_uid().unwrap().as_deref(),
-        Some("gen:s1:turn")
-    );
     assert!(db.coordinator_history_turn_exists("gen:s1:turn").unwrap());
     assert_eq!(db.coordinator_history_turn_item_uids("gen:s1:turn").unwrap(), items);
     assert_eq!(
@@ -698,6 +679,28 @@ fn coordinator_thread_cli_helpers_list_resolve_rename_link_and_untag() {
         2
     );
     assert_eq!(db.count_coordinator_thread_items("thr_alpha").unwrap(), 2);
-    assert_eq!(db.untag_coordinator_thread_turn("thr_alpha", "gen:s1:turn").unwrap(), 2);
+    let (_, untagged, _) = db
+        .untag_coordinator_thread_cli("thr_alpha", None, Some("gen:s1:turn"), 510)
+        .unwrap();
+    assert_eq!(untagged, 2);
     assert_eq!(db.count_coordinator_thread_items("thr_alpha").unwrap(), 0);
+}
+
+#[test]
+fn a_manual_turn_tag_extends_to_items_appended_to_the_turn() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    db.save_coordinator_thread(&thread("thr_a", &product.id)).unwrap();
+    history_of(&db, "gen:s1", 1);
+    db.tag_coordinator_thread_cli(None, "thr_a", None, Some("gen:s1:turn"), "cli_manual", 500)
+        .unwrap();
+    let items = history_of(&db, "gen:s1", 3);
+
+    let recovered = db
+        .coordinator_turn_tag_threads_batch(&["gen:s1:turn".to_owned()])
+        .unwrap();
+    assert_eq!(recovered.get("gen:s1:turn"), Some(&vec!["thr_a".to_owned()]));
+    db.tag_coordinator_thread_turn("thr_a", "gen:s1:turn", "active_filter", 600)
+        .unwrap();
+    assert_eq!(db.count_coordinator_thread_items("thr_a").unwrap(), items.len());
 }

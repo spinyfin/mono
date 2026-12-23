@@ -285,17 +285,22 @@ fn excerpt(turn: &CoordinatorTurnExcerpt) -> TurnExcerpt {
 
 /// `None` when there is nothing the turn could attach to or promote.
 fn build_context(db: &WorkDb, turn: &PendingTurn) -> Result<Option<Context>> {
-    let mut candidates = db.list_coordinator_threads(&turn.product_id, false, None, MAX_THREADS)?;
-    candidates.extend(
-        db.list_coordinator_threads(&turn.product_id, true, None, MAX_THREADS)?
-            .into_iter()
-            .filter(|thread| {
-                matches!(
-                    thread.status,
-                    CoordinatorThreadStatus::Resolved | CoordinatorThreadStatus::Expired
-                ) && thread.last_activity_at >= turn.started_at_ms - RECENT_THREAD_WINDOW_MS
-            }),
-    );
+    // Open threads first, so the cap below drops closed ones before them.
+    let (mut candidates, closed): (Vec<_>, Vec<_>) = db
+        .list_coordinator_threads(Some(&turn.product_id), true, None, MAX_THREADS)?
+        .into_iter()
+        .partition(|thread| {
+            !matches!(
+                thread.status,
+                CoordinatorThreadStatus::Resolved | CoordinatorThreadStatus::Closed | CoordinatorThreadStatus::Expired
+            )
+        });
+    candidates.extend(closed.into_iter().filter(|thread| {
+        matches!(
+            thread.status,
+            CoordinatorThreadStatus::Resolved | CoordinatorThreadStatus::Expired
+        ) && thread.last_activity_at >= turn.started_at_ms - RECENT_THREAD_WINDOW_MS
+    }));
     // The turn's own thread is what is being placed, not a place to put it.
     let own = db.coordinator_turn_threads(&turn.turn_uid)?;
     candidates.retain(|thread| !own.iter().any(|t| t.id == thread.id));

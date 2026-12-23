@@ -112,7 +112,8 @@ pub(crate) struct CoordinatorThreadRenameArgs {
     /// New thread title.
     #[arg(long)]
     pub(crate) title: String,
-    /// Optional status line update (max 80 characters).
+    /// Optional status line (max 80 characters). It overrides the derived
+    /// status until cleared with `--status ""`.
     #[arg(long)]
     pub(crate) status: Option<String>,
 }
@@ -377,6 +378,7 @@ async fn run_thread_command(command: CoordinatorThreadCommand, ctx: &RunContext)
             let CoordinatorThreadsOutcome::Show {
                 thread,
                 excerpts,
+                fenced_text,
                 total_items,
                 truncated,
                 threads_enabled,
@@ -389,12 +391,21 @@ async fn run_thread_command(command: CoordinatorThreadCommand, ctx: &RunContext)
             let payload = serde_json::json!({
                 "thread": thread,
                 "excerpts": excerpts,
+                "notice": JSON_DATA_NOTICE,
+                "fenced_text": fenced_text,
                 "total_items": total_items,
                 "truncated": truncated,
                 "threads_enabled": threads_enabled,
             });
             print_entity(ctx, &payload, || {
-                print_thread_show(&thread, &excerpts, total_items, truncated, threads_enabled)
+                print_thread_show(
+                    &thread,
+                    &excerpts,
+                    &fenced_text,
+                    total_items,
+                    truncated,
+                    threads_enabled,
+                )
             })
         }
         CoordinatorThreadCommand::Tag(args) => {
@@ -546,6 +557,7 @@ fn print_thread_list(threads: &[CoordinatorThreadSummary], threads_enabled: bool
 fn format_thread_show(
     thread: &CoordinatorThreadSummary,
     excerpts: &[CoordinatorThreadExcerpt],
+    fenced_text: &str,
     total_items: usize,
     truncated: bool,
     threads_enabled: bool,
@@ -590,17 +602,7 @@ fn format_thread_show(
         total_items,
         if total_items == 1 { "" } else { "s" },
     ));
-    let mut current_session: Option<&str> = None;
-    for excerpt in excerpts {
-        if current_session != Some(excerpt.session_id.as_str()) {
-            lines.push(format!("--- session {} ({}) ---", excerpt.session_id, excerpt.driver));
-            current_session = Some(excerpt.session_id.as_str());
-        }
-        let ts_secs = i64::try_from(excerpt.created_at_ms / 1000).unwrap_or(0);
-        let ts_iso = boss_engine_utils::iso8601::format_epoch_iso8601(ts_secs);
-        let speaker = excerpt.role.as_deref().unwrap_or(excerpt.kind.as_str());
-        lines.push(format!("[{ts_iso}] {speaker}: {}", excerpt.text));
-    }
+    lines.push(fenced_text.trim_end().to_owned());
     if truncated {
         lines.push(format!(
             "Note: showing latest items of {total_items} total; pass `--limit <N>` to read more."
@@ -612,13 +614,14 @@ fn format_thread_show(
 fn print_thread_show(
     thread: &CoordinatorThreadSummary,
     excerpts: &[CoordinatorThreadExcerpt],
+    fenced_text: &str,
     total_items: usize,
     truncated: bool,
     threads_enabled: bool,
 ) {
     println!(
         "{}",
-        format_thread_show(thread, excerpts, total_items, truncated, threads_enabled)
+        format_thread_show(thread, excerpts, fenced_text, total_items, truncated, threads_enabled)
     );
 }
 
@@ -1026,7 +1029,6 @@ mod tests {
                 .driver("claude")
                 .kind("message")
                 .role("operator")
-                .text("Start CAS migration")
                 .build(),
             CoordinatorThreadExcerpt::builder()
                 .item_uid("gen:2:m1")
@@ -1036,14 +1038,10 @@ mod tests {
                 .driver("codex")
                 .kind("message")
                 .role("coordinator")
-                .text("Continued in Codex session")
                 .build(),
         ];
-        let shown = format_thread_show(&thread, &excerpts, 5, true, true);
-        assert!(shown.contains("--- session gen:1 (claude) ---"), "{shown}");
-        assert!(shown.contains("--- session gen:2 (codex) ---"), "{shown}");
-        assert!(shown.contains("Start CAS migration"), "{shown}");
-        assert!(shown.contains("Continued in Codex session"), "{shown}");
+        let shown = format_thread_show(&thread, &excerpts, "<fenced transcript>\n", 5, true, true);
+        assert!(shown.contains("<fenced transcript>"), "{shown}");
         assert!(shown.contains("--limit"), "{shown}");
     }
 

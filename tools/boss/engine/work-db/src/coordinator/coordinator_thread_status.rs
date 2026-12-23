@@ -26,6 +26,19 @@ pub(super) fn project(conn: &Connection, thread: &CoordinatorThreadSummary) -> R
             |id| format!("Needs attention · T{id} question open"),
         ));
     }
+    // A status the operator set by hand outranks derived captions, but never an
+    // open question.
+    let manual: Option<String> = conn
+        .query_row(
+            "SELECT manual_status_line FROM coordinator_threads WHERE id=?1",
+            [&thread.id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(line) = manual {
+        return Ok(line);
+    }
     let running: Option<String> = conn
         .query_row(
             "SELECT status_line FROM coordinator_thread_agent_activity WHERE thread_id=?1 AND status_line!=''",

@@ -274,7 +274,7 @@ fn parallel_background_agents_share_a_thread_and_real_work_rehomes_ambient_selec
     assert_eq!(linked.threads[0].product_ids, vec![actual.id.clone()]);
     assert_eq!(linked.threads[0].status_line, "2 agents running");
     assert!(
-        db.list_coordinator_threads(&ambient.id, false, None, 100)
+        db.list_coordinator_threads(Some(&ambient.id), false, None, 100)
             .unwrap()
             .is_empty()
     );

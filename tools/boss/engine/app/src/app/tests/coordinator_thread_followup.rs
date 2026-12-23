@@ -314,12 +314,10 @@ fn thread_ids_for(state: &ServerState, turn: &SeedTurn) -> Vec<String> {
 }
 
 fn all_threads(state: &ServerState, product: &str) -> Vec<CoordinatorThreadSummary> {
-    let mut threads = state
+    state
         .work_db
-        .list_coordinator_threads(product, false, None, 50)
-        .unwrap();
-    threads.extend(state.work_db.list_coordinator_threads(product, true, None, 50).unwrap());
-    threads
+        .list_coordinator_threads(Some(product), true, None, 50)
+        .unwrap()
 }
 
 fn save_thread(

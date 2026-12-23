@@ -159,8 +159,9 @@ pub enum CoordinatorThreadsOperation {
     Reopen { thread_id: String },
 }
 
-/// One redacted cross-session excerpt returned by
-/// [`CoordinatorThreadsOperation::Show`].
+/// Metadata for one cross-session excerpt returned by
+/// [`CoordinatorThreadsOperation::Show`]. The message text is historical
+/// conversation data, so it appears only in the outcome's `fenced_text`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CoordinatorThreadExcerpt {
@@ -170,7 +171,6 @@ pub struct CoordinatorThreadExcerpt {
     pub created_at_ms: u64,
     pub driver: String,
     pub kind: String,
-    pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
 }
@@ -187,6 +187,9 @@ pub enum CoordinatorThreadsOutcome {
     Show {
         thread: Box<CoordinatorThreadSummary>,
         excerpts: Vec<CoordinatorThreadExcerpt>,
+        /// The redacted excerpt text inside an engine-rendered nonce fence with
+        /// a data-not-instructions notice; empty when there are no excerpts.
+        fenced_text: String,
         total_items: usize,
         truncated: bool,
         threads_enabled: bool,
@@ -291,6 +294,7 @@ mod tests {
             .build();
         let outcome = CoordinatorThreadsOutcome::Show {
             thread: Box::new(thread),
+            fenced_text: "<fenced>".into(),
             excerpts: vec![
                 CoordinatorThreadExcerpt::builder()
                     .item_uid("gen:1:user-1")
@@ -300,7 +304,6 @@ mod tests {
                     .driver("claude")
                     .kind("message")
                     .role("operator")
-                    .text("Let's migrate the cache.")
                     .build(),
             ],
             total_items: 1,

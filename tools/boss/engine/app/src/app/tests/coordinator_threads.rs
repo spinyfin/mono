@@ -551,20 +551,19 @@ async fn coordinator_threads_rpc_enforces_tier_confinement_and_full_lifecycle() 
     assert!(thread.product_ids.contains(&product_b.id));
     let thread_id = thread.id.clone();
 
-    // Tag `--turn current` resolves to latest turn (`gen:gen-two:turn:1`).
-    let tagged_current = send_threads_rpc(
-        &state,
-        Some(self_pid),
-        Op::Tag {
-            thread_id: Some(thread_id.clone()),
-            new_title: None,
-            product_id: None,
-            turn: Some("current".into()),
-            link: None,
-        },
-    )
-    .await;
-    assert_eq!(tagged_current["type"], "coordinator_threads_result", "{tagged_current}");
+    // With no live chat snapshot `--turn current` is refused; the explicit turn
+    // uid tags the second session's turn.
+    let tag_turn = |turn: &str| Op::Tag {
+        thread_id: Some(thread_id.clone()),
+        new_title: None,
+        product_id: None,
+        turn: Some(turn.to_owned()),
+        link: None,
+    };
+    let refused = send_threads_rpc(&state, Some(self_pid), tag_turn("current")).await;
+    assert_eq!(refused["type"], "work_error", "{refused}");
+    let tagged = send_threads_rpc(&state, Some(self_pid), tag_turn("gen:gen-two:turn:1")).await;
+    assert_eq!(tagged["type"], "coordinator_threads_result", "{tagged}");
 
     // Show returns redacted cross-session excerpts from both Claude and Codex sessions.
     let shown = send_threads_rpc(
@@ -581,6 +580,7 @@ async fn coordinator_threads_rpc_enforces_tier_confinement_and_full_lifecycle() 
         excerpts,
         total_items,
         truncated,
+        fenced_text,
         ..
     } = serde_json::from_value(shown["outcome"].clone()).unwrap()
     else {
@@ -591,13 +591,9 @@ async fn coordinator_threads_rpc_enforces_tier_confinement_and_full_lifecycle() 
     assert!(!truncated);
     assert_eq!(excerpts.len(), 2);
     assert_eq!(excerpts[0].driver, "claude");
-    assert!(
-        !excerpts[0].text.contains(&secret),
-        "secret leaked: {:?}",
-        excerpts[0].text
-    );
+    assert!(!fenced_text.contains(&secret), "secret leaked: {fenced_text:?}");
     assert_eq!(excerpts[1].driver, "codex");
-    assert!(excerpts[1].text.contains("Second session follow-up"));
+    assert!(fenced_text.contains("Second session follow-up"), "{fenced_text}");
 
     // Rename, close, list (excluded unless include_closed), reopen, and untag.
     let renamed = send_threads_rpc(
@@ -670,7 +666,7 @@ async fn coordinator_threads_rpc_enforces_tier_confinement_and_full_lifecycle() 
         Some(self_pid),
         Op::Untag {
             thread_id: thread_id.clone(),
-            turn: Some("current".into()),
+            turn: Some("gen:gen-two:turn:1".into()),
             link: Some(chore_b.id.clone()),
         },
     )

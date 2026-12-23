@@ -964,11 +964,9 @@ pub fn import_sources_blocking(
             .started_at_ms(i64::try_from(session.started_at_ms).unwrap_or(0))
             .maybe_ended_at_ms(session.ended_at_ms.map(|v| i64::try_from(v).unwrap_or(0)))
             .build();
-        let bound_turns = if session.prompt_threads.is_empty() {
-            Vec::new()
-        } else {
-            session.turns.clone()
-        };
+        // Tagged even without prompt bindings: a manual turn tag also extends to
+        // items this import appends to that turn.
+        let turns_to_tag = session.turns.clone();
         let turn_inputs = match build_turn_inputs(
             work_db,
             &index,
@@ -999,7 +997,7 @@ pub fn import_sources_blocking(
                     && let Err(err) = super::coordinator_threads::tag_turns(
                         work_db,
                         threads_enabled,
-                        &bound_turns,
+                        &turns_to_tag,
                         &session.prompt_threads,
                     )
                 {

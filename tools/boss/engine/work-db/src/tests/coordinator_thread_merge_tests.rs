@@ -1,4 +1,4 @@
-use super::coordinator_threads_tests::{history, link, task, thread};
+use super::coordinator_threads_tests::{history, link, project, task, thread};
 use super::*;
 use boss_protocol::{
     CoordinatorThreadCreationTrigger as Trigger, CoordinatorThreadLinkKind as LinkKind,
@@ -117,14 +117,24 @@ fn a_retired_id_keeps_resolving_to_its_survivor() {
     assert_eq!(db.count_coordinator_thread_items("a").unwrap(), 2);
     assert_eq!(db.rename_coordinator_thread("a", "Renamed", None, 230).unwrap().id, "c");
     let manual = link(LinkKind::Subagent, "gen:manual");
-    assert_eq!(db.link_coordinator_thread_target("a", &manual, 240).unwrap().id, "c");
-    assert!(
-        db.unlink_coordinator_thread_target("b", &manual, 250)
+    assert_eq!(
+        db.tag_coordinator_thread_cli(None, "a", Some(&manual), None, "cli_manual", 240)
             .unwrap()
+            .0
+            .id,
+        "c"
+    );
+    assert!(
+        db.untag_coordinator_thread_cli("b", Some(&manual), None, 250)
+            .unwrap()
+            .0
             .links
             .is_empty()
     );
-    assert_eq!(db.untag_coordinator_thread_turn("a", &turn).unwrap(), 2);
+    assert_eq!(
+        db.untag_coordinator_thread_cli("a", None, Some(&turn), 255).unwrap().1,
+        2
+    );
     let (tagged, added, _) = db
         .tag_coordinator_thread_cli(None, "a", None, Some(&turn), "cli_manual", 260)
         .unwrap();
@@ -132,9 +142,55 @@ fn a_retired_id_keeps_resolving_to_its_survivor() {
     let (untagged, removed, _) = db.untag_coordinator_thread_cli("b", None, Some(&turn), 270).unwrap();
     assert_eq!((untagged.id.as_str(), removed), ("c", 2));
     assert_eq!(
-        db.list_coordinator_threads(&product.id, false, None, 10).unwrap().len(),
+        db.list_coordinator_threads(Some(&product.id), false, None, 10)
+            .unwrap()
+            .len(),
         1
     );
+}
+
+#[test]
+fn merging_keeps_a_status_set_by_hand() {
+    let (_dir, db) = crate::test_support::open_db();
+    let product = create_test_product(&db);
+    for id in ["keep", "gone", "later"] {
+        db.save_coordinator_thread(&thread(id, &product.id)).unwrap();
+    }
+    db.rename_coordinator_thread("gone", "Cache rollout", Some("Waiting on vendor"), 150)
+        .unwrap();
+
+    let merged = db.merge_coordinator_threads("keep", "gone", 200).unwrap().unwrap();
+    assert_eq!(merged.thread.status_line, "Waiting on vendor");
+    assert_eq!(
+        db.refresh_coordinator_thread_status_line("keep", 210).unwrap(),
+        "Waiting on vendor"
+    );
+
+    // The survivor's own status wins over the absorbed one.
+    db.rename_coordinator_thread("later", "Cache rollout", Some("Paused"), 220)
+        .unwrap();
+    let merged = db.merge_coordinator_threads("keep", "later", 230).unwrap().unwrap();
+    assert_eq!(merged.thread.status_line, "Waiting on vendor");
+}
+
+#[test]
+fn unlinking_after_a_merge_still_removes_a_derived_project_link() {
+    let (_dir, db) = crate::test_support::open_db();
+    let product = create_test_product(&db);
+    let parent = project(&db, &product.id);
+    let filed = task(&db, &product.id, Some(&parent.id));
+    db.save_coordinator_thread(&thread("keep", &product.id)).unwrap();
+    let mut gone = thread("gone", &product.id);
+    let work_item = link(LinkKind::WorkItem, &filed.id);
+    gone.links = vec![work_item.clone()];
+    db.save_coordinator_thread(&gone).unwrap();
+
+    let merged = db.merge_coordinator_threads("keep", "gone", 200).unwrap().unwrap();
+    assert_eq!(merged.thread.links.len(), 2);
+    let (untagged, ..) = db
+        .untag_coordinator_thread_cli("keep", Some(&work_item), None, 210)
+        .unwrap();
+    assert!(untagged.links.is_empty(), "{:?}", untagged.links);
 }
 
 #[test]

@@ -149,8 +149,12 @@ async fn resolve_live_turn(server_state: &ServerState) -> LiveTurn {
     let Some(service) = server_state.live_coordinator_chat_service() else {
         return LiveTurn::Unavailable;
     };
-    let Ok(snapshot) = service.attribution_snapshot().await else {
-        return LiveTurn::Unavailable;
+    let snapshot = match service.attribution_snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            tracing::warn!(?err, "could not read the live coordinator chat snapshot");
+            return LiveTurn::Unavailable;
+        }
     };
     let Some(turn) = snapshot.turns.iter().rev().find(|turn| turn.kind != TurnKind::Notice) else {
         return LiveTurn::Snapshot { item_uids: Vec::new() };
