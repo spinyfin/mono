@@ -923,43 +923,51 @@ fn ci_fix_tokens_normalise_codex_cache_reads_once() {
 
 #[test]
 fn treated_fallbacks_are_counted_from_launched_revision_attempts() {
-    let (_dir, db) = open_db();
-    let product = create_product(&db);
-    let (root, _) = family(&db, &product, "fallback root", Some(ALPHA_TREATED));
-    let rev = make_revision(&db, &product, &root.id, "fallback revision");
-    let exec = create_ready_chore_execution(&db, &rev.id);
-    launch(&db, &exec, "claude", Some(r#"{"ci_fix_detailed_brief":"treatment"}"#));
-    let attempt = db
-        .insert_ci_remediation(
-            CiRemediationInsertInput::builder()
-                .product_id(&product)
-                .work_item_id(&root.id)
-                .pr_url(PR)
-                .pr_number(1)
-                .head_branch("feature")
-                .head_sha_at_trigger("failing-head")
-                .attempt_kind("fix")
-                .consumes_budget(1)
-                .failed_checks("[]")
-                .failure_kind("pr_branch_ci")
-                .build(),
-        )
-        .unwrap()
-        .unwrap();
-    db.set_ci_remediation_revision_task_id(&attempt.id, &rev.id).unwrap();
-    let records = db.family_outcome_records(None, None, None).unwrap();
-    assert_eq!(records[0].ci_fix_fallbacks, 1);
-    assert!(
-        db.set_ci_remediation_failure_detail(&attempt.id, r#"{"ok":true}"#)
+    // An unsplit family runs the same treatment, so its fallbacks count too.
+    for (arm, expected) in [("treatment", 1), ("unsplit", 1), ("control", 0)] {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let (root, _) = family(&db, &product, "fallback root", Some(ALPHA_TREATED));
+        let rev = make_revision(&db, &product, &root.id, "fallback revision");
+        let exec = create_ready_chore_execution(&db, &rev.id);
+        launch(
+            &db,
+            &exec,
+            "claude",
+            Some(&format!(r#"{{"ci_fix_detailed_brief":"{arm}"}}"#)),
+        );
+        let attempt = db
+            .insert_ci_remediation(
+                CiRemediationInsertInput::builder()
+                    .product_id(&product)
+                    .work_item_id(&root.id)
+                    .pr_url(PR)
+                    .pr_number(1)
+                    .head_branch("feature")
+                    .head_sha_at_trigger("failing-head")
+                    .attempt_kind("fix")
+                    .consumes_budget(1)
+                    .failed_checks("[]")
+                    .failure_kind("pr_branch_ci")
+                    .build(),
+            )
             .unwrap()
-            .is_none(),
-        "a later fetch cannot replace a launch-used snapshot"
-    );
-    let records = db.family_outcome_records(None, None, None).unwrap();
-    assert_eq!(
-        records[0].ci_fix_fallbacks, 1,
-        "the original fallback stays in reporting"
-    );
+            .unwrap();
+        db.set_ci_remediation_revision_task_id(&attempt.id, &rev.id).unwrap();
+        let records = db.family_outcome_records(None, None, None).unwrap();
+        assert_eq!(records[0].ci_fix_fallbacks, expected, "{arm}");
+        assert!(
+            db.set_ci_remediation_failure_detail(&attempt.id, r#"{"ok":true}"#)
+                .unwrap()
+                .is_none(),
+            "a later fetch cannot replace a launch-used snapshot"
+        );
+        let records = db.family_outcome_records(None, None, None).unwrap();
+        assert_eq!(
+            records[0].ci_fix_fallbacks, expected,
+            "{arm}: the original fallback stays in reporting"
+        );
+    }
 }
 
 #[test]

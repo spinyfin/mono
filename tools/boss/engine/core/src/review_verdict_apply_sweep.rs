@@ -92,13 +92,17 @@ impl ReviewVerdictExperiments {
         self
     }
 
-    fn severity_gate_bar(&self, cycle_root_id: &str, pre_merge: bool) -> AlwaysOnCategoryBar {
+    fn severity_gate_bar(&self, db: &WorkDb, cycle_root_id: &str, pre_merge: bool) -> AlwaysOnCategoryBar {
         if pre_merge {
-            return crate::completion::automatic_pre_merge_revision_bar(self.feature_flags.as_deref(), cycle_root_id);
+            return crate::completion::automatic_pre_merge_revision_bar(
+                db,
+                self.feature_flags.as_deref(),
+                cycle_root_id,
+            );
         }
         self.feature_flags.as_ref().map_or(AlwaysOnCategoryBar::Any, |flags| {
             let key = boss_feature_flags::POST_MERGE_FOLLOWUP_BAR_EXPERIMENT;
-            if flags.is_experiment_treated(key, crate::work::experiment_bucket(cycle_root_id, key)) {
+            if crate::completion::family_is_treated(db, flags, cycle_root_id, key) {
                 AlwaysOnCategoryBar::HighOrAbove
             } else {
                 AlwaysOnCategoryBar::Any
@@ -218,7 +222,7 @@ pub fn apply_review_verdict_proposal_with(
     } else {
         None
     };
-    let severity_gate_bar = experiments.severity_gate_bar(&inputs.cycle_root_id, inputs.pre_merge);
+    let severity_gate_bar = experiments.severity_gate_bar(db, &inputs.cycle_root_id, inputs.pre_merge);
     let remediation_diff = if matches!(freshness, Some(PreMergeTargetFreshness::Current))
         && inputs.pre_merge
         && experiments.remediation_diff_review_enabled()

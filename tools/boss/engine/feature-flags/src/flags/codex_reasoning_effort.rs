@@ -159,7 +159,7 @@ mod tests {
             store
                 .resolve_experiment_arms_for_launch("codex", Some("standard"), |_| 90)
                 .get(CODEX_REASONING_EFFORT_EXPERIMENT),
-            Some(ExperimentArm::Treatment)
+            Some(ExperimentArm::Unsplit)
         );
         assert_eq!(
             store

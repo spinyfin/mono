@@ -12,7 +12,7 @@ struct WorkerExperiments: Hashable {
     }
 
     /// The arm for each experiment key (`treatment`, `control`, `stopped`,
-    /// `not_applicable`). `nil` means no arm set was recorded for the run.
+    /// `not_applicable`, `unsplit`, `not_eligible`). `nil` means no arm set was recorded for the run.
     let arms: [String: String]?
     /// Launch outcomes by key. Empty when no launch evidence was recorded.
     let outcomes: [String: Outcome]
@@ -112,18 +112,20 @@ struct WorkerExperiments: Hashable {
 
     /// One experiment's line, e.g. "terse output (treatment)" or
     /// "delta re-review (treatment drawn, not applied: only applies to a specific review role; this run is not one)".
+    /// An `unsplit` run is treated too, and reads "unsplit, applied" or "unsplit, not applied: …".
     func detail(forKey key: String) -> String? {
         guard let arm = arms?[key] else { return nil }
         let name = Self.label(forKey: key)
-        guard arm == "treatment" else {
+        guard arm == "treatment" || arm == "unsplit" else {
             return "\(name) (\(arm.replacingOccurrences(of: "_", with: " ")))"
         }
         guard let outcome = outcomes[key] else {
             let note = hasLaunchRecord ? "application not recorded" : "no launch record"
-            return "\(name) (treatment, \(note))"
+            return "\(name) (\(arm), \(note))"
         }
-        if outcome.applied { return "\(name) (treatment, applied)" }
-        return "\(name) (treatment drawn, not applied: \(Self.reasonText(outcome.reason)))"
+        if outcome.applied { return "\(name) (\(arm), applied)" }
+        let notApplied = arm == "treatment" ? "treatment drawn" : arm
+        return "\(name) (\(notApplied), not applied: \(Self.reasonText(outcome.reason)))"
     }
 
     /// Plain-language lines for the card: one per recorded arm, or one line

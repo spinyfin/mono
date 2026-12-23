@@ -760,6 +760,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: stuck_report::migrate_wait_history,
         },
         Migration {
+            id: experiment_assignments::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: experiment_assignments::migrate,
+        },
+        Migration {
             id: "20261109_0451_explicit_launch_focus".into(),
             legacy_version: None,
             apply: dispatch_focus::migrate_explicit_launch,

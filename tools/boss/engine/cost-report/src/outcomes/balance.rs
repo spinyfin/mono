@@ -120,6 +120,39 @@ mod tests {
         assert_eq!(result.iter().find(|g| g.key.is_none()).unwrap().label, "unknown");
     }
 
+    /// Each driver on its own is too small to warn; the product they share is
+    /// 11 treatment to 1 control and must.
+    #[test]
+    fn product_skew_spread_over_drivers_warns_although_no_driver_does() {
+        let mut families = Vec::new();
+        for (driver, treatment, control) in [("claude", 3, 0), ("codex", 3, 0), ("grok", 3, 0), ("agy", 2, 1)] {
+            for (arm, count) in [(TREATMENT, treatment), (CONTROL, control)] {
+                families.extend((0..count).map(|_| family(Some(driver), Some("side-project"), arm)));
+            }
+        }
+        // The rest of the population levels the pool and leans no driver far.
+        families.extend((0..10).map(|_| family(Some("other"), Some("boss"), CONTROL)));
+        families.extend((0..4).map(|_| family(Some("other"), Some("boss"), TREATMENT)));
+        let options = ExperimentOutcomesOptions {
+            experiment: Some("alpha"),
+            ..Default::default()
+        };
+        let health = build_experiment_outcomes_with_options(&families, &options)
+            .health
+            .unwrap();
+        assert!(!health.overall.sample_ratio.warning);
+        let balance = health.balance.unwrap();
+        assert_eq!(balance.by_first_driver.len(), 5);
+        assert!(balance.by_first_driver.iter().all(|group| !group.sample_ratio.warning));
+        let warned: Vec<_> = balance
+            .by_product
+            .iter()
+            .filter(|group| group.sample_ratio.warning)
+            .map(|group| group.key.as_deref())
+            .collect();
+        assert_eq!(warned, [Some("side-project")]);
+    }
+
     #[test]
     fn balance_uses_enrolment_before_outcome_exclusions_and_respects_driver_scope() {
         let mut unpublished = family(Some("codex"), Some("boss"), TREATMENT);

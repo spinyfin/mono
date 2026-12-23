@@ -1505,6 +1505,16 @@ pub struct ExperimentOutcomes {
     #[serde(default)]
     #[builder(default)]
     pub not_applicable_families: u64,
+    /// Families whose first launch found that they cannot run the experiment's
+    /// treatment, so no arm was drawn. Left out of `arms`.
+    #[serde(default)]
+    #[builder(default)]
+    pub not_eligible_families: u64,
+    /// Families first assigned while the experiment treated every family: they
+    /// ran the treatment but were never randomised. Left out of `arms`.
+    #[serde(default)]
+    #[builder(default)]
+    pub unsplit_families: u64,
     /// Families in which no execution recorded this experiment and at least one
     /// launched execution had a missing or unreadable arm set (or no launched
     /// execution existed before merge). Left out of `arms`.

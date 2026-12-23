@@ -256,7 +256,7 @@ impl ActiveProducts for EveryProductActive {
 /// service consumes), project population and the loop's optional passes.
 pub trait SweepHost: ConflictHandling + DesignDetection + PopulationRequests + LoopPasses {
     /// Whether this PR family uses the size-based post-merge eligibility experiment.
-    fn post_merge_size_eligibility(&self, _cycle_root_id: &str) -> bool {
+    fn post_merge_size_eligibility(&self, _work_db: &WorkDb, _cycle_root_id: &str) -> bool {
         false
     }
 

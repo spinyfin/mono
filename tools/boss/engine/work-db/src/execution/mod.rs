@@ -10,6 +10,7 @@ pub(crate) mod execution_retention;
 pub(crate) mod execution_wait_history;
 pub(crate) mod execution_wait_resume;
 pub(crate) mod executions_runs;
+pub(crate) mod experiment_assignments;
 
 pub use execution_bookmarks::RecoverySource;
 pub use execution_experiments::LaunchPromptView;

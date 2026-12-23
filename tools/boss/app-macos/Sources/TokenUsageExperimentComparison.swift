@@ -49,6 +49,8 @@ struct ExperimentExcludedCounts: Equatable, Sendable {
     var stopped: UInt64
     var notEnrolled: UInt64
     var notApplicable: UInt64 = 0
+    var notEligible: UInt64 = 0
+    var unsplit: UInt64 = 0
     var notRecorded: UInt64
     var mixed: UInt64
 }
@@ -667,6 +669,8 @@ enum ExperimentComparisonBuilder {
                 stopped: $0.stoppedFamilies,
                 notEnrolled: $0.notEnrolledFamilies,
                 notApplicable: $0.notApplicableFamilies,
+                notEligible: $0.notEligibleFamilies,
+                unsplit: $0.unsplitFamilies,
                 notRecorded: $0.notRecordedFamilies,
                 mixed: $0.mixedFamilies
             )

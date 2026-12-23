@@ -1660,6 +1660,8 @@ final class TokenUsageExperimentTests: XCTestCase {
             "stopped_families": 0,
             "not_enrolled_families": 1,
             "not_applicable_families": 8,
+            "not_eligible_families": 6,
+            "unsplit_families": 7,
             "not_recorded_families": 0,
             "comparable": false,
             "min_comparable_families": 15,
@@ -1690,7 +1692,15 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertTrue(snapshot.outcomeSubtitle.contains("applicable drivers: claude"))
         XCTAssertEqual(
             snapshot.excluded,
-            ExperimentExcludedCounts(stopped: 0, notEnrolled: 1, notApplicable: 8, notRecorded: 0, mixed: 0)
+            ExperimentExcludedCounts(
+                stopped: 0,
+                notEnrolled: 1,
+                notApplicable: 8,
+                notEligible: 6,
+                unsplit: 7,
+                notRecorded: 0,
+                mixed: 0
+            )
         )
         XCTAssertFalse(snapshot.comparable)
         XCTAssertFalse(snapshot.showDeltaColumn)

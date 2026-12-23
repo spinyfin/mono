@@ -242,6 +242,7 @@ pub fn build_experiment_outcomes_with_options(
     let scoped_drivers = experiment.and(options.applicable_drivers);
     let (mut mixed, mut stopped, mut not_enrolled, mut not_applicable, mut not_recorded) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut not_eligible, mut unsplit) = (0u64, 0u64);
     let arm_labels: &[&str] = if experiment.is_some() {
         &[TREATMENT, CONTROL]
     } else {
@@ -255,6 +256,8 @@ pub fn build_experiment_outcomes_with_options(
             let arm = match enrolment(family, scoped_drivers) {
                 Enrolment::Arm(arm) => arm,
                 Enrolment::NotApplicable => "not_applicable",
+                Enrolment::NotEligible => "not_eligible",
+                Enrolment::Unsplit => "unsplit",
                 Enrolment::NotEnrolled => "not_enrolled",
                 Enrolment::NotRecorded => "not_recorded",
                 Enrolment::Mixed => "mixed",
@@ -272,6 +275,8 @@ pub fn build_experiment_outcomes_with_options(
             Enrolment::NotEnrolled => not_enrolled += 1,
             Enrolment::NotRecorded => not_recorded += 1,
             Enrolment::NotApplicable => not_applicable += 1,
+            Enrolment::NotEligible => not_eligible += 1,
+            Enrolment::Unsplit => unsplit += 1,
             Enrolment::Mixed => mixed += 1,
             Enrolment::Stopped => stopped += 1,
             // An arm this build does not know (a future arm value) is not a
@@ -368,6 +373,8 @@ pub fn build_experiment_outcomes_with_options(
         .stopped_families(stopped)
         .not_enrolled_families(not_enrolled)
         .not_applicable_families(not_applicable)
+        .not_eligible_families(not_eligible)
+        .unsplit_families(unsplit)
         .not_recorded_families(not_recorded)
         .comparable(comparable)
         .min_comparable_families(MIN_COMPARABLE_FAMILIES_PER_ARM)

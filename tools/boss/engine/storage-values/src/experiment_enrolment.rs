@@ -4,6 +4,8 @@ use crate::RecordedLaunchArm;
 
 const STOPPED: &str = "stopped";
 const NOT_APPLICABLE: &str = "not_applicable";
+const NOT_ELIGIBLE: &str = "not_eligible";
+const UNSPLIT: &str = "unsplit";
 
 /// Where one family stands for one experiment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +19,14 @@ pub enum Enrolment<'a> {
     /// experiment's applicable drivers (or every launch recorded
     /// `not_applicable`).
     NotApplicable,
+    /// The family cannot run the experiment's treatment: every launch that
+    /// recorded the experiment recorded `not_eligible`. Decided before an arm
+    /// was drawn, so the family is in neither arm.
+    NotEligible,
+    /// Every launched execution recorded `unsplit`: the family was first
+    /// assigned while the experiment treated every family, so it was never
+    /// randomised and is in neither arm.
+    Unsplit,
     /// Every launched execution recorded this one arm.
     Arm(&'a str),
     /// Launched executions recorded different arms, or some recorded this key
@@ -62,6 +72,15 @@ pub fn experiment_enrolment<'a>(
     {
         return Enrolment::NotApplicable;
     }
+    // Eligibility is a fact about the family, decided once and never
+    // withdrawn, so launches that recorded nothing for the experiment (it had
+    // stopped by then) do not make the family mixed.
+    if arms
+        .iter()
+        .all(|arm| !matches!(arm, RecordedLaunchArm::Arm(value) if value != NOT_ELIGIBLE))
+    {
+        return Enrolment::NotEligible;
+    }
     if arms
         .iter()
         .any(|arm| matches!(arm, RecordedLaunchArm::Arm(value) if value == STOPPED))
@@ -75,7 +94,11 @@ pub fn experiment_enrolment<'a>(
         .iter()
         .all(|arm| matches!(arm, RecordedLaunchArm::Arm(value) if value == first))
     {
-        Enrolment::Arm(first)
+        if first == UNSPLIT {
+            Enrolment::Unsplit
+        } else {
+            Enrolment::Arm(first)
+        }
     } else {
         Enrolment::Mixed
     }
@@ -100,5 +123,58 @@ mod tests {
             experiment_enrolment(&arms, Some("claude"), Some(&["claude", DRIVER_SLUG_KIRO])),
             Enrolment::Arm("treatment")
         );
+    }
+
+    fn recorded(values: &[&str]) -> Vec<RecordedLaunchArm> {
+        values
+            .iter()
+            .map(|value| RecordedLaunchArm::Arm((*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_family_that_cannot_run_the_treatment_is_not_eligible_and_in_neither_arm() {
+        assert_eq!(
+            experiment_enrolment(&recorded(&["not_eligible", "not_eligible"]), Some("claude"), None),
+            Enrolment::NotEligible
+        );
+        // The experiment stopping afterwards does not turn the family mixed.
+        let mut after_stop = recorded(&["not_eligible"]);
+        after_stop.push(RecordedLaunchArm::NotEnrolled);
+        assert_eq!(
+            experiment_enrolment(&after_stop, Some("claude"), None),
+            Enrolment::NotEligible
+        );
+        // A family that also holds an arm was assigned one, so it is not
+        // relabelled: both arms keep the same rule.
+        for arm in ["treatment", "control"] {
+            assert_eq!(
+                experiment_enrolment(&recorded(&[arm, "not_eligible"]), Some("claude"), None),
+                Enrolment::Mixed
+            );
+        }
+    }
+
+    #[test]
+    fn a_family_first_assigned_without_a_split_is_unsplit_and_in_neither_arm() {
+        assert_eq!(
+            experiment_enrolment(&recorded(&["unsplit", "unsplit"]), Some("claude"), None),
+            Enrolment::Unsplit
+        );
+        assert_eq!(
+            experiment_enrolment(&recorded(&["unsplit", "stopped"]), Some("claude"), None),
+            Enrolment::Stopped
+        );
+        for arm in ["treatment", "control"] {
+            assert_eq!(
+                experiment_enrolment(&recorded(&[arm, "unsplit"]), Some("claude"), None),
+                Enrolment::Mixed
+            );
+            // An arm a family holds is counted the same way whichever arm it is.
+            assert_eq!(
+                experiment_enrolment(&recorded(&[arm, arm, arm]), Some("claude"), None),
+                Enrolment::Arm(arm)
+            );
+        }
     }
 }

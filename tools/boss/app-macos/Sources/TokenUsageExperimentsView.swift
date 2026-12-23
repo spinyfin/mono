@@ -165,6 +165,8 @@ struct TokenUsageExperimentsView: View {
                         excludedChip("stopped", count: excluded.stopped)
                         excludedChip("not enrolled", count: excluded.notEnrolled)
                         excludedChip("not applicable", count: excluded.notApplicable)
+                        excludedChip("not eligible", count: excluded.notEligible)
+                        excludedChip("unsplit", count: excluded.unsplit)
                         excludedChip("not recorded", count: excluded.notRecorded)
                         excludedChip("mixed", count: excluded.mixed)
                     }

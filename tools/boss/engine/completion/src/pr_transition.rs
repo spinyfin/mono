@@ -51,6 +51,92 @@ pub fn should_use_delta_rereview(work_db: &crate::work::WorkDb, work_item_id: &s
     delta_rereview_decision(work_db, work_item_id).single_reviewer_light
 }
 
+/// The arm the PR family rooted at `family_root_id` holds in the experiment `key`, for a decision
+/// made away from a worker launch; `None` when the experiment is not running.
+///
+/// A family keeps the arm it was first assigned, so that is read first: a decision made here must
+/// not treat a family its launches count as control (or the reverse) because the split flag moved
+/// in between. A family that has launched but holds no arm in `key` yet is assigned one now, the
+/// same way a launch would, so its later launches follow this decision. A family that has not
+/// launched has no first driver to assign from; it gets the arm the live flags and its bucket
+/// give, and its first launch makes the assignment.
+///
+/// A failed read or write falls back to the flags and the bucket. While an experiment is splitting
+/// that is the same arm, so the fallback cannot move a family between the comparison arms.
+pub fn family_experiment_arm(
+    work_db: &crate::work::WorkDb,
+    feature_flags: &crate::feature_flags::FeatureFlagsStore,
+    family_root_id: &str,
+    key: &str,
+) -> Option<crate::feature_flags::ExperimentArm> {
+    let bucket = crate::work::experiment_bucket(family_root_id, key);
+    // Also answers whether the experiment is running, so a stopped one writes nothing.
+    let live = feature_flags.family_experiment_arm(key, None, bucket)?;
+    if !feature_flags
+        .is_enabled(crate::feature_flags::flags::durable_experiment_family_arms::DURABLE_EXPERIMENT_FAMILY_ARMS_FLAG)
+    {
+        return Some(live);
+    }
+    match assigned_family_arm(work_db, feature_flags, family_root_id, key) {
+        Ok(assigned) => assigned.or(Some(live)),
+        Err(error) => {
+            tracing::warn!(
+                family_root_id,
+                key,
+                ?error,
+                "could not settle the arm the PR family holds; resolving it from the flags and the family's bucket",
+            );
+            Some(live)
+        }
+    }
+}
+
+/// The stored arm of the family in the running experiment `key`, assigning it first when the
+/// family has launched without one; `None` when the family has not launched.
+fn assigned_family_arm(
+    work_db: &crate::work::WorkDb,
+    feature_flags: &crate::feature_flags::FeatureFlagsStore,
+    family_root_id: &str,
+    key: &str,
+) -> anyhow::Result<Option<crate::feature_flags::ExperimentArm>> {
+    use crate::feature_flags::ExperimentArm;
+    if let Some(held) = work_db.experiment_family_arms(family_root_id)?.get(key) {
+        return Ok(ExperimentArm::parse(held));
+    }
+    let Some(first_driver) = work_db.experiment_family_first_driver(family_root_id)? else {
+        return Ok(None);
+    };
+    let root_reasoning = work_db.experiment_family_root_reasoning(family_root_id)?;
+    let proposed = feature_flags.resolve_family_experiment_arms(
+        &first_driver,
+        root_reasoning.map(boss_protocol::ReasoningMode::as_str),
+        |_| None,
+        // No experiment decided here has a repository requirement.
+        |_| true,
+        |key| crate::work::experiment_bucket(family_root_id, key),
+    );
+    let Some(arm) = proposed.get(key) else {
+        return Ok(None);
+    };
+    let held = work_db.assign_experiment_family(
+        family_root_id,
+        &std::collections::BTreeMap::from([(key.to_owned(), arm.as_str().to_owned())]),
+    )?;
+    Ok(held.get(key).and_then(|arm| ExperimentArm::parse(arm)))
+}
+
+/// Whether `key` treats the PR family rooted at `family_root_id`: the arm the family holds, so
+/// the decision agrees with what the family's launches record.
+pub fn family_is_treated(
+    work_db: &crate::work::WorkDb,
+    feature_flags: &crate::feature_flags::FeatureFlagsStore,
+    family_root_id: &str,
+    key: &str,
+) -> bool {
+    family_experiment_arm(work_db, feature_flags, family_root_id, key)
+        .is_some_and(crate::feature_flags::ExperimentArm::is_treated)
+}
+
 /// Fetch and freeze the target metadata before handing it to the atomic DB
 /// creation path. Callers can retain the legacy path if this cannot establish
 /// an immutable target SHA. Shared by `finalize_pr_transition`,

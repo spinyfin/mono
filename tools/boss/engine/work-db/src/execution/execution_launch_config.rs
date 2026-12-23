@@ -76,8 +76,15 @@ pub(crate) fn parse_run_experiment_matches(text: &str) -> (Option<Vec<String>>, 
 /// strings because this crate has no dependency on the flags crate; the
 /// runner's tests round-trip every arm through the writer so the two cannot
 /// drift apart unnoticed.
-const ARM_VALUES: [&str; 4] = ["control", "treatment", "stopped", "not_applicable"];
-const ARM_STOPPED: &str = "stopped";
+pub(super) const ARM_VALUES: [&str; 6] = [
+    "control",
+    "treatment",
+    "stopped",
+    "not_applicable",
+    "unsplit",
+    "not_eligible",
+];
+pub(super) const ARM_STOPPED: &str = "stopped";
 
 /// Everything the launch record stores for one execution, written together in
 /// one transaction after the runner has launched the worker.
@@ -101,9 +108,8 @@ pub struct ExecutionLaunchRecord<'a> {
     pub effort_source: Option<&'a str>,
     /// Canonical text of the experiment arm set this launch ran under
     /// (`boss_feature_flags::ExperimentArmSet::encode`): a JSON object from
-    /// experiment key to `control`, `treatment`, `stopped` or `not_applicable`.
-    /// `{}` records that nothing was running. `None` leaves the column NULL,
-    /// "not recorded".
+    /// experiment key to an arm value. `{}` records that nothing was running.
+    /// `None` leaves the column NULL, "not recorded".
     ///
     /// Written once, with the rest of the tuple. A later launch of the same
     /// execution changes it in one way only: a key it names as `stopped` is
@@ -278,12 +284,16 @@ impl WorkDb {
                AND cache_creation_tokens IS NULL AND cache_read_tokens IS NULL",
             params![execution_id, record.model],
         )?;
+        let family_root = experiment_family_root(&tx, &existing.kind, &existing.work_item_id)?;
         // `model` is the launch marker: allocation may already have written
         // `driver` so pre-start failures list under that driver. A later
         // launch of an already-launched execution leaves the tuple as the
         // first successful launch wrote it.
         if existing.model.as_deref().is_some_and(|model| !model.is_empty()) {
             if let Some(incoming) = arms.as_ref() {
+                // Keep the family's assignment before a stop rewrites the only
+                // launch that recorded it.
+                experiment_assignments::seed_from_launches(&tx, &family_root)?;
                 stop_recorded_experiment_arms(&tx, execution_id, incoming)?;
             }
             tx.commit()?;
@@ -318,6 +328,9 @@ impl WorkDb {
         // The family's first launch opens its row in the outcome ledger, in the
         // transaction that records the launch.
         family_outcomes::open_at_first_launch(&tx, &updated, record.driver, &now_string())?;
+        if arms.is_some() {
+            experiment_assignments::seed_from_launches(&tx, &family_root)?;
+        }
         tx.commit()?;
         Ok(updated)
     }
