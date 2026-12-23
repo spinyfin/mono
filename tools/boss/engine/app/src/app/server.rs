@@ -1608,7 +1608,7 @@ async fn serve_scoped(
     // merge button records an active merge intent.
     let merge_probe = overrides
         .merge_poll_probe
-        .unwrap_or_else(|| Arc::new(CommandMergeProbe::new()));
+        .unwrap_or_else(|| Arc::new(CommandMergeProbe::new().with_feature_flags(server_state.feature_flags.clone())));
     let merge_probe = Arc::new(boss_engine_merge_poller::CiObservationProbe::new(
         merge_probe,
         server_state.ci_observations.clone(),

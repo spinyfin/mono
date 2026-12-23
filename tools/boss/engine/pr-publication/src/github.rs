@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use boss_github::gh_runner::{GhRunner, GhRunnerError};
+use boss_github::trees::encode_repo_path;
 use boss_github::{GhFailure, classify_failure};
 use serde_json::Value;
 
@@ -22,7 +23,7 @@ const PUBLICATION_REFUSALS: [&str; 4] = ["not accessible", "does not have", "mus
 const RULES_PAGE: usize = 100;
 
 #[derive(Debug)]
-pub(crate) enum MarkReadyError {
+pub(crate) enum CallError {
     Paused,
     RateLimited(String),
     Transient(String),
@@ -51,7 +52,7 @@ pub(crate) async fn publication_target(
     };
     // REST, because GraphQL reports required checks relative to the viewer: an
     // administrator who may bypass them sees an empty list.
-    let branch = encode_path(branch);
+    let branch = encode_repo_path(branch);
     let protection = github
         .rest_get(&format!("repos/{repo}/branches/{branch}"), None)
         .await?
@@ -114,17 +115,7 @@ fn ruleset_contexts(rules: &Value) -> Option<BTreeSet<String>> {
     Some(names)
 }
 
-fn encode_path(branch: &str) -> String {
-    branch
-        .bytes()
-        .map(|byte| match byte {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' => char::from(byte).to_string(),
-            _ => format!("%{byte:02X}"),
-        })
-        .collect()
-}
-
-pub(crate) async fn mark_ready(github: &dyn GhRunner, node_id: &str) -> Result<(), MarkReadyError> {
+pub(crate) async fn mark_ready(github: &dyn GhRunner, node_id: &str) -> Result<(), CallError> {
     let body = github
         .graphql(MARK_READY_MUTATION, &[("id", node_id)], None)
         .await
@@ -132,7 +123,7 @@ pub(crate) async fn mark_ready(github: &dyn GhRunner, node_id: &str) -> Result<(
     if body["data"]["markPullRequestReadyForReview"]["pullRequest"]["isDraft"] == false {
         Ok(())
     } else {
-        Err(MarkReadyError::Transient(
+        Err(CallError::Transient(
             "GitHub did not confirm the pull request is ready for review".to_owned(),
         ))
     }
@@ -140,21 +131,21 @@ pub(crate) async fn mark_ready(github: &dyn GhRunner, node_id: &str) -> Result<(
 
 /// `gh api graphql` reports most refusals with no HTTP status, so the message
 /// decides.
-fn classify(error: GhRunnerError) -> MarkReadyError {
+pub(crate) fn classify(error: GhRunnerError) -> CallError {
     if error.is_paused() {
-        return MarkReadyError::Paused;
+        return CallError::Paused;
     }
     let shared = classify_failure(&error.message);
     let lower = error.message.to_ascii_lowercase();
     let message = error.message;
     if error.http_status == Some(429) || shared == GhFailure::RateLimited {
-        MarkReadyError::RateLimited(message)
+        CallError::RateLimited(message)
     } else if matches!(shared, GhFailure::NotAuthorized | GhFailure::NotFound)
         || matches!(error.http_status, Some(401 | 403 | 404 | 422))
         || PUBLICATION_REFUSALS.iter().any(|refusal| lower.contains(refusal))
     {
-        MarkReadyError::Refused(message)
+        CallError::Refused(message)
     } else {
-        MarkReadyError::Transient(message)
+        CallError::Transient(message)
     }
 }

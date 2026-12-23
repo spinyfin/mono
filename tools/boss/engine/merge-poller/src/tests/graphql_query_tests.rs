@@ -9,6 +9,7 @@
 use super::*;
 use crate::probe::{FULL_PROBE_CHUNK_SIZE, ProbeDepth};
 use crate::probe_budget::PassProbe;
+use boss_observation_contracts::ci_observations::CiCompleteness;
 use std::os::unix::process::ExitStatusExt;
 use std::sync::Mutex as StdMutex;
 
@@ -339,4 +340,62 @@ fn only_request_errors_are_classified_as_rejections() {
     // known to be deterministic.
     let unknown = serde_json::json!({"errors": [{"message": "Something went wrong"}]});
     assert_eq!(request_error_messages(&unknown), None);
+}
+
+/// Probes one PR whose rollup spans two pages of three contexts in total, with
+/// the second page altered by `alter`.
+async fn two_page_completeness(alter: fn(&mut serde_json::Value)) -> CiCompleteness {
+    let calls = Calls::default();
+    let probe = recording(&calls, move |args| {
+        let query = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("query="))
+            .unwrap_or_default();
+        let nodes: serde_json::Map<String, serde_json::Value> = queried(query)
+            .into_iter()
+            .map(|(alias, number)| {
+                let node = if query.contains("after:") {
+                    let mut page = continuation_page();
+                    page["commits"]["nodes"][0]["commit"]["oid"] = format!("head-{number}").into();
+                    alter(&mut page);
+                    page
+                } else {
+                    open_node_with_next_page(number)
+                };
+                (alias, node)
+            })
+            .collect();
+        output(true, &serde_json::json!({"data": {"repo0": nodes}}))
+    });
+    let url = format!("{PR_BASE}/7");
+    let mut results = probe.probe_batch(std::slice::from_ref(&url)).await;
+    let checks = results.remove(&url).unwrap().unwrap().ci_checks.unwrap();
+    checks.completeness
+}
+
+#[tokio::test]
+async fn a_rollup_read_to_its_last_page_is_complete() {
+    assert_eq!(two_page_completeness(|_| {}).await, CiCompleteness::Complete);
+}
+
+#[tokio::test]
+async fn a_rollup_not_proven_exhausted_on_one_head_stays_incomplete() {
+    let alterations: [fn(&mut serde_json::Value); 3] = [
+        |page| page["commits"]["nodes"][0]["commit"]["oid"] = "moved".into(),
+        // Every extra page says another follows, so the page cap ends the walk.
+        |page| {
+            page["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["pageInfo"] =
+                serde_json::json!({"hasNextPage": true, "endCursor": "again"});
+        },
+        // Fewer contexts than the first page counted.
+        |page| {
+            page["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"] = serde_json::json!([]);
+        },
+    ];
+    for alter in alterations {
+        assert!(matches!(
+            two_page_completeness(alter).await,
+            CiCompleteness::Incomplete { .. }
+        ));
+    }
 }

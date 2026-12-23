@@ -1933,7 +1933,8 @@ impl ServerState {
                 github_credential_store,
             ),
         );
-        let ci_probe: Arc<dyn MergeProbe> = merge_probe_override.unwrap_or_else(|| Arc::new(CommandMergeProbe::new()));
+        let ci_probe: Arc<dyn MergeProbe> = merge_probe_override
+            .unwrap_or_else(|| Arc::new(CommandMergeProbe::new().with_feature_flags(feature_flags.clone())));
         let merge_probe_for_state = ci_probe.clone();
         let direct_merge_executor_for_state: Arc<dyn merge_when_ready::DirectMergeExecutor> =
             direct_merge_executor_override.unwrap_or_else(|| Arc::new(merge_when_ready::CommandDirectMergeExecutor));
