@@ -115,6 +115,7 @@ test-support = [
 boss-engine-app-test-support = { path = "../app-test-support" }
 boss-engine-test-support = { path = "../engine-test-support" }
 boss-engine-capture = { path = "../capture", features = ["test-support"] }
+boss-work-db-fixtures = { path = "../work-db-fixtures" }
 boss-rpc-handler-context = { path = "../rpc-handler-context", features = ["test-support"] }
 boss-rpc-read-admission = { path = "../rpc-read-admission", features = ["test-support"] }
 boss-rpc-reporting = { path = "../rpc-reporting", features = ["test-support"] }

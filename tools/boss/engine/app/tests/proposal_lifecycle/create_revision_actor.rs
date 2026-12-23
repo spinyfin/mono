@@ -5,6 +5,7 @@ use super::*;
 use boss_engine_runtime::test_support::{create_test_chore, create_test_product};
 use boss_protocol::CreateRevisionInput;
 use boss_work_db::{FakePrStateChecker, PrOpenState};
+use boss_work_db_fixtures::WorkDbFixtures as _;
 use rusqlite::params;
 
 #[tokio::test]
@@ -23,9 +24,7 @@ async fn create_revision_handler_records_the_callers_actor_on_the_insert_row() {
         .unwrap();
 
     let sink = make_session_sink();
-    state
-        .register_app_session("session-test".into(), sink.clone())
-        .await;
+    state.register_app_session("session-test".into(), sink.clone()).await;
     let ctx = state.dispatch_ctx(&sink, "session-test", "req-1");
     handle_request(
         ctx,
@@ -182,9 +181,7 @@ async fn investigation_trigger_resolves_omitted_transport() {
     let (state, _dir) = test_server_state();
     let product = create_test_product(&state.work_db);
     let sink = make_session_sink();
-    state
-        .register_app_session("origin-session".into(), sink.clone())
-        .await;
+    state.register_app_session("origin-session".into(), sink.clone()).await;
     handle_request(
         origin_dispatch(&state, None),
         FrontendRequest::CreateInvestigation {
@@ -218,7 +215,7 @@ async fn batch_triggers_preserve_human_and_worker_callers() {
         let product = create_test_product(&state.work_db);
         let project = state
             .work_db
-            .create_project(
+            .fixture_project(
                 boss_protocol::CreateProjectInput::builder()
                     .product_id(&product.id)
                     .name("Batch")
