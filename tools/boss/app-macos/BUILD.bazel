@@ -299,6 +299,7 @@ _NAVIGATOR_PERFORMANCE_SHARDS = {
     "Scroll": "Tests/BossTests/NavigatorPerformanceScrollTests.swift",
     "Detail": "Tests/BossTests/NavigatorPerformanceDetailTests.swift",
     "Attention": "Tests/BossTests/NavigatorPerformanceAttentionTests.swift",
+    "LayoutQueue": "Tests/BossTests/NavigatorPerformanceLayoutQueueTests.swift",
 }
 
 _NAVIGATOR_PERFORMANCE_SHARD_SRCS = (
