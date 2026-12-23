@@ -198,8 +198,9 @@ class HubCompressionTests(unittest.TestCase):
                 checkout, _, version, _ = recipe_fixture(self, root, role=role)
                 calls = root / "calls"
                 bazel = root / "bin/bazel"
-                # Records each invocation and writes a binary that differs on
-                # every compile, so two compiles could not pass as one.
+                # Records each invocation; only the first one in a run writes the
+                # stand-in binary. The assertions pin the invocation sequence and
+                # that the staged copies match, not the number of compiles.
                 bazel.write_text(
                     '#!/bin/bash\n'
                     'printf "%s " "$@" >> "$CALLS"; echo >> "$CALLS"\n'
