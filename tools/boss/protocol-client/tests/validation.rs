@@ -99,3 +99,29 @@ fn permission_answers_and_recreation_require_generation_guards() {
     };
     assert!(recreate.validate().is_err());
 }
+
+#[test]
+fn history_may_span_instances_and_products_but_rejects_blank_filters() {
+    let mut history = v1::ListHistoryRequest::default();
+    history.validate().unwrap();
+    history.product_id = Some("product".into());
+    history.validate().unwrap();
+    history.instance_id = "main".into();
+    history.validate().unwrap();
+    history.instance_id = "  ".into();
+    assert_eq!(history.validate(), Err(ValidationError::Missing("instance_id")));
+    history.instance_id.clear();
+    history.product_id = Some(String::new());
+    assert_eq!(history.validate(), Err(ValidationError::Missing("product_id")));
+}
+
+#[test]
+fn stop_requires_a_generation_guard() {
+    let mut stop = v1::StopTurnRequest {
+        instance_id: "main".into(),
+        generation_id: "generation".into(),
+    };
+    stop.validate().unwrap();
+    stop.generation_id.clear();
+    assert_eq!(stop.validate(), Err(ValidationError::Missing("generation_id")));
+}

@@ -47,12 +47,14 @@ message NavigatorCard {
   optional string pr_url = 8;
   string ci_status = 9;
   string merge_readiness = 10;
+  optional uint64 short_id = 11; // Per-product number shown to people.
 }
 message NavigatorActivity {
   string execution_id = 1;
   string work_item_id = 2;
   optional string run_id = 3;
   string label = 4;
+  optional uint64 started_at_ms = 5; // Unix epoch; clients derive elapsed time.
 }
 message GetWorkItemRequest { string work_item_id = 1; }
 message WorkItem {
@@ -63,4 +65,5 @@ message WorkItem {
   string description_markdown = 5;
   string status = 6;
   NavigatorCard card = 7;
+  optional uint64 short_id = 8; // Per-product number shown to people.
 }
