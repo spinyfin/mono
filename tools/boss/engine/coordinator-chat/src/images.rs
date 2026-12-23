@@ -2,7 +2,7 @@
 use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use base64::Engine;
 use boss_acp_client::schema::{ContentBlock, ImageContent};
@@ -29,13 +29,86 @@ pub(crate) const MAX_ATTACHMENTS: usize = 8;
 pub(crate) const MAX_TOTAL_BYTES: u64 = 15_000_000;
 const MAX_WIRE_BYTES: u64 = 24_000_000;
 
+/// An image the operator attached to a send: a local path (app) or raw bytes (gRPC).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    /// Local filesystem path. The engine copies and validates; the path never
+    /// leaves this process.
+    Path(String),
+    /// In-memory image bytes. `mime_type` is a hint; sniffing is authoritative.
+    Bytes {
+        data: Vec<u8>,
+        mime_type: String,
+        filename: Option<String>,
+    },
+    /// Already stored under this generation (`images/<opaque-id>`).
+    Stored { image_id: String },
+}
+
+impl From<CoordinatorChatSendAttachment> for ImageSource {
+    fn from(attachment: CoordinatorChatSendAttachment) -> Self {
+        Self::Path(attachment.path)
+    }
+}
+
+impl ImageSource {
+    fn preflight_len(&self, generation: &Generation) -> u64 {
+        match self {
+            Self::Path(path) => std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+            Self::Bytes { data, .. } => data.len() as u64,
+            Self::Stored { image_id } => read_stored(generation, image_id)
+                .map(|(bytes, _)| bytes.len() as u64)
+                .unwrap_or(0),
+        }
+    }
+}
+
+/// Opaque id projected to remote clients: the stored filename, never a path.
+pub fn opaque_image_id(stored_path: &str) -> String {
+    Path::new(stored_path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| stored_path.to_owned())
+}
+
+/// Relative generation path for a previously stored opaque id.
+pub fn stored_relpath(image_id: &str) -> Result<PathBuf, Rejection> {
+    if !is_safe_image_id(image_id) {
+        return Err(Rejection::FileAccess);
+    }
+    Ok(PathBuf::from("images").join(image_id))
+}
+
+pub fn is_safe_image_id(image_id: &str) -> bool {
+    !image_id.is_empty()
+        && image_id.len() <= 128
+        && image_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+        && !image_id.starts_with('.')
+        && Path::new(image_id)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+#[cfg(test)]
 pub(crate) fn store(
     generation: &Generation,
     intent_id: u64,
     attachments: &[CoordinatorChatSendAttachment],
     text: &str,
 ) -> Result<Vec<PromptImageRef>, Vec<CoordinatorChatAttachmentRejection>> {
-    if attachments.len() > MAX_ATTACHMENTS {
+    let sources: Vec<ImageSource> = attachments.iter().cloned().map(ImageSource::from).collect();
+    store_sources(generation, intent_id, &sources, text)
+}
+
+pub fn store_sources(
+    generation: &Generation,
+    intent_id: u64,
+    sources: &[ImageSource],
+    text: &str,
+) -> Result<Vec<PromptImageRef>, Vec<CoordinatorChatAttachmentRejection>> {
+    if sources.len() > MAX_ATTACHMENTS {
         return Err(vec![CoordinatorChatAttachmentRejection {
             attachment_index: MAX_ATTACHMENTS,
             reason: Rejection::TooManyAttachments {
@@ -43,11 +116,10 @@ pub(crate) fn store(
             },
         }]);
     }
-    // Metadata-only preflight; validate() also bounds reads if a source grows.
     let mut total = 0u64;
     let mut encoded = 0u64;
-    for (attachment_index, attachment) in attachments.iter().enumerate() {
-        let len = std::fs::metadata(&attachment.path).map(|m| m.len()).unwrap_or(0);
+    for (attachment_index, source) in sources.iter().enumerate() {
+        let len = source.preflight_len(generation);
         total = total.saturating_add(len);
         encoded = encoded.saturating_add(len.div_ceil(3).saturating_mul(4));
         // JSON can escape each UTF-8 byte as six bytes; reserve 1 MiB for
@@ -68,8 +140,8 @@ pub(crate) fn store(
     }
     let mut validated = Vec::new();
     let mut rejected = Vec::new();
-    for (attachment_index, attachment) in attachments.iter().enumerate() {
-        match validate(Path::new(&attachment.path)) {
+    for (attachment_index, source) in sources.iter().enumerate() {
+        match load_source(generation, source) {
             Ok(image) => validated.push(image),
             Err(reason) => rejected.push(CoordinatorChatAttachmentRejection {
                 attachment_index,
@@ -82,21 +154,25 @@ pub(crate) fn store(
     }
     // Sources can change between preflight and reading. Recheck actual bytes
     // before writing any private copies.
-    let total: u64 = validated.iter().map(|(bytes, _)| bytes.len() as u64).sum();
+    let total: u64 = validated.iter().map(|(bytes, _, _)| bytes.len() as u64).sum();
     let encoded: u64 = validated
         .iter()
-        .map(|(bytes, _)| (bytes.len() as u64).div_ceil(3) * 4)
+        .map(|(bytes, _, _)| (bytes.len() as u64).div_ceil(3) * 4)
         .sum();
     if total > MAX_TOTAL_BYTES || encoded + (text.len() as u64).saturating_mul(6) + 1024 * 1024 > MAX_WIRE_BYTES {
         return Err(vec![CoordinatorChatAttachmentRejection {
-            attachment_index: attachments.len().saturating_sub(1),
+            attachment_index: sources.len().saturating_sub(1),
             reason: Rejection::TotalTooLarge {
                 max_bytes: MAX_TOTAL_BYTES,
             },
         }]);
     }
     let mut stored = Vec::new();
-    for (index, (bytes, mut image)) in validated.into_iter().enumerate() {
+    for (index, (bytes, mut image, already_stored)) in validated.into_iter().enumerate() {
+        if already_stored {
+            stored.push(image);
+            continue;
+        }
         let filename = format!("{intent_id}-{index}.image");
         image.path = format!("images/{filename}");
         if write_blob_atomic_with_mode(&generation.images_dir().join(filename), &bytes, 0o600).is_err() {
@@ -111,9 +187,61 @@ pub(crate) fn store(
     Ok(stored)
 }
 
+/// Why [`store_upload`] refused an image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreUploadError {
+    Rejected(Rejection),
+    /// Same `client_upload_id` was already stored with different bytes.
+    ContentConflict,
+}
+
+/// Persist an uploaded image under a stable opaque id keyed by `client_upload_id`.
+pub fn store_upload(
+    generation: &Generation,
+    client_upload_id: &str,
+    data: Vec<u8>,
+    filename: Option<String>,
+) -> Result<PromptImageRef, StoreUploadError> {
+    if !is_safe_image_id(client_upload_id) {
+        return Err(StoreUploadError::Rejected(Rejection::FileAccess));
+    }
+    let image_id = format!("upload-{client_upload_id}.image");
+    if let Ok((existing_bytes, existing)) = read_stored(generation, &image_id) {
+        if existing_bytes == data {
+            return Ok(existing);
+        }
+        return Err(StoreUploadError::ContentConflict);
+    }
+    let (bytes, mut image) = validate_bytes(&data, filename.as_deref()).map_err(StoreUploadError::Rejected)?;
+    image.path = format!("images/{image_id}");
+    write_blob_atomic_with_mode(&generation.images_dir().join(&image_id), &bytes, 0o600)
+        .map_err(|_| StoreUploadError::Rejected(Rejection::FileAccess))?;
+    Ok(image)
+}
+
+pub fn read_stored(generation: &Generation, image_id: &str) -> Result<(Vec<u8>, PromptImageRef), Rejection> {
+    let rel = stored_relpath(image_id)?;
+    let (bytes, mut image) = validate(&generation.dir().join(&rel))?;
+    image.path = rel.to_string_lossy().into_owned();
+    Ok((bytes, image))
+}
+
 pub(crate) fn remove(generation: &Generation, images: &[PromptImageRef]) {
     for image in images {
         let _ = std::fs::remove_file(generation.dir().join(&image.path));
+    }
+}
+
+fn load_source(generation: &Generation, source: &ImageSource) -> Result<(Vec<u8>, PromptImageRef, bool), Rejection> {
+    match source {
+        ImageSource::Path(path) => validate(Path::new(path)).map(|(bytes, image)| (bytes, image, false)),
+        ImageSource::Bytes { data, filename, .. } => {
+            validate_bytes(data, filename.as_deref()).map(|(bytes, image)| (bytes, image, false))
+        }
+        ImageSource::Stored { image_id } => {
+            let (bytes, image) = read_stored(generation, image_id)?;
+            Ok((bytes, image, true))
+        }
     }
 }
 
@@ -138,6 +266,17 @@ fn validate(path: &Path) -> Result<(Vec<u8>, PromptImageRef), Rejection> {
     if bytes.len() as u64 != metadata.len() {
         return Err(Rejection::FileAccess);
     }
+    finish_validate(bytes, path.file_name().map(|name| name.to_string_lossy().into_owned()))
+}
+
+fn validate_bytes(bytes: &[u8], filename: Option<&str>) -> Result<(Vec<u8>, PromptImageRef), Rejection> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(Rejection::TooLarge { max_bytes: MAX_BYTES });
+    }
+    finish_validate(bytes.to_vec(), filename.map(str::to_owned))
+}
+
+fn finish_validate(bytes: Vec<u8>, filename: Option<String>) -> Result<(Vec<u8>, PromptImageRef), Rejection> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(Rejection::TooLarge { max_bytes: MAX_BYTES });
     }
@@ -155,7 +294,7 @@ fn validate(path: &Path) -> Result<(Vec<u8>, PromptImageRef), Rejection> {
     let image = PromptImageRef::builder()
         .path("")
         .mime_type(mime)
-        .maybe_filename(path.file_name().map(|name| name.to_string_lossy().into_owned()))
+        .maybe_filename(filename)
         .byte_len(bytes.len() as u64)
         .pixel_width(header.pixel_width)
         .pixel_height(header.pixel_height)

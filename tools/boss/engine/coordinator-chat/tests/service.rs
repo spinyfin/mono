@@ -645,17 +645,20 @@ async fn a_message_streams_a_permission_is_answered_and_the_credential_never_lea
     assert_eq!(request.request_id, "3");
     assert!(!request.title.contains(CREDENTIAL));
 
-    for (id, option) in [("7", "allow-once"), ("3", "not-an-option")] {
-        let refused = service.answer_permission(id, option).await;
-        assert!(
-            matches!(refused, Err(ChatError::Rejected(_))),
-            "{id}/{option}: {refused:?}"
-        );
-    }
+    let unknown_request = service.answer_permission("7", "allow-once").await;
+    assert!(
+        matches!(unknown_request, Err(ChatError::FailedPrecondition(_))),
+        "unknown request: {unknown_request:?}"
+    );
+    let unknown_option = service.answer_permission("3", "not-an-option").await;
+    assert!(
+        matches!(unknown_option, Err(ChatError::Rejected(_))),
+        "unknown option: {unknown_option:?}"
+    );
     service.answer_permission("3", "allow-once").await.unwrap();
     let again = service.answer_permission("3", "allow-once").await;
     assert!(
-        matches!(again, Err(ChatError::Rejected(_))),
+        matches!(again, Err(ChatError::AlreadyExists(_))),
         "answered twice: {again:?}"
     );
 
@@ -799,8 +802,8 @@ async fn stop_answers_the_permission_cancels_the_turn_and_returns_queued_message
     assert_eq!(stopped.returned_to_composer[0].text, "second draft");
     let duplicate = service.answer_permission("0", "allow-once").await;
     assert!(
-        matches!(duplicate, Err(ChatError::Rejected(_))),
-        "Stop already answered the permission: {duplicate:?}"
+        matches!(duplicate, Err(ChatError::FailedPrecondition(_))),
+        "Stop already cancelled the permission: {duplicate:?}"
     );
 
     let engine_turn = wait_fetch(&service, "the engine's prompt to run", |fetched| {
@@ -1057,7 +1060,7 @@ async fn restart_with_a_queued_message(delete_snapshot: bool) {
         let result = second
             .handle_with_acceptance(
                 CoordinatorChatOperation::Send {
-                    text: "retry".into(),
+                    text: "first".into(),
                     client_message_id: "cm-1".into(),
                     attachments: Vec::new(),
                     active_thread_id,
@@ -1331,7 +1334,7 @@ async fn the_rpc_backend_maps_operations_to_outcomes() {
                 option_id: "allow-once".to_owned(),
             })
             .await,
-        Err(ChatError::Rejected(_))
+        Err(ChatError::FailedPrecondition(_))
     ));
     service.shutdown().await;
     assert!(matches!(
@@ -1627,7 +1630,7 @@ async fn permission_answer_and_stop_are_refused_during_catch_up_and_deduplicated
     service.answer_permission("0", "allow-once").await.unwrap();
     assert!(matches!(
         service.answer_permission("0", "allow-once").await,
-        Err(ChatError::Rejected(_))
+        Err(ChatError::AlreadyExists(_))
     ));
 
     let first = tokio::time::timeout(STEP_TIMEOUT, received_rx.recv())

@@ -209,3 +209,73 @@ fn truncated_stored_image_is_rejected_at_dispatch() {
     std::fs::write(generation.dir().join(&stored[0].path), b"broken").unwrap();
     assert!(content_blocks(&generation, &stored).is_err());
 }
+
+#[test]
+fn byte_sources_store_and_round_trip_without_a_caller_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let bytes = png(2880, 1800);
+    let stored = store_sources(
+        &generation,
+        7,
+        &[ImageSource::Bytes {
+            data: bytes.clone(),
+            mime_type: "image/png".into(),
+            filename: Some("shot.png".into()),
+        }],
+        "",
+    )
+    .unwrap();
+    assert_eq!(stored[0].mime_type, "image/png");
+    assert_eq!(stored[0].filename.as_deref(), Some("shot.png"));
+    assert_eq!(opaque_image_id(&stored[0].path), "7-0.image");
+    let (read, image) = read_stored(&generation, "7-0.image").unwrap();
+    assert_eq!(read, bytes);
+    assert_eq!(image.mime_type, "image/png");
+    assert!(std::fs::read(dir.path().join("shot.png")).is_err());
+}
+
+#[test]
+fn upload_is_idempotent_for_identical_bytes_and_rejects_reuse_with_different_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let first = png(10, 10);
+    let stored = store_upload(&generation, "chip-1", first.clone(), Some("a.png".into())).unwrap();
+    assert_eq!(opaque_image_id(&stored.path), "upload-chip-1.image");
+    let again = store_upload(&generation, "chip-1", first, None).unwrap();
+    assert_eq!(again.path, stored.path);
+    assert_eq!(
+        store_upload(&generation, "chip-1", png(11, 11), None).unwrap_err(),
+        StoreUploadError::ContentConflict
+    );
+    assert!(matches!(
+        store_upload(&generation, "../escape", png(1, 1), None),
+        Err(StoreUploadError::Rejected(_))
+    ));
+}
+
+#[test]
+fn stored_source_reuses_the_uploaded_file_without_copying() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let bytes = png(8, 8);
+    store_upload(&generation, "pre", bytes.clone(), None).unwrap();
+    let stored = store_sources(
+        &generation,
+        3,
+        &[ImageSource::Stored {
+            image_id: "upload-pre.image".into(),
+        }],
+        "",
+    )
+    .unwrap();
+    assert_eq!(stored[0].path, "images/upload-pre.image");
+    assert!(!generation.images_dir().join("3-0.image").exists());
+    assert_eq!(read_stored(&generation, "upload-pre.image").unwrap().0, bytes);
+}

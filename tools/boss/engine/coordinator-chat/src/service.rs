@@ -367,6 +367,14 @@ pub enum ChatError {
     /// attachment, a permission request that is not waiting).
     #[error("{0}")]
     Rejected(String),
+    /// The same idempotency key was already consumed with a different payload,
+    /// or a permission request was already answered.
+    #[error("{0}")]
+    AlreadyExists(String),
+    /// The call is well-formed but cannot run in the current generation state
+    /// (stale generation, cancelled permission, CancelTurn would withdraw a queue).
+    #[error("{0}")]
+    FailedPrecondition(String),
     /// The agent host is not connected right now. Nothing was changed; the
     /// operation can be tried again.
     #[error("the agent host is not connected right now")]
@@ -442,6 +450,7 @@ pub trait ChatBackend: Send + Sync {
 #[derive(Clone)]
 pub struct ChatService {
     generation_id: std::sync::Arc<str>,
+    generation: Generation,
     commands: mpsc::Sender<Command>,
     pushes: broadcast::Sender<ChatPush>,
     status: watch::Receiver<ConnectionStatus>,
@@ -478,6 +487,7 @@ impl ChatService {
         let (pushes, _) = broadcast::channel(PUSH_CHANNEL_CAPACITY);
         let (status_tx, status_rx) = watch::channel(ConnectionStatus::Connecting);
         let generation_id: std::sync::Arc<str> = generation.id().into();
+        let generation_for_handle = generation.clone();
         let actor = Actor::new(
             ActorInit::builder()
                 .generation(generation)
@@ -496,6 +506,7 @@ impl ChatService {
         tokio::spawn(actor.run());
         Ok(Self {
             generation_id,
+            generation: generation_for_handle,
             commands: commands_tx,
             pushes,
             status: status_rx,
@@ -505,6 +516,11 @@ impl ChatService {
     /// The generation this service serves.
     pub fn generation_id(&self) -> &str {
         &self.generation_id
+    }
+
+    /// Directory and files for this generation. Remote image fetch reads here.
+    pub fn generation(&self) -> &Generation {
+        &self.generation
     }
 
     /// Where the connection to the host stands.
@@ -535,15 +551,63 @@ impl ChatService {
         client_message_id: String,
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
     ) -> Result<(), ChatError> {
-        self.send_with_acceptance(text, client_message_id, attachments, None, false, Box::new(|| {}))
+        self.send_operator_message_with_image_sources(
+            text,
+            client_message_id,
+            attachments.into_iter().map(crate::ImageSource::from).collect(),
+        )
+        .await
+    }
+
+    /// Accepts text and path, byte, or already-stored images as one send.
+    pub async fn send_operator_message_with_image_sources(
+        &self,
+        text: String,
+        client_message_id: String,
+        sources: Vec<crate::ImageSource>,
+    ) -> Result<(), ChatError> {
+        self.send_with_acceptance(text, client_message_id, sources, None, false, Box::new(|| {}))
             .await
+    }
+
+    /// Store one image under `client_upload_id` for a later send that names it.
+    pub async fn upload_chat_image(
+        &self,
+        client_upload_id: String,
+        data: Vec<u8>,
+        filename: Option<String>,
+    ) -> Result<crate::PromptImageRef, ChatError> {
+        let generation = self.generation.clone();
+        tokio::task::spawn_blocking(move || crate::images::store_upload(&generation, &client_upload_id, data, filename))
+            .await
+            .map_err(|error| ChatError::Storage(error.to_string()))?
+            .map_err(|error| match error {
+                crate::StoreUploadError::ContentConflict => {
+                    ChatError::AlreadyExists("uploaded image id already used with different content".to_owned())
+                }
+                crate::StoreUploadError::Rejected(reason) => {
+                    ChatError::AttachmentsRejected(vec![boss_protocol::CoordinatorChatAttachmentRejection {
+                        attachment_index: 0,
+                        reason,
+                    }])
+                }
+            })
+    }
+
+    /// Read a stored generation image by opaque id (never a filesystem path).
+    pub async fn read_chat_image(&self, image_id: String) -> Result<(Vec<u8>, crate::PromptImageRef), ChatError> {
+        let generation = self.generation.clone();
+        tokio::task::spawn_blocking(move || crate::images::read_stored(&generation, &image_id))
+            .await
+            .map_err(|error| ChatError::Storage(error.to_string()))?
+            .map_err(|_| ChatError::FailedPrecondition("chat image is not stored in this generation".to_owned()))
     }
 
     async fn send_with_acceptance(
         &self,
         text: String,
         client_message_id: String,
-        attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
+        attachments: Vec<crate::ImageSource>,
         thread_filter: Option<ActiveThreadFilter>,
         queue_only: bool,
         on_accept: Box<dyn FnOnce() + Send>,
@@ -632,6 +696,12 @@ impl ChatService {
     /// Stop: see [`CancelOutcome`].
     pub async fn cancel(&self) -> Result<CancelOutcome, ChatError> {
         self.ask(|reply| Command::Cancel { reply }).await?
+    }
+
+    /// Cancel the running turn only when Stop would withdraw no queued operator
+    /// message. Otherwise fails [`ChatError::FailedPrecondition`] and changes nothing.
+    pub async fn cancel_turn(&self) -> Result<CancelOutcome, ChatError> {
+        self.ask(|reply| Command::CancelTurn { reply }).await?
     }
 
     /// Idle includes queued intents and writes awaiting their journal echo.
@@ -797,7 +867,7 @@ impl ChatBackend for ChatService {
             .send_with_acceptance(
                 text,
                 client_message_id.clone(),
-                attachments,
+                attachments.into_iter().map(crate::ImageSource::from).collect(),
                 thread_filter,
                 queue_only,
                 on_accept,

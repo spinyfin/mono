@@ -10,15 +10,18 @@ use tokio::sync::watch;
 use tonic::{Request, Response, Status};
 
 use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerClass};
+use crate::coordinator_service::CoordinatorRuntime;
 use crate::pairing_invite::{self, RemoteEndpoint};
 
-#[derive(Clone)]
-pub struct Sessions {
+#[derive(Clone, bon::Builder)]
+#[builder(on(String, into))]
+pub(crate) struct Sessions {
     pub auth: ClientAuthInterceptor,
     pub status: watch::Receiver<EngineStatus>,
     pub status_watchers: watch::Sender<usize>,
     pub shutdown: watch::Receiver<bool>,
     pub(crate) endpoint: watch::Receiver<Option<RemoteEndpoint>>,
+    pub(crate) coordinator: Option<std::sync::Arc<dyn CoordinatorRuntime>>,
 }
 
 struct WatcherGuard(watch::Sender<usize>);
@@ -220,6 +223,11 @@ impl session_service_server::SessionService for Sessions {
             .map_err(internal)?;
         if result == RevokePairedClientOutcome::NotFound {
             return Err(Status::not_found("device not found"));
+        }
+        if result == RevokePairedClientOutcome::Revoked
+            && let Some(runtime) = &self.coordinator
+        {
+            crate::coordinator_service::stop_revoked_device(runtime, &log_id).await;
         }
         tracing::info!(device_id = %log_id, "client_device_revoked");
         Ok(Response::new(Empty {}))

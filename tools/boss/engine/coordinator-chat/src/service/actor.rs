@@ -73,7 +73,7 @@ pub(super) enum Command {
         queue_only: bool,
         thread_filter: Option<ActiveThreadFilter>,
         on_accept: Box<dyn FnOnce() + Send>,
-        attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
+        attachments: Vec<crate::ImageSource>,
         text: String,
         client_message_id: String,
         reply: oneshot::Sender<Result<(), ChatError>>,
@@ -97,6 +97,9 @@ pub(super) enum Command {
         reply: oneshot::Sender<EnginePromptWaitReason>,
     },
     Cancel {
+        reply: oneshot::Sender<Result<CancelOutcome, ChatError>>,
+    },
+    CancelTurn {
         reply: oneshot::Sender<Result<CancelOutcome, ChatError>>,
     },
     AnswerPermission {
@@ -173,6 +176,11 @@ struct PromptWatcher {
 }
 
 /// The conversation and what is needed to extend it.
+struct PermissionWrite {
+    epoch: u64,
+    selected: bool,
+}
+
 #[derive(bon::Builder)]
 struct Conversation {
     #[builder(default)]
@@ -187,7 +195,7 @@ struct Conversation {
     /// whose echo has not yet cleared them from the reducer, tagged with the
     /// connection epoch that wrote the answer.
     #[builder(default)]
-    answered_permissions: HashMap<String, u64>,
+    answered_permissions: HashMap<String, PermissionWrite>,
     /// Tracked engine prompts awaiting wire dispatch and/or prompt response.
     #[builder(default)]
     prompt_watchers: HashMap<u64, PromptWatcher>,
@@ -494,6 +502,9 @@ impl Actor {
                     }
                 }
             }
+            Command::CancelTurn { reply } => {
+                let _ = reply.send(self.cancel_turn().await);
+            }
             Command::AnswerPermission {
                 request_id,
                 option_id,
@@ -552,7 +563,7 @@ impl Actor {
         &mut self,
         text: String,
         client_message_id: String,
-        attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
+        attachments: Vec<crate::ImageSource>,
         thread_filter: Option<ActiveThreadFilter>,
         queue_only: bool,
         on_accept: Box<dyn FnOnce() + Send>,
@@ -570,13 +581,18 @@ impl Actor {
         }
         // A retry of a send that was already accepted.
         if self.convo.client_message_ids.contains(&client_message_id) {
+            if !self.accepted_send_matches(&client_message_id, &text, attachments.len()) {
+                return Err(ChatError::AlreadyExists(
+                    "client_message_id already used with different content".to_owned(),
+                ));
+            }
             return Ok(());
         }
         let generation = self.wiring.generation.clone();
         let intent_id = self.convo.intent.next_intent_id();
         let image_text = text.clone();
         let images = tokio::task::spawn_blocking(move || {
-            crate::images::store(&generation, intent_id, &attachments, &image_text)
+            crate::images::store_sources(&generation, intent_id, &attachments, &image_text)
         })
         .await
         .map_err(|error| ChatError::Storage(error.to_string()))?
@@ -770,6 +786,48 @@ impl Actor {
         })
     }
 
+    async fn cancel_turn(&mut self) -> Result<CancelOutcome, ChatError> {
+        let plan = self.convo.reducer.queue().plan_stop();
+        if !plan.returned_operator_prompts.is_empty() {
+            return Err(ChatError::FailedPrecondition(
+                "queued operator messages would be withdrawn; call StopTurn".to_owned(),
+            ));
+        }
+        self.cancel(Initiator::ClientStop).await
+    }
+
+    fn accepted_send_matches(&self, client_message_id: &str, text: &str, image_count: usize) -> bool {
+        for item in self.convo.reducer.items().iter().rev() {
+            if let CoordinatorChatItemKind::Message(message) = &item.kind
+                && message.client_message_id.as_deref() == Some(client_message_id)
+            {
+                return message.text == text && message.images.len() == image_count;
+            }
+        }
+        if let Some(inflight) = self.convo.reducer.queue().in_flight()
+            && inflight.prompt.client_message_id.as_deref() == Some(client_message_id)
+        {
+            return inflight.prompt.text() == text && inflight.prompt.images().len() == image_count;
+        }
+        for prompt in self.convo.reducer.queue().queued() {
+            if prompt.client_message_id.as_deref() == Some(client_message_id) {
+                return prompt.text() == text && prompt.images().len() == image_count;
+            }
+        }
+        true
+    }
+
+    fn permission_was_answered(&self, request_id: &str) -> bool {
+        self.convo.reducer.items().iter().rev().any(|item| {
+            matches!(
+                &item.kind,
+                CoordinatorChatItemKind::PermissionRequest(request)
+                    if request.request_id == request_id
+                        && matches!(request.resolution, CoordinatorChatPermissionResolution::Selected { .. })
+            )
+        })
+    }
+
     fn withdraw_operator_prompts_for_stop(
         &mut self,
         prompts: &[crate::queue::QueuedPrompt],
@@ -876,9 +934,13 @@ impl Actor {
             return Ok(false);
         }
         self.write(&lines::permission_response_line(id, answer)).await?;
-        self.convo
-            .answered_permissions
-            .insert(key, self.link_state.connection_epoch);
+        self.convo.answered_permissions.insert(
+            key,
+            PermissionWrite {
+                epoch: self.link_state.connection_epoch,
+                selected: matches!(answer, PermissionAnswer::Selected(_)),
+            },
+        );
         Ok(true)
     }
 
@@ -924,14 +986,26 @@ impl Actor {
             .answered_permissions
             .retain(|answered, _| pending.iter().any(|id| id.to_string() == *answered));
         let Some(id) = pending.into_iter().find(|id| id.to_string() == request_id) else {
-            return Err(ChatError::Rejected(format!(
-                "there is no permission request {} waiting for an answer; it may already have been answered or withdrawn",
+            if self.permission_was_answered(request_id) {
+                return Err(ChatError::AlreadyExists(format!(
+                    "permission request {} was already answered",
+                    self.wiring.redactor.redact_str(request_id)
+                )));
+            }
+            return Err(ChatError::FailedPrecondition(format!(
+                "there is no permission request {} waiting for an answer; it may have been cancelled",
                 self.wiring.redactor.redact_str(request_id)
             )));
         };
-        if self.convo.answered_permissions.contains_key(request_id) {
-            return Err(ChatError::Rejected(format!(
-                "permission request {} was already answered",
+        if let Some(write) = self.convo.answered_permissions.get(request_id) {
+            if write.selected {
+                return Err(ChatError::AlreadyExists(format!(
+                    "permission request {} was already answered",
+                    self.wiring.redactor.redact_str(request_id)
+                )));
+            }
+            return Err(ChatError::FailedPrecondition(format!(
+                "there is no permission request {} waiting for an answer; it may have been cancelled",
                 self.wiring.redactor.redact_str(request_id)
             )));
         }
@@ -1315,7 +1389,7 @@ impl Actor {
         let current_epoch = self.link_state.connection_epoch;
         self.convo
             .answered_permissions
-            .retain(|_, epoch| *epoch >= current_epoch);
+            .retain(|_, write| write.epoch >= current_epoch);
         if let Some(pending) = self.link_state.cancel_pending.take() {
             if self.wiring.tuning.cancellation_gate.enabled() && !pending.may_retry(&self.convo.reducer) {
                 pending.target.log(

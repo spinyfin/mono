@@ -7,9 +7,13 @@ workspace = "../../../.."
 [dependencies]
 anyhow = { workspace = true }
 async-stream = { workspace = true }
+async-trait = { workspace = true }
+bon = { workspace = true }
 boss-client-auth = { path = "../client-auth" }
+boss-engine-coordinator-chat = { path = "../coordinator-chat" }
 boss-engine-utils = { path = "../utils" }
 boss-feature-flags = { path = "../feature-flags" }
+boss-protocol = { path = "../../protocol" }
 boss-protocol-client = { path = "../../protocol-client" }
 boss-work-db = { path = "../work-db" }
 futures = { workspace = true }
@@ -20,7 +24,7 @@ tonic = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-bon = { workspace = true }
 tempfile = { workspace = true }
 hyper-util = { workspace = true, features = ["tokio"] }
+serde_json = { workspace = true }
 tower = { workspace = true, features = ["util"] }
