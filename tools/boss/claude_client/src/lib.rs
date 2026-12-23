@@ -184,14 +184,19 @@ const EFFORT_MODELS: &[&str] = &[
     "claude-opus-4-5-20251101",
 ];
 
-/// The `output_config` for a short call that should run at low effort, or
-/// `None` when `model` is not known to support effort. An unrecognised id
-/// (for example an operator's override) gets no `output_config`, which every
-/// model accepts.
-pub fn low_effort_output_config(model: &str) -> Option<Value> {
+/// The `output_config` for a call that should run at `effort`, or `None` when
+/// `model` is not known to support effort. An unrecognised id (for example an
+/// operator's override) gets no `output_config`, which every model accepts.
+pub fn effort_output_config(model: &str, effort: &str) -> Option<Value> {
     EFFORT_MODELS
         .contains(&model)
-        .then(|| serde_json::json!({ "effort": "low" }))
+        .then(|| serde_json::json!({ "effort": effort }))
+}
+
+/// The `output_config` for a short call that should run at low effort, or
+/// `None` when `model` is not known to support effort.
+pub fn low_effort_output_config(model: &str) -> Option<Value> {
+    effort_output_config(model, "low")
 }
 
 // ── Response types ────────────────────────────────────────────────────────────

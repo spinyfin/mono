@@ -121,16 +121,25 @@ impl UtilityTask {
     }
 
     /// The exact Messages API model id this task runs on when nothing
-    /// overrides it. Derived from [`Self::default_family`]; bumping a
-    /// family is a one-line change in [`UtilityModelFamily::current_model`].
+    /// overrides it. Derived from [`Self::default_family`] except for tasks
+    /// that still send legacy request shapes; bumping a family is a one-line
+    /// change in [`UtilityModelFamily::current_model`].
     pub const fn default_model(self) -> &'static str {
-        self.default_family().current_model()
+        match self {
+            // These two still send legacy request shapes; they move or go away separately.
+            Self::MergeIntentReview | Self::FindingDecision => PREVIOUS_SONNET_MODEL,
+            _ => self.default_family().current_model(),
+        }
     }
 }
 
 /// The Haiku id that Haiku-family tasks fall back to while the current Haiku
 /// is switched off (see [`crate::HaikuSwitchUtilityModel`]).
 pub const PREVIOUS_HAIKU_MODEL: &str = "claude-haiku-4-5-20251001";
+
+/// The Sonnet id retained by [`UtilityTask::MergeIntentReview`] and
+/// [`UtilityTask::FindingDecision`] until they move or go away separately.
+pub const PREVIOUS_SONNET_MODEL: &str = "claude-sonnet-4-6";
 
 /// A model family whose current exact Messages API id lives in one place.
 ///
@@ -149,7 +158,7 @@ impl UtilityModelFamily {
     pub const fn current_model(self) -> &'static str {
         match self {
             Self::Haiku => "claude-haiku-5-5",
-            Self::Sonnet => "claude-sonnet-4-6",
+            Self::Sonnet => "claude-sonnet-5-6",
         }
     }
 }
@@ -189,13 +198,27 @@ mod tests {
         assert!(boss_claude_client::low_effort_output_config(model).is_some(), "{model}");
     }
 
+    /// Guards a Sonnet id bump: without this, the new id would silently run at
+    /// the model's default effort.
+    #[test]
+    fn current_sonnet_supports_explicit_effort() {
+        let model = UtilityModelFamily::Sonnet.current_model();
+        assert!(boss_claude_client::low_effort_output_config(model).is_some(), "{model}");
+        let medium = boss_claude_client::effort_output_config(model, "medium").expect("medium effort");
+        assert_eq!(medium.to_string(), r#"{"effort":"medium"}"#, "{model}");
+    }
+
     #[test]
     fn default_model_is_the_family_current_id() {
         for task in ALL_TASKS {
+            let expected = match task {
+                UtilityTask::MergeIntentReview | UtilityTask::FindingDecision => PREVIOUS_SONNET_MODEL,
+                _ => task.default_family().current_model(),
+            };
             assert_eq!(
                 task.default_model(),
-                task.default_family().current_model(),
-                "{task} default_model drifted from its family"
+                expected,
+                "{task} default_model drifted from its expected id"
             );
         }
     }

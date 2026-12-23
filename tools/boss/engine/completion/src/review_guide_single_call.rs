@@ -102,6 +102,35 @@ pub trait GuideModel: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UtilityGuideModel;
 
+/// Effort sent to effort-capable Sonnet models for a single-call review guide.
+const REVIEW_GUIDE_EFFORT: &str = "medium";
+
+/// Messages API body for one review-guide call. Public for request-shape tests.
+pub fn review_guide_request(model: &str, system: &str, prompt: &str) -> MessagesRequest {
+    MessagesRequest::builder()
+        .model(model)
+        .max_tokens(MAX_OUTPUT_TOKENS)
+        .system(system)
+        .messages(vec![Message::user(prompt)])
+        .maybe_output_config(boss_claude_client::effort_output_config(model, REVIEW_GUIDE_EFFORT))
+        .build()
+}
+
+/// Extract text from a review-guide response, rejecting `refusal` and
+/// `max_tokens` stops and reading content by block type.
+pub fn extract_guide_text(response: &boss_claude_client::MessagesResponse) -> Result<String, String> {
+    if let Some(stop_reason) = response.unavailable_stop_reason() {
+        return Err(format!(
+            "the review-guide model call stopped without a usable reply ({stop_reason})"
+        ));
+    }
+    response
+        .first_text()
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "the review-guide model call returned no text".to_owned())
+}
+
 #[async_trait]
 impl GuideModel for UtilityGuideModel {
     async fn complete(
@@ -113,22 +142,13 @@ impl GuideModel for UtilityGuideModel {
         let call = provider()
             .resolve(UtilityTask::ReviewGuide)
             .map_err(|error| format!("no utility-model credential for the review guide: {error}"))?;
-        let request = MessagesRequest::builder()
-            .model(call.model.clone())
-            .max_tokens(MAX_OUTPUT_TOKENS)
-            .system(system)
-            .messages(vec![Message::user(prompt)])
-            .build();
+        let request = review_guide_request(&call.model, system, prompt);
         let config = call.config(CALL_TIMEOUT, attribution.clone());
         let response = boss_claude_client::send_messages(&call.api_key, &request, &config)
             .await
             .map_err(|error| format!("the review-guide model call failed: {error}"))?;
         let usage = response.usage();
-        let text = response
-            .first_text()
-            .filter(|text| !text.trim().is_empty())
-            .ok_or_else(|| "the review-guide model call returned no text".to_owned())?
-            .to_owned();
+        let text = extract_guide_text(&response)?;
         Ok(GuideCompletion {
             text,
             input_tokens: usage.input_tokens,
