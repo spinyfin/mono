@@ -73,13 +73,19 @@ impl WorkDb {
         Ok(())
     }
 
-    /// True when a background agent launched from this thread has not yet been
-    /// reported by a coordinator turn.
+    /// True when a background agent launched from a filed thread has not yet
+    /// been reported by a coordinator turn. A subagent-only thread has no
+    /// filing, so native completion is still that report.
     pub fn coordinator_thread_agent_awaiting_report(&self, id: &str) -> Result<bool> {
         let conn = self.connect()?;
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM coordinator_thread_requests
-             WHERE thread_id=?1 AND agent_at>COALESCE(agent_reported_at,-1))",
+            "SELECT EXISTS(SELECT 1 FROM coordinator_thread_requests r
+             WHERE r.thread_id=?1 AND r.agent_at>COALESCE(r.agent_reported_at,-1)
+               AND EXISTS(
+                   SELECT 1 FROM coordinator_thread_items i
+                   JOIN coordinator_history_turns h ON h.turn_uid=i.turn_uid
+                   WHERE i.thread_id=r.thread_id AND i.tag_source!='engine_notice'
+                     AND h.latent_work_items_json NOT IN ('','[]')))",
             [canonical_id(&conn, id)?],
             |r| r.get(0),
         )

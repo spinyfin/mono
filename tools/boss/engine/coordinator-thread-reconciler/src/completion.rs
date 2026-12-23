@@ -33,9 +33,10 @@ pub fn reconcile_completed_agents(db: &WorkDb, generation: Option<&str>) -> Resu
         if !all_completed || completed_at < evidence.thread.last_activity_at {
             continue;
         }
-        // Native completion is not the coordinator reporting the result. A
-        // filed thread stays open until that reporting turn, or until the
-        // agent can no longer report (stale-generation cleanup).
+        // Native completion is not the coordinator reporting a filed result.
+        // A filed thread stays open until that reporting turn, or until the
+        // agent can no longer report (stale-generation cleanup). A
+        // subagent-only thread has no filing, so this is still the report.
         let waiting = db.coordinator_thread_agent_awaiting_report(&evidence.thread.id)?;
         let saved = if waiting {
             db.refresh_coordinator_thread_activity(&evidence.thread.id, Some(""), false, completed_at)?
