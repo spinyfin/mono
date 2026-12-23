@@ -55,7 +55,6 @@ fn established_model_rates_price_known_usage() {
         ("claude-opus-5", 5., 25., Some(6.25), Some(10.), 0.5),
         ("claude-opus-4-8", 5., 25., Some(6.25), Some(10.), 0.5),
         ("claude-sonnet-5", 2., 10., Some(2.5), Some(4.), 0.2),
-        ("claude-sonnet-4-6", 3., 15., Some(3.75), Some(6.), 0.3),
         ("claude-haiku-5-5", 0.1, 0.5, Some(0.125), Some(0.2), 0.01),
         ("claude-haiku-4-5", 1., 5., Some(1.25), Some(2.), 0.10),
         ("claude-sonnet-4-6", 3., 15., Some(3.75), Some(6.), 0.30),

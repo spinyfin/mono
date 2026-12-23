@@ -142,7 +142,6 @@ pub const PREVIOUS_HAIKU_MODEL: &str = "claude-haiku-4-5-20251001";
 pub enum UtilityModelFamily {
     Haiku,
     Sonnet,
-    Opus,
 }
 
 impl UtilityModelFamily {
@@ -151,7 +150,6 @@ impl UtilityModelFamily {
         match self {
             Self::Haiku => "claude-haiku-5-5",
             Self::Sonnet => "claude-sonnet-4-6",
-            Self::Opus => "claude-opus-4-8",
         }
     }
 }
