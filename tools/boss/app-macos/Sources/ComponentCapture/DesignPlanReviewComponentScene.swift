@@ -12,6 +12,9 @@ enum DesignPlanReviewComponentScene {
         "stale-head",
         "card-and-merge-popover",
         "card-popover",
+        "merge-confirmation-popover",
+        "merge-confirmation-dialog",
+        "merge-repair-review",
     ]
 
     static let scene = ComponentCaptureScene(
@@ -282,7 +285,7 @@ enum DesignPlanReviewComponentScene {
     private static func makeView(state: String, size: CGSize) -> some View {
         let (model, task, project) = makeFixture(state: state)
         switch state {
-        case "card-and-merge-popover":
+        case "card-and-merge-popover", "merge-confirmation-popover":
             let snapshot = WorkCardSnapshot.build(
                 task: task,
                 context: WorkCardSnapshotContext(
@@ -291,6 +294,7 @@ enum DesignPlanReviewComponentScene {
                     productRepoURL: "git@github.com:spinyfin/mono.git"
                 )
             )
+            let confirming = state == "merge-confirmation-popover"
             HStack(alignment: .top, spacing: 20) {
                 WorkBoardCardItem(
                     task: task,
@@ -301,22 +305,79 @@ enum DesignPlanReviewComponentScene {
                 )
                 .frame(width: 340)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Merge popover").font(.caption.bold())
+                    Text(confirming ? "Merge popover confirmation" : "Merge popover").font(.caption.bold())
                     if let mergeStatus = snapshot.statuses.first(where: { $0.id == .merge && !$0.summary.isEmpty }) {
                         WorkCardStatusPopoverContent(
                             status: mergeStatus,
                             mergeActions: WorkMergeActionHandlers(
                                 workItemID: task.id,
-                                requestMerge: {}
-                            )
+                                requestMerge: {},
+                                requestMergeWithConsent: { _ in },
+                                designPlanSignoff: task.designPlanSignoff
+                            ),
+                            confirmingMergeRequest: confirming
                         )
                         .background(.background)
                         .border(.separator)
                     }
                 }
-                .frame(width: 340, alignment: .leading)
+                .frame(width: confirming ? 400 : 340, alignment: .leading)
             }
             .padding(20)
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .background(Color(nsColor: .windowBackgroundColor))
+        case "merge-confirmation-dialog":
+            // System `confirmationDialog` chrome is not painted in a
+            // never-presented capture window. This is the same copy and
+            // confirm title the dialog uses (`MergeWhenReadyConsent`).
+            let signoff = task.designPlanSignoff
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Merge When Ready").font(.headline)
+                Text(MergeWhenReadyConsent.message(for: signoff))
+                    .font(.body)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 12) {
+                    Button(MergeWhenReadyConsent.confirmTitle) {}
+                    Button("Cancel", role: .cancel) {}
+                }
+                Divider()
+                Text("Footer control that presents this dialog").font(.caption.bold())
+                MergeWhenReadyControl(
+                    style: .regular,
+                    workItemID: task.id,
+                    surface: "board_card",
+                    designPlanSignoff: signoff,
+                    onConfirmWithSignoff: { _ in }
+                )
+            }
+            .padding(24)
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .background(Color(nsColor: .windowBackgroundColor))
+        case "merge-repair-review":
+            let review = WorkMergeRepairReview(
+                summary: "The conflict fix needs review.",
+                items: [
+                    .init(file: "tools/boss/engine/work-db/src/merge_popover.rs",
+                          description: "Automatic conflict fix changed merge status copy"),
+                    .init(file: "tools/boss/engine/work-db/src/merge_blocking.rs",
+                          description: "Conflict badge now waits on a person"),
+                ],
+                detail: "Accept the fix and request the merge, or request a revision describing what should change.",
+                primaryConcern: "The conflict fix changed reviewed merge behaviour."
+            )
+            MergeRepairReviewDetail(
+                review: review,
+                prURL: URL(string: task.prURL ?? ""),
+                actions: MergeRepairReviewActions(
+                    workItemID: task.id,
+                    presentConfirmation: {},
+                    merge: {},
+                    requestRevision: {},
+                    designPlanSignoff: task.designPlanSignoff,
+                    mergeWithConsent: { _ in }
+                ),
+                close: {}
+            )
             .frame(width: size.width, height: size.height, alignment: .topLeading)
             .background(Color(nsColor: .windowBackgroundColor))
         case "card-popover":

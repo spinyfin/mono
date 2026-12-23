@@ -384,6 +384,9 @@ struct WorkCardMergeNextStep: View {
         self.status = status
         self.handlers = handlers
         _confirmingMergeRequest = State(initialValue: confirmingMergeRequest)
+        // Capture fixtures mount already-confirming; live clicks set this in
+        // `beginMergeConfirmation` so a replaced plan is never shown.
+        _capturedDesignPlanSignoff = State(initialValue: confirmingMergeRequest ? handlers.designPlanSignoff : nil)
     }
 
     /// The button this popover shows: the offered step, when it has a label
