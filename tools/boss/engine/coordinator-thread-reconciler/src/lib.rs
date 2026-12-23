@@ -111,11 +111,13 @@ impl Reconciler {
                             db,
                             &entity,
                             &turn.turn_uid,
-                            span.completed,
-                            count,
-                            !filed.is_empty(),
-                            questions::owner_discussing(turn),
-                            activity_at,
+                            filing::MentionTurn {
+                                completed: span.completed,
+                                mentions: count,
+                                filing: !filed.is_empty(),
+                                discussing: questions::owner_discussing(turn),
+                                activity_at,
+                            },
                         )?
                     } else {
                         legacy_mention(db, &entity, &turn.turn_uid, activity_at)?

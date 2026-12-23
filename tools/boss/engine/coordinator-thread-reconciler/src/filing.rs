@@ -55,6 +55,14 @@ pub(super) struct Mention {
     pub promoted: bool,
 }
 
+pub(super) struct MentionTurn {
+    pub completed: bool,
+    pub mentions: usize,
+    pub filing: bool,
+    pub discussing: bool,
+    pub activity_at: i64,
+}
+
 /// What the owner naming `entity` does to the threads about it. An open thread
 /// takes the turn. A finished one is touched only when the finished turn names
 /// this item alone and is asking about or discussing it: reopened to discuss
@@ -64,11 +72,7 @@ pub(super) fn mention(
     db: &WorkDb,
     entity: &selectors::Entity,
     turn_uid: &str,
-    completed: bool,
-    mentions: usize,
-    filing: bool,
-    discussing: bool,
-    activity_at: i64,
+    turn: MentionTurn,
 ) -> Result<Option<Mention>> {
     let mut candidates = db.coordinator_thread_candidates(&entity.link)?;
     let mut anchors = vec![turn_uid.to_owned()];
@@ -83,12 +87,12 @@ pub(super) fn mention(
             promoted: false,
         }));
     }
-    if !completed || mentions != 1 {
+    if !turn.completed || turn.mentions != 1 {
         return Ok(None);
     }
-    if filing {
+    if turn.filing {
         finished.retain(|thread| thread.status != ThreadStatus::Closed);
-    } else if !discussing {
+    } else if !turn.discussing {
         return Ok(None);
     }
     finished.sort_by_key(|thread| thread.last_activity_at);
@@ -96,12 +100,12 @@ pub(super) fn mention(
         return Ok(Some(Mention {
             seeds: vec![latest],
             anchors,
-            reopen: !filing,
+            reopen: !turn.filing,
             promoted: false,
         }));
     }
     let latent = db.coordinator_latent_turns(&entity.link.target_id)?;
-    if filing || latent.is_empty() {
+    if turn.filing || latent.is_empty() {
         return Ok(None);
     }
     anchors.splice(0..0, latent);
@@ -109,7 +113,7 @@ pub(super) fn mention(
         seeds: vec![entity.seed(
             &format!("thr_followup_{}", entity.link.target_id),
             Trigger::Followup,
-            activity_at,
+            turn.activity_at,
         )],
         anchors,
         reopen: true,
