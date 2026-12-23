@@ -7,6 +7,8 @@ use boss_work_db::WorkDbTestCreators;
 /// Creates the CI-fix revision for an inserted attempt row exactly once: from
 /// [`Self::create`] on the normal path, or from `Drop` when the spawning
 /// future is cancelled while gathering evidence.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub(super) struct CreateRevisionOnDrop<'a> {
     pub(super) work_db: &'a WorkDb,
     pub(super) pr_checker: &'a dyn PrStateChecker,

@@ -552,3 +552,64 @@ fn an_explicit_engine_request_never_serializes_generic_engine_provenance() {
         "Requested directly by engine (via engine_auto)"
     );
 }
+
+#[test]
+fn github_import_preserves_issue_url_without_a_raw_url() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Imported");
+    let chore = db
+        .import_chore_with_external_ref(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Issue")
+                .build(),
+            "github",
+            "acme/widget#42",
+            &serde_json::json!({"issue_number": 42, "project_item_id": "item"}),
+            "Issue",
+            "Body",
+        )
+        .unwrap();
+    let provenance = read(&db, &chore.id).provenance.unwrap();
+    let url = "https://github.com/acme/widget/issues/42";
+    assert!(
+        matches!(provenance.trigger, Some(CreationTrigger::ExternalTrackerImport { url: Some(ref actual), .. }) if actual == url)
+    );
+    assert!(provenance.sources.iter().any(|source| matches!(source,
+        WorkProvenanceSource::ExternalTracker { web_url: Some(actual), .. } if actual == url)));
+}
+
+#[test]
+fn planner_trigger_uses_recorded_input_after_project_pointer_changes() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Planner input");
+    let project = create_project(&db, &product.id, "Planning");
+    let run = db
+        .claim_planner_run(crate::ClaimPlannerRunInput {
+            project_id: &project,
+            product_id: &product.id,
+            design_task_id: None,
+            caller: "operator",
+        })
+        .unwrap()
+        .unwrap();
+    db.update_planner_run(
+        &run.id,
+        crate::PlannerRunPatch::builder()
+            .doc_ref("https://github.com/acme/original|resolved-sha|docs/a.md")
+            .build(),
+    )
+    .unwrap();
+    for path in [Some("docs/b.md"), None] {
+        db.connect().unwrap().execute(
+            "UPDATE projects SET design_doc_path = ?2, design_doc_branch = 'other', design_doc_repo_remote_url = 'https://github.com/acme/other' WHERE id = ?1",
+            rusqlite::params![project, path],
+        ).unwrap();
+        let trigger = db.materialization_trigger(&project, &run.id, "stored-plan").unwrap();
+        assert!(
+            matches!(trigger, CreationTrigger::DesignPlanner { design_doc: Some(ref doc), .. }
+            if doc.path == "docs/a.md" && doc.git_ref.as_deref() == Some("resolved-sha")
+                && doc.repo_remote_url.as_deref() == Some("https://github.com/acme/original"))
+        );
+    }
+}
