@@ -721,6 +721,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             }
             if (name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG
                 || name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
+                || name == boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG
                 || name == boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG
                 || name == boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG)
                 && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
@@ -1164,6 +1165,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if (name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG
                 || name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
+                || name == boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG
                 || name == boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG
                 || name == boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG)
                 && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())

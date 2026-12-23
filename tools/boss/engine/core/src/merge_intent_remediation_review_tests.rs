@@ -962,14 +962,22 @@ fn scope_only_blocker_still_surfaces_unrelated_ordinary_findings() {
     );
 }
 
-#[test]
-fn low_severity_in_diff_scope_decision_prevents_merge_intent_approval() {
+/// A delta review on `REPAIRED_HEAD` that commits clean but leaves a
+/// low-severity in-diff scope decision unanswered.
+fn low_severity_scope_hold_scene(veto_enabled: bool) -> ConflictRemediationScene {
     let scene = ConflictRemediationScene::stage_with_findings(serde_json::json!([
         {"id":"C1", "severity":"low", "category":"architecture", "confidence":"high",
          "file":"tools/boss/engine/core/src/conflict.rs", "location":"L43",
          "title":"Low-severity repair widens design scope", "detail":"Requires an owner scope decision.",
          "scope_expanding":true, "scope_reason":"A", "sources":["claude-1"]}
     ]));
+    scene
+        .db
+        .set_metadata(
+            boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG,
+            &veto_enabled.to_string(),
+        )
+        .unwrap();
     scene
         .db
         .connect()
@@ -990,6 +998,12 @@ fn low_severity_in_diff_scope_decision_prevents_merge_intent_approval() {
     let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha(REPAIRED_HEAD);
 
     apply_review_verdict_proposal_with(&scene.db, &scene.proposal_id, &checker, &|_| vec![], &experiments).unwrap();
+    scene
+}
+
+#[test]
+fn low_severity_in_diff_scope_decision_prevents_merge_intent_approval() {
+    let scene = low_severity_scope_hold_scene(true);
 
     assert_eq!(
         scene.scope_decisions(),
@@ -1019,6 +1033,109 @@ fn low_severity_in_diff_scope_decision_prevents_merge_intent_approval() {
             .record_merge_intent_remediation_batch_approved(&intent.id, REPAIRED_HEAD)
             .unwrap(),
         "remediation batch approval update must respect unanswered scope hold"
+    );
+}
+
+#[tokio::test]
+async fn settlement_waits_on_unanswered_scope_hold_instead_of_requesting_repair_review() {
+    let scene = low_severity_scope_hold_scene(true);
+    let executor = RecordingMergeExecutor::new();
+    let review = FixedDecisionReview::new(Decision::Equivalent("Same change.".to_owned()));
+    let dispatcher = RecordingDeltaReviewDispatcher::new();
+    // The clean batch on `REPAIRED_HEAD` is this request's delta review.
+    let intent = scene
+        .db
+        .active_merge_intent(&scene.candidate.work_item_id, PR_URL)
+        .unwrap()
+        .unwrap();
+    let batch_id: String = scene
+        .db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT id FROM pr_review_batches WHERE cycle_root_id = ?1 AND target_sha = ?2",
+            rusqlite::params![scene.candidate.work_item_id, REPAIRED_HEAD],
+            |row| row.get(0),
+        )
+        .unwrap();
+    scene
+        .db
+        .record_merge_intent_delta_review_batch(&intent.id, REPAIRED_HEAD, &batch_id)
+        .unwrap();
+    // Past the attempt backoff, so a repair review would run if not held.
+    scene
+        .db
+        .connect()
+        .unwrap()
+        .execute("UPDATE merge_intent_review_attempts SET last_attempt = 0", [])
+        .unwrap();
+
+    settle_after_clean_probe_with_remediation_review(
+        &scene.db,
+        &NoopExecutionPublisher,
+        &scene.candidate,
+        &executor,
+        &review,
+        Some(&dispatcher),
+        RemediationSettleOptions {
+            settle: SettleOptions {
+                delta_ai_review: true,
+                ..Default::default()
+            },
+            remediation_diff_review: true,
+        },
+    )
+    .await;
+
+    assert_eq!(review.calls.load(Ordering::SeqCst), 0);
+    assert!(dispatcher.dispatched().is_empty());
+    assert!(executor.merges().is_empty());
+    let intent = scene
+        .db
+        .active_merge_intent(&scene.candidate.work_item_id, PR_URL)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        intent.reason.as_deref(),
+        Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+    );
+    assert_eq!(intent.approved_head_sha.as_deref(), Some(APPROVED_HEAD));
+    assert!(
+        !scene
+            .db
+            .record_merge_intent_review(&intent.id, REPAIRED_HEAD, "Same change.")
+            .unwrap(),
+        "repair review record must respect unanswered scope hold"
+    );
+}
+
+#[test]
+fn scope_hold_veto_kill_switch_restores_approval_despite_unanswered_decision() {
+    let scene = low_severity_scope_hold_scene(false);
+
+    let intent = scene
+        .db
+        .active_merge_intent(&scene.candidate.work_item_id, PR_URL)
+        .unwrap()
+        .unwrap();
+    assert_eq!(intent.approved_head_sha.as_deref(), Some(REPAIRED_HEAD));
+    assert!(
+        scene
+            .db
+            .merge_intent_has_clean_post_request_review_batch(&intent, REPAIRED_HEAD)
+            .unwrap()
+    );
+    assert!(
+        scene
+            .db
+            .record_merge_intent_remediation_batch_approved(&intent.id, REPAIRED_HEAD)
+            .unwrap()
+    );
+    assert!(
+        scene
+            .db
+            .record_merge_intent_review(&intent.id, REPAIRED_HEAD, "Same change.")
+            .unwrap()
     );
 }
 

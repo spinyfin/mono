@@ -1156,6 +1156,11 @@ async fn settle_with_remediation_options(
                                 return Ok(Some(Settled::ReviewProgress));
                             };
                             intent = refreshed;
+                        } else if db.merge_intent_scope_hold_vetoes_approval(&intent.work_item_id)? {
+                            // Falling through would request a repair review of
+                            // this already reviewed head.
+                            observe_wait(db, &candidate.work_item_id, "waiting_for_review_findings_remediation");
+                            return Ok(None);
                         }
                     }
                     MergeIntentDeltaReviewStatus::CompletedWithFindings { .. } => {

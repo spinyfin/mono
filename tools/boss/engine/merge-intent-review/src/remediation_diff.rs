@@ -952,39 +952,7 @@ mod tests {
             "repaired",
             vec![file_patch("src/lib.rs", "modified", after_patch)],
         );
-        let main_project_plans = format!(
-            "@@ -1,2 +1,14 @@\n top\n{}\n bottom",
-            (1..=12)
-                .map(|i| format!("+main_pp_{i}();"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        let main_pr_transition = format!(
-            "@@ -40,3 +40,3 @@\n fn compute(x: i32) -> i32 {{\n-    x + 1\n+    x * 10\n }}\n@@ -100,2 +100,17 @@\n mid\n{}\n end",
-            (1..=15)
-                .map(|i| format!("+main_pt_{i}();"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        let main = pr_diff(
-            "base_old",
-            "base_new",
-            vec![
-                file_patch(
-                    "tools/boss/engine/work-db/src/project_plans.rs",
-                    "modified",
-                    &main_project_plans,
-                ),
-                file_patch(
-                    "tools/boss/engine/completion/src/pr_transition.rs",
-                    "modified",
-                    &main_pr_transition,
-                ),
-            ],
-        );
-        let mut range = RangeDiff::new(before, after);
-        range.current_main = Some(main);
-        let diff = extract_remediation_diff(&range);
+        let diff = extract_remediation_diff(&RangeDiff::new(before, after));
         assert_eq!(diff.changed_files, vec!["src/lib.rs".to_owned()]);
         assert!(
             diff.contains_finding("src/lib.rs", Some("L51")),

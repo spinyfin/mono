@@ -1388,12 +1388,25 @@ impl WorkDb {
     /// or restart does not need another model call; every new head is compared
     /// against the original approval again, so small changes cannot accumulate.
     pub fn record_merge_intent_review(&self, intent_id: &str, head: &str, detail: &str) -> Result<bool> {
-        Ok(self.connect()?.execute(
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if intent_scope_hold_vetoes_approval_in(&tx, intent_id)? {
+            return Ok(false);
+        }
+        let updated = tx.execute(
             "UPDATE merge_intents SET automatic_merges = CASE WHEN decided_head_sha = ?2
                 THEN automatic_merges ELSE 0 END, decided_head_sha = ?2, reason = NULL, detail = ?3
              WHERE id = ?1 AND status = 'active'",
             params![intent_id, head, format!("Merge requested: {detail}")],
-        )? > 0)
+        )?;
+        tx.commit()?;
+        Ok(updated > 0)
+    }
+
+    /// True when an unanswered scope decision currently forbids approving a new
+    /// head for `work_item_id` (and the `merge_intent_scope_hold_veto` flag is on).
+    pub fn merge_intent_scope_hold_vetoes_approval(&self, work_item_id: &str) -> Result<bool> {
+        scope_hold_vetoes_approval_in(&*self.connect()?, work_item_id)
     }
 
     /// All revision insertions advance this generation, including subsequently
@@ -1419,14 +1432,21 @@ impl WorkDb {
     ) -> Result<bool> {
         let cleaned = summary.trim().replace(['\n', '\r'], " ");
         let detail = format!("{}{cleaned}", boss_protocol::MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX);
-        Ok(self.connect()?.execute(
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if intent_scope_hold_vetoes_approval_in(&tx, intent_id)? {
+            return Ok(false);
+        }
+        let updated = tx.execute(
             "UPDATE merge_intents SET automatic_merges = CASE WHEN decided_head_sha = ?2
                 THEN automatic_merges ELSE 0 END, decided_head_sha = ?2, reason = NULL, detail = ?3
              WHERE id = ?1 AND status = 'active'
                AND (SELECT COUNT(*) FROM tasks t
                     WHERE t.parent_task_id = merge_intents.work_item_id AND t.kind = 'revision') = ?4",
             params![intent_id, head, detail, revision_count],
-        )? > 0)
+        )?;
+        tx.commit()?;
+        Ok(updated > 0)
     }
 
     /// Hold `intent_id` in `reason = 'awaiting_delta_review'` while the normal
@@ -1780,7 +1800,7 @@ impl WorkDb {
             [&intent.work_item_id],
             |row| row.get(0),
         )?;
-        if has_open_revision || has_unanswered_scope_hold_in(&conn, &intent.work_item_id)? {
+        if has_open_revision || scope_hold_vetoes_approval_in(&conn, &intent.work_item_id)? {
             return Ok(false);
         }
         Ok(conn.query_row(
@@ -1827,7 +1847,7 @@ impl WorkDb {
         else {
             return Ok(false);
         };
-        if has_unanswered_scope_hold_in(&tx, &work_item_id)? {
+        if scope_hold_vetoes_approval_in(&tx, &work_item_id)? {
             return Ok(false);
         }
         let updated = tx.execute(
@@ -1920,6 +1940,31 @@ impl WorkDb {
     }
 }
 
+/// [`has_unanswered_scope_hold_in`] as a veto on approving a new head, behind
+/// the `merge_intent_scope_hold_veto` kill switch. Absent metadata means on.
+fn scope_hold_vetoes_approval_in(conn: &rusqlite::Connection, work_item_id: &str) -> Result<bool> {
+    let enabled: bool = conn.query_row(
+        "SELECT COALESCE((SELECT value != 'false' FROM metadata WHERE key = ?1), 1)",
+        [boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG],
+        |row| row.get(0),
+    )?;
+    Ok(enabled && has_unanswered_scope_hold_in(conn, work_item_id)?)
+}
+
+fn intent_scope_hold_vetoes_approval_in(conn: &rusqlite::Connection, intent_id: &str) -> Result<bool> {
+    let work_item_id: Option<String> = conn
+        .query_row(
+            "SELECT work_item_id FROM merge_intents WHERE id = ?1",
+            [intent_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match work_item_id {
+        Some(work_item_id) => scope_hold_vetoes_approval_in(conn, &work_item_id),
+        None => Ok(false),
+    }
+}
+
 fn has_unanswered_scope_hold_in(conn: &rusqlite::Connection, work_item_id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pr_review_scope_decisions
@@ -1985,7 +2030,7 @@ pub(crate) fn approve_merge_intent_after_delta_review_in_tx(
         [work_item_id],
         |row| row.get(0),
     )?;
-    if has_open_revision || has_unanswered_scope_hold_in(tx, work_item_id)? {
+    if has_open_revision || scope_hold_vetoes_approval_in(tx, work_item_id)? {
         return Ok(false);
     }
     let updated = tx.execute(
