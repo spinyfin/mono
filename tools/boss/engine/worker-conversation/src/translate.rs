@@ -2,7 +2,7 @@
 //! reducer reads. The reducer stays the only interpreter of ACP; this adds the
 //! facts the engine knows that the wire does not carry in that shape.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use boss_engine_coordinator_chat::{Direction, IntentRecord, WireRecord};
 use serde_json::{Value, json};
@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 const DENIED_PREFIX: &str = "Boss PreToolUse guard denied";
 /// opencode's subagent tool. Its child session is not forwarded over ACP.
 const SUBAGENT_TOOL: &str = "task";
+/// Tool calls remembered, far more than are ever open at once.
+const REMEMBERED: usize = 1_024;
 
 pub(crate) enum Step {
     Intent(IntentRecord),
@@ -24,7 +26,7 @@ pub(crate) struct Translator {
     intent_id: u64,
     /// Tool name by tool call id: the first title, before opencode replaces it
     /// with a description of the call.
-    tools: HashMap<String, String>,
+    tools: Recent,
     subagents: Subagents,
     open_prompts: Vec<Value>,
 }
@@ -34,7 +36,37 @@ pub(crate) struct Translator {
 struct Subagents {
     /// Announced and not yet finished.
     running: Vec<String>,
-    finished: Vec<String>,
+    finished: Recent,
+}
+
+/// The newest [`REMEMBERED`] tool call ids, each with a name.
+#[derive(Default)]
+struct Recent {
+    order: VecDeque<String>,
+    names: HashMap<String, String>,
+}
+
+impl Recent {
+    fn contains(&self, id: &str) -> bool {
+        self.names.contains_key(id)
+    }
+
+    /// The name held for `id`, taking `name` while there is none.
+    fn remember(&mut self, id: &str, name: &str) -> String {
+        if !self.contains(id) {
+            if self.order.len() >= REMEMBERED
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.names.remove(&oldest);
+            }
+            self.order.push_back(id.to_owned());
+        }
+        let held = self.names.entry(id.to_owned()).or_default();
+        if held.is_empty() {
+            held.push_str(name);
+        }
+        held.clone()
+    }
 }
 
 impl Translator {
@@ -121,7 +153,7 @@ impl Translator {
             for id in std::mem::take(&mut self.subagents.running) {
                 let update = subagent_state(&id, "stopped");
                 steps.push(self.session_update(&record, update));
-                self.subagents.finished.push(id);
+                self.subagents.finished.remember(&id, SUBAGENT_TOOL);
             }
         }
         steps
@@ -134,11 +166,7 @@ impl Translator {
             return Vec::new();
         };
         let title = update["title"].as_str().unwrap_or_default();
-        let name = self.tools.entry(id.clone()).or_default();
-        if name.is_empty() {
-            name.push_str(title);
-        }
-        let name = name.clone();
+        let name = self.tools.remember(&id, title);
         if name.is_empty() {
             return Vec::new();
         }
@@ -173,7 +201,7 @@ impl Translator {
         {
             lifecycle.push(subagent_state(&id, state));
             self.subagents.running.retain(|running| *running != id);
-            self.subagents.finished.push(id);
+            self.subagents.finished.remember(&id, SUBAGENT_TOOL);
         }
         lifecycle
     }

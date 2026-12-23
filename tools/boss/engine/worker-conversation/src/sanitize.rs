@@ -3,14 +3,17 @@
 
 use boss_engine_live_status_redact::redact_credentials;
 use boss_protocol::{
-    CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageRole, CoordinatorChatNoticeKind,
+    CoordinatorChatConnectionState, CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageRole,
+    CoordinatorChatNoticeKind,
 };
 use serde_json::Value;
 
 /// Ceiling for the worker's messages and thoughts.
 pub(crate) const TEXT_CHARS: usize = 32_000;
 /// Ceiling for what was sent to the worker, the brief above all.
-const PROMPT_CHARS: usize = 64_000;
+pub(crate) const PROMPT_CHARS: usize = 64_000;
+/// Ceiling for each string of the run's connection state.
+const STATE_CHARS: usize = 4_000;
 const TRUNCATED: &str = "\n… [truncated]";
 
 pub(crate) fn text(input: &str, limit: usize) -> String {
@@ -39,6 +42,14 @@ pub(crate) fn item(mut item: CoordinatorChatItem) -> CoordinatorChatItem {
         item.kind = serde_json::from_value(value).unwrap_or(CoordinatorChatItemKind::Unknown);
     }
     item
+}
+
+pub(crate) fn state(state: CoordinatorChatConnectionState) -> CoordinatorChatConnectionState {
+    let Ok(mut value) = serde_json::to_value(&state) else {
+        return CoordinatorChatConnectionState::default();
+    };
+    walk(&mut value, STATE_CHARS);
+    serde_json::from_value(value).unwrap_or_default()
 }
 
 fn walk(value: &mut Value, limit: usize) {

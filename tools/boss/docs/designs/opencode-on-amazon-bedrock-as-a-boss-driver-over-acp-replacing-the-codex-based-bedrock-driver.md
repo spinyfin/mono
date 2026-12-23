@@ -301,9 +301,9 @@ flowchart LR
   App -->|"ProbeRun / InterruptWorkerPane"| Eng["engine"]
 ```
 
-- **Protocol.** `WorkerConversation { run_id, before_seq, limit }` returns one page of history, oldest first, with `has_older` set when more exists. Live updates arrive on the `worker.conversation.<run_id>` topic and carry only changed items; `reset` tells a viewer to discard what it holds. A viewer subscribes first and then requests history, merging items by id. Both are restricted to the app session, so a worker cannot read another run's conversation.
+- **Protocol.** `WorkerConversation { run_id, before_seq, limit }` returns one page of history with its items in ascending `seq` order. Omitting `before_seq` returns the newest page; `has_older` is set when older history exists. Live updates arrive on the `worker_conversation.<run_id>` topic and carry only changed items; `reset` tells a viewer to discard what it holds. A viewer subscribes first and then requests history, merging items by id. Both are restricted to the app session, so a worker cannot read another run's conversation.
 - **Input.** Messages and interrupts use the existing `ProbeRun` and `InterruptWorkerPane` requests with the execution id as the run id. There is no second delivery path.
-- **Bounds.** The reader keeps a window of recent items, truncates long text, limits each page by bytes and redacts credentials, including the Bedrock bearer token.
+- **Bounds.** The reader keeps a window of recent items, a bounded memory of tool calls and rate-limited requests, and a bounded amount of each message. It truncates long text and limits each page and update by bytes, counting the connection state with the items. Recognised credentials and the Bedrock bearer token are redacted before any text is cut.
 - **Isolation from the worker.** The reader only reads files. A slow or absent viewer cannot stall the worker: updates go through the bounded per-session event queue, and following stops when nobody is subscribed.
 - **Kill switch.** The `worker_conversation_feed` feature flag (default on) turns the view off.
 

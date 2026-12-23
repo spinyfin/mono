@@ -96,7 +96,28 @@ struct ItemStore {
     items: Vec<CoordinatorChatItem>,
     indices: ItemIndices,
     streaming: StreamingBuffers,
+    bounds: TextBounds,
+}
+
+/// How retained text is bounded.
+#[derive(Debug, Clone, Copy)]
+struct TextBounds {
+    /// Characters kept of one tool input or output.
     tool_text_limit: usize,
+    /// Bytes kept of one message or thought.
+    message_byte_limit: usize,
+    /// Extra redaction applied to tool text before it is bounded.
+    scrubber: Option<fn(&str) -> String>,
+}
+
+impl TextBounds {
+    fn new(tool_text_limit: usize) -> Self {
+        Self {
+            tool_text_limit,
+            message_byte_limit: usize::MAX,
+            scrubber: None,
+        }
+    }
 }
 
 impl ItemStore {
@@ -105,7 +126,7 @@ impl ItemStore {
             items: Vec::new(),
             indices: ItemIndices::default(),
             streaming: StreamingBuffers::default(),
-            tool_text_limit,
+            bounds: TextBounds::new(tool_text_limit),
         }
     }
 }
@@ -213,6 +234,21 @@ impl ConversationReducer {
             wire: WireTracker::default(),
             queue_state: QueueTracker::default(),
         }
+    }
+
+    /// Bounds the text kept for one message or thought, for a view that bounds
+    /// its memory. The cut can split a credential, so the limit must be past
+    /// whatever the view itself shows.
+    pub fn with_message_byte_limit(mut self, limit: usize) -> Self {
+        self.items.bounds.message_byte_limit = limit;
+        self
+    }
+
+    /// Redacts tool text with `scrubber` before bounding it, so that a
+    /// credential it recognises is never cut in part.
+    pub fn with_scrubber(mut self, scrubber: fn(&str) -> String) -> Self {
+        self.items.bounds.scrubber = Some(scrubber);
+        self
     }
 
     /// Current connection state.
@@ -530,8 +566,9 @@ impl ConversationReducer {
         idx
     }
 
-    /// Drops the items `keep` rejects, for a view that bounds its memory. An
-    /// update to a dropped tool call or permission then adds nothing new.
+    /// Drops the items `keep` rejects, for a view that bounds its memory. A
+    /// later update to a dropped tool call is not remembered as such: it reads as
+    /// one whose start was never seen, and adds a new item.
     pub fn retain_items(&mut self, mut keep: impl FnMut(&CoordinatorChatItem) -> bool) -> usize {
         let mut next = 0usize;
         let remap: Vec<Option<usize>> = self
@@ -662,7 +699,11 @@ impl ConversationReducer {
                         kind: CoordinatorChatItemKind::Message(CoordinatorChatMessageItem {
                             images: crate::images::project(in_flight.prompt.images(), &self.redactor),
                             role: in_flight.prompt.origin.message_role(),
-                            text: self.redactor.redact_str(in_flight.prompt.text()),
+                            text: {
+                                let mut text = self.redactor.redact_str(in_flight.prompt.text());
+                                text.truncate(text.floor_char_boundary(self.items.bounds.message_byte_limit));
+                                text
+                            },
                             client_message_id: in_flight.prompt.client_message_id.clone(),
                             message_id: None,
                             sender: None,
@@ -1237,7 +1278,12 @@ impl ConversationReducer {
         if active.meta.message_id.is_none() {
             active.meta.message_id = message_id;
         }
-        let (offset, chunk_delta) = active.buffer.push(text);
+        let room = self
+            .items
+            .bounds
+            .message_byte_limit
+            .saturating_sub(active.buffer.safe_text().len());
+        let (offset, chunk_delta) = active.buffer.push(&text[..text.floor_char_boundary(room)]);
         if !chunk_delta.is_empty() {
             delta.message_delta = Some(CoordinatorChatMessageDelta {
                 item_id: active.meta.item_id.clone(),
@@ -1260,7 +1306,12 @@ impl ConversationReducer {
             buffer: StreamingRedactor::new(self.redactor.clone()),
         });
         active.meta.updated_seq = record.seq;
-        let _ = active.buffer.push(text);
+        let room = self
+            .items
+            .bounds
+            .message_byte_limit
+            .saturating_sub(active.buffer.safe_text().len());
+        let _ = active.buffer.push(&text[..text.floor_char_boundary(room)]);
     }
 
     fn flush_streams(&mut self, seq: u64, delta: &mut ReduceDelta) {
@@ -1824,8 +1875,11 @@ impl ConversationReducer {
     /// Redacts BEFORE bounding so a credential straddling the truncation
     /// boundary cannot leave a partial secret prefix behind.
     fn redact_and_bound(&self, text: &str) -> String {
-        let redacted = self.redactor.redact_str(text);
-        bound_text(&redacted, self.items.tool_text_limit)
+        let mut redacted = self.redactor.redact_str(text);
+        if let Some(scrub) = self.items.bounds.scrubber {
+            redacted = scrub(&redacted);
+        }
+        bound_text(&redacted, self.items.bounds.tool_text_limit)
     }
 
     /// Recursively redacts and bounds every string field in a JSON origin
@@ -1852,7 +1906,7 @@ impl ConversationReducer {
             cursor: crate::snapshot::SnapshotCursor {
                 wire_seq: self.state.last_seq,
                 intent_seq: self.queue_state.last_intent_seq,
-                tool_text_limit: self.items.tool_text_limit,
+                tool_text_limit: self.items.bounds.tool_text_limit,
             },
             projection: crate::snapshot::SnapshotProjection {
                 state: self.state.clone(),
@@ -1964,7 +2018,7 @@ impl ConversationReducer {
                     permission,
                 },
                 streaming: StreamingBuffers { message, thought },
-                tool_text_limit: snapshot.cursor.tool_text_limit,
+                bounds: TextBounds::new(snapshot.cursor.tool_text_limit),
             },
             wire: snapshot.wire,
             queue_state: QueueTracker {

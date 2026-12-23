@@ -9,8 +9,6 @@ use boss_protocol::{
 
 /// Retries the Bedrock plugin makes before giving up.
 const MAX_RETRIES: u64 = 6;
-/// Retried requests kept per view.
-const MAX_CALLS: usize = 200;
 const RATE_LIMITED: &str = "Rate limited by Bedrock (HTTP 429)";
 
 /// One request that was throttled at least once.
@@ -31,28 +29,45 @@ struct Response {
     recovered: bool,
 }
 
-#[derive(Default)]
 pub(crate) struct RateLimits {
     calls: Vec<Call>,
-    /// The newest response was a `429` still being waited out.
-    waiting: bool,
+    /// Throttled requests kept, newest first to stay.
+    keep: usize,
+}
+
+/// What one sidecar event did.
+#[derive(Default)]
+pub(crate) struct Observed {
+    /// The id of the notice that changed.
+    pub(crate) changed: Option<String>,
+    /// An older notice was let go.
+    pub(crate) evicted: bool,
 }
 
 impl RateLimits {
-    /// Returns the id of the notice the event changed.
-    pub(crate) fn observe(&mut self, event: &ThrottleEvent) -> Option<String> {
+    pub(crate) fn keeping(keep: usize) -> Self {
+        Self {
+            calls: Vec::new(),
+            keep,
+        }
+    }
+
+    /// `new_calls` is `false` when a request first throttled now would belong
+    /// after the history being read.
+    pub(crate) fn observe(&mut self, event: &ThrottleEvent, new_calls: bool) -> Observed {
         let ts_ms = u64::try_from(event.ts_ms).unwrap_or(0);
         let throttled = event.status == 429;
-        self.waiting = throttled && event.backoff_ms > 0;
+        let mut evicted = false;
         let open = self
             .calls
             .iter()
             .rposition(|call| call.id == event.call_id && !call.latest.recovered);
         let index = match open {
             Some(index) => index,
-            None if throttled => {
-                if self.calls.len() == MAX_CALLS {
+            None if throttled && new_calls => {
+                if self.calls.len() >= self.keep {
                     self.calls.remove(0);
+                    evicted = true;
                 }
                 self.calls.push(Call {
                     id: event.call_id.clone(),
@@ -63,7 +78,7 @@ impl RateLimits {
                 });
                 self.calls.len() - 1
             }
-            None => return None,
+            None => return Observed::default(),
         };
         let call = &mut self.calls[index];
         call.attempts += u64::from(throttled);
@@ -72,7 +87,10 @@ impl RateLimits {
             backoff_ms: event.backoff_ms,
             recovered: !throttled,
         };
-        Some(notice_id(&call.id))
+        Observed {
+            changed: Some(notice_id(&call.id)),
+            evicted,
+        }
     }
 
     /// Called before the journal record at `ts_ms` is applied, with the
@@ -85,15 +103,20 @@ impl RateLimits {
         }
     }
 
-    /// The retry in progress, when nothing has reached the journal since.
+    /// The newest backoff still being waited out, when nothing has reached the
+    /// journal since. Each request waits on its own.
     pub(crate) fn waiting(&self, last_record_ts_ms: u64) -> Option<CoordinatorChatApiRetry> {
-        let call = self.calls.last().filter(|call| !call.latest.recovered)?;
-        (self.waiting && call.latest.ts_ms >= last_record_ts_ms).then(|| CoordinatorChatApiRetry {
-            attempt: call.attempts,
-            max_retries: MAX_RETRIES,
-            retry_delay_ms: call.latest.backoff_ms,
-            message: RATE_LIMITED.to_owned(),
-        })
+        let outstanding = self.calls.iter().filter(|call| {
+            !call.latest.recovered && call.latest.backoff_ms > 0 && call.latest.ts_ms >= last_record_ts_ms
+        });
+        outstanding
+            .max_by_key(|call| call.latest.ts_ms)
+            .map(|call| CoordinatorChatApiRetry {
+                attempt: call.attempts,
+                max_retries: MAX_RETRIES,
+                retry_delay_ms: call.latest.backoff_ms,
+                message: RATE_LIMITED.to_owned(),
+            })
     }
 
     /// Notices, placed after the last record when not yet anchored.

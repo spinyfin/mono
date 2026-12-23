@@ -1,12 +1,13 @@
 //! One reading of a run's journal: the reducer, what has changed since the
 //! last push, and the pages cut from it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
 
 use boss_agent_host::journal::scan_jsonl;
 use boss_bedrock_throttle::ThrottleEvent;
 use boss_engine_coordinator_chat::{ConversationReducer, CredentialRedactor, WireRecord};
+use boss_engine_live_status_redact::redact_credentials;
 use boss_protocol::{
     CoordinatorChatAgentStatus, CoordinatorChatInProgressMessage, CoordinatorChatItem, CoordinatorChatItemKind,
     CoordinatorChatPermissionResolution, CoordinatorChatToolStatus, WorkerConversationView,
@@ -18,6 +19,10 @@ use crate::translate::{Step, Translator};
 use crate::{Limits, RunInfo, sanitize};
 
 const SIDECAR: &str = "throttle-events.jsonl";
+/// Bytes of one message or thought the reducer keeps. At four bytes a
+/// character this is past what [`sanitize`] sends, so a credential cut here is
+/// cut again before it leaves.
+const MESSAGE_BYTES: usize = 4 * sanitize::PROMPT_CHARS;
 
 pub(crate) struct Feed {
     info: RunInfo,
@@ -39,6 +44,10 @@ struct Window {
 struct Tails {
     journal: LineTail,
     sidecar: LineTail,
+    /// Sidecar events newer than the journal records applied so far.
+    pending: VecDeque<ThrottleEvent>,
+    /// The sidecar had nothing more this refresh.
+    drained: bool,
 }
 
 /// Everything derived from the lines read so far.
@@ -62,16 +71,8 @@ struct Outbox {
 impl Feed {
     pub(crate) fn new(info: RunInfo, limits: Limits, before_seq: Option<u64>) -> Self {
         Self {
-            tails: Tails {
-                journal: LineTail::new(info.journal.clone()),
-                sidecar: LineTail::new(info.journal.with_file_name(SIDECAR)),
-            },
-            fold: Fold {
-                reducer: reducer(&info),
-                translator: Translator::default(),
-                rate_limits: RateLimits::default(),
-                last_record_ts_ms: 0,
-            },
+            tails: tails(&info),
+            fold: fold(&info, limits),
             window: Window {
                 limits,
                 before_seq,
@@ -82,8 +83,31 @@ impl Feed {
         }
     }
 
-    pub(crate) fn set_info(&mut self, info: RunInfo) {
+    /// Takes a fresh lookup of the run. A credential not seen before may
+    /// already be in what was read, so the history is read again. Earlier
+    /// credentials stay redacted after a rotation.
+    pub(crate) fn set_info(&mut self, mut info: RunInfo) {
+        let added = info.secrets.iter().any(|secret| !self.info.secrets.contains(secret));
+        for secret in &self.info.secrets {
+            if !info.secrets.contains(secret) {
+                info.secrets.push(secret.clone());
+            }
+        }
         self.info = info;
+        if added {
+            self.restart();
+        }
+    }
+
+    /// Forgets everything read and tells a follower to do the same. What the
+    /// next [`Feed::refresh`] reads is pushed as changed.
+    fn restart(&mut self) {
+        self.tails = tails(&self.info);
+        self.fold = fold(&self.info, self.window.limits);
+        self.window.dropped_older = false;
+        self.outbox.changed.clear();
+        self.outbox.loaded = false;
+        self.outbox.reset = true;
     }
 
     /// Whether items older than the ones held have been let go.
@@ -93,44 +117,71 @@ impl Feed {
 
     /// Applies everything written since the last call.
     pub(crate) fn refresh(&mut self) -> io::Result<()> {
-        // The sidecar first, so its events can be placed among the records.
-        loop {
-            match self.tails.sidecar.read()? {
-                Chunk::Idle => break,
-                Chunk::Replaced => self.fold.rate_limits = RateLimits::default(),
-                Chunk::Lines(bytes) => {
-                    for line in String::from_utf8_lossy(&bytes).lines() {
-                        if let Some(event) = ThrottleEvent::parse(line) {
-                            self.outbox.changed.extend(self.fold.rate_limits.observe(&event));
-                        }
-                    }
-                }
-            }
+        // Either file being rewritten means a new reading of both.
+        while !self.read_new()? {
+            self.restart();
         }
+        // History is read through a page, not pushed.
+        self.outbox.loaded = true;
+        Ok(())
+    }
+
+    /// Returns `false` when a file was rewritten under this reading.
+    fn read_new(&mut self) -> io::Result<bool> {
+        self.tails.drained = false;
         loop {
             match self.tails.journal.read()? {
                 Chunk::Idle => break,
-                Chunk::Replaced => {
-                    // A new agent host, numbering from 1 again.
-                    self.fold.reducer = reducer(&self.info);
-                    self.fold.translator = Translator::default();
-                    self.window.dropped_older = false;
-                    self.outbox.changed.clear();
-                    self.outbox.reset = true;
-                }
+                Chunk::Replaced => return Ok(false),
                 Chunk::Lines(bytes) => {
                     for record in scan_jsonl::<WireRecord>(bytes.as_slice(), "worker journal")?.records {
+                        // Events older than this record are placed before it.
+                        if !self.observe_before(Some(record.ts_ms))? {
+                            return Ok(false);
+                        }
                         self.apply(record);
                     }
                     self.trim();
                 }
             }
         }
-        // History is read through a page, not pushed.
-        if !std::mem::replace(&mut self.outbox.loaded, true) {
-            self.outbox.changed.clear();
+        self.observe_before(None)
+    }
+
+    /// Folds in the sidecar events older than `ts_ms`, or all of them, reading
+    /// only as much of the sidecar as that takes. Returns `false` when the
+    /// sidecar was rewritten.
+    fn observe_before(&mut self, ts_ms: Option<u64>) -> io::Result<bool> {
+        loop {
+            let Some(event) = self.tails.pending.front() else {
+                if self.tails.drained {
+                    return Ok(true);
+                }
+                match self.tails.sidecar.read()? {
+                    Chunk::Idle => self.tails.drained = true,
+                    Chunk::Replaced => return Ok(false),
+                    Chunk::Lines(bytes) => self
+                        .tails
+                        .pending
+                        .extend(String::from_utf8_lossy(&bytes).lines().filter_map(ThrottleEvent::parse)),
+                }
+                continue;
+            };
+            if ts_ms.is_some_and(|before| u64::try_from(event.ts_ms).unwrap_or(0) >= before) {
+                return Ok(true);
+            }
+            let Some(event) = self.tails.pending.pop_front() else {
+                return Ok(true);
+            };
+            // A page of older history takes no notice that belongs after it.
+            let last_seq = self.fold.reducer.state().last_seq;
+            let new_calls = self.window.before_seq.is_none_or(|before| last_seq < before);
+            let observed = self.fold.rate_limits.observe(&event, new_calls);
+            self.window.dropped_older |= observed.evicted;
+            if self.outbox.loaded {
+                self.outbox.changed.extend(observed.changed);
+            }
         }
-        Ok(())
     }
 
     fn apply(&mut self, record: WireRecord) {
@@ -144,7 +195,9 @@ impl Feed {
                 }
                 Step::Wire(record) => {
                     let delta = self.fold.reducer.apply_record(&record);
-                    self.outbox.changed.extend(delta.upserted_item_ids);
+                    if self.outbox.loaded {
+                        self.outbox.changed.extend(delta.upserted_item_ids);
+                    }
                 }
             }
         }
@@ -185,8 +238,12 @@ impl Feed {
         items.extend(self.fold.rate_limits.items(self.fold.reducer.state().last_seq));
         items.sort_by_key(|item| item.seq);
         items.retain(|item| before_seq.is_none_or(|before| item.seq < before));
+        let view = WorkerConversationView {
+            in_progress: before_seq.is_none().then(|| self.in_progress()).flatten(),
+            ..self.status()
+        };
         let mut page: Vec<CoordinatorChatItem> = Vec::new();
-        let mut bytes = 0;
+        let mut bytes = size(serde_json::to_vec(&view));
         let mut has_older = self.window.dropped_older;
         for item in items.into_iter().rev() {
             let full = page.len() >= limit || bytes >= self.window.limits.page_bytes;
@@ -195,15 +252,14 @@ impl Feed {
                 break;
             }
             let item = sanitize::item(item);
-            bytes += size(&item);
+            bytes += size(serde_json::to_vec(&item));
             page.push(item);
         }
         page.reverse();
         WorkerConversationView {
             items: page,
             has_older,
-            in_progress: before_seq.is_none().then(|| self.in_progress()).flatten(),
-            ..self.status()
+            ..view
         }
     }
 
@@ -214,14 +270,19 @@ impl Feed {
             .fold
             .rate_limits
             .items(self.fold.reducer.state().last_seq)
-            .filter(|item| changed.contains(&item.id))
+            // A reset replaces everything the viewer holds.
+            .filter(|item| self.outbox.reset || changed.contains(&item.id))
             .collect();
-        items.extend(
-            changed
-                .iter()
-                .filter_map(|id| self.fold.reducer.item_by_id(id))
-                .cloned(),
-        );
+        if self.outbox.reset {
+            items.extend_from_slice(self.fold.reducer.items());
+        } else {
+            items.extend(
+                changed
+                    .iter()
+                    .filter_map(|id| self.fold.reducer.item_by_id(id))
+                    .cloned(),
+            );
+        }
         items.sort_by_key(|item| item.seq);
         let now = WorkerConversationView {
             in_progress: self.in_progress(),
@@ -237,16 +298,16 @@ impl Feed {
             ..now.clone()
         });
         let mut views = vec![now.clone()];
-        let mut bytes = 0;
+        let mut bytes = size(serde_json::to_vec(&now));
         for item in items.into_iter().map(sanitize::item) {
-            if bytes >= self.window.limits.page_bytes {
+            if bytes >= self.window.limits.page_bytes && views.last().is_some_and(|view| !view.items.is_empty()) {
                 views.push(WorkerConversationView {
                     reset: false,
                     ..now.clone()
                 });
-                bytes = 0;
+                bytes = size(serde_json::to_vec(&now));
             }
-            bytes += size(&item);
+            bytes += size(serde_json::to_vec(&item));
             if let Some(view) = views.last_mut() {
                 view.items.push(item);
             }
@@ -265,7 +326,7 @@ impl Feed {
             state.api_retry = None;
         }
         WorkerConversationView {
-            state,
+            state: sanitize::state(state),
             run_status: Some(self.info.status.clone()),
             ..Default::default()
         }
@@ -279,8 +340,26 @@ impl Feed {
     }
 }
 
-fn reducer(info: &RunInfo) -> ConversationReducer {
-    ConversationReducer::new(CredentialRedactor::from_secrets(info.secrets.iter().cloned()))
+fn tails(info: &RunInfo) -> Tails {
+    Tails {
+        journal: LineTail::new(info.journal.clone()),
+        sidecar: LineTail::new(info.journal.with_file_name(SIDECAR)),
+        pending: VecDeque::new(),
+        drained: false,
+    }
+}
+
+fn fold(info: &RunInfo, limits: Limits) -> Fold {
+    let redactor = CredentialRedactor::from_secrets(info.secrets.iter().cloned());
+    Fold {
+        reducer: ConversationReducer::new(redactor)
+            .with_message_byte_limit(MESSAGE_BYTES)
+            .with_scrubber(redact_credentials),
+        translator: Translator::default(),
+        // Enough that a call evicted from them is older than any full page.
+        rate_limits: RateLimits::keeping(limits.max_page_items + 1),
+        last_record_ts_ms: 0,
+    }
 }
 
 /// Items a later record still updates.
@@ -298,6 +377,7 @@ fn unfinished(item: &CoordinatorChatItem) -> bool {
     }
 }
 
-fn size(item: &CoordinatorChatItem) -> usize {
-    serde_json::to_vec(item).map_or(0, |bytes| bytes.len())
+/// Bytes of a value once serialized.
+fn size(json: serde_json::Result<Vec<u8>>) -> usize {
+    json.map_or(0, |json| json.len())
 }

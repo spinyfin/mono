@@ -330,6 +330,9 @@ async fn long_text_is_truncated_and_secrets_are_removed() {
             if message["method"] == "session/prompt" {
                 message["params"]["prompt"][0]["text"] = json!(enormous);
             }
+            if message["result"]["agentInfo"].is_object() {
+                message["result"]["agentInfo"]["name"] = json!(enormous);
+            }
             let update = &mut message["params"]["update"];
             if update["toolCallId"] == "call-bash-1" && update["status"] == "completed" {
                 update["rawOutput"] = json!({"output": enormous});
@@ -352,7 +355,10 @@ async fn long_text_is_truncated_and_secrets_are_removed() {
     let sent = serde_json::to_string(&view).unwrap();
     assert!(sent.len() < 200_000, "{} bytes", sent.len());
 
-    let everything = serde_json::to_string(&whole(source).await).unwrap();
+    let view = whole(source).await;
+    let agent_name = view.state.agent_name.as_deref().expect("an agent name");
+    assert!(agent_name.len() < 5_000, "{} bytes", agent_name.len());
+    let everything = serde_json::to_string(&view).unwrap();
     assert!(everything.contains("[truncated]"));
     assert!(everything.len() < 600_000, "{} bytes", everything.len());
     assert!(!everything.contains(secret) && !everything.contains("ghp_aaaa"));
@@ -366,4 +372,146 @@ async fn a_run_without_a_journal_is_empty_while_live_and_explained_after() {
     let view = whole(live).await;
     assert_eq!((view.items.len(), view.unavailable), (0, None));
     assert!(whole(source(dir.path())).await.unavailable.is_some());
+}
+
+#[tokio::test]
+async fn a_pattern_credential_across_the_tool_cut_leaves_no_prefix() {
+    let dir = recorded(usize::MAX);
+    // Tool text is cut after 4000 characters, part way into the token.
+    let output = format!("{} ghp_{} end", "x".repeat(3_988), "a".repeat(36));
+    let journal: String = JOURNAL
+        .lines()
+        .map(|line| {
+            let mut record: Value = serde_json::from_str(line).unwrap();
+            let mut message: Value = serde_json::from_str(record["line"].as_str().unwrap()).unwrap();
+            let update = &mut message["params"]["update"];
+            if update["toolCallId"] == "call-bash-1" && update["status"] == "completed" {
+                update["rawOutput"] = json!({"output": output});
+                update["content"] = json!([{"type": "content", "content": {"type": "text", "text": output}}]);
+            }
+            record["line"] = json!(message.to_string());
+            format!("{record}\n")
+        })
+        .collect();
+    std::fs::write(dir.path().join("acp-journal.jsonl"), journal).unwrap();
+    let view = whole(source(dir.path())).await;
+    let shown = tool(&view.items, "call-bash-1").output.clone().expect("output");
+    assert!(shown.contains("xxxx") && !shown.contains("ghp_"), "{shown}");
+}
+
+/// A run whose launch credential is replaced while it is being watched.
+struct Rotating(Source, Arc<Mutex<String>>);
+
+impl RunSource for Rotating {
+    fn lookup(&self, run_id: &str) -> Result<RunInfo, String> {
+        let mut info = self.0.lookup(run_id)?;
+        info.secrets = vec![self.1.lock().unwrap().clone()];
+        Ok(info)
+    }
+}
+
+#[tokio::test]
+async fn a_rotated_credential_stays_redacted() {
+    let dir = recorded(usize::MAX);
+    let old = "launch-token-before-rotation";
+    let journal = JOURNAL.replace("A second turn.", old);
+    std::fs::write(dir.path().join("acp-journal.jsonl"), journal).unwrap();
+    let mut live = source(dir.path());
+    live.live = true;
+    let current = Arc::new(Mutex::new(old.to_owned()));
+    let engine = Arc::new(ConversationHub::new(Rotating(live, current.clone()), Limits::default()));
+    let viewer = Viewer::default();
+    viewer.watching.store(true, Ordering::SeqCst);
+    engine.follow(RUN, viewer.clone());
+    let before = serde_json::to_string(&engine.page(RUN, None, None).await).unwrap();
+    assert!(!before.contains(old));
+
+    *current.lock().unwrap() = "launch-token-after-rotation".to_owned();
+    let after = serde_json::to_string(&engine.page(RUN, None, None).await).unwrap();
+    assert!(after.contains("[redacted]") && !after.contains(old));
+    viewer.watching.store(false, Ordering::SeqCst);
+}
+
+fn throttle(ts_ms: u64, call: &str, status: u16, backoff_ms: u64) -> String {
+    format!(
+        "{}\n",
+        json!({"ts_ms": ts_ms, "call_id": call, "status": status, "streak": 1, "backoff_ms": backoff_ms})
+    )
+}
+
+fn record_times() -> Vec<u64> {
+    JOURNAL
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["ts_ms"].as_u64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn another_requests_success_does_not_hide_a_waiting_one() {
+    let dir = recorded(6);
+    let now = record_times()[5];
+    let sidecar = throttle(now + 1, "first", 429, 500) + &throttle(now + 2, "second", 200, 0);
+    std::fs::write(dir.path().join("throttle-events.jsonl"), sidecar).unwrap();
+    let mut live = source(dir.path());
+    live.live = true;
+    let retry = whole(live).await.state.api_retry.expect("a retry in progress");
+    assert_eq!(retry.retry_delay_ms, 500);
+}
+
+#[tokio::test]
+async fn older_pages_keep_their_rate_limit_notices() {
+    let dir = recorded(usize::MAX);
+    // One throttled request at each distinct time, so each has its own place.
+    let mut times = record_times();
+    times.dedup();
+    let sidecar: String = times
+        .iter()
+        .enumerate()
+        .map(|(index, ts_ms)| throttle(*ts_ms, &format!("call-{index}"), 429, 1))
+        .collect();
+    std::fs::write(dir.path().join("throttle-events.jsonl"), sidecar).unwrap();
+    let everything = by_id(&whole(source(dir.path())).await);
+    assert!(everything.keys().filter(|id| id.starts_with("rate-limit-")).count() > 3);
+
+    // A view this small remembers only three throttled requests at a time.
+    let engine = hub(
+        source(dir.path()),
+        Limits {
+            max_page_items: 2,
+            ..Default::default()
+        },
+    );
+    let mut walked = BTreeMap::new();
+    let mut before = None;
+    loop {
+        let view = engine.page(RUN, before, Some(2)).await;
+        walked.extend(by_id(&view));
+        if !view.has_older {
+            break;
+        }
+        before = Some(view.items.first().expect("older items").seq);
+    }
+    assert_eq!(walked.keys().collect::<Vec<_>>(), everything.keys().collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn a_rewritten_sidecar_tells_the_viewer_to_start_again() {
+    let dir = recorded(usize::MAX);
+    let mut live = source(dir.path());
+    live.live = true;
+    let limits = Limits {
+        poll: Duration::from_millis(5),
+        ..Default::default()
+    };
+    let viewer = Viewer::default();
+    viewer.watching.store(true, Ordering::SeqCst);
+    let engine = hub(live, limits);
+    engine.follow(RUN, viewer.clone());
+    engine.page(RUN, None, None).await;
+
+    let rewritten = throttle(record_times()[0], "other", 429, 1);
+    std::fs::write(dir.path().join("throttle-events.jsonl"), rewritten).unwrap();
+
+    until("a reset", || viewer.views.lock().unwrap().iter().any(|view| view.reset)).await;
+    viewer.watching.store(false, Ordering::SeqCst);
 }
