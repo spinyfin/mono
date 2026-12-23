@@ -5,23 +5,25 @@ import SwiftUI
 enum ParkUntilComponentScene {
     static let scene = ComponentCaptureScene(
         name: "park-until",
-        summary: "Work card parked until a date, and the Park until sheet",
+        summary: "Work card parked until a date, and the Park until / Change date sheets",
         defaultSize: CGSize(width: 440, height: 400),
-        states: ["card", "sheet", "sheet-expired"],
+        states: ["card", "sheet", "sheet-expired", "sheet-change-date"],
         makeView: { context in
             switch context.state {
-            case "sheet": AnyView(makeSheet(now: Date()))
+            case "sheet": AnyView(makeSheet(now: Date(), mode: .parkUntil))
             // A sheet left open for two days: the offered time has passed.
-            case "sheet-expired": AnyView(makeSheet(now: Date().addingTimeInterval(-2 * 86400)))
+            case "sheet-expired": AnyView(makeSheet(now: Date().addingTimeInterval(-2 * 86400), mode: .parkUntil))
+            case "sheet-change-date":
+                AnyView(makeSheet(now: Date(), mode: .changeDate(current: Date().addingTimeInterval(7 * 86400))))
             default: AnyView(makeCard())
             }
         }
     )
 
-    private static func makeSheet(now: Date) -> some View {
+    private static func makeSheet(now: Date, mode: ParkRequest.Mode) -> some View {
         ParkWorkItemSheet(
             request: ParkRequest(
-                id: "park-fixture", name: "Measure CI speed after the cache change", isProject: false, mode: .parkUntil
+                id: "park-fixture", name: "Measure CI speed after the cache change", isProject: false, mode: mode
             ),
             onCancel: {}, onPark: { _ in }, now: now
         )

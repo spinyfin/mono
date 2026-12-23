@@ -10,7 +10,20 @@ use boss_engine_utils::iso8601::{format_epoch_iso8601, format_paused_since_phras
 use boss_protocol::DispatchPauseScope;
 
 use boss_execution_contracts::DispatchPauseOrigin;
+use boss_rpc_work_catalog::CatalogServices;
 use sha2::{Digest, Sha256};
+
+/// Force-release the workers bound to these executions (runs first, then the
+/// execution id itself so a lease with no active run is still released).
+pub(super) fn release_executions(server_state: &ServerState, execution_ids: Vec<String>) {
+    for id in execution_ids {
+        let runs = server_state
+            .work_db
+            .active_run_ids_for_execution(&id)
+            .unwrap_or_default();
+        server_state.release_execution(id, runs);
+    }
+}
 
 /// Build the per-product effort-audit report. Handles the product
 /// lookup, window filter, and chore-corpus / event-log fan-in so

@@ -349,13 +349,29 @@ fn parking_releases_a_running_review_and_the_wake_restarts_it() {
     let outcome = park_until(&db, &chore, wake);
 
     assert!(outcome.released_executions.contains(&review));
+    let cancelled_ids = member_execution_ids(&db, &batch.id);
     assert!(
-        member_execution_ids(&db, &batch.id)
+        cancelled_ids
             .iter()
             .all(|id| status_of(&db, id) == ExecutionStatus::Cancelled)
     );
     // While parked, neither re-admission nor the stale reaper touches it.
+    // Recovery must not replace the park-cancelled executions with Ready ones.
+    let execution_count = |db: &WorkDb| -> i64 {
+        db.connect()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM work_executions", [], |row| row.get(0))
+            .unwrap()
+    };
+    let executions_while_parked = execution_count(&db);
     db.reconcile_review_batches_for_quota().unwrap();
+    assert_eq!(execution_count(&db), executions_while_parked);
+    assert_eq!(member_execution_ids(&db, &batch.id), cancelled_ids);
+    assert!(
+        cancelled_ids
+            .iter()
+            .all(|id| status_of(&db, id) == ExecutionStatus::Cancelled)
+    );
     assert!(db.reap_inert_review_batches(0).unwrap().is_empty());
     let held = db.review_batch(&batch.id).unwrap().unwrap();
     assert!(held.quota_parked_reason.is_some());

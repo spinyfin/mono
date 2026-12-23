@@ -80,22 +80,10 @@ pub(super) fn admit_wake(server_state: &ServerState, wake: Option<&ParkWake>) ->
 /// Stop the workers of the executions a dated park cancelled, so the park
 /// holds no slot.
 pub(super) fn release_workers(server_state: &ServerState, execution_ids: Vec<String>) {
-    for execution_id in execution_ids {
-        server_state.wait_registry.forget(&execution_id);
-        let active_runs = server_state
-            .work_db
-            .active_run_ids_for_execution(&execution_id)
-            .unwrap_or_default();
-        let handler = server_state.completion_handler.clone();
-        boss_task_scope::spawn(async move {
-            for run_id in active_runs {
-                handler.force_release(&run_id).await;
-            }
-            // Keyed by the execution too, so a lease with no active run is
-            // released.
-            handler.force_release(&execution_id).await;
-        });
+    for execution_id in &execution_ids {
+        server_state.wait_registry.forget(execution_id);
     }
+    super::handler_helpers::release_executions(server_state, execution_ids);
 }
 
 #[cfg(test)]
