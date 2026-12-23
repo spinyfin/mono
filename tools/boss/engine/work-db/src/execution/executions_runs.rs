@@ -2459,6 +2459,7 @@ impl WorkDb {
                 run_finished_at,
             ],
         )?;
+        boss_activity_ledger::record_review_started(&tx, run_id)?;
 
         let attention_item = if let Some(input) = attention {
             // `finish_execution_run` only ever attaches to the

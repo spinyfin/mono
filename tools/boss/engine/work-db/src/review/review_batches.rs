@@ -11,6 +11,7 @@
 use std::str::FromStr;
 
 use anyhow::{Result, bail};
+use boss_activity_ledger::ReviewFailure;
 use boss_protocol::{
     CreateAttentionItemInput, DeltaRereviewBatchArm, ExecutionKind, ExecutionStatus, ReviewBatch, ReviewBatchMember,
     ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus, ReviewClassification,
@@ -1184,7 +1185,9 @@ pub(crate) fn fail_review_batch_with_attention(
     now: &str,
     title: &str,
     body_markdown: String,
+    failure: ReviewFailure,
 ) -> Result<()> {
+    boss_activity_ledger::record_review_failed(tx, &batch.id, failure)?;
     tx.execute(
         "UPDATE pr_review_batches SET status = 'failed', completed_at = ?2, updated_at = ?2, quota_parked_reason = NULL, quota_parked_until = NULL WHERE id = ?1",
         params![batch.id, now],
@@ -1450,6 +1453,7 @@ pub(crate) fn try_advance_review_batch_quorum_in_tx(
                              consolidated verdict.",
                             batch.pr_url,
                         ),
+                        ReviewFailure::Genuine,
                     )?;
                     Ok(ReviewBatchQuorumOutcome::InsufficientQuorum)
                 }
@@ -1505,7 +1509,7 @@ pub(crate) fn try_advance_review_batch_quorum_in_tx(
                 Ok(ReviewBatchQuorumOutcome::SupervisorDispatched)
             } else {
                 let (title, body) = insufficient_quorum_attention(tx, &batch, &members)?;
-                fail_review_batch_with_attention(pending, tx, &batch, &now, &title, body)?;
+                fail_review_batch_with_attention(pending, tx, &batch, &now, &title, body, ReviewFailure::Genuine)?;
                 Ok(ReviewBatchQuorumOutcome::InsufficientQuorum)
             }
         }
@@ -1536,6 +1540,7 @@ pub(crate) fn try_advance_review_batch_quorum_in_tx(
                          cannot produce a consolidated verdict.",
                         batch.pr_url,
                     ),
+                    ReviewFailure::Genuine,
                 )?;
                 Ok(ReviewBatchQuorumOutcome::InsufficientQuorum)
             }
@@ -2638,6 +2643,7 @@ impl WorkDb {
                  than retried.",
                 batch.pr_url, batch.id, batch.target_sha,
             ),
+            ReviewFailure::Moot,
         )?;
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(true)
@@ -2685,6 +2691,7 @@ impl WorkDb {
                  than retried because a delayed consolidated verdict cannot be applied.",
                 batch.pr_url, batch.id,
             ),
+            ReviewFailure::Moot,
         )?;
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(true)
@@ -2828,6 +2835,12 @@ impl WorkDb {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
+            let failure = if pr_ended {
+                ReviewFailure::Moot
+            } else {
+                ReviewFailure::Genuine
+            };
+            boss_activity_ledger::record_review_failed(&tx, &batch_id, failure)?;
             let changed = tx.execute(
                 "UPDATE pr_review_batches
                  SET status = 'failed', completed_at = ?2, updated_at = ?2,

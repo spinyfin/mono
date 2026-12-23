@@ -1040,6 +1040,7 @@ impl WorkDb {
                     "Review batch `{}` for {} failed to dispatch (`{reason}`): {error_text}",
                     batch.id, batch.pr_url,
                 ),
+                boss_activity_ledger::ReviewFailure::Genuine,
             )?;
         }
         commit_and_publish(tx, pending, &self.event_bus)?;

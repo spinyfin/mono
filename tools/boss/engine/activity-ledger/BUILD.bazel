@@ -1,0 +1,17 @@
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "activity-ledger",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_activity_ledger",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/work-db:__pkg__"],
+    deps = [
+        "//tools/boss/engine/feature-flags",
+        "@mono_crates_rs//bon",
+        "@mono_crates_rs//rusqlite",
+    ],
+)

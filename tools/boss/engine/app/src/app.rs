@@ -1809,6 +1809,12 @@ impl ServerState {
                 .is_enabled(boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)
                 .to_string(),
         )?;
+        work_db.set_metadata(
+            boss_feature_flags::ACTIVITY_EVENTS_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::ACTIVITY_EVENTS_FLAG)
+                .to_string(),
+        )?;
         work_db.set_cross_product_dependencies_enabled(
             feature_flags.is_enabled(boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG),
         )?;

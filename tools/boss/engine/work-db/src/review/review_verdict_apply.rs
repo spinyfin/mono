@@ -1202,6 +1202,7 @@ impl WorkDb {
              WHERE id = ?1 AND status = 'applying'",
             params![batch.id, now],
         )?;
+        boss_activity_ledger::record_review_completed(&tx, &batch.id)?;
         if batch_rows_changed == 0 {
             // The batch had already moved off `applying` by the time this
             // apply reached its bookkeeping commit (e.g. a concurrent apply

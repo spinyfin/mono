@@ -1,0 +1,10 @@
+[package]
+name = "boss-activity-ledger"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+bon = { workspace = true }
+boss-feature-flags = { path = "../feature-flags" }
+rusqlite = { workspace = true }

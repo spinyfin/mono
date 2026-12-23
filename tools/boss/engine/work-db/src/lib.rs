@@ -139,6 +139,7 @@ pub use boss_engine_storage_values::attention_kinds::{
 // Metrics vocabulary, owned by the metrics framework rather than by
 // `work`. Re-exported here so the `WorkDb::metrics_*` signatures read
 // the same as every other row type in this module.
+pub use boss_activity_ledger::ActivityTarget;
 pub use boss_metrics::{MetricsCounterRow, MetricsGaugeRow};
 pub use boss_write_batch::Receipt as IngressReceipt;
 
@@ -795,6 +796,7 @@ pub struct SpokeWriteApplication<'a> {
 
 // ---- module tree ----
 
+mod activity_feed;
 mod answer_actions;
 mod answer_agent_runs;
 mod answer_blocks;

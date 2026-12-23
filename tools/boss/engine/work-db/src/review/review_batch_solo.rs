@@ -235,6 +235,7 @@ pub(crate) fn try_advance_solo_pre_merge_quorum_in_tx(
                      without submitting a review verdict.",
                     batch.pr_url, batch.id,
                 ),
+                boss_activity_ledger::ReviewFailure::Genuine,
             )?;
             Ok(ReviewBatchQuorumOutcome::InsufficientQuorum)
         }

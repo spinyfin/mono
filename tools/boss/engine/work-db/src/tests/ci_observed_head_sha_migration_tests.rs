@@ -36,6 +36,7 @@ fn ci_observed_head_sha_migration_backfills_polled_rows_and_is_idempotent() {
     {
         let conn = db.connect().unwrap();
         // Roll back only this named-era migration (column + ledger row).
+        boss_activity_ledger::drop_for_upgrade_test(&conn).unwrap();
         conn.execute_batch(&format!(
             "ALTER TABLE tasks DROP COLUMN ci_observed_head_sha;
              DELETE FROM schema_migrations WHERE id = '{MIGRATION_ID}';"

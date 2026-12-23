@@ -270,6 +270,21 @@ Conflict-resolution and CI-remediation attempts that are marked `abandoned`
 are separate tables, not executions: they appear here only through the
 execution changes they cause.
 
+### Activity events
+
+The same ledger also carries the events an Activity feed needs that no state
+column recorded (`tools/boss/engine/activity-ledger`). These rows have
+`basis = 'activity_event'` and a unique `detail.once` key, so each event is
+written once. `detail` is JSON here, not diagnostic text.
+
+| `property`            | `new_value`                        | `reason_code`                                         |
+| --------------------- | ---------------------------------- | ----------------------------------------------------- |
+| `review_batch`        | `started`, `completed` or `failed` | `review_started`, `review_completed`, `review_failed` |
+| `owner_question`      | `needed` or `answered`             | `owner_answer_needed`, `owner_answered`               |
+| `required_ci_failure` | the failing PR head                | `required_ci_failed`                                  |
+
+The `activity_events` feature flag (default on) stops new rows.
+
 ### The card notice
 
 The same rows drive a persistent notice on the item's card
