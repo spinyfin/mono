@@ -43,7 +43,7 @@ burst without the original logs and OTel exports.
 
 Per-store hit and miss rates for the small CAS, large CAS and action cache are
 a separate set of counters, described in
-[store lookups](patches/store-lookups.md). The cache responses counted here are
+[store lookups](https://github.com/spinyfin/mono/blob/c619f0c9fc91f8f4e1d127b497b7b50202c1a2ef/tools/remote-execution/nativelink/patches/store-lookups.md). The cache responses counted here are
 not a hit ratio.
 
 ## New metrics
