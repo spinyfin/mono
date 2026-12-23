@@ -127,9 +127,15 @@ retry: push a fix, not an empty commit.
 cannot. The gate turns it to `success` only once it has stored everything the
 test run showed. An EXIT handler also runs the gate after an interruption,
 including the remote-execution SIGTERM handler. It collects completed events
-from a partial BEP (ignoring a truncated final event), records known flaky
-results, and resolves the marker when those writes succeed. An incomplete BEP
+from a partial BEP (ignoring a truncated final event). A cancelled job has only
+seconds left, so the handler runs no diff or `bazel query`: it records every
+known flaky target as an unclassified `error`, which a later build of the commit
+classifies, and resolves the marker when those writes succeed. An incomplete BEP
 fails the original normal run but does not permanently poison a rebuild.
+
+Where Bazel wrote no summary for a target, the target counts as flaky only if
+one shard of one run both failed and passed. One shard passing while another
+fails every attempt is a test failure, not a flake.
 
 For a hard agent loss, no handler can run. A later build checks the unresolved
 job in the public pipeline's Buildkite job data, including retried jobs

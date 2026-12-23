@@ -310,8 +310,61 @@ class GateTest(unittest.TestCase):
             bep.write_text(''.join(json.dumps(event) + '\n' for event in events) + '{"id":')
             self.assertEqual(gate.gate(bep, world.report_dir, str(world.root), PR_BUILD,
                                        run=world.run, sleep=lambda seconds: None,
-                                       log=lambda message: None, interrupted=True), int(flaky))
+                                       log=lambda message: None, interrupted=True), 0)
             self.assertEqual(world.build(t='PASSED'), int(flaky))
+
+    def interrupt(self, world, events):
+        bep = world.report_dir / 'events.json'
+        bep.write_text(''.join(json.dumps(event) + '\n' for event in events))
+        return gate.gate(bep, world.report_dir, str(world.root), PR_BUILD, run=world.run,
+                         sleep=lambda seconds: None, log=lambda message: None, interrupted=True)
+
+    def test_an_interrupted_run_stores_the_flake_without_git_diffs_or_bazel(self):
+        world = self.world(shell_test(), changed=['pkg/t.sh'])
+        self.assertEqual(world.arm(), 0)
+        run = world.run
+
+        def quick_only(argv, **kwargs):
+            self.assertTrue(argv[0] == 'gh' or argv[:2] == ['git', 'rev-parse']
+                            or argv[:3] == ['git', 'remote', 'get-url'], argv)
+            return run(argv, **kwargs)
+
+        world.run = quick_only
+        events = [dict(id=dict(testResult=dict(label='//pkg:t', attempt=attempt)),
+                       testResult=dict(status=status))
+                  for attempt, status in ((1, 'FAILED'), (2, 'PASSED'))]
+        self.assertEqual(self.interrupt(world, events), 0)
+        self.assertEqual([s['state'] for s in world.records], ['error'])
+        self.assertEqual([s['state'] for s in world.statuses], ['pending', 'error', 'success'])
+        world.run = run
+        self.assertEqual(world.build(t='PASSED'), 1)
+        self.assertEqual(world.records[-1]['state'], 'failure')
+
+    def test_an_interrupted_run_that_cannot_store_the_flake_fails(self):
+        world = self.world(shell_test())
+        self.assertEqual(world.arm(), 0)
+        world.failing_writes = 3
+        summary = dict(id=dict(testSummary=dict(label='//pkg:t')),
+                       testSummary=dict(overallStatus='FLAKY'))
+        self.assertEqual(self.interrupt(world, [summary]), 1)
+        self.assertEqual([s['state'] for s in world.statuses], ['pending'])
+
+    def test_one_shard_passing_does_not_make_another_shards_failure_flaky(self):
+        results = [dict(id=dict(testResult=dict(label='//pkg:t', run=1, shard=shard, attempt=attempt)),
+                        testResult=dict(status=status))
+                   for shard, attempt, status in ((1, 1, 'PASSED'), (2, 1, 'FAILED'), (2, 2, 'FAILED'))]
+        summary = dict(id=dict(testSummary=dict(label='//pkg:t')),
+                       testSummary=dict(overallStatus='FAILED'))
+        # With the summary, and when Bazel died before writing it.
+        for events in (results + [summary], results):
+            world = self.world(shell_test(), changed=['pkg/t.sh'])
+            self.assertEqual(world.arm(), 0)
+            bep = world.report_dir / 'events.json'
+            bep.write_text('\n'.join(map(json.dumps, events + [dict(finished={})])))
+            self.assertEqual(gate.gate(bep, world.report_dir, str(world.root), PR_BUILD,
+                                       run=world.run, sleep=lambda seconds: None,
+                                       log=lambda message: None), 0)
+            self.assertEqual(world.records, [])
 
     def test_incomplete_normal_run_fails_but_does_not_poison_the_rebuild(self):
         world = self.world(shell_test())

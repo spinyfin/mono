@@ -27,7 +27,8 @@ arm`, run before the tests, first writes a pending marker for the job. The gate
 resolves it only once it has stored everything the test run showed. A build
 that finds another job's marker unresolved checks its Buildkite result. An
 infrastructure interruption warns and permits recovery; ordinary failures
-and unknown job results remain blocking.
+and unknown job results remain blocking. A gate run by an interrupted step only
+stores the flaky targets, for a later build to classify.
 
 Anything this cannot determine fails the step.
 """
@@ -95,7 +96,7 @@ def is_branch_build(env):
 
 
 def flaky_targets(bep):
-    """The labels Bazel marked FLAKY in this test run."""
+    """The labels Bazel marked FLAKY in this test run, and whether it finished."""
     try:
         events = bep_test_events.load_test_events(bep, allow_partial=True)
     except (OSError, ValueError, KeyError) as error:
@@ -103,8 +104,16 @@ def flaky_targets(bep):
     flaky = {label for (label, _), summary in events.summaries.items()
              if summary.get('overallStatus') == 'FLAKY'}
     # The summary can be missing if Bazel died just after caching the retry.
-    for (label, _), attempts in events.results.items():
-        statuses = {event['testResult'].get('status') for event in attempts}
+    # Only the attempts of one shard of one run are retries of each other.
+    retries = {}
+    for key, attempts in events.results.items():
+        if key in events.summaries:
+            continue
+        for event in attempts:
+            attempt = event['id']['testResult']
+            retries.setdefault((key, attempt.get('run'), attempt.get('shard')), set()).add(
+                event['testResult'].get('status'))
+    for ((label, _), _, _), statuses in retries.items():
         if 'FLAKY' in statuses or ('PASSED' in statuses and statuses - {'PASSED'}):
             flaky.add(label)
     return sorted(flaky), events.finished
@@ -363,6 +372,38 @@ def publish_failure(failures, problems, sha, run, env, log):
 # --- The gate -----------------------------------------------------------------
 
 
+def record_interrupted(bep, report_dir, slug, sha, job_url, env, run, sleep, log):
+    """Store this run's flaky targets, unclassified, before the job is killed.
+
+    A cancelled job has only seconds left, too few for git or Bazel, so a later
+    build of the commit classifies these records.
+    """
+    try:
+        flaky, _ = flaky_targets(bep)
+    except CannotDecide as error:
+        flaky = []
+        log('[flaky-gate] interrupted before readable test events: %s' % error)
+    problems = []
+    for target in flaky:
+        cases, _ = flaky_details(report_dir, target)
+        summary = 'Passed only on retry' + (': ' + ', '.join(cases) if cases else '')
+        try:
+            write_status(slug, sha, CONTEXT_PREFIX + target, 'error', summary, job_url, run, sleep)
+        except CannotDecide as error:
+            problems.append('could not record %s on the commit; later builds of it will fail: %s'
+                            % (target, error))
+    if not problems:
+        try:
+            write_status(slug, sha, MARKER_CONTEXT, 'success', 'Test results recorded', job_url, run, sleep)
+        except CannotDecide as error:
+            problems.append('could not mark this job as recorded: %s' % error)
+    if not problems:
+        log('[flaky-gate] interrupted: stored %d flaky targets for a later build to classify' % len(flaky))
+        return 0
+    publish_failure([], problems, sha, run, env, log)
+    return 1
+
+
 def _workspace(root, env, run, log):
     startup = shlex.split(env.get('CI_BAZEL_STARTUP_FLAGS', ''))
     return startup, decision.Workspace(root, bazel=['bazel'] + startup, run=run,
@@ -418,6 +459,8 @@ def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
         publish_failure([], [str(error)], env.get('BUILDKITE_COMMIT', ''), run, env, log)
         return 1
     job_url = _job_url(env)
+    if interrupted:
+        return record_interrupted(bep, report_dir, slug, sha, job_url, env, run, sleep, log)
 
     records, unresolved = {}, []
     try:
@@ -442,13 +485,10 @@ def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
     flaky = []
     try:
         flaky, finished = flaky_targets(bep)
-        if not finished and not interrupted:
+        if not finished:
             problems.append('the test events are incomplete: %s' % bep)
     except CannotDecide as error:
-        if not interrupted:
-            problems.append(str(error))
-        else:
-            log('[flaky-gate] interrupted before readable test events: %s' % error)
+        problems.append(str(error))
 
     failures = [{'target': target, 'why': record.get('description', ''), 'cases': [], 'logs': [],
                  'url': record.get('target_url', '')}
