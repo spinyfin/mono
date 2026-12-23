@@ -1044,13 +1044,14 @@
     },
     "@@rules_swift_package_manager+//:extensions.bzl%swift_deps": {
       "general": {
-        "bzlTransitiveDigest": "D0Ag7pIyJxeT1lCoYzWXDibKbzZGt0FT+aGaZMgn4Kc=",
-        "usagesDigest": "mhkcitU7Tqh+DPWB1tAwOBrZwI5Mzav5LxPAe7DRuyw=",
+        "bzlTransitiveDigest": "eqJxuWXttQO0bZTKeZv1hedjHupoL4fWMghANpyTdIw=",
+        "usagesDigest": "A9U+/hQs7WYkCYFRRSiuG08jEL3GN12X/f6ONOLDxqI=",
         "recordedInputs": [
           "REPO_MAPPING:rules_swift_package_manager+,bazel_skylib bazel_skylib+",
           "REPO_MAPPING:rules_swift_package_manager+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_swift_package_manager+,cgrindel_bazel_starlib cgrindel_bazel_starlib+",
-          "FILE:@@//tools/boss/app-macos/Package.resolved d5808e10fe876ab02d0f51ad6abf16ed78a7e0aa993ced4f8471308f9c191adb"
+          "FILE:@@//tools/boss/app-macos/Package.resolved d5808e10fe876ab02d0f51ad6abf16ed78a7e0aa993ced4f8471308f9c191adb",
+          "FILE:@@//third_party/swift_grpc/Package.resolved de69ccdcb5cd2f7432a8c506ab79672884cca26a14528813563db233074667d1"
         ],
         "generatedRepoSpecs": {
           "swift_package": {
@@ -1125,12 +1126,305 @@
               "publicly_expose_all_targets": false,
               "replace_scm_with_registry": false
             }
+          },
+          "swiftpkg_swift_protobuf": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_protobuf",
+              "commit": "d872f9c7082449ce9319f7c427afc411422be4de",
+              "remote": "https://github.com/apple/swift-protobuf.git",
+              "version": "1.44.0",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_grpc_swift_2": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_grpc_swift_2",
+              "commit": "e31eb485c4575e0dbed3d1925e24084f755ac6e8",
+              "remote": "https://github.com/grpc/grpc-swift-2.git",
+              "version": "2.4.4",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_grpc_swift_nio_transport": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_grpc_swift_nio_transport",
+              "commit": "0895a88fdaaa549548ebab9c6a0571d5d499df5d",
+              "remote": "https://github.com/grpc/grpc-swift-nio-transport.git",
+              "version": "2.13.3",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_grpc_swift_protobuf": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_grpc_swift_protobuf",
+              "commit": "83f5cdb2f8b4c7b57ed9419c6f4f6380b683500e",
+              "remote": "https://github.com/grpc/grpc-swift-protobuf.git",
+              "version": "2.5.0",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_asn1": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_asn1",
+              "commit": "298eca20ac3bff311aea140d21ee221f1cc04460",
+              "remote": "https://github.com/apple/swift-asn1.git",
+              "version": "1.8.1",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_certificates": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_certificates",
+              "commit": "a102c24bf341dccda049ee9123036bd6331c30c4",
+              "remote": "https://github.com/apple/swift-certificates.git",
+              "version": "1.23.1",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_crypto": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_crypto",
+              "commit": "df01f95c89b1e93435419ed15ffd51c9d98293db",
+              "remote": "https://github.com/apple/swift-crypto.git",
+              "version": "5.4.0",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_algorithms": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_algorithms",
+              "commit": "87e50f483c54e6efd60e885f7f5aa946cee68023",
+              "remote": "https://github.com/apple/swift-algorithms.git",
+              "version": "1.2.1",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_async_algorithms": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_async_algorithms",
+              "commit": "13713a4ffdee8abd929f92568ee9462a46ae26e0",
+              "remote": "https://github.com/apple/swift-async-algorithms.git",
+              "version": "1.1.7",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_atomics": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_atomics",
+              "commit": "0442cb5a3f98ab802acb777929fdb446bda11a34",
+              "remote": "https://github.com/apple/swift-atomics.git",
+              "version": "1.3.1",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_collections": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_collections",
+              "commit": "c423e344e9d88520855da70b8e51c38624895e8b",
+              "remote": "https://github.com/apple/swift-collections.git",
+              "version": "1.7.8",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_http_structured_headers": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_http_structured_headers",
+              "commit": "cfb78247f663f968bdc51d33cdcce9507a7c35a2",
+              "remote": "https://github.com/apple/swift-http-structured-headers.git",
+              "version": "1.7.1",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_http_types": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_http_types",
+              "commit": "622ede3abceeb0e842ff67f711a945042e6b911f",
+              "remote": "https://github.com/apple/swift-http-types.git",
+              "version": "1.9.0",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_log": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_log",
+              "commit": "a8e21d20ba39cdcbd148faf0ea78c7c28206449c",
+              "remote": "https://github.com/apple/swift-log.git",
+              "version": "1.18.0",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_nio": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_nio",
+              "commit": "ba59188d8fe2b3ae302e70d8836c62a0d50fc38d",
+              "remote": "https://github.com/apple/swift-nio.git",
+              "version": "2.106.1",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_nio_extras": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_nio_extras",
+              "commit": "726ea3956915dc9fb46061b38142e00123ab5f9c",
+              "remote": "https://github.com/apple/swift-nio-extras.git",
+              "version": "1.35.6",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_nio_http2": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_nio_http2",
+              "commit": "30efce726c37be82312b79e8126d3032cf7cd702",
+              "remote": "https://github.com/apple/swift-nio-http2.git",
+              "version": "1.47.0",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_nio_ssl": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_nio_ssl",
+              "commit": "9a4d939cb1e6870fcf16a0d447e243b0aaf9aa60",
+              "remote": "https://github.com/apple/swift-nio-ssl.git",
+              "version": "2.39.1",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_nio_transport_services": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_nio_transport_services",
+              "commit": "5a9a588ad2b5cb6d563e97ba5640b0ef817eb911",
+              "remote": "https://github.com/apple/swift-nio-transport-services.git",
+              "version": "1.28.1",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_numerics": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_numerics",
+              "commit": "0c0290ff6b24942dadb83a929ffaaa1481df04a2",
+              "remote": "https://github.com/apple/swift-numerics.git",
+              "version": "1.1.1",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_service_lifecycle": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_service_lifecycle",
+              "commit": "a18ee16b8039866fd919bdb4e8e906882d4ecc75",
+              "remote": "https://github.com/swift-server/swift-service-lifecycle.git",
+              "version": "2.13.0",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
+          },
+          "swiftpkg_swift_system": {
+            "repoRuleId": "@@rules_swift_package_manager+//swiftpkg/internal:swift_package.bzl%swift_package",
+            "attributes": {
+              "bazel_package_name": "swiftpkg_swift_system",
+              "commit": "97add3185a407c9c2a8b5a09578c49bda2706dba",
+              "remote": "https://github.com/apple/swift-system.git",
+              "version": "1.9.1",
+              "env": {},
+              "env_inherit": [],
+              "cached_json_directory": "",
+              "replace_scm_with_registry": false
+            }
           }
         },
         "moduleExtensionMetadata": {
           "explicitRootModuleDirectDeps": [
             "swiftpkg_textual",
-            "swift_package"
+            "swift_package",
+            "swiftpkg_swift_protobuf",
+            "swiftpkg_grpc_swift_2",
+            "swiftpkg_grpc_swift_nio_transport",
+            "swiftpkg_grpc_swift_protobuf",
+            "swiftpkg_swift_asn1",
+            "swiftpkg_swift_certificates",
+            "swiftpkg_swift_crypto"
           ],
           "explicitRootModuleDirectDevDeps": [],
           "useAllRepos": "NO",

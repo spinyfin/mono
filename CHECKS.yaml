@@ -361,7 +361,7 @@ checks:
           severity: error
 
   # Package features do not propagate across subpackage boundaries, so every
-  # BUILD package declaring a Swift or macOS bundle target must opt into
+  # BUILD package declaring a Swift or Apple bundle target must opt into
   # `swift.treat_warnings_as_errors` explicitly. Enforced here so newly added
   # Swift packages cannot silently compile warnings without failing the build.
   - id: bazel/swift-warnings-as-errors
@@ -376,6 +376,10 @@ checks:
             - swift_binary
             - swift_test
             - swift_compiler_plugin
+            - ios_application
+            - ios_extension
+            - ios_unit_test
+            - ios_ui_test
             - macos_application
             - macos_unit_test
             - macos_command_line_application

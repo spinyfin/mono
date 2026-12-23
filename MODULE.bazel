@@ -65,6 +65,15 @@ single_version_override(
     version = "4.5.1",
 )
 
+# swift-nio-ssl's module map (pulled in by the gRPC Swift transport) has a
+# comment that the 1.13.0 parser rejects.
+single_version_override(
+    module_name = "rules_swift_package_manager",
+    patch_strip = 1,
+    patches = ["//third_party/patches:rules_swift_package_manager-1.13.0-modulemap-comments.patch"],
+    version = "1.13.0",
+)
+
 test_runtime_repository = use_repo_rule(
     "//tools/test-sandbox:repositories.bzl",
     "test_runtime_repository",
@@ -529,6 +538,16 @@ swift_deps.from_package(
     swift = "//tools/boss/app-macos:Package.swift",
 )
 
+# swift-protobuf, grpc-swift 2 and their transports, used by the Swift client of
+# the Boss engine API (//tools/boss/app-ios/ClientKit). Exact versions live in
+# their own manifest so the Mac app's package graph does not move with them; see
+# third_party/swift_grpc/BUILD.bazel.
+swift_deps.from_package(
+    declare_swift_package = False,
+    resolved = "//third_party/swift_grpc:Package.resolved",
+    swift = "//third_party/swift_grpc:Package.swift",
+)
+
 # Fix the compiler warnings that the pinned SwiftPM dependencies emit so the
 # whole app build is warning-free.
 swift_deps.configure_package(
@@ -549,6 +568,13 @@ swift_deps.configure_package(
 use_repo(
     swift_deps,
     "swift_package",
+    "swiftpkg_grpc_swift_2",
+    "swiftpkg_grpc_swift_nio_transport",
+    "swiftpkg_grpc_swift_protobuf",
+    "swiftpkg_swift_asn1",
+    "swiftpkg_swift_certificates",
+    "swiftpkg_swift_crypto",
+    "swiftpkg_swift_protobuf",
     "swiftpkg_textual",
 )
 

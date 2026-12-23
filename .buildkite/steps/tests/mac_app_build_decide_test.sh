@@ -39,6 +39,7 @@ git_as_test clone --quiet "$origin" "$work" 2> /dev/null
 git --git-dir="$origin" symbolic-ref HEAD refs/heads/main
 git -C "$work" symbolic-ref HEAD refs/heads/main
 mkdir -p "${work}/.buildkite/steps" "${work}/tools/boss/app-macos" "${work}/tools/boss/installer" \
+  "${work}/tools/boss/app-ios" \
   "${work}/tools/boss/engine/core/src" "${work}/docs" "${work}/lib/swift/diff-viewer" \
   "${work}/tools/capture-service/macos"
 cp "${workspace}/.buildkite/steps/mac-app-build-decide.sh" \
@@ -52,6 +53,7 @@ printf '{"moduleExtensions": {}}\n' > "${work}/MODULE.bazel.lock"
 : > "${work}/lib/swift/diff-viewer/BUILD.bazel"
 : > "${work}/tools/capture-service/macos/BUILD.bazel"
 : > "${work}/tools/boss/app-macos/BUILD.bazel"
+: > "${work}/tools/boss/app-ios/BUILD.bazel"
 : > "${work}/tools/boss/installer/BUILD.bazel"
 : > "${work}/tools/boss/engine/core/BUILD.bazel"
 echo 'fn main() {}' > "${work}/tools/boss/engine/core/src/main.rs"
@@ -89,6 +91,7 @@ printf '%s\n' \
   '{"type":"RULE","rule":{"name":"//lib/swift/diff-viewer:DiffModel","ruleClass":"swift_library","ruleInput":[]}}' \
   '{"type":"RULE","rule":{"name":"//tools/capture-service/macos:capture-helper","ruleClass":"macos_command_line_application","ruleInput":[]}}' \
   '{"type":"RULE","rule":{"name":"//tools/boss/app-macos:Boss","ruleClass":"macos_application","ruleInput":["//tools/boss/engine/core:engine","@swiftpkg_sparkle//:Sparkle"]}}' \
+  '{"type":"RULE","rule":{"name":"//tools/boss/app-ios:boss_client_kit","ruleClass":"swift_library","ruleInput":[]}}' \
   '{"type":"RULE","rule":{"name":"//tools/boss/installer:boss_pkg_payload","ruleClass":"boss_pkg_payload","ruleInput":["//tools/boss/app-macos:Boss"]}}' \
   '{"type":"RULE","rule":{"name":"//tools/boss/engine/core:engine","ruleClass":"rust_binary","ruleInput":["//tools/boss/engine/core:src/main.rs"]}}' \
   '{"type":"RULE","rule":{"name":"//tools/boss/engine/core:opencode_dispatch_test","ruleClass":"rust_test","ruleInput":["//tools/boss/engine/core:engine"]}}' \
@@ -97,6 +100,7 @@ printf '%s\n' \
   '//lib/swift/diff-viewer:BUILD.bazel' \
   '//tools/capture-service/macos:BUILD.bazel' \
   '//tools/boss/app-macos:BUILD.bazel' \
+  '//tools/boss/app-ios:BUILD.bazel' \
   '//tools/boss/installer:BUILD.bazel' \
   '//tools/boss/engine/core:BUILD.bazel' \
   '@rules_rust//rust:defs.bzl' \

@@ -1,0 +1,20 @@
+Ignore comments between the members of a module map.
+
+swift-nio-ssl's CNIOBoringSSL module map has a `//` comment between members,
+which 1.13.0 rejects with "Unexpected prefix tokens found before end of line".
+This is the parser half of upstream commit 068035023
+(cgrindel/rules_swift_package_manager#2383); drop the patch when the
+`rules_swift_package_manager` version includes it.
+
+--- a/swiftpkg/internal/modulemap_parser/collect_module_members.bzl
++++ b/swiftpkg/internal/modulemap_parser/collect_module_members.bzl
+@@ -64,6 +64,9 @@
+                 )
+             break
+ 
++        elif tokens.is_a(token, tts.comment):
++            pass
++
+         elif tokens.is_a(token, tts.newline):
+             if len(prefix_tokens) > 0:
+                 return None, errors.new(

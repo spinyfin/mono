@@ -1,3 +1,4 @@
+load("@build_bazel_rules_swift//proto:swift_proto_library.bzl", "swift_proto_library")
 load("@mono_crates_rs//boss-protocol-client:data.bzl", "all_crate_deps")
 load("@rules_proto//proto:defs.bzl", "proto_library")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
@@ -16,6 +17,30 @@ proto_library(
 rust_prost_library(
     name = "client_v1_rust_proto",
     proto = ":client_v1_proto",
+)
+
+# The Swift messages and gRPC client stubs, for //tools/boss/app-ios. Swift 6
+# language mode, so the generated code is held to strict concurrency. Restricted
+# to Apple platforms: `//...` on Linux has no Swift toolchain.
+swift_proto_library(
+    name = "client_v1_swift_proto",
+    compilers = [
+        "//third_party/swift_grpc:swift_protobuf",
+        "//third_party/swift_grpc:grpc_swift_client",
+    ],
+    copts = [
+        "-swift-version",
+        "6",
+    ],
+    features = ["swift.treat_warnings_as_errors"],
+    module_name = "BossClientProtocol",
+    protos = [":client_v1_proto"],
+    target_compatible_with = select({
+        "@platforms//os:ios": [],
+        "@platforms//os:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//tools/boss/app-ios:__subpackages__"],
 )
 
 # Keep private until a concrete consumer is implemented.

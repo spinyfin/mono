@@ -1,0 +1,65 @@
+# The Swift protobuf / gRPC stack: pins (Package.swift + Package.resolved, read
+# by rules_swift_package_manager from MODULE.bazel) and the two protoc plugin
+# compilers for `swift_proto_library`.
+#
+# rules_swift ships compilers of its own, but they are tied to swift-protobuf 1.20
+# and grpc-swift 1.x, neither of which has Swift 6 strict-concurrency output.
+
+load("@build_bazel_rules_swift//proto:swift_proto_compiler.bzl", "swift_proto_compiler")
+
+package(default_visibility = ["//visibility:private"])
+
+exports_files([
+    "Package.resolved",
+    "Package.swift",
+])
+
+# Only Apple platforms have the Swift toolchain these need, so `//...` on Linux
+# skips them.
+_APPLE_ONLY = select({
+    "@platforms//os:ios": [],
+    "@platforms//os:macos": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+swift_proto_compiler(
+    name = "swift_protobuf",
+    plugin = "@swiftpkg_swift_protobuf//:protoc-gen-swift",
+    plugin_name = "swift",
+    plugin_option_allowlist = [
+        "FileNaming",
+        "Visibility",
+    ],
+    plugin_options = {"Visibility": "Public"},
+    protoc = "@protobuf//:protoc",
+    suffixes = [".pb.swift"],
+    target_compatible_with = _APPLE_ONLY,
+    visibility = ["//tools/boss/protocol-client:__pkg__"],
+    deps = ["@swiftpkg_swift_protobuf//:SwiftProtobuf"],
+)
+
+# Client stubs only: nothing in Swift serves the engine API.
+swift_proto_compiler(
+    name = "grpc_swift_client",
+    plugin = "@swiftpkg_grpc_swift_protobuf//:protoc-gen-grpc-swift-2",
+    plugin_name = "grpc-swift-2",
+    plugin_option_allowlist = [
+        "Client",
+        "FileNaming",
+        "Server",
+        "Visibility",
+    ],
+    plugin_options = {
+        "Client": "true",
+        "Server": "false",
+        "Visibility": "Public",
+    },
+    protoc = "@protobuf//:protoc",
+    suffixes = [".grpc.swift"],
+    target_compatible_with = _APPLE_ONLY,
+    visibility = ["//tools/boss/protocol-client:__pkg__"],
+    deps = [
+        "@swiftpkg_grpc_swift_2//:GRPCCore",
+        "@swiftpkg_grpc_swift_protobuf//:GRPCProtobuf",
+    ],
+)

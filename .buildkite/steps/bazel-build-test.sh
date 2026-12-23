@@ -6,9 +6,9 @@
 # hosts, so cross-step reuse wasn't guaranteed). bazel test already builds
 # what it needs, but running an explicit build first keeps a plain build
 # breakage attributable on its own, before any test ever runs.
-# macOS-only Swift targets (//tools/boss/app-macos/...) and the macOS
-# installer package (//tools/boss/installer/...) are excluded here; they run
-# on the mac-app-build step on a macos-arm64 agent.
+# Apple-only Swift targets (//tools/boss/app-macos/..., //tools/boss/app-ios/...)
+# and the macOS installer package (//tools/boss/installer/...) are excluded
+# here; they run on the mac-app-build step on a macos-arm64 agent.
 # //tools/boss/installer/... is excluded because boss_pkg_payload transitively
 # depends on //tools/boss/app-macos:Boss (Swift), which has no Linux toolchain.
 set -euo pipefail
@@ -27,14 +27,14 @@ echo "--- [bazel-build] building and checking Clippy"
 # Add to the default output groups so normal binaries still build. The same
 # wildcard includes rust_test targets, covering their #[cfg(test)] code.
 # Diagnostic policy is shared with normal builds through .bazelrc.
-if ! bazel_verify_only build --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=+clippy_checks --verbose_failures --keep_going -- //... -//tools/boss/app-macos/... -//tools/boss/installer/... -//lib/swift/... -//tools/capture-service/macos/...; then
+if ! bazel_verify_only build --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=+clippy_checks --verbose_failures --keep_going -- //... -//tools/boss/app-macos/... -//tools/boss/app-ios/... -//tools/boss/installer/... -//lib/swift/... -//tools/capture-service/macos/...; then
   echo "^^^ +++"
   echo "[bazel-build] build/Clippy FAILED"
   exit 1
 fi
 
 # `//...` skips manual-tagged targets; lint them too (not built or run).
-if ! clippy_manual_targets -//tools/boss/app-macos/... -//tools/boss/installer/... -//lib/swift/... -//tools/capture-service/macos/...; then
+if ! clippy_manual_targets -//tools/boss/app-macos/... -//tools/boss/app-ios/... -//tools/boss/installer/... -//lib/swift/... -//tools/capture-service/macos/...; then
   echo "^^^ +++"
   echo "[bazel-build] manual-target Clippy FAILED"
   exit 1
@@ -48,7 +48,7 @@ echo "--- [bazel-test] testing"
 report_dir=$(mktemp -d "${TMPDIR:-/tmp}/bazel-flaky.XXXXXX")
 test_status=0
 # Preserve retry evidence even with minimal remote output downloads.
-bazel_verify_only test --flaky_test_attempts=2 --remote_download_regex='.*testlogs/.*\.(log|xml)$' --build_event_json_file="${report_dir}/events.json" --nobuild_event_json_file_path_conversion --test_output=errors --keep_going -- //... -//tools/boss/app-macos/... -//tools/boss/installer/... -//lib/swift/... -//tools/capture-service/macos/... || test_status=$?
+bazel_verify_only test --flaky_test_attempts=2 --remote_download_regex='.*testlogs/.*\.(log|xml)$' --build_event_json_file="${report_dir}/events.json" --nobuild_event_json_file_path_conversion --test_output=errors --keep_going -- //... -//tools/boss/app-macos/... -//tools/boss/app-ios/... -//tools/boss/installer/... -//lib/swift/... -//tools/capture-service/macos/... || test_status=$?
 
 upload_status=0
 python3 "$(dirname "${BASH_SOURCE[0]}")/upload-failed-test-logs.py" "${report_dir}/events.json" "${report_dir}/failed-test-logs" || upload_status=$?

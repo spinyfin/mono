@@ -49,8 +49,9 @@ import tempfile
 
 # The target patterns mac-app-build.sh builds and tests. A test compares this
 # with that script.
-ROOT_PATTERNS = ('//tools/boss/app-macos/...', '//tools/boss/installer/...', '//lib/swift/...',
-                 '//tools/capture-service/macos/...', '//tools/boss/engine/core:opencode_dispatch_test')
+ROOT_PATTERNS = ('//tools/boss/app-macos/...', '//tools/boss/app-ios/...', '//tools/boss/installer/...',
+                 '//lib/swift/...', '//tools/capture-service/macos/...',
+                 '//tools/boss/engine/core:opencode_dispatch_test')
 
 # Manual-tagged rust_* rules that `//...` skips. Must match the cquery in
 # clippy-manual-targets.sh (integrity-bazel.sh and mac-app-build.sh both call
