@@ -579,6 +579,59 @@ fn chunk(seq: u64, text: &str) -> WireRecord {
     )
 }
 
+fn message_texts(reducer: &ConversationReducer) -> Vec<&str> {
+    reducer
+        .items()
+        .iter()
+        .filter_map(|item| match &item.kind {
+            CoordinatorChatItemKind::Message(message) => Some(message.text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_call_record(seq: u64, id: &str) -> WireRecord {
+    update_record(
+        seq,
+        json!({"sessionUpdate":"tool_call","toolCallId":id,"title":"ls","kind":"execute","status":"completed"}),
+    )
+}
+
+#[test]
+fn a_run_whose_only_message_text_is_whitespace_has_no_messages() {
+    let mut reducer = ConversationReducer::new(CredentialRedactor::none());
+    let records = [
+        chunk(1, "\n\n"),
+        tool_call_record(2, "t1"),
+        chunk(3, "\n"),
+        chunk(4, "\n"),
+        tool_call_record(5, "t2"),
+    ];
+    for record in &records {
+        assert!(reducer.apply_record(record).message_delta.is_none());
+        assert_eq!(reducer.in_progress_message(), None);
+    }
+    assert!(message_texts(&reducer).is_empty());
+    assert_eq!(reducer.items().len(), 2, "only the tool calls remain");
+}
+
+#[test]
+fn whitespace_inside_a_streamed_message_is_kept() {
+    let mut reducer = ConversationReducer::new(CredentialRedactor::none());
+    assert!(reducer.apply_record(&chunk(1, "\n\n")).message_delta.is_none());
+
+    // The first visible chunk carries the withheld whitespace from offset 0.
+    let delta = reducer.apply_record(&chunk(2, "Hello")).message_delta.unwrap();
+    assert_eq!((delta.offset, delta.text.as_str()), (0, "\n\nHello"));
+    let delta = reducer.apply_record(&chunk(3, "\n\n")).message_delta.unwrap();
+    assert_eq!((delta.offset, delta.text.as_str()), (7, "\n\n"));
+    let delta = reducer.apply_record(&chunk(4, "world")).message_delta.unwrap();
+    assert_eq!((delta.offset, delta.text.as_str()), (9, "world"));
+
+    reducer.apply_record(&tool_call_record(5, "t1"));
+    assert_eq!(message_texts(&reducer), ["\n\nHello\n\nworld"]);
+}
+
 #[test]
 fn credential_split_around_background_child_tool_call_never_leaks() {
     let mut reducer = ConversationReducer::new(CredentialRedactor::new(TEST_SECRET));

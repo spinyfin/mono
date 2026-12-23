@@ -495,12 +495,16 @@ impl ConversationReducer {
         self.queue_state.queue.recover_unsent_dispatches()
     }
 
-    /// Snapshot of the currently streaming coordinator message, if any.
+    /// Snapshot of the currently streaming coordinator message, if any. A
+    /// message that is only whitespace so far is not one yet.
     ///
     /// Contains only the safe redacted prefix; any trailing characters held
     /// back for split-credential redaction are excluded.
     pub fn in_progress_message(&self) -> Option<CoordinatorChatInProgressMessage> {
         let active = self.items.streaming.message.as_ref()?;
+        if is_blank(active.buffer.safe_text()) {
+            return None;
+        }
         Some(CoordinatorChatInProgressMessage {
             item_id: active.meta.item_id.clone(),
             started_seq: active.meta.started_seq,
@@ -1284,12 +1288,21 @@ impl ConversationReducer {
             .message_byte_limit
             .saturating_sub(active.buffer.safe_text().len());
         let (offset, chunk_delta) = active.buffer.push(&text[..text.floor_char_boundary(room)]);
-        if !chunk_delta.is_empty() {
+        // Nothing is published while the message is only whitespace, so no view
+        // draws an empty row for it. The first visible chunk then carries the
+        // whole text from the start, keeping the whitespace that led it.
+        let safe_text = active.buffer.safe_text();
+        if !chunk_delta.is_empty() && !is_blank(safe_text) {
+            let (offset, text) = if is_blank(&safe_text[..offset]) {
+                (0, safe_text.to_owned())
+            } else {
+                (offset, chunk_delta)
+            };
             delta.message_delta = Some(CoordinatorChatMessageDelta {
                 item_id: active.meta.item_id.clone(),
                 seq: record.seq,
                 offset,
-                text: chunk_delta,
+                text,
             });
         }
     }
@@ -1324,7 +1337,7 @@ impl ConversationReducer {
             return;
         };
         let (_offset, _flushed, text) = active.buffer.finish();
-        if text.is_empty() {
+        if is_blank(&text) {
             return;
         }
         let item_id = active.meta.item_id;
@@ -2106,6 +2119,12 @@ fn compact_json(value: &Value) -> String {
         Value::String(text) => text.clone(),
         other => other.to_string(),
     }
+}
+
+/// Whether `text` would draw as an empty message. Some models send a message
+/// that is only line breaks alongside every tool call.
+fn is_blank(text: &str) -> bool {
+    text.trim().is_empty()
 }
 
 pub(crate) fn bound_text(text: &str, limit: usize) -> String {
