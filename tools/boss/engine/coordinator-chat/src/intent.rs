@@ -72,6 +72,8 @@ pub struct IntentRecord {
 pub enum IntentRecordKind {
     /// A prompt entered the engine's turn queue.
     Queued {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
         intent_id: u64,
         origin: PromptOrigin,
         text: String,
@@ -280,6 +282,16 @@ impl IntentLog {
         let record = self.append_kind(
             ts_ms,
             IntentRecordKind::Queued {
+                message_id: (origin == PromptOrigin::Operator).then(|| {
+                    format!(
+                        "prompt-{}-{intent_id}",
+                        self.path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                    )
+                }),
                 intent_id,
                 origin,
                 text,

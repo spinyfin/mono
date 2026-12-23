@@ -22,6 +22,8 @@ pub struct AcceptedSend {
     pub client_message_id: String,
     pub digest: String,
     pub message_id: String,
+    #[serde(default)]
+    pub generation_id: String,
 }
 
 impl AcceptedSend {
@@ -55,6 +57,69 @@ pub fn load(path: &Path) -> io::Result<HashMap<(String, String), AcceptedSend>> 
         by_key.insert(record.key(), record);
     }
     Ok(by_key)
+}
+
+/// Keep same-generation receipts: the recovered queue still owns them.
+/// Retired logs release only prompts known never to have been dispatched.
+/// Missing/pruned logs cannot prove non-delivery, so keep those receipts.
+pub fn load_for_generation(generation: &Generation) -> io::Result<HashMap<(String, String), AcceptedSend>> {
+    let Some(path) = store_path(generation) else {
+        return Ok(HashMap::new());
+    };
+    let mut receipts = load(&path)?;
+    let mut abandoned = HashMap::new();
+    let store = crate::retention::GenerationStore::new(generation.dir().parent().unwrap());
+    for receipt in receipts.values() {
+        if receipt.generation_id.is_empty()
+            || receipt.generation_id == generation.id()
+            || abandoned.contains_key(&receipt.generation_id)
+        {
+            continue;
+        }
+        let messages = match store.open(&receipt.generation_id) {
+            Ok(retired) => undispatched_messages(&crate::intent::read_intent_file_if_exists(&retired.intent_path())?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Default::default(),
+            Err(error) => return Err(error),
+        };
+        abandoned.insert(receipt.generation_id.clone(), messages);
+    }
+    receipts.retain(|_, receipt| {
+        !abandoned
+            .get(&receipt.generation_id)
+            .is_some_and(|ids| ids.contains(&receipt.message_id))
+    });
+    Ok(receipts)
+}
+
+fn undispatched_messages(records: &[crate::intent::IntentRecord]) -> std::collections::HashSet<String> {
+    use crate::intent::IntentRecordKind;
+    let mut prompts = HashMap::new();
+    for record in records {
+        match &record.kind {
+            IntentRecordKind::Queued {
+                intent_id,
+                message_id: Some(id),
+                ..
+            } => {
+                prompts.insert(*intent_id, (id.clone(), false));
+            }
+            IntentRecordKind::Sent { intent_id, .. } | IntentRecordKind::Steering { intent_id, .. } => {
+                if let Some((_, dispatched)) = prompts.get_mut(intent_id) {
+                    *dispatched = true;
+                }
+            }
+            IntentRecordKind::Requeued { intent_id } => {
+                if let Some((_, dispatched)) = prompts.get_mut(intent_id) {
+                    *dispatched = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    prompts
+        .into_values()
+        .filter_map(|(id, dispatched)| (!dispatched).then_some(id))
+        .collect()
 }
 
 pub fn append(path: &Path, record: &AcceptedSend) -> io::Result<()> {
@@ -124,12 +189,14 @@ mod tests {
             device_id: "phone".into(),
             client_message_id: "cm-1".into(),
             digest: "aaa".into(),
+            generation_id: "generation".into(),
             message_id: "intent-1".into(),
         };
         let second = AcceptedSend {
             device_id: "tablet".into(),
             client_message_id: "cm-1".into(),
             digest: "bbb".into(),
+            generation_id: "generation".into(),
             message_id: "intent-2".into(),
         };
         append(&path, &first).unwrap();
@@ -153,6 +220,7 @@ mod tests {
             device_id: String::new(),
             client_message_id: "cm-1".into(),
             digest: "aaa".into(),
+            generation_id: "generation".into(),
             message_id: "intent-1".into(),
         };
         append(&path, &accepted).unwrap();

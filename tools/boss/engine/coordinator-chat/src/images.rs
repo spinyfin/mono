@@ -12,6 +12,7 @@ use boss_protocol::{
     CoordinatorChatAttachmentRejection, CoordinatorChatAttachmentRejectionReason as Rejection,
     CoordinatorChatMessageImage, CoordinatorChatSendAttachment,
 };
+use sha2::{Digest, Sha256};
 
 use crate::{queue::PromptImageRef, redact::CredentialRedactor, retention::Generation};
 
@@ -189,22 +190,12 @@ pub fn store_sources(
     Ok(stored)
 }
 
-/// Why [`store_upload`] refused an image.
+/// Why [`store_upload_for_device`] refused an image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreUploadError {
     Rejected(Rejection),
     /// Same `client_upload_id` was already stored with different bytes.
     ContentConflict,
-}
-
-/// Persist an uploaded image under a stable opaque id keyed by `client_upload_id`.
-pub fn store_upload(
-    generation: &Generation,
-    client_upload_id: &str,
-    data: Vec<u8>,
-    filename: Option<String>,
-) -> Result<PromptImageRef, StoreUploadError> {
-    store_upload_for_device(generation, "", client_upload_id, data, filename)
 }
 
 /// Persist an uploaded image scoped to the authenticated device (or local).
@@ -250,11 +241,19 @@ pub fn store_upload_for_device(
 }
 
 pub fn upload_image_id(device_id: &str, client_upload_id: &str) -> String {
-    if device_id.is_empty() {
+    let composed = if device_id.is_empty() {
         format!("upload-{client_upload_id}.image")
     } else {
         format!("upload-{device_id}-{client_upload_id}.image")
+    };
+    if is_safe_image_id(&composed) {
+        return composed;
     }
+    let mut digest = Sha256::new();
+    digest.update((device_id.len() as u64).to_le_bytes());
+    digest.update(device_id.as_bytes());
+    digest.update(client_upload_id.as_bytes());
+    format!("upload-{:x}.image", digest.finalize())
 }
 
 pub fn read_stored(generation: &Generation, image_id: &str) -> Result<(Vec<u8>, PromptImageRef), Rejection> {

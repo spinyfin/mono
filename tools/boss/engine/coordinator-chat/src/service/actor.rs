@@ -86,7 +86,7 @@ pub(super) enum Command {
         text: String,
         client_message_id: String,
         device_id: String,
-        reply: oneshot::Sender<Result<String, ChatError>>,
+        reply: oneshot::Sender<Result<crate::accepted_sends::AcceptedSend, ChatError>>,
     },
     QueueEngine {
         text: String,
@@ -584,7 +584,7 @@ impl Actor {
         thread_filter: Option<ActiveThreadFilter>,
         queue_only: bool,
         on_accept: Box<dyn FnOnce() + Send>,
-    ) -> Result<String, ChatError> {
+    ) -> Result<crate::accepted_sends::AcceptedSend, ChatError> {
         let OperatorSend {
             text,
             client_message_id,
@@ -605,7 +605,10 @@ impl Actor {
         let digest =
             crate::accepted_sends::payload_digest(&text, &attachments, &self.wiring.generation).unwrap_or_default();
         let key = (device_id.clone(), client_message_id.clone());
-        if let Some(existing) = self.convo.accepted_sends.get(&key) {
+        if let Some(existing) = self.convo.accepted_sends.get(&key)
+            && (self.wiring.tuning.strict_send_idempotency.enabled()
+                || existing.generation_id == self.wiring.generation.id())
+        {
             if self.wiring.tuning.strict_send_idempotency.enabled()
                 && !existing.digest.is_empty()
                 && !digest.is_empty()
@@ -615,11 +618,11 @@ impl Actor {
                     "client_message_id already used with different content".to_owned(),
                 ));
             }
-            let message_id = existing.message_id.clone();
+            let accepted = existing.clone();
             if let Some(path) = crate::accepted_sends::store_path(&self.wiring.generation) {
                 let _ = crate::accepted_sends::append(&path, existing);
             }
-            return Ok(message_id);
+            return Ok(accepted);
         }
         let generation = self.wiring.generation.clone();
         let intent_id = self.convo.intent.next_intent_id();
@@ -644,24 +647,25 @@ impl Actor {
                 crate::images::remove_intent_images(&self.wiring.generation, intent_id);
                 self.storage_failed(&error)
             })?;
-        let message_id = format!("intent-{intent_id}");
+        let message_id = format!("prompt-{}-{intent_id}", self.wiring.generation.id());
         let accepted = crate::accepted_sends::AcceptedSend {
             device_id,
+            generation_id: self.wiring.generation.id().to_owned(),
             client_message_id: client_message_id.clone(),
             digest,
-            message_id: message_id.clone(),
+            message_id,
         };
         if let Some(path) = crate::accepted_sends::store_path(&self.wiring.generation)
             && let Err(error) = crate::accepted_sends::append(&path, &accepted)
         {
             tracing::warn!(%error, "could not persist accepted send receipt");
         }
-        self.convo.accepted_sends.insert(key, accepted);
+        self.convo.accepted_sends.insert(key, accepted.clone());
         self.convo.client_message_ids.insert(client_message_id);
         on_accept();
         self.convo.reducer.apply_intent_record(&record);
         self.dispatch().await;
-        Ok(message_id)
+        Ok(accepted)
     }
 
     fn release_accepted_sends(&mut self, client_message_id: &str) {

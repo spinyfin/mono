@@ -394,6 +394,7 @@ impl ConversationReducer {
         let mut delta = ReduceDelta::default();
         match &record.kind {
             IntentRecordKind::Queued {
+                message_id,
                 intent_id,
                 origin,
                 text,
@@ -404,6 +405,7 @@ impl ConversationReducer {
             } => {
                 self.acknowledge_codex_wake(*origin, client_message_id.as_deref());
                 self.queue_state.queue.enqueue(QueuedPrompt {
+                    message_id: message_id.clone(),
                     intent_id: *intent_id,
                     origin: *origin,
                     content: PromptContent {
@@ -694,7 +696,11 @@ impl ConversationReducer {
                 self.wire.turns.last_turn_boundary_idx = None;
                 if let Some(in_flight) = self.queue_state.queue.on_wire_prompt_sent(id, record.seq) {
                     delta.sent_intent_id = Some(in_flight.prompt.intent_id);
-                    let item_id = format!("prompt-{}", record.seq);
+                    let item_id = in_flight
+                        .prompt
+                        .message_id
+                        .clone()
+                        .unwrap_or_else(|| format!("prompt-{}", record.seq));
                     let mut item = CoordinatorChatItem {
                         id: item_id.clone(),
                         seq: record.seq,

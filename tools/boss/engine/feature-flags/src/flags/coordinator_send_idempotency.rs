@@ -11,7 +11,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     description: "Refuse a reused coordinator client_message_id when the retry \
          payload does not match the accepted send. DEFAULT ON. Kill switch: set \
          false with `bossctl flags set coordinator_send_idempotency false` to \
-         restore the previous accept-duplicate behaviour (identical and \
+         restore per-generation deduplication and accept-duplicate behaviour (identical and \
          conflicting retries both return Ok).",
     category: "coordinator",
     default_enabled: true,

@@ -111,6 +111,9 @@ pub struct PromptContent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct QueuedPrompt {
+    /// Stable projected item id recorded at acceptance.
+    #[serde(default)]
+    pub message_id: Option<String>,
     /// Unique, monotonic identifier assigned when the prompt was recorded in
     /// the generation's intent log.
     pub intent_id: u64,

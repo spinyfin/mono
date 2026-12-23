@@ -330,6 +330,7 @@ fn redacts_credential_in_tool_input_output_permission_and_intent_prompt() {
         seq: 1,
         ts_ms: 1_795_000_000_000,
         kind: IntentRecordKind::Queued {
+            message_id: None,
             intent_id: 1,
             origin: PromptOrigin::Engine,
             text: format!("Private handoff write authorization: {TEST_SECRET}"),
@@ -871,6 +872,7 @@ fn replay_with_intent_log_matches_live_interleaved_reduction() {
             seq: 1,
             ts_ms: 1_795_000_000_000,
             kind: IntentRecordKind::Queued {
+                message_id: None,
                 intent_id: 1,
                 origin: PromptOrigin::Operator,
                 text: "hello".to_owned(),
@@ -1183,7 +1185,16 @@ mod restart_and_snapshot_tests {
         }
 
         // Verify Turn 2 operator prompt preserved client_message_id and Human origin.
-        let prompt_2 = recovered.reducer.item_by_id("prompt-9").expect("Turn 2 prompt item");
+        let prompt_2 = recovered
+            .reducer
+            .items()
+            .iter()
+            .find(|item| {
+                matches!(&item.kind,
+                    CoordinatorChatItemKind::Message(msg) if msg.client_message_id.as_deref() == Some("op-msg-2")
+                )
+            })
+            .expect("Turn 2 prompt item");
         match &prompt_2.kind {
             CoordinatorChatItemKind::Message(msg) => {
                 assert_eq!(msg.role, CoordinatorChatMessageRole::Operator);
@@ -1441,6 +1452,7 @@ mod restart_and_snapshot_tests {
                 seq: 1,
                 ts_ms: 1,
                 kind: IntentRecordKind::Queued {
+                    message_id: None,
                     intent_id: 1,
                     origin: PromptOrigin::Engine,
                     text: "first turn engine".to_owned(),
@@ -1463,6 +1475,7 @@ mod restart_and_snapshot_tests {
                 seq: 3,
                 ts_ms: 3,
                 kind: IntentRecordKind::Queued {
+                    message_id: None,
                     intent_id: 2,
                     origin: PromptOrigin::Operator,
                     text: "second turn operator".to_owned(),
@@ -1485,6 +1498,7 @@ mod restart_and_snapshot_tests {
                 seq: 5,
                 ts_ms: 5,
                 kind: IntentRecordKind::Queued {
+                    message_id: None,
                     intent_id: 3,
                     origin: PromptOrigin::Operator,
                     text: "crashed before host journalled".to_owned(),
@@ -1663,6 +1677,7 @@ mod restart_and_snapshot_tests {
                 seq: intent_seq,
                 ts_ms: turn_ts_ms,
                 kind: IntentRecordKind::Queued {
+                    message_id: None,
                     intent_id,
                     origin,
                     text: format!("Turn {turn} prompt text describing coordinator work item status."),
@@ -2259,7 +2274,9 @@ mod restart_and_snapshot_tests {
         ));
         assert!(recovered.reducer.queue().dispatched_awaiting_wire().is_empty());
         assert_eq!(recovered.reducer.queue().in_flight().unwrap().prompt.intent_id, 1);
-        assert!(recovered.reducer.item_by_id("prompt-1").is_some());
+        assert!(recovered.reducer.items().iter().any(|item| matches!(&item.kind,
+            CoordinatorChatItemKind::Message(msg) if msg.client_message_id.as_deref() == Some("c1")
+        )));
     }
 
     #[test]
@@ -2421,6 +2438,7 @@ mod restart_and_snapshot_tests {
         intent_record(
             seq,
             IntentRecordKind::Queued {
+                message_id: None,
                 intent_id,
                 origin,
                 text: text.to_owned(),

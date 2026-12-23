@@ -100,6 +100,7 @@ fn coordinator_chat_turn_bursts_preserve_delivery_text_and_the_next_turn() {
         seq: 1,
         ts_ms: 0,
         kind: IntentRecordKind::Queued {
+            message_id: None,
             intent_id: 1,
             origin: PromptOrigin::Operator,
             text: "ok, hello new coordinator!".to_owned(),

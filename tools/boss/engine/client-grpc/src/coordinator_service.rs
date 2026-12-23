@@ -73,7 +73,7 @@ const DEVICE_PREFIX: &str = "device:";
 enum WatchEvent {
     Shutdown,
     Interrupt,
-    Status,
+    Status(Result<(), tokio::sync::watch::error::RecvError>),
     Push(Result<Box<ChatPush>, broadcast::error::RecvError>),
 }
 
@@ -232,7 +232,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
                 let event = tokio::select! {
                     biased;
                     _ = shutdown.changed() => WatchEvent::Shutdown,
-                    _ = status.changed() => WatchEvent::Status,
+                    result = status.changed() => WatchEvent::Status(result),
                     _ = async {
                         match &mut network {
                             Some(rx) => { let _ = rx.changed().await; }
@@ -253,7 +253,10 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
                 match event {
                     WatchEvent::Shutdown => break,
                     WatchEvent::Interrupt => {}
-                    WatchEvent::Status => {}
+                    WatchEvent::Status(Ok(())) => {}
+                    WatchEvent::Status(Err(_)) => {
+                        Err(Status::unavailable("the coordinator chat service terminated"))?;
+                    }
                     WatchEvent::Push(Ok(push)) => {
                         if let Some(frame) = live_frame(service.generation_id(), *push, &mut dedupe) {
                             yield frame;
@@ -289,7 +292,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
             .await
             .map_err(|error| *error)?;
         let sources = image_sources(input.images).map_err(|error| *error)?;
-        let message_id = service
+        let accepted = service
             .send_operator_accepted(
                 input.text,
                 input.client_message_id.clone(),
@@ -300,8 +303,8 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
             .map_err(map::map_chat_error)?;
         Ok(Response::new(SendMessageResponse {
             client_message_id: input.client_message_id,
-            message_id,
-            generation_id: service.generation_id().to_owned(),
+            message_id: accepted.message_id,
+            generation_id: accepted.generation_id,
         }))
     }
 

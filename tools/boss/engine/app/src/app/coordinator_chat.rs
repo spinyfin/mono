@@ -2557,10 +2557,36 @@ mod failure_publication_tests {
         );
     }
 
+    #[derive(Default)]
+    struct RecordingTeardownTmux(std::sync::Mutex<Vec<Vec<std::ffi::OsString>>>);
+
+    #[async_trait::async_trait]
+    impl boss_tmux::CommandRunner for RecordingTeardownTmux {
+        async fn run(
+            &self,
+            _program: &std::path::Path,
+            args: &[std::ffi::OsString],
+            _cwd: Option<&std::path::Path>,
+        ) -> std::io::Result<boss_tmux::CommandOutput> {
+            self.0.lock().unwrap().push(args.to_vec());
+            Ok(boss_tmux::CommandOutput {
+                success: true,
+                code: Some(0),
+                stdout: if args.iter().any(|arg| arg == "show-environment") {
+                    "BOSS_SPAWN_TOKEN=phone-token-runtime-stop\n".to_owned()
+                } else {
+                    String::new()
+                },
+                stderr: String::new(),
+            })
+        }
+    }
+
     #[tokio::test]
     async fn app_coordinator_runtime_stop_instance_clears_slot_metadata_and_tmux_session() {
+        let runner = Arc::new(RecordingTeardownTmux::default());
         let tmux =
-            boss_tmux::Tmux::with_runner_and_socket("/usr/bin/tmux", Arc::new(SilentTmux), boss_tmux::TEST_SOCKET_PATH)
+            boss_tmux::Tmux::with_runner_and_socket("/usr/bin/tmux", runner.clone(), boss_tmux::TEST_SOCKET_PATH)
                 .unwrap();
         let (state, _dir) =
             test_server_state_with_overrides(ServerStateOverrides::builder().coordinator_tmux(tmux).build());
@@ -2612,6 +2638,13 @@ mod failure_publication_tests {
             "teardown must drop the registry slot"
         );
         assert!(state.live_coordinator_chat_service_for_instance(instance_id).is_none());
+        let calls = runner.0.lock().unwrap();
+        assert!(
+            calls.iter().any(|args| args
+                .iter()
+                .any(|arg| arg == "kill-session -t '=boss-coordinator-dev_runtime_stop'")),
+            "teardown must issue the verified session kill: {calls:?}"
+        );
     }
 
     #[tokio::test]

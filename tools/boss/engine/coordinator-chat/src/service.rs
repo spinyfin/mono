@@ -577,14 +577,14 @@ impl ChatService {
             .map(|_| ())
     }
 
-    /// Accepts a send scoped to `device_id` and returns the stable message id.
+    /// Accepts a send scoped to `device_id` and returns its original message and generation ids.
     pub async fn send_operator_accepted(
         &self,
         text: String,
         client_message_id: String,
         sources: Vec<crate::ImageSource>,
         device_id: String,
-    ) -> Result<String, ChatError> {
+    ) -> Result<crate::accepted_sends::AcceptedSend, ChatError> {
         self.send_with_acceptance(
             OperatorSend {
                 text,
@@ -597,17 +597,6 @@ impl ChatService {
             Box::new(|| {}),
         )
         .await
-    }
-
-    /// Store one image under `client_upload_id` for a later send that names it.
-    pub async fn upload_chat_image(
-        &self,
-        client_upload_id: String,
-        data: Vec<u8>,
-        filename: Option<String>,
-    ) -> Result<crate::PromptImageRef, ChatError> {
-        self.upload_chat_image_for_device(String::new(), client_upload_id, data, filename)
-            .await
     }
 
     /// Store one image scoped to the authenticated device.
@@ -637,22 +626,13 @@ impl ChatService {
         })
     }
 
-    /// Read a stored generation image by opaque id (never a filesystem path).
-    pub async fn read_chat_image(&self, image_id: String) -> Result<(Vec<u8>, crate::PromptImageRef), ChatError> {
-        let generation = self.generation.clone();
-        tokio::task::spawn_blocking(move || crate::images::read_stored(&generation, &image_id))
-            .await
-            .map_err(|error| ChatError::Storage(error.to_string()))?
-            .map_err(|_| ChatError::FailedPrecondition("chat image is not stored in this generation".to_owned()))
-    }
-
     async fn send_with_acceptance(
         &self,
         send: OperatorSend,
         thread_filter: Option<ActiveThreadFilter>,
         queue_only: bool,
         on_accept: Box<dyn FnOnce() + Send>,
-    ) -> Result<String, ChatError> {
+    ) -> Result<crate::accepted_sends::AcceptedSend, ChatError> {
         self.ask(|reply| Command::SendOperator {
             queue_only,
             thread_filter,
@@ -1022,15 +1002,13 @@ fn load_generation(generation: &Generation, redactor: CredentialRedactor) -> io:
         boss_protocol::CoordinatorChatItemKind::Message(message) => message.client_message_id.clone(),
         _ => None,
     }));
-    let mut accepted_sends = crate::accepted_sends::store_path(generation)
-        .map(|path| crate::accepted_sends::load(&path))
-        .transpose()?
-        .unwrap_or_default();
+    let mut accepted_sends = crate::accepted_sends::load_for_generation(generation)?;
     for client_message_id in &client_message_ids {
         accepted_sends
             .entry((String::new(), client_message_id.clone()))
             .or_insert_with(|| crate::accepted_sends::AcceptedSend {
                 device_id: String::new(),
+                generation_id: generation.id().to_owned(),
                 client_message_id: client_message_id.clone(),
                 digest: String::new(),
                 message_id: format!("queued:{client_message_id}"),

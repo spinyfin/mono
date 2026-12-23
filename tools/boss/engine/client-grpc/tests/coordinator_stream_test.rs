@@ -49,6 +49,7 @@ struct TestRuntime {
     stopped: Mutex<Vec<String>>,
     work_db: WorkDb,
     remote_instances: AtomicBool,
+    send_idempotency: Arc<AtomicBool>,
 }
 
 impl TestRuntime {
@@ -58,6 +59,7 @@ impl TestRuntime {
             stopped: Mutex::new(Vec::new()),
             work_db,
             remote_instances: AtomicBool::new(true),
+            send_idempotency: Arc::new(AtomicBool::new(true)),
         })
     }
 
@@ -145,7 +147,7 @@ impl CoordinatorRuntime for TestRuntime {
             live: None,
         });
         if home.live.is_none() {
-            home.live = Some(spawn_chat_in(home.dir.path()).await);
+            home.live = Some(spawn_chat_in(home.dir.path(), self.send_idempotency.clone()).await);
         }
         let live = home.live.as_ref().unwrap();
         Ok(Self::snapshot(instance_id, &live.service).await)
@@ -183,7 +185,7 @@ impl CoordinatorRuntime for TestRuntime {
         if let Some(live) = home.live.take() {
             live.service.shutdown().await;
         }
-        home.live = Some(spawn_chat_in(home.dir.path()).await);
+        home.live = Some(spawn_chat_in(home.dir.path(), self.send_idempotency.clone()).await);
         let live = home.live.as_ref().unwrap();
         Ok(Self::snapshot(instance_id, &live.service).await)
     }
@@ -308,7 +310,7 @@ impl Fixture {
     }
 }
 
-async fn spawn_chat_in(store_root: &Path) -> LiveChat {
+async fn spawn_chat_in(store_root: &Path, send_idempotency: Arc<AtomicBool>) -> LiveChat {
     std::fs::set_permissions(store_root, std::fs::Permissions::from_mode(0o700)).ok();
     let generation = GenerationStore::new(store_root.join("chat")).create().unwrap();
     let host = Arc::new(MockHost::start(
@@ -324,7 +326,12 @@ async fn spawn_chat_in(store_root: &Path) -> LiveChat {
             peer_pid: std::process::id() as i32,
         },
         redactor: CredentialRedactor::none(),
-        tuning: ServiceTuning::default(),
+        tuning: ServiceTuning {
+            strict_send_idempotency: boss_engine_coordinator_chat::turns::RuntimeGate::new(move || {
+                send_idempotency.load(Ordering::SeqCst)
+            }),
+            ..ServiceTuning::default()
+        },
     })
     .await
     .unwrap();
@@ -554,6 +561,7 @@ async fn watch_send_and_concurrent_subscribers() {
     let item_a = wait_item(&mut first).await;
     let item_b = wait_item(&mut second).await;
     assert_eq!(item_a.id, item_b.id);
+    assert_eq!(item_a.id, sent.message_id);
 
     let resume = fixture
         .coordinator
@@ -800,7 +808,7 @@ async fn permission_first_responder_cancel_and_stop() {
         .await
         .unwrap()
         .into_inner();
-    assert!(queued.message_id.starts_with("intent-"));
+    assert!(queued.message_id.starts_with("prompt-"));
     let cancel = fixture
         .coordinator
         .cancel_turn(request(
@@ -1052,6 +1060,20 @@ async fn send_retry_after_recreate_returns_the_original_message_id() {
         .unwrap()
         .into_inner();
     assert!(!sent.message_id.is_empty());
+    let host = fixture.runtime.host("main").await;
+    host.wait_for_prompt_count(1).await;
+    let service = fixture.runtime.live("main").await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let items = service.fetch(0).await.unwrap().items;
+            if items.iter().any(|item| item.id == sent.message_id) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     let recreated = fixture
         .coordinator
         .recreate_instance(request(
@@ -1080,6 +1102,7 @@ async fn send_retry_after_recreate_returns_the_original_message_id() {
         .unwrap()
         .into_inner();
     assert_eq!(retry.message_id, sent.message_id);
+    assert_eq!(retry.generation_id, sent.generation_id);
     let conflict = fixture
         .coordinator
         .send_message(request(
@@ -1094,6 +1117,24 @@ async fn send_retry_after_recreate_returns_the_original_message_id() {
         .await
         .unwrap_err();
     assert_eq!(conflict.code(), Code::AlreadyExists);
+    fixture.runtime.send_idempotency.store(false, Ordering::SeqCst);
+    let flag_off = fixture
+        .coordinator
+        .send_message(request(
+            SendMessageRequest {
+                instance_id: "main".into(),
+                client_message_id: "cm-retry".into(),
+                text: "same payload".into(),
+                images: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(flag_off.generation_id, recreated.generation_id);
+    assert_ne!(flag_off.message_id, sent.message_id);
+    fixture.runtime.host("main").await.wait_for_prompt_count(1).await;
     fixture.server.shutdown().await;
 }
 
@@ -1224,5 +1265,69 @@ async fn remote_instances_flag_off_routes_device_chat_to_main() {
         .unwrap()
         .into_inner();
     assert_eq!(ensured.instance_id, "main");
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_send_can_be_resent_after_recreate() {
+    let mut fixture = Fixture::start().await;
+    fixture.runtime.live_or_ensure("main").await.unwrap();
+    let host = fixture.runtime.host("main").await;
+    host.set_auto_reply(false);
+    let send = |id: &str| {
+        request(
+            SendMessageRequest {
+                instance_id: "main".into(),
+                client_message_id: id.into(),
+                text: id.into(),
+                images: vec![],
+            },
+            None,
+        )
+    };
+    let first = fixture
+        .coordinator
+        .send_message(send("running"))
+        .await
+        .unwrap()
+        .into_inner();
+    let host = fixture.runtime.host("main").await;
+    host.wait_for_prompt_count(1).await;
+    let queued = fixture
+        .coordinator
+        .send_message(send("queued"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(host.sent_prompts().len(), 1);
+    fixture
+        .coordinator
+        .recreate_instance(request(
+            RecreateInstanceRequest {
+                instance_id: "main".into(),
+                expected_generation_id: first.generation_id,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let resent = fixture
+        .coordinator
+        .send_message(send("queued"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(resent.generation_id, queued.generation_id);
+    assert_ne!(resent.message_id, queued.message_id);
+    let new_host = fixture.runtime.host("main").await;
+    new_host.wait_for_prompt_count(1).await;
+    let retry = fixture
+        .coordinator
+        .send_message(send("queued"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(retry.message_id, resent.message_id);
+    assert_eq!(new_host.sent_prompts().len(), 1);
     fixture.server.shutdown().await;
 }

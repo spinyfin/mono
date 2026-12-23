@@ -47,6 +47,12 @@ pub fn write_stream_atomic_with_mode(destination: &Path, reader: &mut impl Read,
 }
 
 fn write_stream_atomic_inner(destination: &Path, reader: &mut impl Read, mode: Option<u32>) -> io::Result<u64> {
+    let (staging, bytes) = stage_stream(destination, reader, mode)?;
+    fs::rename(&staging.0, destination)?;
+    Ok(bytes)
+}
+
+fn stage_stream(destination: &Path, reader: &mut impl Read, mode: Option<u32>) -> io::Result<(Staging, u64)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
@@ -76,41 +82,16 @@ fn write_stream_atomic_inner(destination: &Path, reader: &mut impl Read, mode: O
     let bytes = io::copy(reader, &mut file)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&staging.0, destination)?;
-    Ok(bytes)
+    Ok((staging, bytes))
 }
 
 /// Stage complete bytes, then publish with `link(2)` so an existing destination
 /// is left untouched (`AlreadyExists`) instead of being replaced.
 #[cfg(unix)]
 fn write_stream_atomic_no_clobber(destination: &Path, reader: &mut impl Read, mode: u32) -> io::Result<u64> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let (staging, mut file) = loop {
-        let mut name = destination.as_os_str().to_owned();
-        name.push(format!(
-            ".{}.{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let path = PathBuf::from(name);
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true).mode(mode);
-        match opts.open(&path) {
-            Ok(file) => break (Staging(path), file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let bytes = io::copy(reader, &mut file)?;
-    file.sync_all()?;
-    drop(file);
-    match fs::hard_link(&staging.0, destination) {
-        Ok(()) => Ok(bytes),
-        Err(error) => Err(error),
-    }
+    let (staging, bytes) = stage_stream(destination, reader, Some(mode))?;
+    fs::hard_link(&staging.0, destination)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]

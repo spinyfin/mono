@@ -23,7 +23,7 @@ pub mod conversation;
 pub mod history_import;
 mod images;
 pub use images::{
-    ImageSource, StoreUploadError, is_safe_image_id, opaque_image_id, read_stored, store_sources, store_upload,
+    ImageSource, StoreUploadError, is_safe_image_id, opaque_image_id, read_stored, store_sources,
     store_upload_for_device, upload_image_id,
 };
 pub mod intent;

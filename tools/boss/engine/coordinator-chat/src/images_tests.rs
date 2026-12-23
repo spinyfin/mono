@@ -244,21 +244,21 @@ fn upload_is_idempotent_for_identical_bytes_and_rejects_reuse_with_different_byt
         .create()
         .unwrap();
     let first = png(10, 10);
-    let stored = store_upload(&generation, "chip-1", first.clone(), Some("a.png".into())).unwrap();
+    let stored = store_upload_for_device(&generation, "", "chip-1", first.clone(), Some("a.png".into())).unwrap();
     assert_eq!(opaque_image_id(&stored.path), "upload-chip-1.image");
     assert_eq!(stored.filename.as_deref(), Some("a.png"));
-    let again = store_upload(&generation, "chip-1", first.clone(), None).unwrap();
+    let again = store_upload_for_device(&generation, "", "chip-1", first.clone(), None).unwrap();
     assert_eq!(again.path, stored.path);
     assert_eq!(again.filename.as_deref(), Some("a.png"));
     let (bytes, read) = read_stored(&generation, "upload-chip-1.image").unwrap();
     assert_eq!(bytes, first);
     assert_eq!(read.filename.as_deref(), Some("a.png"));
     assert_eq!(
-        store_upload(&generation, "chip-1", png(11, 11), None).unwrap_err(),
+        store_upload_for_device(&generation, "", "chip-1", png(11, 11), None).unwrap_err(),
         StoreUploadError::ContentConflict
     );
     assert!(matches!(
-        store_upload(&generation, "../escape", png(1, 1), None),
+        store_upload_for_device(&generation, "", "../escape", png(1, 1), None),
         Err(StoreUploadError::Rejected(_))
     ));
 }
@@ -270,7 +270,7 @@ fn stored_source_reuses_the_uploaded_file_without_copying() {
         .create()
         .unwrap();
     let bytes = png(8, 8);
-    store_upload(&generation, "pre", bytes.clone(), None).unwrap();
+    store_upload_for_device(&generation, "", "pre", bytes.clone(), None).unwrap();
     let stored = store_sources(
         &generation,
         3,
@@ -318,4 +318,17 @@ fn upload_is_device_scoped_and_failure_does_not_delete_reused_uploads() {
     assert_eq!(rejected[0].attachment_index, 1);
     assert!(generation.images_dir().join("upload-phone-chip-1.image").exists());
     assert!(!generation.images_dir().join("9-0.image").exists());
+}
+
+#[test]
+fn longest_upload_identity_produces_a_readable_image_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let bytes = png(3, 3);
+    let image = store_upload_for_device(&generation, &"d".repeat(128), &"u".repeat(128), bytes.clone(), None).unwrap();
+    let id = opaque_image_id(&image.path);
+    assert!(is_safe_image_id(&id));
+    assert_eq!(read_stored(&generation, &id).unwrap().0, bytes);
 }
