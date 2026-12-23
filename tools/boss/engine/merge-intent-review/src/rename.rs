@@ -90,19 +90,19 @@ fn changed_paths_with_map(
     }
 }
 
-fn preserves_identity(before: &AuthoredFile, after: &AuthoredFile, map: &HashMap<String, String>) -> bool {
+pub(super) fn preserves_identity(before: &AuthoredFile, after: &AuthoredFile, map: &HashMap<String, String>) -> bool {
     mapped_dest(before, map) == after.path
         && mapped_origin(before, map) == origin_of(after)
         && before.status == after.status
         && before.identity.is_binary == after.identity.is_binary
 }
 
-struct Pair {
-    before: Option<AuthoredFile>,
-    after: Option<AuthoredFile>,
+pub(super) struct Pair {
+    pub(super) before: Option<AuthoredFile>,
+    pub(super) after: Option<AuthoredFile>,
 }
 
-fn pair_files(
+pub(super) fn pair_files(
     before: &[AuthoredFile],
     after: &[AuthoredFile],
     map: &HashMap<String, String>,
@@ -394,7 +394,7 @@ fn is_pure_text_rename(file: &AuthoredFile) -> bool {
         && file.identity.pure_rename_verified
 }
 
-fn same_contribution(before: &AuthoredFile, after: &AuthoredFile, same_base: bool) -> bool {
+pub(super) fn same_contribution(before: &AuthoredFile, after: &AuthoredFile, same_base: bool) -> bool {
     before.status == after.status
         && before.identity.is_binary == after.identity.is_binary
         && before.lines == after.lines

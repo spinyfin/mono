@@ -23,7 +23,8 @@ pub use merge_intent::{
     MergeIntentRemediation, MergeIntentReviewClearance, MergeQueueDeparture, merge_queue_reason_keeps_request,
 };
 pub use merge_intent_continuation::{
-    MergeIntentDeltaFindingsWait, MergeIntentDeltaReviewStatus, MergeIntentReviewFixContext,
+    ActiveMergeRemediationReviewScope, MergeIntentDeltaFindingsWait, MergeIntentDeltaReviewStatus,
+    MergeIntentReviewFixContext,
 };
 pub use merge_intent_repair_evidence::MergeIntentRepairEvidenceGap;
 

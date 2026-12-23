@@ -802,7 +802,9 @@ fn review_stamp(via: &str) -> (Option<&str>, Option<&str>, bool, bool) {
         return (Some(proposal), None, false, true);
     }
     (
-        via.strip_prefix(CREATED_VIA_PR_REVIEW_PREFIX).filter(|s| !s.is_empty()),
+        via.strip_prefix(crate::review_findings_followup::CREATED_VIA_OUT_OF_DIFF_PREFIX)
+            .or_else(|| via.strip_prefix(CREATED_VIA_PR_REVIEW_PREFIX))
+            .filter(|s| !s.is_empty()),
         None,
         false,
         false,

@@ -103,12 +103,34 @@ enum VerdictHeadUpdate<'a> {
 }
 
 /// Side-effects recorded with a landed review verdict.
+#[derive(bon::Builder)]
 struct ReviewVerdictCommitExtras<'a> {
     remediating_task_id: Option<&'a str>,
+    #[builder(default)]
+    has_blocking_in_pr_revision: bool,
+    #[builder(default)]
     extra_orphan_ids: &'a [String],
+    #[builder(default)]
     held_back_finding_ids: &'a [String],
     held_back_attention_body: Option<&'a str>,
     head_update: Option<VerdictHeadUpdate<'a>>,
+}
+
+/// Finding-level remediation-diff filter resolved above storage when a standing
+/// non-automatic merge request is active on an automatic remediation head
+/// (`approved_head_sha` -> `target_sha`).
+pub struct ActiveRemediationFindingFilter<'a> {
+    pub approved_head_sha: String,
+    /// Returns `true` when `(file, location)` falls inside the remediation's
+    /// own diff between `approved_head_sha` and `target_sha`.
+    pub contains_finding: &'a (dyn Fn(&str, Option<&str>) -> bool + Send + Sync),
+}
+
+/// Policy options evaluated above storage for [`WorkDb::apply_observed_review_verdict_proposal_reporting_with_policy`].
+#[derive(Default)]
+pub struct ReviewVerdictApplyPolicy<'a> {
+    pub hold_merge_intent_for_review_fix: bool,
+    pub remediation_finding_filter: Option<ActiveRemediationFindingFilter<'a>>,
 }
 
 /// Count from one apply pass.
@@ -171,7 +193,7 @@ impl WorkDb {
             proposal_id,
             pr_checker,
             observation,
-            false,
+            ReviewVerdictApplyPolicy::default(),
             boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES,
             || {},
         )
@@ -211,7 +233,80 @@ impl WorkDb {
             proposal_id,
             pr_checker,
             observation,
-            hold_merge_intent_for_review_fix,
+            ReviewVerdictApplyPolicy {
+                hold_merge_intent_for_review_fix,
+                remediation_finding_filter: None,
+            },
+            max_review_cycles,
+            || {},
+        )
+    }
+
+    /// Apply a staged review verdict under `policy` (including optional
+    /// remediation-diff finding scoping when a standing merge request is active
+    /// on an automatic remediation head).
+    pub fn apply_observed_review_verdict_proposal_reporting_with_policy(
+        &self,
+        proposal_id: &str,
+        pr_checker: &dyn PrStateChecker,
+        observation: ReviewVerdictObservation,
+        policy: ReviewVerdictApplyPolicy<'_>,
+    ) -> Result<ReviewVerdictApplication> {
+        self.apply_observed_review_verdict_proposal_reporting_with_policy_and_max_cycles(
+            proposal_id,
+            pr_checker,
+            observation,
+            policy,
+            boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES,
+        )
+    }
+
+    /// Return the active standing merge request's remediation review scope for
+    /// a staged pre-merge `review_verdict` proposal when its batch targets an
+    /// automatic merge-flow remediation head and carries at least one finding.
+    pub fn review_verdict_active_remediation_scope(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<crate::ActiveMergeRemediationReviewScope>> {
+        let Some(proposal) = self.worker_proposal(proposal_id)? else {
+            return Ok(None);
+        };
+        if proposal.kind != ProposalKind::ReviewVerdict || proposal.state != ProposalState::Proposed {
+            return Ok(None);
+        }
+        let payload: ReviewVerdictProposalPayload = serde_json::from_str(&proposal.payload_json)?;
+        let verdict: boss_pr_review::SupervisorVerdict = serde_json::from_value(payload.verdict)?;
+        if verdict.findings.is_empty() {
+            return Ok(None);
+        }
+        let Some(batch) = self.review_batch(&payload.batch_id)? else {
+            return Ok(None);
+        };
+        if batch.explicit || batch.phase != boss_protocol::ReviewBatchPhase::PreMerge {
+            return Ok(None);
+        }
+        self.active_merge_remediation_review_scope(
+            &batch.cycle_root_id,
+            &batch.pr_url,
+            &batch.target_sha,
+            batch.producing_work_item_id.as_deref(),
+        )
+    }
+
+    /// Apply a scoped verdict with the configured review-cycle cap.
+    pub fn apply_observed_review_verdict_proposal_reporting_with_policy_and_max_cycles(
+        &self,
+        proposal_id: &str,
+        pr_checker: &dyn PrStateChecker,
+        observation: ReviewVerdictObservation,
+        policy: ReviewVerdictApplyPolicy<'_>,
+        max_review_cycles: usize,
+    ) -> Result<ReviewVerdictApplication> {
+        self.apply_observed_review_verdict_proposal_inner(
+            proposal_id,
+            pr_checker,
+            observation,
+            policy,
             max_review_cycles,
             || {},
         )
@@ -222,10 +317,11 @@ impl WorkDb {
         proposal_id: &str,
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
-        hold_merge_intent_for_review_fix: bool,
+        policy: ReviewVerdictApplyPolicy<'_>,
         max_review_cycles: usize,
         before_commit: impl FnOnce(),
     ) -> Result<ReviewVerdictApplication> {
+        let hold_merge_intent_for_review_fix = policy.hold_merge_intent_for_review_fix;
         let nothing = ReviewVerdictApplication {
             changed_pr: None,
             attentions: Vec::new(),
@@ -421,7 +517,7 @@ impl WorkDb {
         // does not. `PreMerge`/legacy title and instructions are unchanged.
         let previously_rejected_section =
             crate::review_scope_gate::render_previously_rejected_section(&previously_rejected);
-        let (title, instructions) = if batch.phase == boss_protocol::ReviewBatchPhase::PostMerge {
+        let (mut title, mut instructions) = if batch.phase == boss_protocol::ReviewBatchPhase::PostMerge {
             let title = boss_pr_review::render_post_merge_followup_title(origin, review_result.findings.len());
             let mut instructions = boss_pr_review::render_post_merge_followup_brief(
                 &review_result,
@@ -512,14 +608,129 @@ impl WorkDb {
                 tombstone_orphaned_remediation_in_tx(&tx, &existing_task.id, &now_string())?;
             }
             tombstone_scope_decision_in_tx(&tx, &batch.cycle_root_id, &proposal.id)?;
+            let via = format!("{CREATED_VIA_OUT_OF_DIFF_PREFIX}{}", proposal.id);
+            if let Some(followup) = existing_review_findings_work_item(&tx, &via)? {
+                tombstone_orphaned_remediation_in_tx(&tx, &followup.id, &now_string())?;
+            }
             tx.commit()?;
         }
+
+        // When a standing non-automatic merge request is active on an automatic
+        // merge-flow remediation head (`approved_head_sha` -> `target_sha`),
+        // only findings inside the remediation's own diff may block or end the
+        // merge request. Findings elsewhere in the PR are preserved on the
+        // verdict, surfaced as a PR comment, and—when above the revision bar—
+        // materialised as a standalone follow-up gated on the origin PR.
+        // Scope-expanding ones go to the owner's scope decision instead.
+        let active_remediation_filter = (!batch.explicit
+            && batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
+            && !stale_head
+            && !duplicate_head
+            && deletion_signoff.is_empty())
+        .then_some(policy.remediation_finding_filter.as_ref())
+        .flatten();
+
+        let mut out_of_diff_comment_findings: Vec<boss_pr_review::ReviewFinding> = Vec::new();
+        let mut out_of_diff_followup: Option<boss_pr_review::ReviewResult> = None;
+        let mut in_diff_blocking = false;
+        let mut scope_holds_merge_intent = true;
+        let mut has_out_of_diff_scoped = false;
+        let mut effective_revision_warranted = revision_warranted;
+        let mut effective_verdict_revision_warranted = original_revision_warranted;
+
+        if let Some(filter) = active_remediation_filter {
+            let mut in_diff_ordinary = Vec::new();
+            let mut out_of_diff_ordinary = Vec::new();
+            for finding in &ordinary_verdict.findings {
+                if (filter.contains_finding)(&finding.file, finding.location.as_deref()) {
+                    in_diff_ordinary.push(finding.clone());
+                } else {
+                    out_of_diff_ordinary.push(finding.clone());
+                }
+            }
+            let mut in_diff_scoped = Vec::new();
+            let mut out_of_diff_scoped = Vec::new();
+            for finding in &scoped_findings {
+                if (filter.contains_finding)(&finding.file, finding.location.as_deref()) {
+                    in_diff_scoped.push(finding.clone());
+                } else {
+                    out_of_diff_scoped.push(finding.clone());
+                }
+            }
+
+            let mut in_diff_ord_verdict = verdict.clone();
+            in_diff_ord_verdict.findings = in_diff_ordinary.clone();
+            let in_diff_ord_result = in_diff_ord_verdict.to_review_result();
+            let in_diff_ord_warranted = boss_pr_review::passes_severity_gate_with_bar(&in_diff_ord_result, bar);
+
+            let mut in_diff_rem_verdict = verdict.clone();
+            in_diff_rem_verdict.findings = in_diff_ordinary
+                .into_iter()
+                .chain(in_diff_scoped.iter().cloned())
+                .collect();
+            let in_diff_rem_result = in_diff_rem_verdict.to_review_result();
+            in_diff_blocking =
+                boss_pr_review::passes_severity_gate_with_bar(&in_diff_rem_result, bar) || !in_diff_scoped.is_empty();
+
+            // Out-of-diff scope-expanding findings are never automatic work:
+            // they stay in the owner's scope decision, which only holds the
+            // merge request when it also covers an in-diff finding.
+            let mut out_ordinary_verdict = verdict.clone();
+            out_ordinary_verdict.findings = out_of_diff_ordinary.clone();
+            let out_ordinary_result = out_ordinary_verdict.to_review_result();
+            if boss_pr_review::passes_severity_gate_with_bar(&out_ordinary_result, bar) {
+                let mut followup = remaining_result.clone();
+                followup.findings = out_ordinary_result.findings;
+                out_of_diff_followup = Some(followup);
+            }
+            scope_holds_merge_intent = !in_diff_scoped.is_empty();
+            has_out_of_diff_scoped = !out_of_diff_scoped.is_empty();
+
+            let mut out_verdict = verdict.clone();
+            out_verdict.findings = out_of_diff_ordinary.into_iter().chain(out_of_diff_scoped).collect();
+            out_of_diff_comment_findings = out_verdict.to_review_result().findings;
+
+            title = boss_pr_review::render_revision_title(origin, in_diff_ord_result.findings.len());
+            instructions = boss_pr_review::render_revision_instructions(&in_diff_ord_result, origin);
+            instructions.push_str(&previously_rejected_section);
+            if in_diff_blocking {
+                effective_revision_warranted = in_diff_ord_warranted;
+            } else {
+                effective_revision_warranted = false;
+                effective_verdict_revision_warranted = false;
+            }
+        }
+
+        let mint_out_of_diff_followup = |result: &boss_pr_review::ReviewResult, via: &str| -> Result<Task> {
+            let mut followup_instructions =
+                boss_pr_review::render_out_of_remediation_followup_provenance(&batch.pr_url);
+            followup_instructions.push_str(&boss_pr_review::render_revision_instructions(result, origin));
+            followup_instructions.push_str(&previously_rejected_section);
+            let depends_on = {
+                let conn = self.connect()?;
+                crate::dep_helpers::unfinished_origin_dependency(&conn, &batch.cycle_root_id)?
+            };
+            self.create_review_findings_followup(
+                ReviewFindingsFollowupInsert::builder()
+                    .depends_on(depends_on)
+                    .product_id(origin_task.product_id.clone())
+                    .name(boss_pr_review::render_out_of_remediation_followup_title(
+                        origin,
+                        result.findings.len(),
+                    ))
+                    .created_via(via)
+                    .description(followup_instructions)
+                    .chain_root_id(&batch.cycle_root_id)
+                    .reasoning(ReasoningMode::Standard)
+                    .build(),
+            )
+        };
 
         let remediating_task = if !deletion_signoff.is_empty() || stale_head {
             None
         } else if let Some(existing) = existing {
             Some(existing)
-        } else if revision_warranted {
+        } else if effective_revision_warranted {
             let is_pre_merge = batch.phase == boss_protocol::ReviewBatchPhase::PreMerge;
             Some(self.materialize_review_findings(
                 ReviewFindingsMaterialization {
@@ -533,8 +744,19 @@ impl WorkDb {
                 },
                 pr_checker,
             )?)
+        } else if let Some(result) = &out_of_diff_followup {
+            Some(mint_out_of_diff_followup(result, &created_via)?)
         } else {
             None
+        };
+
+        // Alongside an in-PR revision, the out-of-diff findings need their own item.
+        let separate_followup = match &out_of_diff_followup {
+            Some(result) if effective_revision_warranted && deletion_signoff.is_empty() && !stale_head => {
+                let via = format!("{CREATED_VIA_OUT_OF_DIFF_PREFIX}{}", proposal.id);
+                Some(mint_out_of_diff_followup(result, &via)?)
+            }
+            _ => None,
         };
 
         let scope_decision = if !deletion_signoff.is_empty() || stale_head || !raise_scope_decision {
@@ -542,8 +764,11 @@ impl WorkDb {
         } else {
             Some(self.raise_review_scope_gate_decision(
                 &origin_task,
-                &batch.cycle_root_id,
-                &proposal.id,
+                crate::review_scope_gate::ScopeDecisionRound {
+                    cycle_root_id: &batch.cycle_root_id,
+                    proposal_id: &proposal.id,
+                    holds_merge_intent: scope_holds_merge_intent,
+                },
                 batch.pr_number,
                 &batch.pr_url,
                 &scoped_findings,
@@ -557,7 +782,7 @@ impl WorkDb {
             REVIEW_GATE_OUTCOME_STALE_HEAD
         } else if duplicate_head && original_revision_warranted {
             REVIEW_GATE_OUTCOME_DROPPED_DUPLICATE_HEAD
-        } else if original_revision_warranted {
+        } else if effective_verdict_revision_warranted {
             REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS
         } else {
             REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
@@ -565,10 +790,12 @@ impl WorkDb {
 
         before_commit();
 
-        let extra_orphans = scope_decision
+        let extra_orphans: Vec<String> = scope_decision
             .as_ref()
-            .map(|(task, _)| vec![task.id.clone()])
-            .unwrap_or_default();
+            .map(|(task, _)| task.id.clone())
+            .into_iter()
+            .chain(separate_followup.as_ref().map(|task| task.id.clone()))
+            .collect();
         let silenced: Vec<_> = previously_rejected.iter().filter(|row| row.silenced).cloned().collect();
         let held_back_ids: Vec<String> = silenced
             .iter()
@@ -581,6 +808,9 @@ impl WorkDb {
             && !duplicate_head
             && !silenced.is_empty())
         .then(|| crate::review_scope_gate::render_held_back_attention_body(&silenced));
+        let has_blocking_in_pr_revision = remediating_task
+            .as_ref()
+            .is_some_and(|task| task.kind == boss_protocol::TaskKind::Revision);
         let (applied_ref, applied_by_this_call) = self.commit_applied_review_verdict(
             &proposal,
             &batch,
@@ -588,11 +818,12 @@ impl WorkDb {
             ReviewVerdictInput {
                 head_sha: Some(verdict.target_sha.clone()),
                 findings_count: remaining_result.findings.len() as i64,
-                revision_warranted: original_revision_warranted,
+                revision_warranted: effective_verdict_revision_warranted,
                 gate_outcome,
             },
             ReviewVerdictCommitExtras {
                 remediating_task_id: remediating_task.as_ref().map(|task| task.id.as_str()),
+                has_blocking_in_pr_revision,
                 extra_orphan_ids: &extra_orphans,
                 held_back_finding_ids: &held_back_ids,
                 held_back_attention_body: held_back_attention_body.as_deref(),
@@ -640,7 +871,44 @@ impl WorkDb {
             && deletion_signoff.is_empty();
         // Only the call that made the `proposed` -> `applied` transition carries the comment: a
         // concurrent apply of the same proposal (accept path vs sweep) must not post it twice.
-        let below_bar_comment = if comment_due && applied_by_this_call {
+        let below_bar_comment = if applied_by_this_call
+            && let Some(filter) = active_remediation_filter
+            && !out_of_diff_comment_findings.is_empty()
+        {
+            let refs: Vec<&boss_pr_review::ReviewFinding> = out_of_diff_comment_findings.iter().collect();
+            let mut body = boss_pr_review::render_out_of_remediation_diff_comment(
+                &refs,
+                &filter.approved_head_sha,
+                &verdict.target_sha,
+                boss_pr_review::OutOfRemediationDisposition {
+                    followup_created: separate_followup.is_some()
+                        || (out_of_diff_followup.is_some()
+                            && !effective_revision_warranted
+                            && remediating_task.is_some()),
+                    held_for_scope_decision: has_out_of_diff_scoped && scope_decision.is_some(),
+                    in_diff_blocking,
+                },
+            );
+            if comment_due {
+                let in_diff_below_bar: Vec<&boss_pr_review::ReviewFinding> =
+                    boss_pr_review::findings_below_bar(&review_result, bar)
+                        .into_iter()
+                        .filter(|f| (filter.contains_finding)(&f.file, f.location.as_deref()))
+                        .collect();
+                if !in_diff_below_bar.is_empty() {
+                    body.push('\n');
+                    body.push_str(&boss_pr_review::render_below_bar_comment(
+                        &in_diff_below_bar,
+                        &verdict.target_sha,
+                        bar,
+                    ));
+                }
+            }
+            Some(ReviewVerdictBelowBarComment {
+                pr_url: batch.pr_url.clone(),
+                body,
+            })
+        } else if comment_due && applied_by_this_call {
             let findings = boss_pr_review::findings_below_bar(&review_result, bar);
             (!findings.is_empty()).then(|| ReviewVerdictBelowBarComment {
                 pr_url: batch.pr_url.clone(),
@@ -828,6 +1096,7 @@ impl WorkDb {
     ) -> Result<(Option<String>, bool)> {
         let ReviewVerdictCommitExtras {
             remediating_task_id,
+            has_blocking_in_pr_revision,
             extra_orphan_ids,
             held_back_finding_ids,
             held_back_attention_body,
@@ -1012,7 +1281,7 @@ impl WorkDb {
         if batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
             && !stale_head
             && input.gate_outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
-            && remediating_task_id.is_none()
+            && !has_blocking_in_pr_revision
         {
             let _ = crate::merge_intent_continuation::approve_merge_intent_after_delta_review_in_tx(
                 &tx,
@@ -1537,7 +1806,7 @@ mod test_support {
                     proposal_id,
                     pr_checker,
                     observation,
-                    false,
+                    ReviewVerdictApplyPolicy::default(),
                     boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES,
                     before_commit,
                 )?
@@ -1644,8 +1913,11 @@ mod scope_tombstone_tests {
         let decision = db
             .raise_review_scope_gate_decision(
                 &root,
-                &root.id,
-                "proposal-example",
+                crate::review_scope_gate::ScopeDecisionRound {
+                    cycle_root_id: &root.id,
+                    proposal_id: "proposal-example",
+                    holds_merge_intent: true,
+                },
                 42,
                 "https://github.com/o/r/pull/42",
                 &[finding],

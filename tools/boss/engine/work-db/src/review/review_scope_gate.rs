@@ -92,6 +92,27 @@ pub(crate) fn migrate_review_scope_decision_pr_links(conn: &Connection) -> Resul
     Ok(())
 }
 
+/// The review round a scope decision belongs to.
+pub(crate) struct ScopeDecisionRound<'a> {
+    pub cycle_root_id: &'a str,
+    pub proposal_id: &'a str,
+    /// False when the owner's standing merge request need not wait for the answer.
+    pub holds_merge_intent: bool,
+}
+
+pub(crate) const MERGE_HOLD_MIGRATION_ID: &str = "20261223_1200_review_scope_decision_merge_hold";
+
+/// Records whether an unanswered decision keeps a standing merge request
+/// waiting. Existing rows do.
+pub(crate) fn migrate_review_scope_decision_merge_hold(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "pr_review_scope_decisions", "holds_merge_intent")? {
+        conn.execute_batch(
+            "ALTER TABLE pr_review_scope_decisions ADD COLUMN holds_merge_intent INTEGER NOT NULL DEFAULT 1",
+        )?;
+    }
+    Ok(())
+}
+
 /// Remove legacy display-only bindings; the question subject retains the link.
 pub(crate) fn migrate_scope_chore_bindings(conn: &Connection) -> Result<()> {
     conn.execute(
@@ -1100,12 +1121,16 @@ impl WorkDb {
     pub(crate) fn raise_review_scope_gate_decision(
         &self,
         origin: &Task,
-        cycle_root_id: &str,
-        proposal_id: &str,
+        round: ScopeDecisionRound<'_>,
         pr_number: i64,
         pr_url: &str,
         findings: &[ConsolidatedFinding],
     ) -> Result<(Task, Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>)> {
+        let ScopeDecisionRound {
+            cycle_root_id,
+            proposal_id,
+            holds_merge_intent,
+        } = round;
         anyhow::ensure!(
             !findings.is_empty(),
             "scope-gate decision requires at least one finding"
@@ -1123,6 +1148,16 @@ impl WorkDb {
         let pr_title = recorded_pr_title(&tx, &[origin.id.as_str(), cycle_root_id])?;
         let name = decision_title(pr_number, pr_title.as_deref().unwrap_or(&owner.name));
         let question_text = question_text(pr_number, findings.len());
+        // Task reads include the inherited product repository. Only copy an
+        // actual task override; resubmitting an inherited URL is rejected.
+        let repo_override = if query_product(&tx, &origin.product_id)?
+            .and_then(|product| product.repo_remote_url)
+            .is_some_and(|url| !url.trim().is_empty())
+        {
+            None
+        } else {
+            origin.repo_remote_url.clone()
+        };
         let chore = insert_chore_with_project_in_tx(
             &tx,
             CreateChoreInput::builder()
@@ -1134,7 +1169,7 @@ impl WorkDb {
                 .force_duplicate(true)
                 .maybe_origin_task_short_id(owner.short_id)
                 .origin_pr_number(pr_number)
-                .maybe_repo_remote_url(origin.repo_remote_url.clone())
+                .maybe_repo_remote_url(repo_override)
                 .build(),
             origin.project_id.as_deref(),
         )?;
@@ -1148,8 +1183,9 @@ impl WorkDb {
                 "INSERT OR IGNORE INTO pr_review_scope_decisions
                  (id, product_id, work_item_id, decision_task_id, proposal_id, pr_number, review_round,
                   finding_id, finding_file, finding_title, finding_key, severity, scope_reason,
-                  trigger_a, trigger_b, trigger_c, trigger_d, answer, raised_at, answered_at, pr_url, pr_title)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL, ?20, ?21)",
+                  trigger_a, trigger_b, trigger_c, trigger_d, answer, raised_at, answered_at, pr_url, pr_title,
+                  holds_merge_intent)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL, ?20, ?21, ?22)",
                 params![
                     next_id("rsd"),
                     origin.product_id,
@@ -1172,6 +1208,7 @@ impl WorkDb {
                     raised_at,
                     non_empty(pr_url),
                     pr_title.as_deref().and_then(non_empty),
+                    holds_merge_intent,
                 ],
             )?;
         }
@@ -1440,7 +1477,12 @@ mod test_support {
             pr_url: &str,
             findings: &[ConsolidatedFinding],
         ) -> Result<Task> {
-            self.raise_review_scope_gate_decision(origin, cycle_root_id, proposal_id, pr_number, pr_url, findings)
+            let round = ScopeDecisionRound {
+                cycle_root_id,
+                proposal_id,
+                holds_merge_intent: true,
+            };
+            self.raise_review_scope_gate_decision(origin, round, pr_number, pr_url, findings)
                 .map(|(task, _)| task)
         }
     }

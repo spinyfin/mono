@@ -70,6 +70,10 @@ pub(crate) fn plan_review_findings_followup(
     })
 }
 
+/// `created_via` prefix of the follow-up for out-of-remediation findings when
+/// the same verdict also files an in-PR revision under `pr_review:<proposal>`.
+pub(crate) const CREATED_VIA_OUT_OF_DIFF_PREFIX: &str = "pr_review:out-of-diff:";
+
 /// The one work item already materialised for this `pr_review:` created_via
 /// key, if any. Includes tombstoned and converted-to-followup rows so a
 /// retry remains a no-op after parent-close conversion or a merged-origin

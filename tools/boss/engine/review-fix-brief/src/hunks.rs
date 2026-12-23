@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use boss_engine_unified_patch::{HunkHeader, normalize, parse_hunk_header};
+use boss_engine_unified_patch::{HunkHeader, normalize, parse_hunk_header, parse_location_line_ranges};
 
 use crate::packet::{AnchoredHunk, FileHunkState};
 
@@ -39,102 +39,12 @@ impl LocationAnchors {
     }
 }
 
-/// Extract explicit line anchors (`L42`, `~L42`, `L42-L58`, `line 42`,
-/// `lines 42-58`, `:42`, `:42-58`) and symbol tokens from a finding's
+/// Extract explicit line anchors (see [`parse_location_line_ranges`]) and symbol tokens from a finding's
 /// `location` string.
 fn parse_location_anchors(location: Option<&str>) -> LocationAnchors {
     let Some(raw) = location.map(str::trim).filter(|s| !s.is_empty()) else {
         return LocationAnchors::default();
     };
-    let mut ranges = Vec::new();
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        // Match `~L<num>`, `L<num>`, `: <num>`/`:<num>`, or `line <num>` / `lines <num>`.
-        let line_num_start = if (bytes[i] == b'L' || bytes[i] == b'l')
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
-        {
-            if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-                Some(i + 1)
-            } else {
-                None
-            }
-        } else if bytes[i] == b'~' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-            Some(i + 1)
-        } else if bytes[i] == b':' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-            // Avoid `::` Rust paths.
-            if i > 0 && bytes[i - 1] == b':' {
-                None
-            } else {
-                Some(i + 1)
-            }
-        } else {
-            let tail = &bytes[i..];
-            let word = if tail.get(..5).is_some_and(|s| s.eq_ignore_ascii_case(b"lines")) {
-                Some(5)
-            } else if tail.get(..4).is_some_and(|s| s.eq_ignore_ascii_case(b"line")) {
-                Some(4)
-            } else {
-                None
-            };
-            if let Some(wlen) = word
-                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
-            {
-                let mut k = i + wlen;
-                while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'~') {
-                    k += 1;
-                }
-                if k < bytes.len() && (bytes[k] == b'L' || bytes[k] == b'l') {
-                    k += 1;
-                }
-                if k < bytes.len() && bytes[k].is_ascii_digit() {
-                    Some(k)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-
-        if let Some(start_idx) = line_num_start {
-            let (first, next_idx) = parse_u64_at(raw, start_idx);
-            i = next_idx;
-            if let Some(start_line) = first.filter(|&n| n > 0) {
-                let mut end_line = start_line;
-                // Check for `-<m>`, `–<m>`, `..=<m>`, `..<m>`, optionally with `L`.
-                let rest = &raw[i..];
-                let sep_len = if rest.starts_with('-') {
-                    Some(1)
-                } else if rest.starts_with('–') {
-                    Some('–'.len_utf8())
-                } else if rest.starts_with("..=") {
-                    Some(3)
-                } else if rest.starts_with("..") {
-                    Some(2)
-                } else {
-                    None
-                };
-                if let Some(slen) = sep_len {
-                    let mut k = i + slen;
-                    if k < bytes.len() && (bytes[k] == b'L' || bytes[k] == b'l') {
-                        k += 1;
-                    }
-                    if k < bytes.len() && bytes[k].is_ascii_digit() {
-                        let (second, after_second) = parse_u64_at(raw, k);
-                        if let Some(second_val) = second.filter(|&n| n >= start_line) {
-                            end_line = second_val;
-                            i = after_second;
-                        }
-                    }
-                }
-                ranges.push((start_line, end_line));
-            }
-            continue;
-        }
-        i += raw[i..].chars().next().map_or(1, char::len_utf8);
-    }
-
     let mut symbols = Vec::new();
     for token in raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
         if token.len() >= 3
@@ -151,21 +61,9 @@ fn parse_location_anchors(location: Option<&str>) -> LocationAnchors {
     }
 
     LocationAnchors {
-        line_ranges: ranges,
+        line_ranges: parse_location_line_ranges(raw),
         symbols,
     }
-}
-
-fn parse_u64_at(text: &str, start: usize) -> (Option<u64>, usize) {
-    let bytes = text.as_bytes();
-    let mut end = start;
-    while end < bytes.len() && bytes[end].is_ascii_digit() {
-        end += 1;
-    }
-    if end == start {
-        return (None, start);
-    }
-    (text[start..end].parse::<u64>().ok(), end)
 }
 
 #[derive(Debug, Clone)]

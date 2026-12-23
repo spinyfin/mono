@@ -17,7 +17,9 @@ use crate::brief::ReviewBriefPacket;
 use crate::render::{
     KILL_SWITCH_RUBRIC, MIRROR_TESTS_RUBRIC, ReviewerReportDestination, render_merged_parent_deletion_block,
 };
-use crate::types::{PrReviewContext, ReviewFindingCategory, ReviewFindingSeverity, ReviewScope};
+use crate::types::{
+    PrReviewContext, RemediationReviewContext, ReviewFinding, ReviewFindingCategory, ReviewFindingSeverity, ReviewScope,
+};
 
 /// One finding from the immediately preceding pre-merge review round.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -68,6 +70,11 @@ pub struct DeltaRereviewContext {
     /// then holds the full PR diff, and the brief says so.
     #[builder(default)]
     pub history_rewritten: bool,
+    /// Present when an automatic merge-flow remediation (conflict resolution,
+    /// rebase, or CI fix) pushed `target_sha` after a merge was requested on an
+    /// approved head. Overrides full-PR rewritten-history fallback and scopes
+    /// the review strictly to the remediation's own diff.
+    pub remediation_review: Option<RemediationReviewContext>,
 }
 
 /// Compose the initial prompt for a single-reviewer delta re-review round.
@@ -91,9 +98,18 @@ pub fn render_delta_rereviewer_initial_prompt(
         .or_else(|| pr_url.rsplit('/').next().filter(|s| !s.is_empty()).map(str::to_owned))
         .unwrap_or_else(|| pr_url.to_owned());
 
-    let last_reviewed_sha = ctx
-        .and_then(|c| c.last_reviewed_sha.as_deref())
+    let remediation = delta
+        .remediation_review
+        .as_ref()
+        .or_else(|| ctx.and_then(|c| c.remediation_review.as_ref()));
+
+    let last_reviewed_sha = remediation
+        .map(|r| r.approved_head_sha.as_str())
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ctx.and_then(|c| c.last_reviewed_sha.as_deref())
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| {
             delta
                 .prior_round
@@ -104,6 +120,17 @@ pub fn render_delta_rereviewer_initial_prompt(
         .or_else(|| delta.last_reviewed_sha.as_deref().filter(|s| !s.is_empty()));
 
     let pr_metadata_block = render_pr_metadata_block(ctx, target_sha, last_reviewed_sha);
+    if remediation.is_some() {
+        return render_remediation_delta_rereviewer_prompt(
+            brief,
+            destination,
+            scope,
+            ctx,
+            delta,
+            &pr_metadata_block,
+            repo_slug,
+        );
+    }
     let prior_findings_block = render_prior_findings_block(delta.prior_round.as_ref(), delta.history_rewritten);
     let (delta_diff_step, embedded_delta_diff_section) = render_delta_diff_sections(
         delta.delta_diff_content.as_deref(),
@@ -601,6 +628,396 @@ fn render_delta_rubric_section(scope: &ReviewScope, history_rewritten: bool) -> 
     }
 }
 
+fn render_remediation_delta_rereviewer_prompt(
+    brief: &ReviewBriefPacket,
+    destination: &ReviewerReportDestination,
+    scope: ReviewScope,
+    ctx: Option<&PrReviewContext>,
+    delta: &DeltaRereviewContext,
+    pr_metadata_block: &str,
+    repo_slug: &str,
+) -> String {
+    let brief_block = crate::brief::render_brief_packet_block(brief);
+    let target_sha = destination.target_sha.as_str();
+    let pr_url = destination.pr_url.as_str();
+    let pr_ref = ctx
+        .map(|c| c.pr_number.to_string())
+        .or_else(|| pr_url.rsplit('/').next().filter(|s| !s.is_empty()).map(str::to_owned))
+        .unwrap_or_else(|| pr_url.to_owned());
+    let rem = delta
+        .remediation_review
+        .as_ref()
+        .or_else(|| ctx.and_then(|c| c.remediation_review.as_ref()))
+        .expect("remediation context checked by caller");
+    let remediation_diff = delta.delta_diff_content.as_deref();
+    let approved_sha = rem.approved_head_sha.as_str();
+    let merged_parent_deletion_block = ctx
+        .map(|c| render_merged_parent_deletion_block(&c.merged_parent_deletions))
+        .unwrap_or_default();
+    let supersession_flag_block = ctx
+        .map(|c| crate::blocks::render_supersession_flag_block(&c.supersession_flags))
+        .unwrap_or_default();
+    let boss_construct_sweep_block = ctx
+        .map(|c| crate::blocks::render_boss_construct_sweep_block(&c.boss_construct_refs))
+        .unwrap_or_default();
+    let verdict_submission_block =
+        crate::blocks::render_verdict_submission_block(&destination.batch_id, &destination.body_path);
+    let repo_rule_precedence = crate::blocks::REPO_RULE_PRECEDENCE_GUIDANCE;
+    let rubric = render_remediation_rubric_section(&scope);
+
+    let (diff_step, embedded_section) = render_remediation_diff_sections(remediation_diff, rem, &pr_ref, repo_slug);
+
+    format!(
+        "# Automatic merge-remediation diff review\n\
+         \n\
+         You are the sole reviewer for an automatic merge-flow remediation (conflict \
+         resolution, rebase, or CI fix). A merge was already requested and approved at \
+         commit `{approved_sha}`, and the automatic remediation pushed `{target_sha}`. \
+         Your job is to review **only the remediation's own diff** — the change in this \
+         PR's authored contribution between `{approved_sha}` and `{target_sha}`, \
+         excluding changes brought in from the base branch — and submit a single \
+         structured `SupervisorVerdict` JSON directly. {BASE_BRANCH_SCOPE_NOTE}\n\
+         \n\
+         You MUST NOT change the PR in any way: no commits, no pushes, no `gh` writes, no \
+         edits to repo files or branches, no comments on GitHub. You operate **read-only** \
+         on the PR. The ONE write you make is your verdict JSON body file and the single \
+         local `\"$BOSS_BIN\" propose review-verdict` call below.\n\
+         \n\
+         ## `gh` requires `--repo` in this workspace\n\
+         \n\
+         This repo is `{repo_slug}`. `gh` cannot auto-detect the repo in a jj workspace \
+         (there is no `.git` directory at the root — only `.jj/`). Pass `--repo {repo_slug}` \
+         on every `gh` command (`gh pr view`, `gh pr diff`, `gh api`, etc.).\n\
+         \n\
+         ## PR under review\n\
+         \n\
+         {brief_block}\
+         **PR:** {pr_url}\n\
+         {pr_metadata_block}\n\
+         ## Remediation-only review scope — HARD BOUNDARY\n\
+         \n\
+         1. **Review ONLY the remediation's own diff (`{approved_sha}` → `{target_sha}`, excluding base-branch changes).** \
+            Do NOT re-review unchanged PR files or hunks that were already part of `{approved_sha}`. \
+            Do NOT carry forward or re-raise prior-round findings outside the remediation diff. \
+            {BASE_BRANCH_SCOPE_NOTE}\n\
+         2. **Verify conflict/CI repair integrity.** Check that the remediation did not introduce \
+            bugs, drop approved PR logic not superseded by the base branch, break invariants at the \
+            reconciled hunks, or weaken tests.\n\
+         \n\
+         {merged_parent_deletion_block}\
+         {supersession_flag_block}\
+         {boss_construct_sweep_block}\
+         {repo_rule_precedence}\
+         ## Review steps\n\
+         \n\
+         1. Your workspace is already checked out to `{target_sha}` — read remediation-changed \
+            files directly with `Read`, `cat`, `grep`, etc.\n\
+         {diff_step}\
+         3. Restrict every finding strictly to files and hunks modified by the remediation.\n\
+         4. Submit your `SupervisorVerdict` JSON using **Required output** below.\n\
+         \n\
+         {embedded_section}\
+         {rubric}\n\
+         ## Scope gate\n\
+         \n\
+         {scope_gate_guidance}\n\
+         {scope_disposition_guidance}\n\
+         \n\
+         ## `revision_warranted`\n\
+         \n\
+         Set to `true` when there is at least one finding **inside the remediation diff** at \
+         `critical`/`high` severity, or any finding inside the remediation diff with \
+         `category: \"regression\"`, `\"duplication\"`, `\"deferred_scope\"`, or `\"agent_isms\"`, \
+         at medium severity or above. Set to `false` when the remediation diff is clean (or has \
+         only `medium`/`low` non-gating observations).\n\
+         \n\
+         {verdict_submission_block}\
+         \n\
+         This is static analysis only. Do not run builds, tests, formatters, generators, or\n\
+         executable code.\n\
+         \n\
+         Schema:\n\
+         \n\
+         ```jsonc\n\
+         {{\n\
+           \"batch_id\": \"{batch_id}\",\n\
+           \"pr_url\": \"{pr_url}\",\n\
+           \"target_sha\": \"{target_sha}\",\n\
+           \"phase\": \"pre_merge\",\n\
+           \"summary\": \"<concise assessment of the remediation diff>\",\n\
+           \"revision_warranted\": false,\n\
+           \"findings\": [\n\
+             {{\n\
+               \"id\": \"C1\",\n\
+               \"severity\": \"critical | high | medium | low\",\n\
+               \"category\": \"correctness | regression | architecture | readability | tests | edgecase | duplication | deferred_scope | agent_isms\",\n\
+               \"confidence\": \"high | medium | low\",\n\
+               \"file\": \"path/to/file.rs\",\n\
+               \"location\": \"fn foo, ~L42\",\n\
+               \"title\": \"<short scannable title>\",\n\
+               \"detail\": \"<concrete description + what to change>\",\n\
+               \"sources\": [\"claude\"]\n\
+             }}\n\
+           ],\n\
+           \"contradictions\": []\n\
+         }}\n\
+         ```\n\
+         \n\
+         `findings` may be empty when the remediation diff is clean. `contradictions` is always \
+         `[]` here. Give every finding a unique `id` (`C1`, `C2`, ...); `sources` on every \
+         finding must be exactly `[\"claude\"]`; omit `location` when it does not apply; omit \
+         `rejected`.\n",
+        approved_sha = approved_sha,
+        target_sha = target_sha,
+        repo_slug = repo_slug,
+        brief_block = brief_block,
+        pr_url = pr_url,
+        pr_metadata_block = pr_metadata_block,
+        merged_parent_deletion_block = merged_parent_deletion_block,
+        supersession_flag_block = supersession_flag_block,
+        boss_construct_sweep_block = boss_construct_sweep_block,
+        repo_rule_precedence = repo_rule_precedence,
+        diff_step = diff_step,
+        embedded_section = embedded_section,
+        rubric = rubric,
+        scope_gate_guidance = crate::scope_gate_prompt::SCOPE_GATE_GUIDANCE,
+        scope_disposition_guidance = crate::scope_gate_prompt::SCOPE_DISPOSITION_GUIDANCE,
+        verdict_submission_block = verdict_submission_block,
+        batch_id = destination.batch_id,
+    )
+}
+
+pub(crate) fn render_remediation_diff_sections(
+    diff: Option<&str>,
+    rem: &RemediationReviewContext,
+    pr_ref: &str,
+    repo_slug: &str,
+) -> (String, String) {
+    let approved_ref = rem
+        .approved_hunks_reference
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|ref_block| {
+            format!(
+                "### Approved PR hunks replaced or omitted in repaired head\n\n\
+                 For reference against `{}`:\n\n{ref_block}\n\n",
+                rem.approved_head_sha
+            )
+        })
+        .unwrap_or_default();
+
+    if let Some(diff) = diff.filter(|d| !d.trim().is_empty()) {
+        let step = "2. The remediation's own diff (excluding base-branch changes and untouched PR files) \
+                    is pre-embedded in **Remediation diff** below — do NOT fetch or review the full PR diff.\n"
+            .to_owned();
+        let section = format!(
+            "## Remediation diff (excluding base-branch changes)\n\n\
+             Changes in this PR's authored contribution between `{}` and `{}` \
+             (excluding unchanged PR hunks and base-branch updates). {BASE_BRANCH_SCOPE_NOTE}\n\n\
+             ```diff\n{diff}\n```\n\n\
+             {approved_ref}",
+            rem.approved_head_sha, rem.target_sha
+        );
+        return (step, section);
+    }
+
+    if rem.diff_computed && rem.changed_files.is_empty() {
+        let step = "2. Deterministic comparison found **zero authored PR changes** between the approved \
+                    commit and the repaired commit outside base-branch updates and generated lockfiles.\n"
+            .to_owned();
+        let section = format!(
+            "## Remediation diff (excluding base-branch changes)\n\n\
+             No authored PR lines changed between `{}` and `{}` outside base-branch updates and \
+             generated lockfile regenerations. Unless a merged-parent deletion block above names a \
+             regression, report clean (`findings: []`, `revision_warranted: false`).\n\n\
+             {approved_ref}",
+            rem.approved_head_sha, rem.target_sha
+        );
+        return (step, section);
+    }
+
+    let files_clause = if rem.changed_files.is_empty() {
+        String::new()
+    } else {
+        let list = rem
+            .changed_files
+            .iter()
+            .map(|f| format!("`{f}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" Restrict your inspection to remediation-changed files: {list}.")
+    };
+    let step = format!(
+        "2. Compare the PR's authored changes at `{}` vs `{}` (each against its own merge base \
+         via `gh pr view {pr_ref} --repo {repo_slug}` / `gh api repos/{repo_slug}/compare/<base>...<head>`), \
+         excluding changes brought in by the base branch.{files_clause} {BASE_BRANCH_SCOPE_NOTE}\n",
+        rem.approved_head_sha, rem.target_sha
+    );
+    (step, approved_ref)
+}
+
+fn render_remediation_rubric_section(scope: &ReviewScope) -> String {
+    match scope {
+        ReviewScope::Code => format!(
+            "## Remediation diff rubric — code PR\n\
+             \n\
+             Apply a **high bar** strictly to the remediation diff: push back only on real \
+             problems introduced by or inside the remediation, not stylistic preferences or \
+             pre-existing PR code. {BASE_BRANCH_SCOPE_NOTE}\n\
+             \n\
+             Check the remediation diff for:\n\
+             \n\
+             - **Correctness and edge cases** (`correctness`, `edgecase`) — bugs, broken \
+               invariants, mishandled errors, or races introduced by the conflict/CI fix.\n\
+             - **Regressions and dropped PR logic** (`regression`) — approved PR changes or \
+               merged-parent surfaces dropped by the remediation without base-branch supersession.\n\
+             - **Duplication** (`duplication`) — duplicate definitions or left-behind copies \
+               created while resolving a move/refactor conflict.\n\
+             - **Agent-isms** (`agent_isms`) — bare Boss work-item ids (`T<n>`/`P<n>`), actor \
+               references, or lineage-narrating comments added in the remediation diff.\n\
+             - **Tests** (`tests`) — weakened, deleted, or newly ignored tests in the remediation.\n\
+             {MIRROR_TESTS_RUBRIC}\
+             {KILL_SWITCH_RUBRIC}"
+        ),
+        ReviewScope::DocsOnly => format!(
+            "## Remediation diff rubric — docs-only PR\n\
+             \n\
+             Apply the **light rubric** strictly to the remediation diff — skip code-review \
+             concerns and untouched sections. {BASE_BRANCH_SCOPE_NOTE}\n\
+             \n\
+             - Confirm the remediation did not drop approved content or corrupt markdown structure.\n"
+        ),
+    }
+}
+
+/// Scope block injected into batch leaf / legacy reviewer prompts when reviewing
+/// an automatic merge-flow remediation head while a merge request stands.
+pub fn render_batch_remediation_scope_block(rem: &RemediationReviewContext, diff_embedded: bool) -> String {
+    let availability = if diff_embedded {
+        "The embedded diff and file list are scoped to this remediation diff."
+    } else if rem.diff_computed && rem.changed_files.is_empty() {
+        "Deterministic comparison found zero authored PR changes outside base-branch updates and generated lockfiles (see Review step 2 below)."
+    } else {
+        "Follow Review step 2 below to compare the PR's authored changes (each against its own merge base)."
+    };
+    let files_note = if rem.diff_computed && rem.changed_files.is_empty() {
+        "No authored PR files changed outside base-branch updates and generated lockfile regenerations.\n\n".to_owned()
+    } else if !rem.changed_files.is_empty() {
+        let list = rem
+            .changed_files
+            .iter()
+            .map(|f| format!("- `{f}`"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "**Remediation-changed files ({}):**\n{list}\n\n",
+            rem.changed_files.len()
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "## Automatic merge-remediation diff scope — HARD BOUNDARY\n\
+         \n\
+         A merge was already requested and approved at commit `{approved}`. An automatic \
+         merge-flow remediation (conflict resolution, rebase, or CI fix) pushed `{target}`.\n\
+         \n\
+         - **Review ONLY the remediation's own diff** between `{approved}` and `{target}` \
+           (excluding changes brought in from the base branch). {availability}\n\
+         - **Do NOT review or raise findings on untouched PR files or hunks** from `{approved}`, \
+           and do NOT re-raise prior-round findings outside the remediation diff.\n\
+         - {BASE_BRANCH_SCOPE_NOTE}\n\
+         \n\
+         {files_note}",
+        approved = rem.approved_head_sha,
+        target = rem.target_sha,
+    )
+}
+
+/// Scope block injected into the batch supervisor consolidation prompt when
+/// consolidating leaf reports for an automatic merge-flow remediation head.
+pub fn render_supervisor_remediation_scope_block(rem: &RemediationReviewContext) -> String {
+    let files_note = if rem.diff_computed && rem.changed_files.is_empty() {
+        "Deterministic comparison found **no authored PR file changes** outside base-branch updates \
+         and generated lockfiles. Valid leaf findings outside that diff must still be retained.\n\n"
+            .to_owned()
+    } else if !rem.changed_files.is_empty() {
+        let list = rem
+            .changed_files
+            .iter()
+            .map(|f| format!("`{f}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("**Remediation-changed files:** {list}\n\n")
+    } else {
+        String::new()
+    };
+    format!(
+        "## Automatic merge-remediation consolidation scope — HARD BOUNDARY\n\
+         \n\
+         A merge was already requested at commit `{approved}` before an automatic remediation \
+         (conflict resolution, rebase, or CI fix) pushed `{target}`. Keep every valid leaf finding \
+         in `findings` regardless of location, including untouched PR and base-branch code. \
+         Do not reject a finding because it is outside the remediation diff. The engine decides \
+         which findings block this merge and surfaces out-of-diff findings separately. {files_note}",
+        approved = rem.approved_head_sha,
+        target = rem.target_sha,
+    )
+}
+
+/// What happened to the findings outside the automatic remediation diff.
+#[derive(Debug, Clone, Copy)]
+pub struct OutOfRemediationDisposition {
+    /// A standalone follow-up work item carries the ordinary findings.
+    pub followup_created: bool,
+    /// The scope-expanding findings are held for an owner decision.
+    pub held_for_scope_decision: bool,
+    /// Findings inside the remediation diff block the merge request.
+    pub in_diff_blocking: bool,
+}
+
+/// Render the PR comment surfacing findings raised outside the automatic
+/// remediation diff while an owner's merge request was active.
+pub fn render_out_of_remediation_diff_comment(
+    findings: &[&ReviewFinding],
+    approved_head: &str,
+    head_sha: &str,
+    disposition: OutOfRemediationDisposition,
+) -> String {
+    let reviewed = crate::render::format_reviewed_sha_suffix(head_sha);
+    let approved_note = if approved_head.is_empty() {
+        String::new()
+    } else {
+        format!(" (approved at `{approved_head}`)")
+    };
+    let effect_note = if disposition.in_diff_blocking {
+        "they are not what is blocking the merge request. Findings inside the remediation's own diff are handled separately."
+    } else {
+        "they did not cancel or block the merge request."
+    };
+    let followup_note = if disposition.followup_created {
+        " A standalone follow-up work item was created to address them after this PR lands."
+    } else {
+        ""
+    };
+    let decision_note = if disposition.held_for_scope_decision {
+        " Findings that would expand the PR's scope are not part of any follow-up; they are held for an owner scope decision."
+    } else {
+        ""
+    };
+    let mut out = format!(
+        "Automated review{reviewed} noted {} finding(s) outside the automatic remediation diff \
+         while a merge request{approved_note} was active. Because they are outside the \
+         remediation's own diff, {effect_note}{followup_note}{decision_note}\n\n",
+        findings.len()
+    );
+    for f in findings {
+        out.push_str(&crate::render::format_comment_finding_bullet(f, true));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -950,6 +1367,77 @@ mod tests {
         assert!(
             !full_prompt.contains("(`category: \"tests\"`)\n\n- **Runtime kill switches**"),
             "full-PR rubric should not insert a blank line between mirror-tests and kill-switch bullets"
+        );
+    }
+}
+
+#[cfg(test)]
+mod remediation_scope_tests {
+    use super::*;
+
+    #[test]
+    fn consolidation_preserves_valid_out_of_diff_leaf_findings_even_for_empty_diff() {
+        let rem = RemediationReviewContext::builder()
+            .approved_head_sha("approved")
+            .target_sha("repaired")
+            .diff_computed(true)
+            .build();
+        let prompt = render_supervisor_remediation_scope_block(&rem);
+        assert!(prompt.contains("Keep every valid leaf finding"));
+        assert!(prompt.contains("including untouched PR and base-branch code"));
+        assert!(prompt.contains("engine decides"));
+        assert!(!prompt.contains("Reject any leaf finding"));
+    }
+
+    #[test]
+    fn batch_diff_instructions_distinguish_embedded_empty_and_unavailable() {
+        let mut rem = RemediationReviewContext::builder()
+            .approved_head_sha("approved")
+            .target_sha("repaired")
+            .approved_hunks_reference("@@ -10,2 +10,3 @@\n+approved_only();")
+            .diff_computed(true)
+            .build();
+        let empty = render_batch_remediation_scope_block(&rem, false);
+        assert!(empty.contains("zero authored PR changes"));
+        assert!(!empty.contains("embedded diff and file list are scoped"));
+        assert!(!empty.contains("<PR>"));
+        assert!(!empty.contains("<owner/repo>"));
+        assert!(!empty.contains("2. "));
+        rem.diff_computed = false;
+        let unavailable = render_batch_remediation_scope_block(&rem, false);
+        assert!(unavailable.contains("Review step 2"));
+        assert!(!unavailable.contains("embedded diff and file list are scoped"));
+        assert!(!unavailable.contains("<PR>"));
+        assert!(!unavailable.contains("<owner/repo>"));
+        assert!(!unavailable.contains("2. "));
+        rem.changed_files.push("src/fix.rs".into());
+        assert!(render_batch_remediation_scope_block(&rem, true).contains("embedded diff and file list are scoped"));
+
+        // Full batch prompt renders the real repo/PR in Review step 2 and emits approved_hunks_reference once.
+        let ctx = PrReviewContext::builder()
+            .pr_number(42)
+            .base_sha("base-sha")
+            .head_sha("repaired")
+            .changed_files(vec!["src/fix.rs".into()])
+            .remediation_review(rem)
+            .build();
+        let full_prompt = crate::render::render_reviewer_initial_prompt(
+            &ReviewBriefPacket::from_task("Fix conflict", "Resolve conflict."),
+            "https://github.com/org/repo/pull/42",
+            "/tmp/out.json",
+            ReviewScope::Code,
+            Some(&ctx),
+            "org/repo",
+        );
+        assert!(!full_prompt.contains("<PR>"), "{full_prompt}");
+        assert!(!full_prompt.contains("<owner/repo>"), "{full_prompt}");
+        assert!(full_prompt.contains("gh pr view 42 --repo org/repo"), "{full_prompt}");
+        assert_eq!(
+            full_prompt
+                .matches("### Approved PR hunks replaced or omitted in repaired head")
+                .count(),
+            1,
+            "approved_hunks_reference must be rendered once:\n{full_prompt}"
         );
     }
 }

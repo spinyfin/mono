@@ -171,6 +171,14 @@ pub trait DeltaDiffSource: std::fmt::Debug + Send + Sync {
     async fn fetch_delta_history(&self, repo_slug: &str, last_sha: &str, target_sha: &str) -> DeltaHistory;
     async fn fetch_compare_diff(&self, repo_slug: &str, last_sha: &str, target_sha: &str) -> Option<String>;
     async fn fetch_pr_diff(&self, pr_url: &str) -> Option<String>;
+    async fn fetch_remediation_diff(
+        &self,
+        _pr_url: &str,
+        _approved_sha: &str,
+        _target_sha: &str,
+    ) -> Option<boss_engine_merge_intent_review::RemediationDiff> {
+        None
+    }
 }
 
 /// Fetch authoritative PR metadata for a reviewer worker's initial prompt.
@@ -288,6 +296,7 @@ async fn fetch_pr_review_context(pr_url: &str) -> Option<crate::pr_review::PrRev
         // deletion tripwire for conflict-resolution reviews — incident-002).
         merged_parent_deletions: Vec::new(),
         boss_construct_refs,
+        remediation_review: None,
     })
 }
 
@@ -655,6 +664,17 @@ pub fn render_batch_supervisor_prompt(
     destination: &crate::pr_review::ReviewerReportDestination,
     repo_slug: &str,
 ) -> anyhow::Result<String> {
+    render_batch_supervisor_prompt_with_remediation(work_db, cycle_root_id, review_brief, destination, repo_slug, None)
+}
+
+fn render_batch_supervisor_prompt_with_remediation(
+    work_db: &WorkDb,
+    cycle_root_id: &str,
+    review_brief: &crate::pr_review::ReviewBriefPacket,
+    destination: &crate::pr_review::ReviewerReportDestination,
+    repo_slug: &str,
+    remediation_review: Option<&crate::pr_review::RemediationReviewContext>,
+) -> anyhow::Result<String> {
     let reports = load_batch_leaf_reports(work_db, cycle_root_id, &destination.batch_id)
         .context("loading accepted leaf reports for supervisor prompt")?;
     let mut configured_roles = work_db
@@ -663,12 +683,13 @@ pub fn render_batch_supervisor_prompt(
         .filter_map(|member| crate::pr_review::SupervisorSourceRole::from_member_role(member.role))
         .collect::<Vec<_>>();
     configured_roles.dedup();
-    Ok(crate::pr_review::render_supervisor_initial_prompt(
+    Ok(crate::pr_review::render_supervisor_initial_prompt_with_remediation(
         review_brief,
         destination,
         &reports,
         &configured_roles,
         repo_slug,
+        remediation_review,
     ))
 }
 
@@ -1578,12 +1599,48 @@ pub async fn compose_worker_spawn(
             // history rather than resetting for every fresh revision task
             // row — see `WorkDb::review_cycle_root_id`.
             let cycle_root_id = work_db.review_cycle_root_id(&execution.work_item_id);
-            let delta_review_approved_head = member_and_batch.as_ref().and_then(|(_, batch)| {
-                work_db
-                    .active_delta_review_approved_head(&cycle_root_id, &batch.target_sha)
-                    .ok()
-                    .flatten()
-            });
+            let remediation_diff_review_enabled = feature_flags
+                .as_deref()
+                .is_none_or(|flags| flags.is_enabled(crate::feature_flags::MERGE_INTENT_REMEDIATION_DIFF_REVIEW_FLAG));
+            let target_sha_for_scope = member_and_batch
+                .as_ref()
+                .filter(|(_, batch)| !batch.explicit && batch.phase == boss_protocol::ReviewBatchPhase::PreMerge)
+                .map(|(_, batch)| batch.target_sha.as_str())
+                .or_else(|| {
+                    member_and_batch
+                        .is_none()
+                        .then(|| pr_review_context.as_ref().map(|ctx| ctx.head_sha.as_str()))
+                        .flatten()
+                });
+            let producing_id_for_scope = member_and_batch
+                .as_ref()
+                .and_then(|(_, batch)| batch.producing_work_item_id.as_deref());
+            let remediation_review_scope = if remediation_diff_review_enabled {
+                target_sha_for_scope.and_then(|target_sha| {
+                    work_db
+                        .active_merge_remediation_review_scope(
+                            &cycle_root_id,
+                            pr_url,
+                            target_sha,
+                            producing_id_for_scope,
+                        )
+                        .ok()
+                        .flatten()
+                })
+            } else {
+                None
+            };
+            let delta_review_approved_head = remediation_review_scope
+                .as_ref()
+                .map(|scope| scope.approved_head_sha.clone())
+                .or_else(|| {
+                    member_and_batch.as_ref().and_then(|(_, batch)| {
+                        work_db
+                            .active_delta_review_approved_head(&cycle_root_id, &batch.target_sha)
+                            .ok()
+                            .flatten()
+                    })
+                });
             let last_reviewed_sha = delta_review_approved_head.or_else(|| {
                 work_db
                     .get_task_review_cycle_state(&cycle_root_id)
@@ -1601,6 +1658,7 @@ pub async fn compose_worker_spawn(
                     head_sha = %ctx.head_sha,
                     changed_files = ctx.changed_files.len(),
                     last_reviewed_sha = ?ctx.last_reviewed_sha,
+                    remediation_scoped = remediation_review_scope.is_some(),
                     "pr_review execution: pre-fetched PR metadata for reviewer context",
                 );
             } else {
@@ -1612,15 +1670,135 @@ pub async fn compose_worker_spawn(
             }
             let diff_plan = review_diff_fetch_plan(pr_url, batch_member.as_ref().map(|member| member.role));
             let diff_args: Vec<&str> = diff_plan.gh_args.iter().map(String::as_str).collect();
-            // For a single-reviewer delta re-review round, fetch only the
-            // compare diff since `last_reviewed_sha` instead of the full PR
-            // diff. Other reviewer paths keep fetching the full PR diff
-            // unconditionally (independent of max_embed_diff_lines) so the
-            // mechanical Boss-construct sweep below always runs, even when
-            // diff embedding is disabled via BOSS_MAX_EMBED_DIFF_LINES=0.
             let mut delta_diff_content: Option<String> = None;
             let mut delta_history_rewritten = false;
-            if let Some(ref target_sha) = solo_delta_target_sha {
+            let mut remediation_review_ctx: Option<crate::pr_review::RemediationReviewContext> = None;
+
+            if pr_review_context.is_none()
+                && remediation_review_scope.is_some()
+                && let Some((_, batch)) = member_and_batch.as_ref()
+                && let Ok(pr_number) = u64::try_from(batch.pr_number)
+            {
+                pr_review_context = Some(
+                    crate::pr_review::PrReviewContext::builder()
+                        .pr_number(pr_number)
+                        .base_sha(batch.base_sha.clone())
+                        .head_sha(batch.target_sha.clone())
+                        .changed_files(batch.classification.changed_files.clone())
+                        .maybe_last_reviewed_sha(last_reviewed_sha.clone())
+                        .build(),
+                );
+            }
+
+            if let Some(ref rem_scope) = remediation_review_scope {
+                let fetched_rem_diff = match delta_diff_source.as_deref() {
+                    Some(src) => {
+                        src.fetch_remediation_diff(pr_url, &rem_scope.approved_head_sha, &rem_scope.target_sha)
+                            .await
+                    }
+                    None => boss_engine_merge_intent_review::load_remediation_diff(
+                        pr_url,
+                        &rem_scope.approved_head_sha,
+                        &rem_scope.target_sha,
+                    )
+                    .await
+                    .ok(),
+                };
+                if let Some(rem_diff) = fetched_rem_diff {
+                    let rem_ctx = crate::pr_review::RemediationReviewContext::builder()
+                        .approved_head_sha(rem_scope.approved_head_sha.clone())
+                        .target_sha(rem_scope.target_sha.clone())
+                        .changed_files(rem_diff.changed_files.clone())
+                        .maybe_approved_hunks_reference(
+                            (!rem_diff.approved_hunks_reference.trim().is_empty())
+                                .then(|| rem_diff.approved_hunks_reference.clone()),
+                        )
+                        .diff_computed(true)
+                        .build();
+                    let prompt_diff = rem_diff.rendered_prompt_diff();
+                    if let Some(ref mut ctx) = pr_review_context {
+                        ctx.changed_files = rem_diff.changed_files.clone();
+                        ctx.boss_construct_refs.clear();
+                        if !prompt_diff.is_empty() {
+                            let diff_hits = crate::boss_construct_scan::scan_diff_added_lines(&prompt_diff);
+                            ctx.boss_construct_refs
+                                .extend(crate::boss_construct_scan::hit_lines(&diff_hits));
+                        }
+                        if solo_delta_target_sha.is_none() && !prompt_diff.is_empty() {
+                            ctx.diff_content = crate::pr_review::bounded_review_diff(
+                                &prompt_diff,
+                                max_embed_diff_lines,
+                                diff_plan.exclude_lockfiles,
+                            );
+                        }
+                        ctx.remediation_review = Some(rem_ctx.clone());
+                    }
+                    if solo_delta_target_sha.is_some() && !prompt_diff.is_empty() {
+                        let line_count = prompt_diff.lines().count() as u64;
+                        if max_embed_diff_lines > 0 && line_count <= max_embed_diff_lines {
+                            delta_diff_content = Some(prompt_diff);
+                        }
+                    }
+                    remediation_review_ctx = Some(rem_ctx);
+                } else {
+                    let rem_ctx = crate::pr_review::RemediationReviewContext::builder()
+                        .approved_head_sha(rem_scope.approved_head_sha.clone())
+                        .target_sha(rem_scope.target_sha.clone())
+                        .diff_computed(false)
+                        .build();
+                    let linear_fallback = if let Some(slug) = parsed_repo_slug.as_deref() {
+                        let history = match delta_diff_source.as_deref() {
+                            Some(src) => {
+                                src.fetch_delta_history(slug, &rem_scope.approved_head_sha, &rem_scope.target_sha)
+                                    .await
+                            }
+                            None => {
+                                fetch_delta_history(slug, &rem_scope.approved_head_sha, &rem_scope.target_sha).await
+                            }
+                        };
+                        if history == DeltaHistory::Linear {
+                            match delta_diff_source.as_deref() {
+                                Some(src) => {
+                                    src.fetch_compare_diff(slug, &rem_scope.approved_head_sha, &rem_scope.target_sha)
+                                        .await
+                                }
+                                None => {
+                                    fetch_compare_diff(slug, &rem_scope.approved_head_sha, &rem_scope.target_sha).await
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ref mut ctx) = pr_review_context {
+                        ctx.boss_construct_refs.clear();
+                        if let Some(ref diff) = linear_fallback {
+                            let diff_hits = crate::boss_construct_scan::scan_diff_added_lines(diff);
+                            ctx.boss_construct_refs
+                                .extend(crate::boss_construct_scan::hit_lines(&diff_hits));
+                            if solo_delta_target_sha.is_none() {
+                                ctx.diff_content = crate::pr_review::bounded_review_diff(
+                                    diff,
+                                    max_embed_diff_lines,
+                                    diff_plan.exclude_lockfiles,
+                                );
+                            }
+                        }
+                        ctx.remediation_review = Some(rem_ctx.clone());
+                    }
+                    if solo_delta_target_sha.is_some()
+                        && let Some(diff) = linear_fallback
+                    {
+                        let line_count = diff.lines().count() as u64;
+                        if max_embed_diff_lines > 0 && line_count <= max_embed_diff_lines {
+                            delta_diff_content = Some(diff);
+                        }
+                    }
+                    remediation_review_ctx = Some(rem_ctx);
+                }
+            } else if let Some(ref target_sha) = solo_delta_target_sha {
                 if let (Some(slug), Some(last_sha)) = (
                     parsed_repo_slug.as_deref(),
                     last_reviewed_sha.as_deref().filter(|s| !s.is_empty()),
@@ -1679,7 +1857,10 @@ pub async fn compose_worker_spawn(
                     }
                 }
             } else if let Some(ref mut ctx) = pr_review_context
-                && let Some(diff) = fetch_pr_diff(pr_url, &diff_args).await
+                && let Some(diff) = match delta_diff_source.as_deref() {
+                    Some(src) => src.fetch_pr_diff(pr_url).await,
+                    None => fetch_pr_diff(pr_url, &diff_args).await,
+                }
             {
                 // Mechanical assist for the agent-isms "Boss-construct
                 // references" sub-rule: sweep the diff's added lines for bare
@@ -1780,13 +1961,16 @@ pub async fn compose_worker_spawn(
                 None => None,
             };
             let prompt = match report_destination.as_ref() {
-                Some((ReviewBatchMemberRole::Supervisor, _, destination)) => render_batch_supervisor_prompt(
-                    work_db,
-                    &cycle_root_id,
-                    &review_brief,
-                    destination,
-                    &reviewer_repo_slug,
-                )?,
+                Some((ReviewBatchMemberRole::Supervisor, _, destination)) => {
+                    render_batch_supervisor_prompt_with_remediation(
+                        work_db,
+                        &cycle_root_id,
+                        &review_brief,
+                        destination,
+                        &reviewer_repo_slug,
+                        remediation_review_ctx.as_ref(),
+                    )?
+                }
                 Some((ReviewBatchMemberRole::PostMergeReviewer, _, destination)) => {
                     crate::pr_review::render_post_merge_reviewer_initial_prompt(
                         &review_brief,
@@ -1800,21 +1984,25 @@ pub async fn compose_worker_spawn(
                     )
                 }
                 Some((_, true, destination)) => {
-                    let prior_round = match work_db.latest_prior_pre_merge_review_round(
-                        &cycle_root_id,
-                        &destination.pr_url,
-                        Some(&destination.batch_id),
-                    ) {
-                        Ok(round) => round,
-                        Err(err) => {
-                            tracing::warn!(
-                                execution_id = %execution.id,
-                                batch_id = %destination.batch_id,
-                                cycle_root_id = %cycle_root_id,
-                                ?err,
-                                "pr_review execution: failed to load prior round findings for delta re-review brief",
-                            );
-                            None
+                    let prior_round = if remediation_review_ctx.is_some() {
+                        None
+                    } else {
+                        match work_db.latest_prior_pre_merge_review_round(
+                            &cycle_root_id,
+                            &destination.pr_url,
+                            Some(&destination.batch_id),
+                        ) {
+                            Ok(round) => round,
+                            Err(err) => {
+                                tracing::warn!(
+                                    execution_id = %execution.id,
+                                    batch_id = %destination.batch_id,
+                                    cycle_root_id = %cycle_root_id,
+                                    ?err,
+                                    "pr_review execution: failed to load prior round findings for delta re-review brief",
+                                );
+                                None
+                            }
                         }
                     };
                     let delta_ctx = crate::pr_review::DeltaRereviewContext::builder()
@@ -1822,6 +2010,7 @@ pub async fn compose_worker_spawn(
                         .maybe_delta_diff_content(delta_diff_content)
                         .history_rewritten(delta_history_rewritten)
                         .maybe_last_reviewed_sha(last_reviewed_sha)
+                        .maybe_remediation_review(remediation_review_ctx)
                         .build();
                     crate::pr_review::render_delta_rereviewer_initial_prompt(
                         &review_brief,

@@ -68,6 +68,34 @@ pub struct PrReviewContext {
     /// the caller; empty here by default.
     #[builder(default)]
     pub boss_construct_refs: Vec<String>,
+    /// Active merge-remediation scoping metadata when a merge request already
+    /// stands for an approved commit and an automatic remediation (conflict
+    /// resolution, rebase, or CI fix) produced this head.
+    pub remediation_review: Option<RemediationReviewContext>,
+}
+
+/// Scoping metadata when a pre-merge review runs on an automatic remediation
+/// head (`conflict_resolution`, rebase, or `ci_fix`) while a standing merge
+/// request is active for `approved_head_sha`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, bon::Builder)]
+#[builder(on(String, into))]
+pub struct RemediationReviewContext {
+    /// Commit SHA approved when the merge was requested.
+    pub approved_head_sha: String,
+    /// Repaired commit SHA produced by the automatic remediation.
+    pub target_sha: String,
+    /// Repo-relative paths whose authored PR contribution changed in the
+    /// remediation (excluding base-branch updates and lockfile regenerations).
+    #[builder(default)]
+    pub changed_files: Vec<String>,
+    /// Optional reference block showing approved PR hunks replaced or omitted
+    /// by the remediation.
+    pub approved_hunks_reference: Option<String>,
+    /// True when deterministic remediation-diff extraction completed (so an
+    /// empty `changed_files` means zero authored changes rather than missing
+    /// metadata).
+    #[builder(default)]
+    pub diff_computed: bool,
 }
 
 /// Which review rubric to apply to a PR.
@@ -205,6 +233,16 @@ pub enum ReviewFindingConfidence {
     High,
     Medium,
     Low,
+}
+
+impl ReviewFindingConfidence {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
 }
 
 /// A resolution other than a code change that a finding itself accepts as
