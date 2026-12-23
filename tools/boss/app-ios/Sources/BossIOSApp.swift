@@ -8,18 +8,34 @@ import UIKit
 /// Entry point for the Boss iOS app bundle.
 @main
 struct BossIOSApp: App {
-    @State private var model = AppModel.live
+    @State private var model: AppModel
+    @State private var capture: SimulatorCapture?
     @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        if let capture = SimulatorCapture.parse(ProcessInfo.processInfo.arguments) {
+            let model = capture.makeModel()
+            model.start()
+            _model = State(initialValue: model)
+            _capture = State(initialValue: capture)
+        } else {
+            _model = State(initialValue: .live)
+            _capture = State(initialValue: nil)
+        }
+    }
 
     var body: some Scene {
         WindowGroup {
-            RootView()
+            RootView(capture: capture)
                 .environment(model)
+                .environment(\.simulatorCaptureFlags, capture?.flags ?? SimulatorCaptureFlags())
+                .preferredColorScheme(capture?.flags.colorScheme)
                 .onOpenURL { url in
                     Task { await model.redeem(linkText: url.absoluteString) }
                 }
         }
         .onChange(of: scenePhase) { _, phase in
+            guard capture == nil else { return }
             model.handleScenePhase(phase)
         }
     }
@@ -28,6 +44,7 @@ struct BossIOSApp: App {
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
+    var capture: SimulatorCapture? = nil
 
     var body: some View {
         Group {
@@ -40,6 +57,9 @@ struct RootView: View {
             case .session:
                 RootShellView(model: model)
             }
+        }
+        .task {
+            await capture?.finishSetup(model)
         }
     }
 }

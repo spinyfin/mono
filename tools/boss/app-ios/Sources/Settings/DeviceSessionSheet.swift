@@ -4,6 +4,7 @@ import SwiftUI
 struct DeviceSessionSheet: View {
     @Bindable var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.simulatorCaptureFlags) private var captureFlags
     @State private var confirmUnpair = false
 
     var body: some View {
@@ -26,7 +27,7 @@ struct DeviceSessionSheet: View {
                     }
                 } footer: {
                     Text(
-                        "Unpairing forgets the saved credentials on this iPhone. To revoke the device on the engine, run `bossctl devices revoke` on the Mac."
+                        "Unpairing forgets the saved credentials on this iPhone. To revoke the device on the engine, run bossctl devices revoke on the Mac."
                     )
                 }
             }
@@ -46,6 +47,11 @@ struct DeviceSessionSheet: View {
                 }
             } message: {
                 Text("The engine keeps this device until you revoke it with bossctl devices revoke.")
+            }
+            .onAppear {
+                if captureFlags.presentUnpairConfirmation {
+                    confirmUnpair = true
+                }
             }
         }
     }

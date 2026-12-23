@@ -4,6 +4,7 @@ import SwiftUI
 /// `bossctl devices pair`.
 struct PairingView: View {
     @Bindable var model: AppModel
+    @Environment(\.simulatorCaptureFlags) private var captureFlags
     @State private var scanning = false
 
     var body: some View {
@@ -18,10 +19,13 @@ struct PairingView: View {
 
                 Section {
                     Text(
-                        "On the Mac that runs Boss, run `bossctl devices pair --name \"this phone\"` in your own terminal. Scan the QR code or copy the pairing link to this iPhone."
+                        "On the Mac that runs Boss, run this command in your own terminal, then scan the QR code or copy the pairing link to this iPhone."
                     )
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    Text("bossctl devices pair --name \"this phone\"")
+                        .font(.subheadline.monospaced())
+                        .textSelection(.enabled)
                 }
 
                 Section("This iPhone") {
@@ -80,6 +84,11 @@ struct PairingView: View {
                     Task { await model.redeem(linkText: code) }
                 } onClose: {
                     scanning = false
+                }
+            }
+            .onAppear {
+                if captureFlags.presentQRScanner {
+                    scanning = true
                 }
             }
 #endif

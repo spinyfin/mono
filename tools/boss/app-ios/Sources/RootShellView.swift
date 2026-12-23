@@ -1,36 +1,51 @@
 import SwiftUI
 
+enum ShellTab: Hashable, Sendable {
+    case chat, inProgress, ready
+}
+
 /// Tab shell shown after this iPhone is paired. Chat and the work lists
 /// fill in later; the banner and session sheet are live now.
 struct RootShellView: View {
     @Bindable var model: AppModel
+    @Environment(\.simulatorCaptureFlags) private var captureFlags
     @State private var showingSession = false
+    @State private var tab: ShellTab = .chat
 
     var body: some View {
         VStack(spacing: 0) {
             header
-            TabView {
+            TabView(selection: $tab) {
                 placeholder(
                     title: "Coordinator chat",
-                    detail: "Talk to the coordinator here once this iPhone is connected."
+                    detail: "Coordinator chat will appear here."
                 )
                 .tabItem { Label("Chat", systemImage: "bubble.left.and.bubble.right") }
+                .tag(ShellTab.chat)
 
                 placeholder(
                     title: "In progress",
                     detail: "Work currently in progress will appear here."
                 )
                 .tabItem { Label("In Progress", systemImage: "circle.dotted") }
+                .tag(ShellTab.inProgress)
 
                 placeholder(
                     title: "Ready to merge",
                     detail: "Work that is ready to merge will appear here."
                 )
                 .tabItem { Label("Ready", systemImage: "checkmark.circle") }
+                .tag(ShellTab.ready)
             }
         }
         .sheet(isPresented: $showingSession) {
             DeviceSessionSheet(model: model)
+        }
+        .onAppear {
+            tab = captureFlags.selectedTab
+            if captureFlags.presentSessionSheet {
+                showingSession = true
+            }
         }
     }
 
