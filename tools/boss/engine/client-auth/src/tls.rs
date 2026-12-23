@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rcgen::PublicKeyData as _;
 use rcgen::string::Ia5String;
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
@@ -153,7 +154,7 @@ pub fn load_or_create_tls_identity(
         path: ca_cert_path.clone(),
         reason: error.to_string(),
     })?;
-    if ca.public_key().raw != ca_key.public_key_der() {
+    if ca.public_key().raw != ca_key.subject_public_key_info() {
         return Err(TlsError::CaKeyMismatch { path: ca_cert_path });
     }
     let issuer = Issuer::from_ca_cert_pem(&ca_cert_pem, ca_key)?;
