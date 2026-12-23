@@ -41,6 +41,8 @@
 //! normaliser turns each into an operator-visible unobserved-command
 //! notification rather than only a skipped line.
 
+pub(super) mod batch;
+
 use std::collections::{HashMap, VecDeque};
 
 use boss_engine_codex_rollout::cell::{
@@ -108,6 +110,10 @@ pub(super) struct RolloutToolCall {
     /// cannot recover a `load()`/`store()` session id.
     #[serde(default)]
     pub(super) open_poll: Option<OpenPoll>,
+    /// Set for a cell making several command calls, or only polls, whose
+    /// blocks can be attributed to them. See [`batch`].
+    #[serde(default)]
+    pub(super) batch: Option<batch::CallBatch>,
 }
 
 /// A write_stdin poll that stayed open at a turn boundary.
@@ -146,6 +152,9 @@ pub(super) fn rollout_call_command_display(call: &RolloutToolCall) -> String {
 /// tools carry neither and are dropped.
 pub(super) fn abandoned_call_display(call: &RolloutToolCall) -> Option<String> {
     if call.issues_command {
+        if let Some(open) = call.open_batch_commands() {
+            return Some(open);
+        }
         return call
             .tool_input
             .get("command")
@@ -427,8 +436,11 @@ impl RolloutCallTracker {
     pub(super) fn observe_call(
         &mut self,
         call_id: &str,
-        call: RolloutToolCall,
+        mut call: RolloutToolCall,
     ) -> Result<CallDisposition, CorrelationError> {
+        if !batch::batched_command_results_enabled() {
+            call.batch = None;
+        }
         self.last_call_id = Some(call_id.to_owned());
         if !is_cell_wait_tool(&call.tool_name) {
             let issues_command = call.issues_command;
@@ -483,6 +495,17 @@ impl RolloutCallTracker {
         let parsed = parse_cell_output(&flatten_tool_output_text(output));
         let session_id = parsed.as_ref().and_then(|parsed| payload_session_id(&parsed.payload));
         let binding = self.waits.remove(call_id);
+        if batch::batched_command_results_enabled() {
+            if let Some(disposition) = self.observe_batch_output(call_id, output, parsed.as_ref(), binding.as_ref()) {
+                return Ok(disposition);
+            }
+        } else {
+            // Turned off with this call in flight: drop its per-command state.
+            let origin = binding.as_ref().map_or(call_id, |binding| binding.origin.as_str());
+            if let Some(call) = self.calls.get_mut(origin) {
+                call.batch = None;
+            }
+        }
         // A cell that starts a new command owns its result even when the
         // shell happens to reuse a previously tracked session. Only a pure
         // continuation cell (`tools.write_stdin`) resolves through sessions.
@@ -794,6 +817,7 @@ mod tests {
             tool_input: json!({"command": command}),
             issues_command: true,
             open_poll: None,
+            batch: None,
         }
     }
 
@@ -803,6 +827,7 @@ mod tests {
             tool_input: json!({"cell_id": cell_id, "yield_time_ms": 30000}),
             issues_command: true,
             open_poll: None,
+            batch: None,
         }
     }
 
@@ -826,6 +851,7 @@ mod tests {
             tool_input: canonical.tool_input,
             issues_command: canonical.issues_command,
             open_poll: None,
+            batch: None,
         }
     }
 
@@ -854,6 +880,7 @@ mod tests {
             tool_input: canonical.tool_input,
             issues_command: canonical.issues_command,
             open_poll: None,
+            batch: None,
         }
     }
 
@@ -1182,6 +1209,7 @@ mod tests {
                     tool_input: json!({"yield_time_ms": 30000}),
                     issues_command: true,
                     open_poll: None,
+                    batch: None,
                 },
             )
             .expect_err("must not resolve");
@@ -1781,6 +1809,7 @@ mod tests {
             tool_input: exec_canonical.tool_input,
             issues_command: exec_canonical.issues_command,
             open_poll: None,
+            batch: None,
         };
         tracker.observe_call("exec", exec_call).unwrap();
         assert!(matches!(
@@ -1806,3 +1835,6 @@ mod tests {
         assert!(tracker.drain_open_calls().is_empty());
     }
 }
+
+#[cfg(test)]
+mod batch_tests;

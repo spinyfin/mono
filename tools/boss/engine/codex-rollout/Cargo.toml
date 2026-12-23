@@ -5,4 +5,5 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

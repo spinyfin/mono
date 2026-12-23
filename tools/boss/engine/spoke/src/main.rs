@@ -293,12 +293,15 @@ mod commands {
             flags.generation,
             Some(last_generation),
         ) {
-            Ok(_) => CommandResult {
-                command_id: command_id.into(),
-                code: ResultCode::Ok.into(),
-                reason: String::new(),
-                value: None,
-            },
+            Ok(_) => {
+                boss_engine_driver::codex::apply_batched_command_results_flag(&path);
+                CommandResult {
+                    command_id: command_id.into(),
+                    code: ResultCode::Ok.into(),
+                    reason: String::new(),
+                    value: None,
+                }
+            }
             Err(error) => CommandResult {
                 command_id: command_id.into(),
                 code: ResultCode::Rejected.into(),

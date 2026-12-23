@@ -523,15 +523,16 @@ pub fn commands_from_cell_script(source: &str) -> Vec<String> {
     // `${...}` would restart with empty template_depths and treat the
     // template's closing backtick as an opener, swallowing later commands.
     for (at, needle_len) in js_call_sites(source, COMMAND_BEARING_CELL_CALLS) {
-        let after = source.get(at + needle_len..).unwrap_or("");
-        if let Some(object) = balanced_object_literal(after)
-            && let Some(parsed) = cell_object::parse_literal_object(object)
-            && let Some(command) = parsed.get("cmd").or_else(|| parsed.get("command"))
-        {
-            commands.push(coerce_command_to_string(command));
-        }
+        commands.extend(literal_command(source.get(at + needle_len..).unwrap_or("")));
     }
     commands
+}
+
+/// The command named by the literal argument object at the start of `args`.
+pub(crate) fn literal_command(args: &str) -> Option<String> {
+    let parsed = cell_object::parse_literal_object(balanced_object_literal(args)?)?;
+    let command = parsed.get("cmd").or_else(|| parsed.get("command"))?;
+    Some(coerce_command_to_string(command))
 }
 
 /// Whether `source` contains a call to `name(` outside strings, comments, and
@@ -569,6 +570,11 @@ pub fn write_stdin_session_id_from_script(source: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// How many `write_stdin` call sites a cell script has.
+pub fn write_stdin_call_count(source: &str) -> usize {
+    js_call_sites(source, &["write_stdin"]).len()
 }
 
 /// `session_id` on a canonicalised `write_stdin` tool input (JSON args, or
@@ -609,7 +615,7 @@ fn next_command_bearing_call(source: &str) -> Option<(usize, usize)> {
 
 /// Every `name(` call site in `source`, in source order, from one lexer
 /// pass so template and brace state is retained between matches.
-fn js_call_sites(source: &str, names: &[&str]) -> Vec<(usize, usize)> {
+pub(crate) fn js_call_sites(source: &str, names: &[&str]) -> Vec<(usize, usize)> {
     let mut sites = Vec::new();
     let mut lexer = JsLexer::new(source);
     while let Some((at, _)) = lexer.next_code() {
@@ -964,7 +970,7 @@ fn skip_js_quoted_string(chars: &mut Peekable<impl Iterator<Item = (usize, char)
 /// A string/number field on a JSON object or a JavaScript object literal
 /// (`{cmd:"echo hi"}`, `{session_id:8467}`). Nested objects/arrays are
 /// skipped; a missing or non-scalar field yields `None`.
-fn object_literal_string_field(object: &str, field: &str) -> Option<String> {
+pub(crate) fn object_literal_string_field(object: &str, field: &str) -> Option<String> {
     let parsed = cell_object::parse_literal_object(object)?;
     match parsed.get(field)? {
         Value::String(text) => Some(text.clone()),
@@ -1117,7 +1123,7 @@ fn scan_top_level_object_nonnegative_i64(object: &str, field: &str) -> Option<i6
 /// Take the balanced `{…}` object literal at the start of `source` (after
 /// any leading whitespace), respecting quoted string literals, comments,
 /// regex literals, and escapes.
-fn balanced_object_literal(source: &str) -> Option<&str> {
+pub(crate) fn balanced_object_literal(source: &str) -> Option<&str> {
     let trimmed = source.trim_start();
     let offset = source.len() - trimmed.len();
     if !trimmed.starts_with('{') {

@@ -1563,6 +1563,9 @@ impl ServerState {
         boss_engine_driver::opencode::set_durable_progress_root_enabled(
             feature_flags.is_enabled(boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG),
         );
+        boss_engine_driver::codex::set_batched_command_results_enabled(
+            feature_flags.is_enabled(boss_feature_flags::CODEX_BATCHED_COMMAND_RESULTS_FLAG),
+        );
         boss_engine_driver::set_agy_helium_default_enabled(
             feature_flags
                 .get(boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG)

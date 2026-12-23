@@ -375,6 +375,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             if name == boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG {
                 boss_engine_driver::opencode::set_durable_progress_root_enabled(enabled);
             }
+            if name == boss_feature_flags::CODEX_BATCHED_COMMAND_RESULTS_FLAG {
+                boss_engine_driver::codex::set_batched_command_results_enabled(enabled);
+            }
             if name == boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG {
                 if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
                     send_work_error(&sink, &request_id, &err);
@@ -843,6 +846,9 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             let enabled = server_state.feature_flags.get(&name).unwrap_or(false);
             if name == boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG {
                 boss_engine_driver::opencode::set_durable_progress_root_enabled(enabled);
+            }
+            if name == boss_feature_flags::CODEX_BATCHED_COMMAND_RESULTS_FLAG {
+                boss_engine_driver::codex::set_batched_command_results_enabled(enabled);
             }
             if name == boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG {
                 if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
