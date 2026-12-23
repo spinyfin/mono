@@ -49,7 +49,10 @@ rust_library(
     crate_name = "boss_protocol_client",
     crate_root = "src/lib.rs",
     edition = "2024",
-    visibility = ["//tools/boss/engine/client-grpc:__pkg__"],
+    visibility = [
+        "//tools/boss/bossctl:__pkg__",
+        "//tools/boss/engine/client-grpc:__pkg__",
+    ],
     deps = [":client_v1_rust_proto"],
 )
 

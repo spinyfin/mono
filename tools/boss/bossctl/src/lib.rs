@@ -26,6 +26,7 @@ mod agents;
 mod ci;
 mod command_types;
 mod comments;
+mod devices;
 mod dispatch_concurrency;
 mod dispatch_stats;
 mod doctor;
@@ -274,6 +275,12 @@ enum Command {
     Flags {
         #[command(subcommand)]
         action: flags::FlagsAction,
+    },
+    /// Set up the engine's Tailscale listener and pair, list and revoke the
+    /// devices that connect to it.
+    Devices {
+        #[command(subcommand)]
+        action: devices::DevicesAction,
     },
     /// Register and manage remote SSH hosts in the Boss host registry.
     ///
@@ -1711,6 +1718,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             action: DispatchAction::Pacing { args },
         } => traffic_split::run_pacing(&cli.socket_path, cli.json, args).await,
         Command::Flags { action } => flags::run(&cli.socket_path, cli.json, action).await,
+        Command::Devices { action } => devices::run(&cli.socket_path, cli.json, action).await,
         Command::Ci { action } => ci::run(&cli.socket_path, cli.json, action).await,
         Command::Automation {
             action: AutomationAction::Pause { reason },
@@ -2152,6 +2160,10 @@ fn print_dispatch_event_short(event: &DispatchEvent) {
 /// `--no-retry` / `--engine-max-wait`, recorded once at startup so the many
 /// `connect(&cli.socket_path)` call sites need not each thread them through.
 static RETRY_OVERRIDES: std::sync::OnceLock<(bool, Option<u64>)> = std::sync::OnceLock::new();
+
+pub(crate) fn retries_disabled() -> bool {
+    RETRY_OVERRIDES.get().is_some_and(|(no_retry, _)| *no_retry)
+}
 
 pub(crate) async fn connect(socket_path: &Option<String>) -> Result<BossClient> {
     let (no_retry, max_wait) = RETRY_OVERRIDES.get().copied().unwrap_or_default();
