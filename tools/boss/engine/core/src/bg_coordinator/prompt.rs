@@ -459,10 +459,12 @@ pub fn compose_turn_prompt(
         .as_deref()
         .is_some_and(|id| id.starts_with(boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX))
     {
-        instruction.push_str(if forwarded_question_rewrites {
+        // `forwarded_card_decision`, not the rewrite switch, decides whether
+        // the submitted prose replaces this card.
+        instruction.push_str(if forwarded_card_decision_enabled {
             "\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send a rewritten card that states the real decision, your recommendation, and what each existing button will do: send your --question and --explanation-file to the owner as the card headline and body. The worker's raw report is shown collapsed. Never forward the generic worker-stop card (Re-run as is / Edit brief and re-run / Park) unchanged. If a more specific question is already open, point to it with --outcome answer without --answer; do not stack a second generic card. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. When forwarding, write --question as one plain-language line and --explanation-file with Context, one labelled section per button, Recommendation, optional Details, with the same-brief assessment (why the worker stopped and whether retrying the same brief is likely to fail again) inside Recommendation. The structured outcome is the coordinator audit, not the card the owner reads. An unchanged-brief repeat after your rerun goes directly to the owner."
         } else {
-            "\nOVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE: `forwarded_question_rewrites` is currently OFF. \
+            "\nOVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE: your --question and --explanation-file do not replace this card. \
              This is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send the unchanged decision and verbatim explanation to the owner. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. When forwarding, use the outcome reason to assess why the worker stopped and whether retrying the same brief is likely to fail again; it becomes the card recommendation. An unchanged-brief repeat after your rerun goes directly to the owner."
         });
     }
@@ -1085,7 +1087,7 @@ mod followup_prompt_tests {
     }
 
     #[test]
-    fn declared_incomplete_forward_guidance_follows_rewrite_kill_switch() {
+    fn declared_incomplete_forward_guidance_follows_both_kill_switches() {
         let (_dir, db) = open_db();
         let product = create_product(&db);
         let root = create_active_chore(&db, &product, "Incomplete chore");
@@ -1102,42 +1104,26 @@ mod followup_prompt_tests {
             .state(boss_protocol::GatekeeperEventState::Evaluating)
             .created_at("0")
             .build();
-        let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
-        let (before_fence, _) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
-        assert!(
-            before_fence
-                .contains("send your --question and --explanation-file to the owner as the card headline and body"),
-            "{before_fence}"
-        );
-        assert!(
-            before_fence.contains("The worker's raw report is shown collapsed"),
-            "{before_fence}"
-        );
-        assert!(before_fence.contains("inside Recommendation"), "{before_fence}");
-        assert!(
-            !before_fence.contains("unchanged decision and verbatim explanation"),
-            "{before_fence}"
-        );
-
-        db.set_forwarded_question_rewrites(false).unwrap();
-        let off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
-        let (off_before_fence, _) = off_prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
-        assert!(
-            off_before_fence.contains("OVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE"),
-            "{off_before_fence}"
-        );
-        assert!(
-            off_before_fence.contains("`forwarded_question_rewrites` is currently OFF"),
-            "{off_before_fence}"
-        );
-        assert!(
-            off_before_fence.contains("unchanged decision and verbatim explanation"),
-            "{off_before_fence}"
-        );
-        assert!(
-            !off_before_fence.contains("send your --question and --explanation-file"),
-            "{off_before_fence}"
-        );
+        for (card_decision, rewrites) in [(true, true), (true, false), (false, true), (false, false)] {
+            db.set_forwarded_card_decision(card_decision).unwrap();
+            db.set_forwarded_question_rewrites(rewrites).unwrap();
+            let before_fence = prompt_before_fence(&db, &event);
+            let flags = format!("card_decision={card_decision} rewrites={rewrites}: {before_fence}");
+            for rewrite_guidance in [
+                "send your --question and --explanation-file to the owner as the card headline and body",
+                "The worker's raw report is shown collapsed",
+                "inside Recommendation",
+            ] {
+                assert_eq!(before_fence.contains(rewrite_guidance), card_decision, "{flags}");
+            }
+            for unchanged_guidance in [
+                "unchanged decision and verbatim explanation",
+                "your --question and --explanation-file do not replace this card",
+                "it becomes the card recommendation",
+            ] {
+                assert_eq!(before_fence.contains(unchanged_guidance), !card_decision, "{flags}");
+            }
+        }
     }
 
     fn seed_turn_for_question(db: &WorkDb, name: &str, event_id: &str, question: OperatorQuestion) -> GatekeeperEvent {

@@ -712,14 +712,13 @@ fn answering_a_non_forwarded_scope_card_persists_the_refreshed_prose() {
     assert_eq!(stored.explanation, refreshed.explanation);
 }
 
-#[test]
-fn rewrite_refusals_restore_when_forwarded_question_rewrites_is_off() {
+/// Forward a pending per-item scope card through the real resolution path and
+/// return its work item id.
+fn forward_per_item_scope_card(db: &WorkDb, text: &str, explanation: &str) -> String {
     use boss_protocol::{GatekeeperResolution, OperatorAnswerType, OperatorChoiceItem, OperatorQuestion};
 
-    let (_dir, db) = open_db();
-    db.set_forwarded_question_rewrites(false).unwrap();
-    let product = create_test_product(&db);
-    let task = create_test_chore(&db, product.id.clone(), "Flag-off immutable forward");
+    let product = create_test_product(db);
+    let task = create_test_chore(db, product.id.clone(), "Flag-off immutable forward");
     let conn = db.connect().unwrap();
     conn.execute(
         "INSERT INTO pr_review_finding_dispositions
@@ -776,10 +775,59 @@ fn rewrite_refusals_restore_when_forwarded_question_rewrites_is_off() {
         &binding,
         "Forwarding scope decision",
         GatekeeperResolution::Forward {
-            text: "Line one\nLine two".into(),
-            explanation: "Context:\nThis work is already tracked in a follow-up task.".into(),
+            text: text.into(),
+            explanation: explanation.into(),
             retry_ci_on_yes: None,
         },
     )
     .unwrap();
+    task.id
+}
+
+#[test]
+fn rewrite_refusals_restore_when_forwarded_question_rewrites_is_off() {
+    let (_dir, db) = open_db();
+    db.set_forwarded_question_rewrites(false).unwrap();
+    forward_per_item_scope_card(
+        &db,
+        "Line one\nLine two",
+        "Context:\nThis work is already tracked in a follow-up task.",
+    );
+}
+
+#[test]
+fn per_item_forward_with_rewrites_on_shows_the_rewrite() {
+    let (_dir, db) = open_db();
+    let text = "Should we leave the cleanup out of this PR?";
+    let explanation = "Context:\nThe worker left cleanup out and no follow-up is filed.\nAccept:\nThe PR ships without it.\nFix in this PR:\nThe worker adds it.\nRecommendation:\nFix it in this PR.";
+    let task_id = forward_per_item_scope_card(&db, text, explanation);
+    let listed = db.list_operator_questions(&task_id).unwrap()[0].question.clone();
+    assert_eq!(listed.text, text);
+    assert!(
+        listed.explanation.contains("The worker left cleanup out"),
+        "{}",
+        listed.explanation
+    );
+}
+
+#[test]
+fn per_item_forward_with_rewrites_off_keeps_engine_text_after_re_enabling() {
+    let (_dir, db) = open_db();
+    db.set_forwarded_question_rewrites(false).unwrap();
+    let task_id = forward_per_item_scope_card(
+        &db,
+        "Line one\nLine two",
+        "Context:\nThis work is already tracked in a follow-up task.",
+    );
+    let while_off = db.list_operator_questions(&task_id).unwrap()[0].question.clone();
+    db.set_forwarded_question_rewrites(true).unwrap();
+    let re_enabled = db.list_operator_questions(&task_id).unwrap()[0].question.clone();
+    assert_eq!(re_enabled.text, while_off.text);
+    assert_eq!(re_enabled.explanation, while_off.explanation);
+    assert!(!re_enabled.text.contains("Line one"), "{}", re_enabled.text);
+    assert!(
+        !re_enabled.explanation.contains("already tracked"),
+        "{}",
+        re_enabled.explanation
+    );
 }

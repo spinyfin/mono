@@ -1723,10 +1723,12 @@ impl WorkDb {
                             answer_type = answer_type.with_scope_deferral(deferral.clone());
                         }
                     }
-                    // Read-time forwarding overlays the persisted resolution. Declared-incomplete
-                    // cards that stay as built (kill switch off) keep stored prose in the overlay;
-                    // per-item cards still project the coordinator-submitted rewrite.
-                    if immutable && crate::declared_incomplete::is_decision(&record.question) {
+                    // Read-time forwarding overlays the persisted resolution, even after the
+                    // rewrite switch is turned back on. So a card that stays as built records
+                    // its stored prose when the submitted prose was not validated (switch off)
+                    // or never replaces it (declared-incomplete). Per-item cards forwarded with
+                    // the switch on project the coordinator's rewrite.
+                    if immutable && (!rewrites_enabled || crate::declared_incomplete::is_decision(&record.question)) {
                         resolution_detail["text"] = text.clone().into();
                         resolution_detail["explanation"] = explanation.clone().into();
                     } else {
