@@ -27,7 +27,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
             // with no realized rows until another message or resize arrives.
             .scrollPosition($position)
             .onScrollGeometryChange(for: CoordinatorChatScrollGeometry?.self) {
-                follow.isUserScrolling ? CoordinatorChatScrollGeometry($0) : nil
+                follow.isUserScrollInProgress ? CoordinatorChatScrollGeometry($0) : nil
             } action: { _, geometry in
                 if let geometry { follow.geometryChanged(geometry) }
             }
@@ -59,7 +59,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
             .onScrollPhaseChange { _, phase, context in
                 renderProbe?.noteScrollPhase(phase)
                 let beginsUserScroll = (phase == .interacting || phase == .decelerating)
-                    && !follow.isUserScrolling
+                    && !follow.isUserScrollInProgress
                 follow.trace("phase=\(phase) clearAnchor=\(beginsUserScroll)")
                 if beginsUserScroll {
                     follow.clearPrependAnchor?()
@@ -69,7 +69,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                     catchUpAtMeasuredEdge = false
                     position = ScrollPosition(idType: String.self)
                 }
-                let wasUserScrolling = follow.isUserScrolling
+                let wasUserScrolling = follow.isUserScrollInProgress
                 follow.phaseChanged(phase, geometry: CoordinatorChatScrollGeometry(context.geometry))
                 // A lazy marker can retain its old position after traversing
                 // rows. Resume at the measured edge when the gesture ends.

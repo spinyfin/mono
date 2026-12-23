@@ -239,7 +239,11 @@ impl WorkDb {
             )?;
             tx.execute("DELETE FROM candidate_reviews WHERE candidate_id = ?1", [id])?;
         }
+        crate::deferred_scope_tracking::refresh_candidate_notices(&tx, id)?;
         let result = details(&tx, get_candidate_in_tx(&tx, id)?.context("candidate not found")?)?;
+        for origin in &result.origins {
+            crate::stage_task_board_change(&mut pending, &tx, &origin.work_item_id)?;
+        }
         self.commit_pending(tx, pending)?;
         Ok(result)
     }

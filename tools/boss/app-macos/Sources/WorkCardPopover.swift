@@ -138,6 +138,7 @@ struct WorkCardPopoverView: View {
             }
 
             WorkDeferredScopeSection(model: model, workItemID: task.id)
+            DeferredCandidateNotices(model: model, workItemIDs: Array(model.chainMemberIDs(containing: task)))
 
             WorkDependenciesSection(model: model, taskID: task.id)
 

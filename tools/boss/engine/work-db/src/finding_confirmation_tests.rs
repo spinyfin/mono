@@ -841,7 +841,7 @@ fn declare_scope(db: &WorkDb, task: &str, execution: &str, finding: Option<&str>
 }
 
 #[test]
-fn classified_routing_off_covers_a_named_finding_without_creating_a_record() {
+fn classified_routing_off_covers_a_named_finding_with_a_legacy_followup() {
     let (db, revision, execution, _) = fixture_for_review("audit-only-cover", &stall_timeout_review());
     let payload = serde_json::to_string(
         &boss_protocol::DeferredScopeProposalPayload::builder()
@@ -867,17 +867,14 @@ fn classified_routing_off_covers_a_named_finding_without_creating_a_record() {
         .expect("deferred_scope proposal must apply")
         .proposal
         .applied_ref
-        .expect("audit-only apply records the origin");
-    assert_eq!(applied, revision);
+        .expect("legacy apply records the followup");
+    assert_ne!(applied, revision);
     dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
-    assert!(followups(&db, &revision).is_empty());
+    assert_eq!(followups(&db, &revision).len(), 1);
     let (records, _, untracked) =
         resolve_scope_deferral_records(&db.connect().unwrap(), &revision, Some("C1")).unwrap();
-    assert!(
-        untracked.is_empty(),
-        "audit-only declaration must cover the named finding"
-    );
-    assert!(records.is_empty(), "kill switch off must not invent a candidate or gap");
+    assert!(untracked.is_empty(), "legacy declaration must cover the named finding");
+    assert_eq!(records[0].id, applied);
 }
 
 #[test]
@@ -1080,4 +1077,136 @@ fn mark_execution_redundant_beside_live_worker_does_not_raise_decision() {
     run_done(&db, &revision_id, &live_id, RunDoneOutcome::Blocked, Some(decision()))
         .expect("the live worker's blocked-with-decision declaration must succeed");
     assert_eq!(db.list_operator_questions(&revision_id).unwrap().len(), 1);
+}
+
+#[test]
+fn a_duplicate_open_task_covers_the_finding_without_a_candidate_origin() {
+    let (db, revision, execution, _) = fixture_for_review("duplicate-cover", &stall_timeout_review());
+    let product = query_task(&db.connect().unwrap(), &revision)
+        .unwrap()
+        .unwrap()
+        .product_id;
+    let task = db
+        .create_chore(
+            boss_protocol::CreateChoreInput::builder()
+                .product_id(product)
+                .name("Deferred: remaining groups")
+                .description("Owns the remaining parser groups")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET created_via = ?2 WHERE id = ?1",
+            params![
+                task.id,
+                format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}other-chain:proposal")
+            ],
+        )
+        .unwrap();
+    let applied = declare_scope(&db, &revision, &execution, Some("C1"), "remaining groups");
+    assert_eq!(applied, task.id);
+    dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
+    let (records, _, untracked) =
+        resolve_scope_deferral_records(&db.connect().unwrap(), &revision, Some("C1")).unwrap();
+    assert!(untracked.is_empty());
+    assert_eq!(records[0].id, task.id);
+    assert!(records[0].status.as_deref().unwrap().starts_with("existing task,"));
+    let mut conn = db.connect().unwrap();
+    let tx = conn.transaction().unwrap();
+    retire_rejected_deferral_record_in_tx(
+        &db,
+        &mut PendingEvents::new(),
+        &tx,
+        &revision,
+        &task.id,
+        "Fix here",
+        crate::task_status_audit::WriteAttribution {
+            actor: "human",
+            provenance: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(query_task(&tx, &task.id).unwrap().unwrap().status, task.status);
+}
+
+#[test]
+fn routing_kill_switch_restores_followup_filing_when_a_scope_card_is_presented() {
+    let (db, revision, execution, _) = fixture_for_review("scope-card-rollback", &stall_timeout_review());
+    dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
+    assert!(followups(&db, &revision).is_empty());
+    db.set_deferred_scope_classified_routing(false).unwrap();
+    let conn = db.connect().unwrap();
+    let (owed, titles) = owed_rejections(&conn, &revision).unwrap();
+    let question = build_scope_decision_question(&owed, &titles, resolve_question_subject(&conn, &revision).unwrap());
+    resolve_stored_question(&conn, &execution, &question).unwrap();
+    drop(conn);
+    let filed = followups(&db, &revision);
+    assert_eq!(filed.len(), 1);
+    assert!(!filed[0].autostart);
+}
+
+#[test]
+fn evidence_display_preserves_citations_and_replaces_only_complete_record_ids() {
+    let citations = "src/task_status_audit.rs:40 candidate_tasks.rs:150 run_done; the guard is kept at foo.rs:12; unreviewed code, task_, run_, rev_, proj_";
+    assert_eq!(display_worker_evidence(citations).as_deref(), Some(citations));
+    let rows = vec![OwedRejection {
+        finding_id: "C1".into(),
+        severity: "critical".into(),
+        disposition: "rejected_premise".into(),
+        evidence: citations.into(),
+        review_round: 1,
+    }];
+    assert!(decision_explanation(&rows, &HashMap::new()).contains(citations));
+    for id in ["cand_ab12_cd34", "gap_ab12_cd34", "task_ab12_cd34", "exec_ab12_cd34"] {
+        let text = format!("See {id}, candidate_tasks.rs:150; the guard is kept at foo.rs:12.");
+        let shown = display_worker_evidence(&text).unwrap();
+        assert!(!shown.contains(id));
+        assert!(shown.contains("[internal record reference omitted]"));
+        assert!(shown.contains("candidate_tasks.rs:150; the guard is kept at foo.rs:12."));
+    }
+}
+
+#[test]
+fn mixed_scope_records_describe_owned_archival_candidate_removal_and_existing_tasks() {
+    let record = |id: &str, summary: &str, status: Option<&str>| ScopeDeferralRecord {
+        id: id.into(),
+        work_item_id: "task_origin".into(),
+        summary: summary.into(),
+        display_id: None,
+        status: status.map(str::to_owned),
+        pr_url: None,
+        reason: None,
+    };
+    let existing = record("task_existing", "Existing owner task", Some("existing task, todo"));
+    let followup = record("task_followup", "Chain follow-up", Some("todo"));
+    let candidate = record("cand_saved", "Saved remainder", Some("candidate, unreviewed"));
+
+    let (confirm, reject) =
+        build_confirm_and_reject_effects(&[existing.clone(), followup.clone()], SCOPE_ACCEPT, SCOPE_FIX);
+    let reject = reject.unwrap();
+    assert!(confirm.contains("Tracked in \"Chain follow-up\""));
+    assert!(confirm.contains("Covered by existing task \"Existing owner task\""));
+    assert!(reject.contains("archives \"Chain follow-up\" with the reason recorded"));
+    assert!(reject.contains("Independently owned task \"Existing owner task\" remains open."));
+
+    let (confirm, reject) =
+        build_confirm_and_reject_effects(&[candidate.clone(), followup.clone()], SCOPE_ACCEPT, SCOPE_FIX);
+    let reject = reject.unwrap();
+    assert!(confirm.contains("Tracked in \"Chain follow-up\""));
+    assert!(confirm.contains("this saved work is not a scheduled task"));
+    assert!(reject.contains("archives \"Chain follow-up\" with the reason recorded"));
+    assert!(reject.contains("removes this PR's deferral for \"Saved remainder\""));
+    assert!(reject.contains("Saved work shared with another PR stays available to that PR."));
+
+    let (confirm, reject) = build_confirm_and_reject_effects(&[existing, followup, candidate], SCOPE_ACCEPT, SCOPE_FIX);
+    let reject = reject.unwrap();
+    assert!(confirm.contains("Tracked in \"Chain follow-up\""));
+    assert!(confirm.contains("Saved for consideration in \"Saved remainder\""));
+    assert!(confirm.contains("Covered by existing task \"Existing owner task\""));
+    assert!(reject.contains("archives \"Chain follow-up\" with the reason recorded"));
+    assert!(reject.contains("removes this PR's deferral for \"Saved remainder\""));
+    assert!(reject.contains("Independently owned task \"Existing owner task\" remains open."));
 }

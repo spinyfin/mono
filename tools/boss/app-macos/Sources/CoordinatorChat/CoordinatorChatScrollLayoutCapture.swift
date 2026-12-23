@@ -150,7 +150,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             let maxOffset = max(0, docHeight + scroll.contentInsets.bottom - viewportHeight)
             let currentOrigin = scroll.contentView.bounds.origin
             let desiredY: CGFloat
-            if isLiveScrolling || follow.isUserScrolling {
+            if isLiveScrolling || follow.isUserScrollInProgress {
                 let previousHeight = lastCompensatedDocHeight ?? docHeight
                 let deltaHeight = docHeight - previousHeight
                 desiredY = min(maxOffset, max(0, currentOrigin.y + deltaHeight))
@@ -165,7 +165,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 scroll.reflectScrolledClipView(scroll.contentView)
                 if let adjusted = currentGeometry {
                     lastKnownGeometry = adjusted
-                    if isLiveScrolling || follow.isUserScrolling {
+                    if isLiveScrolling || follow.isUserScrollInProgress {
                         anchorDistanceFromBottom = max(0, adjusted.contentSize.height - adjusted.offsetY)
                     }
                     follow.noteProgrammaticAnchorAdjustment(adjusted)
@@ -290,7 +290,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         }
 
         private func recordRestingGeometry() {
-            guard !follow.isUserScrolling, !isLiveScrolling, let geometry = currentGeometry else { return }
+            guard !follow.isUserScrollInProgress, !isLiveScrolling, let geometry = currentGeometry else { return }
             if anchorDistanceFromBottom == nil {
                 lastKnownGeometry = geometry
             }
@@ -298,7 +298,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         }
 
         private func recordClipBounds() {
-            guard !follow.isUserScrolling, !isLiveScrolling, let geometry = currentGeometry else { return }
+            guard !follow.isUserScrollInProgress, !isLiveScrolling, let geometry = currentGeometry else { return }
             if anchorDistanceFromBottom == nil {
                 lastKnownGeometry = geometry
             }

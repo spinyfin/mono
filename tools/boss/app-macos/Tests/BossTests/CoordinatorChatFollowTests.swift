@@ -472,6 +472,42 @@ final class CoordinatorChatFollowTests: XCTestCase {
         observer.attach(nil)
     }
 
+    func testPrependImmediatelyAfterGestureEndAnchorsToTargetDistance() {
+        final class FlippedDocumentView: NSView {
+            override var isFlipped: Bool { true }
+        }
+        let follow = CoordinatorChatFollowState()
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 100))
+        let document = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: 420, height: 1000))
+        scroll.documentView = document
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 900))
+        observer.attach(scroll)
+        drainFollowActions()
+        XCTAssertTrue(follow.isFollowing)
+
+        // End an upward user gesture at offset 100 (targetDistance = 900).
+        follow.phaseChanged(.interacting, geometry: geometry(100, height: 1000, viewport: 100))
+        follow.phaseChanged(.idle, geometry: geometry(100, height: 1000, viewport: 100))
+        XCTAssertFalse(follow.isFollowing)
+        XCTAssertFalse(follow.isUserScrollInProgress)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 100))
+
+        // Immediately prepend history (well inside the old 1s grace window)
+        // with a spurious clip shift before the document frame grows.
+        observer.noteHistoryPrependVersion(1)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 140))
+        document.setFrameSize(NSSize(width: 420, height: 1500))
+        XCTAssertEqual(scroll.contentView.bounds.minY, 600, accuracy: 0.5)
+
+        // A second growth after another spurious shift keeps the original
+        // anchor distance (900) instead of overwriting it from the shift.
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 630))
+        document.setFrameSize(NSSize(width: 420, height: 1700))
+        XCTAssertEqual(scroll.contentView.bounds.minY, 800, accuracy: 0.5)
+        observer.attach(nil)
+    }
+
     func testNativeAndSwiftUIGeometryAtSameOffsetDoNotDoubleCountUnpin() {
         let follow = CoordinatorChatFollowState()
         let probe = CoordinatorChatRenderProbe()

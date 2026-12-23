@@ -5,6 +5,45 @@ import XCTest
 
 @MainActor
 final class NavigatorAttentionTests: XCTestCase {
+    func testDeferredCandidateNoticesRemainVisibleWithoutAnAcceptanceSurface() throws {
+        let root = makeRoot(section: "working", actions: [])
+        func fixture(_ count: Int) -> ChatViewModel {
+            var revision = NavigatorTestFixture.task("revision", rootID: root.id)
+            revision.parentTaskId = root.id
+            revision.status = "done"
+            revision.boardFoldedRevision = true
+            let result = model([root, revision])
+            if count > 0 {
+                let remainders = ["Importer backpressure tests", "Parser recovery checks"].prefix(count)
+                let body = "The following work was left out of this PR. It is saved for consideration, but no task is scheduled. Decide whether to request this work separately or accept the gap.\n\n"
+                    + remainders.map { "- \($0): Needs a separate verification pass." }.joined(separator: "\n")
+                result.attentionItemsByWorkItemID[root.productID] = [WorkAttentionItem(
+                    id: "notice", workItemID: "revision", kind: "deferred_scope_candidate_notice",
+                    status: "open", title: "Deferred work has no scheduled task",
+                    bodyMarkdown: body, createdAt: "1790000000"
+                )]
+            }
+            return result
+        }
+        func states(after: Bool) -> some View {
+            HStack(alignment: .top, spacing: 20) {
+                ForEach(0..<3) { count in
+                    VStack(alignment: .leading) {
+                        Text(["No deferred work", "One remainder", "Two remainders"][count]).font(.headline)
+                        WorkCardPopoverView(model: fixture(after ? count : 0), task: root)
+                    }
+                }
+            }
+            .padding(16)
+        }
+        let empty = try render(WorkCardPopoverView(model: fixture(0), task: root), size: CGSize(width: 380, height: 1100))
+        let revisionNotice = try render(WorkCardPopoverView(model: fixture(1), task: root), size: CGSize(width: 380, height: 1100))
+        XCTAssertGreaterThan(inkedPixels(revisionNotice), inkedPixels(empty) + 100,
+                             "The root popover must render the folded revision's notice")
+        try capture(states(after: false), size: CGSize(width: 1180, height: 1100), name: "deferred-candidate-notices-before")
+        try capture(states(after: true), size: CGSize(width: 1180, height: 1100), name: "deferred-candidate-notices-after")
+    }
+
     func testUnsubmittedPromptSurvivesTabUnmount() throws {
         let group = makeGroup(id: "group", taskID: "root")
         let root = makeRoot(actions: [attentionAction(id: group.id, task: "root")])

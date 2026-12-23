@@ -13,10 +13,9 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          acceptance gated on background review for deferral-origin candidates. \
          DEFAULT ON. Kill switch: set false to stop creating candidates, origin gaps, \
          owner-decision cards, and origin-chain acceptance gates. Declarations are \
-         still recorded as an audit line on the origin and are never dropped and never \
-         auto-create a task — restoring the previous auto-created follow-up task would \
-         violate the no-task contract, so off retains the declaration without creating \
-         work. The independent major_deferred_scope_owner_gate remains active.",
+         recorded as legacy gated follow-up tasks when off, including scope dispositions \
+         presented to or accepted by the owner. The independent \
+         major_deferred_scope_owner_gate remains active.",
     category: "attentions",
     default_enabled: true,
     capability_id: None,

@@ -459,6 +459,7 @@ fn deferred_declarations_for(work_db: &WorkDb, work_item_id: &str) -> Vec<String
 mod tests {
     use crate::supersession_scan::{hit_lines, scan_supersession_language};
     use boss_pr_review::render_supersession_flag_block;
+    use boss_work_db::WorkDbTestCreators as _;
     use boss_work_db_test_support::WorkDbFixtures as _;
     #[test]
     fn render_block_empty_when_no_hits() {
@@ -1279,6 +1280,85 @@ mod tests {
             "truncated body must name where to fetch the rest: {}",
             section.body
         );
+    }
+
+    #[tokio::test]
+    async fn owner_accepted_scope_without_a_worker_declaration_reaches_later_reviews() {
+        let (_dir, db) = open_db();
+        insert_host(&db);
+        let product = create_test_product(&db);
+        let origin = create_test_chore_manual(&db, product.id, "Add importer");
+        db.update_work_item(
+            &origin.id,
+            WorkItemPatch::builder()
+                .status("in_review")
+                .pr_url("https://github.com/spinyfin/mono/pull/4825")
+                .build(),
+        )
+        .unwrap();
+        let revision = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&origin.id)
+                    .description("Review importer coverage")
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+        let execution = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&revision.id)
+                    .kind(boss_protocol::ExecutionKind::RevisionImplementation)
+                    .repo_remote_url("https://github.com/spinyfin/mono")
+                    .build(),
+            )
+            .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&revision.id])
+                .unwrap();
+            conn.execute(
+                "UPDATE work_executions SET status = 'running', started_at = '1' WHERE id = ?1",
+                [&execution.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pr_review_finding_dispositions
+                 (id, proposal_id, work_item_id, review_round, finding_id, severity, disposition,
+                  evidence, triggered_confirmation, created_at, updated_at)
+                 VALUES ('fdp_scope', 'prp_scope', ?1, 1, 'C1', 'medium', 'scope_disposition',
+                         'Importer backpressure tests need production data; src/importer.rs:42', 1, '1', '1')",
+                [&revision.id],
+            )
+            .unwrap();
+        }
+        db.record_worker_failure(&execution.id, "Worker ended with a scope decision owed")
+            .unwrap();
+        let question = db.list_operator_questions(&revision.id).unwrap().remove(0);
+        db.answer_operator_question(
+            &question.question.id,
+            boss_protocol::OperatorAnswer::PerItemChoice {
+                choices: std::collections::BTreeMap::from([("C1".into(), "Accept: leave out of this PR".into())]),
+            },
+        )
+        .unwrap();
+        assert!(
+            db.list_worker_proposals_for_work_item(&revision.id, Some(ProposalKind::DeferredScope), None)
+                .unwrap()
+                .is_empty()
+        );
+        for id in [&revision.id, &origin.id] {
+            let item = db.get_work_item(id).unwrap();
+            let packet = assemble_with_doc_fetch(&db, &item, &execution_for(id), canned_missing).await;
+            assert!(
+                packet.deferred_scope_declarations.iter().any(|line| {
+                    line.contains("finding=\"C1\"") && line.contains("Importer backpressure tests need production data")
+                }),
+                "owner acceptance must reach revision and post-merge review: {:?}",
+                packet.deferred_scope_declarations
+            );
+        }
     }
 
     #[tokio::test]

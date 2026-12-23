@@ -16,15 +16,17 @@ final class CoordinatorChatFollowState {
     private(set) var pinVersion = 0
     private(set) var isFollowing = true
     private(set) var isBottomVisible = true
-    private(set) var isUserScrolling = false
     @ObservationIgnored private(set) var repinnedFromUnpinned = false
     /// Distance from the top of the scroll document (`offsetY == 0`) within
     /// which an unpinned reader triggers top-of-scroll history pagination.
     static let topLoadThreshold: CGFloat = 200
 
+    /// Synchronous user-scroll state used by the intent state machine and
+    /// prepend anchoring so callbacks always reason about the current gesture.
+    @ObservationIgnored private(set) var isUserScrollInProgress = false
     // Pixel offsets and estimated row heights only feed the intent state
     // machine. They are not observed, so a layout pass does not invalidate
-    // views that read isFollowing or isUserScrolling.
+    // views that read isFollowing.
     @ObservationIgnored var layoutChanged: (@MainActor () -> Void)?
     @ObservationIgnored var onNearTop: (@MainActor () -> Void)?
     @ObservationIgnored var clearPrependAnchor: (@MainActor () -> Void)?
@@ -39,7 +41,7 @@ final class CoordinatorChatFollowState {
     @ObservationIgnored private var pendingScroll: (@MainActor () -> Void)?
 
     var shouldFollowLayout: Bool {
-        isFollowing && !isUserScrolling && !isNativeLiveScrolling
+        isFollowing && !isUserScrollInProgress && !isNativeLiveScrolling
     }
 
     /// Visibility is a layout fact, not permission to move the viewport.
@@ -53,7 +55,7 @@ final class CoordinatorChatFollowState {
 
     func trace(_ event: @autoclosure () -> String) {
         guard Self.traceEnabled else { return }
-        let line = "CHAT_SCROLL \(event()) following=\(isFollowing) user=\(isUserScrolling) native=\(isNativeLiveScrolling) offset=\(geometry?.offsetY ?? -1) bottom=\(geometry?.bottomOffset ?? -1)"
+        let line = "CHAT_SCROLL \(event()) following=\(isFollowing) user=\(isUserScrollInProgress) native=\(isNativeLiveScrolling) offset=\(geometry?.offsetY ?? -1) bottom=\(geometry?.bottomOffset ?? -1)"
         Self.emitTrace(line)
     }
 
@@ -93,7 +95,7 @@ final class CoordinatorChatFollowState {
     func setNativeLiveScrolling(_ active: Bool) {
         let wasActive = isNativeLiveScrolling
         isNativeLiveScrolling = active
-        if wasActive, !active, !isUserScrolling {
+        if wasActive, !active, !isUserScrollInProgress {
             nonUserBaseline = geometry
             liveScrollGeometry = nil
             sawPrePhaseClipJump = false
@@ -119,7 +121,7 @@ final class CoordinatorChatFollowState {
         isNativeLiveScrolling = false
         sawPrePhaseClipJump = false
         let userScrolling = phase == .interacting || phase == .decelerating
-        if userScrolling, !isUserScrolling {
+        if userScrolling, !isUserScrollInProgress {
             if let nonUserBaseline {
                 geometry = nonUserBaseline
             }
@@ -143,7 +145,7 @@ final class CoordinatorChatFollowState {
     func clipBoundsChanged(_ next: CoordinatorChatScrollGeometry) {
         trace("clip next=\(next.offsetY) bottom=\(next.bottomOffset)")
         defer { geometry = next }
-        guard !isUserScrolling else { return }
+        guard !isUserScrollInProgress else { return }
         guard let baseline = nonUserBaseline else {
             nonUserBaseline = next
             return
@@ -170,7 +172,7 @@ final class CoordinatorChatFollowState {
 
     func geometryChanged(_ next: CoordinatorChatScrollGeometry) {
         trace("geometry next=\(next) previous=\(String(describing: geometry))")
-        guard isUserScrolling else {
+        guard isUserScrollInProgress else {
             defer { geometry = next }
             // Preserve the resting baseline if a user scroll moves the clip
             // view upward before SwiftUI delivers its phase transition.
@@ -248,9 +250,9 @@ final class CoordinatorChatFollowState {
 
     func nativeLiveScrolled(_ next: CoordinatorChatScrollGeometry) {
         trace("native next=\(next)")
-        let reference = isUserScrolling ? geometry : (liveScrollGeometry ?? nonUserBaseline ?? geometry)
+        let reference = isUserScrollInProgress ? geometry : (liveScrollGeometry ?? nonUserBaseline ?? geometry)
         geometry = next
-        if !isUserScrolling { liveScrollGeometry = next }
+        if !isUserScrollInProgress { liveScrollGeometry = next }
         guard let previous = reference,
               previous.hasSameViewport(as: next),
               previous.offsetY != next.offsetY else { return }
@@ -265,9 +267,9 @@ final class CoordinatorChatFollowState {
     }
 
     private func setUserScrolling(_ value: Bool) {
-        guard isUserScrolling != value else { return }
-        renderProbe?.followStateUpdates += 1
-        isUserScrolling = value
+        guard isUserScrollInProgress != value else { return }
+        trace("userScrolling -> \(value)")
+        isUserScrollInProgress = value
     }
 
     // Commit only the latest requested follow outside the view update, and

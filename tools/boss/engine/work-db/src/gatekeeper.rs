@@ -2384,48 +2384,11 @@ impl WorkDb {
     /// `candidate_tasks` is off, leaving `deferred-scope:` origin reviews
     /// queued for `background_coordinator`.
     pub fn fail_open_ordinary_candidate_review_events(&self) -> Result<Vec<GatekeeperPromotionSummary>> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let deferral_prefix = format!("{}%", crate::deferred_scope::DEFERRAL_CANDIDATE_SOURCE_PREFIX);
-        let active_ids: Vec<String> = {
-            let mut stmt = tx.prepare(
-                "SELECT id FROM gatekeeper_events
-                 WHERE state IN ('queued', 'evaluating')
-                   AND trigger_kind = ?1
-                   AND NOT EXISTS (
-                       SELECT 1 FROM candidate_reviews r
-                       JOIN candidate_origins o ON o.candidate_id = r.candidate_id
-                       WHERE r.event_id = gatekeeper_events.id
-                         AND o.source_key LIKE ?2
-                   )
-                 ORDER BY CAST(created_at AS INTEGER) ASC, id ASC",
-            )?;
-            collect_rows(stmt.query_map(
-                params![GatekeeperTriggerKind::CandidateReview.as_str(), deferral_prefix],
-                |row| row.get(0),
-            )?)?
-        };
-        if active_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let now = now_string();
-        let mut pending = PendingEvents::new();
-        let mut promoted = Vec::with_capacity(active_ids.len());
-        let reason = "candidate_tasks disabled; deferral-origin reviews stay active";
-        for event_id in active_ids {
-            if let Some(summary) = promote_gatekeeper_event_passthrough_in_tx(
-                &tx,
-                &mut pending,
-                &event_id,
-                GatekeeperDisposition::PassthroughUnavailable,
-                &now,
-                Some(reason),
-            )? {
-                promoted.push(summary);
-            }
-        }
-        commit_and_publish(tx, pending, self.event_bus())?;
-        Ok(promoted)
+        self.promote_active_gatekeeper_events_unavailable(
+            GatekeeperTriggerKind::CandidateReview,
+            "candidate_tasks disabled; deferral-origin reviews stay active",
+            true,
+        )
     }
 
     fn promote_active_gatekeeper_events_unavailable_for_trigger(
@@ -2433,16 +2396,36 @@ impl WorkDb {
         trigger_kind: GatekeeperTriggerKind,
         reason: &str,
     ) -> Result<Vec<GatekeeperPromotionSummary>> {
+        self.promote_active_gatekeeper_events_unavailable(trigger_kind, reason, false)
+    }
+
+    fn promote_active_gatekeeper_events_unavailable(
+        &self,
+        trigger_kind: GatekeeperTriggerKind,
+        reason: &str,
+        exclude_deferral_origins: bool,
+    ) -> Result<Vec<GatekeeperPromotionSummary>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let active_ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM gatekeeper_events
-                 WHERE state IN ('queued', 'evaluating')
-                   AND trigger_kind = ?1
+                 WHERE state IN ('queued', 'evaluating') AND trigger_kind = ?1
+                   AND (?2 = 0 OR NOT EXISTS (
+                       SELECT 1 FROM candidate_reviews r
+                       JOIN candidate_origins o ON o.candidate_id = r.candidate_id
+                       WHERE r.event_id = gatekeeper_events.id AND o.source_key LIKE ?3
+                   ))
                  ORDER BY CAST(created_at AS INTEGER) ASC, id ASC",
             )?;
-            collect_rows(stmt.query_map([trigger_kind.as_str()], |row| row.get(0))?)?
+            collect_rows(stmt.query_map(
+                params![
+                    trigger_kind.as_str(),
+                    exclude_deferral_origins,
+                    format!("{}%", crate::deferred_scope::DEFERRAL_CANDIDATE_SOURCE_PREFIX)
+                ],
+                |row| row.get(0),
+            )?)?
         };
         if active_ids.is_empty() {
             return Ok(Vec::new());

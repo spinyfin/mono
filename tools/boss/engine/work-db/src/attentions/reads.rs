@@ -68,11 +68,16 @@ impl WorkDb {
     }
 }
 
-/// Direct associations only: product tree attentions feed the tracker-sync banner.
+/// Product tree attentions include origin candidate notices for task details.
+/// Other kinds retain direct associations for the tracker-sync banner.
 pub fn list_items(conn: &Connection, work_item_id: &str) -> Result<Vec<WorkAttentionItem>> {
     let mut stmt = conn.prepare(
         "SELECT id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at, converted_task_id
-         FROM work_attention_items WHERE work_item_id = ?1
+         FROM work_attention_items WHERE work_item_id = ?1 OR (
+             kind = 'deferred_scope_candidate_notice' AND status = 'open' AND work_item_id IN (
+                 SELECT id FROM tasks WHERE product_id = ?1 AND deleted_at IS NULL
+             )
+         )
          ORDER BY created_at ASC, id ASC",
     )?;
     collect_rows(stmt.query_map([work_item_id], map_attention_item)?)

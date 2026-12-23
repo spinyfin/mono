@@ -1277,8 +1277,22 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
     assert_eq!(deferral.records[0].work_item_id, revision_id);
     assert_eq!(deferral.records[0].status.as_deref(), Some("candidate, unreviewed"));
     assert!(deferral.gives_up.contains("Leaves out of this PR: C1 (high)"));
-    assert!(deferral.confirm_effect.contains("leaves it tracked"));
-    assert!(deferral.reject_effect.as_deref().unwrap().contains("archives"));
+    assert!(
+        deferral.confirm_effect.contains("Saved for consideration")
+            && deferral
+                .confirm_effect
+                .contains("this saved work is not a scheduled task"),
+        "unexpected confirm_effect: {}",
+        deferral.confirm_effect
+    );
+    assert!(
+        deferral
+            .reject_effect
+            .as_deref()
+            .is_some_and(|r| r.contains("removes this PR's deferral")),
+        "unexpected reject_effect: {:?}",
+        deferral.reject_effect
+    );
     assert_scope_display_text(&stored.explanation, deferral);
 
     // Confirm leaves the candidate awaiting review without creating tasks.
@@ -2630,6 +2644,11 @@ fn two_finding_scope_decision_mixed_and_all_accept_answers() {
         assert!(accepted_section.contains("C3"), "{accepted_section}");
         assert!(accepted_section.contains("live production data"), "{accepted_section}");
         assert!(accepted_section.contains("cand_ab12_cd34"), "{accepted_section}");
+        let declarations = crate::deferred_scope::detect_deferred_scope_items(&task.description);
+        assert!(declarations.iter().any(|item| {
+            crate::deferred_scope::marker_finding_id(&item.marker_line).as_deref() == Some("C3")
+                && item.marker_line.contains("live production data")
+        }));
 
         assert!(
             followups(&db, &revision_id).is_empty(),
@@ -2902,27 +2921,6 @@ fn assert_scope_display_text(explanation: &str, status: &boss_protocol::ScopeDef
         ] {
             assert!(!value.contains(internal), "unexpected {internal} in {value}");
         }
-    }
-}
-
-#[test]
-fn evidence_display_preserves_citations_and_replaces_only_complete_record_ids() {
-    let citations = "src/task_status_audit.rs:40 candidate_tasks.rs:150 run_done; the guard is kept at foo.rs:12; unreviewed code, task_, run_, rev_, proj_";
-    assert_eq!(display_worker_evidence(citations).as_deref(), Some(citations));
-    let rows = vec![OwedRejection {
-        finding_id: "C1".into(),
-        severity: "critical".into(),
-        disposition: "rejected_premise".into(),
-        evidence: citations.into(),
-        review_round: 1,
-    }];
-    assert!(decision_explanation(&rows, &HashMap::new()).contains(citations));
-    for id in ["cand_ab12_cd34", "gap_ab12_cd34", "task_ab12_cd34", "exec_ab12_cd34"] {
-        let text = format!("See {id}, candidate_tasks.rs:150; the guard is kept at foo.rs:12.");
-        let shown = display_worker_evidence(&text).unwrap();
-        assert!(!shown.contains(id));
-        assert!(shown.contains("[internal record reference omitted]"));
-        assert!(shown.contains("candidate_tasks.rs:150; the guard is kept at foo.rs:12."));
     }
 }
 
