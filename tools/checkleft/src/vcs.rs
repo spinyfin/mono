@@ -891,7 +891,7 @@ fn parse_repo_slug_from_remote_url(remote_url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use crate::input::ChangeKind;
     use wiremock::matchers::{method, path};
@@ -958,9 +958,14 @@ mod tests {
     #[tokio::test]
     async fn branch_lookup_timeout_then_success() {
         let server = MockServer::start().await;
+        // Per-attempt timeout has to clear an immediate localhost mock under CI
+        // load; the first mock's delay has to exceed that timeout so only the
+        // first attempt is cancelled.
+        let request_timeout = Duration::from_millis(250);
+        let first_attempt_delay = Duration::from_secs(1);
         Mock::given(method("GET"))
             .and(path("/repos/o/r/pulls"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(80)))
+            .respond_with(ResponseTemplate::new(200).set_delay(first_attempt_delay))
             .up_to_n_times(1)
             .expect(1)
             .mount(&server)
@@ -972,15 +977,28 @@ mod tests {
             .mount(&server)
             .await;
 
-        let lookup = github_pr_number_for_branch(
-            GithubApiContext::testing(&server.uri(), Duration::from_millis(10)),
+        let started = Instant::now();
+        let result = github_pr_number_for_branch(
+            GithubApiContext::testing(&server.uri(), request_timeout),
             "o/r",
             "feature",
             Some("token"),
         )
-        .await
-        .expect("timeout then success must not fail the lookup");
+        .await;
+        let elapsed = started.elapsed();
 
+        // Printed before anything can panic, including the mocks' `expect`
+        // verification when `server` drops.
+        let requests = server.received_requests().await.map_or(0, |requests| requests.len());
+        let found = matches!(&result, Ok(BranchPrLookup::Found(number)) if number == "9");
+        if !found || requests != 2 {
+            eprintln!(
+                "CHECKLEFT_RETRY_TIMING timeout={request_timeout:?} mock_delay={first_attempt_delay:?} \
+                 requests={requests} elapsed={elapsed:?}"
+            );
+        }
+
+        let lookup = result.expect("timeout then success must not fail the lookup");
         assert_eq!(lookup, BranchPrLookup::Found("9".to_owned()));
     }
 
