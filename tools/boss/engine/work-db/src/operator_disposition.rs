@@ -473,7 +473,7 @@ pub(crate) fn apply_executable_choice_in_tx(
         );
     } else {
         anyhow::ensure!(
-            attribution.actor == LAST_STATUS_ACTOR_HUMAN,
+            crate::stop_card_pairing::answers_as_owner(tx, question, attribution.actor)?,
             "only the owner can choose an executable item disposition"
         );
     }

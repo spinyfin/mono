@@ -1575,7 +1575,12 @@ impl WorkDb {
             if autonomous && !is_split {
                 crate::gatekeeper_guard::ensure_autonomous_resolution_allowed(tx, event)?;
             }
-            if matches!(resolution, GatekeeperResolution::Forward { .. } | GatekeeperResolution::RaiseCard { .. })
+            if matches!(
+                resolution,
+                GatekeeperResolution::Forward { .. }
+                    | GatekeeperResolution::ForwardBriefChange { .. }
+                    | GatekeeperResolution::RaiseCard { .. }
+            )
                 && crate::gatekeeper_human_gate::question_guard_enabled(tx)?
                 && crate::gatekeeper_human_gate::has_human_gate_in_tx(tx, event)?
             {
@@ -1747,6 +1752,8 @@ impl WorkDb {
                     // its stored prose when the submitted prose was not validated (switch off)
                     // or never replaces it (declared-incomplete). Per-item cards forwarded with
                     // the switch on project the coordinator's rewrite.
+                    // A prepared brief change is read back as a forward too.
+                    resolution_detail["outcome"] = "forward".into();
                     if immutable && (!rewrites_enabled || crate::declared_incomplete::is_decision(&record.question)) {
                         resolution_detail["text"] = text.clone().into();
                         resolution_detail["explanation"] = explanation.clone().into();

@@ -7,6 +7,7 @@
 //! `single_stop_decision_card` kill switch.
 
 use super::*;
+use crate::operator_disposition::ExecutableChoice;
 use crate::origin_gaps::OriginGap;
 use crate::prerequisite_question::RestartOptions;
 use boss_protocol::{
@@ -183,7 +184,9 @@ pub(crate) fn card_for_stop(
                 gap: Some(Box::new(gap)),
             });
         }
-        if let Some(answer) = recorded_answer(&gap, &question) {
+        if let Some(answer) = recorded_answer(&gap, &question)
+            && answer_still_works(conn, task, &question, &answer)?
+        {
             return Ok(StopCard::Settle {
                 question,
                 gap: Box::new(gap),
@@ -228,6 +231,27 @@ fn recorded_answer(gap: &OriginGap, card: &OperatorQuestion) -> Option<OperatorA
     choices
         .contains(&value)
         .then_some(OperatorAnswer::MultipleChoice { value })
+}
+
+/// Whether carrying out `answer` would still succeed. An edge, revision or CI
+/// run it names can change while the run finishes; the stop then raises a new
+/// card instead of failing.
+fn answer_still_works(
+    conn: &Connection,
+    task: &Task,
+    card: &OperatorQuestion,
+    answer: &OperatorAnswer,
+) -> Result<bool> {
+    let OperatorAnswer::MultipleChoice { value } = answer else {
+        return Ok(true);
+    };
+    let Some(option) = card.answer_type.choice_option(value) else {
+        return Ok(false);
+    };
+    Ok(!matches!(
+        option.disposition,
+        ChoiceDisposition::RemoveDependency | ChoiceDisposition::ArchiveRevision | ChoiceDisposition::RetryCi
+    ) || crate::operator_disposition::option_effect_refusal(conn, task, option)?.is_none())
 }
 
 /// What leaving this finding unfixed does to the item that was asked to fix it.
@@ -312,9 +336,12 @@ pub(crate) fn apply_in_tx(
                 .with_context(|| format!("`{value}` is not an offered answer for this question"))?;
             let block = crate::answer_blocks::choice_block(input.question, value, &timestamp, input.actor);
             match option.disposition {
-                // An option that adds nothing keeps the brief as it was.
+                // Only the unpaired "Re-run as is" keeps the brief as it was. A
+                // paired option with text too long to store on the button still
+                // carries it in the recorded answer.
                 ChoiceDisposition::Restart => {
-                    let block = if option.addendum.is_some() { &block } else { "" };
+                    let unchanged = option.addendum.is_none() && !is_paired(tx, &input.question.id)?;
+                    let block = if unchanged { "" } else { &block };
                     applied.restart = restart(pending, block)?;
                 }
                 ChoiceDisposition::Resume => {
@@ -334,6 +361,30 @@ pub(crate) fn apply_in_tx(
                 ChoiceDisposition::Archive => {
                     append_to_brief(tx, &task.id, &block, input.now)?;
                     applied.archive_reason = Some(value.clone());
+                }
+                // Copied from the run's own question onto a paired card.
+                ChoiceDisposition::RemoveDependency
+                | ChoiceDisposition::ArchiveRevision
+                | ChoiceDisposition::RetryCi => {
+                    crate::operator_disposition::apply_executable_choice_in_tx(
+                        tx,
+                        pending,
+                        ExecutableChoice::builder()
+                            .task(&task)
+                            .question(input.question)
+                            .choice(value)
+                            .now(input.now)
+                            .answered_at(&input.answered_at)
+                            .suppress_start(false)
+                            .background_admission(input.background_admission)
+                            .attribution(attribution)
+                            .build(),
+                    )?
+                    .apply_to(
+                        &mut applied.restart.minted,
+                        &mut applied.restart.dispatch_work_item_id,
+                        &mut applied.touched_work_item_ids,
+                    );
                 }
                 other => anyhow::bail!("disposition `{other}` is not a stop decision"),
             }
@@ -389,19 +440,32 @@ fn record_declined_finding(tx: &Connection, task: &Task, card_id: &str, now: &st
     )
 }
 
+/// A stop card to record as answered, with the earlier answer it carries.
+#[derive(Clone, Copy, bon::Builder)]
+#[builder(on(String, into))]
+pub(crate) struct Settlement<'a> {
+    pub work_item_id: &'a str,
+    pub execution_id: &'a str,
+    pub card: &'a OperatorQuestion,
+    pub gap: &'a OriginGap,
+    pub answer: &'a OperatorAnswer,
+}
+
 /// Record a stop card as already answered and carry the answer out, for a
 /// question the owner settled while the run was still going.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn settle_in_tx(
     db: &WorkDb,
     pending: &mut PendingEvents,
     tx: &rusqlite::Transaction<'_>,
-    work_item_id: &str,
-    execution_id: &str,
-    card: &OperatorQuestion,
-    gap: &OriginGap,
-    answer: &OperatorAnswer,
+    settlement: Settlement<'_>,
 ) -> Result<()> {
+    let Settlement {
+        work_item_id,
+        execution_id,
+        card,
+        gap,
+        answer,
+    } = settlement;
     let actor = gap.decided_by.as_deref().context("the recorded answer has no author")?;
     let now = now_string();
     let id = format!("{DECLARED_INCOMPLETE_QUESTION_ID_PREFIX}{}", next_id("oq"));
@@ -459,6 +523,9 @@ pub(crate) fn settle_in_tx(
         )?;
     }
     stage_task_board_change(pending, tx, work_item_id)?;
+    for touched in applied.touched_work_item_ids.iter().filter(|id| *id != work_item_id) {
+        stage_task_board_change(pending, tx, touched)?;
+    }
     Ok(())
 }
 
@@ -500,7 +567,7 @@ pub(crate) fn reconcile_in_tx(pending: &mut PendingEvents, tx: &rusqlite::Transa
         let details = old
             .explanation
             .split_once("\nDetails:\n")
-            .map_or(old.explanation.as_str(), |(_, details)| details);
+            .map_or("", |(_, details)| details);
         let Some(mut card) = paired_card(tx, &task, &gap, details)? else {
             continue;
         };
@@ -517,11 +584,44 @@ pub(crate) fn reconcile_in_tx(pending: &mut PendingEvents, tx: &rusqlite::Transa
             "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
             params![card_id, serde_json::to_string(&card)?],
         )?;
+        supersede_forward_in_tx(tx, &card_id, &card)?;
         crate::origin_gaps::adopt_card_in_tx(tx, &gap, &card_id, &now_string())?;
         stage_task_board_change(pending, tx, &task.id)?;
         converted += 1;
     }
     Ok(converted)
+}
+
+/// A forwarded card is read with the words of its latest forward laid over
+/// it, so record the rebuilt words as a newer one. Earlier forwards stay in
+/// the audit log.
+fn supersede_forward_in_tx(conn: &Connection, card_id: &str, card: &OperatorQuestion) -> Result<()> {
+    let forwarded: Option<(String, String)> = conn
+        .query_row(
+            "SELECT a.gatekeeper_event_id, a.target_id FROM gatekeeper_actions a
+             JOIN operator_questions q ON q.gatekeeper_event_id = a.gatekeeper_event_id
+             WHERE q.id = ?1 AND json_extract(a.detail_json, '$.resolution.outcome') = 'forward'
+             ORDER BY a.created_at DESC, a.rowid DESC LIMIT 1",
+            [card_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((event_id, target_id)) = forwarded else {
+        return Ok(());
+    };
+    let detail = serde_json::json!({
+        "rebuilt_by": FLAG_KEY,
+        "resolution": {"outcome": "forward", "text": card.text, "explanation": card.explanation},
+    });
+    crate::gatekeeper::record_gatekeeper_action_in_tx(
+        conn,
+        &event_id,
+        boss_protocol::GatekeeperActionKind::ForwardCard,
+        &target_id,
+        &detail.to_string(),
+        &now_string(),
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

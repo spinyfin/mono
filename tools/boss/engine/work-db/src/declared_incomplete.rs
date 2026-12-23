@@ -363,11 +363,13 @@ pub(crate) fn raise_in_tx(
                     db,
                     sinks.pending,
                     tx,
-                    &task.id,
-                    execution_id,
-                    &question,
-                    &gap,
-                    &answer,
+                    crate::stop_card_pairing::Settlement::builder()
+                        .work_item_id(task.id.as_str())
+                        .execution_id(execution_id)
+                        .card(&question)
+                        .gap(&gap)
+                        .answer(&answer)
+                        .build(),
                 )?;
                 return Ok(Some("owner_answer_applied".into()));
             }

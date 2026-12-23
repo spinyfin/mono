@@ -94,8 +94,8 @@ fn render(context: &str, actions: &[(&str, String)], recommendation: &str, detai
 }
 
 /// An option that queues a run with `addendum` added to the brief. An addendum
-/// too long to be stored on the option is left off; the recorded answer still
-/// carries the whole card.
+/// too long to be stored on the option is left off; the engine then adds the
+/// recorded answer, which carries the whole card.
 fn restart_adding(label: &str, addendum: &str) -> OperatorChoiceOption {
     let addendum = addendum.trim();
     let fits = !addendum.is_empty() && addendum.chars().count() <= OperatorAnswerType::MAX_CHOICE_ADDENDUM_CHARS;
@@ -183,18 +183,22 @@ pub fn paired_card(asked: &OperatorQuestion, finding: Option<Decline>, details: 
         (OperatorAnswerType::MultipleChoice { options, .. }, _) => options
             .iter()
             .zip(&sections.actions)
-            .map(|(option, body)| {
-                if matches!(
-                    option.disposition,
-                    ChoiceDisposition::Resume | ChoiceDisposition::Restart
-                ) {
+            .map(|(option, body)| match option.disposition {
+                ChoiceDisposition::Resume | ChoiceDisposition::Restart => {
                     let added = option.addendum.as_deref().unwrap_or(body);
-                    (restart_adding(&option.label, added), format!("{body}\n{QUEUED}"))
-                } else {
-                    (option.clone(), body.clone())
+                    Some((restart_adding(&option.label, added), format!("{body}\n{QUEUED}")))
                 }
+                ChoiceDisposition::Archive
+                | ChoiceDisposition::Park
+                | ChoiceDisposition::RemoveDependency
+                | ChoiceDisposition::ArchiveRevision
+                | ChoiceDisposition::RetryCi
+                | ChoiceDisposition::Reply => Some((option.clone(), body.clone())),
+                // A stop card cannot carry these out, so such a question
+                // keeps its own card.
+                ChoiceDisposition::ForceMerge | ChoiceDisposition::RewriteOntoBase => None,
             })
-            .collect(),
+            .collect::<Option<Vec<_>>>()?,
         _ => return None,
     };
     let labelled: Vec<(&str, String)> = actions
