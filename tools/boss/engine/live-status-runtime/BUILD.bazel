@@ -95,26 +95,55 @@ rust_test(
 )
 
 # Guard that no live-status-runtime target acquires an upward dependency on
-# core:runtime, core:engine_lib, or app.
+# core:runtime, core:engine_lib, or app. Use streamed_jsonproto with locations
+# disabled and only compile attributes so outputs stay small and identical
+# across checkouts. The companion srcs query emits `srcs` for every rule that
+# can reach a main-repo target directly or through external rules/aliases.
+_BOUNDARY_ROOTS = [
+    "//tools/boss/engine/live-status-runtime:live-status-runtime",
+    "//tools/boss/engine/live-status-runtime:live_status_runtime_test_support",
+    "//tools/boss/engine/live-status-runtime:live_status_runtime_test",
+]
+
+_BOUNDARY_QUERY_BASE_OPTS = [
+    "--output=streamed_jsonproto",
+    "--proto:locations=false",
+    "--proto:rule_inputs_and_outputs=false",
+    "--proto:default_values=false",
+    "--proto:include_starlark_rule_env=false",
+    "--proto:flatten_selects=false",
+]
+
 genquery(
     name = "dependency_boundary_graph",
-    expression = "deps(set(//tools/boss/engine/live-status-runtime:live-status-runtime //tools/boss/engine/live-status-runtime:live_status_runtime_test_support //tools/boss/engine/live-status-runtime:live_status_runtime_test))",
-    opts = ["--output=xml"],
-    scope = [
-        ":live-status-runtime",
-        ":live_status_runtime_test_support",
-        ":live_status_runtime_test",
+    expression = 'kind("rule", deps(set(%s)))' % " ".join(_BOUNDARY_ROOTS),
+    opts = _BOUNDARY_QUERY_BASE_OPTS + [
+        "--proto:output_rule_attrs=deps,proc_macro_deps,compile_data,crate,crate_root,actual",
     ],
+    scope = _BOUNDARY_ROOTS,
+)
+
+genquery(
+    name = "dependency_boundary_srcs",
+    expression = 'let all = deps(set(%s)) in kind("rule", rdeps($all, filter("^@?@?//", $all)))' % " ".join(_BOUNDARY_ROOTS),
+    opts = _BOUNDARY_QUERY_BASE_OPTS + [
+        "--proto:output_rule_attrs=srcs",
+    ],
+    scope = _BOUNDARY_ROOTS,
 )
 
 sh_test(
     name = "dependency_boundary_test",
     size = "small",
     srcs = ["tests/dependency_boundary_test.sh"],
-    args = ["$(location :dependency_boundary_graph)"],
+    args = [
+        "$(location :dependency_boundary_graph)",
+        "$(location :dependency_boundary_srcs)",
+    ],
     data = [
         "tests/dependency_boundary_test.py",
         ":dependency_boundary_graph",
+        ":dependency_boundary_srcs",
         "//tools/boss/engine/compile-query-graph:compile_query_graph.py",
     ],
 )

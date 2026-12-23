@@ -1,10 +1,10 @@
 """Guard the native credential compile-input boundary.
 
-The Bazel graph in ``argv[1]`` is produced by the
-``credential_compile_boundary_graph`` genquery in ``core/BUILD.bazel``.  The
-query emits the *full* dependency closure of the runtime and app roots; this
-test deliberately walks only compile attributes (``deps``, ``proc_macro_deps``,
-``srcs``, ``compile_data``, ``crate``, ``crate_root`` and alias ``actual``), never ``data``.
+The Bazel graphs in ``argv[1:]`` are produced by the
+``credential_compile_boundary_graph`` and ``credential_compile_boundary_srcs``
+genqueries in ``core/BUILD.bazel``.  The queries emit streamed_jsonproto for
+compile attributes (``deps``, ``proc_macro_deps``, ``srcs``, ``compile_data``,
+``crate``, ``crate_root`` and alias ``actual``), never ``data``.
 
 That distinction is load-bearing: app tests legitimately carry ``bossctl`` in
 ``data``, which reaches the native facade, without making native keychain
@@ -19,8 +19,8 @@ source outside runtime's source glob. Data/runfiles edges remain permitted.
 
 from __future__ import annotations
 
+import json
 import sys
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from compile_query_graph import (
@@ -31,6 +31,7 @@ from compile_query_graph import (
     compile_closure,
     label_forms,
     parse_graph,
+    parse_graphs,
     synthetic_node,
     verify_walker,
 )
@@ -188,59 +189,150 @@ def verify_guard() -> None:
     if boundary_violations(data_only):
         raise AssertionError("guard treated a runfiles-only data edge as compile input")
 
-    # Exercise query XML parsing as well as traversal: aliases can hide a
-    # native dependency behind a harmless name, including registry hub aliases.
-    for attribute in (*COMPILE_LIST_ATTRS, *COMPILE_LABEL_ATTRS, "data"):
-        query = ET.Element("query")
+    # Exercise query streamed_jsonproto parsing as well as traversal: aliases
+    # can hide a native dependency behind a harmless name, including registry
+    # hub aliases and select() branches.
+    def build_alias_graph(attribute: str, target_dep: str, use_select: bool) -> str:
+        lines: list[str] = []
         for name, node in base.items():
-            rule = ET.SubElement(query, "rule", name=name)
-            deps = ET.SubElement(rule, "list", name="deps")
-            for dependency in node["compile"]:
-                ET.SubElement(deps, "label", value=dependency)
+            attrs: list[dict[str, object]] = [
+                {
+                    "name": "deps",
+                    "type": "LABEL_LIST",
+                    "stringListValue": list(node["compile"]),
+                }
+            ]
             if name == RUNTIME_ROOTS[0]:
-                if attribute in COMPILE_LABEL_ATTRS:
-                    ET.SubElement(rule, "label", name=attribute, value="//fixture:alias")
+                if use_select:
+                    entry = (
+                        {"label": "//conditions:default", "stringValue": "//fixture:alias"}
+                        if attribute in COMPILE_LABEL_ATTRS
+                        else {"label": "//conditions:default", "stringListValue": ["//fixture:alias"]}
+                    )
+                    attrs.append(
+                        {
+                            "name": attribute,
+                            "type": "SELECTOR_LIST",
+                            "selectorList": {
+                                "type": "LABEL" if attribute in COMPILE_LABEL_ATTRS else "LABEL_LIST",
+                                "elements": [{"entries": [entry]}],
+                            },
+                        }
+                    )
+                elif attribute in COMPILE_LABEL_ATTRS:
+                    attrs.append(
+                        {
+                            "name": attribute,
+                            "type": "LABEL",
+                            "stringValue": "//fixture:alias",
+                        }
+                    )
                 else:
-                    listing = ET.SubElement(rule, "list", name=attribute)
-                    ET.SubElement(listing, "label", value="//fixture:alias")
-        alias = ET.SubElement(query, "rule", name="//fixture:alias", **{"class": "alias"})
-        ET.SubElement(alias, "label", name="actual", value="@hub//:credentials")
-        hub = ET.SubElement(query, "rule", name="@hub//:credentials", **{"class": "alias"})
-        ET.SubElement(hub, "label", name="actual", value="@@//fixture:library")
-        library = ET.SubElement(query, "rule", name="@@//fixture:library")
-        deps = ET.SubElement(library, "list", name="deps")
-        ET.SubElement(deps, "label", value=NATIVE_PACKAGE + ":keychain")
-        # Certificate verification is permitted even through the same aliases.
-        native_dependency = deps.find("label")
-        assert native_dependency is not None
-        for certificate_label in (
-            "@hub//:security-framework",
-            "@@rules_rs++crate+mono_crates_rs//security-framework-3.7.0:security-framework-3.7.0",
-            "@hub//:security_framework",
-        ):
-            native_dependency.set("value", certificate_label)
-            certificate_errors = boundary_violations(
-                parse_graph(ET.tostring(query, encoding="unicode"))
+                    attrs.append(
+                        {
+                            "name": attribute,
+                            "type": "LABEL_LIST",
+                            "stringListValue": ["//fixture:alias"],
+                        }
+                    )
+            lines.append(
+                json.dumps({"type": "RULE", "rule": {"name": name, "attribute": attrs}})
             )
-            if certificate_errors:
-                raise AssertionError(f"guard rejected certificate verification: {certificate_errors}")
-        native_dependency.set("value", NATIVE_PACKAGE + ":keychain")
-        errors = boundary_violations(parse_graph(ET.tostring(query, encoding="unicode")))
-        native_errors = [error for error in errors if "compile closure contains native" in error]
-        if attribute == "data":
-            if errors:
-                raise AssertionError(f"guard rejected a data-only alias: {errors}")
-        elif not native_errors:
-            raise AssertionError(f"guard missed native alias through {attribute}: {errors}")
+        lines.append(
+            json.dumps(
+                {
+                    "type": "RULE",
+                    "rule": {
+                        "name": "//fixture:alias",
+                        "ruleClass": "alias",
+                        "attribute": [
+                            {
+                                "name": "actual",
+                                "type": "LABEL",
+                                "stringValue": "@hub//:credentials",
+                            }
+                        ],
+                    },
+                }
+            )
+        )
+        lines.append(
+            json.dumps(
+                {
+                    "type": "RULE",
+                    "rule": {
+                        "name": "@hub//:credentials",
+                        "ruleClass": "alias",
+                        "attribute": [
+                            {
+                                "name": "actual",
+                                "type": "LABEL",
+                                "stringValue": "@@//fixture:library",
+                            }
+                        ],
+                    },
+                }
+            )
+        )
+        lines.append(
+            json.dumps(
+                {
+                    "type": "RULE",
+                    "rule": {
+                        "name": "@@//fixture:library",
+                        "attribute": [
+                            {
+                                "name": "deps",
+                                "type": "LABEL_LIST",
+                                "stringListValue": [target_dep],
+                            }
+                        ],
+                    },
+                }
+            )
+        )
+        return "\n".join(lines)
+
+    for attribute in (*COMPILE_LIST_ATTRS, *COMPILE_LABEL_ATTRS, "data"):
+        for use_select in (False, True):
+            # Certificate verification is permitted even through the same aliases.
+            for certificate_label in (
+                "@hub//:security-framework",
+                "@@rules_rs++crate+mono_crates_rs//security-framework-3.7.0:security-framework-3.7.0",
+                "@hub//:security_framework",
+            ):
+                certificate_errors = boundary_violations(
+                    parse_graph(build_alias_graph(attribute, certificate_label, use_select))
+                )
+                if certificate_errors:
+                    raise AssertionError(
+                        f"guard rejected certificate verification (select={use_select}): "
+                        f"{certificate_errors}"
+                    )
+            errors = boundary_violations(
+                parse_graph(build_alias_graph(attribute, NATIVE_PACKAGE + ":keychain", use_select))
+            )
+            native_errors = [error for error in errors if "compile closure contains native" in error]
+            if attribute == "data":
+                if errors:
+                    raise AssertionError(
+                        f"guard rejected a data-only alias (select={use_select}): {errors}"
+                    )
+            elif not native_errors:
+                raise AssertionError(
+                    f"guard missed native alias through {attribute} (select={use_select}): {errors}"
+                )
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print(f"usage: {sys.argv[0]} <genquery-xml>", file=sys.stderr)
+    if len(sys.argv) != 3:
+        print(
+            f"usage: {sys.argv[0]} <credential-boundary-graph> <credential-boundary-srcs>",
+            file=sys.stderr,
+        )
         return 2
     verify_guard()
-    graph_path = Path(sys.argv[1])
-    nodes = parse_graph(graph_path.read_text(encoding="utf-8"))
+    nodes = parse_graphs(Path(arg).read_text(encoding="utf-8") for arg in sys.argv[1:])
     errors = boundary_violations(nodes)
     if errors:
         print("\n".join(errors), file=sys.stderr)
