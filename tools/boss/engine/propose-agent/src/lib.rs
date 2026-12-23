@@ -1,7 +1,7 @@
 //! Small, workspace-less short-agent runner and single-verb proposal slot.
 //!
-//! Used by engine-owned inference tasks (`finding-decision`, and `merge-intent`
-//! next) that run a short Claude Code `-p` session on a model family alias
+//! Used by engine-owned inference tasks (`finding-decision` and
+//! `merge-intent-review`) that run a short Claude Code `-p` session on a model family alias
 //! (`sonnet`) in an isolated scratch directory and accept their answer only
 //! through a typed `boss propose <verb>` submission over the engine's socket.
 //!
@@ -264,6 +264,10 @@ pub struct ProposeAgentRequest {
     pub model_alias: String,
     pub system_prompt: String,
     pub user_prompt: String,
+    /// Feed `user_prompt` to the child on stdin rather than as an argument, for
+    /// prompts too large for the operating system's argument limit.
+    #[builder(default)]
+    pub prompt_on_stdin: bool,
     pub input_json: Value,
     pub deadline: Duration,
     /// Optional shared stdout buffer filled incrementally while the child runs.
@@ -602,11 +606,20 @@ where
         format!("{}:{inherited_path}", bin_dir.display())
     };
 
+    let stdin = if req.prompt_on_stdin {
+        let path = run_dir.path().join("prompt.txt");
+        write_readonly(&path, req.user_prompt.as_bytes())?;
+        Stdio::from(fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?)
+    } else {
+        Stdio::null()
+    };
     let mut command = Command::new(&req.claude_program);
+    command.arg("-p");
+    if !req.prompt_on_stdin {
+        command.arg(&req.user_prompt);
+    }
     command
         .args([
-            "-p",
-            &req.user_prompt,
             "--output-format",
             "stream-json",
             "--verbose",
@@ -631,7 +644,7 @@ where
             &req.system_prompt,
         ])
         .current_dir(run_dir.path())
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("DISABLE_AUTOUPDATER", "1")
@@ -1005,5 +1018,44 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(unsafe { libc::kill(grandchild, 0) != 0 }, "grandchild survived timeout");
+    }
+
+    #[tokio::test]
+    async fn run_propose_agent_feeds_a_prompt_beyond_the_argument_limit_on_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let received = dir.path().join("received.txt");
+        let fake_claude = dir.path().join("fake-claude");
+        fs::write(
+            &fake_claude,
+            format!(
+                "#!/bin/sh\ncat > {}\n",
+                shell_single_quote(&received.display().to_string())
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+        // Larger than both the macOS `ARG_MAX` and the Linux per-argument limit.
+        let prompt = "x".repeat(2 * 1024 * 1024);
+
+        let report = run_propose_agent(
+            ProposeAgentRequest::builder()
+                .claude_program(&fake_claude)
+                .boss_binary(&fake_claude)
+                .socket_path(dir.path().join("engine.sock"))
+                .run_id("spr_stdin")
+                .allowed_subcommand("merge-intent-review")
+                .system_prompt("sys")
+                .user_prompt(prompt.clone())
+                .prompt_on_stdin(true)
+                .input_json(json!({}))
+                .deadline(Duration::from_secs(30))
+                .build(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert!(report.exit_success, "stderr={}", report.stderr);
+        assert_eq!(fs::read_to_string(&received).unwrap(), prompt);
     }
 }

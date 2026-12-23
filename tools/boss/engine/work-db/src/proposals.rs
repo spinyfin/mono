@@ -554,6 +554,7 @@ impl WorkDb {
                 input.kind,
                 ProposalKind::ReviewGuide
                     | ProposalKind::FindingDecision
+                    | ProposalKind::MergeIntentReview
                     | ProposalKind::FindingDisposition
                     | ProposalKind::ReviewOutcomes
                     | ProposalKind::EffortEscalation
@@ -1551,6 +1552,9 @@ mod tests {
             }
             ProposalKind::FindingDecision => format!(
                 r#"{{"question_id":"oq_{i}","decisions":[{{"id":"confirmation","title":"T{i}","asking":"A","wants":"W","increase":"I","drop":"D","choice":"C","reason":"R"}}]}}"#
+            ),
+            ProposalKind::MergeIntentReview => format!(
+                r#"{{"approved_head":"a{i}","repaired_head":"r{i}","comparison_digest":"d{i}","decision":"equivalent","verdict":"V","differences":[],"primary_concern":"","files":["src/lib.rs"]}}"#
             ),
             ProposalKind::RunDone => format!(r#"{{"outcome":"delivered","summary":"S{i}"}}"#),
             ProposalKind::Wait => format!(r#"{{"reason":"wait {i}","duration_secs":60}}"#),

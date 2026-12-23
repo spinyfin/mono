@@ -47,6 +47,8 @@ pub enum ProposalKind {
     FindingDisposition,
     /// Short finding-decision agent run's plain-language decision explanations.
     FindingDecision,
+    /// Short merge-intent review agent run's call on one repaired comparison.
+    MergeIntentReview,
     ReviewOutcomes,
     RunDone,
     /// Worker-declared, time-bounded wait: the calling execution is
@@ -95,6 +97,7 @@ impl ProposalKind {
         ProposalKind::ReviewVerdict,
         ProposalKind::FindingDisposition,
         ProposalKind::FindingDecision,
+        ProposalKind::MergeIntentReview,
         ProposalKind::ReviewOutcomes,
         ProposalKind::RunDone,
         ProposalKind::Wait,
@@ -150,6 +153,7 @@ impl ProposalKind {
             | ProposalKind::ReviewVerdict
             | ProposalKind::FindingDisposition
             | ProposalKind::FindingDecision
+            | ProposalKind::MergeIntentReview
             | ProposalKind::ReviewOutcomes
             | ProposalKind::RunDone
             | ProposalKind::Wait => false,
@@ -172,6 +176,7 @@ impl ProposalKind {
             ProposalKind::ReviewVerdict => "review_verdict",
             ProposalKind::FindingDisposition => "finding_disposition",
             ProposalKind::FindingDecision => "finding_decision",
+            ProposalKind::MergeIntentReview => "merge_intent_review",
             ProposalKind::RunDone => "run_done",
             ProposalKind::Wait => "wait",
             ProposalKind::Revise => "revise",
@@ -211,6 +216,7 @@ impl std::str::FromStr for ProposalKind {
             "review_verdict" => Ok(ProposalKind::ReviewVerdict),
             "finding_disposition" => Ok(ProposalKind::FindingDisposition),
             "finding_decision" => Ok(ProposalKind::FindingDecision),
+            "merge_intent_review" => Ok(ProposalKind::MergeIntentReview),
             "run_done" => Ok(ProposalKind::RunDone),
             "wait" => Ok(ProposalKind::Wait),
             "revise" => Ok(ProposalKind::Revise),
@@ -225,7 +231,7 @@ impl std::str::FromStr for ProposalKind {
             other => Err(format!(
                 "unknown proposal kind `{other}`; expected one of: attention, effort_escalation, \
                  blocked, deferred_scope, followup_task, automation_outcome, pr_created, project_plan, review_guide, review_report, \
-                 review_verdict, finding_disposition, finding_decision, review_outcomes, run_done, wait, revise, supersede_revision, precursor, depend, undepend, redispatch, clear_signal, \
+                 review_verdict, finding_disposition, finding_decision, merge_intent_review, review_outcomes, run_done, wait, revise, supersede_revision, precursor, depend, undepend, redispatch, clear_signal, \
                  archive_revision, unblock"
             )),
         }
@@ -776,6 +782,63 @@ pub struct FindingDecisionEntry {
 pub struct FindingDecisionProposalPayload {
     pub question_id: String,
     pub decisions: Vec<FindingDecisionEntry>,
+}
+
+/// Whether a repaired PR still matches what the owner approved.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeIntentReviewDecision {
+    Equivalent,
+    NeedsReview,
+}
+
+impl std::str::FromStr for MergeIntentReviewDecision {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        serde_json::from_value(serde_json::Value::String(raw.to_owned()))
+            .map_err(|_| format!("unknown decision `{raw}`; expected one of: equivalent, needs_review"))
+    }
+}
+
+/// What one difference between the approved and repaired changes does.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeIntentDifferenceKind {
+    RemovedTest,
+    ChangedTest,
+    RevertedDocs,
+    BehaviorChange,
+    ReversedOwnerDecision,
+    Other,
+}
+
+/// One per-file difference named by a merge-intent review.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MergeIntentReviewDifference {
+    pub file: String,
+    pub kind: MergeIntentDifferenceKind,
+    pub detail: String,
+}
+
+/// Payload for [`ProposalKind::MergeIntentReview`]: the call a short
+/// merge-intent review run made about one repaired comparison.
+///
+/// The two heads and the comparison digest are copied from the run's prompt.
+/// The engine refuses the call unless they name the comparison the run was
+/// started for, so an answer about an older head never decides a newer one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct MergeIntentReviewProposalPayload {
+    pub approved_head: String,
+    pub repaired_head: String,
+    pub comparison_digest: String,
+    pub decision: MergeIntentReviewDecision,
+    pub verdict: String,
+    pub differences: Vec<MergeIntentReviewDifference>,
+    pub primary_concern: String,
+    pub files: Vec<String>,
 }
 
 /// A complete disposition set for the review findings assigned to this run.

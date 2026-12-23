@@ -2677,6 +2677,20 @@ impl WorkDb {
         })
     }
 
+    /// The newest head observed for `pr_url` on any live task bound to it.
+    pub fn latest_observed_pr_head(&self, pr_url: &str) -> Result<Option<String>> {
+        self.connect()?
+            .query_row(
+                "SELECT pr_head_sha FROM tasks
+                 WHERE pr_url = ?1 AND deleted_at IS NULL AND COALESCE(pr_head_sha, '') != ''
+                 ORDER BY CAST(pr_status_observed_at AS INTEGER) DESC LIMIT 1",
+                [pr_url],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("reading the latest observed PR head")
+    }
+
     /// The PR-status snapshot backing `boss pr status` (`app::pr_status`):
     /// exactly the columns the merge poller already wrote for this task's
     /// PR, as of its last probe — no GitHub call. Returns `Ok(None)` only

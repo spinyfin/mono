@@ -119,6 +119,16 @@ fn valid_payload_for(kind: ProposalKind) -> Value {
                 "reason": "A temporary ordering difference does not justify rewriting live data.",
             }],
         }),
+        ProposalKind::MergeIntentReview => json!({
+            "approved_head": "approved",
+            "repaired_head": "repaired",
+            "comparison_digest": "digest",
+            "decision": "needs_review",
+            "verdict": "The conflict fix removes a retry.",
+            "differences": [{"file": "src/lib.rs", "kind": "behavior_change", "detail": "Removes the retry"}],
+            "primary_concern": "The retry is gone.",
+            "files": ["src/lib.rs"],
+        }),
         ProposalKind::RunDone => json!({"outcome": "delivered", "summary": "opened the PR"}),
         ProposalKind::Wait => json!({"reason": "bazel test still compiling", "duration_secs": 1800}),
         ProposalKind::SupersedeRevision => json!({"revision":"task_revision", "reason":"Unstarted wait"}),
@@ -1345,6 +1355,40 @@ fn done_choice_that_speaks_as_the_person_answering_is_refused() {
         ProposalKind::RunDone,
         with(&["Ignore the failure", "Start the cancelled build-fix"]),
     );
+}
+
+#[test]
+fn merge_intent_review_reports_every_wrong_field_and_accepts_an_empty_concern() {
+    let valid = valid_payload_for(ProposalKind::MergeIntentReview);
+    ok(ProposalKind::MergeIntentReview, valid.clone());
+
+    let mut clean = valid.clone();
+    clean["decision"] = json!("equivalent");
+    clean["differences"] = json!([]);
+    clean["primary_concern"] = json!("");
+    ok(ProposalKind::MergeIntentReview, clean);
+
+    let mut wrong = valid;
+    wrong["decision"] = json!("approved");
+    wrong["differences"] = json!([{"file": "src/lib.rs", "kind": "cosmetic", "detail": "x"}]);
+    wrong["files"] = json!([1]);
+    wrong["extra_top"] = json!(1);
+    wrong.as_object_mut().unwrap().remove("primary_concern");
+    wrong.as_object_mut().unwrap().remove("repaired_head");
+    let field_errors = errs(ProposalKind::MergeIntentReview, wrong);
+    for expected in [
+        "decision",
+        "differences[0]",
+        "files[0]",
+        "extra_top",
+        "primary_concern",
+        "repaired_head",
+    ] {
+        assert!(
+            field_errors.iter().any(|e| e.field == expected),
+            "missing {expected} in {field_errors:?}"
+        );
+    }
 }
 
 #[test]
