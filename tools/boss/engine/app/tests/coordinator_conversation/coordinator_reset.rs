@@ -368,7 +368,7 @@ async fn handoff_show_only_reads_without_minting_or_delivering_authorization() {
                 .authorization_delivery_pending
                 .lock()
                 .unwrap()
-                .is_none()
+                .is_empty()
         );
     }
 }

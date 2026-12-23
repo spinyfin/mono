@@ -14,8 +14,16 @@
 
 use super::*;
 
+use std::collections::HashMap;
+
 use boss_engine_runtime::coordinator_handoff::{handoff_view, validate_handoff_body};
+use boss_engine_runtime::coordinator_tmux::inbox::HandoffDelivery;
 use boss_engine_storage_values::HandoffState;
+use boss_protocol::CoordinatorBackend;
+use boss_work_db::MAIN_COORDINATOR_INSTANCE_ID;
+
+/// In-flight credential deliveries, keyed by coordinator instance id.
+pub(super) type AuthorizationDeliveryPendingMap = HashMap<String, PendingAuthorizationDelivery>;
 
 /// Spawn token of the coordinator record that is live now, for stamping
 /// a write and for judging `written_by_current_session` on a read.
@@ -186,6 +194,7 @@ pub(super) async fn handle_verify_coordinator_reset_request(ctx: Dispatch, req: 
         current.as_deref().is_some_and(|token| {
             is_authorization_pending_for(
                 &server_state.coordinator.authorization_delivery_pending,
+                &caller_instance_id,
                 &pending_id,
                 token,
             )
@@ -224,19 +233,34 @@ pub struct PendingAuthorizationDelivery {
 static NEXT_DELIVERY_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// True when `delivery_id` is the in-memory pending authorization delivery for
-/// `spawn_token`. Shared by `boss handoff verify --authorization` and the chat
-/// backend's stale-on-restart intent filter.
+/// `(instance_id, spawn_token)`. Shared by `boss handoff verify --authorization`
+/// and the chat backend's stale-on-restart intent filter.
 pub(super) fn is_authorization_pending_for(
-    pending: &std::sync::Mutex<Option<PendingAuthorizationDelivery>>,
+    pending: &std::sync::Mutex<AuthorizationDeliveryPendingMap>,
+    instance_id: &str,
     delivery_id: &str,
     spawn_token: &str,
 ) -> bool {
     !delivery_id.is_empty()
-        && pending.lock().ok().is_some_and(|entry| {
-            entry.as_ref().is_some_and(|entry| {
+        && pending.lock().ok().is_some_and(|map| {
+            map.get(instance_id).is_some_and(|entry| {
                 entry.spawn_token == spawn_token && entry.delivery_id.as_deref() == Some(delivery_id)
             })
         })
+}
+
+fn authorization_delivery_session_label(instance_id: &str, backend: CoordinatorBackend) -> String {
+    if instance_id == MAIN_COORDINATOR_INSTANCE_ID {
+        match backend {
+            CoordinatorBackend::Terminal => "the main session".to_owned(),
+            CoordinatorBackend::Chat => "the main coordinator chat session".to_owned(),
+        }
+    } else {
+        match backend {
+            CoordinatorBackend::Terminal => format!("coordinator instance {instance_id}"),
+            CoordinatorBackend::Chat => format!("coordinator instance {instance_id}'s chat session"),
+        }
+    }
 }
 
 /// Dispatches [`boss_engine_runtime::coordinator_tmux::inbox::HandoffDelivery`]
@@ -334,11 +358,13 @@ impl boss_engine_runtime::coordinator_tmux::inbox::HandoffDelivery for ServerHan
 
 /// Clear the pending entry only if it is still the given attempt, so a stale
 /// confirmation cannot erase a newer attempt's state.
-fn clear_pending(pending: &std::sync::Mutex<Option<PendingAuthorizationDelivery>>, attempt_id: u64) {
+fn clear_pending(pending: &std::sync::Mutex<AuthorizationDeliveryPendingMap>, instance_id: &str, attempt_id: u64) {
     if let Ok(mut pending) = pending.lock()
-        && pending.as_ref().is_some_and(|entry| entry.attempt_id == attempt_id)
+        && pending
+            .get(instance_id)
+            .is_some_and(|entry| entry.attempt_id == attempt_id)
     {
-        *pending = None;
+        pending.remove(instance_id);
     }
 }
 
@@ -410,17 +436,20 @@ pub(super) async fn deliver_authorization_for_instance(
             let mut pending = pending
                 .lock()
                 .map_err(|_| anyhow::anyhow!("credential delivery state lock poisoned"))?;
-            if pending.as_ref().is_some_and(|entry| {
+            if pending.get(&instance_id).is_some_and(|entry| {
                 entry.spawn_token == record.spawn_token && entry.started.elapsed() < PENDING_COALESCE_WINDOW
             }) {
                 return Ok(AcceptedAuthorization::Coalesced(record.backend));
             }
-            *pending = Some(PendingAuthorizationDelivery {
-                spawn_token: record.spawn_token.clone(),
-                attempt_id,
-                delivery_id: None,
-                started: std::time::Instant::now(),
-            });
+            pending.insert(
+                instance_id.clone(),
+                PendingAuthorizationDelivery {
+                    spawn_token: record.spawn_token.clone(),
+                    attempt_id,
+                    delivery_id: None,
+                    started: std::time::Instant::now(),
+                },
+            );
         }
         let authorization = state
             .work_db
@@ -453,7 +482,7 @@ pub(super) async fn deliver_authorization_for_instance(
         if let Some(entry) = pending
             .lock()
             .map_err(|_| anyhow::anyhow!("credential delivery state lock poisoned"))?
-            .as_mut()
+            .get_mut(&instance_id)
             && entry.attempt_id == attempt_id
         {
             entry.delivery_id = Some(delivery_id);
@@ -467,21 +496,26 @@ pub(super) async fn deliver_authorization_for_instance(
     .await;
     match accepted {
         Ok(AcceptedAuthorization::Coalesced(backend)) => {
+            let target = authorization_delivery_session_label(&instance_id, backend);
             let detail = match backend {
-                boss_protocol::CoordinatorBackend::Terminal => {
-                    "a delivery of the handoff credential to the main session's inbox is already pending; it is read at that session's next input boundary"
+                CoordinatorBackend::Terminal => {
+                    format!(
+                        "a delivery of the handoff credential to {target}'s inbox is already pending; it is read at that session's next input boundary"
+                    )
                 }
-                boss_protocol::CoordinatorBackend::Chat => {
-                    "a delivery of the handoff credential to the main coordinator chat session is already pending; it is delivered at the next turn boundary"
+                CoordinatorBackend::Chat => {
+                    format!(
+                        "a delivery of the handoff credential to {target} is already pending; it is delivered at the next turn boundary"
+                    )
                 }
             };
             boss_protocol::CoordinatorHandoffAuthorizationDelivery {
                 requested: true,
-                detail: detail.to_owned(),
+                detail,
             }
         }
         Err(error) => {
-            clear_pending(&pending, attempt_id);
+            clear_pending(&pending, &instance_id, attempt_id);
             let error = format!("{error:#}");
             boss_engine_runtime::audit::record_event(
                 "coordinator_handoff_authorization_delivery",
@@ -539,7 +573,13 @@ pub(super) async fn deliver_authorization_for_instance(
                 };
                 boss_engine_runtime::audit::record_event(
                     "coordinator_handoff_authorization_delivery",
-                    &serde_json::json!({ "trigger": trigger, "outcome": outcome, "spawn_token": spawn_token, "error": error }),
+                    &serde_json::json!({
+                        "trigger": trigger,
+                        "outcome": outcome,
+                        "spawn_token": spawn_token,
+                        "instance_id": confirmed_instance_id,
+                        "error": error
+                    }),
                 );
                 if let Some(error) = error {
                     tracing::error!(%error, trigger, "coordinator handoff credential delivery was not confirmed");
@@ -547,19 +587,24 @@ pub(super) async fn deliver_authorization_for_instance(
                 if let Some(turn_end) = turn_end {
                     let _ = tokio::time::timeout(PENDING_COALESCE_WINDOW, turn_end).await;
                 }
-                clear_pending(&pending, attempt_id);
+                clear_pending(&pending, &confirmed_instance_id, attempt_id);
             });
+            let target = authorization_delivery_session_label(&instance_id, backend);
             let detail = match backend {
-                boss_protocol::CoordinatorBackend::Terminal => {
-                    "the handoff credential was written to the main session's inbox socket; it is read as a [Boss handoff authorization id=<id>] message at that session's next input boundary (the end of the current turn)"
+                CoordinatorBackend::Terminal => {
+                    format!(
+                        "the handoff credential was written to {target}'s inbox socket; it is read as a [Boss handoff authorization id=<id>] message at that session's next input boundary (the end of the current turn)"
+                    )
                 }
-                boss_protocol::CoordinatorBackend::Chat => {
-                    "the handoff credential was queued for the main coordinator chat session; it is delivered as a [Boss handoff authorization id=<id>] engine prompt at the next turn boundary"
+                CoordinatorBackend::Chat => {
+                    format!(
+                        "the handoff credential was queued for {target}; it is delivered as a [Boss handoff authorization id=<id>] engine prompt at the next turn boundary"
+                    )
                 }
             };
             boss_protocol::CoordinatorHandoffAuthorizationDelivery {
                 requested: true,
-                detail: detail.to_owned(),
+                detail,
             }
         }
     }
@@ -663,8 +708,16 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
     } else {
         None
     };
+    // CAS on: omitted `--expected-write-id` uses the caller's delivery cursor,
+    // or the empty sentinel when this spawn has never observed a write.
+    // CAS off: write unconditionally, even with an explicit expected id.
     let cas_expected = if cas_enabled {
-        expected_write_id.as_deref().or(delivered_write_id.as_deref())
+        Some(
+            expected_write_id
+                .as_deref()
+                .or(delivered_write_id.as_deref())
+                .unwrap_or(""),
+        )
     } else {
         None
     };
@@ -739,7 +792,7 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
                 "coordinator handoff written"
             );
             if cas_enabled {
-                broadcast_handoff_delta(&server_state, &handoff, now).await;
+                broadcast_handoff_delta(server_state.clone(), &handoff, now).await;
             }
             send_response(
                 &sink,
@@ -760,43 +813,157 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
     }
 }
 
-/// Queue a `[Boss handoff update ...]` delta notice onto every sibling live
-/// interactive coordinator chat instance, advancing each sibling's CAS cursor
-/// only once its prompt is durably queued.
+/// Fan out a `[Boss handoff update ...]` notice to every other live interactive
+/// coordinator instance. Chat siblings are queued immediately and have their
+/// CAS cursor advanced only after `session/prompt` is confirmed sent; terminal
+/// siblings go through [`ServerHandoffDelivery`] (inbox) on a background task.
+/// The write handler never awaits send confirmation.
 async fn broadcast_handoff_delta(
-    server_state: &ServerState,
+    server_state: Arc<ServerState>,
     handoff: &boss_engine_storage_values::CoordinatorHandoff,
     now_epoch_secs: i64,
 ) {
-    let siblings = server_state.live_sibling_chat_services(&handoff.writer_instance_id);
-    if siblings.is_empty() {
-        return;
-    }
+    let sibling_ids = match server_state.work_db.list_coordinator_instance_ids() {
+        Ok(ids) => ids,
+        Err(err) => {
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                "failed to list coordinator instances for sibling handoff delta"
+            );
+            return;
+        }
+    };
     let delta = boss_engine_runtime::coordinator_handoff::compose_sibling_handoff_delta(handoff, now_epoch_secs);
-    for (sibling_id, service) in siblings {
-        match service.queue_engine_prompt(delta.clone()).await {
-            Ok(_) => {
-                if let Ok(Some(record)) = server_state.work_db.coordinator_tmux_record_for_instance(&sibling_id)
-                    && let Err(err) = server_state.work_db.record_coordinator_handoff_write_id_delivered(
-                        &sibling_id,
-                        &record.spawn_token,
-                        &handoff.write_id,
-                    )
-                {
+    let tmux = resolve_tmux_for_handoff_broadcast(&server_state);
+    for sibling_id in sibling_ids {
+        if sibling_id == handoff.writer_instance_id {
+            continue;
+        }
+        let Ok(Some(record)) = server_state.work_db.coordinator_tmux_record_for_instance(&sibling_id) else {
+            continue;
+        };
+        let spawn_token = record.spawn_token.clone();
+        match record.backend {
+            CoordinatorBackend::Chat => {
+                enqueue_chat_sibling_handoff_delta(
+                    &server_state,
+                    &sibling_id,
+                    &record,
+                    &spawn_token,
+                    &handoff.write_id,
+                    delta.clone(),
+                )
+                .await;
+            }
+            CoordinatorBackend::Terminal => {
+                let Some(tmux) = tmux.clone() else {
                     tracing::warn!(
                         sibling_id = %sibling_id,
-                        error = %format!("{err:#}"),
-                        "failed to advance sibling delivered handoff write_id"
+                        "cannot deliver terminal sibling handoff delta: tmux is unavailable"
                     );
+                    continue;
+                };
+                let delivery = ServerHandoffDelivery::for_instance(server_state.clone(), sibling_id.clone());
+                let work_db = server_state.work_db.clone();
+                let write_id = handoff.write_id.clone();
+                let prompt = delta.clone();
+                boss_task_scope::spawn(async move {
+                    match delivery.deliver(&tmux, &record, &prompt).await {
+                        Ok(()) => {
+                            if let Err(err) = work_db.record_coordinator_handoff_write_id_delivered(
+                                &sibling_id,
+                                &spawn_token,
+                                &write_id,
+                            ) {
+                                tracing::warn!(
+                                    sibling_id = %sibling_id,
+                                    error = %format!("{err:#}"),
+                                    "failed to advance sibling delivered handoff write_id"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                sibling_id = %sibling_id,
+                                error = %format!("{err:#}"),
+                                "failed to deliver terminal sibling handoff delta notice"
+                            );
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn resolve_tmux_for_handoff_broadcast(server_state: &ServerState) -> Option<boss_tmux::Tmux> {
+    let program = match &*server_state.tmux.preflight.read().ok()? {
+        boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready { program, .. }
+        | boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown { program } => program.clone(),
+        boss_engine_runtime::tmux_preflight::TmuxPreflight::Unavailable { .. } => return None,
+    };
+    server_state.tmux_from_program(program).ok()
+}
+
+async fn enqueue_chat_sibling_handoff_delta(
+    server_state: &ServerState,
+    sibling_id: &str,
+    record: &boss_work_db::CoordinatorTmuxRecord,
+    spawn_token: &str,
+    write_id: &str,
+    delta: String,
+) {
+    let Some(service) = server_state.live_coordinator_chat_service_for_instance(sibling_id) else {
+        tracing::warn!(
+            sibling_id = %sibling_id,
+            "no live chat service for sibling handoff delta"
+        );
+        return;
+    };
+    if record.chat_generation_id.as_deref() != Some(service.generation_id()) {
+        tracing::warn!(
+            sibling_id = %sibling_id,
+            live_generation = %service.generation_id(),
+            record_generation = ?record.chat_generation_id,
+            "skipping sibling handoff delta: chat generation does not match the live record"
+        );
+        return;
+    }
+    match service.queue_engine_prompt_tracked(delta).await {
+        Ok(mut tracked) => {
+            let work_db = server_state.work_db.clone();
+            let sibling_id = sibling_id.to_owned();
+            let spawn_token = spawn_token.to_owned();
+            let write_id = write_id.to_owned();
+            boss_task_scope::spawn(async move {
+                match tracked.wait_sent().await {
+                    Ok(()) => {
+                        if let Err(err) =
+                            work_db.record_coordinator_handoff_write_id_delivered(&sibling_id, &spawn_token, &write_id)
+                        {
+                            tracing::warn!(
+                                sibling_id = %sibling_id,
+                                error = %format!("{err:#}"),
+                                "failed to advance sibling delivered handoff write_id"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            sibling_id = %sibling_id,
+                            error = %format!("{err:#}"),
+                            "sibling handoff delta was queued but not confirmed sent"
+                        );
+                    }
                 }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    sibling_id = %sibling_id,
-                    error = %format!("{err:#}"),
-                    "failed to queue sibling handoff delta notice"
-                );
-            }
+            });
+        }
+        Err(err) => {
+            tracing::warn!(
+                sibling_id = %sibling_id,
+                error = %format!("{err:#}"),
+                "failed to queue sibling handoff delta notice"
+            );
         }
     }
 }

@@ -261,6 +261,19 @@ impl WorkDb {
         Ok(ids)
     }
 
+    /// Delete every `coordinator.instance.<instance_id>.*` metadata key.
+    /// Refused for `main`, whose keys live under `coordinator.*`.
+    pub fn clear_coordinator_instance_metadata(&self, instance_id: &str) -> Result<()> {
+        anyhow::ensure!(
+            instance_id != MAIN_COORDINATOR_INSTANCE_ID,
+            "refusing to clear main coordinator metadata"
+        );
+        let prefix = format!("{SECONDARY_METADATA_PREFIX}{instance_id}.");
+        let conn = self.connect()?;
+        conn.execute("DELETE FROM metadata WHERE key LIKE ?1", [format!("{prefix}%")])?;
+        Ok(())
+    }
+
     /// Return the live coordinator's handoff write credential, minting one
     /// when a pre-authorization session is still running.
     ///
@@ -1218,6 +1231,18 @@ mod tests {
         assert_eq!(
             db.list_coordinator_instance_ids().unwrap(),
             vec!["main".to_owned(), "device:iphone-1".to_owned()]
+        );
+
+        db.clear_coordinator_instance_metadata("device:iphone-1").unwrap();
+        assert_eq!(db.list_coordinator_instance_ids().unwrap(), vec!["main".to_owned()]);
+        assert!(
+            db.coordinator_tmux_record_for_instance("device:iphone-1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.clear_coordinator_instance_metadata("main").is_err(),
+            "clearing main metadata must be refused"
         );
     }
 }

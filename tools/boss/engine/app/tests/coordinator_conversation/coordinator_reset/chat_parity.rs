@@ -53,12 +53,12 @@ async fn wait_for_reset_prompt(f: &ChatFixture) -> String {
 
 async fn wait_for_pending_cleared(state: &TestServer) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        while state
+        while !state
             .coordinator
             .authorization_delivery_pending
             .lock()
             .unwrap()
-            .is_some()
+            .is_empty()
         {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }

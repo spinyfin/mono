@@ -481,7 +481,9 @@ macro_rules! remaining_requests {
                 /// Optional compare-and-swap token matching the last `write_id`
                 /// seen by the caller. When omitted and `coordinator_handoff_cas`
                 /// is enabled, the engine checks the latest `write_id` delivered
-                /// to the calling spawn token.
+                /// to the calling spawn token. If that spawn has never observed a
+                /// write, the engine compares against the empty/missing sentinel
+                /// rather than writing unconditionally.
                 #[serde(default, skip_serializing_if = "Option::is_none")]
                 expected_write_id: Option<String>,
             },

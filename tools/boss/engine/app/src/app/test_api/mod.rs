@@ -131,7 +131,7 @@ pub struct TestCoordinator {
     pub reset_in_flight: Arc<std::sync::atomic::AtomicBool>,
     pub chat: Arc<std::sync::Mutex<CoordinatorRegistry>>,
     pub authorization_delivery_pending:
-        Arc<std::sync::Mutex<Option<crate::app::coordinator_handoff::PendingAuthorizationDelivery>>>,
+        Arc<std::sync::Mutex<crate::app::coordinator_handoff::AuthorizationDeliveryPendingMap>>,
     pub model: String,
 }
 

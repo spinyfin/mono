@@ -591,7 +591,7 @@ async fn chat_handoff_show_redeliver_and_adoption_deliver_authorization_through_
             .authorization_delivery_pending
             .lock()
             .unwrap()
-            .is_none()
+            .is_empty()
     })
     .await;
     assert!(!authorization::verify(&f.state, &auth_id, true).await);
