@@ -1809,6 +1809,7 @@ rust_test(
         "//tools/boss/engine/execution-contracts",
         "//tools/boss/engine/host-execution",
         "//tools/boss/engine/recovery",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
         "//tools/boss/tmux",
     ] + all_crate_deps(
