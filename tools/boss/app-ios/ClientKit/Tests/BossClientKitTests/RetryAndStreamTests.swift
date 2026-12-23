@@ -188,6 +188,45 @@ final class StreamStoreTests: XCTestCase {
         await run.value
     }
 
+    func testARunStartedRightAfterCancellingAnotherSubscribes() async throws {
+        let script = Script([
+            ([Frames.snapshot(5), Frames.caughtUp(5)], .hang),
+            ([Frames.caughtUp(5)], .hang),
+        ])
+        let store = store(script)
+        let first = Task { await store.run() }
+        try await wait(for: script, subscriptions: 1)
+
+        first.cancel()
+        let second = Task { await store.run() }
+        try await wait(for: script, subscriptions: 2)
+        await first.value
+
+        XCTAssertEqual(store.status, .live)
+        let resumedFrom = await script.resumedFrom
+        XCTAssertEqual(resumedFrom, [nil, 5])
+        second.cancel()
+        await second.value
+        XCTAssertEqual(store.status, .idle)
+    }
+
+    func testANewRunSupersedesOneThatIsStillSubscribed() async throws {
+        let script = Script([([Frames.snapshot(5), Frames.caughtUp(5)], .hang)])
+        let store = store(script)
+        let first = Task { await store.run() }
+        try await wait(for: script, subscriptions: 1)
+
+        let second = Task { await store.run() }
+        try await wait(for: script, subscriptions: 2)
+        await first.value
+
+        XCTAssertEqual(store.status, .connecting)
+        XCTAssertEqual(pauses.all, [])
+        second.cancel()
+        await second.value
+        XCTAssertEqual(store.status, .idle)
+    }
+
     func testARefusedTokenStopsTheStream() async {
         let store = store(Script([([], .fail(rpcError(.unauthenticated)))]))
 

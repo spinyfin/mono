@@ -55,9 +55,10 @@ public struct ConnectionReplacedError: Error {}
 /// Owns the pinned-TLS connection to a paired engine.
 ///
 /// The connection is dialed on first use and handshaken before any call. Call
-/// `disconnect()` when the app returns to the foreground or the network path
-/// changes: the next call dials afresh, and stream stores resume from their
-/// cursors.
+/// `disconnect()` when the app returns to the foreground: the next call dials
+/// afresh, and stream stores resume from their cursors. Run
+/// `reconnectOnNetworkPathChanges(restartingStreams:)` to do the same whenever
+/// the network path changes.
 public actor BossChannelManager {
     public nonisolated let credentials: EngineCredentials
     private let identity: ClientIdentity
@@ -87,9 +88,10 @@ public actor BossChannelManager {
     ///
     /// Retrying is safe for reads and for writes the engine deduplicates
     /// (`SendMessage` and `UploadChatImage`, by their client ids). Pass
-    /// `.never` for anything else.
+    /// `.never` for anything else. There is no default, so that every call site
+    /// states whether it may be repeated.
     public func call<Value: Sendable>(
-        retry: BackoffPolicy = .untilCancelled,
+        retry: BackoffPolicy,
         _ body: @escaping @Sendable (BossGRPCClient) async throws -> Value
     ) async throws -> Value {
         try await Retrier(policy: retry).run {
