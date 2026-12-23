@@ -51,6 +51,19 @@ sh_test(
     ],
 )
 
+py_test(
+    name = "output_size_panels_test",
+    size = "small",
+    srcs = ["output_size_panels_test.py"],
+    data = [
+        "dashboards/nativelink-overview.json",
+        "//tools/remote-execution/prometheus:promtool",
+    ],
+    env = {
+        "PROMTOOL": "$(rootpath //tools/remote-execution/prometheus:promtool)",
+    },
+)
+
 py_library(
     name = "capture_fixtures",
     srcs = ["capture_fixtures.py"],

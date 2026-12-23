@@ -91,6 +91,27 @@ class FixtureTest(unittest.TestCase):
             self.assertTrue(all(a <= b for a, b in zip(narrower, wider)))
         self.assertGreater(counts[-1][-1], counts[-1][0])
 
+    def test_output_size_buckets_answer_exact_bound_matchers(self):
+        series = samples(
+            dashboard(
+                ('increase(x_output_size_bytes_bucket{le="1.048576e+06"}[1h]) + increase(x_output_size_bytes_bucket{le="+Inf"}[1h])', ""),
+            )
+        )
+        last = {dict(labels)["le"]: values[-1][1] for (_, labels), values in series.items()}
+        # Both ends of a size class exist, and there are results on each side of 1 MiB.
+        self.assertGreater(last["1.048576e+06"], 0)
+        self.assertGreater(last["+Inf"], last["1.048576e+06"])
+
+    def test_blob_read_misses_are_rare(self):
+        series = samples(dashboard(('sum by (cache_type) (rate(reads_total{lookup="read",result=~"hit|miss",cache_type=~"cas_small|cas_large"}[5m]))', "")))
+        totals = collections.Counter()
+        for (_, labels), values in series.items():
+            # The fixtures also cover `ac`, which the query leaves out and which does miss.
+            if dict(labels)["cache_type"] != "ac":
+                totals[dict(labels)["result"]] += values[-1][1] - values[0][1]
+        self.assertGreater(totals["miss"], 0)
+        self.assertLess(totals["miss"], 0.02 * totals["hit"])
+
     def test_output_is_repeatable(self):
         board = dashboard(("rate(a_total[5m]) / b_bytes", ""))
         self.assertEqual(samples(board), samples(board))

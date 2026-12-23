@@ -1698,22 +1698,23 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Reads that found the entry, as a percentage of reads that hit or missed, for each store: cas_small (blobs under 1 MiB), cas_large and ac. A read is one request for an entry's content, including the hub's own reads of Action, Command and output-tree blobs; existence checks are not in it. For ac it is one GetActionResult, and a stored result with an output missing from the CAS is a miss. Errors are left out. Gaps mean no reads.",
+      "description": "Of the action-cache lookups that reached the hub in the preceding hour, the share answered with a stored result, split by the total size of the action's output files, stdout and stderr. Output directories are not counted. A hit is sized from the result served. A miss has no size at lookup, so it is counted as an execution that finished on a hub worker and sized by what that execution produced: hit rate = hits / (hits + finished executions). That count includes failed and timed-out executions, which are not cached (those with no output land in the smallest size), and runs that skipped the lookup. It leaves out misses that the client built itself, although hits on such results are counted; clients waiting on one shared execution count once. CI and developer clients are both included. Hub lookups only: Bazel's local cache hits may never reach the server, so they are not here. A size includes its upper bound. Gaps mean no lookups of that size.",
       "fieldConfig": {
         "defaults": {
           "decimals": 1,
           "max": 100,
           "min": 0,
+          "noValue": "No data. Needs a hub release that records the size of action-cache hits.",
           "unit": "percent"
         }
       },
       "gridPos": {
-        "h": 8,
+        "h": 10,
         "w": 12,
         "x": 0,
         "y": 73
       },
-      "id": 155,
+      "id": 160,
       "options": {
         "legend": {
           "calcs": ["mean", "max", "lastNotNull"],
@@ -1726,12 +1727,96 @@
       },
       "targets": [
         {
-          "expr": "100 * sum by (cache_type) (rate(nativelink_hub_store_lookups_total{lookup=\"read\",result=\"hit\"}[5m])) / sum by (cache_type) (rate(nativelink_hub_store_lookups_total{lookup=\"read\",result=~\"hit|miss\"}[5m]))",
+          "expr": "label_replace(100 * sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+06\"}[1h])) / (sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+06\"}[1h])) + sum(increase(nativelink_execution_output_size_bytes_bucket{le=\"1.048576e+06\"}[1h]))), \"size\", \"0 to 1 MiB\", \"\", \"\") or label_replace(100 * clamp_min(sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+07\"}[1h])) - sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+06\"}[1h])), 0) / (clamp_min(sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+07\"}[1h])) - sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+06\"}[1h])), 0) + clamp_min(sum(increase(nativelink_execution_output_size_bytes_bucket{le=\"1.048576e+07\"}[1h])) - sum(increase(nativelink_execution_output_size_bytes_bucket{le=\"1.048576e+06\"}[1h])), 0)), \"size\", \"1 to 10 MiB\", \"\", \"\") or label_replace(100 * clamp_min(sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+08\"}[1h])) - sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+07\"}[1h])), 0) / (clamp_min(sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+08\"}[1h])) - sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+07\"}[1h])), 0) + clamp_min(sum(increase(nativelink_execution_output_size_bytes_bucket{le=\"1.048576e+08\"}[1h])) - sum(increase(nativelink_execution_output_size_bytes_bucket{le=\"1.048576e+07\"}[1h])), 0)), \"size\", \"10 to 100 MiB\", \"\", \"\") or label_replace(100 * clamp_min(sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"+Inf\"}[1h])) - sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+08\"}[1h])), 0) / (clamp_min(sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"+Inf\"}[1h])) - sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+08\"}[1h])), 0) + clamp_min(sum(increase(nativelink_execution_output_size_bytes_bucket{le=\"+Inf\"}[1h])) - sum(increase(nativelink_execution_output_size_bytes_bucket{le=\"1.048576e+08\"}[1h])), 0)), \"size\", \"> 100 MiB\", \"\", \"\")",
+          "legendFormat": "{{size}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Action-cache hit rate by output size",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "description": "The number each hit rate is a share of: hits plus finished executions of that output size in the preceding hour, counted as described on the panel to the left. A rate built on a handful of actions says little. Values are estimates from counter increases, so they need not be whole numbers.",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "min": 0,
+          "noValue": "No data. Needs a hub release that records the size of action-cache hits.",
+          "unit": "short"
+        }
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 12,
+        "y": 73
+      },
+      "id": 161,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max", "lastNotNull"],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "label_replace(sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+06\"}[1h])) + sum(increase(nativelink_execution_output_size_bytes_bucket{le=\"1.048576e+06\"}[1h])), \"size\", \"0 to 1 MiB\", \"\", \"\") or label_replace(clamp_min(sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+07\"}[1h])) - sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+06\"}[1h])), 0) + clamp_min(sum(increase(nativelink_execution_output_size_bytes_bucket{le=\"1.048576e+07\"}[1h])) - sum(increase(nativelink_execution_output_size_bytes_bucket{le=\"1.048576e+06\"}[1h])), 0), \"size\", \"1 to 10 MiB\", \"\", \"\") or label_replace(clamp_min(sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+08\"}[1h])) - sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+07\"}[1h])), 0) + clamp_min(sum(increase(nativelink_execution_output_size_bytes_bucket{le=\"1.048576e+08\"}[1h])) - sum(increase(nativelink_execution_output_size_bytes_bucket{le=\"1.048576e+07\"}[1h])), 0), \"size\", \"10 to 100 MiB\", \"\", \"\") or label_replace(clamp_min(sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"+Inf\"}[1h])) - sum(increase(nativelink_action_cache_hit_output_size_bytes_bucket{le=\"1.048576e+08\"}[1h])), 0) + clamp_min(sum(increase(nativelink_execution_output_size_bytes_bucket{le=\"+Inf\"}[1h])) - sum(increase(nativelink_execution_output_size_bytes_bucket{le=\"1.048576e+08\"}[1h])), 0), \"size\", \"> 100 MiB\", \"\", \"\")",
+          "legendFormat": "{{size}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Action-cache lookups behind each hit rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "description": "Storage health, not build reuse. Of the blob reads the hub looked up in cas_small (blobs under 1 MiB) and cas_large, the percentage that found the blob, over 5 minutes. Clients normally read a blob only after being told it exists, so this should stay at or very near 100%; a dip means blobs are missing or were evicted. For how often actions are reused, see the action-cache hit rate panels. A read is one request for a blob's content, including the hub's own reads of Action, Command and output-tree blobs; existence checks are not in it. Errors are left out. The axis starts at 99% and stretches lower when the data does. Gaps mean no reads.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "axisSoftMin": 99
+          },
+          "decimals": 2,
+          "max": 100,
+          "unit": "percent"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 83
+      },
+      "id": 155,
+      "options": {
+        "legend": {
+          "calcs": ["min", "mean", "lastNotNull"],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "100 * sum by (cache_type) (rate(nativelink_hub_store_lookups_total{lookup=\"read\",cache_type=~\"cas_small|cas_large\",result=\"hit\"}[5m])) / sum by (cache_type) (rate(nativelink_hub_store_lookups_total{lookup=\"read\",cache_type=~\"cas_small|cas_large\",result=~\"hit|miss\"}[5m]))",
           "legendFormat": "{{cache_type}}",
           "refId": "A"
         }
       ],
-      "title": "Read hit rate by store",
+      "title": "Blob reads that found the blob (storage health)",
       "type": "timeseries"
     },
     {
@@ -1752,7 +1837,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 73
+        "y": 83
       },
       "id": 156,
       "options": {
@@ -1791,7 +1876,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 81
+        "y": 91
       },
       "id": 157,
       "options": {
@@ -1830,7 +1915,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 81
+        "y": 91
       },
       "id": 158,
       "options": {
@@ -1869,7 +1954,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 89
+        "y": 99
       },
       "id": 159,
       "options": {
@@ -1901,7 +1986,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 97
+        "y": 107
       },
       "id": 131,
       "title": "Store occupancy and removals",
@@ -1939,7 +2024,7 @@
         "h": 6,
         "w": 8,
         "x": 0,
-        "y": 98
+        "y": 108
       },
       "id": 132,
       "options": {
@@ -1995,7 +2080,7 @@
         "h": 6,
         "w": 8,
         "x": 8,
-        "y": 98
+        "y": 108
       },
       "id": 133,
       "options": {
@@ -2034,7 +2119,7 @@
         "h": 6,
         "w": 8,
         "x": 16,
-        "y": 98
+        "y": 108
       },
       "id": 134,
       "options": {
@@ -2073,7 +2158,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 104
+        "y": 114
       },
       "id": 135,
       "options": {
@@ -2112,7 +2197,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 104
+        "y": 114
       },
       "id": 136,
       "options": {
@@ -2151,7 +2236,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 112
+        "y": 122
       },
       "id": 137,
       "options": {
@@ -2190,7 +2275,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 112
+        "y": 122
       },
       "id": 138,
       "options": {
@@ -2227,7 +2312,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 120
+        "y": 130
       },
       "id": 140,
       "title": "Store health, timeouts & evictions",
@@ -2279,7 +2364,7 @@
         "h": 4,
         "w": 8,
         "x": 0,
-        "y": 121
+        "y": 131
       },
       "id": 141,
       "options": {
@@ -2332,7 +2417,7 @@
         "h": 4,
         "w": 8,
         "x": 8,
-        "y": 121
+        "y": 131
       },
       "id": 142,
       "options": {
@@ -2385,7 +2470,7 @@
         "h": 4,
         "w": 8,
         "x": 16,
-        "y": 121
+        "y": 131
       },
       "id": 143,
       "options": {
@@ -2441,7 +2526,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 125
+        "y": 135
       },
       "id": 144,
       "options": {
@@ -2485,7 +2570,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 125
+        "y": 135
       },
       "id": 145,
       "options": {
@@ -2539,7 +2624,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 133
+        "y": 143
       },
       "id": 146,
       "options": {
@@ -2608,7 +2693,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 133
+        "y": 143
       },
       "id": 147,
       "options": {
@@ -2650,7 +2735,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 141
+        "y": 151
       },
       "id": 148,
       "title": "Cache disk & hub host resources (headcrash)",
@@ -2691,7 +2776,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 142
+        "y": 152
       },
       "id": 149,
       "options": {
@@ -2757,7 +2842,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 142
+        "y": 152
       },
       "id": 150,
       "options": {
@@ -2806,7 +2891,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 150
+        "y": 160
       },
       "id": 151,
       "options": {
@@ -2850,7 +2935,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 150
+        "y": 160
       },
       "id": 152,
       "options": {
