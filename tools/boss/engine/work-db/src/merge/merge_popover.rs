@@ -681,7 +681,13 @@ fn repair_review_status(task: &Task, raw: &str) -> MergePopoverStatus {
     ));
     let detail =
         format!("{REPAIR_UNCONFIRMED}\nOpen the pull request to inspect the changes, then request the merge again.");
-    let mut status = build(task, (Stage::Ended, "Merge: review needed"), detail, "attention", ASK_AGAIN);
+    let mut status = build(
+        task,
+        (Stage::Ended, "Merge: review needed"),
+        detail,
+        "attention",
+        ASK_AGAIN,
+    );
     status.repair_review = Some(review.normalized());
     status
 }
@@ -707,7 +713,13 @@ fn review_status_for_kind(
     let cause = sanitize_cause(review.primary_concern.as_deref().unwrap_or(&review.summary));
     review.primary_concern = Some(cause);
     let detail = format!("{lead}\nOpen the pull request to inspect the changes, then request the merge again.");
-    let mut status = build(task, (Stage::Ended, "Merge: review needed"), detail, "attention", ASK_AGAIN);
+    let mut status = build(
+        task,
+        (Stage::Ended, "Merge: review needed"),
+        detail,
+        "attention",
+        ASK_AGAIN,
+    );
     status.repair_review = Some(review.normalized());
     status
 }
@@ -747,7 +759,8 @@ fn resolve_with_admission_and_note(
     admission_pending: bool,
     ended_note: Option<&boss_protocol::MergeRequestEnded>,
 ) -> MergePopoverStatus {
-    let status = |summary: Label<'_>, detail: &str, tone: &str, next: MergeStep| build(task, summary, detail, tone, next);
+    let status =
+        |summary: Label<'_>, detail: &str, tone: &str, next: MergeStep| build(task, summary, detail, tone, next);
     // The background reviewer's line replaces the card's merge story, except
     // that a failed auto-merge disarm and an already-merged pull request outrank
     // it when a pull request exists: the owner must act on the former and the
@@ -1016,7 +1029,8 @@ fn resolve_with_admission_and_note(
                     }
                     parts.join("\n")
                 }
-                None => "Work on the requested changes is blocked. Open the blocked revision to inspect its status.".to_owned(),
+                None => "Work on the requested changes is blocked. Open the blocked revision to inspect its status."
+                    .to_owned(),
             }
         } else if held_for_review_fix {
             "Boss is addressing automatic review findings. Your merge request is held and will continue automatically if the fix is minor.".to_owned()
@@ -1334,7 +1348,16 @@ fn resolve_with_admission_and_note(
                 "The pull request is not ready to merge. Open the pull request to inspect its requirements, then request the merge again."
             }
         };
-        let mut result = status((Stage::Ended, "Merge: needs attention"), explanation, "attention", if held_for_review_fix { ON_PULL_REQUEST } else { ASK_AGAIN });
+        let mut result = status(
+            (Stage::Ended, "Merge: needs attention"),
+            explanation,
+            "attention",
+            if held_for_review_fix {
+                ON_PULL_REQUEST
+            } else {
+                ASK_AGAIN
+            },
+        );
         result.details.push(blocking.status_line.clone());
         return result;
     }
@@ -1804,7 +1827,8 @@ const RECORDED_PAUSES: &[(&str, &str, MergeStep)] = &[
 /// The dedicated status for a `Merge paused:` cause Boss records itself, or
 /// `None` for prose it does not recognise.
 fn recorded_pause_status(task: &Task, rest: &str) -> Option<MergePopoverStatus> {
-    let status_for = |summary: Label<'_>, detail: String, next: MergeStep| build(task, summary, detail, "attention", next);
+    let status_for =
+        |summary: Label<'_>, detail: String, next: MergeStep| build(task, summary, detail, "attention", next);
     let status = |summary: Label<'_>, detail: String| status_for(summary, detail, ASK_AGAIN);
     let lower = rest.to_ascii_lowercase();
     if lower.contains("approving review") {
@@ -1836,7 +1860,11 @@ fn recorded_pause_status(task: &Task, rest: &str) -> Option<MergePopoverStatus> 
         ));
     }
     if lower.contains("ci-fix budget is spent") || lower.contains("reached their attempt limit") {
-        return Some(status_for((Stage::Ended, "Merge: paused"), CI_REPAIRS_SPENT.into(), ON_PULL_REQUEST));
+        return Some(status_for(
+            (Stage::Ended, "Merge: paused"),
+            CI_REPAIRS_SPENT.into(),
+            ON_PULL_REQUEST,
+        ));
     }
     if lower.contains("automatic ci repairs were stopped") {
         return Some(status_for(

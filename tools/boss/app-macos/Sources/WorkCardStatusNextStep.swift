@@ -70,15 +70,20 @@ extension WorkCardStatus {
             result.waitsOnPerson = task.inProgressRevisionStatus?.nextActor == "human"
                 || (task.inProgressRevisionStatus?.nextActor == nil && tone == .attention)
             // A blocked revision's explanation can contain a worker's prose.
-            if !detail.isEmpty {
-                result.findingDetails.append(detail)
-                result.detail = ""
+            // The engine's answered-and-waiting line is not, and stays visible.
+            let lines = detail.split(separator: "\n").map(String.init)
+            let isAnsweredLine = { (line: String) in line.hasPrefix(WorkBlockedBadge.answeredWaitingPrefix) }
+            result.detail = lines.filter(isAnsweredLine).joined(separator: "\n")
+            let evidence = lines.filter { !isAnsweredLine($0) }.joined(separator: "\n")
+            if !evidence.isEmpty {
+                result.findingDetails.append(evidence)
             }
+            // The engine's next step, when it sends one, names the action more precisely.
             result.nextStep = tone == .neutral ? "No revision is pending."
-                : result.waitsOnPerson ? "Waiting on you. Show revisions to inspect the blocked revision."
+                : task.inProgressRevisionStatus?.nextStep ?? (result.waitsOnPerson ? "Waiting on you. Show revisions to inspect the blocked revision."
                 : task.inProgressRevisionStatus?.nextActor == "external"
                     ? "Waiting on an external dependency. Boss continues when it clears."
-                    : "Waiting on Boss to continue the revision."
+                    : "Waiting on Boss to continue the revision.")
         }
         let reviewerActive = !["done", "cancelled", "archived"].contains(task.status)
             && (task.blockedReason == "awaiting_gatekeeper"
