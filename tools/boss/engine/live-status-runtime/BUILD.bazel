@@ -97,8 +97,8 @@ rust_test(
 # Guard that no live-status-runtime target acquires an upward dependency on
 # core:runtime, core:engine_lib, or app. Use streamed_jsonproto with locations
 # disabled and only compile attributes so outputs stay small and identical
-# across checkouts. External crate `srcs` are omitted unless they reference a
-# main-repo label; workspace `srcs` are emitted in a companion query.
+# across checkouts. The companion srcs query emits `srcs` for every rule that
+# can reach a main-repo target directly or through external rules/aliases.
 _BOUNDARY_ROOTS = [
     "//tools/boss/engine/live-status-runtime:live-status-runtime",
     "//tools/boss/engine/live-status-runtime:live_status_runtime_test_support",
@@ -125,7 +125,7 @@ genquery(
 
 genquery(
     name = "dependency_boundary_srcs",
-    expression = 'let d = kind("rule", deps(set(%s))) in filter("^//", $d) + attr("srcs", "^@?@?//", $d)' % " ".join(_BOUNDARY_ROOTS),
+    expression = 'let all = deps(set(%s)) in kind("rule", rdeps($all, filter("^@?@?//", $all)))' % " ".join(_BOUNDARY_ROOTS),
     opts = _BOUNDARY_QUERY_BASE_OPTS + [
         "--proto:output_rule_attrs=srcs",
     ],

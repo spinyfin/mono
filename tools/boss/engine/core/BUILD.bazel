@@ -1703,9 +1703,9 @@ _CREDENTIAL_BOUNDARY_QUERY_BASE_OPTS = [
 ]
 
 # Emit streamed_jsonproto with locations disabled and only compile attributes
-# so outputs stay small and identical across checkouts. External crate `srcs`
-# are omitted unless they reference a main-repo label or keyring; workspace
-# `srcs` are emitted in a companion query.
+# so outputs stay small and identical across checkouts. The companion srcs
+# query emits `srcs` for every rule that can reach a main-repo or keyring
+# target directly or through external rules/aliases.
 genquery(
     name = "credential_compile_boundary_graph",
     expression = 'kind("rule", deps(set(%s)))' % " ".join(_CREDENTIAL_BOUNDARY_ROOTS),
@@ -1717,7 +1717,7 @@ genquery(
 
 genquery(
     name = "credential_compile_boundary_srcs",
-    expression = 'let d = kind("rule", deps(set(%s))) in filter("^//", $d) + attr("srcs", "^(@?@?//|.*keyring.*)", $d)' % " ".join(_CREDENTIAL_BOUNDARY_ROOTS),
+    expression = 'let all = deps(set(%s)) in kind("rule", rdeps($all, filter("(^@?@?//|keyring)", $all)))' % " ".join(_CREDENTIAL_BOUNDARY_ROOTS),
     opts = _CREDENTIAL_BOUNDARY_QUERY_BASE_OPTS + [
         "--proto:output_rule_attrs=srcs",
     ],

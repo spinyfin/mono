@@ -325,8 +325,11 @@ def verify_guard() -> None:
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
-        print(f"usage: {sys.argv[0]} <genquery-jsonproto>...", file=sys.stderr)
+    if len(sys.argv) != 3:
+        print(
+            f"usage: {sys.argv[0]} <credential-boundary-graph> <credential-boundary-srcs>",
+            file=sys.stderr,
+        )
         return 2
     verify_guard()
     nodes = parse_graphs(Path(arg).read_text(encoding="utf-8") for arg in sys.argv[1:])
