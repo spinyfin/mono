@@ -1238,6 +1238,8 @@ mod answer_proposed_edit_tests;
 #[cfg(test)]
 mod creation_triggers_tests;
 #[cfg(test)]
+mod gatekeeper_resolution_scoped_notes_tests;
+#[cfg(test)]
 mod read_only_tests;
 #[cfg(test)]
 mod reconcile_history_tests;
