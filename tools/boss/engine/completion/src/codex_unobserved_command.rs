@@ -93,14 +93,26 @@ pub enum RecordOutcome {
 /// - `unresolved` is the **completion-gate signal**: the calls abandoned since
 ///   the gate last consumed it, non-empty exactly when it is armed. A full
 ///   audit trail does not stop it arming; it holds at most
-///   [`MAX_COMMANDS_PER_EXECUTION`] names. See
-///   [`UnobservedCommandTracker::take_unresolved`].
+///   [`MAX_COMMANDS_PER_EXECUTION`] names and counts overflow in
+///   `unresolved_overflow`. See
+///   [`UnobservedCommandTracker::take_unresolved_with_overflow`].
+/// - `active_commands` are started Antigravity `run_command` calls that have
+///   not yet received a matching `PostToolUse`. Unlike `unresolved`, they are
+///   NOT cleared on read; they persist until [`UnobservedCommandTracker::resolve_active`]
+///   removes them.
 /// - `proposal_needs_observation` schedules recovery of an abandoned submission,
 ///   even when its command text was already recorded or the audit trail is full.
 #[derive(Debug, Default)]
+struct UnresolvedCalls {
+    calls: Vec<String>,
+    overflow: usize,
+}
+
+#[derive(Debug, Default)]
 struct ExecutionState {
     commands: Vec<String>,
-    unresolved: Vec<String>,
+    unresolved: UnresolvedCalls,
+    active_commands: Vec<String>,
     overflowed: bool,
     proposal_needs_observation: bool,
 }
@@ -183,16 +195,58 @@ impl UnobservedCommandTracker {
         }
         if state.commands.len() >= MAX_COMMANDS_PER_EXECUTION {
             state.overflowed = true;
-            if state.unresolved.len() < MAX_COMMANDS_PER_EXECUTION {
-                state.unresolved.push(command.to_owned());
+            if state.unresolved.calls.len() < MAX_COMMANDS_PER_EXECUTION {
+                state.unresolved.calls.push(command.to_owned());
+            } else {
+                state.unresolved.overflow = state.unresolved.overflow.saturating_add(1);
             }
             return RecordOutcome::CapExceeded;
         }
         state.commands.push(command.to_owned());
-        if state.unresolved.len() < MAX_COMMANDS_PER_EXECUTION {
-            state.unresolved.push(command.to_owned());
+        if state.unresolved.calls.len() < MAX_COMMANDS_PER_EXECUTION {
+            state.unresolved.calls.push(command.to_owned());
+        } else {
+            state.unresolved.overflow = state.unresolved.overflow.saturating_add(1);
         }
         RecordOutcome::Staged
+    }
+
+    /// Record a started Antigravity `run_command` that has not yet received a
+    /// matching `PostToolUse`. Unlike [`Self::record`], its block persists
+    /// across [`Self::take_unresolved`] reads until [`Self::resolve_active`]
+    /// removes the matching call.
+    pub fn record_active(&self, execution_id: &str, command: &str) -> RecordOutcome {
+        let mut guard = self.inner.lock().expect("UnobservedCommandTracker mutex poisoned");
+        let state = guard.entry(execution_id.to_owned()).or_default();
+        if !command.starts_with(boss_engine_driver::agy::REFUSED_TOOL_PREFIX)
+            && crate::proposal_channel_error::is_boss_propose_submit_command(&serde_json::json!({"command": command}))
+        {
+            state.proposal_needs_observation = true;
+        }
+        if !state.active_commands.iter().any(|existing| existing == command) {
+            state.active_commands.push(command.to_owned());
+        }
+        if state.commands.iter().any(|existing| existing == command) {
+            return RecordOutcome::Duplicate;
+        }
+        if state.commands.len() >= MAX_COMMANDS_PER_EXECUTION {
+            state.overflowed = true;
+            return RecordOutcome::CapExceeded;
+        }
+        state.commands.push(command.to_owned());
+        RecordOutcome::Staged
+    }
+
+    /// Release a previously recorded active command after its matching
+    /// `PostToolUse` arrives. Returns `true` when the call was active.
+    pub fn resolve_active(&self, execution_id: &str, command: &str) -> bool {
+        let mut guard = self.inner.lock().expect("UnobservedCommandTracker mutex poisoned");
+        let Some(state) = guard.get_mut(execution_id) else {
+            return false;
+        };
+        let before = state.active_commands.len();
+        state.active_commands.retain(|existing| existing != command);
+        state.active_commands.len() < before
     }
 
     /// Whether proposal recovery still needs to reach the worker.
@@ -282,11 +336,27 @@ impl UnobservedCommandTracker {
     /// [`Self::consume_unresolved`], returning the abandoned calls so a refusal
     /// can name them. Empty when the gate is not armed.
     pub fn take_unresolved(&self, execution_id: &str) -> Vec<String> {
+        self.take_unresolved_with_overflow(execution_id).0
+    }
+
+    /// [`Self::take_unresolved`], also returning how many one-shot unresolved
+    /// calls exceeded [`MAX_COMMANDS_PER_EXECUTION`] and were omitted from the
+    /// returned list. Active running commands are included without being
+    /// cleared; they persist until [`Self::resolve_active`] removes them.
+    pub fn take_unresolved_with_overflow(&self, execution_id: &str) -> (Vec<String>, usize) {
         let mut guard = self.inner.lock().expect("UnobservedCommandTracker mutex poisoned");
-        guard
-            .get_mut(execution_id)
-            .map(|state| std::mem::take(&mut state.unresolved))
-            .unwrap_or_default()
+        let Some(state) = guard.get_mut(execution_id) else {
+            return (Vec::new(), 0);
+        };
+        let unresolved = std::mem::take(&mut state.unresolved);
+        let mut calls = unresolved.calls;
+        let overflow = unresolved.overflow;
+        for active in &state.active_commands {
+            if !calls.iter().any(|existing| existing == active) {
+                calls.push(active.clone());
+            }
+        }
+        (calls, overflow)
     }
 }
 
@@ -337,6 +407,42 @@ mod tests {
         tracker.record("exec_3", "echo 'boss propose done'");
         tracker.record("exec_3", "bazel test //tools/boss/engine/...");
         assert!(!tracker.take_unobserved_proposal("exec_3"));
+        let agy_propose = format!(
+            "{}conversation=c, call=1, tool=run_command, command=boss propose done --outcome delivered",
+            boss_engine_driver::agy::REFUSED_TOOL_PREFIX
+        );
+        tracker.record("exec_agy", &agy_propose);
+        assert!(
+            !tracker.take_unobserved_proposal("exec_agy"),
+            "an agy call description is not a command line and must not schedule proposal recovery"
+        );
+    }
+
+    #[test]
+    fn active_commands_persist_until_resolved_and_overflow_is_counted() {
+        let tracker = UnobservedCommandTracker::new();
+        let active = format!(
+            "{}conversation=c, call=1, tool=run_command, command=sleep 100",
+            boss_engine_driver::agy::REFUSED_TOOL_PREFIX
+        );
+        assert_eq!(tracker.record_active("exec_1", &active), RecordOutcome::Staged);
+        assert_eq!(tracker.take_unresolved("exec_1"), vec![active.clone()]);
+        assert_eq!(
+            tracker.take_unresolved("exec_1"),
+            vec![active.clone()],
+            "active command must stay blocking across repeated reads"
+        );
+        assert!(!tracker.resolve_active("exec_1", "other-call"));
+        assert!(tracker.resolve_active("exec_1", &active));
+        assert!(tracker.take_unresolved("exec_1").is_empty());
+
+        for i in 0..(MAX_COMMANDS_PER_EXECUTION + 7) {
+            tracker.record("exec_overflow", &format!("cmd-{i}"));
+        }
+        let (calls, overflow) = tracker.take_unresolved_with_overflow("exec_overflow");
+        assert_eq!(calls.len(), MAX_COMMANDS_PER_EXECUTION);
+        assert_eq!(overflow, 7);
+        assert_eq!(tracker.take_unresolved_with_overflow("exec_overflow"), (vec![], 0));
     }
 
     #[test]

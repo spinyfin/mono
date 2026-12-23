@@ -396,16 +396,17 @@ impl ProgressSessionNormalizer for AgyProgressSession {
             return Ok(vec![]);
         };
         // A refusal closes liveness, but is not evidence that the command ran.
-        // Keep the unobserved-command notification at the parent idle Stop.
-        if event_name(&canonicalize(raw)?)? != "PostToolUseFailure" {
-            self.pending_tools.observe(raw, &event, self.claimed_id.as_deref());
+        // Mark denied calls so they clear after one refusal rather than staying
+        // active as running commands.
+        let is_failure = event_name(&canonicalize(raw)?)? == "PostToolUseFailure";
+        let mut events = self
+            .pending_tools
+            .observe(raw, &event, is_failure, self.claimed_id.as_deref());
+        if let WorkerEvent::Stop { session_id, .. } = &event
+            && raw.get("fullyIdle").and_then(Value::as_bool) == Some(true)
+        {
+            events.extend(self.pending_tools.drain(session_id));
         }
-        let mut events = match &event {
-            WorkerEvent::Stop { session_id, .. } if raw.get("fullyIdle").and_then(Value::as_bool) == Some(true) => {
-                self.pending_tools.drain(session_id)
-            }
-            _ => Vec::new(),
-        };
         events.push(event);
         Ok(events)
     }

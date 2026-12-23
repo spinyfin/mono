@@ -20,6 +20,13 @@ async fn agy_refused_tools_reject_repeated_no_ops_and_file_bounded_audit_with_ov
                 "toolCall": {"id": format!("call-{id}"), "name": "run_command", "args": {}}
             }))
             .unwrap();
+        session
+            .normalize_progress_events(&json!({
+                "hookEventName": "PostToolUseFailure", "conversationId": "parent",
+                "toolCall": {"id": format!("call-{id}"), "name": "run_command", "args": {}},
+                "error": "Boss guard denied execution"
+            }))
+            .unwrap();
     }
     for turn in 0..1 {
         submitted(

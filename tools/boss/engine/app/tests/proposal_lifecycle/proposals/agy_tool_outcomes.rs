@@ -88,15 +88,117 @@ async fn observed_and_file_safe_calls_do_not_block_no_changes() {
 }
 
 #[tokio::test]
-async fn running_daemon_command_blocks_no_changes_and_is_named() {
+async fn running_daemon_command_blocks_repeatedly_until_post_tool_use_resolves_it() {
+    use boss_engine_completion::nudge_breaker::MIN_RENUDGE_INTERVAL;
+    use boss_engine_completion::tests::{StubPrDetector, TestHarness};
+
     let (state, _dir, execution_id, _) = live_chore_execution();
+    let clock = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+    let clock_read = clock.clone();
+    let TestHarness { handler, probes, .. } = TestHarness::new(state.work_db.clone(), StubPrDetector::ok(None));
+    let handler = handler
+        .with_staged_unobserved_commands(state.staged_unobserved_commands.clone())
+        .with_now_fn(Arc::new(move || *clock_read.lock().unwrap()));
+
+    let driver = boss_engine_driver::agy::AgyDriver::default();
+    let mut session = driver.progress_session(&ProgressSessionConfig::default()).unwrap();
+    let all: Vec<Value> = DAEMON_COMMAND
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("recorded hook payload"))
+        .collect();
+    let idle = all
+        .iter()
+        .position(|raw| raw["hookEventName"] == "Stop" && raw["fullyIdle"] == true)
+        .unwrap();
+    for raw in &all[..=idle] {
+        stage_agy_events(&state, &execution_id, session.normalize_progress_events(raw).unwrap());
+    }
+
+    for attempt in 1..=2 {
+        submitted(
+            call_with_peer(
+                &state,
+                Some(std::process::id() as libc::pid_t),
+                submit_request(
+                    &execution_id,
+                    ProposalKind::RunDone,
+                    json!({"outcome": "no_changes_needed", "summary": format!("Attempt {attempt}")}),
+                ),
+            )
+            .await,
+        );
+        let outcome = handler.on_stop(&execution_id).await;
+        assert_eq!(
+            outcome,
+            boss_engine_completion::StopOutcome::AwaitingInput,
+            "attempt {attempt} must be refused while the daemon command is still running"
+        );
+        assert_eq!(
+            state.work_db.execution_run_done_outcome(&execution_id).unwrap(),
+            None,
+            "attempt {attempt} declaration must be cleared on refusal"
+        );
+        let sent = probes.snapshot();
+        assert_eq!(sent.len(), attempt, "attempt {attempt} must emit a refusal probe");
+        assert!(
+            sent[attempt - 1]
+                .1
+                .contains("tool=run_command, command=sleep 100; echo NEVER"),
+            "attempt {attempt}: {}",
+            sent[attempt - 1].1
+        );
+        *clock.lock().unwrap() += MIN_RENUDGE_INTERVAL + std::time::Duration::from_secs(1);
+    }
+
+    // Replaying the terminal PostToolUse releases the block.
+    for raw in &all[idle + 1..] {
+        stage_agy_events(&state, &execution_id, session.normalize_progress_events(raw).unwrap());
+    }
+    submitted(
+        call_with_peer(
+            &state,
+            Some(std::process::id() as libc::pid_t),
+            submit_request(
+                &execution_id,
+                ProposalKind::RunDone,
+                json!({"outcome": "no_changes_needed", "summary": "Command ended"}),
+            ),
+        )
+        .await,
+    );
+    let outcome = state.completion_handler.on_stop(&execution_id).await;
+    assert!(
+        matches!(outcome, boss_engine_completion::StopOutcome::NoChangesNeeded { .. }),
+        "got {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn disabled_running_commands_flag_restores_single_refusal() {
+    let (state, _dir, execution_id, _) = live_chore_execution();
+    state
+        .feature_flags
+        .set("agy_running_commands_persist_no_op_block", false)
+        .unwrap();
     let outcome = declare_after(&state, &execution_id, &until_idle(DAEMON_COMMAND)).await;
     assert_eq!(outcome, boss_engine_completion::StopOutcome::AwaitingInput);
-    let probe = state.pop_pending_probe(&execution_id).expect("refusal is explained");
+    assert!(state.pop_pending_probe(&execution_id).is_some());
+    submitted(
+        call_with_peer(
+            &state,
+            Some(std::process::id() as libc::pid_t),
+            submit_request(
+                &execution_id,
+                ProposalKind::RunDone,
+                json!({"outcome": "no_changes_needed", "summary": "Retry with flag off"}),
+            ),
+        )
+        .await,
+    );
+    let outcome = state.completion_handler.on_stop(&execution_id).await;
     assert!(
-        probe.text.contains("tool=run_command, command=sleep 100; echo NEVER"),
-        "{}",
-        probe.text
+        matches!(outcome, boss_engine_completion::StopOutcome::NoChangesNeeded { .. }),
+        "got {outcome:?}"
     );
 }
 

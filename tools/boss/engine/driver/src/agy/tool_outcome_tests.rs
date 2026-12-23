@@ -53,10 +53,35 @@ fn daemon_command_still_running_at_the_idle_stop_is_named() {
         panic!("expected one unobserved call, got {calls:?}");
     };
     assert!(
+        call.starts_with(crate::agy::RUNNING_COMMAND_TAG),
+        "started daemon command must carry RUNNING_COMMAND_TAG: {call}"
+    );
+    assert!(
         call.contains("tool=run_command, command=sleep 100; echo NEVER"),
         "{call}"
     );
     assert!(!crate::agy::unobserved_call_cannot_change_files(call));
+}
+
+#[test]
+fn daemon_command_resolution_emits_resolved_marker() {
+    let events = recorded(DAEMON_COMMAND);
+    let mut session = stateless();
+    let notifications: Vec<String> = events
+        .iter()
+        .flat_map(|raw| session.normalize_progress_events(raw).unwrap())
+        .filter_map(|event| match event {
+            WorkerEvent::Notification { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notifications.len(), 2, "{notifications:?}");
+    assert!(notifications[0].contains(crate::agy::RUNNING_COMMAND_TAG));
+    assert!(notifications[1].starts_with(crate::agy::COMMAND_RESOLVED_MARKER));
+    assert!(
+        notifications[1].contains("tool=run_command, command=sleep 100; echo NEVER"),
+        "{notifications:?}"
+    );
 }
 
 #[test]
@@ -107,6 +132,12 @@ fn only_known_file_safe_tools_cannot_change_files() {
     assert!(!crate::agy::unobserved_call_cannot_change_files(
         "agy refused/unobserved tool: conversation=c, missing toolCall.id; completion cannot be correlated"
     ));
+    assert!(
+        !crate::agy::unobserved_call_cannot_change_files(
+            "agy refused/unobserved tool: conversation=c, call=1, tool=run_command, command=echo foo, tool=search_web"
+        ),
+        "command text containing ', tool=search_web' must not be parsed as the tool name"
+    );
 }
 
 #[test]

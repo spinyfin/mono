@@ -42,6 +42,10 @@ impl WorkerCompletionHandler {
         execution_id: &str,
         command: &str,
     ) -> Option<crate::codex_unobserved_command::RecordOutcome> {
+        let (is_running, command) = match command.strip_prefix(driver::agy::RUNNING_COMMAND_TAG) {
+            Some(call) => (true, call),
+            None => (false, command),
+        };
         if driver::agy::unobserved_call_cannot_change_files(command)
             && self
                 .feature_flags
@@ -72,7 +76,22 @@ impl WorkerCompletionHandler {
             );
             return None;
         }
-        Some(self.staged_unobserved_commands.record(execution_id, command))
+        let outcome = if is_running
+            && self
+                .feature_flags
+                .is_enabled(feature_flags::AGY_RUNNING_COMMANDS_PERSIST_NO_OP_BLOCK_FLAG)
+        {
+            self.staged_unobserved_commands.record_active(execution_id, command)
+        } else {
+            self.staged_unobserved_commands.record(execution_id, command)
+        };
+        Some(outcome)
+    }
+
+    /// Release an active Antigravity `run_command` after its matching
+    /// `PostToolUse` arrives.
+    pub fn resolve_unobserved_active_command(&self, execution_id: &str, command: &str) -> bool {
+        self.staged_unobserved_commands.resolve_active(execution_id, command)
     }
 
     /// Release a live execution after an accepted `effort_escalation` proposal
