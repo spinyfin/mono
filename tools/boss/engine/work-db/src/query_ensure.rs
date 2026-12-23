@@ -162,25 +162,22 @@ pub(crate) fn query_attention_item(conn: &Connection, id: &str) -> Result<Option
     stmt.query_row([id], map_attention_item).optional().map_err(Into::into)
 }
 
-pub(crate) fn list_projects_for_product(conn: &Connection, product_id: &str) -> Result<Vec<Project>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, product_id, name, slug, description, goal, status, priority, created_at, updated_at, last_status_actor,
-                design_doc_repo_remote_url, design_doc_branch, design_doc_path, short_id, status_basis, parked_at, parked_by, parked_reason, parked_via
-         FROM projects
-         WHERE product_id = ?1
-         ORDER BY created_at ASC, name COLLATE NOCASE ASC",
-    )?;
-    let rows = stmt.query_map([product_id], map_project)?;
-    collect_rows(rows)
-}
-
-pub(crate) fn list_tasks_for_product(conn: &Connection, product_id: &str) -> Result<Vec<Task>> {
-    let mut stmt = conn.prepare(
+/// The rows of `product_id` that `reconcile_tasks` can act on.
+///
+/// Finished and in-review rows, and `todo` rows held by autostart, never pass
+/// `task_accepts_execution`, so they neither mint an execution nor count as a
+/// project's first incomplete task. They are most of a mature board, and this
+/// runs under the write lock on every structural edit, so the status index
+/// keeps them unread. Every other refusal stays with that function.
+pub(crate) fn list_reconcilable_tasks_for_product(conn: &Connection, product_id: &str) -> Result<Vec<Task>> {
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, product_id, project_id, kind, name, description, status, ordinal, pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor, priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url, effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id, ci_required_state, review_required_state, ci_required_detail, review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha, parked_at, parked_by, parked_reason, parked_via, parked_until, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
-         FROM tasks
-         WHERE product_id = ?1 AND deleted_at IS NULL
+         FROM tasks INDEXED BY tasks_status_idx
+         WHERE status IN ({}) AND deleted_at IS NULL AND product_id = ?1
+           AND (status <> 'todo' OR autostart <> 0)
          ORDER BY project_id ASC, ordinal ASC, created_at ASC, id ASC",
-    )?;
+        crate::exec_status_helpers::statuses_accepting_execution_sql()
+    ))?;
     let rows = stmt.query_map([product_id], map_task)?;
     collect_rows(rows)
 }

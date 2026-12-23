@@ -762,6 +762,7 @@ mod design_doc_contention_tests;
 mod board_projection_scale;
 mod board_projection_tests;
 mod navigator_projection_tests;
+mod reconcile_scale_read_budget;
 
 mod task_status_audit_tests;
 

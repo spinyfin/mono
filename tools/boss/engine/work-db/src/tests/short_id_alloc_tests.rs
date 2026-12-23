@@ -312,8 +312,7 @@ fn create_project_protocol_struct_carries_short_id() {
     let _ = std::fs::remove_file(path);
 }
 
-/// `list_tasks_for_product` (used by WorkTree / Subscribe) carries
-/// `short_id` in every returned `Task`.
+/// The work tree carries `short_id` in every returned `Task`.
 #[test]
 fn work_tree_tasks_carry_short_id() {
     let path = temp_db_path("short-id-wire-worktree");

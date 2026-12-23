@@ -1049,7 +1049,8 @@ pub(super) async fn publish_work_invalidation(
 }
 
 /// [`publish_work_invalidation`] for a mutation that changed only runtime
-/// fields of the named cards (a hand-set doc pointer): no card moved, so the
+/// fields of the named cards (a hand-set doc pointer) or only the text of one
+/// (an edited description): no card moved, so the
 /// product's executions cannot have changed shape and the reconcile and
 /// scheduler kick are skipped, and subscribers re-read only the named cards.
 /// Anything that may add, remove, re-parent or re-status a card, or touch a
@@ -1412,18 +1413,6 @@ pub(super) fn validate_external_tracker_config(kind: &str, config: &serde_json::
     }
 }
 
-/// Look up the current `tasks.status` for `id`, returning `None` if
-/// `id` does not name a task/chore or the work item can't be loaded
-/// (already deleted, garbled id). Used by the UpdateWorkItem handler
-/// to detect a transition into `active` so it can auto-dispatch.
-pub(super) fn task_status_for_id(work_db: &WorkDb, id: &str) -> Option<TaskStatus> {
-    match work_db.get_work_item(id) {
-        Ok(WorkItem::Task(task)) | Ok(WorkItem::Chore(task)) => Some(task.status),
-        Ok(_) => None,
-        Err(_) => None,
-    }
-}
-
 /// True iff the work item has no execution of its own work at all, or
 /// the latest one is in a terminal status. Used by the UpdateWorkItem
 /// handler to decide whether to create a fresh execution after a status
@@ -1658,18 +1647,6 @@ pub(super) fn live_execution_for_task_id(work_db: &WorkDb, task_id: &str) -> Opt
             );
             None
         }
-    }
-}
-
-/// Return `(name, description)` for a task/chore id, or `None` when
-/// the id does not name a task/chore or cannot be read from the DB.
-/// Used by the `UpdateWorkItem` handler to snapshot the spec before an
-/// edit so the chore-update worker notification can show old vs. new.
-pub(super) fn task_name_description_for_id(work_db: &WorkDb, id: &str) -> Option<(String, String)> {
-    match work_db.get_work_item(id) {
-        Ok(WorkItem::Task(t)) | Ok(WorkItem::Chore(t)) => Some((t.name, t.description)),
-        Ok(_) => None,
-        Err(_) => None,
     }
 }
 
