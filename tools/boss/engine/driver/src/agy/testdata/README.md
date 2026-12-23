@@ -49,11 +49,11 @@ prefixes are replaced with `/tmp/agy-capture/{home,workspace}`.
 Three more runs (model `gemini-4-neon-low`) record what ends a daemon. A command
 cannot signal another command's process: `kill` fails with `operation not permitted`.
 
-| File                       | What happens to the daemon               | How the outcome arrives                            |
-| -------------------------- | ---------------------------------------- | -------------------------------------------------- |
-| `daemon_exits.jsonl`       | exits by itself                          | `PostToolUse` mid-session, before the idle `Stop`  |
-| `daemon_stop_file.jsonl`   | a later command creates the file it awaits | `PostToolUse` mid-session, before the idle `Stop` |
-| `daemon_kill_refused.jsonl` | a later command tries to `kill` it       | still running; `context canceled` at CLI exit      |
+| File                        | What happens to the daemon                 | How the outcome arrives                           |
+| --------------------------- | ------------------------------------------ | ------------------------------------------------- |
+| `daemon_exits.jsonl`        | exits by itself                            | `PostToolUse` mid-session, before the idle `Stop` |
+| `daemon_stop_file.jsonl`    | a later command creates the file it awaits | `PostToolUse` mid-session, before the idle `Stop` |
+| `daemon_kill_refused.jsonl` | a later command tries to `kill` it         | still running; `context canceled` at CLI exit     |
 
 Boss's hook adapter denies every tool outside its allow list, `search_web` and
 `schedule` included, and reports the denial as a synthetic `PostToolUseFailure`.

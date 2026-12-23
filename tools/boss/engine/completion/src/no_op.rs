@@ -134,13 +134,11 @@ impl WorkerCompletionHandler {
     /// is cleared, so a later Stop boundary cannot re-accept the same claim
     /// without the worker declaring again.
     pub(super) fn refuse_no_op_declaration(&self, execution: &crate::work::WorkExecution) -> Option<NoOpRefusal> {
-        let (unconfirmed, overflow) = self
-            .staged_unobserved_commands
-            .take_unresolved_with_overflow(
-                &execution.id,
-                self.feature_flags
-                    .is_enabled(feature_flags::AGY_RUNNING_COMMANDS_PERSIST_NO_OP_BLOCK_FLAG),
-            );
+        let (unconfirmed, overflow) = self.staged_unobserved_commands.take_unresolved_with_overflow(
+            &execution.id,
+            self.feature_flags
+                .is_enabled(feature_flags::AGY_RUNNING_COMMANDS_PERSIST_NO_OP_BLOCK_FLAG),
+        );
         let (reason, told) = if !unconfirmed.is_empty() || overflow > 0 {
             (
                 "this run has unconfirmed tool execution evidence",

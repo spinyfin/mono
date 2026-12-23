@@ -294,8 +294,15 @@ async fn a_running_command_does_not_stop_the_worker_declaring_blocked() {
     );
     let outcome = state.completion_handler.on_stop(&execution_id).await;
     assert!(
-        state.work_db.execution_run_done_outcome(&execution_id).unwrap().is_some(),
+        state
+            .work_db
+            .execution_run_done_outcome(&execution_id)
+            .unwrap()
+            .is_some(),
         "the blocked declaration must stand, got {outcome:?}"
     );
-    assert!(state.pop_pending_probe(&execution_id).is_none() || outcome != boss_engine_completion::StopOutcome::AwaitingInput);
+    assert!(
+        state.pop_pending_probe(&execution_id).is_none()
+            || outcome != boss_engine_completion::StopOutcome::AwaitingInput
+    );
 }

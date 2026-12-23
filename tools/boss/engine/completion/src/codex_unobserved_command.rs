@@ -475,7 +475,10 @@ mod tests {
         let (calls, overflow) = tracker.take_unresolved_with_overflow("exec_overflow", true);
         assert_eq!(calls.len(), MAX_COMMANDS_PER_EXECUTION);
         assert_eq!(overflow, 7);
-        assert_eq!(tracker.take_unresolved_with_overflow("exec_overflow", true), (vec![], 0));
+        assert_eq!(
+            tracker.take_unresolved_with_overflow("exec_overflow", true),
+            (vec![], 0)
+        );
     }
 
     #[test]
