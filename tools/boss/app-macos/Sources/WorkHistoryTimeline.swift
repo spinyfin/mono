@@ -26,8 +26,6 @@ struct WorkHistoryTimeline: View {
                                 let groups = WorkItemHistoryPresentation.attemptGroups(day.events, rowsByID: byID)
                                 ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                                     let header = WorkItemHistoryPresentation.groupHeader(at: index, in: groups)
-                                    let previousHadHeader = index > 0
-                                        && WorkItemHistoryPresentation.groupHeader(at: index - 1, in: groups) != nil
                                     VStack(alignment: .leading, spacing: 0) {
                                         if let header {
                                             Text(header)
@@ -41,7 +39,7 @@ struct WorkHistoryTimeline: View {
                                                                 initiallyExpanded: row.records.contains { $0.id == initiallyExpandedEventID })
                                         }
                                     }
-                                    .padding(.top, index == 0 ? 0 : (header != nil || previousHadHeader ? 10 : 0))
+                                    .padding(.top, index == 0 || header == nil ? 0 : 10)
                                 }
                             }
                         }

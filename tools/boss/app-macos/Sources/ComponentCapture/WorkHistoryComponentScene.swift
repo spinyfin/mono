@@ -142,7 +142,7 @@ enum WorkHistoryComponentScene {
             WorkNavigatorHistory(
                 context: context,
                 initiallyExpandedEventID: state == "history-details" ? "event-2"
-                    : state == "history-attempts-details" ? "event-2"
+                    : state == "history-attempts-details" ? "event-4"
                     : state == "history-routed-details" ? "event-1"
                     : state == "history-merge-details" ? "event-8" : nil
             )

@@ -1,7 +1,9 @@
 //! Attempt grouping and recorded-outcome titles for work-item history.
 //!
-//! Numbered from `work_executions` (one attempt per execution of a given kind
-//! on a work item). Titles and metadata use only recorded columns and stale-reap
+//! Numbered from `work_executions`, per work item and execution kind, for kinds
+//! whose executions are successive attempts (see [`is_successive_kind`]). An
+//! execution counts only if it has a run or a visible event, so one cancelled
+//! before launch takes no number. Titles and metadata use only recorded columns and stale-reap
 //! guardrail fields — never transcript text.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -9,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use boss_engine_storage_values::work_item_history::{
     HistoryExecutionRecord, HistoryRunRecord, WorkItemHistorySnapshot,
 };
-use boss_protocol::{WorkItemHistoryEvent, WorkItemHistoryEventKind, WorkItemHistoryLinkKind};
+use boss_protocol::{ExecutionKind, WorkItemHistoryEvent, WorkItemHistoryEventKind, WorkItemHistoryLinkKind};
 use serde_json::{Value, json};
 
 use crate::{
@@ -82,6 +84,39 @@ pub(crate) fn apply_attempt_story(events: &mut [WorkItemHistoryEvent], snapshot:
     }
 }
 
+/// Whether executions of `kind` on one work item are successive attempts at the
+/// same job. Parallel reviewers and independent one-off agents are not, so they
+/// are never numbered or titled as retries of each other.
+fn is_successive_kind(kind: &ExecutionKind) -> bool {
+    match kind {
+        ExecutionKind::ChoreImplementation
+        | ExecutionKind::CiRemediation
+        | ExecutionKind::ConflictResolution
+        | ExecutionKind::InvestigationImplementation
+        | ExecutionKind::ProductDesign
+        | ExecutionKind::ProjectDesign
+        // At most one is live per item; each follows the last on the same stuck item.
+        | ExecutionKind::Progression
+        | ExecutionKind::RevisionImplementation
+        | ExecutionKind::TaskImplementation => true,
+        ExecutionKind::AnswerAgent
+        | ExecutionKind::AutomationTriage
+        | ExecutionKind::PrReview
+        | ExecutionKind::PrReviewGuide => false,
+    }
+}
+
+fn attempt_noun(kind: &str, parsed: Option<&ExecutionKind>, number: u32) -> String {
+    match parsed {
+        Some(
+            ExecutionKind::ChoreImplementation
+            | ExecutionKind::RevisionImplementation
+            | ExecutionKind::TaskImplementation,
+        ) => format!("Attempt {number}"),
+        _ => format!("{} {number}", capitalize_first(&human_execution_kind(kind))),
+    }
+}
+
 fn number_attempts(
     snapshot: &WorkItemHistorySnapshot,
     events: &[WorkItemHistoryEvent],
@@ -120,10 +155,8 @@ fn number_attempts(
     }
     let mut out = HashMap::new();
     for ((work_item, kind), execs) in by_kind {
-        let is_sequential_kind = matches!(
-            kind,
-            "chore_implementation" | "task_implementation" | "revision_implementation"
-        );
+        let parsed_kind = kind.parse::<ExecutionKind>().ok();
+        let is_sequential_kind = parsed_kind.as_ref().is_some_and(is_successive_kind);
         let visible_count = execs
             .iter()
             .filter(|exec| visible_execs.contains(exec.id.as_str()))
@@ -144,9 +177,10 @@ fn number_attempts(
                 if is_sequential_kind && visible_execs.contains(exec.id.as_str()) {
                     attempt_counter += 1;
                     let num = attempt_counter;
+                    let noun = attempt_noun(kind, parsed_kind.as_ref(), num);
                     let noun = match revision_prefixes.get(work_item) {
-                        Some(prefix) => format!("{prefix} · Attempt {num}"),
-                        None => format!("Attempt {num}"),
+                        Some(prefix) => format!("{prefix} · {noun}"),
+                        None => noun,
                     };
                     let retry = predecessor.as_ref().and_then(|(prev_n, prev_outcome, prev_stale)| {
                         retry_clause(*prev_n, prev_outcome, *prev_stale)
@@ -195,6 +229,14 @@ fn number_attempts(
         }
     }
     out
+}
+
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 fn stamp_attempt(event: &mut WorkItemHistoryEvent, attempt: &AttemptStory, attributed_via: Option<&str>) {
@@ -824,6 +866,39 @@ mod tests {
             "codex review run finished (failed (reviewer timed out), 1m 40s)"
         );
         assert_eq!(finish_2.title, "codex review run finished (completed, 2m 29s)");
+    }
+
+    #[test]
+    fn retried_non_implementation_executions_are_numbered_with_their_own_noun() {
+        for (kind, noun) in [
+            ("investigation_implementation", "Investigation implementation"),
+            ("project_design", "Project design"),
+            ("product_design", "Product design"),
+            ("ci_remediation", "CI repair"),
+            ("conflict_resolution", "Conflict resolution"),
+        ] {
+            let mut first = exec("exec_1", "failed", "100", "100", Some("200"));
+            first.kind = kind.into();
+            let mut second = exec("exec_2", "completed", "210", "210", Some("300"));
+            second.kind = kind.into();
+            let snapshot = WorkItemHistorySnapshot::builder()
+                .requested_work_item_id("wrk_root")
+                .root(root())
+                .executions(vec![first, second])
+                .runs(vec![
+                    run("run_1", "exec_1", "failed", "100", Some("200"), None),
+                    run("run_2", "exec_2", "completed", "210", Some("300"), None),
+                ])
+                .build();
+            let history = crate::build_work_item_history(&snapshot, false, 400);
+
+            let retry = history.events.iter().find(|e| e.id == "run_finished:run_2").unwrap();
+            assert_eq!(
+                retry.metadata.get("attempt_label"),
+                Some(&json!(format!("{noun} 2 — retry after attempt 1 failed")))
+            );
+            assert_eq!(retry.metadata.get("predecessor_attempt"), Some(&json!(1)));
+        }
     }
 
     #[test]

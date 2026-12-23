@@ -100,6 +100,14 @@ enum WorkHistoryCaptureFixture {
             let start2 = morning + 5 * 3600 + 20 * 60
             let prAt = morning + 9 * 3600 + 49 * 60
             append("work_item_created", "Work item created", at: morning - 3600)
+            // Parallel reviews carry no attempt label, so each is its own unlabelled group.
+            for index in 1...2 {
+                events.append(WorkItemHistoryEvent(id: "event-\(events.count)", workItemId: task.id, kind: "run_finished",
+                                                   title: "codex review run finished (completed, 5m 0s)",
+                                                   metadata: ["execution_id": .string("review-\(index)")],
+                                                   actor: "codex", durationSecs: 300,
+                                                   occurredAtEpochS: morning + Int64(index * 600), outcome: "completed"))
+            }
             let startMeta: [String: HistoryDetailValue] = [
                 "execution_id": .string("exec-1"), "run_id": .string("run-1"),
                 "execution_kind": .string("chore_implementation"), "driver": .string("codex"),
@@ -144,7 +152,7 @@ enum WorkHistoryCaptureFixture {
                                                ],
                                                occurredAtEpochS: prAt))
             if state == "history-attempts-details" {
-                events = events.filter { ["event-1", "event-2"].contains($0.id) }
+                events = events.filter { ["event-3", "event-4"].contains($0.id) }
             }
         }
         if state.hasPrefix("history-routed-") {
