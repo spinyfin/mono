@@ -314,6 +314,7 @@ impl WorkDb {
                             provenance: Some(&event.id),
                             creation_provenance: Some(&creation_provenance),
                             hold_merge_intent_for_review_fix: false,
+                            post_cap_release_max_cycles: None,
                             trigger: boss_protocol::CreationTrigger::GatekeeperAction {
                                 gatekeeper_event_id: event.id.clone(),
                             }

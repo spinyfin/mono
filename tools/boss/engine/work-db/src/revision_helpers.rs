@@ -162,6 +162,7 @@ pub(crate) fn assert_parent_revisable_and_insert_as_actor(
     assert_parent_revisable_and_insert_as_actor_with_provenance(pending, conn, input, pr_checker, actor, None, trigger)
 }
 
+#[derive(bon::Builder)]
 pub(crate) struct RevisionInsertOptions<'a> {
     pub(crate) actor: &'a str,
     pub(crate) provenance: Option<&'a str>,
