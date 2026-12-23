@@ -1073,6 +1073,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::origin_gaps::migrate,
         },
         Migration {
+            id: crate::paired_clients::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::paired_clients::migrate,
+        },
+        Migration {
             id: "20261108_2100_parking_cancel_provenance".into(),
             legacy_version: None,
             apply: parking_reconcile::migrate_cancel_provenance,
@@ -2503,6 +2508,68 @@ mod tests {
             .query_row(
                 "SELECT COUNT(*) FROM schema_migrations WHERE id = ?1",
                 [super::super::route_decisions::MIGRATION_ID],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 1);
+        drop(dir);
+    }
+
+    #[test]
+    fn paired_clients_migration_creates_tables_and_indexes_on_upgrade() {
+        let (dir, db) = crate::test_support::open_db();
+        let path = db.path().to_path_buf();
+        let expected_indexes = ["idx_paired_client_invites_open", "idx_paired_clients_active"];
+        {
+            let conn = db.connect().unwrap();
+            assert!(super::super::table_exists(&conn, "paired_client_invites").unwrap());
+            assert!(super::super::table_exists(&conn, "paired_clients").unwrap());
+            conn.execute_batch(&format!(
+                "DROP TABLE paired_clients;
+                 DROP TABLE paired_client_invites;
+                 DELETE FROM schema_migrations WHERE id = '{}';",
+                super::super::paired_clients::MIGRATION_ID,
+            ))
+            .unwrap();
+            assert!(!super::super::table_exists(&conn, "paired_client_invites").unwrap());
+            assert!(!super::super::table_exists(&conn, "paired_clients").unwrap());
+        }
+        drop(db);
+
+        let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
+        {
+            let conn = upgraded.connect().unwrap();
+            assert!(super::super::table_exists(&conn, "paired_client_invites").unwrap());
+            assert!(super::super::table_exists(&conn, "paired_clients").unwrap());
+            for index in expected_indexes {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                        [index],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(exists, 1, "expected index {index} after upgrade");
+            }
+            let applied: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM schema_migrations WHERE id = ?1",
+                    [super::super::paired_clients::MIGRATION_ID],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(applied, 1, "the upgrade must record the named migration");
+        }
+        drop(upgraded);
+
+        let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
+        let conn = reopened.connect().unwrap();
+        assert!(super::super::table_exists(&conn, "paired_client_invites").unwrap());
+        assert!(super::super::table_exists(&conn, "paired_clients").unwrap());
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE id = ?1",
+                [super::super::paired_clients::MIGRATION_ID],
                 |row| row.get(0),
             )
             .unwrap();

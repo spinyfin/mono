@@ -1,0 +1,28 @@
+[package]
+name = "boss-client-auth"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+base64 = { workspace = true }
+bon = { workspace = true }
+boss-engine-utils = { path = "../utils" }
+boss-work-db = { path = "../work-db" }
+rand = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { version = "0.3", default-features = false }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio-rustls = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+x509-parser = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }

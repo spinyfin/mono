@@ -1,0 +1,37 @@
+load("@mono_crates_rs//boss-client-auth:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+# Consumers (e.g. client-grpc) are added to `visibility` in the PRs that
+# depend on this crate.
+rust_library(
+    name = "client-auth",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_client_auth",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//tools/boss/engine/utils",
+        "//tools/boss/engine/work-db",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "client-auth_test",
+    size = "small",
+    crate = ":client-auth",
+    edition = "2024",
+    deps = [
+        "//tools/boss/engine/utils",
+        "//tools/boss/engine/work-db",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
