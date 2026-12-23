@@ -18,14 +18,29 @@ silent fallback.
 The profile uses supported [Codex permission configuration](https://learn.chatgpt.com/docs/permissions).
 It deliberately omits legacy `sandbox_mode` settings, which would override the
 named profile. `approval_policy = "on-request"` and explicit command prompt
-rules remain active: destructive Boss subcommands (`boss project delete`,
+rules remain active for destructive Boss subcommands (`boss project delete`,
 `boss product delete`, `boss automation delete`), mutating GitHub subcommands,
-Git/Jujutsu pushes, and HTTP write flags still require explicit operator
-authorization. Under `approvals_reviewer = "auto_review"`, Codex routes
-non-precleared escalations and `decision = "prompt"` matches to its built-in
-automatic reviewer, which rejects unapproved destructive or external-write
-commands unless explicit operator authorization is present in the trusted user
-conversation; interactive user elicitations (`request_user_input` /
+Git/Jujutsu pushes, and HTTP write flags. Under
+`approvals_reviewer = "auto_review"`, Codex routes non-precleared escalations to
+its built-in automatic reviewer.
+
+### Mandatory consent under automatic review
+
+`codex-cli` `0.177.3` sends a user-level `decision = "prompt"` match to whichever
+reviewer the session selects, so with `auto_review` on no approval card would
+reach the user. It prompts the user regardless of reviewer only for rules in
+administrator-managed configuration, which Boss does not install. While
+`coordinator_codex_auto_review` is on, Boss therefore renders its consent rules
+as `decision = "forbidden"`, with a justification telling the agent to give the
+user the exact command to run themselves. Running it is the approval; not running
+it is the denial. There is no in-session approval card in this mode. Routine
+allowed commands run unattended. With the flag off, the same rules render as
+`prompt` and show a card.
+
+This covers commands matched by the consent rules. Other sandbox escalations
+still go to the automatic reviewer, which is instructed by Codex to require
+operator authorization for destructive or external writes; that is a model
+judgement, not a guarantee. Interactive user elicitations (`request_user_input` /
 `session/request_permission`) continue to reach the user. Unlisted `gh`
 subcommands that are not on the explicit read allow-list
 (`routine_access_gh_read_allow` in `coordinator_permissions.json`) are denied
@@ -76,6 +91,12 @@ through Boss's engine-mediated CLI surface (already precleared under
   unknown leases, and calls from worker, progression, or background-coordinator
   peers.
 
+Ownership is recorded before the workspace is positioned and removed only after
+a confirmed release, so a failed positioning or rollback leaves a lease that
+`bossctl workspace release` can still release. The error names the lease id. A
+lease whose ownership cannot be checked against worker executions is neither
+exposed nor released.
+
 ### Residual network exposure
 
 Routine network access permits outbound read requests (such as `gh` read
@@ -89,18 +110,20 @@ disable `coordinator_codex_routine_access`.
 ### Runtime kill switches and when running sessions pick up changes
 
 - Disable `coordinator_codex_auto_review` to restore manual `on-request` user
-  approval prompts (`approvalsReviewer: "user"`) while keeping
-  `permission-profile:boss-coordinator` on subsequent coordinator generations,
-  and to refuse new `bossctl workspace lease` requests immediately at the
-  engine RPC boundary (cleanup `bossctl workspace release` of an already-owned
-  research lease remains permitted so in-flight leases never leak).
+  approval prompts (`approvalsReviewer: "user"`) and `prompt` consent rules while
+  keeping `permission-profile:boss-coordinator` on subsequent coordinator
+  generations. It does not affect research workspace leases.
+- Disable `coordinator_research_workspace_leases` (default on) to refuse new
+  `bossctl workspace lease` requests immediately. The refusal tells the research
+  subagent to use `cube workspace lease` directly, as before this command
+  existed. `bossctl workspace release` of a recorded lease remains permitted.
 - Disable `coordinator_codex_routine_access` to restore the previous `read-only`
   adapter mode, sandbox, execpolicy rules, and PreToolUse guard behaviour for
   subsequent coordinator generations.
 
 Launch policy (`CODEX_HOME/config.toml`, `INITIAL_AGENT_MODE`, and ACP session
 mode) is captured once when provisioning a generation and reused during session
-setup. Changing either flag does not alter a running coordinator session or its
+setup. Changing either launch-policy flag does not alter a running coordinator session or its
 already-running children; reset or replace the coordinator to apply the new
 launch policy. Reattaching after an engine restart keeps the existing
 generation's policy, while fresh starts and confirmed or recovery replacements

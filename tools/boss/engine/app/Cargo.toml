@@ -25,6 +25,7 @@ boss-command-runner = { path = "../../command-runner" }
 boss-engine-runtime = { path = "../core/runtime" }
 boss-execution-runner = { path = "../execution-runner" }
 boss-execution-contracts = { path = "../execution-contracts" }
+boss-engine-research-workspace = { path = "../research-workspace" }
 boss-engine-storage-values = { path = "../storage-values" }
 boss-work-db = { path = "../work-db" }
 boss-task-scope = { path = "../task-scope" }

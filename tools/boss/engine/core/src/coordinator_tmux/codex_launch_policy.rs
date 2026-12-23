@@ -56,14 +56,6 @@ impl CodexLaunchPolicy {
         }
     }
 
-    pub fn uses_routine_access(self) -> bool {
-        matches!(self, Self::RoutineAccess | Self::RoutineAutoReview)
-    }
-
-    pub fn uses_auto_review(self) -> bool {
-        matches!(self, Self::RoutineAutoReview)
-    }
-
     pub fn mode(self) -> &'static str {
         match self {
             Self::ReadOnly => SANDBOX_MODE,

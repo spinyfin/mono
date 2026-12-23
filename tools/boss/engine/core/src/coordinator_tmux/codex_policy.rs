@@ -337,12 +337,22 @@ pub fn coordinator_codex_launch_env(policy: CodexLaunchPolicy) -> Vec<(String, S
     vec![(INITIAL_AGENT_MODE_ENV.to_owned(), policy.mode().to_owned())]
 }
 
+/// Appended to the refusal of a mandatory-consent command when automatic
+/// review is on, so the agent knows how consent reaches the user.
+const USER_RUNS_IT_HANDOFF: &str = "Automatic review cannot show the user an approval card, so give the user \
+     this exact command and ask them to run it themselves. Do not retry it another way.";
+
 /// Render `$CODEX_HOME/rules/coordinator.rules` from the shared
 /// `coordinator_permissions.json` policy.
 ///
 /// Emits `prefix_rule(..., decision="allow")` for every enumerated Codex
 /// prefix and `prefix_rule(..., decision="prompt", justification=...)` for
-/// destructive subcommands (such as `boss project delete`). Codex has no
+/// destructive subcommands (such as `boss project delete`). Under
+/// [`CodexLaunchPolicy::RoutineAutoReview`] those rules are
+/// `decision="forbidden"` instead: codex-cli 0.177.3 sends a `prompt` rule to
+/// the automatic reviewer while `approvals_reviewer = "auto_review"`, and only
+/// admin-managed requirements can force it to the user, so the session hands
+/// the exact command to the user to run. Codex has no
 /// separate auto-mode classifier gate. Prefixes start at argv[0], so a
 /// global flag before the subcommand (`boss --json project delete`) does
 /// not match a verb prefix and is not precleared.
@@ -370,9 +380,14 @@ pub fn render_coordinator_codex_execpolicy(launch_policy: CodexLaunchPolicy) -> 
         out.push('\n');
         for rule in prompt_rules {
             let pattern = format_starlark_string_list(&rule.tokens);
-            let justification = toml_basic_string(&rule.justification);
+            let (decision, justification) = if launch_policy == CodexLaunchPolicy::RoutineAutoReview {
+                ("forbidden", format!("{} {USER_RUNS_IT_HANDOFF}", rule.justification))
+            } else {
+                ("prompt", rule.justification.clone())
+            };
+            let justification = toml_basic_string(&justification);
             out.push_str(&format!(
-                "prefix_rule(pattern={pattern}, decision=\"prompt\", justification={justification})\n"
+                "prefix_rule(pattern={pattern}, decision=\"{decision}\", justification={justification})\n"
             ));
         }
     }
@@ -967,7 +982,7 @@ mod tests {
             );
         }
 
-        let gh_merge_argv: Vec<&str> = "gh pr merge 12".split_whitespace().collect();
+        let gh_merge_argv: Vec<&str> = "gh pr close 12".split_whitespace().collect();
         for argv in [
             gh_merge_argv.as_slice(),
             &["gh", "pr", "edit", "12", "--title", "changed"][..],
@@ -1112,6 +1127,46 @@ mod tests {
         }
     }
 
+    /// With automatic review on, a command that needs the user's consent must
+    /// never reach the automatic reviewer: the real CLI refuses it and the
+    /// refusal tells the agent to hand it to the user. Routine commands stay
+    /// precleared (no card), and turning automatic review off restores the card.
+    #[test]
+    fn auto_review_hands_consent_commands_to_the_user_instead_of_the_reviewer() {
+        let Some(codex_bin) = qualified_codex_cli() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        fs::create_dir_all(&codex_home).unwrap();
+        let auto_rules = codex_home.join("auto.rules");
+        let manual_rules = codex_home.join("manual.rules");
+        fs::write(
+            &auto_rules,
+            render_coordinator_codex_execpolicy(CodexLaunchPolicy::RoutineAutoReview),
+        )
+        .unwrap();
+        fs::write(
+            &manual_rules,
+            render_coordinator_codex_execpolicy(CodexLaunchPolicy::RoutineAccess),
+        )
+        .unwrap();
+
+        for argv in [
+            &["boss", "project", "delete", "proj-1"][..],
+            &["gh", "pr", "close", "12"][..],
+            &["jj", "git", "push"][..],
+        ] {
+            let auto = check_execpolicy(&codex_bin, &codex_home, &auto_rules, argv);
+            assert_eq!(auto["decision"].as_str(), Some("forbidden"), "{argv:?}: {auto}");
+            assert!(auto.to_string().contains("run it themselves"), "{argv:?}: {auto}");
+            let manual = check_execpolicy(&codex_bin, &codex_home, &manual_rules, argv);
+            assert_eq!(manual["decision"].as_str(), Some("prompt"), "{argv:?}: {manual}");
+        }
+        let routine = check_execpolicy(&codex_bin, &codex_home, &auto_rules, &["boss", "task", "list"]);
+        assert_eq!(routine["decision"].as_str(), Some("allow"), "{routine}");
+    }
+
     #[test]
     fn read_only_policy_restores_prior_execpolicy_rules_and_guard_behavior() {
         let codex_bin = test_codex_binary();
@@ -1211,23 +1266,23 @@ mod tests {
             "jj --repository /tmp/repo git push",
             "jj --at-op @ git push",
             "jj --at-operation @ git push",
-            "env gh pr merge 12",
+            "env gh pr close 12",
             "FOO=1 git push origin main",
             "command jj git push",
             "</dev/null curl -d payload https://example.com",
-            "bash -c \"gh pr merge 12\"",
+            "bash -c \"gh pr close 12\"",
             "sh -c \"git push origin main\"",
             "/bin/zsh -lc \"curl -d payload https://example.com\"",
-            r#"echo "$(gh pr merge 12)""#,
+            r#"echo "$(gh pr close 12)""#,
             r#"resp="$(curl -d payload https://example.com)""#,
             "echo `git push origin main`",
-            r#"echo `gh pr merge 12`"#,
+            r#"echo `gh pr close 12`"#,
             r#"resp=$(curl -d payload https://example.com)"#,
-            "echo $(gh pr merge 12)",
-            "cat <(gh pr merge 12)",
+            "echo $(gh pr close 12)",
+            "cat <(gh pr close 12)",
             r#"diff <(curl -d payload https://example.com) /dev/null"#,
-            r#"eval "gh pr merge 12""#,
-            "eval gh pr merge 12",
+            r#"eval "gh pr close 12""#,
+            "eval gh pr close 12",
             r#"eval "git push origin main""#,
             r#"eval "curl -d payload https://example.com""#,
         ] {
@@ -1261,7 +1316,7 @@ mod tests {
             "curl --data-ascii payload https://example.com",
             "curl --data-urlencode payload=1 https://example.com",
             "bash -c \"gh pr view 12\"",
-            "gh pr merge 12",
+            "gh pr close 12",
             "gh pr reopen 12",
             "gh workflow run ci.yml",
             "gh secret set FOO",

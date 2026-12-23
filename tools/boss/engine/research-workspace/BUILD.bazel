@@ -1,0 +1,69 @@
+load("@mono_crates_rs//boss-engine-research-workspace:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "research-workspace",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_engine_research_workspace",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = [
+        "//lib/rust/git_utils",
+        "//tools/boss/engine/execution-contracts",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+# The same library against the fixture variant of the contract crate, so its
+# `CubeClient` is the one the app's fixture graph implements.
+rust_library(
+    name = "research_workspace_test_support",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//tools/boss/engine/execution-contracts:execution_contracts_test_support": "boss_execution_contracts",
+    },
+    crate_name = "boss_engine_research_workspace",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = [
+        "//lib/rust/git_utils",
+        "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+# Compiles the sources as a unit of its own rather than through
+# `crate = ":research-workspace"`, so that only the fixture variant of the
+# contract crate is linked.
+rust_test(
+    name = "research-workspace_test",
+    size = "small",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//tools/boss/engine/execution-contracts:execution_contracts_test_support": "boss_execution_contracts",
+    },
+    crate_name = "boss_engine_research_workspace",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [
+        "//lib/rust/git_utils",
+        "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+        "//tools/boss/engine/recovery",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
