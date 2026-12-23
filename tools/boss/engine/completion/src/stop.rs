@@ -301,7 +301,9 @@ impl WorkerCompletionHandler {
             // Publication must bind before review outcomes: outcomes need the
             // remediation PR, and run_done cannot proceed without outcomes.
             if execution.kind != ExecutionKind::RevisionImplementation
-                && let Err(err) = self.bind_published_pr_url(&execution.work_item_id, &verified_url).await
+                && let Err(err) = self
+                    .bind_published_pr_url(&execution.work_item_id, Some(execution_id), &verified_url)
+                    .await
             {
                 tracing::warn!(execution_id, ?err, "publication PR binding failed; retained for retry");
             }
@@ -313,12 +315,19 @@ impl WorkerCompletionHandler {
         }
     }
 
-    async fn bind_published_pr_url(&self, task_id: &str, url: &str) -> Result<()> {
+    async fn bind_published_pr_url(&self, task_id: &str, execution_id: Option<&str>, url: &str) -> Result<()> {
         let proof = self
             .work_db
             .verify_published_pr(task_id, url, false, self.pr_state_checker.clone())
             .await?;
-        self.work_db.bind_published_pr(&proof)?;
+        match execution_id {
+            Some(exec_id) => {
+                self.work_db.bind_published_pr_for_execution(&proof, exec_id)?;
+            }
+            None => {
+                self.work_db.bind_published_pr(&proof)?;
+            }
+        }
         Ok(())
     }
 
@@ -334,7 +343,9 @@ impl WorkerCompletionHandler {
             .verified_staged_pr_url(execution_id, &execution, "review outcomes publication")
             .await
         {
-            return self.bind_published_pr_url(&execution.work_item_id, &url).await;
+            return self
+                .bind_published_pr_url(&execution.work_item_id, Some(execution_id), &url)
+                .await;
         }
         // An outcome submission can precede hook delivery, and a restart can
         // lose the cache. Recover only through recorded execution branches.
@@ -346,7 +357,9 @@ impl WorkerCompletionHandler {
             .await
             .context("Publication lookup timed out")??
             {
-                return self.bind_published_pr_url(&execution.work_item_id, &url).await;
+                return self
+                    .bind_published_pr_url(&execution.work_item_id, Some(execution_id), &url)
+                    .await;
             }
         }
         Ok(())

@@ -3173,6 +3173,7 @@ dependencies = [
 name = "boss-work-item-history"
 version = "0.1.0"
 dependencies = [
+ "bon",
  "boss-cost-report",
  "boss-engine-storage-values",
  "boss-engine-utils",

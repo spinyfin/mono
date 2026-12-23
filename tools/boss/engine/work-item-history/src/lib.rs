@@ -20,12 +20,45 @@ use boss_protocol::{
 };
 use serde_json::{Value, json};
 
+mod attempts;
+
+/// Options for [`build_work_item_history_with`]. The 3-argument builder
+/// defaults `attempt_story` on so unit tests and CLI callers see the
+/// attempt grouping; the RPC passes the kill switch.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkItemHistoryBuildOptions {
+    pub estimate_usd: bool,
+    pub generated_at_epoch_s: i64,
+    pub attempt_story: bool,
+}
+
 /// Assemble the unified chronological history for one work-item family.
 pub fn build_work_item_history(
     snapshot: &WorkItemHistorySnapshot,
     estimate_usd: bool,
     generated_at_epoch_s: i64,
 ) -> WorkItemHistory {
+    build_work_item_history_with(
+        snapshot,
+        WorkItemHistoryBuildOptions {
+            estimate_usd,
+            generated_at_epoch_s,
+            attempt_story: true,
+        },
+    )
+}
+
+/// Assemble history, honoring `attempt_story` so a kill switch can restore
+/// pre-grouping titles and omit attempt metadata.
+pub fn build_work_item_history_with(
+    snapshot: &WorkItemHistorySnapshot,
+    options: WorkItemHistoryBuildOptions,
+) -> WorkItemHistory {
+    let WorkItemHistoryBuildOptions {
+        estimate_usd,
+        generated_at_epoch_s,
+        attempt_story,
+    } = options;
     let mut short_ids: HashMap<&str, Option<i64>> = HashMap::new();
     short_ids.insert(&snapshot.root.id, snapshot.root.short_id);
     for rev in &snapshot.revisions {
@@ -340,6 +373,10 @@ pub fn build_work_item_history(
         }
     }
 
+    if attempt_story {
+        attempts::apply_attempt_story(&mut events, snapshot);
+    }
+
     // Summary & cost aggregation (reusing boss-cost-report).
     let created_at_epoch_s = parse_timestamp(&snapshot.root.created_at).map(|t| t.epoch_s);
     let completed_at_epoch_s = snapshot
@@ -388,12 +425,12 @@ pub fn build_work_item_history(
         .build()
 }
 
-struct NormalizedTimestamp {
-    epoch_s: i64,
-    rfc3339: String,
+pub(crate) struct NormalizedTimestamp {
+    pub epoch_s: i64,
+    pub rfc3339: String,
 }
 
-fn parse_timestamp(raw: &str) -> Option<NormalizedTimestamp> {
+pub(crate) fn parse_timestamp(raw: &str) -> Option<NormalizedTimestamp> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -1211,6 +1248,9 @@ fn append_operator_question_events(
         let mut resolved_meta = BTreeMap::new();
         resolved_meta.insert("question_id".into(), json!(q.id));
         resolved_meta.insert("status".into(), json!(q.status));
+        if let Some(exec_id) = &q.execution_id {
+            resolved_meta.insert("execution_id".into(), json!(exec_id));
+        }
         let resolved_at = if q.status == "withdrawn" {
             q.withdrawn_at.as_deref()
         } else {
@@ -1291,6 +1331,9 @@ fn append_attention_item_events(
         res_meta.insert("attention_item_id".into(), json!(item.id));
         res_meta.insert("attention_kind".into(), json!(item.kind));
         res_meta.insert("status".into(), json!(item.status));
+        if let Some(exec_id) = &item.execution_id {
+            res_meta.insert("execution_id".into(), json!(exec_id));
+        }
         if let Some(converted) = &item.converted_task_id {
             res_meta.insert("converted_task_id".into(), json!(converted));
         }
@@ -1499,7 +1542,7 @@ fn ci_state_sentence(state: &str) -> String {
     }
 }
 
-fn human_execution_kind(kind: &str) -> String {
+pub(crate) fn human_execution_kind(kind: &str) -> String {
     match kind {
         "task_implementation" | "chore_implementation" => "implementation".to_owned(),
         "revision_implementation" => "revision".to_owned(),
@@ -1582,11 +1625,11 @@ fn human_created_via_sentence(created_via: &str) -> String {
     }
 }
 
-fn humanize_code(code: &str) -> String {
+pub(crate) fn humanize_code(code: &str) -> String {
     code.replace('_', " ")
 }
 
-fn format_duration(secs: i64) -> String {
+pub(crate) fn format_duration(secs: i64) -> String {
     if secs < 60 {
         format!("{secs}s")
     } else if secs < 3600 {
@@ -2131,7 +2174,8 @@ mod tests {
 
         let finished = &history.events[2];
         assert_eq!(finished.duration_secs, Some(300));
-        assert_eq!(finished.outcome.as_deref(), Some("delivered"));
+        assert_eq!(finished.outcome.as_deref(), Some("completed"));
+        assert_eq!(finished.metadata.get("run_done_outcome"), Some(&json!("delivered")));
         assert_eq!(finished.links[0].kind, WorkItemHistoryLinkKind::Transcript);
 
         let review = &history.events[6];

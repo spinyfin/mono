@@ -1614,6 +1614,11 @@ fn apply_pr_created(
              WHERE id = ?1 AND deleted_at IS NULL AND (pr_url IS NULL OR pr_url = '')",
             params![task.id, payload.pr_url, now_string()],
         )?;
+        tx.execute(
+            "UPDATE work_executions SET pr_url = ?2 \
+             WHERE id = ?1 AND (pr_url IS NULL OR pr_url = '')",
+            params![execution_id, payload.pr_url],
+        )?;
     }
 
     Ok(ApplyDecision::Applied(ApplyOutcome {

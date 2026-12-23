@@ -2499,6 +2499,17 @@ mod tests {
             other => panic!("expected a task/chore work item, got {other:?}"),
         };
         assert_eq!(pr_url.as_deref(), Some("https://github.com/spinyfin/mono/pull/42"));
+        let exec = db.get_execution(&execution_id).unwrap();
+        assert_eq!(exec.pr_url.as_deref(), Some("https://github.com/spinyfin/mono/pull/42"));
+        let snapshot = db.work_item_history_snapshot(&chore_id).unwrap();
+        assert_eq!(
+            snapshot
+                .executions
+                .iter()
+                .find(|e| e.id == execution_id)
+                .and_then(|e| e.pr_url.as_deref()),
+            Some("https://github.com/spinyfin/mono/pull/42")
+        );
     }
 
     /// A PR URL for a different repo than the product's is rejected with a

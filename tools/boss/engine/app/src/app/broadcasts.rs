@@ -163,8 +163,9 @@ impl ServerState {
             let body = format!(
                 "Driver has made no observable progress since {since}, while awaiting model output with no blocking tool poll or declared wait. This is a suspected hang, not a confirmed failure: provider retries can recover. Inspect the worker and interrupt or restart it if needed. Boss has not killed it. Execution: `{run}`."
             );
-            match self.work_db.upsert_external_tracker_attention(
+            match self.work_db.upsert_refreshing_work_item_attention_for_execution(
                 &owner,
+                run,
                 HUNG_WORKER_ATTENTION_KIND,
                 "Worker hung; inspect or restart",
                 &body,

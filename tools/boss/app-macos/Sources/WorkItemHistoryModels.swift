@@ -66,6 +66,19 @@ indirect enum HistoryDetailValue: Decodable, Equatable, Sendable {
         case .object(let values): values.keys.sorted().map { "\($0): \(values[$0]!.text)" }.joined(separator: ", ")
         }
     }
+
+    var string: String? {
+        if case .string(let text) = self { return text }
+        return nil
+    }
+
+    var int64: Int64? {
+        switch self {
+        case .number(let number): Int64(number)
+        case .string(let text): Int64(text)
+        default: nil
+        }
+    }
 }
 
 typealias WorkItemHistoryState = UsageRequestState<WorkItemHistory>

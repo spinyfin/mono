@@ -289,6 +289,18 @@ pub(super) fn all() -> Vec<Migration> {
             apply: attentions::lifecycle::migrate,
         },
         Migration {
+            id: "20261222_1440_attention_source_execution_id".into(),
+            legacy_version: None,
+            apply: |conn| {
+                if !table_has_column(conn, "work_attention_items", "source_execution_id")? {
+                    conn.execute_batch(
+                        "ALTER TABLE work_attention_items ADD COLUMN source_execution_id TEXT REFERENCES work_executions(id) ON DELETE SET NULL;",
+                    )?;
+                }
+                Ok(())
+            },
+        },
+        Migration {
             id: auto_merge_migration::MIGRATION_ID.into(),
             legacy_version: None,
             apply: auto_merge_migration::migrate,

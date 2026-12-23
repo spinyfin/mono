@@ -63,9 +63,9 @@ struct WorkHistoryEventRow: View {
                     if let duration = event.durationSecs {
                         field("Duration", WorkItemHistoryPresentation.duration(duration))
                     }
-                    ForEach(event.metadata.keys.sorted(), id: \.self) { key in
-                        field(key.replacingOccurrences(of: "_", with: " ").capitalized,
-                              event.metadata[key]?.text ?? "")
+                    ForEach(Array(Self.metadataFields(for: event).enumerated()), id: \.offset) { _, item in
+                        field(item.label, item.value)
+                            .help(item.help ?? "")
                     }
                     field("Event", event.id)
                 }
@@ -75,6 +75,35 @@ struct WorkHistoryEventRow: View {
         }
         .font(.caption)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    static func metadataFields(
+        for event: WorkItemHistoryEvent,
+        calendar: Calendar = .current
+    ) -> [(label: String, value: String, help: String?)] {
+        let lastActivity = event.metadata["last_activity_epoch_s"]?.int64
+            .flatMap { FriendlyDate.parse(epochSeconds: $0) }
+            ?? event.metadata["last_activity_rfc3339"]?.string.flatMap { FriendlyDate.parse($0) }
+
+        var fields: [(label: String, value: String, help: String?)] = []
+        if let lastActivity {
+            fields.append((
+                label: "Last activity",
+                value: FriendlyDate.format(lastActivity, calendar: calendar, includeTodayLabel: true),
+                help: FriendlyDate.absolute(lastActivity, calendar: calendar)
+            ))
+        }
+        for key in event.metadata.keys.sorted() {
+            if lastActivity != nil && (key == "last_activity_epoch_s" || key == "last_activity_rfc3339") {
+                continue
+            }
+            fields.append((
+                label: key.replacingOccurrences(of: "_", with: " ").capitalized,
+                value: event.metadata[key]?.text ?? "",
+                help: nil
+            ))
+        }
+        return fields
     }
 
     private func field(_ key: String, _ value: String) -> some View {

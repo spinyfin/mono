@@ -23,10 +23,24 @@ struct WorkHistoryTimeline: View {
                                 Text(WorkItemHistoryPresentation.dayLabel(day.date))
                                     .font(.headline)
                                     .padding(.bottom, 6)
-                                ForEach(day.events) { event in
-                                    WorkHistoryEventRow(row: byID[event.id]!, ownPR: history.prUrl, openLink: openLink,
-                                                        origin: creationOrigin(event),
-                                                        initiallyExpanded: byID[event.id]!.records.contains { $0.id == initiallyExpandedEventID })
+                                let groups = WorkItemHistoryPresentation.attemptGroups(day.events, rowsByID: byID)
+                                ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                                    let previousLabeled = index > 0 && (groups[index - 1].label.map { !$0.isEmpty } ?? false)
+                                    let labeled = group.label.map { !$0.isEmpty } ?? false
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        if labeled, let label = group.label {
+                                            Text(label)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                                .padding(.bottom, 2)
+                                        }
+                                        ForEach(group.rows) { row in
+                                            WorkHistoryEventRow(row: row, ownPR: history.prUrl, openLink: openLink,
+                                                                origin: creationOrigin(row.event),
+                                                                initiallyExpanded: row.records.contains { $0.id == initiallyExpandedEventID })
+                                        }
+                                    }
+                                    .padding(.top, index == 0 ? 0 : (labeled || previousLabeled ? 10 : 0))
                                 }
                             }
                         }

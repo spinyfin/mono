@@ -5,6 +5,7 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+bon = { workspace = true }
 boss-cost-report = { path = "../cost-report" }
 boss-engine-storage-values = { path = "../storage-values" }
 boss-engine-utils = { path = "../utils" }

@@ -126,17 +126,41 @@ pub(crate) fn upsert_refreshing_work_item_attention_in_tx(
     title: &str,
     body_markdown: &str,
 ) -> Result<()> {
+    upsert_refreshing_work_item_attention_with_execution_in_tx(tx, work_item_id, None, kind, title, body_markdown)
+}
+
+/// Transaction-scoped body of [`WorkDb::upsert_refreshing_work_item_attention_for_execution`]:
+/// create the open `kind` item for `work_item_id` (optionally recording
+/// `source_execution_id`) or re-raise and refresh the existing one's title,
+/// body, and source-execution attribution. Keeps `execution_id` NULL so the
+/// mutually exclusive `(execution_id, work_item_id)` CHECK constraint holds.
+pub(crate) fn upsert_refreshing_work_item_attention_with_execution_in_tx(
+    tx: &Connection,
+    work_item_id: &str,
+    source_execution_id: Option<&str>,
+    kind: &str,
+    title: &str,
+    body_markdown: &str,
+) -> Result<()> {
     require_registered_attention_kind(kind)?;
     let _ = product_id_for_work_item(tx, work_item_id)?;
+    let source_execution_id = match source_execution_id {
+        Some(exec_id) => tx
+            .query_row("SELECT id FROM work_executions WHERE id = ?1", [exec_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?,
+        None => None,
+    };
     if reraise_open_work_item_attention(tx, work_item_id, kind)?.is_none() {
         let id = next_id("attn");
         let now = now_string();
         tx.execute(
             "INSERT INTO work_attention_items (
-                id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at,
-                last_raised_at
-             ) VALUES (?1, NULL, ?2, ?3, 'open', ?4, ?5, ?6, NULL, ?6)",
-            params![id, work_item_id, kind, title, body_markdown, now],
+                id, execution_id, source_execution_id, work_item_id, kind, status, title, body_markdown,
+                created_at, resolved_at, last_raised_at
+             ) VALUES (?1, NULL, ?2, ?3, ?4, 'open', ?5, ?6, ?7, NULL, ?7)",
+            params![id, source_execution_id, work_item_id, kind, title, body_markdown, now],
         )?;
     } else {
         // Refresh the existing open item's title/body rather than
@@ -147,11 +171,13 @@ pub(crate) fn upsert_refreshing_work_item_attention_in_tx(
         // changed since the first trip.
         tx.execute(
             "UPDATE work_attention_items
-                SET title = ?3, body_markdown = ?4
+                SET title = ?3,
+                    body_markdown = ?4,
+                    source_execution_id = COALESCE(?5, source_execution_id)
               WHERE work_item_id = ?1
                 AND kind = ?2
                 AND status = 'open'",
-            params![work_item_id, kind, title, body_markdown],
+            params![work_item_id, kind, title, body_markdown, source_execution_id],
         )?;
     }
     Ok(())
@@ -276,6 +302,32 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         upsert_refreshing_work_item_attention_in_tx(&tx, work_item_id, kind, title, body_markdown)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Variant of [`Self::upsert_refreshing_work_item_attention`] that also
+    /// records `execution_id` on the attention row (when inserted, or when
+    /// refreshing an existing open row) so history attributes it to the
+    /// producing attempt.
+    pub fn upsert_refreshing_work_item_attention_for_execution(
+        &self,
+        work_item_id: &str,
+        execution_id: &str,
+        kind: &str,
+        title: &str,
+        body_markdown: &str,
+    ) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        upsert_refreshing_work_item_attention_with_execution_in_tx(
+            &tx,
+            work_item_id,
+            Some(execution_id),
+            kind,
+            title,
+            body_markdown,
+        )?;
         tx.commit()?;
         Ok(())
     }

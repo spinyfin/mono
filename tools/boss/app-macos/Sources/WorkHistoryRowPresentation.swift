@@ -26,18 +26,45 @@ struct WorkHistoryRowPresentation: Identifiable {
         links.filter { $0.link.kind != "pull_request" || $0.link.target != ownPR }
     }
 
-    var title: String {
+    var title: String { title(calendar: .current) }
+
+    func title(calendar: Calendar) -> String {
         let sentence = WorkItemHistoryPresentation.sentence(event)
         if event.kind == "run_started", let range = sentence.range(of: " run started") {
             return String(sentence[..<range.lowerBound]) + " run running"
         }
         guard event.kind == "run_finished",
-              let range = sentence.range(of: " run finished"),
-              let outcome = event.outcome else { return sentence }
-        let status = ["delivered", "completed", "succeeded"].contains(outcome)
-            ? "completed" : outcome.replacingOccurrences(of: "_", with: " ")
+              let range = sentence.range(of: " run finished") else { return sentence }
+        let status: String
+        if let cause = event.metadata["outcome_cause"]?.string, !cause.isEmpty {
+            status = cause
+        } else if let outcome = event.outcome {
+            status = ["delivered", "completed", "succeeded"].contains(outcome)
+                ? "completed" : outcome.replacingOccurrences(of: "_", with: " ")
+        } else {
+            return sentence
+        }
         let duration = event.durationSecs.map { ", " + WorkItemHistoryPresentation.duration($0) } ?? ""
-        return String(sentence[..<range.lowerBound]) + " run " + status + duration
+        var text = String(sentence[..<range.lowerBound]) + " run " + status + duration
+        if let activity = lastActivitySuffix(calendar: calendar) {
+            text += activity
+        }
+        return text
+    }
+
+    /// Local last-activity vs end when the engine recorded a material lag.
+    func lastActivitySuffix(calendar: Calendar) -> String? {
+        guard let lastEpoch = event.metadata["last_activity_epoch_s"]?.int64,
+              let endEpoch = event.occurredAtEpochS,
+              endEpoch - lastEpoch >= 60,
+              let lastDate = FriendlyDate.parse(epochSeconds: lastEpoch),
+              let endDate = FriendlyDate.parse(epochSeconds: endEpoch) else { return nil }
+        let last = FriendlyDate.timeOnly(lastDate, calendar: calendar)
+        let ended = FriendlyDate.timeOnly(endDate, calendar: calendar)
+        let orphaned = event.outcome == "orphaned"
+            || (event.metadata["outcome_cause"]?.string?.contains("orphaned") ?? false)
+        let verb = orphaned ? "reaped" : "ended"
+        return "; last activity \(last), \(verb) \(ended)"
     }
 
     /// Run IDs, not execution IDs, distinguish retries. Ambiguous or missing IDs

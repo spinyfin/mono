@@ -4,6 +4,93 @@ import XCTest
 @testable import Boss
 
 final class WorkItemHistoryTests: XCTestCase {
+    func testAttemptGroupsSplitOnExecutionAndKeepUnattributedTogether() {
+        let attempt1 = runEvent("a1", kind: "run_finished", runID: "run-1", at: 100)
+        var first = attempt1
+        first.metadata["execution_id"] = .string("exec-1")
+        first.metadata["attempt_label"] = .string("Attempt 1")
+        first.metadata["attempt_number"] = .number(1)
+        var second = runEvent("a2", kind: "run_finished", runID: "run-2", at: 200)
+        second.metadata["execution_id"] = .string("exec-2")
+        second.metadata["attempt_label"] = .string("Attempt 2 — retry after attempt 1 was reaped")
+        second.metadata["attempt_number"] = .number(2)
+        let created = event("created", at: 50)
+        let rows = WorkHistoryRowPresentation.rows([second, first, created])
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        let groups = WorkItemHistoryPresentation.attemptGroups(rows.map(\.event), rowsByID: byID)
+        XCTAssertEqual(groups.map(\.label), [
+            "Attempt 2 — retry after attempt 1 was reaped",
+            "Attempt 1",
+            nil
+        ])
+        XCTAssertEqual(groups.map { $0.rows.map(\.id) }, [[second.id], [first.id], [created.id]])
+    }
+
+    func testFinishTitleUsesRecordedCauseAndLocalLastActivity() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        var components = DateComponents(calendar: calendar, timeZone: calendar.timeZone,
+                                        year: 2026, month: 12, day: 14, hour: 12, minute: 3)
+        let last = try XCTUnwrap(calendar.date(from: components))
+        components.hour = 14
+        components.minute = 4
+        let end = try XCTUnwrap(calendar.date(from: components))
+        let finished = WorkItemHistoryEvent(
+            id: "end", workItemId: "root", kind: "run_finished",
+            title: "codex implementation run finished (orphaned (idle >2h, reaped as stale), 2h 9m)",
+            metadata: [
+                "run_id": .string("run-1"),
+                "execution_id": .string("exec-1"),
+                "outcome_cause": .string("orphaned (idle >2h, reaped as stale)"),
+                "last_activity_epoch_s": .number(Double(last.timeIntervalSince1970))
+            ],
+            actor: "codex", durationSecs: 7740,
+            occurredAtEpochS: Int64(end.timeIntervalSince1970), outcome: "orphaned"
+        )
+        let row = WorkHistoryRowPresentation(event: finished, started: nil)
+        XCTAssertEqual(
+            row.title(calendar: calendar),
+            "Implementation run orphaned (idle >2h, reaped as stale), 2h 9m; last activity 12:03 PM, reaped 2:04 PM"
+        )
+    }
+
+    func testExpandedMetadataFormatsLastActivityWithFriendlyDateAndOmitsRawEpoch() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let components = DateComponents(calendar: calendar, timeZone: calendar.timeZone,
+                                        year: 2026, month: 12, day: 14, hour: 12, minute: 3)
+        let last = try XCTUnwrap(calendar.date(from: components))
+        let epoch = Int64(last.timeIntervalSince1970)
+        let finished = WorkItemHistoryEvent(
+            id: "end", workItemId: "root", kind: "run_finished",
+            title: "codex implementation run finished",
+            metadata: [
+                "execution_id": .string("exec-1"),
+                "last_activity_epoch_s": .number(Double(epoch)),
+                "last_activity_rfc3339": .string("2026-12-14T18:03:00Z"),
+                "outcome_cause": .string("orphaned (idle >2h, reaped as stale)")
+            ],
+            actor: "codex", occurredAtEpochS: epoch + 7200, outcome: "orphaned"
+        )
+        let fields = WorkHistoryEventRow.metadataFields(for: finished, calendar: calendar)
+        let labels = fields.map(\.label)
+        XCTAssertTrue(labels.contains("Last activity"))
+        XCTAssertFalse(labels.contains("Last Activity Epoch S"))
+        XCTAssertFalse(labels.contains("Last Activity Rfc3339"))
+        let expected = try XCTUnwrap(FriendlyDate.format(epochSeconds: epoch, calendar: calendar, includeTodayLabel: true))
+        XCTAssertEqual(fields.first { $0.label == "Last activity" }?.value, expected)
+        XCTAssertFalse(fields.contains { $0.value == String(epoch) })
+        XCTAssertEqual(fields.first { $0.label == "Last activity" }?.help,
+                       FriendlyDate.absolute(last, calendar: calendar))
+
+        var rfcOnly = finished
+        rfcOnly.metadata["last_activity_epoch_s"] = nil
+        rfcOnly.metadata["last_activity_rfc3339"] = .string("2026-12-14T18:03:00.000Z")
+        let fallback = WorkHistoryEventRow.metadataFields(for: rfcOnly, calendar: calendar)
+        XCTAssertEqual(fallback.first { $0.label == "Last activity" }?.help,
+                       FriendlyDate.absolute(last, calendar: calendar))
+    }
+
     func testRunFoldingPreservesBothRecordsAndSeparatesRetries() {
         let first = runEvent("first-start", kind: "run_started", runID: "first", at: 100)
         let retry = runEvent("retry-start", kind: "run_started", runID: "retry", at: 120)
