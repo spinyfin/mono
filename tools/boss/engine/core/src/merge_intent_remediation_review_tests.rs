@@ -963,6 +963,66 @@ fn scope_only_blocker_still_surfaces_unrelated_ordinary_findings() {
 }
 
 #[test]
+fn low_severity_in_diff_scope_decision_prevents_merge_intent_approval() {
+    let scene = ConflictRemediationScene::stage_with_findings(serde_json::json!([
+        {"id":"C1", "severity":"low", "category":"architecture", "confidence":"high",
+         "file":"tools/boss/engine/core/src/conflict.rs", "location":"L43",
+         "title":"Low-severity repair widens design scope", "detail":"Requires an owner scope decision.",
+         "scope_expanding":true, "scope_reason":"A", "sources":["claude-1"]}
+    ]));
+    scene
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET reason = ?2, decided_head_sha = ?3 WHERE work_item_id = ?1 AND status = 'active'",
+            rusqlite::params![
+                scene.candidate.work_item_id,
+                boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW,
+                REPAIRED_HEAD
+            ],
+        )
+        .unwrap();
+    let rem_diff = sample_conflict_remediation_diff();
+    let experiments = ReviewVerdictExperiments::default()
+        .with_comment_poster(Arc::new(|_, _| Ok(())))
+        .with_remediation_diff_observer(Arc::new(move |_, _, _| Ok(rem_diff.clone())));
+    let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha(REPAIRED_HEAD);
+
+    apply_review_verdict_proposal_with(&scene.db, &scene.proposal_id, &checker, &|_| vec![], &experiments).unwrap();
+
+    assert_eq!(
+        scene.scope_decisions(),
+        vec![("Low-severity repair widens design scope".to_owned(), true)]
+    );
+    let intent = scene
+        .db
+        .active_merge_intent(&scene.candidate.work_item_id, PR_URL)
+        .unwrap()
+        .expect("intent should remain active awaiting owner scope decision");
+    assert_eq!(
+        intent.reason.as_deref(),
+        Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW),
+        "low-severity in-diff scope hold must prevent approving the merge intent"
+    );
+    assert_eq!(intent.approved_head_sha.as_deref(), Some(APPROVED_HEAD));
+    assert!(
+        !scene
+            .db
+            .merge_intent_has_clean_post_request_review_batch(&intent, REPAIRED_HEAD)
+            .unwrap(),
+        "clean-batch check must respect unanswered scope hold"
+    );
+    assert!(
+        !scene
+            .db
+            .record_merge_intent_remediation_batch_approved(&intent.id, REPAIRED_HEAD)
+            .unwrap(),
+        "remediation batch approval update must respect unanswered scope hold"
+    );
+}
+
+#[test]
 fn runtime_kill_switch_restores_unfiltered_verdict_materialization_without_restart() {
     let scene = ConflictRemediationScene::stage_with_findings(serde_json::json!([
         {

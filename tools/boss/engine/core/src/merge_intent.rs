@@ -58,8 +58,8 @@ pub struct SettleOptions {
     pub review_wakeup: bool,
 }
 
-/// Extended runtime options adding `merge_intent_remediation_diff_review`
-/// without breaking existing [`SettleOptions`] struct literals.
+/// Runtime options pairing [`SettleOptions`] with the
+/// `merge_intent_remediation_diff_review` kill-switch state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemediationSettleOptions {
     pub settle: SettleOptions,

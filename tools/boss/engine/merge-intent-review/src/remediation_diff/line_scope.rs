@@ -176,6 +176,21 @@ fn matches(
     matches(&before[mid..], &after[split..], base_map, bi + mid, aj + split, out);
 }
 
+/// Derive new-file line spans directly from a modified file's positioned hunks
+/// when the file had no prior PR contribution to diff against.
+pub(super) fn changed_spans_for_hunks(after: &[PositionedHunk]) -> Vec<ChangedLineSpan> {
+    let mut spans: Vec<ChangedLineSpan> = lines(after, &[])
+        .into_iter()
+        .map(|line| ChangedLineSpan {
+            start: line.new_line,
+            end: line.new_line,
+        })
+        .collect();
+    spans.sort_by_key(|s| (s.start, s.end));
+    spans.dedup();
+    spans
+}
+
 pub(super) fn changed_spans(
     before: &[PositionedHunk],
     after: &[PositionedHunk],

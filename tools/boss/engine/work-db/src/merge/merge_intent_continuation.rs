@@ -1658,19 +1658,7 @@ impl WorkDb {
             [&intent.work_item_id],
             |row| row.get(0),
         )?;
-        let unanswered_scope: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pr_review_scope_decisions
-                 WHERE work_item_id = ?1 AND answer = 'unanswered' AND holds_merge_intent = 1)
-             OR EXISTS(SELECT 1 FROM tasks
-                 WHERE parent_task_id = ?1
-                   AND created_via LIKE 'pr_review:scope:%'
-                   AND deleted_at IS NULL
-                   AND archived_at IS NULL
-                   AND status = 'blocked'
-                   AND blocked_reason = 'awaiting_operator_answer')",
-            [&intent.work_item_id],
-            |row| row.get(0),
-        )?;
+        let unanswered_scope = has_unanswered_scope_hold_in(&conn, &intent.work_item_id)?;
         if open_revision || unanswered_scope {
             return Ok(MergeIntentDeltaFindingsWait::Waiting);
         }
@@ -1792,7 +1780,7 @@ impl WorkDb {
             [&intent.work_item_id],
             |row| row.get(0),
         )?;
-        if has_open_revision {
+        if has_open_revision || has_unanswered_scope_hold_in(&conn, &intent.work_item_id)? {
             return Ok(false);
         }
         Ok(conn.query_row(
@@ -1839,6 +1827,9 @@ impl WorkDb {
         else {
             return Ok(false);
         };
+        if has_unanswered_scope_hold_in(&tx, &work_item_id)? {
+            return Ok(false);
+        }
         let updated = tx.execute(
             "UPDATE merge_intents
              SET approved_head_sha = ?2,
@@ -1929,6 +1920,22 @@ impl WorkDb {
     }
 }
 
+fn has_unanswered_scope_hold_in(conn: &rusqlite::Connection, work_item_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pr_review_scope_decisions
+             WHERE work_item_id = ?1 AND answer = 'unanswered' AND holds_merge_intent = 1)
+         OR EXISTS(SELECT 1 FROM tasks
+             WHERE parent_task_id = ?1
+               AND created_via LIKE 'pr_review:scope:%'
+               AND deleted_at IS NULL
+               AND archived_at IS NULL
+               AND status = 'blocked'
+               AND blocked_reason = 'awaiting_operator_answer')",
+        [work_item_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// Re-approve `head` on an active `awaiting_delta_review` merge intent inside
 /// an existing write transaction (used both by `commit_applied_review_verdict`
 /// when a clean pre-merge review verdict commits and by `settle_with_options`
@@ -1978,7 +1985,7 @@ pub(crate) fn approve_merge_intent_after_delta_review_in_tx(
         [work_item_id],
         |row| row.get(0),
     )?;
-    if has_open_revision {
+    if has_open_revision || has_unanswered_scope_hold_in(tx, work_item_id)? {
         return Ok(false);
     }
     let updated = tx.execute(
