@@ -248,7 +248,12 @@ final class PRDiffNativeViewTests: XCTestCase {
         XCTAssertEqual(nativeView(window.contentView)?.visibleFile, firstID)
 
         try pressFileRow(in: window, path: second.path)
-        try await waitUntil { self.nativeView(window.contentView)?.visibleFile == secondID }
+        // Native scrolling is synchronous; its SwiftUI notification and the
+        // accessibility-tree update are deferred. Observe the complete result.
+        try await waitUntil {
+            self.nativeView(window.contentView)?.visibleFile == secondID
+                && self.selectedFilePath(in: window) == second.path
+        }
         XCTAssertEqual(selectedFilePath(in: window), second.path)
 
         try XCTUnwrap(nativeView(window.contentView)).scroll(to: firstID)

@@ -51,8 +51,16 @@ public struct DiffView: NSViewRepresentable {
     @MainActor
     public final class Coordinator {
         var handledTarget: DiffFileID?
+        var scrollTarget: Binding<DiffFileID?> = .constant(nil)
         var onVisibleFileChange: ((DiffFileID) -> Void)?
         var onMovesChange: ((DiffMoves) -> Void)?
+
+        package func reportVisibleFile(_ file: DiffFileID, in view: DiffNSView) {
+            guard view.visibleFile == file else { return }
+            if let target = scrollTarget.wrappedValue,
+               target != handledTarget, target != file { return }
+            onVisibleFileChange?(file)
+        }
     }
 
     public func makeCoordinator() -> Coordinator { Coordinator() }
@@ -71,9 +79,15 @@ public struct DiffView: NSViewRepresentable {
 
     package func makeView(coordinator: Coordinator) -> DiffNSView {
         let view = DiffNSView(theme: theme, mode: mode)
-        view.onVisibleFileChange = { [weak coordinator] file in
+        view.onVisibleFileChange = { [weak coordinator, weak view] file in
             // Hosts set state here, which is not allowed during a view update.
-            Task { coordinator?.onVisibleFileChange?(file) }
+            Task { [weak coordinator, weak view] in
+                // A newer scroll or file click may have overtaken this event
+                // while it waited for the main actor. Never restore that old
+                // selection, including before the new click reaches update.
+                guard let coordinator, let view else { return }
+                coordinator.reportVisibleFile(file, in: view)
+            }
         }
         view.onMovesChange = { [weak coordinator] moves in
             Task { coordinator?.onMovesChange?(moves) }
@@ -82,6 +96,7 @@ public struct DiffView: NSViewRepresentable {
     }
 
     package func update(_ view: DiffNSView, coordinator: Coordinator) {
+        coordinator.scrollTarget = $scrollTarget
         coordinator.onVisibleFileChange = onVisibleFileChange
         coordinator.onMovesChange = onMovesChange
         view.theme = theme
