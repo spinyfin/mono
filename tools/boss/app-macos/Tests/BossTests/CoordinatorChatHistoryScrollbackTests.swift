@@ -5,6 +5,41 @@ import XCTest
 
 @MainActor
 final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
+    func testMessageSizeCacheTracksRevisionsSessionsAndSameSequenceReplacement() {
+        let cache = CoordinatorChatMessageSizeCache()
+        func entry(_ session: String, _ seq: UInt64, _ text: String) -> CoordinatorChatTimelineEntry {
+            .item(CoordinatorChatTimelineItem(
+                id: "\(session):reply", sessionId: session, generationId: session,
+                item: makeMessage(id: "reply", seq: seq, tsMs: 1, role: .coordinator, text: text), isLive: true
+            ))
+        }
+        func mounted(_ entries: [CoordinatorChatTimelineEntry]) -> [String] {
+            cache.segments(of: entries).compactMap {
+                if case let .mounted(entry) = $0 { return entry.id }
+                return nil
+            }
+        }
+        let tall = String(repeating: "line\n", count: 42)
+        XCTAssertEqual(mounted([entry("one", 1, "short")]), [])
+        XCTAssertEqual(mounted([entry("one", 2, tall)]), ["one:reply"])
+        XCTAssertEqual(mounted([entry("one", 2, "short")]), [])
+        XCTAssertEqual(mounted([entry("one", 3, tall), entry("two", 3, "short")]), ["one:reply"])
+        XCTAssertEqual(mounted([]), [])
+        XCTAssertEqual(mounted([entry("one", 3, "short")]), [])
+    }
+
+    func testTimelineSegmentsInvalidateAfterItemAndGenerationChanges() {
+        let model = CoordinatorChatModel()
+        let short = makeMessage(id: "reply", seq: 1, tsMs: 1, role: .coordinator, text: "short")
+        model.loadFixture(generation: "one", items: [short])
+        guard case .lazy? = model.timelineSegments.last else { return XCTFail("Short reply must remain lazy") }
+        let tall = makeMessage(id: "reply", seq: 2, tsMs: 1, role: .coordinator, text: String(repeating: "line\n", count: 42))
+        model.apply(CoordinatorChatTopicEvent(generation: "one", update: .item(tall)))
+        guard case .mounted? = model.timelineSegments.last else { return XCTFail("Updated tall reply must stay mounted") }
+        model.loadFixture(generation: "two", items: [short])
+        guard case .lazy? = model.timelineSegments.last else { return XCTFail("New generation must not reuse old segments") }
+    }
+
     // MARK: - Helpers
 
     private func makeState(
