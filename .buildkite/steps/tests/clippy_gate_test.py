@@ -82,7 +82,8 @@ class ClippyGateTest(unittest.TestCase):
                     root = Path(temp)
                     for filename in (name, 'clippy-manual-targets.sh'):
                         shutil.copyfile(steps / filename, root / filename)
-                    (root / 'ci-env.sh').write_text('''bazel_verify_only() {
+                    (root / 'ci-env.sh').write_text('''ci_set_exit_trap() { trap "$1" EXIT; }
+bazel_verify_only() {
   printf '%s\\n' "$*" >> "$CALLS"
   local phase="$1"
   if [[ "$*" == *--output_groups=clippy_checks* ]]; then phase=manual; fi
@@ -173,7 +174,8 @@ class ClippyGateTest(unittest.TestCase):
                         real_bazel = root / 'real-bazel'
                         real_bazel.write_text(REAL_BAZEL_STUB)
                         real_bazel.chmod(real_bazel.stat().st_mode | stat.S_IEXEC)
-                        (root / 'ci-env.sh').write_text('''bazel() {
+                        (root / 'ci-env.sh').write_text('''ci_set_exit_trap() { trap "$1" EXIT; }
+bazel() {
   echo 'bazel() wrapper must not run query' >&2
   printf 'WRAPPER %s\\n' "$*" >> "$QUERIES"
   return 99
@@ -372,7 +374,8 @@ bazel_verify_only() {
             real_bazel = root / 'real-bazel'
             real_bazel.write_text(REAL_BAZEL_STUB)
             real_bazel.chmod(real_bazel.stat().st_mode | stat.S_IEXEC)
-            (root / 'ci-env.sh').write_text('''bazel_verify_only() {
+            (root / 'ci-env.sh').write_text('''ci_set_exit_trap() { trap "$1" EXIT; }
+bazel_verify_only() {
   printf '%s\\n' "$*" >> "$CALLS"
   return 0
 }
@@ -428,7 +431,8 @@ echo 'partial //tools/boss/engine/core:tmux_recovery_integration_test'
 exit 7
 ''')
             real_bazel.chmod(real_bazel.stat().st_mode | stat.S_IEXEC)
-            (root / 'ci-env.sh').write_text('''bazel_verify_only() {
+            (root / 'ci-env.sh').write_text('''ci_set_exit_trap() { trap "$1" EXIT; }
+bazel_verify_only() {
   printf '%s\\n' "$*" >> "$CALLS"
   return 0
 }
