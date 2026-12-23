@@ -28,11 +28,16 @@ use super::{
     default_structured_output_wiring,
 };
 
+mod exploration_subagent;
 #[cfg(test)]
 mod launch_tests;
 mod lean;
 pub mod noninteractive;
 pub mod structured_output;
+pub use exploration_subagent::{
+    EXPLORATION_SUBAGENT_AGENTS_SUBDIR, EXPLORATION_SUBAGENT_FILENAME, EXPLORATION_SUBAGENT_MODEL,
+    EXPLORATION_SUBAGENT_NAME, EXPLORATION_SUBAGENT_TOOLS, render_exploration_subagent_definition,
+};
 pub use lean::CLAUDE_BASE_DISALLOWED_TOOLS;
 
 // ---------------------------------------------------------------------------

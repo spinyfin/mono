@@ -1385,6 +1385,7 @@ pub fn write_workspace_files_with_options(
     std::fs::write(&agent_rules_path, rules)?;
     driver.attest_worker_rules(&input.run_id)?;
     std::fs::write(&gitignore_path, driver.config_dir_gitignore())?;
+    sync_exploration_subagent(&input.workspace_path, descriptor.name, &input.worker_kind, options)?;
 
     let settings_path = worker_settings_path(&input.workspace_path);
     if let Some(parent) = settings_path.parent() {
@@ -1414,6 +1415,52 @@ pub use crate::WrittenFiles;
 /// Convenience: absolute path to the per-lease `.claude/` dir.
 pub fn claude_dir_for(workspace: &Path) -> PathBuf {
     workspace.join(".claude")
+}
+
+/// Absolute path to the per-run Claude exploration subagent definition written
+/// for treated `exploration_subagent` launches.
+pub fn exploration_subagent_path(workspace: &Path) -> PathBuf {
+    claude_dir_for(workspace)
+        .join(crate::driver::claude::EXPLORATION_SUBAGENT_AGENTS_SUBDIR)
+        .join(crate::driver::claude::EXPLORATION_SUBAGENT_FILENAME)
+}
+
+/// Materialise or remove the per-run Claude exploration subagent definition in
+/// `<workspace>/.claude/agents/`.
+///
+/// Written only for treated Claude [`WorkerKind::Standard`] launches. On every
+/// other launch (control, stopped, reviewers, other restricted kinds, and
+/// non-Claude drivers), any leftover file from an earlier treated run in the
+/// same reused workspace is removed, while preserving any repository-owned
+/// agent files under `.claude/agents/`.
+fn sync_exploration_subagent(
+    workspace_path: &Path,
+    driver_name: &str,
+    worker_kind: &WorkerKind,
+    options: &crate::driver::LaunchOptions,
+) -> io::Result<()> {
+    let agent_path = exploration_subagent_path(workspace_path);
+    if options.exploration_subagent && driver_name == "claude" && *worker_kind == WorkerKind::Standard {
+        if let Some(parent) = agent_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(
+            &agent_path,
+            crate::driver::claude::render_exploration_subagent_definition(),
+        )?;
+    } else {
+        match std::fs::remove_file(&agent_path) {
+            Ok(()) => {
+                // Only remove the directory when empty so repo-owned agents survive.
+                if let Some(parent) = agent_path.parent() {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 /// Replace the boss-event shim path in a single hook command string.
