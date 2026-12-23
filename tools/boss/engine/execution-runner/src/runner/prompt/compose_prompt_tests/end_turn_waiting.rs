@@ -343,12 +343,14 @@ fn every_driver_is_told_to_follow_ci_with_the_shared_command() {
         let driver = registry.get(slug).unwrap();
         let preamble = driver.agent_rules_preamble_with_options(true, &options);
         let rules = render_claude_md(&input, &preamble, ".claude");
-        for (at, _) in preamble.match_indices("Check CI after pushing") {
-            assert!(
-                preamble[at..].starts_with("Check CI after pushing with `\"$BOSS_BIN\" pr checks --wait`"),
-                "{slug}: {preamble}"
-            );
-        }
+        // The CI-checking sentence only exists when the pre-push gate is off.
+        let skip_gate = LaunchOptions::builder().skip_prepush_checkleft_gate(true).build();
+        let ci_preamble =
+            crate::turn_end_wording::apply(&driver.agent_rules_preamble_with_options(true, &skip_gate), &skip_gate);
+        assert!(
+            ci_preamble.contains("Check CI after pushing with `\"$BOSS_BIN\" pr checks --wait`"),
+            "{slug}: {ci_preamble}"
+        );
         let texts = briefs
             .iter()
             .map(|(label, text)| (*label, text.as_str()))

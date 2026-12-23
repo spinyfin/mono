@@ -377,6 +377,19 @@ impl CiInterest {
         }
     }
 
+    /// Head reported by the retained observation, whatever head the caller
+    /// expects, with the time its fetch started. `None` when nothing fresh has
+    /// been observed or the probe reported no head.
+    pub fn observed_head(&self) -> Option<(String, Instant)> {
+        let state = self.service.state.lock().unwrap();
+        let entry = state.entries.get(&self.pr_url)?;
+        let at = entry.observed.filter(|at| at.elapsed() < CI_FRESHNESS)?;
+        match &*entry.updates.borrow() {
+            CiReading::Observed(observation) => observation.head_sha.clone().map(|head| (head, at)),
+            _ => None,
+        }
+    }
+
     /// Notification only: always use `current` to validate head and freshness.
     pub async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
         self.receiver.changed().await
