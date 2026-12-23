@@ -15,6 +15,8 @@ enum CoordinatorChatThreadFilterComponentScene {
             "off-filter-permission",
             "peer-turn-source",
             "background-agents",
+            "filtered-loading",
+            "filtered-empty",
         ]
     ) { context in
         let state = context.state ?? "unfiltered-badged"
@@ -39,7 +41,9 @@ enum CoordinatorChatThreadFilterComponentScene {
     private static let labels = ["proj_cas": "P7", "task_backend": "T12"]
 
     private static func makeModel(state: String) -> CoordinatorChatModel {
+        // The stubbed fetch leaves the filtered initial page pending.
         let model = CoordinatorChatModel()
+        model.fetchHistory = { _, _, _ in "hist-pending" }
         let threads = model.threads
         threads.revealLabel = { link in labels[link.targetId] }
         threads.loadFixture(
@@ -181,21 +185,25 @@ enum CoordinatorChatThreadFilterComponentScene {
             )
         )
 
-        threads.applyItemThreads([
-            CoordinatorChatItemThreadTags(itemUid: "gen:gen-older:old-ask", threadIds: ["thr_a"]),
-            CoordinatorChatItemThreadTags(itemUid: "gen:gen-older:old-reply", threadIds: ["thr_a"]),
-            CoordinatorChatItemThreadTags(itemUid: "gen:gen-older:flags-ask", threadIds: ["thr_b"]),
-            CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:ask", threadIds: ["thr_a", "thr_b"]),
-            CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:reply", threadIds: ["thr_a"]),
-            CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:done", threadIds: ["thr_a"]),
-            CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:peer-1", threadIds: ["thr_a", "thr_b"]),
-            CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:agent-run", threadIds: ["thr_a"]),
-            CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:agent-done", threadIds: ["thr_b"]),
-        ])
-        if state == "filtered-activity" {
-            threads.applyItemThreads(["tool", "thought", "agent", "perm"].map {
-                CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:\($0)", threadIds: ["thr_a"])
-            })
+        // The placeholder states need a listed thread with nothing tagged to it.
+        let showsPlaceholder = state == "filtered-loading" || state == "filtered-empty"
+        if !showsPlaceholder {
+            threads.applyItemThreads([
+                CoordinatorChatItemThreadTags(itemUid: "gen:gen-older:old-ask", threadIds: ["thr_a"]),
+                CoordinatorChatItemThreadTags(itemUid: "gen:gen-older:old-reply", threadIds: ["thr_a"]),
+                CoordinatorChatItemThreadTags(itemUid: "gen:gen-older:flags-ask", threadIds: ["thr_b"]),
+                CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:ask", threadIds: ["thr_a", "thr_b"]),
+                CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:reply", threadIds: ["thr_a"]),
+                CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:done", threadIds: ["thr_a"]),
+                CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:peer-1", threadIds: ["thr_a", "thr_b"]),
+                CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:agent-run", threadIds: ["thr_a"]),
+                CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:agent-done", threadIds: ["thr_b"]),
+            ])
+            if state == "filtered-activity" {
+                threads.applyItemThreads(["tool", "thought", "agent", "perm"].map {
+                    CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:\($0)", threadIds: ["thr_a"])
+                })
+            }
         }
         model.invalidateThreadFilterCaches()
 
@@ -221,6 +229,16 @@ enum CoordinatorChatThreadFilterComponentScene {
                 )),
                 requestId: nil
             )
+            model.consumeScrollJump()
+        }
+        if showsPlaceholder {
+            model.selectThreadFilter("thr_b", unfilteredFollowing: true)
+            if state == "filtered-empty" {
+                model.apply(
+                    .history(CoordinatorChatHistoryPage(items: [], sessionDividers: [], nextCursor: nil)),
+                    requestId: nil
+                )
+            }
             model.consumeScrollJump()
         }
         return model

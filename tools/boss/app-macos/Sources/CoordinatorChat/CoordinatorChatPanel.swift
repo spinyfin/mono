@@ -124,6 +124,7 @@ struct CoordinatorChatPanel: View {
                 VStack(alignment: .leading, spacing: 0) {
                     VStack(alignment: .leading, spacing: Self.rowSpacing) {
                         historyPaginationHeader
+                        filteredHistoryPlaceholderRow
 
                         ForEach(segments) { segment in
                             switch segment {
@@ -288,6 +289,32 @@ struct CoordinatorChatPanel: View {
             .frame(height: height)
             .modifier(CoordinatorChatRowFrameProbe(id: Self.bottomAnchorID))
             .id(Self.bottomAnchorID)
+    }
+
+    @ViewBuilder
+    private var filteredHistoryPlaceholderRow: some View {
+        switch model.filteredHistoryPlaceholder {
+        case .loading:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Loading messages…")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .accessibilityIdentifier("coordinator-chat-filter-loading")
+        case .empty:
+            Text("No messages in this thread")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .accessibilityIdentifier("coordinator-chat-filter-empty")
+        case nil:
+            EmptyView()
+        }
     }
 
     @ViewBuilder
