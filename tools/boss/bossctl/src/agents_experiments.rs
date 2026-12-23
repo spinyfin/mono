@@ -12,18 +12,33 @@ use boss_protocol::{
 };
 use std::collections::BTreeMap;
 
+/// Whether a run recording `arm` was meant to run the treatment. An `unsplit`
+/// family runs it without being in either comparison arm.
+fn is_treated(arm: &str) -> bool {
+    matches!(arm, "treatment" | "unsplit")
+}
+
+/// A treated arm whose treatment did not reach the launch.
+fn not_applied(arm: &str) -> &str {
+    if arm == "treatment" { "treatment drawn" } else { arm }
+}
+
 /// A one-letter code for the `agents list` column: `T` treatment, `C`
-/// control, `S` stopped, `N` not applicable to the driver. A treatment that
-/// was drawn but not applied to the launch is `T!`.
+/// control, `S` stopped, `N` not applicable to the driver, `E` not eligible
+/// (the family cannot run the treatment), `U` unsplit (treated while the split
+/// was off, so in neither arm). A treatment that was not applied to the launch
+/// is `T!` or `U!`.
 fn arm_code(arm: &str, application: Option<&ExperimentApplication>) -> String {
     let code = match arm {
         "treatment" => "T",
         "control" => "C",
         "stopped" => "S",
         "not_applicable" => "N",
+        "not_eligible" => "E",
+        "unsplit" => "U",
         other => return other.to_owned(),
     };
-    if arm == "treatment" && application.is_some_and(|a| !a.applied) {
+    if is_treated(arm) && application.is_some_and(|a| !a.applied) {
         format!("{code}!")
     } else {
         code.to_owned()
@@ -133,17 +148,18 @@ fn family_text(status: FamilyEnrolmentStatus, counted_arm: Option<&str>) -> Stri
 }
 
 fn run_arm_text(experiments: &ExecutionExperiments, key: &str, arm: &str) -> String {
-    if arm != "treatment" {
+    if !is_treated(arm) {
         return arm.replace('_', " ");
     }
     match (&experiments.launch, application_for(experiments, key)) {
-        (_, Some(application)) if application.applied => "treatment, applied to this run's launch".to_owned(),
+        (_, Some(application)) if application.applied => format!("{arm}, applied to this run's launch"),
         (_, Some(application)) => format!(
-            "treatment drawn, not applied: {}",
+            "{}, not applied: {}",
+            not_applied(arm),
             reason_text(application.reason.as_deref().unwrap_or("no reason recorded"))
         ),
-        (Some(_), None) => "treatment, application not recorded for this launch".to_owned(),
-        (None, None) => "treatment, no launch record to say whether it was applied".to_owned(),
+        (Some(_), None) => format!("{arm}, application not recorded for this launch"),
+        (None, None) => format!("{arm}, no launch record to say whether it was applied"),
     }
 }
 
@@ -268,18 +284,19 @@ pub(super) fn prompt_text(
                     outln!(out, "experiments:");
                     for (key, arm) in arms {
                         let detail = match (arm.as_str(), launch.applications.get(key)) {
-                            ("treatment", Some(a)) if a.applied => {
+                            (arm, Some(a)) if is_treated(arm) && a.applied => {
                                 if let Some(channel) = a.channel.as_deref() {
-                                    format!("treatment, applied ({})", channel_text(channel))
+                                    format!("{arm}, applied ({})", channel_text(channel))
                                 } else {
-                                    "treatment, applied".to_owned()
+                                    format!("{arm}, applied")
                                 }
                             }
-                            ("treatment", Some(a)) => format!(
-                                "treatment drawn, not applied: {}",
+                            (arm, Some(a)) if is_treated(arm) => format!(
+                                "{}, not applied: {}",
+                                not_applied(arm),
                                 reason_text(a.reason.as_deref().unwrap_or("no reason recorded"))
                             ),
-                            ("treatment", None) => "treatment, application not recorded".to_owned(),
+                            (arm, None) if is_treated(arm) => format!("{arm}, application not recorded"),
                             (other, _) => other.replace('_', " "),
                         };
                         outln!(out, "  {key}: {detail}");

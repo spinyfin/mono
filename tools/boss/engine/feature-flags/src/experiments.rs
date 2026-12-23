@@ -1099,6 +1099,6 @@ impl FeatureFlagsStore {
 #[cfg(test)]
 mod fresh_family;
 #[cfg(test)]
-pub(crate) use fresh_family::{resolve_arms, resolve_arms_for_driver, resolve_arms_for_launch};
+pub(crate) use fresh_family::{resolve_arms, resolve_arms_for_driver};
 #[cfg(test)]
 mod tests;

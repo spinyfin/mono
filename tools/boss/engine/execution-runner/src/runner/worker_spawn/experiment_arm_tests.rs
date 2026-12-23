@@ -1949,7 +1949,7 @@ async fn ci_as_checkleft_ships_off_and_is_held_behind_other_worker_prompt_experi
     let flags = FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml"));
     flags.load().unwrap();
     let product = create_product(&db);
-    let task = create_test_chore(&db, product, "ci as checkleft split");
+    let task = create_test_chore(&db, product.clone(), "ci as checkleft split");
     let execution = create_ready_chore_execution(&db, &task.id);
 
     flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
@@ -1973,9 +1973,13 @@ async fn ci_as_checkleft_ships_off_and_is_held_behind_other_worker_prompt_experi
     };
     assert_eq!(split.get(key), Some(expected));
 
-    // Nothing above recorded a launch, so the family is first assigned here, with the split off.
+    // With the split off, the family above keeps its arm and a new one is treated outside both arms.
     flags.set(split_flag, false).unwrap();
-    let all = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
+    let kept = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
+    assert_eq!(kept.get(key), Some(expected));
+    let later = create_test_chore(&db, product, "first launched with the split off");
+    let later = create_ready_chore_execution(&db, &later.id);
+    let all = resolve_launch_experiment_arms(&flags, &db, &later, "claude");
     assert_eq!(all.get(key), Some(ExperimentArm::Unsplit));
     assert!(all.is_treated(key));
 }
@@ -2064,7 +2068,7 @@ async fn codex_reasoning_effort_applies_across_family_stages_records_arm_and_eff
     );
     assert_eq!(
         filed.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"codex_reasoning_effort":"treatment"}"#)
+        Some(r#"{"codex_reasoning_effort":"unsplit"}"#)
     );
     assert_eq!(
         filed.spawn_config.matched_experiments,
@@ -2119,7 +2123,7 @@ async fn codex_reasoning_effort_applies_across_family_stages_records_arm_and_eff
     assert_eq!(stored_source.as_deref(), Some("codex_reasoning_effort"));
     assert_eq!(
         db.stored_experiment_arms(&filed_exec.id).unwrap(),
-        StoredExperimentArms::Recorded(r#"{"codex_reasoning_effort":"treatment"}"#.into())
+        StoredExperimentArms::Recorded(r#"{"codex_reasoning_effort":"unsplit"}"#.into())
     );
 
     // 2. Every Codex standard-reasoning stage in the SAME PR family receives the same treatment:
@@ -2194,7 +2198,7 @@ async fn codex_reasoning_effort_applies_across_family_stages_records_arm_and_eff
         );
         assert_eq!(
             composed.spawn_config.experiment_arms.as_deref(),
-            Some(r#"{"codex_reasoning_effort":"treatment"}"#),
+            Some(r#"{"codex_reasoning_effort":"unsplit"}"#),
             "{label}"
         );
         assert_eq!(
@@ -2271,7 +2275,7 @@ async fn codex_reasoning_effort_applies_across_family_stages_records_arm_and_eff
         assert_eq!(composed.spawn_config.effort_value, Some("high"), "{label}");
         assert_eq!(
             composed.spawn_config.experiment_arms.as_deref(),
-            Some(r#"{"codex_reasoning_effort":"treatment"}"#),
+            Some(r#"{"codex_reasoning_effort":"unsplit"}"#),
             "{label}"
         );
         assert_eq!(composed.spawn_config.matched_experiments, Some(vec![]), "{label}");
@@ -2329,7 +2333,7 @@ async fn codex_reasoning_effort_applies_across_family_stages_records_arm_and_eff
     );
     assert_eq!(
         inv_rev_composed.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"codex_reasoning_effort":"treatment"}"#)
+        Some(r#"{"codex_reasoning_effort":"unsplit"}"#)
     );
     assert_eq!(inv_rev_composed.spawn_config.matched_experiments, Some(vec![]));
     assert_eq!(

@@ -271,7 +271,7 @@ pub(super) fn experiment_outcome_lines(
             }
         }
         lines.push(format!(
-            "  Left out: {} mixed {}, {} stopped {}, {} not enrolled, {} not applicable, {} not recorded.",
+            "  Left out: {} mixed {}, {} stopped {}, {} not enrolled, {} not applicable, {} not eligible, {} unsplit, {} not recorded.",
             outcomes.mixed_families,
             if outcomes.mixed_families == 1 {
                 "family"
@@ -286,6 +286,8 @@ pub(super) fn experiment_outcome_lines(
             },
             outcomes.not_enrolled_families,
             outcomes.not_applicable_families,
+            outcomes.not_eligible_families,
+            outcomes.unsplit_families,
             outcomes.not_recorded_families,
         ));
     }

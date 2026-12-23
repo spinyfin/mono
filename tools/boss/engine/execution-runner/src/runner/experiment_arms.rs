@@ -8,9 +8,11 @@
 //! launched before.
 //!
 //! - **First launch.** For each experiment running now, the execution records
-//!   the arm its PR family already holds. A family holds the arm its first
-//!   launch under the experiment recorded, for as long as the experiment runs:
-//!   turning the split flag off or on moves no family. Only a family that holds
+//!   the arm its PR family already holds. A family is assigned an arm once, in
+//!   the work database and before any prompt is composed: turning the split flag
+//!   off or on, stopping and restarting the experiment, or launching two
+//!   executions at once moves no family. The assignment stands even if the launch
+//!   that made it never starts. Only a family that holds
 //!   no arm is assigned one, and in a fixed order: a first-launch driver outside
 //!   the experiment's applicable drivers records `not_applicable`; a family that
 //!   cannot run the treatment records `not_eligible`; otherwise the arm comes
@@ -146,17 +148,24 @@ where
 {
     match work_db.experiment_family_root(execution) {
         Ok(family) => {
-            let held = match work_db.experiment_family_recorded_arms(&family) {
-                Ok(held) => held,
-                Err(error) => {
-                    tracing::warn!(
-                        execution_id = %execution.id,
-                        family_root = %family,
-                        error = %format!("{error:#}"),
-                        "could not read the arms the PR family already holds; launching without experiments",
-                    );
-                    return Ok(ExperimentArmSet::new());
+            let durable = flags.is_enabled(
+                crate::feature_flags::flags::durable_experiment_family_arms::DURABLE_EXPERIMENT_FAMILY_ARMS_FLAG,
+            );
+            let held = if durable {
+                match work_db.experiment_family_arms(&family) {
+                    Ok(held) => held,
+                    Err(error) => {
+                        tracing::warn!(
+                            execution_id = %execution.id,
+                            family_root = %family,
+                            error = %format!("{error:#}"),
+                            "could not read the arms the PR family already holds; launching without experiments",
+                        );
+                        return Ok(ExperimentArmSet::new());
+                    }
                 }
+            } else {
+                Default::default()
             };
             let family_driver = match work_db.experiment_family_first_driver(&family) {
                 Ok(Some(driver)) => driver,
@@ -183,13 +192,17 @@ where
                     return Ok(ExperimentArmSet::new());
                 }
             };
-            Ok(flags.resolve_family_experiment_arms(
+            let proposed = flags.resolve_family_experiment_arms(
                 &family_driver,
                 root_reasoning.map(boss_protocol::ReasoningMode::as_str),
                 |key| held.get(key).and_then(|arm| ExperimentArm::parse(arm)),
                 eligible,
                 |key| experiment_bucket(&family, key),
-            ))
+            );
+            if !durable {
+                return Ok(proposed);
+            }
+            Ok(settle_family_arms(work_db, execution, &family, &proposed))
         }
         Err(error) => {
             tracing::warn!(
@@ -199,6 +212,40 @@ where
                 "could not resolve the execution's PR family; launching without experiments",
             );
             Ok(ExperimentArmSet::new())
+        }
+    }
+}
+
+/// Assign `family` its `proposed` arms and return the arms it holds in those
+/// experiments. Where another launch of the family assigned one first, that arm
+/// comes back in place of the proposed one, so this launch composes its prompt
+/// from the arm the family keeps.
+fn settle_family_arms(
+    work_db: &WorkDb,
+    execution: &WorkExecution,
+    family: &str,
+    proposed: &ExperimentArmSet,
+) -> ExperimentArmSet {
+    if proposed.is_empty() {
+        return ExperimentArmSet::new();
+    }
+    let proposal = proposed
+        .iter()
+        .map(|(key, arm)| (key.to_owned(), arm.as_str().to_owned()))
+        .collect();
+    match work_db.assign_experiment_family(family, &proposal) {
+        Ok(held) => proposed
+            .iter()
+            .filter_map(|(key, _)| Some((key, ExperimentArm::parse(held.get(key)?)?)))
+            .collect(),
+        Err(error) => {
+            tracing::warn!(
+                execution_id = %execution.id,
+                family_root = %family,
+                error = %format!("{error:#}"),
+                "could not store the PR family's experiment arms; launching without experiments",
+            );
+            ExperimentArmSet::new()
         }
     }
 }
@@ -463,6 +510,121 @@ mod tests {
         // And with the split back on.
         flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, true).unwrap();
         assert_eq!(resolve(&flags, &db, &execution), first);
+    }
+
+    /// A second execution of `first`'s PR family that has not launched yet.
+    fn later_execution(db: &WorkDb, first: &WorkExecution) -> WorkExecution {
+        db.create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&first.work_item_id)
+                .kind(boss_protocol::ExecutionKind::PrReview)
+                .repo_remote_url("git@github.com:o/r.git")
+                .build(),
+        )
+        .unwrap()
+    }
+
+    /// Two executions of a new family resolve before either records its launch,
+    /// and the split flag moves in between. Both launch under the first arm.
+    #[test]
+    fn interleaved_first_launches_agree_when_the_split_changes_between_them() {
+        for split_first in [true, false] {
+            let (_db_dir, db) = open_db();
+            let (_flags_dir, flags) = flags();
+            flags.set(KEY, true).unwrap();
+            for _ in 0..8 {
+                let first = execution(&db);
+                let second = later_execution(&db, &first);
+                flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, split_first).unwrap();
+                let first_arms = resolve(&flags, &db, &first);
+                flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, !split_first).unwrap();
+                let second_arms = resolve(&flags, &db, &second);
+                let expected = if split_first {
+                    drawn_arm(&first)
+                } else {
+                    ExperimentArm::Unsplit
+                };
+                assert_eq!(first_arms.get(KEY), Some(expected));
+                assert_eq!(second_arms, first_arms);
+                // Recording them in the other order changes nothing.
+                launch(&db, &second, &second_arms);
+                launch(&db, &first, &first_arms);
+                assert_eq!(stored(&db, &first), stored(&db, &second));
+            }
+        }
+    }
+
+    /// The other launch assigns the family after this one read that it holds
+    /// nothing: the eligibility question runs exactly in that gap.
+    #[test]
+    fn a_launch_that_loses_the_race_runs_under_the_arm_that_won() {
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        flags.set(KEY, true).unwrap();
+        let first = execution(&db);
+        let drawn = drawn_arm(&first);
+        let arms = resolve_launch_experiment_arms_with_driver(
+            &flags,
+            &db,
+            &first,
+            |key| {
+                db.assign_experiment_family(
+                    &first.work_item_id,
+                    &[(key.to_owned(), ExperimentArm::Unsplit.as_str().to_owned())].into(),
+                )
+                .unwrap();
+                true
+            },
+            || Ok::<_, std::convert::Infallible>("claude".to_owned()),
+        )
+        .unwrap_or_else(|never| match never {});
+        assert_ne!(drawn, ExperimentArm::Unsplit);
+        assert_eq!(arms.get(KEY), Some(ExperimentArm::Unsplit));
+    }
+
+    /// Stop, retry the family's only launch, start again with the split off:
+    /// the retried run stays stopped and the family's next launch is still in
+    /// the arm it was first assigned.
+    #[test]
+    fn a_family_returns_to_its_arm_after_a_stop_a_retry_and_a_restart() {
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        for _ in 0..8 {
+            flags.set(KEY, true).unwrap();
+            flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, true).unwrap();
+            let first = execution(&db);
+            let assigned = resolve(&flags, &db, &first);
+            launch(&db, &first, &assigned);
+
+            flags.set(KEY, false).unwrap();
+            let retried = resolve(&flags, &db, &first);
+            launch(&db, &first, &retried);
+            assert_eq!(stored(&db, &first).get(KEY), Some(ExperimentArm::Stopped));
+
+            flags.set(KEY, true).unwrap();
+            flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
+            assert_eq!(resolve(&flags, &db, &later_execution(&db, &first)), assigned);
+            assert_eq!(resolve(&flags, &db, &first).get(KEY), Some(ExperimentArm::Stopped));
+        }
+    }
+
+    #[test]
+    fn the_kill_switch_draws_each_launch_from_the_live_flags_again() {
+        use crate::feature_flags::flags::durable_experiment_family_arms::DURABLE_EXPERIMENT_FAMILY_ARMS_FLAG;
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        flags.set(KEY, true).unwrap();
+        let first = execution(&db);
+        let assigned = resolve(&flags, &db, &first);
+        launch(&db, &first, &assigned);
+        flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
+        let later = later_execution(&db, &first);
+
+        flags.set(DURABLE_EXPERIMENT_FAMILY_ARMS_FLAG, false).unwrap();
+        assert_eq!(resolve(&flags, &db, &later).get(KEY), Some(ExperimentArm::Unsplit));
+        // The stored assignment is untouched, and applies again with the switch on.
+        flags.set(DURABLE_EXPERIMENT_FAMILY_ARMS_FLAG, true).unwrap();
+        assert_eq!(resolve(&flags, &db, &later), assigned);
     }
 
     #[test]

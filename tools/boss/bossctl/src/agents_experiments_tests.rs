@@ -141,6 +141,36 @@ fn a_drawn_but_not_applied_treatment_says_why() {
     assert_eq!(short_label(&experiments), "exp=delta_rereview:T!");
 }
 
+/// An unsplit family runs the treatment, so an unapplied one is flagged exactly
+/// like an unapplied treatment; a family that cannot run it has nothing to flag.
+#[test]
+fn unsplit_and_not_eligible_have_their_own_codes_and_unapplied_unsplit_is_flagged() {
+    let experiments = ExecutionExperiments {
+        arms: arms(&[
+            ("applied", "unsplit"),
+            ("ineligible", "not_eligible"),
+            ("unapplied", "unsplit"),
+        ]),
+        launch: Some(launch(&[
+            ("applied", None),
+            ("ineligible", Some("not_eligible")),
+            ("unapplied", Some("review_role")),
+        ])),
+        family: None,
+    };
+    assert_eq!(short_label(&experiments), "exp=applied:U,ineligible:E,unapplied:U!");
+    let lines = status_lines(&experiments).join("\n");
+    assert!(
+        lines.contains("applied: unsplit, applied to this run's launch"),
+        "{lines}"
+    );
+    assert!(lines.contains("ineligible: not eligible"), "{lines}");
+    assert!(
+        lines.contains("unapplied: unsplit, not applied: only applies to a specific review role"),
+        "{lines}"
+    );
+}
+
 #[test]
 fn a_treatment_without_launch_evidence_does_not_claim_an_outcome() {
     let experiments = ExecutionExperiments {

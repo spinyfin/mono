@@ -308,6 +308,8 @@ fn experiment_report(experiment: Option<&str>, master: bool) -> boss_protocol::E
             .stopped_families(1)
             .not_enrolled_families(5)
             .not_applicable_families(4)
+            .not_eligible_families(6)
+            .unsplit_families(7)
             .not_recorded_families(2)
             .comparable(false)
             .min_comparable_families(15)
@@ -384,7 +386,7 @@ fn an_experiment_prints_each_arm_by_driver_and_what_was_left_out() {
     );
     assert!(
         text.contains(
-            "Left out: 3 mixed families, 1 stopped family, 5 not enrolled, 4 not applicable, 2 not recorded."
+            "Left out: 3 mixed families, 1 stopped family, 5 not enrolled, 4 not applicable, 6 not eligible, 7 unsplit, 2 not recorded."
         ),
         "{text}"
     );

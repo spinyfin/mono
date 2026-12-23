@@ -76,7 +76,7 @@ pub(crate) fn parse_run_experiment_matches(text: &str) -> (Option<Vec<String>>, 
 /// strings because this crate has no dependency on the flags crate; the
 /// runner's tests round-trip every arm through the writer so the two cannot
 /// drift apart unnoticed.
-const ARM_VALUES: [&str; 6] = [
+pub(super) const ARM_VALUES: [&str; 6] = [
     "control",
     "treatment",
     "stopped",
@@ -84,7 +84,7 @@ const ARM_VALUES: [&str; 6] = [
     "unsplit",
     "not_eligible",
 ];
-const ARM_STOPPED: &str = "stopped";
+pub(super) const ARM_STOPPED: &str = "stopped";
 
 /// Everything the launch record stores for one execution, written together in
 /// one transaction after the runner has launched the worker.
@@ -284,12 +284,16 @@ impl WorkDb {
                AND cache_creation_tokens IS NULL AND cache_read_tokens IS NULL",
             params![execution_id, record.model],
         )?;
+        let family_root = experiment_family_root(&tx, &existing.kind, &existing.work_item_id)?;
         // `model` is the launch marker: allocation may already have written
         // `driver` so pre-start failures list under that driver. A later
         // launch of an already-launched execution leaves the tuple as the
         // first successful launch wrote it.
         if existing.model.as_deref().is_some_and(|model| !model.is_empty()) {
             if let Some(incoming) = arms.as_ref() {
+                // Keep the family's assignment before a stop rewrites the only
+                // launch that recorded it.
+                experiment_assignments::seed_from_launches(&tx, &family_root)?;
                 stop_recorded_experiment_arms(&tx, execution_id, incoming)?;
             }
             tx.commit()?;
@@ -324,6 +328,9 @@ impl WorkDb {
         // The family's first launch opens its row in the outcome ledger, in the
         // transaction that records the launch.
         family_outcomes::open_at_first_launch(&tx, &updated, record.driver, &now_string())?;
+        if arms.is_some() {
+            experiment_assignments::seed_from_launches(&tx, &family_root)?;
+        }
         tx.commit()?;
         Ok(updated)
     }
@@ -354,46 +361,6 @@ impl WorkDb {
     pub fn experiment_family_root(&self, execution: &WorkExecution) -> Result<String> {
         let conn = self.connect()?;
         experiment_family_root(&conn, &execution.kind, &execution.work_item_id)
-    }
-
-    /// The arm `family_root_id` already holds in each experiment: for every
-    /// key the family's launched executions recorded, the value of the
-    /// earliest launch that recorded one other than `stopped`.
-    ///
-    /// A launch reads this before it draws, so a family keeps the arm it was
-    /// first assigned for as long as the experiment runs, whatever the flags
-    /// say by the time a later execution launches. `stopped` is skipped
-    /// because it records that the experiment was withdrawn from one
-    /// execution, not an assignment. An unreadable stored set is skipped too:
-    /// it cannot say what the family holds.
-    pub fn experiment_family_recorded_arms(&self, family_root_id: &str) -> Result<BTreeMap<String, String>> {
-        let conn = self.connect()?;
-        let sql = format!(
-            "{} SELECT e.experiment_arms
-             FROM work_executions e
-             WHERE e.experiment_arms IS NOT NULL
-               AND e.model IS NOT NULL AND e.model != ''
-               AND (
-                   e.work_item_id IN (SELECT task_id FROM roots)
-                   OR (e.kind = 'pr_review_guide' AND e.owner_task_id IN (SELECT task_id FROM roots))
-               )
-             ORDER BY CAST(COALESCE(e.started_at, e.created_at) AS INTEGER), e.id",
-            family_outcomes::family_cte("?1")
-        );
-        let mut statement = conn.prepare(&sql)?;
-        let stored = statement.query_map([family_root_id], |row| row.get::<_, String>(0))?;
-        let mut held = BTreeMap::new();
-        for text in stored {
-            let Some(arms) = parse_arm_set(&text?) else {
-                continue;
-            };
-            for (key, arm) in arms {
-                if arm != ARM_STOPPED {
-                    held.entry(key).or_insert(arm);
-                }
-            }
-        }
-        Ok(held)
     }
 
     /// The driver of `family_root_id`'s first launched execution, or `None`

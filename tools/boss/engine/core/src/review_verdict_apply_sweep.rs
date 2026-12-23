@@ -94,7 +94,11 @@ impl ReviewVerdictExperiments {
 
     fn severity_gate_bar(&self, db: &WorkDb, cycle_root_id: &str, pre_merge: bool) -> AlwaysOnCategoryBar {
         if pre_merge {
-            return crate::completion::automatic_pre_merge_revision_bar(db, self.feature_flags.as_deref(), cycle_root_id);
+            return crate::completion::automatic_pre_merge_revision_bar(
+                db,
+                self.feature_flags.as_deref(),
+                cycle_root_id,
+            );
         }
         self.feature_flags.as_ref().map_or(AlwaysOnCategoryBar::Any, |flags| {
             let key = boss_feature_flags::POST_MERGE_FOLLOWUP_BAR_EXPERIMENT;

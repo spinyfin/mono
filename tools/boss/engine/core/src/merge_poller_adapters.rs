@@ -1256,6 +1256,33 @@ mod tests {
         assert!(!host.post_merge_size_eligibility(&db, "family-alpha"));
     }
 
+    /// A family already assigned to an arm is decided by that arm, also after
+    /// the split is turned off and across a stop and restart.
+    #[test]
+    fn post_merge_size_policy_follows_the_arm_the_family_was_assigned() {
+        use boss_engine_merge_poller::SweepHost;
+        let dir = tempfile::tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("work.db")).unwrap();
+        let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
+        flags.load().unwrap();
+        let host = CoreSweepHost::with_remediation(None).with_feature_flags(flags.clone());
+        let key = boss_feature_flags::POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT;
+        for (family, arm) in [("held-control", "control"), ("held-treatment", "treatment")] {
+            db.assign_experiment_family(family, &[(key.to_owned(), arm.to_owned())].into())
+                .unwrap();
+        }
+        let decisions = || {
+            ["held-control", "held-treatment", "unassigned"].map(|family| host.post_merge_size_eligibility(&db, family))
+        };
+        flags.set(key, true).unwrap();
+        flags.set("post_merge_size_eligibility_ab_split", false).unwrap();
+        assert_eq!(decisions(), [false, true, true]);
+        flags.set(key, false).unwrap();
+        assert_eq!(decisions(), [false, false, false]);
+        flags.set(key, true).unwrap();
+        assert_eq!(decisions(), [false, true, true]);
+    }
+
     #[test]
     fn feature_flag_is_registered_on_by_default_and_toggles_at_runtime() {
         let dir = tempfile::tempdir().unwrap();

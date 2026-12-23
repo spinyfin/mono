@@ -268,7 +268,7 @@ fn fallback_counts_body(roots_source: &str) -> String {
              WHERE EXISTS (SELECT 1 FROM work_executions e JOIN tasks t ON t.id = e.work_item_id
                  WHERE (e.work_item_id = r.revision_task_id OR (e.work_item_id = r.work_item_id AND e.kind = 'ci_remediation'))
                  AND json_valid(e.experiment_arms)
-                 AND json_extract(e.experiment_arms, '$.ci_fix_detailed_brief') = 'treatment')
+                 AND json_extract(e.experiment_arms, '$.ci_fix_detailed_brief') IN ('treatment', 'unsplit'))
              AND CASE WHEN json_valid(r.failure_detail) THEN COALESCE(json_extract(r.failure_detail, '$.ok'), 0) ELSE 0 END != 1
              GROUP BY roots.cycle_root_id"
     )
@@ -326,9 +326,9 @@ struct LedgerFamily {
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Creation time of the first run ever launched with a treatment or control
-    /// arm for `experiment`. `None` when no such launch was recorded. An arm
-    /// later rewritten to `stopped` still counts: only those two become it.
+    /// Creation time of the first run ever launched with a treatment, control or
+    /// unsplit arm for `experiment`. `None` when no such launch was recorded. An
+    /// arm later rewritten to `stopped` still counts: only those three become it.
     pub fn experiment_first_launch_epoch_s(&self, experiment: &str) -> Result<Option<i64>> {
         let conn = self.connect()?;
         // Walks runs oldest first and stops at the first match, so the cost does
@@ -343,7 +343,7 @@ impl WorkDb {
                  FROM work_runs wr INDEXED BY work_runs_created_at_idx
                  WHERE (SELECT CASE WHEN json_valid(we.experiment_arms)
                                     THEN json_extract(we.experiment_arms, '$.' || ?1) END
-                        FROM work_executions we WHERE we.id = wr.execution_id) IN ('treatment', 'control', 'stopped')
+                        FROM work_executions we WHERE we.id = wr.execution_id) IN ('treatment', 'control', 'unsplit', 'stopped')
                  ORDER BY CAST(wr.created_at AS INTEGER), wr.id
                  LIMIT 1",
                 [experiment],

@@ -179,11 +179,7 @@ fn with_the_split_off_every_family_is_treated() {
     let on = [TOKEN_EXPERIMENTS_FLAG, "alpha"];
     assert_eq!(state(&on, "alpha"), ExperimentState::All);
     for bucket in [0, 49, 50, 99] {
-        assert_eq!(
-            arms(&on, bucket).get("alpha"),
-            Some(ExperimentArm::Unsplit),
-            "{bucket}"
-        );
+        assert_eq!(arms(&on, bucket).get("alpha"), Some(ExperimentArm::Unsplit), "{bucket}");
     }
 }
 

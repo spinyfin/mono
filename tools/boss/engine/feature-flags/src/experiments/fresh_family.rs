@@ -37,7 +37,7 @@ pub(crate) fn resolve_arms_for_driver(
 
 /// The first assignment of a family on `driver` whose root has
 /// `root_reasoning`.
-pub(crate) fn resolve_arms_for_launch(
+fn resolve_arms_for_launch(
     specs: &[ExperimentSpec],
     driver: Option<&str>,
     root_reasoning: Option<&str>,
@@ -68,14 +68,6 @@ impl FeatureFlagsStore {
 
     pub(crate) fn resolve_experiment_arms(&self, bucket_for_key: impl Fn(&str) -> u8) -> ExperimentArmSet {
         resolve_arms(self.experiment_specs(), &|name| self.is_enabled(name), &bucket_for_key)
-    }
-
-    pub(crate) fn resolve_experiment_arms_for_driver(
-        &self,
-        driver: &str,
-        bucket_for_key: impl Fn(&str) -> u8,
-    ) -> ExperimentArmSet {
-        self.resolve_experiment_arms_for_launch(driver, Some("standard"), bucket_for_key)
     }
 
     pub(crate) fn resolve_experiment_arms_for_launch(

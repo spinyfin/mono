@@ -61,6 +61,8 @@ pub use experiment_history::ExperimentSwitchTime;
 mod experiment_key;
 pub use experiment_key::{ExperimentKey, KnownExperimentKey, RetiredExperimentKey, UnknownExperimentKey};
 mod experiments;
+#[cfg(test)]
+pub(crate) use experiments::resolve_arms;
 pub use experiments::{
     ApplicableDrivers, BATCHED_SEARCH_EXPERIMENT, EXPERIMENT_FLAG_CATEGORY, EXPERIMENTS, ExperimentArm,
     ExperimentArmSet, ExperimentFocus, ExperimentLane, ExperimentListState, ExperimentListing, ExperimentPrimaryMetric,
@@ -71,8 +73,6 @@ pub use experiments::{
     is_retired_experiment, is_token_experiment_flag, is_valid_key, list_experiments, primary_metric_for_stage,
     resolve_coordinator_arms, retired_experiment,
 };
-#[cfg(test)]
-pub(crate) use experiments::{resolve_arms, resolve_arms_for_driver, resolve_arms_for_launch};
 mod route_trials;
 pub use flags::*;
 pub use route_trials::{

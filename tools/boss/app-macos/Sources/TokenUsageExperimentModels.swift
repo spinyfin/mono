@@ -706,6 +706,10 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
     var stoppedFamilies: UInt64 = 0
     var notEnrolledFamilies: UInt64 = 0
     var notApplicableFamilies: UInt64 = 0
+    /// Families that could not run the treatment, so no arm was drawn.
+    var notEligibleFamilies: UInt64 = 0
+    /// Families first assigned with the split off: treated, never randomised.
+    var unsplitFamilies: UInt64 = 0
     var notRecordedFamilies: UInt64 = 0
     var comparable: Bool = false
     var minComparableFamilies: UInt64 = 0
@@ -733,6 +737,8 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
         stoppedFamilies: UInt64 = 0,
         notEnrolledFamilies: UInt64 = 0,
         notApplicableFamilies: UInt64 = 0,
+        notEligibleFamilies: UInt64 = 0,
+        unsplitFamilies: UInt64 = 0,
         notRecordedFamilies: UInt64 = 0,
         comparable: Bool = false,
         minComparableFamilies: UInt64 = 0,
@@ -758,6 +764,8 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
         self.stoppedFamilies = stoppedFamilies
         self.notEnrolledFamilies = notEnrolledFamilies
         self.notApplicableFamilies = notApplicableFamilies
+        self.notEligibleFamilies = notEligibleFamilies
+        self.unsplitFamilies = unsplitFamilies
         self.notRecordedFamilies = notRecordedFamilies
         self.comparable = comparable
         self.minComparableFamilies = minComparableFamilies
@@ -791,6 +799,8 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
         stoppedFamilies = try c.decodeIfPresent(UInt64.self, forKey: .stoppedFamilies) ?? 0
         notEnrolledFamilies = try c.decodeIfPresent(UInt64.self, forKey: .notEnrolledFamilies) ?? 0
         notApplicableFamilies = try c.decodeIfPresent(UInt64.self, forKey: .notApplicableFamilies) ?? 0
+        notEligibleFamilies = try c.decodeIfPresent(UInt64.self, forKey: .notEligibleFamilies) ?? 0
+        unsplitFamilies = try c.decodeIfPresent(UInt64.self, forKey: .unsplitFamilies) ?? 0
         notRecordedFamilies = try c.decodeIfPresent(UInt64.self, forKey: .notRecordedFamilies) ?? 0
         comparable = try c.decodeIfPresent(Bool.self, forKey: .comparable) ?? false
         minComparableFamilies = try c.decodeIfPresent(UInt64.self, forKey: .minComparableFamilies) ?? 0
