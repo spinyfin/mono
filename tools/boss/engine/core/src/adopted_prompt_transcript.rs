@@ -25,10 +25,8 @@ pub(crate) async fn accepted(
         if let Some(root) = driver.transcript_containment_root(&id)? {
             roots.push(root);
         } else if driver.descriptor().name == "claude" {
-            let config = std::env::var_os("CLAUDE_CONFIG_DIR")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))
-                .ok_or_else(|| anyhow::anyhow!("missing Claude config home"))?;
+            let config =
+                boss_engine_utils::claude_config_dir().ok_or_else(|| anyhow::anyhow!("missing Claude config home"))?;
             roots.push(crate::coordinator_handoff::transcript_projects_dir_in_config(
                 &config, &workspace,
             ));

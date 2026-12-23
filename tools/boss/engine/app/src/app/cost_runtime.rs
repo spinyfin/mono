@@ -413,11 +413,8 @@ mod tests {
             .expect("background slot mutex poisoned")
             .paths = Some(bg_paths.clone());
 
-        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".claude")))
-            .expect("test environment must set HOME or CLAUDE_CONFIG_DIR");
+        let config_dir =
+            boss_engine_utils::claude_config_dir().expect("test environment must set HOME or CLAUDE_CONFIG_DIR");
         let encoded: String = bg_paths
             .directory
             .to_string_lossy()

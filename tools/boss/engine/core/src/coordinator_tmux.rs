@@ -375,8 +375,10 @@ pub async fn ensure_for_attach_with_chat(spawn: &CoordinatorSpawn<'_>) -> Result
 
 /// Restart a previously-created coordinator whose tmux session or child has
 /// disappeared. This never creates the singleton from scratch: first
-/// creation remains tied to app registration, after the app has prepared the
-/// coordinator's isolated session directory.
+/// creation remains tied to app registration. With
+/// `engine_coordinator_prompt_render` enabled (the default), the engine
+/// prepares the coordinator's isolated session directory in `start_new`,
+/// adoption, and preflight; the app prepares it only when that flag is off.
 ///
 /// Returns the replacement record only when the viewer must reattach. A
 /// healthy session and a live model mismatch are deliberately left alone.

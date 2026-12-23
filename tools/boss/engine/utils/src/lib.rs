@@ -46,6 +46,15 @@ pub fn encode_claude_project_dir_name(working_directory: &std::path::Path) -> St
         .collect()
 }
 
+/// Resolve Claude Code's config directory for this process: non-empty
+/// `CLAUDE_CONFIG_DIR`, otherwise `$HOME/.claude`.
+pub fn claude_config_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".claude")))
+}
+
 /// Resolve `<claude_config_dir>/projects/<encoded-working-directory>`.
 pub fn claude_projects_dir(
     claude_config_dir: &std::path::Path,
