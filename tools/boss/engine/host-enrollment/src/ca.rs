@@ -16,12 +16,11 @@ use std::time::{Duration, SystemTime};
 use boss_protocol_spoke::identity::host_urn;
 use rcgen::string::Ia5String;
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKey, SanType,
+    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    PKCS_ECDSA_P256_SHA256, PublicKey, SanType,
 };
 use rustls::pki_types::CertificateDer;
 use thiserror::Error;
-use time::OffsetDateTime;
 
 use crate::cert;
 use crate::clock::{from_unix_secs, unix_secs};
@@ -256,14 +255,7 @@ impl CertificateAuthority {
 }
 
 fn self_sign(key: &KeyPair, now: SystemTime, policy: &Policy) -> Result<Vec<u8>, CaError> {
-    let mut params = CertificateParams::default();
-    params.distinguished_name = DistinguishedName::new();
-    params.distinguished_name.push(DnType::CommonName, COMMON_NAME);
-    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    params.not_before = offset(now - policy.clock_skew_allowance);
-    params.not_after = offset(now + CA_LIFETIME);
-    params.serial_number = Some(random_serial());
+    let params = ca_params(COMMON_NAME, now - policy.clock_skew_allowance, now + CA_LIFETIME);
     Ok(params.self_signed(key)?.der().to_vec())
 }
 
@@ -275,16 +267,11 @@ fn cross_sign(
     now: SystemTime,
     policy: &Policy,
 ) -> Result<Vec<u8>, CaError> {
-    let mut params = CertificateParams::default();
-    params.distinguished_name = DistinguishedName::new();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, format!("{COMMON_NAME} {}", unix_secs(now)));
-    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    params.not_before = offset(now - policy.clock_skew_allowance);
-    params.not_after = offset(now + CA_LIFETIME);
-    params.serial_number = Some(random_serial());
+    let mut params = ca_params(
+        &format!("{COMMON_NAME} {}", unix_secs(now)),
+        now - policy.clock_skew_allowance,
+        now + CA_LIFETIME,
+    );
     params.use_authority_key_identifier_extension = true;
     Ok(params.signed_by(key, signer)?.der().to_vec())
 }
@@ -360,12 +347,8 @@ fn promote(dir: &Path) -> Result<(), CaError> {
     fs::remove_file(&cert_path).map_err(io_error(&cert_path))
 }
 
-fn offset(time: SystemTime) -> OffsetDateTime {
-    OffsetDateTime::from_unix_timestamp(unix_secs(time)).unwrap_or(OffsetDateTime::UNIX_EPOCH)
-}
-
 pub use boss_tls_material::pem_encode;
-use boss_tls_material::random_serial;
+use boss_tls_material::{ca_params, random_serial, to_offset as offset};
 
 fn io_error(path: &Path) -> impl FnOnce(io::Error) -> CaError + '_ {
     move |source| CaError::Io {

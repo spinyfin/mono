@@ -251,8 +251,6 @@ pub const BG_COORDINATOR_MODEL_SETTING: &str = "bg_coordinator.model";
 pub const BG_COORDINATOR_EFFORT_SETTING: &str = "bg_coordinator.effort";
 pub const CLIENT_API_LISTEN_SETTING: &str = "client_api.listen";
 
-pub use boss_client_listen::is_tailscale_ip;
-
 /// Validate a client API listen address, accepting an empty value to disable it.
 pub fn validate_client_api_listen(raw: &str) -> Result<()> {
     if raw.is_empty() {

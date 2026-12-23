@@ -211,6 +211,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
+time = { version = "0.3", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
 # Official Agent Client Protocol SDK: the typed v1 schema and the SDK's own
 # connection type. Pinned exactly because the crate ships a minor release every

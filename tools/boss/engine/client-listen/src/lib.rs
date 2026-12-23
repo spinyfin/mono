@@ -35,14 +35,13 @@ pub enum ListenSpec {
 impl ListenSpec {
     /// Parse a `client_api.listen` / `BOSS_CLIENT_LISTEN` value.
     pub fn parse(raw: &str, allow_loopback: bool) -> Result<Self> {
-        let trimmed = raw;
-        if trimmed.is_empty() {
+        if raw.is_empty() {
             bail!("client API listen spec must not be empty");
         }
-        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
             bail!("client API listen spec must not contain whitespace or control characters: {raw:?}");
         }
-        if let Some(port_str) = trimmed.strip_prefix("tailscale:") {
+        if let Some(port_str) = raw.strip_prefix("tailscale:") {
             if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
                 bail!("invalid port in `tailscale:<port>`: {raw:?}");
             }
@@ -54,7 +53,7 @@ impl ListenSpec {
             }
             return Ok(Self::TailscalePort(port));
         }
-        let addr: SocketAddr = trimmed.parse().with_context(|| {
+        let addr: SocketAddr = raw.parse().with_context(|| {
             format!("invalid client API listen address {raw:?}; expected `tailscale:<port>` or `<tailscale-ip>:<port>`")
         })?;
         if addr.port() == 0 && !(allow_loopback && addr.ip().is_loopback()) {

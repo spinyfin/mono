@@ -21,15 +21,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rcgen::PublicKeyData as _;
 use rcgen::string::Ia5String;
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType,
+    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    PKCS_ECDSA_P256_SHA256, SanType,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use thiserror::Error;
-use time::OffsetDateTime;
 use x509_parser::extensions::GeneralName;
 
 pub const CA_CERT_FILE: &str = "ca.pem";
@@ -58,6 +58,8 @@ pub enum TlsError {
     InvalidFileType { path: PathBuf },
     #[error("{path} exists without its private key; refusing to replace the pinned CA")]
     CaKeyMissing { path: PathBuf },
+    #[error("{path} does not match the CA private key; refusing to issue an invalid chain")]
+    CaKeyMismatch { path: PathBuf },
     #[error("no SAN entries (IP addresses or DNS names) were provided for the server certificate")]
     NoSans,
     #[error("invalid DNS SAN {value:?}: {reason}")]
@@ -82,7 +84,7 @@ pub struct TlsIdentitySpec {
 /// Loaded TLS identity ready to build a `rustls::ServerConfig` and encode pairing URIs.
 #[derive(Clone)]
 pub struct ClientTlsIdentity {
-    /// Engine-managed root CA DER bytes (`None` when using operator override cert/key files).
+    /// Pairing trust anchor DER. `None` for override files requires system trust.
     pub ca_cert_der: Option<Vec<u8>>,
     /// Engine-managed root CA PEM (`None` when using operator override cert/key files).
     pub ca_cert_pem: Option<String>,
@@ -148,6 +150,13 @@ pub fn load_or_create_tls_identity(
     };
 
     let ca_cert_der = parse_single_cert_der(&ca_cert_path, &ca_cert_pem)?;
+    let (_, ca) = x509_parser::parse_x509_certificate(&ca_cert_der).map_err(|error| TlsError::InvalidPem {
+        path: ca_cert_path.clone(),
+        reason: error.to_string(),
+    })?;
+    if ca.public_key().raw != ca_key.subject_public_key_info() {
+        return Err(TlsError::CaKeyMismatch { path: ca_cert_path });
+    }
     let issuer = Issuer::from_ca_cert_pem(&ca_cert_pem, ca_key)?;
 
     let existing_server_cert = read_optional_string(&server_cert_path)?;
@@ -183,6 +192,8 @@ pub fn load_or_create_tls_identity(
 }
 
 /// Load operator-supplied PEM certificate and key files (e.g. `tailscale cert`).
+/// Pairing URIs omit the CA in this mode; clients must validate using system trust,
+/// including the endpoint hostname. Private-CA overrides require a system-installed root.
 pub fn load_override_tls_identity(cert_path: &Path, key_path: &Path) -> Result<ClientTlsIdentity, TlsError> {
     let server_cert_pem = fs::read_to_string(cert_path).map_err(io_error(cert_path))?;
     let server_key_pem = read_private_file(key_path)?
@@ -212,17 +223,14 @@ pub fn build_server_config(cert_pem: &str, key_pem: &str) -> Result<ServerConfig
 }
 
 pub use boss_tls_material::pem_encode;
-use boss_tls_material::random_serial;
+use boss_tls_material::{ca_params, random_serial, to_offset};
 
 fn self_sign_ca(key: &KeyPair, now: SystemTime) -> Result<String, TlsError> {
-    let mut params = CertificateParams::default();
-    params.distinguished_name = DistinguishedName::new();
-    params.distinguished_name.push(DnType::CommonName, CA_COMMON_NAME);
-    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    params.not_before = to_offset(now.checked_sub(CLOCK_SKEW_ALLOWANCE).unwrap_or(UNIX_EPOCH));
-    params.not_after = to_offset(now + CA_LIFETIME);
-    params.serial_number = Some(random_serial());
+    let params = ca_params(
+        CA_COMMON_NAME,
+        now.checked_sub(CLOCK_SKEW_ALLOWANCE).unwrap_or(UNIX_EPOCH),
+        now + CA_LIFETIME,
+    );
     Ok(params.self_signed(key)?.pem())
 }
 
@@ -367,10 +375,6 @@ fn unix_secs(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-fn to_offset(time: SystemTime) -> OffsetDateTime {
-    OffsetDateTime::from_unix_timestamp(unix_secs(time)).unwrap_or(OffsetDateTime::UNIX_EPOCH)
-}
-
 fn read_optional_string(path: &Path) -> Result<Option<String>, TlsError> {
     match fs::read_to_string(path) {
         Ok(contents) => Ok(Some(contents)),
@@ -483,6 +487,29 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn mismatched_ca_key_fails_without_replacing_leaf_or_pin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tls");
+        let requested = spec("127.0.0.1", "localhost");
+        let now = SystemTime::now();
+        let original = load_or_create_tls_identity(&dir, &requested, now).unwrap();
+        let foreign_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        write_private_file(&dir.join(CA_KEY_FILE), foreign_key.serialize_pem().as_bytes()).unwrap();
+        assert!(matches!(
+            load_or_create_tls_identity(&dir, &requested, now),
+            Err(TlsError::CaKeyMismatch { .. })
+        ));
+        assert_eq!(
+            fs::read_to_string(dir.join(SERVER_CERT_FILE)).unwrap(),
+            original.server_cert_pem
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(CA_CERT_FILE)).unwrap(),
+            original.ca_cert_pem.unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn tls13_handshake_succeeds_with_pinned_ca_and_h2_alpn() {
         let tmp = tempfile::tempdir().unwrap();
@@ -562,6 +589,15 @@ mod tests {
         let loaded = load_override_tls_identity(&cert, &key).unwrap();
         assert_eq!(loaded.server_cert_pem, managed.server_cert_pem);
         assert!(loaded.ca_cert_der.is_none());
+        let uri = crate::PairingUri {
+            endpoint: "localhost:9443".into(),
+            ca_der: loaded.ca_cert_der.clone(),
+            invite_secret: crate::InviteSecret::generate(),
+            engine_name: "override".into(),
+        };
+        let encoded = uri.encode().unwrap();
+        assert!(!encoded.contains("&ca="));
+        assert_eq!(crate::PairingUri::decode(&encoded).unwrap(), uri);
         assert!(!loaded.leaf_rotated);
         loaded.server_config().unwrap();
         fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
