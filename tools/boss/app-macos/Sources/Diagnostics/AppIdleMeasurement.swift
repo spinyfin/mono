@@ -15,10 +15,12 @@ final class AppIdleMeasurement {
     private var awakeSeconds = 0.0
     private let started = ProcessInfo.processInfo.systemUptime
     private let cpuStarted: Double
+    private let processStarted: [String: Double]
     private let uiStarted = UIUpdateCounters.shared.currentCounts()
 
     init() throws {
         cpuStarted = try Self.cpuSeconds()
+        processStarted = Self.processUsage()
         _ = NavigatorWorkCounters.shared.drain()
         awakeSince = started
         // Core Animation commits during beforeWaiting. End the busy interval
@@ -57,6 +59,9 @@ final class AppIdleMeasurement {
         result["seconds"] = seconds
         result["main_cpu_percent"] = 100 * (try Self.cpuSeconds() - cpuStarted) / seconds
         result["main_awake_percent"] = 100 * awakeSeconds / seconds
+        for (key, value) in Self.processUsage() {
+            if let start = processStarted[key] { result[key] = value - start }
+        }
         let ui = UIUpdateCounters.shared.currentCounts()
         result["engine_events"] = Double(ui.engineEventsMainActor - uiStarted.engineEventsMainActor)
         result["window_body"] = Double(ui.windowBodyEvaluations - uiStarted.windowBodyEvaluations)
@@ -65,6 +70,29 @@ final class AppIdleMeasurement {
             result["navigator_\(key)"] = Double(value)
         }
         return result
+    }
+
+    /// Process-wide hardware counters, reported next to the main-thread CPU
+    /// time and never used in a budget. CPU time for the same work grows on an
+    /// efficiency core or a down-clocked one; instructions barely move. So a
+    /// slow sample with unchanged instructions is the host, not the app.
+    /// Empty when the kernel refuses the query.
+    private static func processUsage() -> [String: Double] {
+        var info = rusage_info_v6()
+        let status = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(getpid(), RUSAGE_INFO_V6, $0)
+            }
+        }
+        var timebase = mach_timebase_info_data_t()
+        guard status == 0, mach_timebase_info(&timebase) == KERN_SUCCESS else { return [:] }
+        let millisecondsPerTick = Double(timebase.numer) / Double(timebase.denom) / 1_000_000
+        return [
+            "process_cpu_ms": Double(info.ri_user_time + info.ri_system_time) * millisecondsPerTick,
+            "process_pcore_cpu_ms": Double(info.ri_user_ptime + info.ri_system_ptime) * millisecondsPerTick,
+            "process_minstructions": Double(info.ri_instructions) / 1_000_000,
+            "process_mcycles": Double(info.ri_cycles) / 1_000_000,
+        ]
     }
 
     private static func cpuSeconds() throws -> Double {

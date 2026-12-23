@@ -97,6 +97,38 @@ final class NavigatorPerformanceTests: NavigatorPerformanceFixture {
         XCTAssertEqual(filtered.sections.first { $0.section == .working }?.rows.first?.id, working.id)
     }
 
+    func testWorkerTickUpdatesLivenessWithoutRescanningTheFamily() throws {
+        var root = NavigatorTestFixture.task(section: "backlog")
+        root.status = "todo"
+        var revision = NavigatorTestFixture.task("revision", rootID: root.id)
+        revision.parentTaskId = root.id
+        // Not live on its own, so only the worker's state can make it read as live.
+        revision.status = "in_review"
+        let model = NavigatorTestFixture.model([root, revision])
+        model.navigationMode = .work
+        model.setWorkViewMode(.navigator)
+        model.selectNavigatorRoot(root.id)
+        model.navigator.tab = .activity
+        model.taskRuntimesByID[revision.id] = WorkTaskRuntime(
+            workItemID: revision.id, executionStatus: nil, runStatus: nil, executionID: "execution",
+            dispatchRetryAt: nil, dispatchWaitReason: nil, dispatchWaitSince: nil)
+        model.presentationUpdates.flush()
+        let header = NavigatorDetailState(model: model)
+        let activity = NavigatorTabState(model: model, root: root, slot: .activity)
+        XCTAssertEqual(header.value.revisions.map(\.isLive), [false])
+        _ = NavigatorWorkCounters.shared.drain()
+
+        model.liveWorkerStates.update(states: [WorkerLiveState(
+            slotId: 1, runId: "execution", model: "fixture", shellPid: 0, lastEventAt: nil,
+            currentTool: nil, lastToolEndedAt: nil, activity: .working, liveStatus: nil,
+            liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true
+        )])
+        model.presentationUpdates.flush()
+        XCTAssertEqual(NavigatorWorkCounters.shared.drain()[.familyScan, default: 0], 0)
+        XCTAssertEqual(header.value.revisions.map(\.isLive), [true])
+        withExtendedLifetime(activity) {}
+    }
+
     func testActivitySnapshotTracksLiveStateDraftsAndHiddenUpdates() throws {
         var root = NavigatorTestFixture.task(section: "backlog")
         root.status = "todo"

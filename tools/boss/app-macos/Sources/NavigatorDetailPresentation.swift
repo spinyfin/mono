@@ -56,13 +56,26 @@ struct NavigatorDetailValue: Equatable {
                 if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
                 return lhs.id < rhs.id
             }
-            .map { revision in
-                WorkCardRevisionRollup(
-                    revision: revision,
-                    runtime: model.taskRuntime(for: revision.id),
-                    liveState: model.workerLiveState(forTaskID: revision.id)
-                )
-            }
+            .map { rollup(for: $0, model: model) }
+    }
+
+    /// Re-reads each row's liveness without rescanning the family: a worker
+    /// tick cannot change which revisions there are, or their order.
+    @MainActor static func refreshLiveness(
+        _ revisions: [WorkCardRevisionRollup],
+        model: ChatViewModel
+    ) -> [WorkCardRevisionRollup] {
+        revisions.map { previous in
+            model.task(withID: previous.id).map { rollup(for: $0, model: model) } ?? previous
+        }
+    }
+
+    @MainActor private static func rollup(for revision: WorkTask, model: ChatViewModel) -> WorkCardRevisionRollup {
+        WorkCardRevisionRollup(
+            revision: revision,
+            runtime: model.taskRuntime(for: revision.id),
+            liveState: model.workerLiveState(forTaskID: revision.id)
+        )
     }
 }
 
@@ -93,8 +106,9 @@ final class NavigatorDetailState: ObservableObject {
             next.statuses = header.statuses
             if next != header { header = next }
         }
-        // Live worker state can only change the status icons, so ticks
-        // recompute those alone and reuse the rest of the current value.
+        // Live worker state can only change the status icons and which
+        // revisions read as live, so ticks recompute those alone and reuse
+        // the rest of the current value.
         let refreshStatuses = { [weak self, weak model] in
             guard let self, let model else { return }
             guard model.navigatorSelectedTask?.id == value.root?.id else {
@@ -104,11 +118,7 @@ final class NavigatorDetailState: ObservableObject {
             guard let root = value.root else { return }
             let statuses = model.workCardStatuses(for: root)
             updateStatuses(statuses)
-            let revisions = NavigatorDetailValue.buildRevisions(
-                root: root,
-                family: model.navigatorFamily(of: root),
-                model: model
-            )
+            let revisions = NavigatorDetailValue.refreshLiveness(header.revisions, model: model)
             if revisions != header.revisions { header.revisions = revisions }
         }
         model.presentationUpdates.chrome.sink { refresh() }.store(in: &subscriptions)
@@ -175,14 +185,10 @@ struct NavigatorTabValue: Equatable {
             family = model.navigatorFamily(of: root)
             selectedActivity = model.navigatorSelectedActivity(for: root)
             currentAsk = root.navigator?.root?.revisions.currentTaskId.flatMap { model.task(withID: $0) }
-            for activity in (root.navigator?.root?.activities ?? []) + [selectedActivity].compactMap({ $0 }) {
+            for activity in Self.activities(root: root, selected: selectedActivity) {
                 activityTaskNames[activity.taskId] = model.task(withID: activity.taskId)?.name
-                let id = activity.executionId
-                if let worker = model.liveWorkerStates.byRunID[id] {
-                    live[id] = Live(name: worker.displayName, activity: worker.activity,
-                                    remote: worker.isSpokeHosted, host: worker.hostId)
-                }
             }
+            live = Self.liveWorkers(model: model, root: root, selected: selectedActivity)
             runtimes = family.map { model.taskRuntimesByID[$0.id] }
             executions = family.map { model.executionsByTaskID[$0.id] }
             if slot == .activity {
@@ -219,6 +225,26 @@ struct NavigatorTabValue: Equatable {
             family = model.navigatorFamily(of: root)
         }
     }
+
+    /// The only part of an Activity or Agent snapshot that live worker state
+    /// feeds. A worker tick replaces this and keeps the rest.
+    @MainActor static func liveWorkers(
+        model: ChatViewModel, root: WorkTask, selected: NavigatorActivity?
+    ) -> [String: Live] {
+        var live: [String: Live] = [:]
+        for activity in activities(root: root, selected: selected) {
+            let id = activity.executionId
+            if let worker = model.liveWorkerStates.byRunID[id] {
+                live[id] = Live(name: worker.displayName, activity: worker.activity,
+                                remote: worker.isSpokeHosted, host: worker.hostId)
+            }
+        }
+        return live
+    }
+
+    private static func activities(root: WorkTask, selected: NavigatorActivity?) -> [NavigatorActivity] {
+        (root.navigator?.root?.activities ?? []) + [selected].compactMap { $0 }
+    }
 }
 
 /// Once visited, Activity and Agent retain their editor and terminal owners. Its snapshot
@@ -249,8 +275,20 @@ final class NavigatorTabState: ObservableObject {
         }
         model.presentationUpdates.chrome.sink { refresh() }.store(in: &subscriptions)
         // Data changes also emit chrome; only live-only events need this path.
-        model.presentationUpdates.cards.sink { mode in
-            if case .liveOnly = mode { refresh() }
+        // Chrome goes first in a flush, so a mounted Activity or Agent value
+        // is already current apart from its live workers. Rebuilding it would
+        // rescan and copy the whole family on every worker tick.
+        model.presentationUpdates.cards.sink { [weak self, weak model] mode in
+            guard case .liveOnly = mode else { return }
+            guard let self, let model, slot == .activity || slot == .agent,
+                  value.active, model.navigator.tab == slot,
+                  model.navigatorSelectedTask?.id == root.id
+            else {
+                refresh()
+                return
+            }
+            let live = NavigatorTabValue.liveWorkers(model: model, root: value.root, selected: value.selectedActivity)
+            if live != value.live { value.live = live }
         }.store(in: &subscriptions)
     }
 }

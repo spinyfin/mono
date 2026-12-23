@@ -534,6 +534,7 @@ extension ChatViewModel {
     }
 
     func navigatorFamily(of root: WorkTask) -> [WorkTask] {
+        NavigatorWorkCounters.shared.record(.familyScan)
         let tasks = navigatorTasks
         let ids = Set(tasks.map(\.id))
         let retained = retainedDoneHistoryFamily.values.filter { !ids.contains($0.id) }
