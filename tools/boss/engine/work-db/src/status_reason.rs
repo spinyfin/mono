@@ -1112,7 +1112,7 @@ pub(crate) fn attach(
                         .map(|id| {
                             blocker_rows
                                 .get(id.as_str())
-                                .map(BlockerRow::to_ref)
+                                .map(|row| row.to_ref(&task.product_id))
                                 .unwrap_or_else(|| {
                                     WaitBlockerRef::builder()
                                         .work_item_id(id)
