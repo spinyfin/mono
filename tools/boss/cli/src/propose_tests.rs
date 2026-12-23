@@ -1546,6 +1546,40 @@ fn payload_for_finding_disposition_pins_wire_shapes() {
 }
 
 #[test]
+fn payload_for_finding_decision_reads_decisions_file_and_checks_question_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let decisions_path = dir.path().join("decisions.json");
+    std::fs::write(
+        &decisions_path,
+        r#"{"decisions":[{"id":"confirmation","title":"Clean up?","asking":"A","wants":"W","increase":"I","drop":"D","choice":"Accept","reason":"R"}]}"#,
+    )
+    .unwrap();
+    let (kind, payload, _) = payload_for(command_for(&[
+        "finding-decision",
+        "--question-id",
+        "oq_42",
+        "--file",
+        decisions_path.to_str().unwrap(),
+    ]))
+    .unwrap();
+    assert_eq!(kind, ProposalKind::FindingDecision);
+    assert_eq!(payload["question_id"], serde_json::json!("oq_42"));
+    assert_eq!(payload["decisions"][0]["id"], serde_json::json!("confirmation"));
+
+    let mismatched_path = dir.path().join("mismatch.json");
+    std::fs::write(&mismatched_path, r#"{"question_id":"oq_other","decisions":[]}"#).unwrap();
+    let err = payload_for(command_for(&[
+        "finding-decision",
+        "--question-id",
+        "oq_42",
+        "--file",
+        mismatched_path.to_str().unwrap(),
+    ]))
+    .unwrap_err();
+    assert!(matches!(err, CliError::Usage(_)), "{err:?}");
+}
+
+#[test]
 fn payload_for_wait_parses_compact_duration() {
     let (kind, payload, _) = payload_for(command_for(&[
         "wait",

@@ -103,6 +103,7 @@ fn now_epoch() -> i64 {
 pub struct PendingDecision {
     pub question_id: String,
     pub work_item_id: String,
+    pub owner_task_id: String,
     pub product_id: String,
     pub original: OperatorQuestion,
     /// `question_json` captured at prepare time; finish CAS-updates only this snapshot.
@@ -272,6 +273,7 @@ impl WorkDb {
                 _ => task.pr_url.as_deref(),
             }
             .or(owner.pr_url.as_deref());
+            let owner_task_id = owner.id.clone();
             let context = serde_json::json!({
                 "pr_url":pr_url,
                 "pr_title":title, "pr_description":body,
@@ -282,6 +284,7 @@ impl WorkDb {
             pending.push(PendingDecision {
                 question_id,
                 work_item_id,
+                owner_task_id,
                 product_id,
                 original: question,
                 published_json: question_json,

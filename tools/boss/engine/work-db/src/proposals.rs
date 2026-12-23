@@ -553,6 +553,7 @@ impl WorkDb {
             if matches!(
                 input.kind,
                 ProposalKind::ReviewGuide
+                    | ProposalKind::FindingDecision
                     | ProposalKind::FindingDisposition
                     | ProposalKind::ReviewOutcomes
                     | ProposalKind::EffortEscalation
@@ -1548,6 +1549,9 @@ mod tests {
             ProposalKind::FindingDisposition => {
                 format!(r#"{{"finding_id":"f_{i}","disposition":"rejected_premise","evidence":"src/lib.rs:42"}}"#)
             }
+            ProposalKind::FindingDecision => format!(
+                r#"{{"question_id":"oq_{i}","decisions":[{{"id":"confirmation","title":"T{i}","asking":"A","wants":"W","increase":"I","drop":"D","choice":"C","reason":"R"}}]}}"#
+            ),
             ProposalKind::RunDone => format!(r#"{{"outcome":"delivered","summary":"S{i}"}}"#),
             ProposalKind::Wait => format!(r#"{{"reason":"wait {i}","duration_secs":60}}"#),
             // Applied by `submit_progression_verb`, which has its own tests.

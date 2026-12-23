@@ -41,7 +41,7 @@ impl ClaudeQuotaProbe {
         for key in CLAUDE_UNSET_ENV_VARS {
             command.env_remove(key);
         }
-        let state = crate::admission_cancel::CancelHandle::default();
+        let state = boss_command_runner::CancelHandle::default();
         let guard = state.guard();
         let output = tokio::task::spawn_blocking(move || {
             boss_command_runner::output_blocking_timeout_in_group_with_lifecycle(

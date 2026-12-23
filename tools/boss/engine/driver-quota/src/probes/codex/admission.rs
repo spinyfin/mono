@@ -30,7 +30,7 @@ impl CodexQuotaProbe {
         let started = Instant::now();
         let program = self.program.clone();
         let timeout = self.timeout;
-        let state = crate::admission_cancel::CancelHandle::default();
+        let state = boss_command_runner::CancelHandle::default();
         let guard = state.guard();
         let result = tokio::task::spawn_blocking(move || {
             AppServer {

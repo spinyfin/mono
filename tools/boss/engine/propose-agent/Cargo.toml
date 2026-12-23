@@ -1,0 +1,20 @@
+[package]
+name = "boss-engine-propose-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+bon = { workspace = true }
+boss-command-runner = { path = "../../command-runner" }
+boss-engine-driver = { path = "../driver" }
+boss-engine-utils = { path = "../utils" }
+boss-engine-worker-bin = { path = "../worker-bin" }
+boss-protocol = { path = "../../protocol" }
+boss-run-cost-capture = { path = "../run-cost-capture" }
+libc = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+uuid = { workspace = true, features = ["v4"] }

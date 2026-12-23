@@ -118,6 +118,7 @@ pub fn output_blocking_timeout_in_group_with_stall(
         on_spawn,
         |_| {},
         || {},
+        None,
     )
 }
 
@@ -140,6 +141,33 @@ pub fn output_blocking_timeout_in_group_with_lifecycle(
         on_spawn,
         |_| {},
         before_reap,
+        None,
+    )
+}
+
+/// Like [`output_blocking_timeout_in_group_with_lifecycle`], while mirroring
+/// stdout bytes into `partial_stdout` as they are read so callers can still
+/// inspect output emitted before a timeout or cancellation.
+#[cfg(unix)]
+pub fn output_blocking_timeout_in_group_with_partial_stdout(
+    command: &mut Command,
+    timeout: Duration,
+    partial_stdout: Arc<Mutex<Vec<u8>>>,
+    on_spawn: impl FnOnce(u32),
+    before_reap: impl FnOnce(),
+) -> std::io::Result<Output> {
+    output_with_lifecycle(
+        command,
+        Lifecycle {
+            timeout,
+            stall: None,
+            term_grace: None,
+            kill_group: true,
+        },
+        on_spawn,
+        |_| {},
+        before_reap,
+        Some(partial_stdout),
     )
 }
 
@@ -193,6 +221,7 @@ pub fn output_bounded(
         on_spawn,
         on_poll,
         || {},
+        None,
     )
 }
 
@@ -202,6 +231,7 @@ fn output_with_lifecycle(
     on_spawn: impl FnOnce(u32),
     mut on_poll: impl FnMut(Duration),
     before_reap: impl FnOnce(),
+    partial_stdout: Option<Arc<Mutex<Vec<u8>>>>,
 ) -> std::io::Result<Output> {
     let Lifecycle {
         timeout,
@@ -231,8 +261,8 @@ fn output_with_lifecycle(
     let last_progress = Arc::new(Mutex::new(Instant::now()));
     let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
     let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
-    spawn_reader(stdout, stdout_tx, Arc::clone(&last_progress));
-    spawn_reader(stderr, stderr_tx, Arc::clone(&last_progress));
+    spawn_reader(stdout, stdout_tx, Arc::clone(&last_progress), partial_stdout);
+    spawn_reader(stderr, stderr_tx, Arc::clone(&last_progress), None);
     let started = Instant::now();
     let deadline = started + timeout;
     let mut poll_delay = Duration::from_millis(1);
@@ -288,6 +318,7 @@ fn spawn_reader(
     mut pipe: impl Read + Send + 'static,
     tx: std::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
     last_progress: Arc<Mutex<Instant>>,
+    partial_buf: Option<Arc<Mutex<Vec<u8>>>>,
 ) {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -297,6 +328,12 @@ fn spawn_reader(
                 Ok(0) => break Ok(buf),
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
+                    if let Some(ref shared) = partial_buf {
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend_from_slice(&chunk[..n]);
+                    }
                     if let Ok(mut guard) = last_progress.lock() {
                         *guard = Instant::now();
                     }
@@ -538,7 +575,7 @@ mod tests {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let last_progress = Arc::new(Mutex::new(Instant::now()));
-        spawn_reader(reader, tx, last_progress);
+        spawn_reader(reader, tx, last_progress, None);
         let err = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("reader must send result")
@@ -557,7 +594,7 @@ mod tests {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let last_progress = Arc::new(Mutex::new(Instant::now()));
-        spawn_reader(reader, tx, last_progress);
+        spawn_reader(reader, tx, last_progress, None);
         let data = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("reader must send result")

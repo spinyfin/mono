@@ -549,7 +549,6 @@ pub mod parse {
     }
 }
 pub mod admission;
-mod admission_cancel;
 pub mod probes;
 
 #[cfg(test)]

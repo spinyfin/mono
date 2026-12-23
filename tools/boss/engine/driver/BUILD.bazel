@@ -58,6 +58,7 @@ rust_library(
         "//tools/boss/engine/live-status-runtime:__pkg__",
         "//tools/boss/engine/live-worker-state:__pkg__",
         "//tools/boss/engine/progression-network-gate:__pkg__",
+        "//tools/boss/engine/propose-agent:__pkg__",
         "//tools/boss/engine/router:__pkg__",
         "//tools/boss/engine/router-fleet:__pkg__",
         "//tools/boss/engine/run-cost-capture:__pkg__",

@@ -109,6 +109,7 @@ pub fn apply_policy(kind: ProposalKind) -> ProposalApplyPolicy {
         | ProposalKind::ReviewGuide
         | ProposalKind::ReviewReport
         | ProposalKind::FindingDisposition
+        | ProposalKind::FindingDecision
         | ProposalKind::ReviewOutcomes
         | ProposalKind::RunDone
         | ProposalKind::Wait => ProposalApplyPolicy::AutoApply,
@@ -277,6 +278,9 @@ pub(super) fn apply_in_transaction(
             }
             Ok(decision)
         }
+        ProposalKind::FindingDecision => Ok(ApplyDecision::Rejected(
+            "this run is not a finding-decision run".to_owned(),
+        )),
         ProposalKind::RunDone => apply_run_done(tx, execution_id, payload_json, proposal_id, ctx),
         ProposalKind::Wait => apply_wait(tx, execution_id, payload_json, proposal_id).map(ApplyDecision::Applied),
         ProposalKind::ReviewVerdict => apply_review_verdict(tx, execution_id, payload_json, proposal_id),

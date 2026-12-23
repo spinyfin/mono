@@ -45,6 +45,8 @@ pub enum ProposalKind {
     ReviewReport,
     ReviewVerdict,
     FindingDisposition,
+    /// Short finding-decision agent run's plain-language decision explanations.
+    FindingDecision,
     ReviewOutcomes,
     RunDone,
     /// Worker-declared, time-bounded wait: the calling execution is
@@ -92,6 +94,7 @@ impl ProposalKind {
         ProposalKind::ReviewReport,
         ProposalKind::ReviewVerdict,
         ProposalKind::FindingDisposition,
+        ProposalKind::FindingDecision,
         ProposalKind::ReviewOutcomes,
         ProposalKind::RunDone,
         ProposalKind::Wait,
@@ -146,6 +149,7 @@ impl ProposalKind {
             | ProposalKind::ReviewReport
             | ProposalKind::ReviewVerdict
             | ProposalKind::FindingDisposition
+            | ProposalKind::FindingDecision
             | ProposalKind::ReviewOutcomes
             | ProposalKind::RunDone
             | ProposalKind::Wait => false,
@@ -167,6 +171,7 @@ impl ProposalKind {
             ProposalKind::ReviewOutcomes => "review_outcomes",
             ProposalKind::ReviewVerdict => "review_verdict",
             ProposalKind::FindingDisposition => "finding_disposition",
+            ProposalKind::FindingDecision => "finding_decision",
             ProposalKind::RunDone => "run_done",
             ProposalKind::Wait => "wait",
             ProposalKind::Revise => "revise",
@@ -205,6 +210,7 @@ impl std::str::FromStr for ProposalKind {
             "review_outcomes" => Ok(ProposalKind::ReviewOutcomes),
             "review_verdict" => Ok(ProposalKind::ReviewVerdict),
             "finding_disposition" => Ok(ProposalKind::FindingDisposition),
+            "finding_decision" => Ok(ProposalKind::FindingDecision),
             "run_done" => Ok(ProposalKind::RunDone),
             "wait" => Ok(ProposalKind::Wait),
             "revise" => Ok(ProposalKind::Revise),
@@ -219,7 +225,7 @@ impl std::str::FromStr for ProposalKind {
             other => Err(format!(
                 "unknown proposal kind `{other}`; expected one of: attention, effort_escalation, \
                  blocked, deferred_scope, followup_task, automation_outcome, pr_created, project_plan, review_guide, review_report, \
-                 review_verdict, finding_disposition, review_outcomes, run_done, wait, revise, supersede_revision, precursor, depend, undepend, redispatch, clear_signal, \
+                 review_verdict, finding_disposition, finding_decision, review_outcomes, run_done, wait, revise, supersede_revision, precursor, depend, undepend, redispatch, clear_signal, \
                  archive_revision, unblock"
             )),
         }
@@ -745,6 +751,29 @@ pub struct FindingDispositionProposalPayload {
     pub finding_id: String,
     pub disposition: FindingDisposition,
     pub evidence: String,
+}
+
+/// One plain-language decision explanation in [`FindingDecisionProposalPayload`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct FindingDecisionEntry {
+    pub id: String,
+    pub title: String,
+    pub asking: String,
+    pub wants: String,
+    pub increase: String,
+    pub drop: String,
+    pub choice: String,
+    pub reason: String,
+}
+
+/// Payload for [`ProposalKind::FindingDecision`]: plain-language explanations
+/// and recommendations submitted by a short finding-decision agent run for one
+/// pending `operator_questions` batch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FindingDecisionProposalPayload {
+    pub question_id: String,
+    pub decisions: Vec<FindingDecisionEntry>,
 }
 
 /// A complete disposition set for the review findings assigned to this run.

@@ -124,6 +124,11 @@ boss_metrics::register_counter!(
     "SubmitProposal accepted a proposal of kind `finding_disposition`.",
 );
 boss_metrics::register_counter!(
+    PROPOSAL_SUBMITTED_FINDING_DECISION,
+    "worker_proposals.submitted.finding_decision",
+    "SubmitProposal accepted a proposal of kind `finding_decision`.",
+);
+boss_metrics::register_counter!(
     PROPOSAL_SUBMITTED_RUN_DONE,
     "worker_proposals.submitted.run_done",
     "SubmitProposal accepted a proposal of kind `run_done` — a worker declared its run finished.",
@@ -210,6 +215,7 @@ pub fn register_metrics(registry: &Registry) {
     registry.register_counter(&PROPOSAL_SUBMITTED_REVIEW_REPORT);
     registry.register_counter(&PROPOSAL_SUBMITTED_REVIEW_VERDICT);
     registry.register_counter(&PROPOSAL_SUBMITTED_FINDING_DISPOSITION);
+    registry.register_counter(&PROPOSAL_SUBMITTED_FINDING_DECISION);
     registry.register_counter(&PROPOSAL_SUBMITTED_REVIEW_OUTCOMES);
     registry.register_counter(&PROPOSAL_SUBMITTED_RUN_DONE);
     registry.register_counter(&PROPOSAL_SUBMITTED_WAIT);
@@ -247,6 +253,7 @@ fn record_proposal_submitted(metrics: &Registry, kind: ProposalKind) {
         ProposalKind::ReviewReport => PROPOSAL_SUBMITTED_REVIEW_REPORT.inc(metrics),
         ProposalKind::ReviewVerdict => PROPOSAL_SUBMITTED_REVIEW_VERDICT.inc(metrics),
         ProposalKind::FindingDisposition => PROPOSAL_SUBMITTED_FINDING_DISPOSITION.inc(metrics),
+        ProposalKind::FindingDecision => PROPOSAL_SUBMITTED_FINDING_DECISION.inc(metrics),
         ProposalKind::ReviewOutcomes => PROPOSAL_SUBMITTED_REVIEW_OUTCOMES.inc(metrics),
         ProposalKind::RunDone => PROPOSAL_SUBMITTED_RUN_DONE.inc(metrics),
         ProposalKind::Wait => PROPOSAL_SUBMITTED_WAIT.inc(metrics),
@@ -354,6 +361,21 @@ fn attribute_peer(
                  and that BOSS_RUN_ID matches it."
             ),
         ));
+    }
+
+    if let Some(work_item_id) = server_state.propose_runs.work_item_for_run(&resolved_run_id) {
+        tracing::info!(
+            peer_pid,
+            claimed_run_id,
+            matched_pid,
+            resolved_run_id = %resolved_run_id,
+            %chain,
+            "short propose-agent attribution resolved",
+        );
+        return Ok(AttributedCaller {
+            execution_id: resolved_run_id,
+            work_item_id,
+        });
     }
 
     match work_db.work_item_for_execution(&resolved_run_id) {
@@ -488,6 +510,32 @@ pub(super) async fn handle_submit_proposal(ctx: Dispatch, req: FrontendRequest) 
             return send_rejection(&sink, &request_id, error);
         }
     };
+
+    if let Some(short_result) = server_state
+        .propose_runs
+        .submit(&caller.execution_id, kind, &validated.canonical_json)
+    {
+        match short_result {
+            Ok(proposal) => {
+                record_proposal_submitted(&server_state.metrics, kind);
+                send_response(
+                    &sink,
+                    &request_id,
+                    FrontendEvent::ProposalSubmitted {
+                        proposal,
+                        already_submitted: false,
+                    },
+                );
+            }
+            Err(error) => {
+                if error.code == ProposalErrorCode::ValidationFailed {
+                    PROPOSAL_VALIDATION_FAILED.inc(&server_state.metrics);
+                }
+                send_rejection(&sink, &request_id, error);
+            }
+        }
+        return;
+    }
 
     // Key policy (blank-as-absent, fresh identity for a keyless wait so
     // re-running renews, content-derived otherwise) is shared with the

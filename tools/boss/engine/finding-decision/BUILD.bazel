@@ -6,7 +6,10 @@ exports_files(["Cargo.toml"])
 rust_library(
     name = "finding-decision",
     srcs = glob(["src/**/*.rs"]),
-    compile_data = ["src/prompt.txt"],
+    compile_data = [
+        "src/agent_prompt.txt",
+        "src/prompt.txt",
+    ],
     crate_name = "boss_finding_decision",
     crate_root = "src/lib.rs",
     edition = "2024",

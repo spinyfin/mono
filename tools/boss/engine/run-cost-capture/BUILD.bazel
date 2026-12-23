@@ -24,6 +24,7 @@ rust_library(
     visibility = [
         "//tools/boss/engine/coordinator-usage:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/propose-agent:__pkg__",
     ],
     deps = DEPS + all_crate_deps(
         cargo_only = True,
@@ -44,6 +45,7 @@ rust_library(
     visibility = [
         "//tools/boss/engine/coordinator-usage:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/propose-agent:__pkg__",
     ],
 )
 

@@ -200,3 +200,43 @@ fn per_item_card_keeps_only_the_models_recommendation() {
             .contains("Recommendation:\nOut of scope: drop\nA temporary ordering difference")
     );
 }
+
+#[test]
+fn validate_and_apply_returns_all_field_level_errors_for_agent_retry() {
+    let context = json!({"dispositions":[{"finding_id":"F1"}]});
+    let entry = FindingDecisionEntry::builder()
+        .id("wrong-id")
+        .title("Keep F1 out?")
+        .asking("What this question is asking:\nRepeated heading")
+        .wants("   ")
+        .increase("Valid increase.")
+        .drop("Valid drop.")
+        .choice("Not an offered button")
+        .reason("Uses scope_disposition jargon.")
+        .build();
+    let errors = validate_and_apply(&question(), &[entry], &context).unwrap_err();
+    for expected in [
+        "decisions[0].id",
+        "decisions[0].choice",
+        "decisions[0].title",
+        "decisions[0].asking",
+        "decisions[0].wants",
+        "decisions[0].reason",
+    ] {
+        assert!(
+            errors.iter().any(|e| e.field == expected),
+            "missing {expected} in {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn agent_prompt_teaches_propose_verb_and_style_reference() {
+    assert!(AGENT_SYSTEM_PROMPT.contains(r#""$BOSS_BIN" propose finding-decision"#));
+    assert!(AGENT_SYSTEM_PROMPT.contains("scratch/decisions.json"));
+    assert!(AGENT_SYSTEM_PROMPT.contains("PR #4253"));
+    let input = agent_input("oq_42", &question(), &json!({"pr_title": "Queue order"}));
+    let user_prompt = compose_agent_user_prompt("oq_42", &input);
+    assert!(user_prompt.contains("--question-id oq_42 --file scratch/decisions.json"));
+    assert!(user_prompt.contains("old-links"));
+}

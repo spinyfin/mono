@@ -705,6 +705,8 @@ pub struct ServerStateOverrides {
     pub boss_event_stable_bin_dir: Option<PathBuf>,
     /// Fake utility-model provider. `None` uses `cfg.utility_model()`.
     pub utility_model: Option<Arc<dyn boss_engine_utility_model::UtilityModel>>,
+    /// Test override for the `claude` executable invoked by short propose-agent runs.
+    pub propose_agent_program: Option<PathBuf>,
     /// Local flag and experiment registries for tests that must not borrow
     /// production entries as fixtures. `None` uses the compiled-in registries.
     pub feature_flag_registries: Option<(
@@ -798,6 +800,15 @@ struct ServerState {
     #[builder(default = Arc::new(EventBus::new()))]
     event_bus: Arc<EventBus>,
     worker_registry: WorkerRegistry,
+    /// Active engine-local short propose-agent runs (`finding-decision`, etc.).
+    #[builder(default)]
+    propose_runs: boss_engine_propose_agent::ProposeRunRegistry,
+    /// Live frontend Unix socket path once bound by `serve`, or `None` in
+    /// in-process test servers (which bind a run-scoped socket on demand).
+    #[builder(default)]
+    frontend_socket_path: StdMutex<Option<PathBuf>>,
+    /// Optional test override for the `claude` executable used by short propose-agent runs.
+    propose_agent_program: Option<PathBuf>,
     /// Live runtime state per allocated worker slot. Updated as hook
     /// events arrive on the events socket; surfaced to bossctl/UI via
     /// `ListWorkerLiveStates` and pushed on the
@@ -1345,6 +1356,7 @@ impl ServerState {
             skip_hub_installation,
             boss_event_stable_bin_dir,
             utility_model: utility_model_override,
+            propose_agent_program,
             feature_flag_registries: feature_flag_registries_override,
         } = overrides;
         // Constructed here (rather than left to `ServerState::builder`'s
@@ -2245,6 +2257,7 @@ impl ServerState {
                 .maybe_anthropic_api_key(anthropic_api_key)
                 .cube_resolution_error(Arc::new(std::sync::RwLock::new(cube_resolution_error)))
                 .utility_model(utility_model)
+                .maybe_propose_agent_program(propose_agent_program)
                 .worker_pool_size(worker_pool_size)
                 .automation_pool_size(automation_pool_size)
                 .review_pool_size(review_pool_size)

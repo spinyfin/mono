@@ -96,24 +96,28 @@ mod wait_resume;
 mod finding_decision_loop {
     use super::*;
     use boss_engine_utility_model::{UtilityCall, UtilityModel, UtilityModelError, UtilityTask};
+    use boss_feature_flags::FINDING_DECISION_PROPOSE_AGENT_FLAG;
     use boss_protocol::{
         CreateChoreInput, CreateExecutionInput, CreateProductInput, ExecutionKind, OperatorAnswerType,
         OperatorChoiceOption, OperatorQuestion,
     };
     use boss_work_db::WorkDbTestCreators;
     use rusqlite::params;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     #[derive(Debug)]
     struct FailingModel {
-        resolves: AtomicUsize,
+        finding_decision_resolves: AtomicUsize,
     }
 
     impl FailingModel {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                resolves: AtomicUsize::new(0),
+                finding_decision_resolves: AtomicUsize::new(0),
             })
         }
     }
@@ -124,7 +128,9 @@ mod finding_decision_loop {
         }
 
         fn resolve(&self, task: UtilityTask) -> Result<UtilityCall, UtilityModelError> {
-            self.resolves.fetch_add(1, Ordering::SeqCst);
+            if task == UtilityTask::FindingDecision {
+                self.finding_decision_resolves.fetch_add(1, Ordering::SeqCst);
+            }
             Err(UtilityModelError::NoCredentials {
                 task,
                 provider: "test".into(),
@@ -133,7 +139,7 @@ mod finding_decision_loop {
         }
     }
 
-    fn seed_confirmation(db: &WorkDb, with_pr_snapshot: bool) -> OperatorQuestion {
+    fn seed_confirmation_with_task(db: &WorkDb, with_pr_snapshot: bool) -> (String, OperatorQuestion) {
         let product = db
             .create_product(
                 CreateProductInput::builder()
@@ -180,7 +186,34 @@ mod finding_decision_loop {
             params![task.id, execution.id, serde_json::to_string(&question).unwrap()],
         )
         .unwrap();
-        question
+        (task.id, question)
+    }
+
+    fn seed_confirmation(db: &WorkDb, with_pr_snapshot: bool) -> OperatorQuestion {
+        seed_confirmation_with_task(db, with_pr_snapshot).1
+    }
+
+    fn write_agent_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn valid_decisions_json(title: &str) -> String {
+        serde_json::json!({
+            "decisions": [{
+                "id": "confirmation",
+                "title": title,
+                "asking": "PR #4253 makes queued fixes run first come, first served.",
+                "wants": "Apply the new order to fixes already queued at upgrade time.",
+                "increase": "A one-time cleanup of saved wait links plus an upgrade test.",
+                "drop": "Only PRs mid-queue during upgrade keep the old order temporarily.",
+                "choice": boss_work_db::CONFIRM_REJECTIONS,
+                "reason": "A temporary ordering difference does not justify rewriting live data."
+            }]
+        })
+        .to_string()
     }
 
     fn stored_question(db: &WorkDb) -> OperatorQuestion {
@@ -208,15 +241,415 @@ mod finding_decision_loop {
     }
 
     #[tokio::test]
-    async fn model_failure_restores_original_and_marks_finished() {
+    async fn valid_submission_rewrites_question_and_records_resolved_model_usage_for_owner() {
+        let script_dir = tempfile::tempdir().unwrap();
+        let payload = valid_decisions_json("Leave queued revision links untouched on upgrade?");
+        let agent = write_agent_script(
+            script_dir.path(),
+            "valid-agent.sh",
+            &format!(
+                "test -f input.json\n\
+                 cat > scratch/decisions.json <<'JSON'\n{payload}\nJSON\n\
+                 \"$BOSS_BIN\" propose finding-decision --question-id oq_example --file scratch/decisions.json >/dev/null\n\
+                 printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_valid_1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":310,\"output_tokens\":145,\"cache_creation_input_tokens\":1200,\"cache_read_input_tokens\":0,\"cache_creation\":{{\"ephemeral_5m_input_tokens\":1200,\"ephemeral_1h_input_tokens\":0}}}}}}}}'"
+            ),
+        );
         let model = FailingModel::new();
         let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
             utility_model: Some(model.clone()),
+            propose_agent_program: Some(agent),
             ..Default::default()
         });
+        let (task_id, original) = seed_confirmation_with_task(&state.work_db, true);
+
+        super::super::finding_decision::prepare(&state, true).await.unwrap();
+
+        assert_eq!(
+            model.finding_decision_resolves.load(Ordering::SeqCst),
+            0,
+            "default-on agent flag must not call the legacy direct API"
+        );
+        let rewritten = stored_question(&state.work_db);
+        assert_eq!(rewritten.text, "Leave queued revision links untouched on upgrade?");
+        assert_eq!(rewritten.answer_type, original.answer_type);
+        assert!(rewritten.explanation.contains("What this question is asking:"));
+        assert!(rewritten.explanation.ends_with(&original.explanation));
+        assert_eq!(finished(&state.work_db), 1);
+
+        let recorded: (String, String, i64, i64, i64, Option<String>) = state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT utility_task, model, input_tokens, output_tokens, cache_creation_5m_tokens, owner_task_id
+                 FROM utility_call_usage WHERE call_id = 'msg_valid_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            recorded,
+            (
+                "finding_decision".into(),
+                "claude-sonnet-5-5".into(),
+                310,
+                145,
+                1200,
+                Some(task_id),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_submission_returns_field_errors_and_succeeds_after_in_run_correction() {
+        let script_dir = tempfile::tempdir().unwrap();
+        let invalid_payload = serde_json::json!({
+            "decisions": [{
+                "id": "confirmation",
+                "title": "Keep it out?",
+                "asking": "PR changes order.",
+                "wants": "Apply to queued items.",
+                "increase": "Small cleanup.",
+                "drop": "Temporary difference.",
+                "choice": "Decide for yourself",
+                "reason": "The worker recorded a scope_disposition."
+            }]
+        })
+        .to_string();
+        let valid_payload = valid_decisions_json("Fixed after field-level feedback?");
+        let agent = write_agent_script(
+            script_dir.path(),
+            "retry-agent.sh",
+            &format!(
+                "cat > scratch/decisions.json <<'JSON'\n{invalid_payload}\nJSON\n\
+                 if \"$BOSS_BIN\" propose finding-decision --question-id oq_example --file scratch/decisions.json >scratch/out1 2>scratch/err1; then\n\
+                   echo 'expected invalid submission to fail' >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 grep -q 'decisions\\[0\\]\\.choice' scratch/err1\n\
+                 grep -q 'decisions\\[0\\]\\.reason' scratch/err1\n\
+                 cat > scratch/decisions.json <<'JSON'\n{valid_payload}\nJSON\n\
+                 \"$BOSS_BIN\" propose finding-decision --question-id oq_example --file scratch/decisions.json >/dev/null\n\
+                 printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_retry_1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":200,\"output_tokens\":90,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}}}}'\n\
+                 printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_retry_2\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":40,\"output_tokens\":85,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":290}}}}}}'"
+            ),
+        );
+        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+            propose_agent_program: Some(agent),
+            ..Default::default()
+        });
+        let (task_id, _) = seed_confirmation_with_task(&state.work_db, true);
+
+        super::super::finding_decision::prepare(&state, true).await.unwrap();
+
+        assert_eq!(
+            stored_question(&state.work_db).text,
+            "Fixed after field-level feedback?"
+        );
+        let count: i64 = state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM utility_call_usage WHERE owner_task_id = ?1 AND model = 'claude-sonnet-5-5'",
+                [&task_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2, "both the rejected and corrected model turns must be recorded");
+    }
+
+    #[tokio::test]
+    async fn duplicate_submission_is_rejected_and_preserves_first_accepted_decision() {
+        let script_dir = tempfile::tempdir().unwrap();
+        let first = valid_decisions_json("First accepted headline?");
+        let second = valid_decisions_json("Second duplicate headline?");
+        let agent = write_agent_script(
+            script_dir.path(),
+            "dup-agent.sh",
+            &format!(
+                "cat > scratch/decisions.json <<'JSON'\n{first}\nJSON\n\
+                 \"$BOSS_BIN\" propose finding-decision --question-id oq_example --file scratch/decisions.json >/dev/null\n\
+                 cat > scratch/decisions.json <<'JSON'\n{second}\nJSON\n\
+                 if \"$BOSS_BIN\" propose finding-decision --question-id oq_example --file scratch/decisions.json >scratch/dup.out 2>scratch/dup.err; then\n\
+                   echo 'expected duplicate submission to be rejected' >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 grep -q 'already submitted in this run' scratch/dup.err"
+            ),
+        );
+        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+            propose_agent_program: Some(agent),
+            ..Default::default()
+        });
+        seed_confirmation(&state.work_db, true);
+
+        super::super::finding_decision::prepare(&state, true).await.unwrap();
+
+        assert_eq!(stored_question(&state.work_db).text, "First accepted headline?");
+        assert_eq!(finished(&state.work_db), 1);
+    }
+
+    #[tokio::test]
+    async fn wrong_run_and_wrong_batch_submissions_and_other_verbs_are_rejected() {
+        let script_dir = tempfile::tempdir().unwrap();
+        let valid_payload = valid_decisions_json("Legitimate run headline?");
+        let intruder_payload = valid_decisions_json("Intruder headline?");
+        let agent = write_agent_script(
+            script_dir.path(),
+            "scope-agent.sh",
+            &format!(
+                "cat > scratch/decisions.json <<'JSON'\n{intruder_payload}\nJSON\n\
+                 # 1. Submitting for another finding batch id from this run is refused.\n\
+                 if \"$BOSS_BIN\" propose finding-decision --question-id oq_other_batch --file scratch/decisions.json >scratch/w1.out 2>scratch/w1.err; then\n\
+                   exit 10\n\
+                 fi\n\
+                 grep -q 'started for finding batch' scratch/w1.err\n\
+                 # 2. Claiming another BOSS_RUN_ID fails peer-pid cross-check.\n\
+                 if BOSS_RUN_ID=spr_wrong \"$BOSS_BIN\" propose finding-decision --question-id oq_example --file scratch/decisions.json >scratch/w2.out 2>scratch/w2.err; then\n\
+                   exit 11\n\
+                 fi\n\
+                 # 3. Other RPCs / propose verbs from this short run are blocked at the socket gate.\n\
+                 if \"$BOSS_BIN\" propose blocked --reason 'not allowed' >scratch/w3.out 2>scratch/w3.err; then\n\
+                   exit 12\n\
+                 fi\n\
+                 if \"$BOSS_BIN\" product list >scratch/w4.out 2>scratch/w4.err; then\n\
+                   exit 13\n\
+                 fi\n\
+                 # 4. Submitting for the batch this run was started for still succeeds.\n\
+                 cat > scratch/decisions.json <<'JSON'\n{valid_payload}\nJSON\n\
+                 \"$BOSS_BIN\" propose finding-decision --question-id oq_example --file scratch/decisions.json >/dev/null"
+            ),
+        );
+        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+            propose_agent_program: Some(agent),
+            ..Default::default()
+        });
+        let (task_id, _) = seed_confirmation_with_task(&state.work_db, true);
+
+        // Also verify an unrelated registered run (another finding-decision run
+        // for `oq_second`) cannot submit for `oq_example` over the engine handler.
+        let other_ticket = state
+            .propose_runs
+            .register(boss_protocol::ProposalKind::FindingDecision, &task_id, |raw| {
+                let p: boss_protocol::FindingDecisionProposalPayload = serde_json::from_str(raw).unwrap();
+                if p.question_id != "oq_second" {
+                    return Err(boss_protocol::ProposalSubmissionError::new(
+                        boss_protocol::ProposalErrorCode::NotAccepted,
+                        "wrong batch",
+                    ));
+                }
+                Ok(())
+            });
+        let self_pid = std::process::id() as libc::pid_t;
+        state.worker_registry.register(self_pid, other_ticket.run_id());
+        let sink = make_session_sink();
+        let ctx = Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(sink.clone())
+            .session_id("session-test")
+            .request_id("req-1")
+            .peer_pid(self_pid)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build();
+        crate::app::proposals::handle_submit_proposal(
+            ctx,
+            FrontendRequest::SubmitProposal {
+                run_id: other_ticket.run_id().to_owned(),
+                kind: boss_protocol::ProposalKind::FindingDecision,
+                payload: serde_json::json!({
+                    "question_id": "oq_example",
+                    "decisions": serde_json::from_str::<serde_json::Value>(&intruder_payload).unwrap()["decisions"],
+                }),
+                idempotency_key: None,
+            },
+        )
+        .await;
+        sink.close();
+        let reply = sink.next().await.unwrap().payload;
+        assert!(
+            matches!(reply, FrontendEvent::ProposalRejected { .. }),
+            "other run submitting for oq_example must be rejected: {reply:?}"
+        );
+        state.worker_registry.forget_run_pids(other_ticket.run_id());
+        drop(other_ticket);
+
+        super::super::finding_decision::prepare(&state, true).await.unwrap();
+        assert_eq!(stored_question(&state.work_db).text, "Legitimate run headline?");
+    }
+
+    #[tokio::test]
+    async fn timeout_and_prose_without_proposal_restore_original_and_never_parse_prose() {
+        let script_dir = tempfile::tempdir().unwrap();
+        let pid_file = script_dir.path().join("hung-child.pid");
+        let slow_agent = write_agent_script(
+            script_dir.path(),
+            "slow-agent.sh",
+            &format!(
+                "printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_hung_1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":140,\"output_tokens\":22,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}}}}'\n\
+                 sleep 60 & echo $! > '{}'\n\
+                 wait",
+                pid_file.display()
+            ),
+        );
+        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+            propose_agent_program: Some(slow_agent),
+            ..Default::default()
+        });
+        let (task_id, original) = seed_confirmation_with_task(&state.work_db, true);
+
+        super::super::finding_decision::prepare_with_deadline(&state, true, Duration::from_millis(400))
+            .await
+            .unwrap();
+
+        assert_eq!(stored_question(&state.work_db), original);
+        assert_eq!(finished(&state.work_db), 1);
+        assert!(
+            !state.work_db.list_operator_questions("oq_example").unwrap()[0]
+                .question
+                .preparing
+        );
+
+        let recorded: (String, String, i64, i64, Option<String>) = state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT utility_task, model, input_tokens, output_tokens, owner_task_id
+                 FROM utility_call_usage WHERE call_id = 'msg_hung_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            recorded,
+            (
+                "finding_decision".into(),
+                "claude-sonnet-5-5".into(),
+                140,
+                22,
+                Some(task_id),
+            )
+        );
+
+        let grandchild: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let kill_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while unsafe { libc::kill(grandchild, 0) == 0 } && std::time::Instant::now() < kill_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            unsafe { libc::kill(grandchild, 0) != 0 },
+            "hung grandchild {grandchild} survived deadline timeout"
+        );
+
+        // Prose-only exit (even printing valid JSON to stdout) is never parsed as a fallback.
+        let prose_payload = valid_decisions_json("Unvalidated prose headline?");
+        let prose_agent = write_agent_script(
+            script_dir.path(),
+            "prose-only.sh",
+            &format!("printf '%s\\n' '{prose_payload}'"),
+        );
+        let (state2, _dir2) = test_server_state_with_overrides(ServerStateOverrides {
+            propose_agent_program: Some(prose_agent),
+            ..Default::default()
+        });
+        let original2 = seed_confirmation(&state2.work_db, false);
+        super::super::finding_decision::prepare(&state2, true).await.unwrap();
+        assert_eq!(stored_question(&state2.work_db), original2);
+        assert_eq!(finished(&state2.work_db), 1);
+    }
+
+    #[tokio::test]
+    async fn accepted_proposal_survives_post_submit_stall_and_records_usage_and_kills_grandchild() {
+        let script_dir = tempfile::tempdir().unwrap();
+        let pid_file = script_dir.path().join("stalled-after-submit.pid");
+        let payload = valid_decisions_json("Accepted before stalling?");
+        let agent = write_agent_script(
+            script_dir.path(),
+            "stall-after-submit.sh",
+            &format!(
+                "cat > scratch/decisions.json <<'JSON'\n{payload}\nJSON\n\
+                 \"$BOSS_BIN\" propose finding-decision --question-id oq_example --file scratch/decisions.json >/dev/null\n\
+                 printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_stall_1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":210,\"output_tokens\":88,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}}}}'\n\
+                 sleep 60 & echo $! > '{}'\n\
+                 wait",
+                pid_file.display()
+            ),
+        );
+        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+            propose_agent_program: Some(agent),
+            ..Default::default()
+        });
+        let (task_id, _) = seed_confirmation_with_task(&state.work_db, true);
+
+        super::super::finding_decision::prepare_with_deadline(&state, true, Duration::from_millis(600))
+            .await
+            .unwrap();
+
+        assert_eq!(stored_question(&state.work_db).text, "Accepted before stalling?");
+        assert_eq!(finished(&state.work_db), 1);
+
+        let recorded: (String, String, i64, i64, Option<String>) = state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT utility_task, model, input_tokens, output_tokens, owner_task_id
+                 FROM utility_call_usage WHERE call_id = 'msg_stall_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            recorded,
+            (
+                "finding_decision".into(),
+                "claude-sonnet-5-5".into(),
+                210,
+                88,
+                Some(task_id),
+            )
+        );
+
+        let grandchild: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let kill_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while unsafe { libc::kill(grandchild, 0) == 0 } && std::time::Instant::now() < kill_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            unsafe { libc::kill(grandchild, 0) != 0 },
+            "grandchild {grandchild} survived post-submit deadline timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_failure_restores_original_and_flag_off_restores_previous_utility_model_call() {
+        let script_dir = tempfile::tempdir().unwrap();
+        let marker = script_dir.path().join("agent-ran");
+        let agent = write_agent_script(
+            script_dir.path(),
+            "should-not-run.sh",
+            &format!("touch '{}'\nexit 1", marker.display()),
+        );
+        let model = FailingModel::new();
+        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+            utility_model: Some(model.clone()),
+            propose_agent_program: Some(agent),
+            ..Default::default()
+        });
+        state
+            .feature_flags
+            .set(FINDING_DECISION_PROPOSE_AGENT_FLAG, false)
+            .unwrap();
         let original = seed_confirmation(&state.work_db, true);
         super::super::finding_decision::prepare(&state, true).await.unwrap();
-        assert!(model.resolves.load(Ordering::SeqCst) >= 1);
+        assert_eq!(model.finding_decision_resolves.load(Ordering::SeqCst), 1);
+        assert!(
+            !marker.exists(),
+            "flag off must not invoke the propose-agent subprocess"
+        );
         assert_eq!(stored_question(&state.work_db), original);
         assert_eq!(finished(&state.work_db), 1);
         assert!(
@@ -228,16 +661,22 @@ mod finding_decision_loop {
 
     #[tokio::test]
     async fn missing_pr_snapshot_still_calls_the_model() {
-        let model = FailingModel::new();
+        let script_dir = tempfile::tempdir().unwrap();
+        let marker = script_dir.path().join("called-without-snapshot");
+        let agent = write_agent_script(
+            script_dir.path(),
+            "failing-agent.sh",
+            &format!("touch '{}'\nexit 1", marker.display()),
+        );
         let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
-            utility_model: Some(model.clone()),
+            propose_agent_program: Some(agent),
             ..Default::default()
         });
         let original = seed_confirmation(&state.work_db, false);
         super::super::finding_decision::prepare(&state, true).await.unwrap();
         assert!(
-            model.resolves.load(Ordering::SeqCst) >= 1,
-            "missing PR title/description must not skip the model"
+            marker.exists(),
+            "missing PR title/description must not skip the short agent run"
         );
         assert_eq!(stored_question(&state.work_db), original);
         assert_eq!(finished(&state.work_db), 1);

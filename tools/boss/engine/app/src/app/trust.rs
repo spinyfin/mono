@@ -428,6 +428,19 @@ impl ServerState {
         request: &FrontendRequest,
     ) -> Option<WorkerTierDenial> {
         let caller_execution_id = peer_class.worker_run_id()?;
+        if let Some(allowed_kind) = self.propose_runs.allowed_kind(caller_execution_id) {
+            let permitted = matches!(
+                request,
+                FrontendRequest::SubmitProposal { kind, .. } if *kind == allowed_kind
+            );
+            if !permitted {
+                return Some(WorkerTierDenial::closed(
+                    variant_name(request),
+                    WorkerTierDenialReason::RuntimeIsolation,
+                ));
+            }
+            return None;
+        }
         if !peer_class.is_progression() && !self.feature_flags.is_enabled("worker_rpc_tier") {
             return None;
         }
