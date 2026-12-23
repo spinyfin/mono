@@ -267,11 +267,13 @@ fn get_pr_status_and_get_pr_body_are_allowed() {
         run_id: "exec_1".into(),
         wait: false,
         timeout_secs: None,
+        pushed_head: None,
     });
     assert_allowed(FrontendRequest::GetPrChecks {
         run_id: "exec_1".into(),
         wait: true,
         timeout_secs: Some(30),
+        pushed_head: None,
     });
     assert_allowed(FrontendRequest::GetConflictRules {
         run_id: "exec_1".into(),

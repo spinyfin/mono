@@ -40,6 +40,7 @@ fn pr_checks_wait_does_not_hold_a_bulk_slot() {
         run_id: "run".into(),
         wait,
         timeout_secs,
+        pushed_head: None,
     };
     assert!(is_bulk_read(&checks(false, None)));
     assert!(!is_bulk_read(&checks(true, None)));

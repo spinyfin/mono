@@ -720,6 +720,7 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
         run_id,
         wait,
         timeout_secs,
+        pushed_head,
     } = req
     else {
         unreachable!()
@@ -802,12 +803,27 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
         None
     };
 
+    // Request-scoped: never written back to the shared observations, so a
+    // caller on a stale checkout cannot move the head other waiters see.
+    let workspace_head = pushed_head.filter(|head| {
+        head.len() == 40
+            && head.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && server_state
+                .feature_flags
+                .is_enabled(boss_feature_flags::PR_CHECKS_WORKSPACE_HEAD_FLAG)
+    });
+    let expected_head = || {
+        server_state
+            .ci_observations
+            .announced_head(&pr_url)
+            .or_else(|| workspace_head.clone())
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let unknown_head_deadline =
         tokio::time::Instant::now() + Duration::from_secs(3).min(Duration::from_secs(timeout_secs));
     let mut last_view: Option<PrChecksView> = None;
     loop {
-        let announced = server_state.ci_observations.announced_head(&pr_url);
+        let announced = expected_head();
         match announced.as_deref() {
             None => {
                 if !waiting || tokio::time::Instant::now() >= unknown_head_deadline {
@@ -829,7 +845,7 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
                         let view = view_from_observation(&pr_url, &observation);
                         last_view = Some(view.clone());
                         if matches!(view.outcome, PrChecksOutcome::Pass | PrChecksOutcome::Fail) {
-                            let announced_now = server_state.ci_observations.announced_head(&pr_url);
+                            let announced_now = expected_head();
                             if announced_now != announced {
                                 continue;
                             }

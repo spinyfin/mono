@@ -39,8 +39,7 @@ fn assert_native_wait(label: &str, prompt: &str) -> String {
     for phrase in WAITING_GUIDANCE {
         assert!(!checked.contains(phrase), "{label}: still says {phrase:?}:\n{checked}");
     }
-    // Removal adds no new instructions and leaves no doubled spaces behind.
-    assert!(rendered.len() <= prompt.len(), "{label}: native render grew the prompt");
+    // Removal leaves no doubled spaces behind.
     assert!(
         rendered.matches(".  ").count() <= prompt.matches(".  ").count(),
         "{label}: {rendered}"
@@ -66,8 +65,12 @@ fn workspace() -> tempfile::TempDir {
 }
 
 fn ci_fix_prompt(attempt: &CiRemediation) -> String {
+    ci_fix_prompt_with(attempt, compose_prompt_with_rules)
+}
+
+fn ci_fix_prompt_with(attempt: &CiRemediation, compose: fn(ExecutionPromptParams<'_>) -> String) -> String {
     let work_item = revision_task_with_created_via(None, "ci-fix:crm_frag_01");
-    compose_prompt_with_rules(
+    compose(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
             .execution(&revision_execution(PR))
@@ -81,6 +84,15 @@ fn ci_fix_prompt(attempt: &CiRemediation) -> String {
 }
 
 fn revision_prompt(work_item: &WorkItem, ci_as_checkleft: bool, buildkite: bool) -> String {
+    revision_prompt_with(work_item, ci_as_checkleft, buildkite, compose_prompt_with_rules)
+}
+
+fn revision_prompt_with(
+    work_item: &WorkItem,
+    ci_as_checkleft: bool,
+    buildkite: bool,
+    compose: fn(ExecutionPromptParams<'_>) -> String,
+) -> String {
     let dir = workspace();
     if !buildkite {
         std::fs::remove_dir(dir.path().join(".buildkite")).unwrap();
@@ -99,7 +111,7 @@ fn revision_prompt(work_item: &WorkItem, ci_as_checkleft: bool, buildkite: bool)
         .pr_template_set(&templates)
         .run_done_proposals_seam_enabled(true)
         .ci_as_checkleft(ci_as_checkleft);
-    compose_prompt_with_rules(if is_conflict {
+    compose(if is_conflict {
         builder.conflict_attempt(&conflict).build()
     } else {
         builder.build()
@@ -113,7 +125,7 @@ fn a_queue_ci_fix_waits_for_head_ci_behind_a_declared_wait() {
     let prompt = ci_fix_prompt(&attempt);
     let native = assert_native_wait("queue CI fix", &prompt);
     assert!(
-        native.contains("Then run the delivery command below; the engine verifies the jobs itself."),
+        native.contains("then run the delivery command below; the engine verifies the jobs itself."),
         "{native}"
     );
     assert!(native.contains("If main advances, rebase and push again."), "{native}");
@@ -143,7 +155,7 @@ fn a_ci_fix_rebase_waits_for_the_rerun_behind_a_declared_wait() {
     let prompt = ci_fix_prompt(&sample_ci_attempt());
     let native = assert_native_wait("CI fix rebase route", &prompt);
     assert!(
-        native.contains("Publish the rebased head. Once the re-run's required checks have finished:"),
+        native.contains("Publish the rebased head and follow the re-run with `\"$BOSS_BIN\" pr checks --wait`"),
         "{native}"
     );
     assert!(prompt.contains("propose wait --reason \"CI re-run\""), "{prompt}");
@@ -172,10 +184,11 @@ fn conflict_and_review_revisions_carry_no_native_waiting_guidance() {
             let native = assert_native_wait(&label, &prompt);
             if buildkite {
                 assert!(
-                    native.contains("Follow the required checks until they finish."),
+                    native
+                        .contains("Follow the required checks until they finish with `\"$BOSS_BIN\" pr checks --wait`"),
                     "{label}: {native}"
                 );
-                assert!(native.contains("and check CI again."), "{label}: {native}");
+                assert!(native.contains("and check CI again the same way."), "{label}: {native}");
                 assert!(prompt.contains("seeing CI pass"), "{label}: {prompt}");
                 let restored = restore_in_turn_polling(&prompt);
                 assert!(restored.contains("from waiting on CI."), "{label}: {restored}");
@@ -195,7 +208,7 @@ fn the_checkleft_preamble_sends_the_ci_check_behind_a_declared_wait() {
         let sentence = checkleft_preamble_sentence_for_options(pinned, true);
         let native = assert_native_wait("checkleft preamble", sentence);
         assert!(
-            native.contains("Check CI after pushing and fix any checkleft"),
+            native.contains("Check CI after pushing with `\"$BOSS_BIN\" pr checks --wait`, and fix any checkleft"),
             "{native}"
         );
         assert!(sentence.contains("behind `propose wait`"), "{sentence}");
@@ -291,4 +304,61 @@ fn the_wait_protocol_section_is_removed() {
         super::super::tool_use::worker_wait_protocol_directive()
     );
     assert_eq!(assert_native_wait("wait protocol", &prompt), "beforeafter");
+}
+
+/// Each prompt below isolates one text that asks for CI to be followed, so a
+/// neighbouring text naming the shared command cannot hide one that does not.
+#[test]
+fn every_driver_is_told_to_follow_ci_with_the_shared_command() {
+    use crate::driver::{DriverRegistry, LaunchOptions};
+    use crate::worker_setup::{WorkerKind, WorkerSetupInput, render_claude_md};
+
+    let review = chore_with_pr(PR);
+    let mut queue = sample_ci_attempt();
+    queue.failure_kind = Some("merge_queue_rebounce".into());
+    let brief = super::super::compose_execution_prompt;
+    let briefs = [
+        ("CI as build", revision_prompt_with(&review, false, true, brief)),
+        (
+            "CI as build and checkleft",
+            revision_prompt_with(&review, true, true, brief),
+        ),
+        ("CI as checkleft", super::super::ci_as_checkleft::gate_text(true)),
+        ("CI re-run", ci_fix_prompt_with(&sample_ci_attempt(), brief)),
+        ("merge-queue repair", ci_fix_prompt_with(&queue, brief)),
+    ];
+
+    let options = LaunchOptions::default();
+    let input = WorkerSetupInput::builder()
+        .run_id("shared-ci-wait")
+        .lease_id("lease")
+        .workspace_path(std::path::PathBuf::from("/tmp/workspace"))
+        .events_socket_path(std::path::PathBuf::from("/tmp/events.sock"))
+        .boss_event_path(std::path::PathBuf::from("/tmp/boss-event"))
+        .execution_kind("chore_implementation")
+        .worker_kind(WorkerKind::Standard)
+        .build();
+    let registry = DriverRegistry::default();
+    for slug in registry.slugs() {
+        let driver = registry.get(slug).unwrap();
+        let preamble = driver.agent_rules_preamble_with_options(true, &options);
+        let rules = render_claude_md(&input, &preamble, ".claude");
+        for (at, _) in preamble.match_indices("Check CI after pushing") {
+            assert!(
+                preamble[at..].starts_with("Check CI after pushing with `\"$BOSS_BIN\" pr checks --wait`"),
+                "{slug}: {preamble}"
+            );
+        }
+        let texts = briefs
+            .iter()
+            .map(|(label, text)| (*label, text.as_str()))
+            .chain([("rules file", rules.as_str())]);
+        for (label, text) in texts {
+            let rendered = crate::turn_end_wording::apply(text, &options);
+            assert!(
+                rendered.contains("\"$BOSS_BIN\" pr checks --wait"),
+                "{slug}, {label}: does not name the shared command:\n{rendered}"
+            );
+        }
+    }
 }
