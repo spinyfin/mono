@@ -217,8 +217,8 @@ mod db_helpers {
 
     use boss_protocol::{
         Automation, AutomationTrigger, CommentAnchor, CreateAutomationInput, CreateChoreInput, CreateCommentInput,
-        CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, FinishExecutionRunInput,
-        RequestExecutionInput, Task, WorkComment, WorkExecution,
+        CreateExecutionInput, CreateProductInput, CreationTrigger, ExecutionKind, ExecutionStatus,
+        FinishExecutionRunInput, LAST_STATUS_ACTOR_ENGINE, RequestExecutionInput, Task, WorkComment, WorkExecution,
     };
 
     use super::WorkDb;
@@ -275,7 +275,16 @@ mod db_helpers {
 
     pub fn create_active_chore(db: &WorkDb, product_id: &str, name: &str) -> String {
         let chore = db
-            .create_chore(CreateChoreInput::builder().product_id(product_id).name(name).build())
+            .create_chore_with_creation_provenance(
+                CreateChoreInput::builder().product_id(product_id).name(name).build(),
+                LAST_STATUS_ACTOR_ENGINE,
+                None,
+                None,
+                CreationTrigger::DirectRequest {
+                    actor: LAST_STATUS_ACTOR_ENGINE.to_string(),
+                    created_via: "test_fixture".to_string(),
+                },
+            )
             .unwrap();
         db.update_work_item(
             &chore.id,
@@ -290,18 +299,34 @@ mod db_helpers {
 
     pub fn create_test_chore(db: &WorkDb, product_id: impl Into<String>, name: impl Into<String>) -> Task {
         insert_host_capability(db, "local", "driver=claude", "auto");
-        db.create_chore(CreateChoreInput::builder().product_id(product_id).name(name).build())
-            .unwrap()
+        db.create_chore_with_creation_provenance(
+            CreateChoreInput::builder().product_id(product_id).name(name).build(),
+            LAST_STATUS_ACTOR_ENGINE,
+            None,
+            None,
+            CreationTrigger::DirectRequest {
+                actor: LAST_STATUS_ACTOR_ENGINE.to_string(),
+                created_via: "test_fixture".to_string(),
+            },
+        )
+        .unwrap()
     }
 
     pub fn create_test_chore_manual(db: &WorkDb, product_id: impl Into<String>, name: impl Into<String>) -> Task {
         insert_host_capability(db, "local", "driver=claude", "auto");
-        db.create_chore(
+        db.create_chore_with_creation_provenance(
             CreateChoreInput::builder()
                 .product_id(product_id)
                 .name(name)
                 .autostart(false)
                 .build(),
+            LAST_STATUS_ACTOR_ENGINE,
+            None,
+            None,
+            CreationTrigger::DirectRequest {
+                actor: LAST_STATUS_ACTOR_ENGINE.to_string(),
+                created_via: "test_fixture".to_string(),
+            },
         )
         .unwrap()
     }

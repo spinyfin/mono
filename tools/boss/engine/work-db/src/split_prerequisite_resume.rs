@@ -5,7 +5,7 @@
 //! explicit promise of more work, even if its owner is already in review.
 
 use super::*;
-use boss_protocol::LAST_STATUS_ACTOR_ENGINE;
+use boss_protocol::{CreationTrigger, LAST_STATUS_ACTOR_ENGINE, TriggerSplitStep};
 
 const SPLIT_HEADING: &str = "## Over-limit change split automatically (";
 const RESUMED_HEADING: &str = "## Split prerequisite continuation";
@@ -317,6 +317,11 @@ pub(crate) fn resume(
                             .build(),
                         &StaticPrStateChecker(PrOpenState::Open),
                         LAST_STATUS_ACTOR_ENGINE,
+                        CreationTrigger::PrerequisiteSplit {
+                            step: TriggerSplitStep::Continuation,
+                            origin_work_item_id: task.id.clone(),
+                            proposal_id: None,
+                        },
                     )?;
                     stage_task_board_change(pending, conn, &revision.id)?;
                     format!(
@@ -347,6 +352,11 @@ pub(crate) fn resume(
                         .maybe_model_override(task.model_override.clone())
                         .priority(super::critical_priority::inherited_priority(&task.priority))
                         .build(),
+                    CreationTrigger::PrerequisiteSplit {
+                        step: TriggerSplitStep::Continuation,
+                        origin_work_item_id: task.id.clone(),
+                        proposal_id: None,
+                    },
                 )?;
                 reconcile_work_item_execution(
                     conn,
