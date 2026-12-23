@@ -12,6 +12,8 @@ const BACKGROUND_COMMAND: &str =
 const DAEMON_COMMAND: &str =
     include_str!("../../../../driver/src/agy/testdata/tool_outcomes_1.6.1/daemon_command.jsonl");
 const DENIED_CALLS: &str = include_str!("../../../../driver/src/agy/testdata/tool_outcomes_1.6.1/denied_calls.jsonl");
+const DAEMON_KILL_REFUSED: &str =
+    include_str!("../../../../driver/src/agy/testdata/tool_outcomes_1.6.1/daemon_kill_refused.jsonl");
 
 /// Recorded payloads up to and including the fully idle `Stop`.
 fn until_idle(capture: &str) -> Vec<Value> {
@@ -215,4 +217,85 @@ async fn disabled_flag_restores_the_refusal_for_denied_file_safe_calls() {
     for tool in ["tool=search_web", "tool=schedule"] {
         assert!(probe.text.contains(tool), "{}", probe.text);
     }
+}
+
+/// Declare no changes needed and run the Stop boundary.
+async fn redeclare(state: &Arc<ServerState>, execution_id: &str) -> boss_engine_completion::StopOutcome {
+    declare_after(state, execution_id, &[]).await
+}
+
+#[tokio::test]
+async fn turning_the_flag_off_releases_a_run_already_refused() {
+    let (state, _dir, execution_id, _) = live_chore_execution();
+    let outcome = declare_after(&state, &execution_id, &until_idle(DAEMON_KILL_REFUSED)).await;
+    assert_eq!(outcome, boss_engine_completion::StopOutcome::AwaitingInput);
+    let probe = state.pop_pending_probe(&execution_id).expect("refusal is explained");
+    for text in ["is still running", "stop file", "--outcome blocked"] {
+        assert!(probe.text.contains(text), "{}", probe.text);
+    }
+
+    state
+        .feature_flags
+        .set("agy_running_commands_persist_no_op_block", false)
+        .unwrap();
+    let outcome = redeclare(&state, &execution_id).await;
+    assert!(
+        matches!(outcome, boss_engine_completion::StopOutcome::NoChangesNeeded { .. }),
+        "got {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_denial_reported_after_the_idle_stop_releases_the_block() {
+    let (state, _dir, execution_id, _) = live_chore_execution();
+    let driver = boss_engine_driver::agy::AgyDriver::default();
+    let mut session = driver.progress_session(&ProgressSessionConfig::default()).unwrap();
+    let recorded = until_idle(DAEMON_COMMAND);
+    for raw in &recorded {
+        stage_agy_events(&state, &execution_id, session.normalize_progress_events(raw).unwrap());
+    }
+    let mut failure = recorded
+        .iter()
+        .find(|raw| raw["hookEventName"] == "PreToolUse")
+        .unwrap()
+        .clone();
+    failure["hookEventName"] = json!("PostToolUseFailure");
+    failure["error"] = json!("Boss guard denied execution");
+    stage_agy_events(
+        &state,
+        &execution_id,
+        session.normalize_progress_events(&failure).unwrap(),
+    );
+
+    let outcome = redeclare(&state, &execution_id).await;
+    assert!(
+        matches!(outcome, boss_engine_completion::StopOutcome::NoChangesNeeded { .. }),
+        "got {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_running_command_does_not_stop_the_worker_declaring_blocked() {
+    let (state, _dir, execution_id, _) = live_chore_execution();
+    let outcome = declare_after(&state, &execution_id, &until_idle(DAEMON_KILL_REFUSED)).await;
+    assert_eq!(outcome, boss_engine_completion::StopOutcome::AwaitingInput);
+
+    submitted(
+        call_with_peer(
+            &state,
+            Some(std::process::id() as libc::pid_t),
+            submit_request(
+                &execution_id,
+                ProposalKind::RunDone,
+                json!({"outcome": "blocked", "summary": "A daemon is still running"}),
+            ),
+        )
+        .await,
+    );
+    let outcome = state.completion_handler.on_stop(&execution_id).await;
+    assert!(
+        state.work_db.execution_run_done_outcome(&execution_id).unwrap().is_some(),
+        "the blocked declaration must stand, got {outcome:?}"
+    );
+    assert!(state.pop_pending_probe(&execution_id).is_none() || outcome != boss_engine_completion::StopOutcome::AwaitingInput);
 }

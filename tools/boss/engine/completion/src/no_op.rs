@@ -8,9 +8,17 @@ use super::*;
 /// Unconfirmed calls named in one refusal; the rest are only counted.
 const MAX_NAMED_CALLS: usize = 5;
 
+/// Added to the refusal while a `run_command` is still running, because
+/// declaring again cannot clear it.
+const RUNNING_COMMAND_GUIDANCE: &str = "A command listed above is still running, and declaring again will be \
+     refused until it exits. Wait for it to finish, or make it exit with a later command that it obeys itself \
+     (a stop file it watches, or its own shutdown command). `kill`, `pkill` and `manage_task` cannot end it. \
+     If nothing can make it exit, run `\"$BOSS_BIN\" propose done --outcome blocked --summary \"<the command \
+     that is still running>\"` instead.";
+
 /// Append the calls that have no confirmed result so the worker can resolve
 /// them.
-fn append_unconfirmed_calls(mut probe: String, unconfirmed: &[String], overflow: usize) -> String {
+fn append_unconfirmed_calls(mut probe: String, unconfirmed: &[String], overflow: usize, running: bool) -> String {
     if unconfirmed.is_empty() && overflow == 0 {
         return probe;
     }
@@ -26,6 +34,10 @@ fn append_unconfirmed_calls(mut probe: String, unconfirmed: &[String], overflow:
     if more > 0 {
         probe.push_str(&format!("\n- and {more} more"));
     }
+    if running {
+        probe.push_str("\n\n");
+        probe.push_str(RUNNING_COMMAND_GUIDANCE);
+    }
     probe
 }
 
@@ -35,6 +47,7 @@ pub(super) struct NoOpRefusal {
     reason: &'static str,
     unconfirmed: Vec<String>,
     overflow: usize,
+    running: bool,
 }
 
 #[derive(bon::Builder)]
@@ -80,6 +93,7 @@ impl WorkerCompletionHandler {
                 refused_no_op_probe(refusal.reason),
                 &refusal.unconfirmed,
                 refusal.overflow,
+                refusal.running,
             );
             return on_heap(|| self.nudge_refused_declaration(execution, &probe, "no_op_declaration_refused")).await;
         }
@@ -87,6 +101,7 @@ impl WorkerCompletionHandler {
             NO_OP_DECLARATION_REFUSED_PROBE.to_owned(),
             &refusal.unconfirmed,
             refusal.overflow,
+            refusal.running,
         );
         on_heap(|| {
             self.nudge_or_park(
@@ -108,7 +123,8 @@ impl WorkerCompletionHandler {
     ///
     /// Refuses when (a) an unobserved tool is staged
     /// ([`crate::codex_unobserved_command::UnobservedCommandTracker::take_unresolved`]:
-    /// read-and-clear for every driver),
+    /// read-and-clear for every driver, except that a still-running
+    /// Antigravity `run_command` keeps refusing while its kill switch is on),
     /// or (b) for a revision, an observed contribution contradicts the claim
     /// (or the lookup failed, so the claim is unverifiable). Uses local DB
     /// reads and writes plus in-memory state, with no network I/O. This is
@@ -120,7 +136,11 @@ impl WorkerCompletionHandler {
     pub(super) fn refuse_no_op_declaration(&self, execution: &crate::work::WorkExecution) -> Option<NoOpRefusal> {
         let (unconfirmed, overflow) = self
             .staged_unobserved_commands
-            .take_unresolved_with_overflow(&execution.id);
+            .take_unresolved_with_overflow(
+                &execution.id,
+                self.feature_flags
+                    .is_enabled(feature_flags::AGY_RUNNING_COMMANDS_PERSIST_NO_OP_BLOCK_FLAG),
+            );
         let (reason, told) = if !unconfirmed.is_empty() || overflow > 0 {
             (
                 "this run has unconfirmed tool execution evidence",
@@ -156,6 +176,7 @@ impl WorkerCompletionHandler {
             reason: told,
             unconfirmed,
             overflow,
+            running: self.staged_unobserved_commands.has_active(&execution.id),
         })
     }
 
@@ -757,7 +778,7 @@ mod tests {
     #[test]
     fn refused_no_op_probe_lists_five_calls_and_counts_remainder_and_overflow() {
         let calls: Vec<String> = (1..=7).map(|i| format!("call-{i}")).collect();
-        let probe = append_unconfirmed_calls(NO_OP_DECLARATION_REFUSED_PROBE.to_owned(), &calls, 0);
+        let probe = append_unconfirmed_calls(NO_OP_DECLARATION_REFUSED_PROBE.to_owned(), &calls, 0, false);
         for i in 1..=5 {
             assert!(probe.contains(&format!("\n- call-{i}")), "{probe}");
         }
@@ -765,7 +786,7 @@ mod tests {
         assert!(probe.ends_with("\n- and 2 more"), "{probe}");
 
         let capped: Vec<String> = (1..=50).map(|i| format!("call-{i}")).collect();
-        let probe = append_unconfirmed_calls(NO_OP_DECLARATION_REFUSED_PROBE.to_owned(), &capped, 7);
+        let probe = append_unconfirmed_calls(NO_OP_DECLARATION_REFUSED_PROBE.to_owned(), &capped, 7, false);
         assert!(probe.ends_with("\n- and 52 more"), "{probe}");
     }
 }

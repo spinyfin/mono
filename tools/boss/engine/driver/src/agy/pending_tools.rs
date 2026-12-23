@@ -141,14 +141,19 @@ impl PendingTools {
             let Some(session_id) = raw.get("conversationId").and_then(Value::as_str) else {
                 return Vec::new();
             };
-            if let Some(id) = raw
+            let Some(id) = raw
                 .pointer("/toolCall/id")
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
-            {
-                self.denied.insert(call_key(session_id, id));
-            }
-            return Vec::new();
+            else {
+                return Vec::new();
+            };
+            let key = call_key(session_id, id);
+            // A denial reported after the idle `Stop` must release a command
+            // that `drain` already took to be running.
+            let resolved = self.resolve_active(&key, session_id);
+            self.denied.insert(key);
+            return resolved;
         } else {
             match event {
                 WorkerEvent::PreToolUse { session_id, .. } => (session_id.as_str(), true),
@@ -182,14 +187,19 @@ impl PendingTools {
             let key = call_key(session_id, id);
             self.calls.remove(&key);
             self.denied.remove(&key);
-            match self.active_commands.remove(&key) {
-                Some(call) => vec![WorkerEvent::Notification {
-                    session_id: session_id.to_owned(),
-                    message: format!("{COMMAND_RESOLVED_MARKER} {call}"),
-                }],
-                None => Vec::new(),
-            }
+            self.resolve_active(&key, session_id)
         }
+    }
+
+    fn resolve_active(&mut self, key: &str, session_id: &str) -> Vec<WorkerEvent> {
+        self.active_commands
+            .remove(key)
+            .map(|call| WorkerEvent::Notification {
+                session_id: session_id.to_owned(),
+                message: format!("{COMMAND_RESOLVED_MARKER} {call}"),
+            })
+            .into_iter()
+            .collect()
     }
 
     pub(super) fn drain(&mut self, session_id: &str) -> Vec<WorkerEvent> {

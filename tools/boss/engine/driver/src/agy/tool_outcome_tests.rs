@@ -8,6 +8,9 @@ const SCHEDULE: &str = include_str!("testdata/tool_outcomes_1.6.1/schedule.jsonl
 const BACKGROUND_COMMAND: &str = include_str!("testdata/tool_outcomes_1.6.1/background_command.jsonl");
 const DAEMON_COMMAND: &str = include_str!("testdata/tool_outcomes_1.6.1/daemon_command.jsonl");
 const DENIED_CALLS: &str = include_str!("testdata/tool_outcomes_1.6.1/denied_calls.jsonl");
+const DAEMON_EXITS: &str = include_str!("testdata/tool_outcomes_1.6.1/daemon_exits.jsonl");
+const DAEMON_STOP_FILE: &str = include_str!("testdata/tool_outcomes_1.6.1/daemon_stop_file.jsonl");
+const DAEMON_KILL_REFUSED: &str = include_str!("testdata/tool_outcomes_1.6.1/daemon_kill_refused.jsonl");
 
 fn recorded(capture: &str) -> Vec<Value> {
     capture
@@ -154,4 +157,47 @@ fn unobserved_command_line_is_redacted_and_bounded() {
     assert!(!quoted.contains('\n'));
     assert!(quoted.ends_with("..."), "{quoted}");
     assert_eq!(quoted.chars().count(), 203);
+}
+
+#[test]
+fn a_daemon_that_exits_by_itself_is_observed_before_the_idle_stop() {
+    for capture in [DAEMON_EXITS, DAEMON_STOP_FILE] {
+        assert_eq!(unobserved(&mut stateless(), &recorded(capture)), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn a_daemon_a_later_command_tried_to_kill_is_still_running() {
+    let calls = unobserved(&mut stateless(), &recorded(DAEMON_KILL_REFUSED));
+    let [call] = calls.as_slice() else {
+        panic!("expected one unobserved call, got {calls:?}");
+    };
+    assert!(call.starts_with(crate::agy::RUNNING_COMMAND_TAG), "{call}");
+    assert!(call.contains("while [ ! -f stop ]"), "{call}");
+}
+
+#[test]
+fn a_denial_reported_after_the_idle_stop_releases_the_command() {
+    let events = recorded(DAEMON_COMMAND);
+    let idle = events
+        .iter()
+        .position(|raw| raw["hookEventName"] == "Stop" && raw["fullyIdle"] == true)
+        .unwrap();
+    let mut session = stateless();
+    assert_eq!(unobserved(&mut session, &events[..=idle]).len(), 1);
+    let mut failure = events
+        .iter()
+        .find(|raw| raw["hookEventName"] == "PreToolUse")
+        .unwrap()
+        .clone();
+    failure["hookEventName"] = json!("PostToolUseFailure");
+    failure["error"] = json!("Boss guard denied execution");
+
+    let released = session.normalize_progress_events(&failure).unwrap();
+
+    assert!(
+        matches!(released.first(), Some(WorkerEvent::Notification { message, .. })
+            if message.starts_with(crate::agy::COMMAND_RESOLVED_MARKER)),
+        "{released:?}"
+    );
 }

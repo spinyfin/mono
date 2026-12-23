@@ -1951,7 +1951,9 @@ must not be asked to open one",
                     // no-changes-needed evaluation — see
                     // `codex_unobserved_command::UnobservedCommandTracker`.
                     // Antigravity refused tools use the same read-and-clear
-                    // policy; its permanent audit trail stays visible.
+                    // policy; its permanent audit trail stays visible. The
+                    // exception is a still-running `run_command`, which keeps
+                    // refusing until it exits.
                     if let Some(refusal) = self.refuse_no_op_declaration(&execution) {
                         return on_heap(|| self.nudge_refused_no_op(&execution, refusal)).await;
                     }
