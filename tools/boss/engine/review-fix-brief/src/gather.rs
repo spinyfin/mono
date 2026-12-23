@@ -208,10 +208,12 @@ fn determine_head_freshness(
     root_pr_head_sha: Option<&str>,
     recovered_local_work: bool,
 ) -> HeadFreshness {
-    let raw_observed = execution_head_before
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| root_pr_head_sha.map(str::trim).filter(|s| !s.is_empty()));
+    let live_observed = execution_head_before.map(str::trim).filter(|s| !s.is_empty());
+    let cached_observed = root_pr_head_sha.map(str::trim).filter(|s| !s.is_empty());
+    let (raw_observed, from_live_snapshot) = match live_observed {
+        Some(sha) => (Some(sha), true),
+        None => (cached_observed, false),
+    };
 
     let Some(observed) = raw_observed else {
         if recovered_local_work {
@@ -238,6 +240,14 @@ fn determine_head_freshness(
     if recovered_local_work {
         return HeadFreshness::RecoveredLocalWork {
             observed_head: Some(observed.to_owned()),
+        };
+    }
+
+    if !from_live_snapshot {
+        return HeadFreshness::Unknown {
+            reason: format!(
+                "last recorded PR head matches {reviewed_sha}, but the live PR head was not verified at launch"
+            ),
         };
     }
 
@@ -736,22 +746,18 @@ fn parse_polled_ci_detail(
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
             }
+        }
+    }
+    for check in boss_work_db::parse_stored_ci_checks(Some(raw_json)) {
+        if check.surface.as_deref() == Some("merge_queue") {
             continue;
         }
-        let Some(name) = item
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        if !check.required.unwrap_or(true) {
             continue;
-        };
-        let conclusion = item
-            .get("conclusion")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-        let state = item.get("state").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+        }
+        let name = check.name;
+        let conclusion = check.conclusion.as_deref().unwrap_or("");
+        let state = check.status.as_deref().unwrap_or("");
         let upper = conclusion.to_ascii_uppercase();
         if matches!(upper.as_str(), "SUCCESS" | "NEUTRAL" | "SKIPPED") || state.eq_ignore_ascii_case("passed") {
             *passed_check_count += 1;
@@ -763,7 +769,7 @@ fn parse_polled_ci_detail(
             if !failing_checks.iter().any(|c| c.name == name) {
                 let label = if !conclusion.is_empty() { conclusion } else { "failed" };
                 failing_checks.push(CheckOutcomeSummary {
-                    name: name.to_owned(),
+                    name,
                     status: label.to_owned(),
                 });
             }
@@ -776,7 +782,7 @@ fn parse_polled_ci_detail(
                 "pending"
             };
             pending_checks.push(CheckOutcomeSummary {
-                name: name.to_owned(),
+                name,
                 status: label.to_owned(),
             });
         }

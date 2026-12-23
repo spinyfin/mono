@@ -1872,7 +1872,7 @@ fn ci_json_non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn parse_stored_ci_checks(detail: Option<&str>) -> Vec<boss_protocol::TaskCiCheck> {
+pub fn parse_stored_ci_checks(detail: Option<&str>) -> Vec<boss_protocol::TaskCiCheck> {
     let Some(raw) = detail.map(str::trim).filter(|s| !s.is_empty()) else {
         return Vec::new();
     };

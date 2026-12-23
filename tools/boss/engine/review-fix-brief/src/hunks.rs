@@ -308,46 +308,50 @@ pub fn select_affected_file_hunks(patch: &str, deleted_file: bool, locations: &[
 
     let mut selected = vec![false; parsed_hunks.len()];
     let mut unmatched_locations: Vec<String> = Vec::new();
+    let mut had_any_anchor = false;
 
-    if locations.is_empty() {
-        selected.fill(true);
-    } else {
-        for loc in locations {
-            let anchors = parse_location_anchors(*loc);
-            if anchors.is_empty() {
-                selected.fill(true);
-                continue;
-            }
-            let mut matched_any = false;
-            if !anchors.line_ranges.is_empty() {
-                for (idx, hunk) in parsed_hunks.iter().enumerate() {
-                    if anchors
-                        .line_ranges
-                        .iter()
-                        .any(|&range| hunk.matches_line_range(range, deleted_file))
-                    {
-                        selected[idx] = true;
-                        matched_any = true;
-                    }
+    for loc in locations {
+        let anchors = parse_location_anchors(*loc);
+        if anchors.is_empty() {
+            continue;
+        }
+        had_any_anchor = true;
+        let mut matched_any = false;
+        if !anchors.line_ranges.is_empty() {
+            for (idx, hunk) in parsed_hunks.iter().enumerate() {
+                if anchors
+                    .line_ranges
+                    .iter()
+                    .any(|&range| hunk.matches_line_range(range, deleted_file))
+                {
+                    selected[idx] = true;
+                    matched_any = true;
                 }
-            }
-            if !matched_any && !anchors.symbols.is_empty() {
-                for (idx, hunk) in parsed_hunks.iter().enumerate() {
-                    if anchors.symbols.iter().any(|sym| hunk.matches_symbol(sym)) {
-                        selected[idx] = true;
-                        matched_any = true;
-                    }
-                }
-            }
-            if !matched_any && let Some(raw_loc) = loc.map(str::trim).filter(|s| !s.is_empty()) {
-                if !unmatched_locations.iter().any(|existing| existing == raw_loc) {
-                    unmatched_locations.push(raw_loc.to_owned());
-                }
-                // Fall back to showing the file's changed hunks while explicitly
-                // noting that the cited anchor lies outside the changed hunks.
-                selected.fill(true);
             }
         }
+        if !matched_any && !anchors.symbols.is_empty() {
+            for (idx, hunk) in parsed_hunks.iter().enumerate() {
+                if anchors.symbols.iter().any(|sym| hunk.matches_symbol(sym)) {
+                    selected[idx] = true;
+                    matched_any = true;
+                }
+            }
+        }
+        if !matched_any && let Some(raw_loc) = loc.map(str::trim).filter(|s| !s.is_empty()) {
+            if !unmatched_locations.iter().any(|existing| existing == raw_loc) {
+                unmatched_locations.push(raw_loc.to_owned());
+            }
+            // Fall back to showing the file's changed hunks while explicitly
+            // noting that the cited anchor lies outside the changed hunks.
+            selected.fill(true);
+        }
+    }
+
+    if !had_any_anchor {
+        return FileHunkState::Unavailable {
+            reason: "no line or symbol anchor cited for this file; inspect it directly instead of inlining all hunks"
+                .to_owned(),
+        };
     }
 
     let hunks: Vec<AnchoredHunk> = parsed_hunks

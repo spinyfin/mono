@@ -6,7 +6,9 @@ A living register of every token-reduction experiment: what it is, where it stan
 - **How they are built, assigned and read:** [the experiments design](designs/token-consumption-reduction-experiments.md), section 9 for the list and section 10 for the enable order.
 - **How to start, split, stop and read one:** [the experiments reference](token-experiments.md), which has a full table per experiment.
 
-**As of:** 2026-12-22 15:50 CET, recording retirement to control for `min_review_changed_lines_v2` and `claude_lean_environment_v2`, with both primary switches verified off at the decision. Code removal is pending. Their all-time `boss cost experiment <key>` readouts were taken shortly before switch-off on December 22. Other decisions are unchanged.
+**As of:** 2026-12-23, adding the registered-but-not-started entry for `review_fix_evidence_v1` (ships inert, default off). Decisions and readouts for other experiments are unchanged.
+
+**Previous update:** 2026-12-22 15:50 CET, recording retirement to control for `min_review_changed_lines_v2` and `claude_lean_environment_v2`, with both primary switches verified off at the decision. Code removal is pending. Their all-time `boss cost experiment <key>` readouts were taken shortly before switch-off on December 22. Other decisions are unchanged.
 
 **Previous update:** 2026-12-15 (~00:15 CST), recording the repo owner's decisions on the 2026-12-14 ~23:57 CST readout (`boss cost experiment <key>` and `boss cost review-yield --experiment <key>`). Other sections retain their dated decisions and readouts; figures without a newer date remain the 2026-12-01 20:25 CT all-time readout.
 
@@ -56,6 +58,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `ci_as_build`                      | Adopted (all eligible families)             | Success, approved 2026-12-09                               | Estimated cost/merged family −$1.87; median time to ready −11m 49s; driver mix and arm balance caveats below.                                                                                                       |
 | `ci_watch_guard`                   | Retired (dropped)                           | Dropped (`off`), 2026-12-15                                | Claude-only, 39/34 families: `filed_work` +$4.44 mean / +$0.25 median; next-CI −10 pp; expired waits 16.2% vs 2.7%.                                                                                                 |
 | `codex_reasoning_effort`           | Registered, not started (`off`)             | None                                                       | Codex-only, standard-reasoning effort step-down (−1 notch); ships inert, never enrolled any family.                                                                                                                 |
+| `review_fix_evidence_v1`           | Registered, not started (`off`)             | None                                                       | SHA-pinned review-fix evidence packet for pre-merge review-finding revisions; ships inert, never enrolled any family.                                                                                               |
 | Never enrolled / not started       | `off` or open PR / proposed                 | None                                                       | 11 experiments never enrolled any family (no data); see [Never enrolled any family](#never-enrolled-any-family).                                                                                                    |
 
 ## Registered experiments
@@ -592,13 +595,24 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 - **Outcome so far:** none. The earlier keys `review_guide_single_call` and `review_guide_single_call_v2` did not count the treatment's model call, so their token figures are invalid and must not be used for a decision.
 - **Decision:** none.
 
+<a id="review_fix_evidence_v1"></a>
+
+### `review_fix_evidence_v1`
+
+- **Lane:** `worker_prompt` (priority 190, registered after `blocking_waits`, `ci_fix_detailed_brief`, `ci_as_checkleft` and `containing_project_slim_v2`).
+- **What it is:** injects a SHA-pinned `## Pinned review-fix evidence` packet into pre-merge review-finding revision prompts from local artifacts only (reviewed commit SHA and comparison merge-base, one-line-per-finding anchor index, validated unified diff hunks at the reviewed commit, and recorded CI/check outcomes pinned to that SHA), with explicit stale/unavailable handling and control fallback on missing core provenance. See [`token-experiments.md`](token-experiments.md#review_fix_evidence_v1).
+- **Status:** registered, not started (`off`; ships inert). The repo owner switches `review_fix_evidence_v1` on (with `review_fix_evidence_v1_ab_split` default on and `token_experiments` on) to start the split.
+- **Outcome so far:** none.
+- **Decision:** none.
+
 <a id="never-enrolled-any-family"></a>
 
 ## Never enrolled any family (no data)
 
-These ten experiments have never enrolled any family (no data):
+These eleven experiments have never enrolled any family (no data):
 
 - `codex_reasoning_effort` (registered, not started; see [above](#codex_reasoning_effort))
+- `review_fix_evidence_v1` (registered, not started; see [above](#review_fix_evidence_v1))
 - `ci_fix_standard_tier_v2` (registered, `off`; see [above](#ci_fix_standard_tier_v2))
 - `post_merge_size_eligibility` (designed, not started)
 - `post_merge_followup_bar` (designed, not started)
