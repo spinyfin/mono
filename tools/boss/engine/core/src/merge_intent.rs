@@ -508,6 +508,12 @@ enum Settled {
 /// A queue-rejection badge can outlive its cause. Settle once the card
 /// would otherwise be Ready, preserving every CI, revision and AI-review gate.
 fn review_section_allows_settle(task: &Task, strip_any_queue_marker: bool) -> bool {
+    if matches!(
+        task.ai_review_state.as_deref(),
+        Some(crate::work::AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS | crate::work::AI_REVIEW_STATE_NOT_REVIEWED)
+    ) {
+        return false;
+    }
     if task.merge_queue_state.as_deref() == Some("resolving_conflicts")
         || (strip_any_queue_marker && task.merge_queue_state.is_some())
     {

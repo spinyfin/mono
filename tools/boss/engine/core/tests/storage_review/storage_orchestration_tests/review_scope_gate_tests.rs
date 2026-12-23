@@ -1078,3 +1078,55 @@ fn delta_round_two_reemitting_held_finding_mints_no_revision_and_keeps_one_decis
     let stats = db.review_scope_stats(&Default::default()).unwrap();
     assert_eq!(stats.totals.findings_held, 1);
 }
+
+#[test]
+fn deferred_scope_high_scope_expanding_verdict_raises_decision_question_and_no_revision() {
+    let (_dir, db) = open_db();
+    let payload = |batch_id: &str, head_sha: &str| {
+        serde_json::json!({
+            "batch_id": batch_id,
+            "verdict": {
+                "batch_id": batch_id,
+                "pr_url": super::PR_URL,
+                "target_sha": head_sha,
+                "phase": "pre_merge",
+                "summary": "One high deferred_scope finding held for human decision.",
+                "revision_warranted": false,
+                "findings": [{
+                    "id": "C1",
+                    "severity": "high",
+                    "category": "deferred_scope",
+                    "confidence": "high",
+                    "file": "src/lib.rs",
+                    "location": "10",
+                    "title": "Undeclared deferral",
+                    "detail": "Item deferred without a proposal; it is held for a human decision.",
+                    "sources": ["claude-1"],
+                    "scope_expanding": true,
+                    "scope_reason": "A"
+                }],
+                "rejected": []
+            }
+        })
+        .to_string()
+    };
+    let (root_id, proposal_id) = stage_verdict(&db, "head-ds", payload, "deferred-scope-high");
+    assert!(
+        apply_verdict(&db, &proposal_id, &open_head("head-ds"))
+            .unwrap()
+            .is_none(),
+        "scope-expanding deferred_scope/high must not mint a revision"
+    );
+    let decision_id = live_scope_decision_id(&db, &root_id).expect("must raise a scope-decision chore");
+    let decision = read_task(&db, &decision_id);
+    assert_eq!(decision.status, TaskStatus::Blocked);
+    assert_eq!(decision.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert_eq!(
+        decision.review_section,
+        Some(boss_protocol::ReviewSection::NeedsAttention)
+    );
+    assert!(decision.operator_question.is_some());
+    let verdict = db.latest_review_verdict(&root_id).unwrap().unwrap();
+    assert_eq!(verdict.gate_outcome, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS);
+    assert!(verdict.revision_task_id.is_none());
+}

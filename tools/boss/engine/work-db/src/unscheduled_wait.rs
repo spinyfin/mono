@@ -970,6 +970,25 @@ fn name_focus_held_reviews(
     Ok(())
 }
 
+/// Actionable caption when the current head has review findings that did not
+/// produce a pending or owed revision, so a person must read them before merging.
+pub(crate) fn findings_review_wait_label(findings_count: Option<i64>) -> String {
+    match findings_count {
+        Some(1) => "1 review finding to read before merging".to_owned(),
+        Some(n) if n > 1 => format!("{n} review findings to read before merging"),
+        _ => "review findings to read before merging".to_owned(),
+    }
+}
+
+/// Actionable caption when the current head has review findings held on an
+/// unanswered scope-decision chore in Needs Attention.
+pub(crate) fn held_scope_decision_wait_label(count: i64) -> String {
+    match count {
+        1 => "1 review finding held for your decision in Needs Attention".to_owned(),
+        n => format!("{n} review findings held for your decision in Needs Attention"),
+    }
+}
+
 /// An item in review, or one whose latest run is parked waiting for review:
 /// which of a human, a review batch, a findings revision, a review
 /// reservation or the merge it is waiting for.
@@ -1192,6 +1211,7 @@ fn classify_review(
                         TaskStatus::Todo | TaskStatus::Active | TaskStatus::Blocked
                     )
             });
+        let revision_owed = review.is_some_and(|review| review.revision_owed);
         let merge_request_authorizes = merge_request_authorized_roots.contains(&roots[&task.id]);
         if let Some(label) = match outcome {
             Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP) if !merge_request_authorizes => {
@@ -1205,13 +1225,17 @@ fn classify_review(
             name_composed(waits, task, HUMAN_REVIEW, label.to_owned(), true, None);
         } else if human.contains(&task.id) && !merge_request_authorizes {
             name(waits, task, HUMAN_REVIEW);
-        } else if revision_pending {
+        } else if revision_pending || revision_owed {
             name(waits, task, DISPATCH_WAIT_REASON_REVISION_PENDING);
             walk_ids.push((task.id.as_str(), roots[&task.id].as_str()));
-        } else if task.review_required_state.as_deref() == Some("changes_requested")
-            || review.is_some_and(|review| review.state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS)
-        {
+        } else if task.review_required_state.as_deref() == Some("changes_requested") {
             name(waits, task, HUMAN_REVIEW);
+        } else if let Some(review) = review.filter(|review| review.state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS) {
+            let label = match review.open_scope_decision_count {
+                held if held > 0 => held_scope_decision_wait_label(held),
+                _ => findings_review_wait_label(review.findings_count),
+            };
+            name_composed(waits, task, HUMAN_REVIEW, label, true, None);
         } else if review.is_some_and(|review| {
             matches!(
                 review.state,

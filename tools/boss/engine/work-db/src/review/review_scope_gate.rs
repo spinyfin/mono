@@ -113,6 +113,129 @@ pub(crate) fn migrate_review_scope_decision_merge_hold(conn: &Connection) -> Res
     Ok(())
 }
 
+pub(crate) const BACKFILL_MISSING_SCOPE_DECISIONS_MIGRATION_ID: &str =
+    "20261223_1600_backfill_missing_scope_gate_decisions";
+
+/// Repair existing/older `in_review` PR cards whose current-head verdict
+/// recorded `completed_with_findings` with no revision and whose applied
+/// `review_verdict` proposal contains `scope_expanding` findings that have no
+/// `pr_review_scope_decisions` row and no live scope-decision chore yet.
+/// Idempotent on `pr_review:scope:<cycle_root_id>:<proposal_id>`.
+pub(crate) fn migrate_backfill_missing_scope_decisions(conn: &Connection) -> Result<()> {
+    for table in [
+        "pr_review_scope_decisions",
+        "pr_review_verdicts",
+        "worker_proposals",
+        "operator_questions",
+    ] {
+        if !crate::schema_init::table_exists(conn, table)? {
+            return Ok(());
+        }
+    }
+    struct Candidate {
+        cycle_root_id: String,
+        proposal_id: String,
+        pr_number: i64,
+        pr_url: String,
+        payload_json: String,
+    }
+    let mut stmt = conn.prepare(
+        "SELECT root.id, v.proposal_id, COALESCE(b.pr_number, root.origin_pr_number, 0),
+                COALESCE(NULLIF(b.pr_url, ''), root.pr_url), wp.payload_json
+         FROM tasks root
+         JOIN pr_review_verdicts v ON v.work_item_id = root.id
+         JOIN worker_proposals wp ON wp.id = v.proposal_id
+         LEFT JOIN pr_review_batches b ON b.id = v.batch_id
+         WHERE root.deleted_at IS NULL
+           AND root.kind != 'revision'
+           AND root.status IN ('in_review', 'blocked')
+           AND NULLIF(root.pr_url, '') IS NOT NULL
+           AND v.head_sha = NULLIF(root.pr_head_sha, '')
+           AND v.gate_outcome = ?1
+           AND v.revision_task_id IS NULL
+           AND wp.kind = 'review_verdict'
+           AND wp.state = 'applied'
+           AND NOT EXISTS (
+               SELECT 1 FROM tasks d
+               WHERE d.created_via = 'pr_review:scope:' || root.id || ':' || v.proposal_id
+                 AND d.deleted_at IS NULL
+           )
+         ORDER BY v.created_at DESC, v.id DESC",
+    )?;
+    let candidates: Vec<Candidate> = stmt
+        .query_map(params![REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS], |row| {
+            Ok(Candidate {
+                cycle_root_id: row.get(0)?,
+                proposal_id: row.get(1)?,
+                pr_number: row.get(2)?,
+                pr_url: row.get(3)?,
+                payload_json: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+
+    let mut seen = HashSet::new();
+    for candidate in candidates {
+        if !seen.insert((candidate.cycle_root_id.clone(), candidate.proposal_id.clone())) {
+            continue;
+        }
+        let payload = match serde_json::from_str::<boss_protocol::ReviewVerdictProposalPayload>(&candidate.payload_json)
+        {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::warn!(
+                    proposal_id = %candidate.proposal_id,
+                    cycle_root_id = %candidate.cycle_root_id,
+                    ?error,
+                    "scope-gate backfill: skipping unparseable review_verdict proposal payload"
+                );
+                continue;
+            }
+        };
+        let verdict = match serde_json::from_value::<boss_pr_review::SupervisorVerdict>(payload.verdict) {
+            Ok(verdict) => verdict,
+            Err(error) => {
+                tracing::warn!(
+                    proposal_id = %candidate.proposal_id,
+                    cycle_root_id = %candidate.cycle_root_id,
+                    ?error,
+                    "scope-gate backfill: skipping unparseable SupervisorVerdict"
+                );
+                continue;
+            }
+        };
+        let suppressed = suppressed_keys_for_cycle(conn, &candidate.cycle_root_id, Some(&candidate.proposal_id))?;
+        let scoped = partition_findings(&verdict.findings, &suppressed).scoped;
+        if scoped.is_empty() {
+            continue;
+        }
+        let Some(origin) = query_task(conn, &candidate.cycle_root_id)? else {
+            continue;
+        };
+        let pr_number = if candidate.pr_number > 0 {
+            candidate.pr_number
+        } else {
+            stored_pr_number(&candidate.pr_url).unwrap_or(0)
+        };
+        let tx = conn.unchecked_transaction()?;
+        raise_review_scope_gate_decision_in_tx(
+            &tx,
+            &origin,
+            ScopeDecisionRound {
+                cycle_root_id: &candidate.cycle_root_id,
+                proposal_id: &candidate.proposal_id,
+                holds_merge_intent: true,
+            },
+            pr_number,
+            &candidate.pr_url,
+            &scoped,
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 /// Remove legacy display-only bindings; the question subject retains the link.
 pub(crate) fn migrate_scope_chore_bindings(conn: &Connection) -> Result<()> {
     conn.execute(
@@ -750,6 +873,127 @@ fn insert_scope_question(
     Ok(preserved)
 }
 
+fn raise_review_scope_gate_decision_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    origin: &Task,
+    round: ScopeDecisionRound<'_>,
+    pr_number: i64,
+    pr_url: &str,
+    findings: &[ConsolidatedFinding],
+) -> Result<(Task, Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>)> {
+    let ScopeDecisionRound {
+        cycle_root_id,
+        proposal_id,
+        holds_merge_intent,
+    } = round;
+    anyhow::ensure!(
+        !findings.is_empty(),
+        "scope-gate decision requires at least one finding"
+    );
+    let created_via = created_via_for_decision(cycle_root_id, proposal_id);
+    if let Some(existing) = live_task_for_created_via(tx, &created_via)? {
+        return Ok((existing, Vec::new()));
+    }
+    let ids = canonical_finding_ids(findings);
+    // The work item that owns the PR is the cycle root; fall back to the
+    // task the review ran against if the root row cannot be read.
+    let owner = query_task(tx, cycle_root_id)?.unwrap_or_else(|| origin.clone());
+    let pr_title = recorded_pr_title(tx, &[origin.id.as_str(), cycle_root_id])?;
+    let name = decision_title(pr_number, pr_title.as_deref().unwrap_or(&owner.name));
+    let question_text = question_text(pr_number, findings.len());
+    // Task reads include the inherited product repository. Only copy an
+    // actual task override; resubmitting an inherited URL is rejected.
+    let repo_override = if query_product(tx, &origin.product_id)?
+        .and_then(|product| product.repo_remote_url)
+        .is_some_and(|url| !url.trim().is_empty())
+    {
+        None
+    } else {
+        origin.repo_remote_url.clone()
+    };
+    let chore = insert_chore_with_project_in_tx(
+        tx,
+        CreateChoreInput::builder()
+            .product_id(origin.product_id.clone())
+            .name(name)
+            .description(decision_chore_description(findings)?)
+            .created_via(created_via)
+            .autostart(false)
+            .force_duplicate(true)
+            .maybe_origin_task_short_id(owner.short_id)
+            .origin_pr_number(pr_number)
+            .maybe_repo_remote_url(repo_override)
+            .build(),
+        origin.project_id.as_deref(),
+    )?;
+    let now = now_string();
+    let raised_at = now.parse::<i64>().unwrap_or(0);
+    let review_round = origin.review_cycle.saturating_add(1);
+    for (finding_id, finding) in ids.iter().zip(findings) {
+        let scope_reason = finding.scope_reason.as_deref().unwrap_or("A");
+        let (trigger_a, trigger_b, trigger_c, trigger_d) = trigger_flags(scope_reason);
+        tx.execute(
+            "INSERT OR IGNORE INTO pr_review_scope_decisions
+             (id, product_id, work_item_id, decision_task_id, proposal_id, pr_number, review_round,
+              finding_id, finding_file, finding_title, finding_key, severity, scope_reason,
+              trigger_a, trigger_b, trigger_c, trigger_d, answer, raised_at, answered_at, pr_url, pr_title,
+              holds_merge_intent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL, ?20, ?21, ?22)",
+            params![
+                next_id("rsd"),
+                origin.product_id,
+                cycle_root_id,
+                chore.id,
+                proposal_id,
+                pr_number,
+                review_round,
+                finding_id,
+                finding.file.trim(),
+                finding.title.trim(),
+                finding_identity_key(&finding.file, &finding.title),
+                finding.severity.as_str(),
+                scope_reason,
+                trigger_a,
+                trigger_b,
+                trigger_c,
+                trigger_d,
+                ANSWER_UNANSWERED,
+                raised_at,
+                non_empty(pr_url),
+                pr_title.as_deref().and_then(non_empty),
+                holds_merge_intent,
+            ],
+        )?;
+    }
+    let execution = insert_execution(
+        tx,
+        CreateExecutionInput::builder()
+            .work_item_id(chore.id.clone())
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Cancelled)
+            .finished_at(now)
+            .build(),
+    )?;
+    let question = OperatorQuestion {
+        text: question_text.clone(),
+        answer_type: scope_answer_type(
+            findings,
+            &ids,
+            OperatorQuestionSubject {
+                pr_number: Some(pr_number),
+                pr_url: non_empty(pr_url),
+                work_item_id: Some(owner.id.clone()),
+                work_item_name: non_empty(&owner.name),
+            },
+        ),
+        explanation: question_explanation(findings.len()),
+    };
+    let attentions = insert_scope_question(tx, &chore.id, &execution.id, proposal_id, &question)?;
+    park_decision_chore(tx, &chore.id, &question_text)?;
+    let parked = query_task(tx, &chore.id)?.context("missing scope-gate chore after park")?;
+    Ok((parked, attentions))
+}
+
 fn park_decision_chore(conn: &Connection, item_id: &str, question: &str) -> Result<()> {
     crate::task_status_audit::execute(
         conn,
@@ -1126,120 +1370,11 @@ impl WorkDb {
         pr_url: &str,
         findings: &[ConsolidatedFinding],
     ) -> Result<(Task, Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>)> {
-        let ScopeDecisionRound {
-            cycle_root_id,
-            proposal_id,
-            holds_merge_intent,
-        } = round;
-        anyhow::ensure!(
-            !findings.is_empty(),
-            "scope-gate decision requires at least one finding"
-        );
-        let created_via = created_via_for_decision(cycle_root_id, proposal_id);
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(existing) = live_task_for_created_via(&tx, &created_via)? {
-            return Ok((existing, Vec::new()));
-        }
-        let ids = canonical_finding_ids(findings);
-        // The work item that owns the PR is the cycle root; fall back to the
-        // task the review ran against if the root row cannot be read.
-        let owner = query_task(&tx, cycle_root_id)?.unwrap_or_else(|| origin.clone());
-        let pr_title = recorded_pr_title(&tx, &[origin.id.as_str(), cycle_root_id])?;
-        let name = decision_title(pr_number, pr_title.as_deref().unwrap_or(&owner.name));
-        let question_text = question_text(pr_number, findings.len());
-        // Task reads include the inherited product repository. Only copy an
-        // actual task override; resubmitting an inherited URL is rejected.
-        let repo_override = if query_product(&tx, &origin.product_id)?
-            .and_then(|product| product.repo_remote_url)
-            .is_some_and(|url| !url.trim().is_empty())
-        {
-            None
-        } else {
-            origin.repo_remote_url.clone()
-        };
-        let chore = insert_chore_with_project_in_tx(
-            &tx,
-            CreateChoreInput::builder()
-                .product_id(origin.product_id.clone())
-                .name(name)
-                .description(decision_chore_description(findings)?)
-                .created_via(created_via)
-                .autostart(false)
-                .force_duplicate(true)
-                .maybe_origin_task_short_id(owner.short_id)
-                .origin_pr_number(pr_number)
-                .maybe_repo_remote_url(repo_override)
-                .build(),
-            origin.project_id.as_deref(),
-        )?;
-        let now = now_string();
-        let raised_at = now.parse::<i64>().unwrap_or(0);
-        let review_round = origin.review_cycle.saturating_add(1);
-        for (finding_id, finding) in ids.iter().zip(findings) {
-            let scope_reason = finding.scope_reason.as_deref().unwrap_or("A");
-            let (trigger_a, trigger_b, trigger_c, trigger_d) = trigger_flags(scope_reason);
-            tx.execute(
-                "INSERT OR IGNORE INTO pr_review_scope_decisions
-                 (id, product_id, work_item_id, decision_task_id, proposal_id, pr_number, review_round,
-                  finding_id, finding_file, finding_title, finding_key, severity, scope_reason,
-                  trigger_a, trigger_b, trigger_c, trigger_d, answer, raised_at, answered_at, pr_url, pr_title,
-                  holds_merge_intent)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL, ?20, ?21, ?22)",
-                params![
-                    next_id("rsd"),
-                    origin.product_id,
-                    cycle_root_id,
-                    chore.id,
-                    proposal_id,
-                    pr_number,
-                    review_round,
-                    finding_id,
-                    finding.file.trim(),
-                    finding.title.trim(),
-                    finding_identity_key(&finding.file, &finding.title),
-                    finding.severity.as_str(),
-                    scope_reason,
-                    trigger_a,
-                    trigger_b,
-                    trigger_c,
-                    trigger_d,
-                    ANSWER_UNANSWERED,
-                    raised_at,
-                    non_empty(pr_url),
-                    pr_title.as_deref().and_then(non_empty),
-                    holds_merge_intent,
-                ],
-            )?;
-        }
-        let execution = insert_execution(
-            &tx,
-            CreateExecutionInput::builder()
-                .work_item_id(chore.id.clone())
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Cancelled)
-                .finished_at(now)
-                .build(),
-        )?;
-        let question = OperatorQuestion {
-            text: question_text.clone(),
-            answer_type: scope_answer_type(
-                findings,
-                &ids,
-                OperatorQuestionSubject {
-                    pr_number: Some(pr_number),
-                    pr_url: non_empty(pr_url),
-                    work_item_id: Some(owner.id.clone()),
-                    work_item_name: non_empty(&owner.name),
-                },
-            ),
-            explanation: question_explanation(findings.len()),
-        };
-        let attentions = insert_scope_question(&tx, &chore.id, &execution.id, proposal_id, &question)?;
-        park_decision_chore(&tx, &chore.id, &question_text)?;
-        let parked = query_task(&tx, &chore.id)?.context("missing scope-gate chore after park")?;
+        let raised = raise_review_scope_gate_decision_in_tx(&tx, origin, round, pr_number, pr_url, findings)?;
         tx.commit()?;
-        Ok((parked, attentions))
+        Ok(raised)
     }
 
     pub(crate) fn answer_review_scope_gate_in_tx(

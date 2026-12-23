@@ -8,13 +8,43 @@
 //! given and never re-derives it.
 
 use boss_engine_board_gesture::BoardRow;
-use boss_protocol::{BoardColumn, ReviewSection, Task, TaskKind, TaskStatus};
+use boss_engine_storage_values::dispatch_wait::actor_for_wait_reason;
+use boss_protocol::{
+    BoardColumn, NEXT_ACTOR_BOSS, NEXT_ACTOR_EXTERNAL, NEXT_ACTOR_HUMAN, ReviewSection, Task, TaskKind, TaskRuntime,
+    TaskStatus,
+};
 use std::collections::{HashMap, HashSet};
 
 use crate::{
     AI_REVIEW_STATE_NOT_REVIEWED, AI_REVIEW_STATE_REVIEW_QUEUED, AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS,
-    AI_REVIEW_STATE_REVIEWING, Connection, Result,
+    AI_REVIEW_STATE_REVIEWING, Connection, REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP, REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+    Result,
 };
+
+/// Who `unscheduled_wait` determined acts next on a Review card. Sharing this
+/// decision keeps `review_section` and the wait caption consistent: a card
+/// waiting on a person must never be grouped under `Pending`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewNextActor {
+    Human,
+    EngineOrExternal,
+    Unspecified,
+}
+
+impl ReviewNextActor {
+    fn from_runtime(runtime: Option<&TaskRuntime>) -> Self {
+        let actor = runtime.and_then(|rt| {
+            rt.next_actor
+                .as_deref()
+                .or_else(|| rt.dispatch_wait_reason.as_deref().map(actor_for_wait_reason))
+        });
+        match actor {
+            Some(NEXT_ACTOR_HUMAN) => Self::Human,
+            Some(NEXT_ACTOR_BOSS | NEXT_ACTOR_EXTERNAL) => Self::EngineOrExternal,
+            _ => Self::Unspecified,
+        }
+    }
+}
 
 /// Resolve the Review-column section of `task`, or `None` when the row is not
 /// a Review-lane card (its board position is some other column, or it sits in
@@ -40,6 +70,7 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
         task,
         task.has_in_progress_revision && !task.in_revision_blocked_only,
         true,
+        ReviewNextActor::Unspecified,
     )
 }
 
@@ -47,6 +78,7 @@ fn classify_review_section_for_family(
     task: &Task,
     family_writer_live: bool,
     owner_question_priority: bool,
+    wait_next_actor: ReviewNextActor,
 ) -> Option<ReviewSection> {
     let writer_live = family_writer_live || (task.has_in_progress_revision && !task.in_revision_blocked_only);
     if has_open_owner_question(task) {
@@ -88,19 +120,43 @@ fn classify_review_section_for_family(
     if task.has_in_progress_revision {
         return Some(ReviewSection::InRevision);
     }
+    let ai_state = task.ai_review_state.as_deref();
     if matches!(
-        task.ai_review_state.as_deref(),
+        ai_state,
         Some(AI_REVIEW_STATE_REVIEWING | AI_REVIEW_STATE_REVIEW_QUEUED)
     ) {
         return Some(ReviewSection::AiReview);
     }
-    if matches!(
-        task.ai_review_state.as_deref(),
-        Some(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS | AI_REVIEW_STATE_NOT_REVIEWED)
-    ) {
+    let skip_outcome = task
+        .ai_review_badge
+        .as_ref()
+        .and_then(|badge| badge.skip_gate_outcome.as_deref())
+        .is_some_and(|outcome| {
+            matches!(
+                outcome,
+                REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP | REVIEW_GATE_OUTCOME_SKIPPED_NOOP
+            )
+        });
+    // Keep Pending only while the engine still owes a revision or a verdict.
+    // When `unscheduled_wait` already determined who acts next, follow it so
+    // a card waiting for a person can never sit in Pending.
+    let engine_owes_review_step = match (ai_state, wait_next_actor) {
+        (Some(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS), ReviewNextActor::EngineOrExternal) => true,
+        (Some(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS), ReviewNextActor::Unspecified) => {
+            task.ai_review_findings_revision_id.is_some()
+        }
+        (Some(AI_REVIEW_STATE_NOT_REVIEWED), ReviewNextActor::Human) => false,
+        (Some(AI_REVIEW_STATE_NOT_REVIEWED), ReviewNextActor::EngineOrExternal) => true,
+        (Some(AI_REVIEW_STATE_NOT_REVIEWED), ReviewNextActor::Unspecified) => !skip_outcome,
+        _ => false,
+    };
+    if engine_owes_review_step {
         return Some(ReviewSection::Pending);
     }
     if task.ready_for_review || is_conflicting_ready(task) {
+        return Some(ReviewSection::Ready);
+    }
+    if wait_next_actor == ReviewNextActor::Human {
         return Some(ReviewSection::Ready);
     }
     Some(ReviewSection::Pending)
@@ -120,6 +176,15 @@ pub fn would_be_ready_without_queue_rejection(task: &Task) -> bool {
     without_rejection.merge_blocking_state = None;
     without_rejection.ready_for_review = is_ready_ignoring_mergeability(&without_rejection)
         && without_rejection.pr_mergeable_state.as_deref() == Some("mergeable");
+    // Unresolved review findings or unreviewed heads must never auto-settle a
+    // standing merge request even when no engine revision is owed (so the card
+    // sits in Ready for a person to act on them).
+    if matches!(
+        without_rejection.ai_review_state.as_deref(),
+        Some(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS | AI_REVIEW_STATE_NOT_REVIEWED)
+    ) {
+        return false;
+    }
     classify_review_section(&without_rejection) == Some(ReviewSection::Ready)
 }
 
@@ -141,7 +206,12 @@ fn is_conflicting_ready(task: &Task) -> bool {
 
 /// Set `review_section` on every task and chore. Called by `get_work_tree`
 /// and by the single-row projection path after the attaches it reads.
-pub(crate) fn attach_review_section(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]) {
+pub(crate) fn attach_review_section(
+    conn: &Connection,
+    tasks: &mut [Task],
+    chores: &mut [Task],
+    runtimes: &HashMap<&str, &TaskRuntime>,
+) {
     let budgets = crate::review_section_reason::product_ci_budgets(conn, tasks, chores).unwrap_or_else(|error| {
         tracing::warn!(?error, "Review card CI budget lookup failed");
         Default::default()
@@ -163,11 +233,13 @@ pub(crate) fn attach_review_section(conn: &Connection, tasks: &mut [Task], chore
             .ci_attempt_budget
             .or_else(|| budgets.get(&task.product_id).copied())
             .map(crate::blocking::clamp_ci_budget);
+        let wait_next_actor = ReviewNextActor::from_runtime(runtimes.get(task.id.as_str()).copied());
         attach_review_card_for_family(
             task,
             budget,
             family_writer_live.contains(&task.id),
             owner_question_priority,
+            wait_next_actor,
         );
     }
 }
@@ -261,7 +333,7 @@ fn revision_implementation_writers(conn: &Connection, tasks: &[Task]) -> Result<
 
 #[cfg(test)]
 fn attach_review_card(task: &mut Task, ci_budget: Option<i64>) {
-    attach_review_card_for_family(task, ci_budget, false, true);
+    attach_review_card_for_family(task, ci_budget, false, true, ReviewNextActor::Unspecified);
 }
 
 fn attach_review_card_for_family(
@@ -269,8 +341,10 @@ fn attach_review_card_for_family(
     ci_budget: Option<i64>,
     family_writer_live: bool,
     owner_question_priority: bool,
+    wait_next_actor: ReviewNextActor,
 ) {
-    task.review_section = classify_review_section_for_family(task, family_writer_live, owner_question_priority);
+    task.review_section =
+        classify_review_section_for_family(task, family_writer_live, owner_question_priority, wait_next_actor);
     if has_open_owner_question(task) && task.review_section == Some(ReviewSection::NeedsAttention) {
         task.board_folded_revision = false;
     }
@@ -385,13 +459,387 @@ mod tests {
     }
 
     #[test]
-    fn idle_review_states_are_pending_not_ai_review_or_ready() {
-        for state in ["not_reviewed", "reviewed_with_findings"] {
+    fn idle_review_states_separate_owed_work_from_settled_findings() {
+        assert_eq!(
+            classify_review_section(&with_ai_state(ready_card(), "not_reviewed")),
+            Some(ReviewSection::Pending)
+        );
+        assert_eq!(
+            classify_review_section(&with_ai_state(ready_card(), "reviewed_with_findings")),
+            Some(ReviewSection::Ready)
+        );
+        let mut with_revision = with_ai_state(ready_card(), "reviewed_with_findings");
+        with_revision.ai_review_findings_revision_id = Some("rev1".to_owned());
+        assert_eq!(classify_review_section(&with_revision), Some(ReviewSection::Pending));
+    }
+
+    #[test]
+    fn settled_findings_on_deferred_conflict_card_is_ready_with_warning_preserved() {
+        let mut t = with_ai_state(ready_card(), "reviewed_with_findings");
+        t.pr_mergeable_state = Some("conflicting".to_owned());
+        t.conflict_resolution_deferred = true;
+        t.review_required_state = Some("unknown".to_owned());
+        t.ready_for_review = false;
+        t.ai_review_badge = Some(Box::new(boss_protocol::AiReviewBadge {
+            label: "AI review: 3 findings".to_owned(),
+            system_image: "exclamationmark.circle.fill".to_owned(),
+            tooltip: "AI review found issues on the current PR head.".to_owned(),
+            last_review: None,
+            tooltip_after_review: None,
+            findings_markdown: Some("3 findings".to_owned()),
+            finding_count: Some(3),
+            findings_revision_title: None,
+            findings_revision_status: None,
+            severity_counts: None,
+            skip_gate_outcome: None,
+            non_blocking_routing: None,
+        }));
+        t.merge_blocking_state = Some(Box::new(boss_protocol::MergeBlockingState {
+            kind: boss_protocol::MERGE_BLOCKING_KIND_CONFLICT.to_owned(),
+            badge_label: "Conflict".to_owned(),
+            status_line: "Pull request has merge conflicts; resolution waits for a merge request".to_owned(),
+            tooltip: "Resolution waits until someone asks to merge.".to_owned(),
+            next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
+            next_step: Some(
+                "Your action: request a merge when you are ready for Boss to resolve conflicts.".to_owned(),
+            ),
+            popover_title: None,
+            conflict_fix_failed: false,
+            active_revision_id: None,
+        }));
+        assert_eq!(
+            classify_review_section_for_family(&t, false, true, ReviewNextActor::Human),
+            Some(ReviewSection::Ready)
+        );
+        assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
+        assert_eq!(
+            t.ai_review_badge.as_ref().and_then(|b| b.finding_count),
+            Some(3),
+            "findings warning stays on the Ready card"
+        );
+        assert!(
+            !would_be_ready_without_queue_rejection(&t),
+            "settled findings must stay gated off from automatic merge-intent settle"
+        );
+    }
+
+    #[test]
+    fn settled_findings_with_no_revision_is_ready_for_mergeable_and_conflicting() {
+        for (mergeable, deferred) in [("mergeable", false), ("conflicting", true), ("conflicting", false)] {
+            let mut t = with_ai_state(ready_card(), "reviewed_with_findings");
+            t.pr_mergeable_state = Some(mergeable.to_owned());
+            t.conflict_resolution_deferred = deferred;
+            t.ready_for_review = mergeable == "mergeable";
             assert_eq!(
-                classify_review_section(&with_ai_state(ready_card(), state)),
-                Some(ReviewSection::Pending)
+                classify_review_section_for_family(&t, false, true, ReviewNextActor::Human),
+                Some(ReviewSection::Ready),
+                "mergeable={mergeable}, deferred={deferred}"
+            );
+            assert_eq!(
+                classify_review_section_for_family(&t, false, true, ReviewNextActor::EngineOrExternal),
+                Some(ReviewSection::Pending),
+                "engine-owed revision stays Pending for mergeable={mergeable}, deferred={deferred}"
             );
         }
+    }
+
+    #[test]
+    fn not_reviewed_separates_owed_review_from_human_decision() {
+        let owed = with_ai_state(ready_card(), "not_reviewed");
+        assert_eq!(
+            classify_review_section_for_family(&owed, false, true, ReviewNextActor::EngineOrExternal),
+            Some(ReviewSection::Pending)
+        );
+        assert_eq!(
+            classify_review_section_for_family(&owed, false, true, ReviewNextActor::Human),
+            Some(ReviewSection::Ready)
+        );
+        for outcome in [REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP, REVIEW_GATE_OUTCOME_SKIPPED_NOOP] {
+            let mut skipped = with_ai_state(ready_card(), "not_reviewed");
+            skipped.ai_review_badge = Some(Box::new(boss_protocol::AiReviewBadge {
+                label: "Not reviewed".to_owned(),
+                system_image: "questionmark.circle".to_owned(),
+                tooltip: String::new(),
+                last_review: None,
+                tooltip_after_review: None,
+                findings_markdown: None,
+                finding_count: None,
+                findings_revision_title: None,
+                findings_revision_status: None,
+                severity_counts: None,
+                skip_gate_outcome: Some(outcome.to_owned()),
+                non_blocking_routing: None,
+            }));
+            assert_eq!(
+                classify_review_section(&skipped),
+                Some(ReviewSection::Ready),
+                "skip_gate_outcome={outcome}"
+            );
+        }
+    }
+
+    #[test]
+    fn human_next_actor_never_lands_in_pending() {
+        for ai_state in [
+            None,
+            Some("not_reviewed"),
+            Some("reviewed_with_findings"),
+            Some("reviewed_all_clear"),
+            Some("reviewed_clean_pending"),
+            Some("review_not_required"),
+            Some("reviewing"),
+            Some("review_queued"),
+        ] {
+            for ci in [
+                None,
+                Some("in_progress"),
+                Some("unknown"),
+                Some("success"),
+                Some("fail"),
+            ] {
+                for mergeable in [None, Some("unknown"), Some("mergeable"), Some("conflicting")] {
+                    for deferred in [false, true] {
+                        for findings_rev in [None, Some("rev1")] {
+                            let mut t = ready_card();
+                            t.ai_review_state = ai_state.map(str::to_owned);
+                            t.ci_required_state = ci.map(str::to_owned);
+                            t.pr_mergeable_state = mergeable.map(str::to_owned);
+                            t.conflict_resolution_deferred = deferred;
+                            t.ai_review_findings_revision_id = findings_rev.map(str::to_owned);
+                            t.ready_for_review = ci == Some("success") && mergeable == Some("mergeable");
+                            let section = classify_review_section_for_family(&t, false, true, ReviewNextActor::Human);
+                            assert_ne!(
+                                section,
+                                Some(ReviewSection::Pending),
+                                "human next_actor landed in Pending for ai={ai_state:?} ci={ci:?} mergeable={mergeable:?} deferred={deferred} rev={findings_rev:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn findings_review_wait_label_names_action_and_count() {
+        assert_eq!(
+            crate::unscheduled_wait::findings_review_wait_label(Some(1)),
+            "1 review finding to read before merging"
+        );
+        assert_eq!(
+            crate::unscheduled_wait::findings_review_wait_label(Some(3)),
+            "3 review findings to read before merging"
+        );
+        assert_eq!(
+            crate::unscheduled_wait::findings_review_wait_label(None),
+            "review findings to read before merging"
+        );
+        assert_eq!(
+            crate::unscheduled_wait::findings_review_wait_label(Some(0)),
+            "review findings to read before merging"
+        );
+    }
+
+    #[test]
+    fn batched_findings_without_revision_is_ready_and_legacy_unbatched_stays_pending() {
+        let dir = std::env::temp_dir().join(format!(
+            "boss-review-section-verdict-{}-{}",
+            std::process::id(),
+            boss_engine_utils::epoch_time::now_epoch_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.join("work.db")).unwrap();
+        let product = crate::test_support::create_test_product(&db);
+        let settled = crate::test_support::create_test_chore(&db, &product.id, "settled findings");
+        let failed = crate::test_support::create_test_chore(&db, &product.id, "failed revision creation");
+        let legacy = crate::test_support::create_test_chore(&db, &product.id, "legacy owed revision");
+        let held_scope = crate::test_support::create_test_chore(&db, &product.id, "held deferred_scope finding");
+
+        for (item, head) in [
+            (&settled, "h-settled"),
+            (&failed, "h-failed"),
+            (&legacy, "h-legacy"),
+            (&held_scope, "h-held"),
+        ] {
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET status = 'in_review',
+                            pr_url = 'https://github.com/org/repo/pull/4600',
+                            pr_head_sha = ?2,
+                            ci_required_state = 'success',
+                            pr_mergeable_state = 'conflicting',
+                            review_required_state = 'unknown'
+                     WHERE id = ?1",
+                    rusqlite::params![item.id, head],
+                )
+                .unwrap();
+            db.record_conflict_deferral(
+                crate::ConflictResolutionInsertInput::builder()
+                    .work_item_id(&item.id)
+                    .product_id(&product.id)
+                    .pr_url("https://github.com/org/repo/pull/4600")
+                    .pr_number(4600)
+                    .head_branch("feat")
+                    .base_branch("main")
+                    .head_sha_before(head)
+                    .build(),
+            )
+            .unwrap();
+            let exec = db
+                .create_execution(
+                    crate::CreateExecutionInput::builder()
+                        .work_item_id(&item.id)
+                        .kind(crate::ExecutionKind::PrReview)
+                        .status(crate::ExecutionStatus::Completed)
+                        .build(),
+                )
+                .unwrap();
+            if item.id == settled.id {
+                db.connect()
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO pr_review_batches(id,cycle_root_id,base_sha,classification_json,created_at,phase,pr_number,pr_url,status,target_sha,updated_at)
+                         VALUES ('batch-settled',?1,'base','{}','1','pre_merge',4600,'https://github.com/org/repo/pull/4600','completed',?2,'1')",
+                        rusqlite::params![item.id, head],
+                    )
+                    .unwrap();
+                db.connect()
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO pr_review_verdicts(id,execution_id,work_item_id,head_sha,findings_count,revision_warranted,gate_outcome,revision_task_id,created_at,batch_id)
+                         VALUES ('verdict-settled',?1,?2,?3,3,1,'completed_with_findings',NULL,'1','batch-settled')",
+                        rusqlite::params![exec.id, item.id, head],
+                    )
+                    .unwrap();
+            } else if item.id == failed.id {
+                db.connect()
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO pr_review_verdicts(id,execution_id,work_item_id,head_sha,findings_count,revision_warranted,gate_outcome,revision_task_id,created_at,batch_id)
+                         VALUES ('verdict-failed',?1,?2,?3,1,1,'revision_creation_failed',NULL,'1',NULL)",
+                        rusqlite::params![exec.id, item.id, head],
+                    )
+                    .unwrap();
+            } else if item.id == legacy.id {
+                db.connect()
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO pr_review_verdicts(id,execution_id,work_item_id,head_sha,findings_count,revision_warranted,gate_outcome,revision_task_id,created_at,batch_id)
+                         VALUES ('verdict-legacy',?1,?2,?3,2,1,'completed_with_findings',NULL,'1',NULL)",
+                        rusqlite::params![exec.id, item.id, head],
+                    )
+                    .unwrap();
+            } else {
+                let payload = serde_json::json!({
+                    "batch_id": "batch-held",
+                    "verdict": {
+                        "batch_id": "batch-held",
+                        "pr_url": "https://github.com/org/repo/pull/4600",
+                        "target_sha": head,
+                        "phase": "pre_merge",
+                        "summary": "One deferred_scope finding held for owner.",
+                        "revision_warranted": false,
+                        "findings": [{
+                            "id": "C1",
+                            "severity": "high",
+                            "category": "deferred_scope",
+                            "confidence": "high",
+                            "file": "src/lib.rs",
+                            "location": "10",
+                            "title": "Undeclared deferral",
+                            "detail": "Missing deferral; it is held for a human decision.",
+                            "sources": ["claude-1"],
+                            "scope_expanding": true,
+                            "scope_reason": "A"
+                        }],
+                        "rejected": []
+                    }
+                });
+                let conn = db.connect().unwrap();
+                conn.execute(
+                    "INSERT INTO worker_proposals(id,execution_id,work_item_id,kind,payload_json,idempotency_key,state,created_at)
+                     VALUES ('wp-held',?1,?2,'review_verdict',?3,'verdict','applied','1')",
+                    rusqlite::params![exec.id, item.id, payload.to_string()],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO pr_review_batches(id,cycle_root_id,base_sha,classification_json,created_at,phase,pr_number,pr_url,status,target_sha,updated_at)
+                     VALUES ('batch-held',?1,'base','{}','1','pre_merge',4600,'https://github.com/org/repo/pull/4600','completed',?2,'1')",
+                    rusqlite::params![item.id, head],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO pr_review_verdicts(id,execution_id,work_item_id,head_sha,findings_count,revision_warranted,gate_outcome,revision_task_id,created_at,batch_id,proposal_id)
+                     VALUES ('verdict-held',?1,?2,?3,1,1,'completed_with_findings',NULL,'1','batch-held','wp-held')",
+                    rusqlite::params![exec.id, item.id, head],
+                )
+                .unwrap();
+                crate::review_scope_gate::migrate_backfill_missing_scope_decisions(&conn).unwrap();
+                // Idempotent on re-run.
+                crate::review_scope_gate::migrate_backfill_missing_scope_decisions(&conn).unwrap();
+            }
+        }
+
+        let tree = db.get_work_tree(&product.id).unwrap();
+        let chore = |id: &str| tree.chores.iter().find(|c| c.id == id).unwrap();
+        let runtime = |id: &str| tree.task_runtimes.iter().find(|r| r.work_item_id == id).unwrap();
+
+        assert_eq!(chore(&settled.id).review_section, Some(ReviewSection::Ready));
+        assert_eq!(
+            chore(&settled.id).ai_review_state.as_deref(),
+            Some("reviewed_with_findings")
+        );
+        assert_eq!(
+            chore(&settled.id)
+                .ai_review_badge
+                .as_ref()
+                .and_then(|b| b.finding_count),
+            Some(3)
+        );
+        assert_eq!(
+            runtime(&settled.id).dispatch_wait_reason.as_deref(),
+            Some(boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_HUMAN_REVIEW)
+        );
+        assert_eq!(
+            runtime(&settled.id).dispatch_wait_label.as_deref(),
+            Some("3 review findings to read before merging")
+        );
+        assert_eq!(runtime(&settled.id).next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+
+        assert_eq!(chore(&failed.id).review_section, Some(ReviewSection::Ready));
+        assert_eq!(
+            runtime(&failed.id).dispatch_wait_label.as_deref(),
+            Some("1 review finding to read before merging")
+        );
+        assert_eq!(runtime(&failed.id).next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+
+        assert_eq!(chore(&legacy.id).review_section, Some(ReviewSection::Pending));
+        assert_eq!(
+            runtime(&legacy.id).dispatch_wait_reason.as_deref(),
+            Some(boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_REVISION_PENDING)
+        );
+        assert_eq!(runtime(&legacy.id).next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
+
+        assert_eq!(chore(&held_scope.id).review_section, Some(ReviewSection::Ready));
+        assert_eq!(
+            runtime(&held_scope.id).dispatch_wait_label.as_deref(),
+            Some("1 review finding held for your decision in Needs Attention")
+        );
+        assert_eq!(runtime(&held_scope.id).next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+        let decision_chores: Vec<_> = tree
+            .chores
+            .iter()
+            .filter(|c| c.created_via == format!("pr_review:scope:{}:wp-held", held_scope.id))
+            .collect();
+        assert_eq!(
+            decision_chores.len(),
+            1,
+            "backfill must create exactly one decision chore"
+        );
+        assert_eq!(decision_chores[0].review_section, Some(ReviewSection::NeedsAttention));
+        assert!(decision_chores[0].operator_question.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -577,12 +1025,12 @@ mod tests {
         let mut revision = with_operator_question(ready_card());
         revision.kind = TaskKind::Revision;
         revision.board_folded_revision = true;
-        attach_review_card_for_family(&mut revision, None, true, false);
+        attach_review_card_for_family(&mut revision, None, true, false, ReviewNextActor::Unspecified);
         assert_eq!(revision.review_section, None);
         assert!(revision.board_folded_revision);
 
         let mut root = with_operator_question(in_revision(ready_card()));
-        attach_review_card_for_family(&mut root, None, true, false);
+        attach_review_card_for_family(&mut root, None, true, false, ReviewNextActor::Unspecified);
         assert_eq!(root.review_section, Some(ReviewSection::InRevision));
     }
 

@@ -19,13 +19,28 @@ pub(crate) enum ReviewKey {
 
 /// The current-head verdict of one PR owner, before the per-card self-link
 /// filter: a revision never links to itself as its own findings revision.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct CurrentHeadReview {
     pub gate_outcome: Option<String>,
     /// The verdict-derived state. When [`Self::due_dependent`] is set this is
     /// a placeholder; read [`Self::state_when`].
     pub state: &'static str,
     pub findings_revision_id: Option<String>,
+    /// Number of findings recorded on this head's verdict, when a verdict row exists.
+    pub findings_count: Option<i64>,
+    /// True when the recorded verdict still owes a findings revision that has
+    /// not been written yet (legacy unbatched `completed_with_findings` with
+    /// `revision_warranted = 1` and `revision_task_id IS NULL`). Modern batched
+    /// verdicts (`batch_id IS NOT NULL`) materialize their revision before
+    /// inserting the verdict row, so a missing `revision_task_id` there means
+    /// the review finished and decided no revision is needed.
+    pub revision_owed: bool,
+    /// Number of unanswered scope-decision findings whose decision chore still
+    /// has an open operator question in Needs Attention. Computed inside
+    /// `current_heads_sql` only when `completed_with_findings` has no revision,
+    /// avoiding any extra SQL statement on the wait-classification path.
+    pub open_scope_decision_count: i64,
     /// No verdict settles the head, so its state depends on whether a review
     /// is still due. That is volatile (attention items, batches, parking and a
     /// time window — none of them versioned by the board review cache), so it
@@ -113,12 +128,33 @@ pub(crate) fn fetch_verdict_heads(
             row.get::<_, Option<String>>(4)?,
             row.get::<_, bool>(5)?,
             row.get::<_, bool>(6)?,
+            row.get::<_, Option<i64>>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, Option<bool>>(9)?,
+            row.get::<_, i64>(10)?,
         ))
     })?;
     let mut result = HashMap::new();
     for row in rows {
-        let (id, outcome, revision, ci, mergeable, pending_work, revision_delivered_unmoved) = row?;
+        let (
+            id,
+            outcome,
+            revision,
+            ci,
+            mergeable,
+            pending_work,
+            revision_delivered_unmoved,
+            findings_count,
+            batch_id,
+            revision_warranted,
+            open_scope_decision_count,
+        ) = row?;
         let mut due_dependent = false;
+        let revision_owed = outcome.as_deref() == Some(REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS)
+            && !revision_delivered_unmoved
+            && revision.is_none()
+            && batch_id.is_none()
+            && revision_warranted.unwrap_or(false);
         let (state, findings_revision_id) = match outcome.as_deref() {
             Some(REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS) if revision_delivered_unmoved => {
                 due_dependent = true;
@@ -147,12 +183,15 @@ pub(crate) fn fetch_verdict_heads(
         };
         result.insert(
             id,
-            CurrentHeadReview {
-                gate_outcome: outcome,
-                state,
-                findings_revision_id,
-                due_dependent,
-            },
+            CurrentHeadReview::builder()
+                .maybe_gate_outcome(outcome)
+                .state(state)
+                .maybe_findings_revision_id(findings_revision_id)
+                .maybe_findings_count(findings_count)
+                .revision_owed(revision_owed)
+                .open_scope_decision_count(open_scope_decision_count)
+                .due_dependent(due_dependent)
+                .build(),
         );
     }
     Ok(result)
@@ -973,10 +1012,18 @@ pub(crate) fn current_heads_sql(placeholders: &str, key: ReviewKey) -> String {
                                                    WHERE e.work_item_id = r.id AND e.status = 'completed'
                                                      AND e.kind = 'revision_implementation'
                                                    ORDER BY e.finished_at DESC, e.id DESC LIMIT 1)
-                                      AND (we.pr_head_after IS NULL OR we.pr_head_after = v.head_sha)))
+                                      AND (we.pr_head_after IS NULL OR we.pr_head_after = v.head_sha))),
+                v.findings_count, v.batch_id, v.revision_warranted,
+                CASE WHEN v.gate_outcome = '{completed_with_findings}' AND v.revision_task_id IS NULL THEN
+                    (SELECT COUNT(*) FROM pr_review_scope_decisions d
+                     JOIN tasks chore ON chore.id = d.decision_task_id AND chore.deleted_at IS NULL
+                     JOIN operator_questions oq ON oq.work_item_id = chore.id AND oq.status = 'open'
+                     WHERE d.answer = 'unanswered' AND d.work_item_id = root.id)
+                ELSE 0 END
          FROM owners o JOIN tasks root ON root.id = o.id
          LEFT JOIN pr_review_verdicts v ON v.id = {verdict}
-         WHERE NULLIF(root.pr_url, '') IS NOT NULL"
+         WHERE NULLIF(root.pr_url, '') IS NOT NULL",
+        completed_with_findings = REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
     )
 }
 
