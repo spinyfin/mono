@@ -1068,33 +1068,29 @@ swift_library(
     deps = [":boss_mac_app_lib"],
 )
 
-# Test-only hooks are shared without compiling their sources into two modules.
+# Lets a test that hosts a window fail with the error its own body threw.
 swift_library(
-    name = "board_gesture_diagnostics",
+    name = "thrown_error_reporting",
     testonly = True,
-    srcs = ["Tests/EngineIntegration/BoardGestureDiagnostics.swift"],
-    module_name = "BoardGestureDiagnostics",
-    deps = [":boss_mac_app_lib"],
+    srcs = ["Tests/EngineIntegration/ThrownErrorReporting.swift"],
+    module_name = "ThrownErrorReporting",
 )
 
 swift_library(
-    name = "board_gesture_ordering_tests_lib",
+    name = "thrown_error_reporting_tests_lib",
     testonly = True,
-    srcs = ["Tests/EngineIntegration/BoardGestureOrderingTests.swift"],
-    module_name = "BoardGestureOrderingTests",
-    deps = [
-        ":board_gesture_diagnostics",
-        ":boss_mac_app_lib",
-    ],
+    srcs = ["Tests/EngineIntegration/ThrownErrorReportingTests.swift"],
+    module_name = "ThrownErrorReportingTests",
+    deps = [":thrown_error_reporting"],
 )
 
 macos_unit_test(
-    name = "BoardGestureOrderingTests",
+    name = "ThrownErrorReportingTests",
     size = "small",
     env = XCODE_TEST_ENV,
     minimum_os_version = "15.0",
     runner = "//tools/test-sandbox:macos_direct_test_runner",
-    deps = [":board_gesture_ordering_tests_lib"],
+    deps = [":thrown_error_reporting_tests_lib"],
 )
 
 # A real socket workload and offscreen AppKit input probe; never starts workers.
@@ -1118,8 +1114,8 @@ swift_library(
     ],
     module_name = "BoardResponsivenessTests",
     deps = [
-        ":board_gesture_diagnostics",
         ":boss_mac_app_lib",
+        ":thrown_error_reporting",
         "//tools/boss/app-macos/Sources/UpdateCore",
     ],
 )

@@ -1,19 +1,25 @@
 import AppKit
 import Combine
 import SwiftUI
+import ThrownErrorReporting
 import UpdateCore
 import XCTest
-@testable import BoardGestureDiagnostics
 @testable import Boss
 
 /// Drive the real engine and decoder, with 50 running execution records and
 /// 2,673 old done cards in an expanded Done > Earlier section, with no external
 /// agents. AppKit stays offscreen and uses the real chat composer.
 @MainActor
-final class BoardResponsivenessTests: BoardGestureDiagnosticTestCase {
+final class BoardResponsivenessTests: XCTestCase {
     nonisolated static let doneEarlierCardCount = 2_673
 
-    func testInputDuringSnapshotStream() async throws {
+    func testInputDuringSnapshotStream() async {
+        // The body closes its window as it unwinds, so XCTest must not be left
+        // to pick which error to report: see `reportingThrownError`.
+        await reportingThrownError { try await inputDuringSnapshotStream() }
+    }
+
+    private func inputDuringSnapshotStream() async throws {
         let earlierKey = WorkBoardSectionCollapse.storageKey(sectionID: "done-earlier")
         let probeKey = "BoardResponsiveness.inputProbe"
         let priorProbe = BossDefaults.store.object(forKey: probeKey)
@@ -38,8 +44,6 @@ final class BoardResponsivenessTests: BoardGestureDiagnosticTestCase {
             """)
         let defaults = UserDefaults(suiteName: "BoardLoad.\(UUID().uuidString)")!
         let model = ChatViewModel(socketPath: fixture.socket, defaults: defaults)
-        gestureBoardTrace = model.boardDiagnostics
-        defer { saveGestureBoardTrace() }
         model.selectedWorkProductID = "load"
         model.setNavigationMode(.work, refreshWorkOnEntry: false)
         model.engine.start()
@@ -90,18 +94,12 @@ final class BoardResponsivenessTests: BoardGestureDiagnosticTestCase {
         let window = NSWindow(contentRect: host.frame, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
-        defer {
-            BoardGestureJournal.shared.preservePreTeardownSnapshot()
-            BoardGestureJournal.shared.record("window close", operation: "teardown")
-            window.close()
-        }
+        defer { window.close() }
         host.layoutSubtreeIfNeeded()
-        BoardGestureJournal.shared.record("collapse chat", operation: "collapse")
         model.isBossPanelCollapsed = true
         try await wait("chat collapsed") {
             !descendants(host).contains { ($0 as? NSTextView)?.isEditable == true }
         }
-        BoardGestureJournal.shared.record("expand chat", operation: "expand")
         model.isBossPanelCollapsed = false
         try await wait("chat expanded") {
             descendants(host).contains { ($0 as? NSTextView)?.isEditable == true }
@@ -143,17 +141,16 @@ final class BoardResponsivenessTests: BoardGestureDiagnosticTestCase {
             // Persist unrelated UI state while typing: board-style defaults
             // observation must not introduce a second window invalidation path.
             BossDefaults.store.set(input.string.count, forKey: probeKey)
-            BoardGestureJournal.shared.record("composer input begin")
             input.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
             host.layoutSubtreeIfNeeded()
-            BoardGestureJournal.shared.record("composer input end")
             latencies.append(Double(DispatchTime.now().uptimeNanoseconds - sent) / 1_000_000)
         }
-        BoardGestureJournal.shared.record("snapshot stream start", operation: "snapshot stream with composer input")
         producer.start()
         try await Task.sleep(for: .seconds(12))
         let tick = await producer.stop()
-        try await wait("all mutation replies") { BoardLoadProducer.hasAppliedAllEvents(tick, model: model) }
+        try await wait("all mutation replies", detail: { ": newest update applied is \(newestAppliedUpdate(model)) of \(tick)" }) {
+            BoardLoadProducer.hasAppliedAllEvents(tick, model: model)
+        }
         try await Task.sleep(for: .milliseconds(200))
         let cpuSeconds = try mainCPUSeconds() - cpuStart
         let wallSeconds = Double(DispatchTime.now().uptimeNanoseconds - wallStart) / 1_000_000_000
@@ -212,10 +209,16 @@ final class BoardResponsivenessTests: BoardGestureDiagnosticTestCase {
             + Double(info.user_time.microseconds + info.system_time.microseconds) / 1_000_000
     }
 
-    private func wait(_ label: String, _ predicate: () -> Bool) async throws {
+    /// The highest-numbered stream update the model shows: the stream's last once every reply is in.
+    private func newestAppliedUpdate(_ model: ChatViewModel) -> Int {
+        (0..<50).compactMap { model.task(withID: "task_card-\($0)")?.description.split(separator: " ").last }
+            .compactMap { Int($0) }.max() ?? 0
+    }
+
+    private func wait(_ label: String, detail: () -> String = { "" }, _ predicate: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(30)
         while !predicate(), Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        guard predicate() else { throw NSError(domain: "BoardLoad-" + label, code: 1) }
+        guard predicate() else { throw NSError(domain: "BoardLoad-" + label + detail(), code: 1) }
     }
 
     private func descendants(_ view: NSView) -> [NSView] {
