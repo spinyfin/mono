@@ -277,6 +277,15 @@ The plan described capabilities; the implementation had to pick concrete signatu
 
 Two ingress transports now converge on one fan-out. `boss-engine-stdout-progress` frames newline-delimited JSON off any `AsyncRead` (a child's stdout, an SSH channel, a test pipe) and normalises each envelope through the **injected** driver, with a pull-style cursor so the consumer paces the reader and no intermediate queue can drop or reorder (mono#2363). Every stream anomaly — unknown envelope, interleaved non-JSON, split reads, invalid UTF-8, a line over 1 MiB, an I/O error — is counted in `ReaderStats` and skipped, never fatal: a reader that panics on an unannounced field from a process Boss does not control is strictly worse than one that reports nothing. `dispatch_worker_event_fanout` is the socket accept loop's per-event body, extracted verbatim, and both ingresses call it, so by the time an event reaches the activity machine the transport that carried it is no longer observable.
 
+### Every worker pane shows a readable conversation
+
+**Every worker driver must give its pane a readable live conversation.** A blank pane while a worker is busy is a defect. `AgentDriver::pane_conversation` declares how a driver meets the rule:
+
+- `PaneConversation::TerminalInterface`: the agent draws its own interface in the worker's pane.
+- `PaneConversation::ConversationFeed`: the pane is not readable on its own, so the engine serves the conversation from the run's ACP journal (`tools/boss/engine/worker-conversation`).
+
+The trait default is `None`, and the registry test `every_registered_driver_gives_its_pane_a_readable_conversation` fails for a registered driver that declares neither. A driver that delivers prompts over ACP cannot declare a terminal interface.
+
 ### Mapping every Part-1 finding onto the interface
 
 | Part-1 finding                     | Capability                                               | Non-Claude driver satisfies it by…                                                                                              |

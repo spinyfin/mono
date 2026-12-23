@@ -343,6 +343,13 @@ impl AgentDriver for OpencodeBedrockDriver {
     ) -> Vec<boss_engine_structured_output::fallback::FallbackCandidate> {
         vec![]
     }
+    fn pane_conversation(&self, run: &str) -> Option<PaneConversation> {
+        let journal = self.progress_directory(run).ok();
+        Some(PaneConversation::ConversationFeed {
+            journal: journal.map(|directory| directory.join("acp-journal.jsonl")),
+        })
+    }
+
     fn probe(&self) -> ProbeDelivery {
         ProbeDelivery::AcpPrompt
     }

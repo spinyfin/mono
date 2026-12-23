@@ -1915,6 +1915,12 @@ pub enum FrontendEvent {
     /// (clippy::large_enum_variant) — serializes identically.
     #[worker(passthrough)]
     WorkerContextResult { bundle: Box<WorkerContextBundle> },
+    /// Reply for [`FrontendRequest::WorkerConversation`].
+    #[worker(passthrough)]
+    WorkerConversation {
+        run_id: String,
+        view: Box<WorkerConversationView>,
+    },
     /// Spoke-local receipt or revisioned cached read. Never implies hub acceptance.
     #[worker(passthrough)]
     WorkerGatewayResult { status: String, value: serde_json::Value },

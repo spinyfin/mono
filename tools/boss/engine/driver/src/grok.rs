@@ -801,6 +801,10 @@ impl AgentDriver for GrokDriver {
 
     /// Probe is typed pane input via tmux `send-keys` — Grok's interactive
     /// TUI reads stdin as the next user message, same as Claude's.
+    fn pane_conversation(&self, _run_id: &str) -> Option<crate::PaneConversation> {
+        Some(crate::PaneConversation::TerminalInterface)
+    }
+
     fn probe(&self) -> ProbeDelivery {
         ProbeDelivery::PaneText
     }

@@ -465,14 +465,15 @@ fn coalesce_topic_event(pending: &mut FrontendEventEnvelope, mut next: FrontendE
 
 /// Chat carries ordered deltas, delivery echoes and turn boundaries. Replacing
 /// any of them with a later state silently loses text and delivery evidence;
-/// Idle is not a snapshot of the conversation. Keep every chat update in FIFO
+/// Idle is not a snapshot of the conversation. Worker conversation updates carry
+/// only changed items, so the same holds for them. Keep every chat update in FIFO
 /// order. The service already batches contiguous text deltas, and bulk overflow
 /// still uses the queue's bounded eviction and explicit resync contract.
 fn coalescing_topic(payload: &FrontendEvent) -> Option<String> {
     if matches!(
         payload,
         FrontendEvent::TopicEvent {
-            event: TopicEventPayload::CoordinatorChat { .. },
+            event: TopicEventPayload::CoordinatorChat { .. } | TopicEventPayload::WorkerConversation { .. },
             ..
         }
     ) {

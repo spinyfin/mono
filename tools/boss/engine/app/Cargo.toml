@@ -81,6 +81,7 @@ boss-engine-transient-error = { path = "../transient-error" }
 boss-engine-utility-model = { path = "../utility-model" }
 boss-engine-utility-usage = { path = "../utility-usage" }
 boss-engine-utils = { path = "../utils" }
+boss-engine-worker-conversation = { path = "../worker-conversation" }
 boss-engine-worker-policy = { path = "../worker-policy" }
 fs4 = { workspace = true }
 libc = "0.2"

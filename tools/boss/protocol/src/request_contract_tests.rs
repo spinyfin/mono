@@ -1137,6 +1137,7 @@ R::UpdateWorkItem { patch, .. } => RequestContract::new(
             CoordinatorAccess::Allow,
         ),
 R::VerifyCoordinatorResetRequest { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::WorkerConversation { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::WorkerPoolSummary => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::WorkspacePoolSummary => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::WriteGatekeeperNotes { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),

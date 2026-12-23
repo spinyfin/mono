@@ -530,6 +530,40 @@ impl ConversationReducer {
         idx
     }
 
+    /// Drops the items `keep` rejects, for a view that bounds its memory. An
+    /// update to a dropped tool call or permission then adds nothing new.
+    pub fn retain_items(&mut self, mut keep: impl FnMut(&CoordinatorChatItem) -> bool) -> usize {
+        let mut next = 0usize;
+        let remap: Vec<Option<usize>> = self
+            .items
+            .items
+            .iter()
+            .map(|item| {
+                keep(item).then(|| {
+                    next += 1;
+                    next - 1
+                })
+            })
+            .collect();
+        let dropped = self.items.items.len() - next;
+        if dropped == 0 {
+            return 0;
+        }
+        let mut kept = remap.iter();
+        self.items.items.retain(|_| kept.next().is_some_and(Option::is_some));
+        let indices = &mut self.items.indices;
+        for index in [&mut indices.tool, &mut indices.compaction, &mut indices.permission] {
+            index.retain(|_, slot| {
+                let new = remap[*slot];
+                *slot = new.unwrap_or_default();
+                new.is_some()
+            });
+        }
+        let boundary = &mut self.wire.turns.last_turn_boundary_idx;
+        *boundary = boundary.and_then(|idx| remap[idx]);
+        dropped
+    }
+
     /// Reduces one wire-journal record in place and reports what changed.
     pub fn apply_record(&mut self, record: &WireRecord) -> ReduceDelta {
         let mut delta = ReduceDelta::default();

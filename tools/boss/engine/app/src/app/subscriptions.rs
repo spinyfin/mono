@@ -18,20 +18,16 @@ pub(super) async fn handle_subscribe(ctx: Dispatch, req: FrontendRequest) {
     let FrontendRequest::Subscribe { topics } = req else {
         unreachable!()
     };
-    // The coordinator-chat topic is app-only, independent of worker RPC
-    // tiering. The broker trims topic names, so compare the trimmed name.
-    if topics
-        .iter()
-        .any(|topic| topic.trim() == boss_protocol::TOPIC_COORDINATOR_CHAT)
+    // Conversation topics are app-only, independent of worker RPC tiering.
+    // The broker trims topic names, so compare the trimmed name.
+    let conversation = topics.iter().map(|topic| topic.trim()).find(|topic| {
+        *topic == boss_protocol::TOPIC_COORDINATOR_CHAT || boss_protocol::worker_conversation_topic_run(topic).is_some()
+    });
+    if let Some(topic) = conversation
         && !coordinator_chat::is_app_session(&server_state, &session_id).await
     {
-        send_response(
-            &sink,
-            &request_id,
-            FrontendEvent::Error {
-                message: "subscribe: only the app session may subscribe to coordinator.chat".to_owned(),
-            },
-        );
+        let message = format!("subscribe: only the app session may subscribe to {topic}");
+        send_response(&sink, &request_id, FrontendEvent::Error { message });
         return;
     }
     {
@@ -51,6 +47,12 @@ pub(super) async fn handle_subscribe(ctx: Dispatch, req: FrontendRequest) {
             .filter_map(|topic| boss_protocol::pane_capture_topic_run(topic))
         {
             server_state.pane.viewers.viewer_joined(&server_state, run_id).await;
+        }
+        for run_id in topics
+            .iter()
+            .filter_map(|topic| boss_protocol::worker_conversation_topic_run(topic))
+        {
+            worker_conversation::follow(&server_state, run_id);
         }
         send_response(
             &sink,

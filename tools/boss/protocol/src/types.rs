@@ -89,6 +89,7 @@ mod waste_report;
 mod work_item;
 mod work_item_history;
 mod work_provenance;
+mod worker_conversation;
 mod worker_tier;
 
 #[cfg(test)]
@@ -161,4 +162,5 @@ pub use waste_report::*;
 pub use work_item::*;
 pub use work_item_history::*;
 pub use work_provenance::*;
+pub use worker_conversation::*;
 pub use worker_tier::*;

@@ -6,12 +6,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 use tokio::sync::{Mutex, oneshot};
 
 use super::pane_viewers::PaneViewers;
 use super::probes::{InFlightProbe, PendingProbe, ProbeRecord};
+use super::worker_conversation::Conversations;
 
 /// One outstanding waiter for a `UserPromptSubmit` hook that would
 /// confirm a specific pane-injection attempt. See the
@@ -33,6 +35,9 @@ pub(super) struct PaneState {
     /// Read-only remote pane viewers: one capture task per run being watched.
     #[builder(default)]
     pub(super) viewers: PaneViewers,
+    /// Conversations of agent-hosted runs, built on first use.
+    #[builder(default)]
+    pub(super) conversations: OnceLock<Arc<Conversations>>,
     /// Optional tmux controller override for pane delivery. Production uses
     /// the preflighted executable; tests inject a command runner.
     #[builder(default = Arc::new(std::sync::RwLock::new(None)))]

@@ -493,6 +493,9 @@ async fn second_client_receives_invalidation_from_first() -> Result<()> {
         TopicEventPayload::CoordinatorChat { .. } => {
             panic!("unexpected coordinator chat update on work topic")
         }
+        TopicEventPayload::WorkerConversation { .. } => {
+            panic!("unexpected worker conversation update on work topic")
+        }
     }
 
     Ok(())
@@ -585,6 +588,9 @@ async fn cli_status_update_propagates_to_subscriber_within_one_second() -> Resul
         }
         TopicEventPayload::CoordinatorChat { .. } => {
             panic!("unexpected coordinator chat update on work topic")
+        }
+        TopicEventPayload::WorkerConversation { .. } => {
+            panic!("unexpected worker conversation update on work topic")
         }
     }
 

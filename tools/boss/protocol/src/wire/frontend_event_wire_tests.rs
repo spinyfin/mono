@@ -875,6 +875,14 @@ fn tag_cases_3() -> Vec<TagCase> {
         },
         // --- Transcripts ---
         TagCase {
+            label: "WorkerConversation",
+            event: FrontendEvent::WorkerConversation {
+                run_id: "exec_1".into(),
+                view: Default::default(),
+            },
+            expected_tag: "worker_conversation",
+        },
+        TagCase {
             label: "RunTranscriptTail",
             event: FrontendEvent::RunTranscriptTail {
                 run_id: "run_1".into(),
@@ -2634,6 +2642,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::PaneRetired { .. }
         | FrontendEvent::HostedPaneStatusList { .. }
         | FrontendEvent::RunTranscriptTail { .. }
+        | FrontendEvent::WorkerConversation { .. }
         | FrontendEvent::ExecutionTranscriptResult { .. }
         | FrontendEvent::ExecutionTranscriptUnavailable { .. }
         | FrontendEvent::WorkspacePoolSummaryResult { .. }

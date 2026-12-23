@@ -118,5 +118,6 @@ pub(super) use crate::types::WorkItemDependencyView;
 pub(super) use crate::types::WorkItemPatch;
 pub(super) use crate::types::WorkRun;
 pub(super) use crate::types::WorkerContextBundle;
+pub(super) use crate::types::WorkerConversationView;
 pub(super) use crate::types::WorkerProposal;
 pub(super) use crate::types::WorkerTierDenial;

@@ -21,6 +21,7 @@ rust_library(
         "//tools/boss/engine/acp-worker:__pkg__",
         "//tools/boss/engine/agent-host-client:__pkg__",
         "//tools/boss/engine/coordinator-chat:__pkg__",
+        "//tools/boss/engine/worker-conversation:__pkg__",
     ],
     deps = all_crate_deps(
         cargo_only = True,

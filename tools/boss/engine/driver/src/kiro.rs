@@ -685,6 +685,10 @@ impl AgentDriver for KiroDriver {
         Some(Box::new(progress::KiroProgress::new(config)))
     }
 
+    fn pane_conversation(&self, _run_id: &str) -> Option<crate::PaneConversation> {
+        Some(crate::PaneConversation::TerminalInterface)
+    }
+
     fn probe(&self) -> crate::ProbeDelivery {
         crate::ProbeDelivery::PaneText
     }
