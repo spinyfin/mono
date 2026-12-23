@@ -68,6 +68,10 @@ extension EngineClient {
         sendLine(["type": "get_codex_sol_percentage"], queueIfDisconnected: true)
     }
 
+    func sendSetBedrockMaxWorkers(_ maxWorkers: Int) {
+        sendLine(["type": "set_bedrock_max_workers", "max_workers": maxWorkers])
+    }
+
     func sendSetCodexSolPercentage(_ percentage: Int) {
         sendLine(["type": "set_codex_sol_percentage", "percentage": percentage])
     }

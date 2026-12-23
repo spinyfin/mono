@@ -806,6 +806,8 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::RunAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::SendInputToWorker { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetAutomationPaused { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+        R::SetBedrockMaxWorkers { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+            .with_coordinator(CoordinatorAccess::InteractiveConditional),
         R::SetCiBudget { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::SetCodexSolPercentage { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
             .with_coordinator(CoordinatorAccess::InteractiveConditional),

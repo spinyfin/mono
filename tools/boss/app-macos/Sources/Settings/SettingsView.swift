@@ -469,9 +469,7 @@ struct DriverTrafficSplitRow: View {
                 }
                 .accessibilityLabel(accessibilityLabel(for: driver))
             }
-            if let bedrock = chatModel.driverEffectiveRouting.bedrockConcurrency {
-                BedrockConcurrencyNote(concurrency: bedrock)
-            }
+            BedrockConcurrencyControls()
         }
         .padding(.vertical, 2)
     }
@@ -495,7 +493,8 @@ struct DriverTrafficSplitRow: View {
     }
 }
 
-/// Bedrock's live concurrency cap, below the traffic shares it constrains.
+/// Bedrock's live concurrency cap, read-only: for engines that do not report
+/// the maximum workers setting.
 struct BedrockConcurrencyNote: View {
     let concurrency: BedrockConcurrencyLimit
 

@@ -133,6 +133,9 @@ pub struct DriverAvailability {
     pub blocked: Vec<ActiveDriverBlock>,
     pub kiro_concurrency: Option<boss_protocol::KiroConcurrencyLimit>,
     pub bedrock_concurrency: Option<boss_protocol::BedrockConcurrencyLimit>,
+    /// Reported even while the Bedrock cap is off, so a change to the stored
+    /// maximum is broadcast either way.
+    pub bedrock_max_workers: Option<boss_protocol::BedrockMaxWorkersSetting>,
     #[builder(default)]
     pub pacing: Vec<boss_protocol::DriverPacingStatus>,
 }
@@ -145,6 +148,7 @@ impl DriverAvailability {
             all_unavailable: self.all_unavailable,
             kiro_concurrency: self.kiro_concurrency.clone(),
             bedrock_concurrency: self.bedrock_concurrency.clone(),
+            bedrock_max_workers: self.bedrock_max_workers,
             pacing: self.pacing.clone(),
         }
     }
@@ -1030,6 +1034,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     };
     let kiro_concurrency = crate::kiro_concurrency::status(conn, now)?;
     let bedrock_concurrency = crate::kiro_concurrency::bedrock_limit_status(conn)?;
+    let bedrock_max_workers = crate::kiro_concurrency::bedrock_max_workers_setting(conn)?;
     Ok(DriverAvailability::builder()
         .configured(configured)
         .maybe_effective(effective)
@@ -1038,6 +1043,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         .blocked(blocked)
         .maybe_kiro_concurrency(kiro_concurrency)
         .maybe_bedrock_concurrency(bedrock_concurrency)
+        .bedrock_max_workers(bedrock_max_workers)
         .pacing(pacing)
         .build())
 }

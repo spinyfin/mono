@@ -361,12 +361,41 @@ drivers become zero, so read and preserve the other desired shares when setting
 a full split. No Bedrock quota probe is available: Settings displays **Not
 tracked**, and absence of a probe never marks Bedrock exhausted. Budget limits
 are enforced on the AWS side; observed provider refusals still use normal
-routing holds. Concurrency starts at **1 worker**. The default-on
-`bedrock_adaptive_concurrency` controller adjusts the limit up to
-`BedrockConcurrencyConfig.max_limit`; `bedrock_concurrency_cap=false` removes
-the cap. At the current limit, an unpinned Bedrock launch records
-`allocation_overflow` and is placed among the remaining eligible drivers,
-or waits if no eligible overflow driver is available.
+routing holds. At the current concurrency limit, an unpinned Bedrock launch
+records `allocation_overflow` and is placed among the remaining eligible
+drivers, or waits if no eligible overflow driver is available.
+
+### Concurrent workers: the maximum and the current limit
+
+Two numbers govern how many Bedrock workers run at once:
+
+- **Maximum workers** is the owner's setting: **2** unless someone chose
+  otherwise, from 1 to 8. The engine validates it, stores it in
+  `metadata['bedrock_concurrency_config']`, and applies it without a restart.
+  Set it in Settings → Engine → Driver Traffic, beside the Bedrock share, or
+  with `bossctl dispatch bedrock-concurrency --set <n>`. Without `--set` the
+  command prints the maximum, active workers, current limit and last throttle
+  signal; add `--json` for structured output.
+- **Current limit** is what dispatch enforces. It starts at **1** and the
+  default-on `bedrock_adaptive_concurrency` controller steps it up toward the
+  maximum only after at least 30 active minutes at the limit covering at least
+  100 admitted requests with no throttling storm and under 5% of requests
+  throttled. A throttling storm or a terminal 429 steps it down.
+
+So the current limit is often below the maximum. When the limiter was
+designed, 9.4–14.5% of a single worker's requests were throttled, above the
+5% step-up threshold: at that rate the limit stays at 1 whatever the maximum
+is. The upper bound of 8 is the highest concurrency those measurements
+covered.
+
+Lowering the maximum below the number of running workers stops none of them;
+it only holds new admissions until enough finish. Raising it does not raise the
+current limit, which has to earn each step.
+
+Turning `bedrock_adaptive_concurrency` off pins the current limit to 1,
+whatever the maximum is. Turning `bedrock_concurrency_cap` off removes the cap,
+so no maximum is enforced. The stored maximum can still be changed in either
+state and takes effect when the flag is turned back on.
 
 The runtime kill switch `bedrock_traffic_allocation` defaults **on**.
 `bossctl flags set bedrock_traffic_allocation false` excludes Bedrock from
@@ -418,9 +447,9 @@ routing skip the trial. Treatment ignores the 0% Bedrock share and the
 `bedrock_traffic_allocation` kill switch. Treatment uses the same enabled-host
 filter as control; a family is not enrolled if no enabled host supports Bedrock.
 The current concurrency limit still applies (initially 1 worker, adaptive by
-default via `bedrock_adaptive_concurrency`, bounded by
-`BedrockConcurrencyConfig.max_limit`, and disabled by
-`bedrock_concurrency_cap=false`). A treatment launch at that limit overflows
+default via `bedrock_adaptive_concurrency`, bounded by the
+[maximum workers setting](#concurrent-workers-the-maximum-and-the-current-limit),
+and disabled by `bedrock_concurrency_cap=false`). A treatment launch at that limit overflows
 with `allocation_overflow`, or waits when no eligible overflow driver is
 available. Allocation snapshots on every eligible launch while
 the trial is on include `trial_key` and `trial_arm` (`treatment`, including

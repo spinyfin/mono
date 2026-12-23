@@ -17,7 +17,7 @@ pub const TOPIC_GITHUB_AUTH: &str = "github.auth";
 pub const TOPIC_ENGINE_HEALTH: &str = "engine.health";
 
 /// Configured driver traffic split plus effective routing, pushed whenever the
-/// split or quota availability changes (a successful `SetDriverTrafficSplit`,
+/// split or quota availability changes (a successful `SetDriverTrafficSplit` or `SetBedrockMaxWorkers`,
 /// recorded exhaustion, a probe hold, or a reset).
 pub const TOPIC_DRIVER_TRAFFIC_SPLIT: &str = "driver.traffic_split";
 

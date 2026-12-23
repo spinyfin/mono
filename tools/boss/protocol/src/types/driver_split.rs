@@ -104,6 +104,21 @@ impl BedrockConcurrencyLimit {
     }
 }
 
+/// The stored maximum for Bedrock's adaptive concurrency limit, as the
+/// settings surfaces edit it. Reported even while the cap is off, when
+/// [`BedrockConcurrencyLimit`] is absent. Set through
+/// [`crate::FrontendRequest::SetBedrockMaxWorkers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BedrockMaxWorkersSetting {
+    /// Largest value the live limit may step up to. Not the live limit.
+    pub max_workers: u32,
+    /// Largest `max_workers` the engine accepts; the smallest is 1.
+    pub upper_bound: u32,
+    /// Whether the `bedrock_concurrency_cap` kill switch is on. Off enforces
+    /// no maximum until it is turned back on.
+    pub cap_enabled: bool,
+}
+
 /// Additive routing snapshot on [`crate::FrontendEvent::DriverTrafficSplitResult`].
 /// Missing on older payloads; defaults keep those decoding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, bon::Builder)]
@@ -129,6 +144,9 @@ pub struct DriverEffectiveRouting {
     pub kiro_concurrency: Option<KiroConcurrencyLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bedrock_concurrency: Option<BedrockConcurrencyLimit>,
+    /// Absent on payloads from engines that cannot set the maximum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bedrock_max_workers: Option<BedrockMaxWorkersSetting>,
     /// Per-driver short-window concurrency pacing state and reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]

@@ -8,17 +8,18 @@
 //!   Kiro occupancy, lowers it on later signals (never below 1), steps up
 //!   additively after a configurable wall-clock quiet interval, and lifts back
 //!   to unlimited once it passes the occupancy observed at the last signal.
-//! - **Bedrock (`bedrock`)**: defaults to a configurable hard cap of **1**
-//!   concurrent worker (`min_limit = 1`, `initial_limit = 1`, `max_limit = 1`
-//!   in `bedrock_concurrency_config`). Unlike Kiro, Bedrock is never uncapped
-//!   and never steps up from idle wall-clock silence: when `max_limit > 1` is
-//!   configured, stepping up requires sustained active execution time at
-//!   `occupancy == limit` (`>= 30` active minutes covering `>= 100` admitted
-//!   requests) with zero storm events and `< 5%` HTTP 429 share. A throttling
-//!   storm or terminal retry-exhausted Bedrock 429 steps the cap down toward 1
-//!   and clears probe progress. Disabling the default-on
-//!   `bedrock_adaptive_concurrency` kill switch pins Bedrock to a static
-//!   1-worker cap.
+//! - **Bedrock (`bedrock`)**: a hard cap whose live limit starts at **1**
+//!   concurrent worker (`min_limit = 1`, `initial_limit = 1` in
+//!   `bedrock_concurrency_config`) and may adapt up to a configurable maximum
+//!   (`max_limit`, default **2**, settable from 1 to
+//!   [`BEDROCK_MAX_WORKERS_UPPER_BOUND`]). Unlike Kiro, Bedrock is never
+//!   uncapped and never steps up from idle wall-clock silence: stepping up
+//!   requires sustained active execution time at `occupancy == limit`
+//!   (`>= 30` active minutes covering `>= 100` admitted requests) with zero
+//!   storm events and `< 5%` HTTP 429 share. A throttling storm or terminal
+//!   retry-exhausted Bedrock 429 steps the cap down toward 1 and clears probe
+//!   progress. Disabling the default-on `bedrock_adaptive_concurrency` kill
+//!   switch pins Bedrock to a static 1-worker cap.
 //!
 //! For both drivers, configured traffic shares are never rewritten: unpinned
 //! work that hashes to a capped driver overflows onto remaining eligible
@@ -27,7 +28,8 @@
 
 use boss_engine_driver::AgentDriver;
 use boss_protocol::{
-    BedrockConcurrencyLimit, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DriverTrafficSplit, KiroConcurrencyLimit,
+    BedrockConcurrencyLimit, BedrockMaxWorkersSetting, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DriverTrafficSplit,
+    KiroConcurrencyLimit,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -59,8 +61,13 @@ pub const CONCURRENCY_RECHECK_SECS: i64 = 60;
 /// Default Bedrock minimum, initial, maximum, and kill-switch static cap.
 pub const DEFAULT_BEDROCK_MIN_LIMIT: u32 = 1;
 pub const DEFAULT_BEDROCK_INITIAL_LIMIT: u32 = 1;
-pub const DEFAULT_BEDROCK_MAX_LIMIT: u32 = 1;
+pub const DEFAULT_BEDROCK_MAX_LIMIT: u32 = 2;
 pub const DEFAULT_BEDROCK_STATIC_LIMIT: u32 = 1;
+/// Largest Bedrock maximum the engine accepts: the highest concurrency the
+/// account's throttling was measured at (a 1-to-8 worker ramp). Comfortable
+/// capacity there was far lower, so this leaves room for a raised AWS quota
+/// without allowing a value nothing is known about.
+pub const BEDROCK_MAX_WORKERS_UPPER_BOUND: u32 = 8;
 /// Minimum active execution seconds at `occupancy == limit` before Bedrock
 /// may step up when `max_limit > 1`.
 pub const DEFAULT_BEDROCK_STEP_UP_ACTIVE_SECS: u64 = 30 * 60;
@@ -155,8 +162,8 @@ impl Default for BedrockConcurrencyConfig {
 
 impl BedrockConcurrencyConfig {
     fn clamped(&self) -> Self {
-        let min_limit = self.min_limit.max(1);
-        let max_limit = self.max_limit.max(min_limit);
+        let max_limit = self.max_limit.clamp(1, BEDROCK_MAX_WORKERS_UPPER_BOUND);
+        let min_limit = self.min_limit.clamp(1, max_limit);
         let initial_limit = self.initial_limit.clamp(min_limit, max_limit);
         Self {
             min_limit,
@@ -221,7 +228,7 @@ pub struct BedrockConcurrencyStatus {
     pub limit: u32,
     /// Configured floor (`>= 1`).
     pub min_limit: u32,
-    /// Configured ceiling (default `1`).
+    /// Configured ceiling (default `2`).
     pub max_limit: u32,
     /// Live Bedrock `claimed`/`running`/`waiting_human` executions.
     pub occupancy: u32,
@@ -407,6 +414,58 @@ fn store_bedrock_config(conn: &Connection, config: &BedrockConcurrencyConfig) ->
         "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         params![BEDROCK_CONFIG_KEY, serde_json::to_string(&config.clamped())?],
     )?;
+    Ok(())
+}
+
+/// The stored maximum as the settings surfaces show it, reported whether or not
+/// the cap is currently enforced.
+pub(crate) fn bedrock_max_workers_setting(conn: &Connection) -> Result<BedrockMaxWorkersSetting> {
+    Ok(BedrockMaxWorkersSetting {
+        max_workers: load_bedrock_config(conn)?.max_limit,
+        upper_bound: BEDROCK_MAX_WORKERS_UPPER_BOUND,
+        cap_enabled: bedrock_concurrency_cap_enabled(conn)?,
+    })
+}
+
+/// Set `max_limit` in the stored config and nothing else, so thresholds nobody
+/// chose keep following the built-in defaults. An unreadable row is replaced.
+fn store_bedrock_max_limit(conn: &Connection, max_limit: u32) -> Result<()> {
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM metadata WHERE key=?1", [BEDROCK_CONFIG_KEY], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let mut stored = raw
+        .filter(|raw| serde_json::from_str::<BedrockConcurrencyConfig>(raw).is_ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw).ok())
+        .unwrap_or_default();
+    stored.insert("max_limit".to_owned(), max_limit.into());
+    conn.execute(
+        "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![BEDROCK_CONFIG_KEY, serde_json::Value::Object(stored).to_string()],
+    )?;
+    Ok(())
+}
+
+/// Pull a stored adaptive limit back inside the configured bounds. Raising the
+/// maximum leaves it where it was, so a higher maximum still has to be earned
+/// through step-up probing.
+fn reclamp_stored_bedrock_state(conn: &Connection, config: &BedrockConcurrencyConfig) -> Result<()> {
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM metadata WHERE key=?1", [BEDROCK_STATE_KEY], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if let Some(raw) = raw
+        && let Ok(mut state) = serde_json::from_str::<StoredBedrockLimit>(&raw)
+    {
+        let clamped = state.limit.clamp(config.min_limit, config.max_limit);
+        if clamped != state.limit {
+            state.limit = clamped;
+            state.reset_probe();
+            store_bedrock_state(conn, &state)?;
+        }
+    }
     Ok(())
 }
 
@@ -913,7 +972,7 @@ impl WorkDb {
     }
 
     /// Current Bedrock concurrency cap, live occupancy, and probe state.
-    /// Always present (Bedrock defaults to a 1-worker hard cap, never unlimited).
+    /// Always present (Bedrock's live limit starts at 1 worker, never unlimited).
     pub fn bedrock_concurrency_status(&self) -> Result<BedrockConcurrencyStatus> {
         let conn = self.connect()?;
         bedrock_status(&conn)
@@ -927,25 +986,31 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let config = config.clamped();
         store_bedrock_config(&tx, &config)?;
-        let raw_state: Option<String> = tx
-            .query_row("SELECT value FROM metadata WHERE key=?1", [BEDROCK_STATE_KEY], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if let Some(raw) = raw_state
-            && let Ok(mut state) = serde_json::from_str::<StoredBedrockLimit>(&raw)
-        {
-            let clamped = state.limit.clamp(config.min_limit, config.max_limit);
-            if clamped != state.limit {
-                state.limit = clamped;
-                state.reset_probe();
-                store_bedrock_state(&tx, &state)?;
-            }
-        }
+        reclamp_stored_bedrock_state(&tx, &config)?;
         let mut pending = PendingEvents::new();
         crate::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(config)
+    }
+
+    /// Set the largest number of concurrent Bedrock workers the adaptive limit
+    /// may reach, returning the previous maximum. A value outside
+    /// `1..=`[`BEDROCK_MAX_WORKERS_UPPER_BOUND`] is refused. Lowering it stops no
+    /// running worker: it only holds new admissions.
+    pub fn set_bedrock_max_workers(&self, max_workers: u32) -> Result<u32> {
+        anyhow::ensure!(
+            (1..=BEDROCK_MAX_WORKERS_UPPER_BOUND).contains(&max_workers),
+            "Bedrock maximum workers must be between 1 and {BEDROCK_MAX_WORKERS_UPPER_BOUND}, got {max_workers}"
+        );
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous = load_bedrock_config(&tx)?.max_limit;
+        store_bedrock_max_limit(&tx, max_workers)?;
+        reclamp_stored_bedrock_state(&tx, &load_bedrock_config(&tx)?)?;
+        let mut pending = PendingEvents::new();
+        crate::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(previous)
     }
 
     /// Mirror the `bedrock_adaptive_concurrency` kill switch into metadata and

@@ -368,6 +368,27 @@ struct BedrockConcurrencyLimit: Equatable, Sendable {
     }
 }
 
+/// The Bedrock maximum workers setting on `driver_traffic_split_result`: a
+/// ceiling for the live limit, not the limit itself. Absent from older engines.
+struct BedrockMaxWorkersSetting: Equatable, Sendable {
+    var maxWorkers: Int
+    /// The largest value the engine accepts.
+    var upperBound: Int
+    /// False while the `bedrock_concurrency_cap` kill switch is off.
+    var capEnabled: Bool
+
+    var range: ClosedRange<Int> { 1...max(upperBound, 1) }
+
+    static func decode(_ raw: [String: Any]) -> BedrockMaxWorkersSetting? {
+        guard let maxWorkers = (raw["max_workers"] as? NSNumber)?.intValue,
+              let upperBound = (raw["upper_bound"] as? NSNumber)?.intValue,
+              let capEnabled = (raw["cap_enabled"] as? NSNumber)?.boolValue else {
+            return nil
+        }
+        return BedrockMaxWorkersSetting(maxWorkers: maxWorkers, upperBound: upperBound, capEnabled: capEnabled)
+    }
+}
+
 /// Additive routing snapshot on `driver_traffic_split_result`. Older
 /// payloads omit these fields; `empty` is that decode.
 struct DriverEffectiveRouting: Equatable, Sendable {
@@ -376,6 +397,7 @@ struct DriverEffectiveRouting: Equatable, Sendable {
     var allUnavailable: Bool
     var pacing: [DriverPacingStatus] = []
     var bedrockConcurrency: BedrockConcurrencyLimit? = nil
+    var bedrockMaxWorkers: BedrockMaxWorkersSetting? = nil
 
     static let empty = DriverEffectiveRouting(effective: nil, exclusions: [], allUnavailable: false, pacing: [])
 
@@ -390,7 +412,9 @@ struct DriverEffectiveRouting: Equatable, Sendable {
             allUnavailable: allUnavailable,
             pacing: rawPacing.compactMap(DriverPacingStatus.decode),
             bedrockConcurrency: (payload["bedrock_concurrency"] as? [String: Any])
-                .flatMap(BedrockConcurrencyLimit.decode)
+                .flatMap(BedrockConcurrencyLimit.decode),
+            bedrockMaxWorkers: (payload["bedrock_max_workers"] as? [String: Any])
+                .flatMap(BedrockMaxWorkersSetting.decode)
         )
     }
 }

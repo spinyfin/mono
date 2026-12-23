@@ -23,6 +23,7 @@ use anyhow::{Context, Result, bail};
 use boss_client::{BossClient, Discovery};
 
 mod agents;
+mod bedrock_concurrency;
 mod ci;
 mod command_types;
 mod comments;
@@ -740,6 +741,15 @@ enum DispatchAction {
         /// scheduler so newly-available capacity is used right away.
         #[arg(long)]
         set: Option<usize>,
+    },
+    /// Get or set the largest number of concurrent Bedrock workers. A
+    /// maximum, not the live limit: the live limit starts at 1 and steps up
+    /// only after sustained unthrottled use. Lowering it stops no running
+    /// worker. With no `--set`, prints the maximum and the live state.
+    BedrockConcurrency {
+        /// Set the maximum; the engine refuses values outside its bounds.
+        #[arg(long)]
+        set: Option<u32>,
     },
 }
 
@@ -1676,6 +1686,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Dispatch {
             action: DispatchAction::Concurrency { set },
         } => dispatch_concurrency::dispatch_concurrency(&cli.socket_path, cli.json, set).await,
+        Command::Dispatch {
+            action: DispatchAction::BedrockConcurrency { set },
+        } => bedrock_concurrency::run(&cli.socket_path, cli.json, set).await,
         Command::Dispatch {
             action:
                 DispatchAction::TrafficSplit {

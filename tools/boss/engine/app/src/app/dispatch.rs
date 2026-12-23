@@ -468,6 +468,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::SetAutomationPaused { .. } => {
             on_heap(|| engine_meta::handle_set_automation_paused(ctx, r))
         }
+        r @ FrontendRequest::SetBedrockMaxWorkers { .. } => {
+            on_heap(|| engine_meta::handle_set_bedrock_max_workers(ctx, r))
+        }
         r @ FrontendRequest::SetCiBudget { .. } => on_heap(|| ci_remediation::handle_set_ci_budget(ctx, r)),
         r @ FrontendRequest::SetCodexSolPercentage { .. } => {
             on_heap(|| engine_meta::handle_codex_sol_percentage(ctx, r))

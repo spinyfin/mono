@@ -1072,8 +1072,9 @@ pub use host_timing::{
 };
 pub use insert_helpers::*;
 pub use kiro_concurrency::{
-    BEDROCK_ADAPTIVE_CONCURRENCY_FLAG, BEDROCK_CONCURRENCY_CAP_FLAG, BedrockActivitySample, BedrockConcurrencyConfig,
-    BedrockConcurrencyStatus, BedrockThrottleUpdate, CONCURRENCY_RECHECK_SECS, KiroConcurrencyConfig,
+    BEDROCK_ADAPTIVE_CONCURRENCY_FLAG, BEDROCK_CONCURRENCY_CAP_FLAG, BEDROCK_MAX_WORKERS_UPPER_BOUND,
+    BedrockActivitySample, BedrockConcurrencyConfig, BedrockConcurrencyStatus, BedrockThrottleUpdate,
+    CONCURRENCY_RECHECK_SECS, KiroConcurrencyConfig,
 };
 pub use launch_evidence::{
     LAUNCH_PROMPT_RETENTION_SECS, LaunchEvidenceInput, LaunchEvidenceSummary, LaunchPrompt, StoredLaunchEvidence,

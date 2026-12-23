@@ -562,7 +562,7 @@ fn bedrock_defaults_to_a_one_worker_hard_cap_and_overflows_unpinned_work() {
     let initial = db.bedrock_concurrency_status().unwrap();
     assert_eq!(initial.limit, 1);
     assert_eq!(initial.min_limit, 1);
-    assert_eq!(initial.max_limit, 1);
+    assert_eq!(initial.max_limit, 2);
     assert_eq!(initial.occupancy, 0);
     assert!(initial.adaptive_enabled);
 
@@ -1239,4 +1239,163 @@ fn routing_snapshot_carries_the_bedrock_cap_occupancy_and_last_signal() {
 
     db.set_bedrock_concurrency_cap(false).unwrap();
     assert!(bedrock().is_none());
+}
+
+fn clean_full_window(db: &WorkDb, occupancy: u32, at: i64) -> BedrockThrottleUpdate {
+    db.observe_bedrock_throttle(
+        &BedrockActivitySample::builder()
+            .active_occupancy(occupancy)
+            .active_ms(30 * 60 * 1000)
+            .admitted_requests(100)
+            .build(),
+        at,
+    )
+    .unwrap()
+}
+
+fn stored_bedrock_config(db: &WorkDb) -> serde_json::Value {
+    let raw: String = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT value FROM metadata WHERE key=?1", [BEDROCK_CONFIG_KEY], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[test]
+fn a_chosen_bedrock_maximum_is_the_only_thing_stored_and_survives_a_restart() {
+    let (dir, db) = open_db();
+    assert_eq!(db.set_bedrock_max_workers(1).unwrap(), 2, "never chosen reads as 2");
+    // Thresholds nobody chose are not written, so they keep following the defaults.
+    assert_eq!(stored_bedrock_config(&db), serde_json::json!({"max_limit": 1}));
+    drop(db);
+
+    let reopened = WorkDb::open_existing(dir.path().join("state.db")).unwrap();
+    assert_eq!(reopened.bedrock_concurrency_status().unwrap().max_limit, 1);
+    let setting = reopened.driver_availability().unwrap().routing().bedrock_max_workers;
+    assert_eq!(
+        setting,
+        Some(boss_protocol::BedrockMaxWorkersSetting {
+            max_workers: 1,
+            upper_bound: BEDROCK_MAX_WORKERS_UPPER_BOUND,
+            cap_enabled: true,
+        })
+    );
+}
+
+#[test]
+fn setting_the_bedrock_maximum_keeps_other_stored_thresholds() {
+    let (_dir, db) = open_db();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO metadata(key,value) VALUES (?1, ?2)",
+            rusqlite::params![BEDROCK_CONFIG_KEY, r#"{"step_up_min_admitted_requests":7}"#],
+        )
+        .unwrap();
+    db.set_bedrock_max_workers(3).unwrap();
+    assert_eq!(
+        stored_bedrock_config(&db),
+        serde_json::json!({"step_up_min_admitted_requests": 7, "max_limit": 3})
+    );
+}
+
+#[test]
+fn bedrock_maximum_outside_its_bounds_is_refused_and_not_stored() {
+    let (_dir, db) = open_db();
+    db.set_bedrock_max_workers(1).unwrap();
+    db.set_bedrock_max_workers(BEDROCK_MAX_WORKERS_UPPER_BOUND).unwrap();
+    for refused in [0, BEDROCK_MAX_WORKERS_UPPER_BOUND + 1] {
+        let error = db.set_bedrock_max_workers(refused).unwrap_err().to_string();
+        assert!(error.contains("must be between 1 and 8"), "{error}");
+    }
+    assert_eq!(
+        db.bedrock_concurrency_status().unwrap().max_limit,
+        BEDROCK_MAX_WORKERS_UPPER_BOUND
+    );
+}
+
+#[test]
+fn bedrock_default_maximum_lets_the_live_limit_step_from_one_to_two_and_no_further() {
+    let (_dir, db) = open_db();
+    let t = now();
+    let stepped = clean_full_window(&db, 1, t);
+    assert!(stepped.limit_changed);
+    assert_eq!(stepped.status.limit, 2);
+    let at_max = clean_full_window(&db, 2, t + 2_000);
+    assert!(!at_max.limit_changed);
+    assert_eq!(at_max.status.limit, 2);
+}
+
+#[test]
+fn raising_the_bedrock_maximum_does_not_skip_the_step_up_rule() {
+    let (_dir, db) = open_db();
+    let t = now();
+    clean_full_window(&db, 1, t);
+    db.set_bedrock_max_workers(5).unwrap();
+    let raised = db.bedrock_concurrency_status().unwrap();
+    assert_eq!((raised.limit, raised.max_limit), (2, 5));
+    assert_eq!(clean_full_window(&db, 2, t + 2_000).status.limit, 3);
+}
+
+#[test]
+fn lowering_the_bedrock_maximum_stops_no_worker_and_only_holds_admissions() {
+    let (_dir, db) = open_db();
+    db.set_bedrock_max_workers(3).unwrap();
+    let t = now();
+    clean_full_window(&db, 1, t);
+    assert_eq!(clean_full_window(&db, 2, t + 2_000).status.limit, 3);
+    fund_bedrock(&db, 100, 0);
+    let product = create_test_product(&db);
+    let live = seed_live_bedrock(&db, &product.id, 3);
+
+    db.set_bedrock_max_workers(1).unwrap();
+    let lowered = db.bedrock_concurrency_status().unwrap();
+    assert_eq!((lowered.limit, lowered.occupancy), (1, 3));
+    for execution_id in &live {
+        assert_eq!(db.get_execution(execution_id).unwrap().status, ExecutionStatus::Running);
+    }
+    let chore = create_test_chore(&db, &product.id, "held after lowering");
+    let held = create_ready_chore_execution(&db, &chore.id);
+    assert_eq!(
+        wait_source(&db, &held.id).as_deref(),
+        Some(DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY)
+    );
+
+    // Raising it again restores only the permission to probe, not the old limit.
+    db.set_bedrock_max_workers(3).unwrap();
+    assert_eq!(db.bedrock_concurrency_status().unwrap().limit, 1);
+    assert_eq!(
+        wait_source(&db, &held.id).as_deref(),
+        Some(DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY)
+    );
+}
+
+#[test]
+fn each_bedrock_kill_switch_overrides_a_chosen_maximum() {
+    let (_dir, db) = open_db();
+    db.set_bedrock_max_workers(4).unwrap();
+    clean_full_window(&db, 1, now());
+    let setting = || db.driver_availability().unwrap().routing().bedrock_max_workers.unwrap();
+
+    db.set_bedrock_adaptive_concurrency(false).unwrap();
+    let pinned = db.bedrock_concurrency_status().unwrap();
+    assert_eq!((pinned.limit, pinned.max_limit), (1, 4));
+    assert!(setting().cap_enabled);
+
+    db.set_bedrock_concurrency_cap(false).unwrap();
+    assert!(!setting().cap_enabled);
+    assert_eq!(setting().max_workers, 4);
+    assert!(
+        db.driver_availability()
+            .unwrap()
+            .routing()
+            .bedrock_concurrency
+            .is_none()
+    );
+    // The maximum stays settable while nothing enforces it.
+    db.set_bedrock_max_workers(3).unwrap();
+    assert_eq!(setting().max_workers, 3);
 }

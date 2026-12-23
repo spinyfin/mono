@@ -2103,6 +2103,37 @@ pub(super) async fn handle_set_driver_pacing_override(ctx: Dispatch, req: Fronte
     }
 }
 
+pub(super) async fn handle_set_bedrock_max_workers(ctx: Dispatch, req: FrontendRequest) {
+    let FrontendRequest::SetBedrockMaxWorkers { max_workers } = req else {
+        unreachable!()
+    };
+    let caller_class = ctx
+        .server_state
+        .flag_change_caller_class(ctx.peer_pid, DEFAULT_FLAG_CHANGE_SOURCE);
+    match ctx.work_db.set_bedrock_max_workers(max_workers) {
+        Ok(previous) => {
+            boss_engine_runtime::audit::record_event(
+                "bedrock_max_workers_changed",
+                &serde_json::json!({
+                    "action": "set",
+                    "caller_class": caller_class,
+                    "setting": "bedrock_max_workers",
+                    "old_value": previous,
+                    "new_value": max_workers,
+                    "request_id": ctx.request_id,
+                }),
+            );
+            ctx.server_state.execution_coordinator.kick();
+            let event = ctx.server_state.publish_and_traffic_split_event().await;
+            send_response(&ctx.sink, &ctx.request_id, event);
+        }
+        Err(err) => {
+            tracing::warn!(max_workers, error = ?err, "engine: set Bedrock max workers refused");
+            send_work_error(&ctx.sink, &ctx.request_id, err);
+        }
+    }
+}
+
 pub(super) async fn handle_set_driver_traffic_split(ctx: Dispatch, req: FrontendRequest) {
     let FrontendRequest::SetDriverTrafficSplit { split } = req else {
         unreachable!()
