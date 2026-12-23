@@ -106,18 +106,7 @@ struct EngineRunnerHost {
 #[async_trait::async_trait]
 impl RunnerHost for EngineRunnerHost {
     async fn start_worker(&self, input: StartWorkerInput, timeout: std::time::Duration) -> Result<StartedWorker> {
-        let execution_id = input.run_id.clone();
-        match crate::spawn_flow::start_worker(self.spawner.as_ref(), input, timeout).await {
-            Ok(started) => Ok(started),
-            Err(err) => {
-                if err.provider_never_reached()
-                    && let Err(mark_err) = self.work_db.mark_unfinished_run_provider_never_reached(&execution_id)
-                {
-                    tracing::warn!(execution_id, ?mark_err, "failed to mark run as provider never reached");
-                }
-                Err(err.into())
-            }
-        }
+        Ok(crate::spawn_flow::start_worker(self.spawner.as_ref(), input, timeout).await?)
     }
     async fn reap_worker_pane(&self, run_id: &str) {
         self.spawner.reap_worker_pane(run_id).await;

@@ -426,41 +426,6 @@ impl HostAdapter for LocalHostAdapter {
 
 // ── SshHostAdapter ────────────────────────────────────────────────────────────
 
-struct ProviderNeverReachedOnDrop<'a> {
-    db: &'a WorkDb,
-    execution_id: &'a str,
-    armed: bool,
-}
-
-impl<'a> ProviderNeverReachedOnDrop<'a> {
-    fn new(db: &'a WorkDb, execution_id: &'a str) -> Self {
-        Self {
-            db,
-            execution_id,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ProviderNeverReachedOnDrop<'_> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if let Err(err) = self.db.mark_unfinished_run_provider_never_reached(self.execution_id) {
-            tracing::warn!(
-                execution_id = %self.execution_id,
-                ?err,
-                "failed to mark run as provider never reached"
-            );
-        }
-    }
-}
-
 /// SSH-reachable remote host adapter. Owns one [`SshTransport`] per
 /// host and runs cube subcommands as `ssh <target> cube …` over the
 /// persistent `ControlMaster` connection.
@@ -1168,7 +1133,7 @@ impl HostAdapter for SshHostAdapter {
         cube_change_id: Option<&str>,
     ) -> Result<RunOutcome> {
         let host = self.transport.host_id.clone();
-        let mut never_reached = ProviderNeverReachedOnDrop::new(&self.work_db, &execution.id);
+        let mut never_reached = crate::work::ProviderNeverReachedOnDrop::new(&self.work_db, &execution.id);
 
         // 1. Verify the wrapper before any other work — drifted versions
         //    turn into `host_wrapper_push_failed` early so we don't try

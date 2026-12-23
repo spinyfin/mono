@@ -12,7 +12,7 @@ use std::future::Future;
 use anyhow::Result;
 
 use crate::host_adapter::resolve_host_adapter;
-use crate::ssh_spawn::{RemoteLaunchOutcome, SshExec};
+use crate::ssh_spawn::{BeforeWrapper, RemoteLaunchOutcome, SshExec};
 use crate::work::WorkDb;
 use boss_execution_contracts::HostAdapterProvider;
 
@@ -78,19 +78,26 @@ where
     F: Future<Output = Result<RemoteLaunchOutcome>>,
 {
     let host_id = exec.host_id().to_owned();
+    // Armed until `launch` runs: nothing before it can start a worker.
+    let mut never_reached = crate::work::ProviderNeverReachedOnDrop::new(work_db, execution_id);
     let mut item = work_db.mark_remote_input_cleanup_pending(&host_id, run_id, workspace, execution_id)?;
     let staged = match stage.await {
         Ok(staged) => staged,
         Err(error) => {
             work_db.mark_remote_input_safe(&mut item)?;
             discard(exec, work_db, &item).await;
-            if let Err(mark_err) = work_db.mark_unfinished_run_provider_never_reached(execution_id) {
-                tracing::warn!(execution_id, ?mark_err, "failed to mark run as provider never reached");
-            }
             return Err(error);
         }
     };
-    let outcome = launch(staged).await?;
+    never_reached.disarm();
+    let outcome = launch(staged).await.inspect_err(|error| {
+        if error.downcast_ref::<BeforeWrapper>().is_some() {
+            never_reached.arm();
+        }
+    })?;
+    if outcome.input_cleanup == crate::ssh_spawn::InputCleanup::NoProcess {
+        never_reached.arm();
+    }
     if outcome.input_cleanup != crate::ssh_spawn::InputCleanup::MayBeLive {
         work_db.mark_remote_input_safe(&mut item)?;
         discard(exec, work_db, &item).await;

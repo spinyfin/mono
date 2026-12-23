@@ -138,6 +138,8 @@ impl TmuxSpawnStore for RecordingTmuxStore {
 struct TmuxResponseOverrides {
     fail_command: Option<String>,
     pane_pid_stdout: String,
+    fail_list_sessions: bool,
+    sessions_stdout: String,
 }
 
 #[derive(Default)]
@@ -159,6 +161,8 @@ impl RecordingTmuxRunner {
             response: TmuxResponseOverrides {
                 fail_command: None,
                 pane_pid_stdout: "4242\n".into(),
+                fail_list_sessions: false,
+                sessions_stdout: String::new(),
             },
         }
     }
@@ -187,7 +191,10 @@ impl CommandRunner for RecordingTmuxRunner {
             .iter()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        if self.response.fail_command.as_deref() == args.get(2).map(String::as_str) {
+        let command = args.get(2).map(String::as_str);
+        if self.response.fail_command.as_deref() == command
+            || (self.response.fail_list_sessions && command == Some("list-sessions"))
+        {
             self.calls.lock().unwrap().push(args);
             return Ok(CommandOutput {
                 success: false,
@@ -221,7 +228,7 @@ impl CommandRunner for RecordingTmuxRunner {
                 other => panic!("unexpected tmux set-option: {other:?}, args={args:?}"),
             },
             Some("display-message") => ("pane-pid", self.response.pane_pid_stdout.as_str()),
-            Some("list-sessions") => ("list-sessions", ""),
+            Some("list-sessions") => ("list-sessions", self.response.sessions_stdout.as_str()),
             other => panic!("unexpected tmux command: {other:?}, args={args:?}"),
         };
         self.steps.steps.lock().unwrap().push(step);
@@ -2410,6 +2417,37 @@ async fn failed_new_session_with_absent_session_marks_the_unfinished_run() {
     assert!(matches!(result, Err(StartWorkerError::TmuxNotStarted(_))), "{result:?}");
     finish_failed_run(&db, &execution_id, &run_id);
     assert!(db.run_provider_never_reached(&run_id).unwrap());
+}
+
+#[tokio::test]
+async fn failed_new_session_that_may_be_live_leaves_the_run_unmarked() {
+    for list_fails in [false, true] {
+        let workspace = TempDir::new().unwrap();
+        let db_dir = TempDir::new().unwrap();
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(db_dir.path().join("boss.db")).unwrap());
+        let (execution_id, run_id) = seed_started_run(&db, &workspace);
+        let mut inner = ok_spawner_capturing();
+        let response = &mut Arc::get_mut(&mut inner.tmux_runner).unwrap().response;
+        response.fail_command = Some("new-session".into());
+        response.fail_list_sessions = list_fails;
+        response.sessions_stdout = "boss-3-run-test\t\n".into();
+        let tmux_runner = inner.tmux_runner.clone();
+        let spawner = DbSpawner {
+            inner,
+            db: db.clone(),
+            abort_err: None,
+        };
+        let mut input = sample_input(&workspace, tmux_runner);
+        input.run_id = execution_id.clone();
+
+        let result = start_worker(&spawner, input, StdDuration::from_secs(1)).await;
+        assert!(matches!(result, Err(StartWorkerError::Tmux(_))), "{result:?}");
+        finish_failed_run(&db, &execution_id, &run_id);
+        assert!(
+            !db.run_provider_never_reached(&run_id).unwrap(),
+            "list_fails={list_fails}"
+        );
+    }
 }
 
 #[tokio::test]

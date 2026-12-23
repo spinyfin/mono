@@ -787,14 +787,17 @@ pub async fn start_worker<S: WorkerSpawner + ?Sized>(
             run_id: input.run_id.clone(),
         }
     });
-    let run_id = input.run_id.clone();
+    let mut never_reached = spawner.work_db().map(|db| {
+        let mut guard = crate::work::ProviderNeverReachedOnDrop::new(db, &input.run_id);
+        guard.disarm();
+        guard
+    });
     let result = start_worker_armed(spawner, input, spawn_timeout).await;
     if let Err(err) = &result
         && err.provider_never_reached()
-        && let Some(db) = spawner.work_db()
-        && let Err(mark_err) = db.mark_unfinished_run_provider_never_reached(&run_id)
+        && let Some(guard) = never_reached.as_mut()
     {
-        tracing::warn!(run_id, ?mark_err, "failed to mark run as provider never reached");
+        guard.arm();
     }
     result
 }

@@ -270,7 +270,6 @@ impl WorkDb {
             (PreStartFailureOutcome::Retry { delay }, None)
         } else {
             // Terminal only: one failed bookkeeping run for operator history.
-            crate::provider_never_reached::mark_unfinished_runs_in_tx(&tx, execution_id)?;
             let run_id = next_id("run");
             tx.execute(
                 "INSERT INTO work_runs (

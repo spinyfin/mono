@@ -1163,6 +1163,7 @@ pub use proposals::AppliedEffortEscalation;
 pub use proposals::ProposalApplyFlags;
 pub use proposals::SubmitWorkerProposalInput;
 pub use proposals::SubmitWorkerProposalOutcome;
+pub use provider_never_reached::ProviderNeverReachedOnDrop;
 pub use published_pr::VerifiedPublishedPr;
 pub use query_ensure::*;
 pub use queued_display::QueuedDisplaySnapshot;
