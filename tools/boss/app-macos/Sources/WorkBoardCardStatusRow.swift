@@ -29,6 +29,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     var onCheckWorker: ((WorkCardStatus) -> Void)? = nil
     var onFocusAgent: ((String) -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
+    var onRouteFindings: ((ReviewFindingAction) -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
     var onRevisionHover: ((Bool) -> Void)? = nil
     /// Grant one extra CI-fix attempt from the exhausted popover.
@@ -46,6 +47,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
             && lhs.style == rhs.style
             && lhs.trailingSpacer == rhs.trailingSpacer
             && (lhs.onRequestMerge != nil) == (rhs.onRequestMerge != nil)
+            && (lhs.onRouteFindings != nil) == (rhs.onRouteFindings != nil)
             && lhs.repairReviewActions?.workItemID == rhs.repairReviewActions?.workItemID
     }
 
@@ -61,6 +63,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
                     WorkBoardCardStatusButton(
                         status: status, style: style, onRequestMerge: onRequestMerge, repairReviewActions: repairReviewActions, isPresented: presented == status.id, presented: $presented,
                         onCheckWorker: onCheckWorker, onFocusAgent: onFocusAgent, onRevealFindings: onRevealFindings,
+                        onRouteFindings: onRouteFindings,
                         onRevealRevision: onRevealRevision, onRevisionHover: onRevisionHover,
                         onGrantCiFixAttempt: onGrantCiFixAttempt,
                         onStartAIReview: onStartAIReview,
@@ -86,6 +89,7 @@ struct WorkCardPopoverActions {
     let onCheckWorker: (WorkCardStatus) -> Void
     let onFocusAgent: (String) -> Void
     let onRevealFindings: (() -> Void)?
+    var onRouteFindings: ((ReviewFindingAction) -> Void)? = nil
     let onGrantCiFixAttempt: (String) -> Void
 
     /// `showsMergeWhenReady` is the caller's effective-column gate (the card
@@ -96,6 +100,9 @@ struct WorkCardPopoverActions {
     ) -> WorkCardPopoverActions {
         let hasFindings = task.aiReviewState == "reviewed_with_findings"
             || task.aiReviewBadge?.findingsMarkdown != nil
+            || (task.aiReviewBadge?.findingCount ?? 0) > 0
+        let isNonBlocking = ["reviewed_all_clear", "reviewed_clean_pending"].contains(task.aiReviewState ?? "")
+            && (task.aiReviewBadge?.findingCount ?? 0) > 0
         return WorkCardPopoverActions(
             onRequestMerge: showsMergeWhenReady && !isRequestingMerge
                 ? { model.mergeWhenReady(for: task) } : nil,
@@ -105,12 +112,19 @@ struct WorkCardPopoverActions {
             onFocusAgent: { model.focusAgentFromWorkCard($0) },
             onRevealFindings: hasFindings
                 ? {
-                    model.openAIReviewFindings(
-                        revisionID: task.aiReviewFindingsRevisionId,
-                        findingsMarkdown: task.aiReviewBadge?.findingsMarkdown
-                    )
+                    if isNonBlocking {
+                        model.reviewFindingRouting.open(task: task, action: nil, engine: model.engine)
+                    } else {
+                        model.openAIReviewFindings(
+                            revisionID: task.aiReviewFindingsRevisionId,
+                            findingsMarkdown: task.aiReviewBadge?.findingsMarkdown
+                        )
+                    }
                 }
                 : nil,
+            onRouteFindings: isNonBlocking && task.status != "done" && task.status != "cancelled"
+                && (task.aiReviewBadge?.nonBlockingRouting?.remainingCount ?? 1) > 0
+                ? { model.reviewFindingRouting.open(task: task, action: $0, engine: model.engine) } : nil,
             onGrantCiFixAttempt: { model.grantCiFixAttempt(workItemID: $0) }
         )
     }
@@ -142,6 +156,7 @@ extension WorkBoardCardStatusRow {
             onCheckWorker: actions.onCheckWorker,
             onFocusAgent: actions.onFocusAgent,
             onRevealFindings: actions.onRevealFindings,
+            onRouteFindings: actions.onRouteFindings,
             onRevealRevision: {
                 let revision = model.mostRecentActiveRevision(forParentID: task.id)
                 model.selectWorkCard(task.id)
@@ -167,6 +182,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     let onCheckWorker: ((WorkCardStatus) -> Void)?
     let onFocusAgent: ((String) -> Void)?
     let onRevealFindings: (() -> Void)?
+    var onRouteFindings: ((ReviewFindingAction) -> Void)? = nil
     let onRevealRevision: (() -> Void)?
     let onRevisionHover: ((Bool) -> Void)?
     let onGrantCiFixAttempt: ((String) -> Void)?
@@ -179,6 +195,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
             && lhs.style == rhs.style
             && lhs.isPresented == rhs.isPresented
             && (lhs.onRequestMerge != nil) == (rhs.onRequestMerge != nil)
+            && (lhs.onRouteFindings != nil) == (rhs.onRouteFindings != nil)
             && lhs.repairReviewActions?.workItemID == rhs.repairReviewActions?.workItemID
     }
 
@@ -221,6 +238,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
                 repairReviewActions: repairReviewActions,
                 onFocusAgent: onFocusAgent.map { action in { runId in presented = nil; action(runId) } },
                 onRevealFindings: onRevealFindings.map { action in { presented = nil; action() } },
+                onRouteFindings: onRouteFindings.map { action in { route in presented = nil; action(route) } },
                 onRevealRevision: onRevealRevision.map { action in { presented = nil; action() } },
                 onGrantCiFixAttempt: onGrantCiFixAttempt,
                 onStartAIReview: onStartAIReview,
@@ -253,6 +271,7 @@ struct WorkCardStatusPopoverContent: View {
     var repairReviewActions: MergeRepairReviewActions? = nil
     var onFocusAgent: ((String) -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
+    var onRouteFindings: ((ReviewFindingAction) -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
     var onGrantCiFixAttempt: ((String) -> Void)? = nil
     var onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)? = nil
@@ -310,6 +329,13 @@ struct WorkCardStatusPopoverContent: View {
             }
             if status.id == .aiReview, let onRevealFindings {
                 Button("Read findings", action: onRevealFindings)
+            }
+            if status.id == .aiReview, let onRouteFindings {
+                ForEach(ReviewFindingAction.allCases, id: \.self) { action in
+                    Button(action.title) { onRouteFindings(action) }
+                }
+                Text("Applies to all remaining findings. Use Read findings to select a subset.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if status.id == .aiReview, let target = status.startAIReviewTarget {
                 if let error = status.startAIReviewError {

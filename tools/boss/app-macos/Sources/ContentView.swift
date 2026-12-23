@@ -19,6 +19,7 @@ struct ContentView: View {
     var body: some View {
         if let model {
             WindowContentView(model: model, isWindowFullScreenOverride: isWindowFullScreenOverride).equatable()
+                .modifier(ReviewFindingSheetPresenter(model: model, store: model.reviewFindingRouting))
         } else {
             EnvironmentContentView(isWindowFullScreenOverride: isWindowFullScreenOverride)
         }
