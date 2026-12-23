@@ -820,6 +820,8 @@ mod tests {
         ACP_MAX_TOKENS_CONTINUATION_PROMPT, MAX_CONSECUTIVE_MAX_TOKENS_CONTINUATIONS, dispatch_probe_now,
     };
 
+    mod bedrock_step_up;
+
     #[derive(Default)]
     struct RecordingTmuxRunner {
         calls: StdMutex<Vec<Vec<String>>>,

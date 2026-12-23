@@ -1341,6 +1341,92 @@ fn raising_the_bedrock_maximum_does_not_skip_the_step_up_rule() {
 }
 
 #[test]
+fn progress_made_at_the_maximum_is_kept_when_the_maximum_is_raised() {
+    let (_dir, db) = open_db();
+    db.set_bedrock_max_workers(1).unwrap();
+    let t = now();
+    let observe = |active_minutes: u64, admitted: u64, at: i64| {
+        db.observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(1)
+                .active_ms(active_minutes * 60 * 1000)
+                .admitted_requests(admitted)
+                .build(),
+            at,
+        )
+        .unwrap()
+    };
+    // A window completed at the maximum is spent there, not saved up.
+    let spent = observe(30, 100, t);
+    assert_eq!((spent.status.limit, spent.status.probe_admitted_requests), (1, 0));
+    observe(20, 60, t + 1_200);
+
+    db.set_bedrock_max_workers(2).unwrap();
+    let raised = db.bedrock_concurrency_status().unwrap();
+    assert_eq!((raised.limit, raised.probe_admitted_requests), (1, 60));
+    assert_eq!(observe(10, 39, t + 1_800).status.limit, 1);
+    assert_eq!(observe(0, 1, t + 1_801).status.limit, 2);
+}
+
+#[test]
+fn a_window_that_does_not_raise_the_limit_is_explained_in_the_log() {
+    let log = crate::test_support::log_capture::install();
+    let (_dir, db) = open_db();
+    let complete_window = |admitted: u64, throttled: u64| {
+        db.observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(1)
+                .active_ms(30 * 60 * 1000)
+                .admitted_requests(admitted)
+                .throttled_attempts(throttled)
+                .build(),
+            now(),
+        )
+        .unwrap()
+    };
+    // Counts no other test uses, because the captured log is shared.
+    assert!(!complete_window(191, 13).limit_changed);
+    db.set_bedrock_max_workers(1).unwrap();
+    assert!(!complete_window(193, 2).limit_changed);
+    let log = String::from_utf8_lossy(&log.lock()).into_owned();
+    let line = |counts: &str| log.lines().find(|line| line.contains(counts)).unwrap().to_owned();
+    let noisy = line("admitted_requests=191 throttled_attempts=13 throttled_percent=6.4");
+    assert!(noisy.contains("INFO"), "{noisy}");
+    assert!(noisy.contains("too many requests throttled"), "{noisy}");
+    let at_maximum = line("admitted_requests=193 throttled_attempts=2 throttled_percent=1.0");
+    assert!(at_maximum.contains("already at the maximum"), "{at_maximum}");
+}
+
+#[test]
+fn the_resume_point_is_stored_even_for_samples_that_earn_no_progress() {
+    let (dir, db) = open_db();
+    assert_eq!(db.bedrock_counted_through_ms().unwrap(), None);
+    let observe = |sample: BedrockActivitySample| db.observe_bedrock_throttle(&sample, now()).unwrap();
+    // Two workers while the limit is one: not a probe of the current limit.
+    let mismatched = observe(
+        BedrockActivitySample::builder()
+            .active_occupancy(2)
+            .admitted_requests(5)
+            .counted_through_ms(1_000)
+            .build(),
+    );
+    assert_eq!(mismatched.status.probe_admitted_requests, 0);
+    assert_eq!(db.bedrock_counted_through_ms().unwrap(), Some(1_000));
+    observe(
+        BedrockActivitySample::builder()
+            .active_occupancy(1)
+            .storm_active(true)
+            .storm_evidence("a request hit 5 consecutive HTTP 429s")
+            .counted_through_ms(2_000)
+            .build(),
+    );
+    clean_full_window(&db, 1, now());
+    drop(db);
+    let reopened = WorkDb::open(dir.path().join("state.db")).unwrap();
+    assert_eq!(reopened.bedrock_counted_through_ms().unwrap(), Some(2_000));
+}
+
+#[test]
 fn lowering_the_bedrock_maximum_stops_no_worker_and_only_holds_admissions() {
     let (_dir, db) = open_db();
     db.set_bedrock_max_workers(3).unwrap();

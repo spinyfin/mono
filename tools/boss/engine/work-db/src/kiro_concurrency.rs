@@ -16,7 +16,12 @@
 //!   uncapped and never steps up from idle wall-clock silence: stepping up
 //!   requires sustained active execution time at `occupancy == limit`
 //!   (`>= 30` active minutes covering `>= 100` admitted requests) with zero
-//!   storm events and `< 5%` HTTP 429 share. A throttling storm or terminal
+//!   storm events and `< 5%` HTTP 429 share. Active time is time with a prompt
+//!   in flight, waits on local commands and retries included (see the
+//!   `boss-bedrock-throttle` crate docs). A window that completes without
+//!   raising the limit is logged and starts again. Windows fill the same way at
+//!   `max_limit`, so progress survives the maximum being raised, but only a
+//!   completed window ever steps up. A throttling storm or terminal
 //!   retry-exhausted Bedrock 429 steps the cap down toward 1 and clears probe
 //!   progress. Disabling the default-on `bedrock_adaptive_concurrency` kill
 //!   switch pins Bedrock to a static 1-worker cap.
@@ -194,6 +199,9 @@ struct StoredBedrockLimit {
     probe: BedrockProbeWindow,
     last_signal_epoch_s: Option<i64>,
     last_signal: Option<String>,
+    /// Epoch milliseconds up to which responses have been counted or
+    /// deliberately left out. Outlives the probe window.
+    counted_through_ms: Option<i64>,
 }
 
 impl Default for StoredBedrockLimit {
@@ -203,6 +211,7 @@ impl Default for StoredBedrockLimit {
             probe: BedrockProbeWindow::default(),
             last_signal_epoch_s: None,
             last_signal: None,
+            counted_through_ms: None,
         }
     }
 }
@@ -210,12 +219,6 @@ impl Default for StoredBedrockLimit {
 impl StoredBedrockLimit {
     fn reset_probe(&mut self) {
         self.probe = BedrockProbeWindow::default();
-    }
-
-    fn has_probe_progress(&self) -> bool {
-        self.probe.probe_active_ms > 0
-            || self.probe.probe_admitted_requests > 0
-            || self.probe.probe_throttled_attempts > 0
     }
 }
 
@@ -559,6 +562,9 @@ fn apply_bedrock_step_down(
     next != before
 }
 
+/// Fold one sample into `state`. Returns whether anything has to be stored and
+/// whether the limit changed. The resume point is stored even for a sample that
+/// earns no progress, so a later engine does not count it either.
 fn apply_bedrock_activity(
     state: &mut StoredBedrockLimit,
     config: &BedrockConcurrencyConfig,
@@ -567,32 +573,22 @@ fn apply_bedrock_activity(
     now: i64,
 ) -> (bool, bool) {
     let before = state.clone();
+    if sample.counted_through_ms.is_some() {
+        state.counted_through_ms = sample.counted_through_ms;
+    }
     if let Some(evidence) = sample.storm_evidence.as_deref() {
         let occupancy = db_occupancy.max(sample.active_occupancy).max(1);
         let limit_changed = apply_bedrock_step_down(state, config, occupancy, evidence, now);
         return (true, limit_changed);
     }
     if sample.storm_active {
-        if state.has_probe_progress() {
-            state.reset_probe();
-            return (true, false);
-        }
-        return (false, false);
-    }
-    if state.limit >= config.max_limit {
-        if state.has_probe_progress() {
-            state.reset_probe();
-            return (true, false);
-        }
-        return (false, false);
+        state.reset_probe();
+        return (*state != before, false);
     }
     // Activity-gated invariant: idle wall-clock time or under-saturated
     // execution (occupancy != limit) never advances step-up probing.
     if sample.active_occupancy != state.limit {
-        return (false, false);
-    }
-    if sample.active_ms == 0 && sample.admitted_requests == 0 && sample.throttled_attempts == 0 {
-        return (false, false);
+        return (*state != before, false);
     }
     state.probe.probe_active_ms = state.probe.probe_active_ms.saturating_add(sample.active_ms);
     state.probe.probe_admitted_requests = state
@@ -609,20 +605,42 @@ fn apply_bedrock_activity(
     if state.probe.probe_active_ms >= min_active_ms
         && state.probe.probe_admitted_requests >= config.step_up_min_admitted_requests
     {
-        if bedrock_throttled_rate_qualifies(
+        let qualifies = bedrock_throttled_rate_qualifies(
             state.probe.probe_admitted_requests,
             state.probe.probe_throttled_attempts,
             config.step_up_max_throttled_bps,
-        ) {
+        );
+        if qualifies {
             let next = state.limit.saturating_add(config.increase_step).min(config.max_limit);
             limit_changed = next != state.limit;
             state.limit = next;
+        }
+        if !limit_changed {
+            log_window_without_step_up(state, config, qualifies);
         }
         // Reset after every completed window so a later clean period after AWS
         // loosens account limits is not poisoned by an older noisy window.
         state.reset_probe();
     }
     (*state != before, limit_changed)
+}
+
+/// Explain a completed probe window that left the limit alone.
+fn log_window_without_step_up(state: &StoredBedrockLimit, config: &BedrockConcurrencyConfig, qualifies: bool) {
+    let admitted = state.probe.probe_admitted_requests;
+    let throttled = state.probe.probe_throttled_attempts;
+    let share = throttled as f64 * 100.0 / admitted.saturating_add(throttled).max(1) as f64;
+    tracing::info!(
+        limit = state.limit,
+        max_limit = config.max_limit,
+        active_secs = state.probe.probe_active_ms / 1000,
+        admitted_requests = admitted,
+        throttled_attempts = throttled,
+        throttled_percent = %format_args!("{share:.1}"),
+        required_below_percent = %format_args!("{:.1}", f64::from(config.step_up_max_throttled_bps) / 100.0),
+        reason = if qualifies { "already at the maximum" } else { "too many requests throttled" },
+        "Bedrock step-up window completed without raising the limit"
+    );
 }
 
 pub(crate) fn bedrock_status(conn: &Connection) -> Result<BedrockConcurrencyStatus> {
@@ -993,6 +1011,14 @@ impl WorkDb {
     pub fn bedrock_concurrency_status(&self) -> Result<BedrockConcurrencyStatus> {
         let conn = self.connect()?;
         bedrock_status(&conn)
+    }
+
+    /// Epoch milliseconds up to which Bedrock responses have been counted, or
+    /// `None` before the first persisted sample.
+    pub fn bedrock_counted_through_ms(&self) -> Result<Option<i64>> {
+        let conn = self.connect()?;
+        let config = load_bedrock_config(&conn)?;
+        Ok(load_bedrock_state(&conn, &config)?.counted_through_ms)
     }
 
     /// Persist Bedrock concurrency bounds and probing thresholds, clamping any

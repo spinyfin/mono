@@ -8,6 +8,9 @@
 //! the telemetry sweep off at runtime (clearing retry text and the condition);
 //! `bedrock_adaptive_concurrency` separately gates adaptive limiter stepping
 //! (falling back to a static 1-worker Bedrock cap when disabled).
+//!
+//! The first sweep of an engine's life resumes counting from the point the
+//! limiter last persisted; `boss_bedrock_throttle` defines active time.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -37,8 +40,17 @@ impl ServerState {
         let work_db = self.work_db.clone();
         let (retries, storming, limit_changed) = tokio::task::spawn_blocking(move || {
             if !enabled {
-                monitor.reset();
+                monitor.reset(now_ms);
                 return (Vec::new(), false, false);
+            }
+            if monitor.needs_resume_point() {
+                match work_db.bedrock_counted_through_ms() {
+                    Ok(counted_through_ms) => monitor.resume_from(counted_through_ms),
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to read the bedrock throttle resume point; retrying");
+                        return (Vec::new(), false, false);
+                    }
+                }
             }
             monitor.sync_runs(&sources);
             let poll = monitor.poll_for_concurrency(now_ms, |id| executing.iter().any(|busy| busy == id));
