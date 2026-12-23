@@ -14,12 +14,16 @@ pub struct CommandOutput {
     pub stderr: String,
 }
 
+#[cfg(unix)]
+mod cancel;
+#[cfg(unix)]
+pub use cancel::{CancelGuard, CancelHandle};
 pub use process_runner::output_blocking_timeout;
 pub use process_runner::retry_on_etxtbsy;
 #[cfg(unix)]
 pub use process_runner::{
     child_exited_without_reaping, kill_process_group, output_blocking_timeout_in_group,
-    output_blocking_timeout_in_group_with_lifecycle,
+    output_blocking_timeout_in_group_with_lifecycle, output_blocking_timeout_in_group_with_partial_stdout,
 };
 
 /// Process-spawning seam for components that construct commands.

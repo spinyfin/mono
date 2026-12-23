@@ -1,14 +1,21 @@
 //! Background prose generation, separate from question answer effects and DB locks.
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use boss_engine_propose_agent::{ObservedModelCall, ProposeAgentRequest, resolve_boss_binary, run_propose_agent};
+use boss_engine_propose_agent::{
+    ObservedModelCall, ProposeAgentRequest, parse_stream_json_calls, resolve_boss_binary, run_propose_agent,
+};
 use boss_engine_utility_model::UtilityTask;
 use boss_feature_flags::{FINDING_DECISION_PROPOSE_AGENT_FLAG, FeatureFlagsStore, UTILITY_CALL_USAGE_RECORDING_FLAG};
 use boss_protocol::{FindingDecisionProposalPayload, ProposalErrorCode, ProposalKind, ProposalSubmissionError};
 use boss_work_db::utility_call_usage::UtilityCallUsageInput;
 
 use super::*;
+
+/// Extra time beyond the subprocess deadline for process-group kill/reap before
+/// the async safety timeout cancels the runner future.
+const SUBPROCESS_TEARDOWN_MARGIN: Duration = Duration::from_secs(5);
 
 pub(super) fn spawn(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -43,21 +50,14 @@ pub(super) async fn prepare_with_deadline(
         state.work_db.prepare_queued_finding_decisions()?
     };
     for mut pending in queue {
-        let result = tokio::time::timeout(deadline, explain(state, &mut pending, deadline)).await;
+        let result = explain(state, &mut pending, deadline).await;
         let question = match result {
-            Ok(Ok(question)) => question,
-            Ok(Err(err)) => {
+            Ok(question) => question,
+            Err(err) => {
                 tracing::warn!(
                     question_id = %pending.question_id,
                     %err,
                     "finding decision: falling back to original wording after explanation failure"
-                );
-                pending.original.clone()
-            }
-            Err(_) => {
-                tracing::warn!(
-                    question_id = %pending.question_id,
-                    "finding decision: falling back to original wording after explanation deadline"
                 );
                 pending.original.clone()
             }
@@ -83,17 +83,29 @@ async fn explain(
     pending: &mut boss_work_db::finding_decision::PendingDecision,
     deadline: Duration,
 ) -> anyhow::Result<boss_protocol::OperatorQuestion> {
-    fill_pr_snapshot(pending).await;
+    let overall_deadline = tokio::time::Instant::now() + deadline;
+    let snapshot_budget = overall_deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(Duration::from_secs(30));
+    fill_pr_snapshot(pending, snapshot_budget).await;
+    let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
     if !state.feature_flags.is_enabled(FINDING_DECISION_PROPOSE_AGENT_FLAG) {
-        return boss_finding_decision::explain_for_owner(
-            state.utility_model.as_ref(),
-            &pending.original,
-            &pending.context,
-            Some(&pending.owner_task_id),
+        return match tokio::time::timeout(
+            remaining,
+            boss_finding_decision::explain_for_owner(
+                state.utility_model.as_ref(),
+                &pending.original,
+                &pending.context,
+                Some(&pending.owner_task_id),
+            ),
         )
-        .await;
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => anyhow::bail!("finding decision explanation timed out after {}s", deadline.as_secs()),
+        };
     }
-    explain_via_propose_agent(state, pending, deadline).await
+    explain_via_propose_agent(state, pending, remaining).await
 }
 
 struct WorkerPidCleanup {
@@ -107,29 +119,24 @@ impl Drop for WorkerPidCleanup {
     }
 }
 
+#[cfg(test)]
 struct EphemeralFrontendSocket {
     path: PathBuf,
-    dir: PathBuf,
+    _dir: tempfile::TempDir,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(test)]
 impl EphemeralFrontendSocket {
     fn bind(state: Arc<ServerState>) -> anyhow::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let leaf = format!("bfd-{}-{n}", std::process::id());
         let env_tmp = std::env::temp_dir();
-        let base = if env_tmp.join(&leaf).join("f.sock").as_os_str().len() < 96 {
+        let base = if env_tmp.join("bfd-00000000").join("f.sock").as_os_str().len() < 96 {
             env_tmp
         } else {
             PathBuf::from("/tmp")
         };
-        let dir = base.join(leaf);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let path = dir.join("f.sock");
+        let dir = tempfile::Builder::new().prefix("bfd-").tempdir_in(base)?;
+        let path = dir.path().join("f.sock");
         let listener = tokio::net::UnixListener::bind(&path)?;
         let accept_task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -147,14 +154,18 @@ impl EphemeralFrontendSocket {
                 });
             }
         });
-        Ok(Self { path, dir, accept_task })
+        Ok(Self {
+            path,
+            _dir: dir,
+            accept_task,
+        })
     }
 }
 
+#[cfg(test)]
 impl Drop for EphemeralFrontendSocket {
     fn drop(&mut self) {
         self.accept_task.abort();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -169,13 +180,18 @@ async fn explain_via_propose_agent(
         .lock()
         .expect("frontend_socket_path mutex poisoned")
         .clone();
+    #[cfg(test)]
     let ephemeral_socket = match existing_socket {
         Some(_) => None,
         None => Some(EphemeralFrontendSocket::bind(Arc::clone(state))?),
     };
+    #[cfg(test)]
     let socket_path = existing_socket
         .or_else(|| ephemeral_socket.as_ref().map(|s| s.path.clone()))
         .expect("socket path present");
+    #[cfg(not(test))]
+    let socket_path =
+        existing_socket.ok_or_else(|| anyhow::anyhow!("frontend socket path not set for finding decision agent"))?;
 
     let expected_question_id = pending.question_id.clone();
     let original = pending.original.clone();
@@ -217,8 +233,10 @@ async fn explain_via_propose_agent(
         .unwrap_or_else(|| PathBuf::from("claude"));
     let registry_for_spawn = state.worker_registry.clone();
     let run_id_for_spawn = run_id.clone();
+    let partial_stdout = Arc::new(Mutex::new(Vec::new()));
+    let partial_stdout_for_req = Arc::clone(&partial_stdout);
 
-    let report = run_propose_agent(
+    let run_future = run_propose_agent(
         ProposeAgentRequest::builder()
             .claude_program(claude_program)
             .boss_binary(boss_binary)
@@ -229,30 +247,46 @@ async fn explain_via_propose_agent(
             .user_prompt(user_prompt)
             .input_json(input_json)
             .deadline(deadline)
+            .partial_stdout(partial_stdout_for_req)
             .build(),
         move |pid| {
             registry_for_spawn.register(pid, &run_id_for_spawn);
         },
-    )
-    .await?;
+    );
+    let outcome = tokio::time::timeout(deadline.saturating_add(SUBPROCESS_TEARDOWN_MARGIN), run_future).await;
 
+    let observed_calls = match &outcome {
+        Ok(Ok(report)) => report.calls.clone(),
+        _ => {
+            let captured = partial_stdout.lock().unwrap_or_else(|e| e.into_inner());
+            parse_stream_json_calls(&String::from_utf8_lossy(&captured))
+        }
+    };
     record_propose_agent_usage(
         &state.work_db,
         &state.feature_flags,
         UtilityTask::FindingDecision,
         Some(&pending.owner_task_id),
-        &report.calls,
+        &observed_calls,
     );
 
-    if report.timed_out {
-        anyhow::bail!("finding decision agent run timed out after {}s", deadline.as_secs());
+    if let Some(question) = ticket.take_accepted() {
+        return Ok(question);
     }
-    match ticket.take_accepted() {
-        Some(question) => Ok(question),
-        None => anyhow::bail!(
+
+    match outcome {
+        Ok(Ok(report)) if report.timed_out => {
+            anyhow::bail!("finding decision agent run timed out after {}s", deadline.as_secs())
+        }
+        Ok(Ok(report)) => anyhow::bail!(
             "finding decision agent finished without an accepted proposal (exit_success={}, stderr={})",
             report.exit_success,
             report.stderr.trim()
+        ),
+        Ok(Err(err)) => Err(err),
+        Err(_) => anyhow::bail!(
+            "finding decision agent exceeded deadline plus teardown margin ({}s)",
+            deadline.saturating_add(SUBPROCESS_TEARDOWN_MARGIN).as_secs()
         ),
     }
 }
@@ -305,7 +339,7 @@ pub(super) fn record_propose_agent_usage(
     }
 }
 
-async fn fill_pr_snapshot(pending: &mut boss_work_db::finding_decision::PendingDecision) {
+async fn fill_pr_snapshot(pending: &mut boss_work_db::finding_decision::PendingDecision, timeout: Duration) {
     if !pending.context["pr_title"].is_null() && !pending.context["pr_description"].is_null() {
         return;
     }
@@ -320,12 +354,7 @@ async fn fill_pr_snapshot(pending: &mut boss_work_db::finding_decision::PendingD
         );
         return;
     };
-    match tokio::time::timeout(
-        Duration::from_secs(30),
-        boss_github::pr_files::fetch_pr_view_json(&url, "title,body"),
-    )
-    .await
-    {
+    match tokio::time::timeout(timeout, boss_github::pr_files::fetch_pr_view_json(&url, "title,body")).await {
         Ok(Ok(metadata)) if metadata["title"].is_string() && metadata["body"].is_string() => {
             pending.context["pr_title"] = metadata["title"].clone();
             pending.context["pr_description"] = metadata["body"].clone();

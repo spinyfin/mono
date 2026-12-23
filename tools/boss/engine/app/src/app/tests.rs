@@ -487,13 +487,18 @@ mod finding_decision_loop {
         let slow_agent = write_agent_script(
             script_dir.path(),
             "slow-agent.sh",
-            &format!("sleep 60 & echo $! > '{}'\nwait", pid_file.display()),
+            &format!(
+                "printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_hung_1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":140,\"output_tokens\":22,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}}}}'\n\
+                 sleep 60 & echo $! > '{}'\n\
+                 wait",
+                pid_file.display()
+            ),
         );
         let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
             propose_agent_program: Some(slow_agent),
             ..Default::default()
         });
-        let original = seed_confirmation(&state.work_db, true);
+        let (task_id, original) = seed_confirmation_with_task(&state.work_db, true);
 
         super::super::finding_decision::prepare_with_deadline(&state, true, Duration::from_millis(400))
             .await
@@ -505,6 +510,38 @@ mod finding_decision_loop {
             !state.work_db.list_operator_questions("oq_example").unwrap()[0]
                 .question
                 .preparing
+        );
+
+        let recorded: (String, String, i64, i64, Option<String>) = state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT utility_task, model, input_tokens, output_tokens, owner_task_id
+                 FROM utility_call_usage WHERE call_id = 'msg_hung_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            recorded,
+            (
+                "finding_decision".into(),
+                "claude-sonnet-5-5".into(),
+                140,
+                22,
+                Some(task_id),
+            )
+        );
+
+        let grandchild: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let kill_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while unsafe { libc::kill(grandchild, 0) == 0 } && std::time::Instant::now() < kill_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            unsafe { libc::kill(grandchild, 0) != 0 },
+            "hung grandchild {grandchild} survived deadline timeout"
         );
 
         // Prose-only exit (even printing valid JSON to stdout) is never parsed as a fallback.
@@ -522,6 +559,69 @@ mod finding_decision_loop {
         super::super::finding_decision::prepare(&state2, true).await.unwrap();
         assert_eq!(stored_question(&state2.work_db), original2);
         assert_eq!(finished(&state2.work_db), 1);
+    }
+
+    #[tokio::test]
+    async fn accepted_proposal_survives_post_submit_stall_and_records_usage_and_kills_grandchild() {
+        let script_dir = tempfile::tempdir().unwrap();
+        let pid_file = script_dir.path().join("stalled-after-submit.pid");
+        let payload = valid_decisions_json("Accepted before stalling?");
+        let agent = write_agent_script(
+            script_dir.path(),
+            "stall-after-submit.sh",
+            &format!(
+                "cat > scratch/decisions.json <<'JSON'\n{payload}\nJSON\n\
+                 \"$BOSS_BIN\" propose finding-decision --question-id oq_example --file scratch/decisions.json >/dev/null\n\
+                 printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_stall_1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":210,\"output_tokens\":88,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}}}}'\n\
+                 sleep 60 & echo $! > '{}'\n\
+                 wait",
+                pid_file.display()
+            ),
+        );
+        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+            propose_agent_program: Some(agent),
+            ..Default::default()
+        });
+        let (task_id, _) = seed_confirmation_with_task(&state.work_db, true);
+
+        super::super::finding_decision::prepare_with_deadline(&state, true, Duration::from_millis(600))
+            .await
+            .unwrap();
+
+        assert_eq!(stored_question(&state.work_db).text, "Accepted before stalling?");
+        assert_eq!(finished(&state.work_db), 1);
+
+        let recorded: (String, String, i64, i64, Option<String>) = state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT utility_task, model, input_tokens, output_tokens, owner_task_id
+                 FROM utility_call_usage WHERE call_id = 'msg_stall_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            recorded,
+            (
+                "finding_decision".into(),
+                "claude-sonnet-5-5".into(),
+                210,
+                88,
+                Some(task_id),
+            )
+        );
+
+        let grandchild: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let kill_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while unsafe { libc::kill(grandchild, 0) == 0 } && std::time::Instant::now() < kill_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            unsafe { libc::kill(grandchild, 0) != 0 },
+            "grandchild {grandchild} survived post-submit deadline timeout"
+        );
     }
 
     #[tokio::test]

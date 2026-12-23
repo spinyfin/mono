@@ -8,7 +8,7 @@
 //! Reuses existing Boss execution machinery:
 //! - [`boss_engine_driver::claude::noninteractive`] settings and environment
 //!   scrubbing (`ANTHROPIC_API_KEY`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`
-//!   unset so Claude authenticates via the operator's subscription login);
+//!   unset so Claude authenticates via the local Claude Code subscription login);
 //! - [`boss_engine_worker_bin`] for a pinned `boss` launcher with `bossctl`
 //!   absent;
 //! - [`boss_command_runner`] process-group timeout and drop cancellation;
@@ -41,7 +41,7 @@ pub const DEFAULT_MODEL_ALIAS: &str = "sonnet";
 const GUARD_PY: &str = include_str!("guard.py");
 
 /// Environment variables removed from every spawned `claude` child so it uses
-/// the operator's Claude subscription login and never trips nested-session
+/// the local Claude Code subscription login and never trips nested-session
 /// detection.
 pub const CLAUDE_SCRUBBED_ENV_VARS: &[&str] = &["ANTHROPIC_API_KEY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"];
 
@@ -237,45 +237,10 @@ pub struct ProposeAgentRequest {
     pub user_prompt: String,
     pub input_json: Value,
     pub deadline: Duration,
-}
-
-#[derive(Default)]
-struct CancelState {
-    cancelled: bool,
-    pgid: Option<u32>,
-}
-
-#[derive(Clone, Default)]
-struct CancelHandle(Arc<Mutex<CancelState>>);
-
-impl CancelHandle {
-    fn on_spawn(&self, pid: u32) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.cancelled {
-            boss_command_runner::kill_process_group(pid);
-        }
-        state.pgid = Some(pid);
-    }
-
-    fn before_reap(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).pgid = None;
-    }
-
-    fn guard(&self) -> CancelGuard {
-        CancelGuard(self.clone())
-    }
-}
-
-struct CancelGuard(CancelHandle);
-
-impl Drop for CancelGuard {
-    fn drop(&mut self) {
-        let mut state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.cancelled = true;
-        if let Some(pid) = state.pgid {
-            boss_command_runner::kill_process_group(pid);
-        }
-    }
+    /// Optional shared stdout buffer filled incrementally while the child runs.
+    /// Callers that wrap `run_propose_agent` in an outer timeout can read this
+    /// buffer after cancellation to recover observed model usage.
+    pub partial_stdout: Option<Arc<Mutex<Vec<u8>>>>,
 }
 
 fn shell_single_quote(s: &str) -> String {
@@ -534,6 +499,8 @@ where
             "--permission-prompts",
             "none",
             "--no-session-persistence",
+            "--setting-sources",
+            "",
             "--settings",
             &settings_path.display().to_string(),
             "--strict-mcp-config",
@@ -557,14 +524,17 @@ where
     }
 
     let deadline = req.deadline;
-    let cancel = CancelHandle::default();
+    let partial_stdout = req.partial_stdout.unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
+    let partial_stdout_runner = Arc::clone(&partial_stdout);
+    let cancel = boss_command_runner::CancelHandle::default();
     let guard = cancel.guard();
     let spawn_cancel = cancel.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let mut register_pid = Some(register_pid);
-        boss_command_runner::output_blocking_timeout_in_group_with_lifecycle(
+        boss_command_runner::output_blocking_timeout_in_group_with_partial_stdout(
             &mut command,
             deadline,
+            partial_stdout_runner,
             |pid| {
                 spawn_cancel.on_spawn(pid);
                 if let Some(cb) = register_pid.take() {
@@ -591,13 +561,17 @@ where
                 elapsed: started.elapsed(),
             })
         }
-        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Ok(ProposeAgentReport {
-            calls: Vec::new(),
-            timed_out: true,
-            exit_success: false,
-            stderr: String::new(),
-            elapsed: started.elapsed(),
-        }),
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            let captured = partial_stdout.lock().unwrap_or_else(|e| e.into_inner());
+            let stdout = String::from_utf8_lossy(&captured);
+            Ok(ProposeAgentReport {
+                calls: parse_stream_json_calls(&stdout),
+                timed_out: true,
+                exit_success: false,
+                stderr: String::new(),
+                elapsed: started.elapsed(),
+            })
+        }
         Err(err) => Err(anyhow::Error::new(err).context("spawning short propose-agent subprocess")),
     }
 }
@@ -824,6 +798,10 @@ mod tests {
                *' --model sonnet '*) ;;\n\
                *) echo \"missing --model sonnet: $*\" >&2; exit 3 ;;\n\
              esac\n\
+             case \" $* \" in\n\
+               *' --setting-sources  '*) ;;\n\
+               *) echo \"missing --setting-sources empty: $*\" >&2; exit 4 ;;\n\
+             esac\n\
              printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"id\":\"msg_ok\",\"model\":\"claude-sonnet-5-5\",\"usage\":{\"input_tokens\":50,\"output_tokens\":25,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}'\n",
         )
         .unwrap();
@@ -855,13 +833,17 @@ mod tests {
         assert_eq!(report.calls.len(), 1);
         assert_eq!(report.calls[0].resolved_model.as_deref(), Some("claude-sonnet-5-5"));
 
-        // Timeout kills both the spawned process and any background grandchild.
+        // Timeout kills both the spawned process and any background grandchild,
+        // while preserving assistant usage already emitted on stdout.
         let pid_file = dir.path().join("grandchild.pid");
         let slow_claude = dir.path().join("slow-claude");
         fs::write(
             &slow_claude,
             format!(
-                "#!/bin/sh\nsleep 60 & echo $! > {}\nwait\n",
+                "#!/bin/sh\n\
+                 printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_timeout\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":75,\"output_tokens\":12,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}}}}'\n\
+                 sleep 60 & echo $! > {}\n\
+                 wait\n",
                 shell_single_quote(&pid_file.display().to_string())
             ),
         )
@@ -884,6 +866,12 @@ mod tests {
         .await
         .unwrap();
         assert!(timed_out.timed_out);
+        assert_eq!(timed_out.calls.len(), 1);
+        assert_eq!(timed_out.calls[0].call_id, "msg_timeout");
+        assert_eq!(timed_out.calls[0].resolved_model.as_deref(), Some("claude-sonnet-5-5"));
+        let usage = timed_out.calls[0].usage.as_ref().unwrap();
+        assert_eq!(usage.input_tokens, 75);
+        assert_eq!(usage.output_tokens, 12);
         let grandchild: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while unsafe { libc::kill(grandchild, 0) == 0 } && Instant::now() < deadline {
