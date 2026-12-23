@@ -3,7 +3,7 @@
 //
 // These run offline: the states exercised (no repo, non-GitHub remote,
 // unknown product) are decided before any GitHub call, so the production
-// `GhTreeSource` on `ServerState` is never reached. The GitHub-touching
+// `GhTreeSource` on `TestServer` is never reached. The GitHub-touching
 // states are covered by the loader's own tests against a fake source.
 
 use boss_protocol::{COORDINATOR_GUIDANCE_PATH, CoordinatorGuidanceState, CoordinatorGuidanceView, CreateProductInput};
@@ -11,7 +11,7 @@ use boss_protocol::{COORDINATOR_GUIDANCE_PATH, CoordinatorGuidanceState, Coordin
 use super::*;
 use crate::app::coordinator_guidance;
 
-fn server_state() -> (Arc<ServerState>, tempfile::TempDir) {
+fn server_state() -> (TestServer, tempfile::TempDir) {
     let temp = tempfile::tempdir().unwrap();
     let cfg = Arc::new(RuntimeConfig::from_parts(
         boss_engine_runtime::config::WorkConfig::builder()
@@ -20,24 +20,15 @@ fn server_state() -> (Arc<ServerState>, tempfile::TempDir) {
             .build(),
         None,
     ));
-    let state =
-        ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
+    let state = TestServer::from_runtime_config(cfg, None, None, ServerStateOverrides::default()).unwrap();
     (state, temp)
 }
 
-fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id("session-test")
-        .request_id("req-1")
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .build()
+fn dispatch(state: &TestServer, sink: &Arc<SessionSink>) -> Dispatch {
+    state.dispatch_ctx(sink, "session-test", "req-1")
 }
 
-fn product(state: &ServerState, name: &str, repo: Option<&str>) -> String {
+fn product(state: &TestServer, name: &str, repo: Option<&str>) -> String {
     state
         .work_db
         .create_product(CreateProductInput {
@@ -54,7 +45,7 @@ fn product(state: &ServerState, name: &str, repo: Option<&str>) -> String {
 }
 
 /// Handler completion includes delivery of its correlated response.
-async fn list(state: &Arc<ServerState>, product_id: Option<&str>) -> FrontendEvent {
+async fn list(state: &TestServer, product_id: Option<&str>) -> FrontendEvent {
     let sink = make_session_sink();
     coordinator_guidance::handle_list_coordinator_guidance(
         dispatch(state, &sink),

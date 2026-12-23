@@ -985,6 +985,7 @@ dependencies = [
  "boss-engine-runtime",
  "boss-engine-storage-values",
  "boss-engine-test-git",
+ "boss-engine-test-support",
  "boss-engine-transient-error",
  "boss-engine-utility-model",
  "boss-engine-utility-usage",

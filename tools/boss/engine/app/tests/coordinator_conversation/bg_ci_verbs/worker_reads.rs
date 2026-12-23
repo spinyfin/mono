@@ -53,17 +53,10 @@ fn register_worker(fx: &BgCiFixture, work_item_id: &str, kind: boss_protocol::Ex
 }
 
 async fn read(fx: &BgCiFixture, run_id: Option<&str>, pr: &str) -> FrontendEvent {
-    let sink = crate::app::tests::make_session_sink();
-    let ctx = Dispatch::builder()
-        .server_state(fx.state.clone())
-        .work_db(fx.state.work_db.clone())
-        .sink(sink.clone())
-        .session_id("session-test")
-        .request_id("req-1")
-        .peer_pid(self_pid())
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .build();
+    let sink = make_session_sink();
+    let ctx = fx
+        .state
+        .dispatch_ctx_with_peer_pid(&sink, "session-test", "req-1", Some(self_pid()));
     handle_read_ci_job_log(
         ctx,
         FrontendRequest::ReadCiJobLog {

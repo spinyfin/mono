@@ -6,6 +6,15 @@ use boss_engine_runtime::coordinator_tmux::{
 };
 use std::path::{Path, PathBuf};
 
+fn server_state() -> (Arc<ServerState>, tempfile::TempDir) {
+    let (cfg, temp) = boss_engine_test_support::frontend::handoff_config();
+    let state =
+        ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
+    state.set_boss_pid(std::process::id() as libc::pid_t);
+    boss_engine_test_support::frontend::seed_handoff(&state.work_db);
+    (state, temp)
+}
+
 async fn readback(boss: &Path, socket: &Path) -> serde_json::Value {
     let output = tokio::process::Command::new(boss)
         .env_clear()
@@ -30,7 +39,7 @@ async fn qualified_codex_persists_handoff_and_rejects_invalid_credential() {
     let boss = PathBuf::from(std::env::var_os("BOSS_PROTOCOL_TEST_BINARY").unwrap())
         .canonicalize()
         .unwrap();
-    let (state, dir) = super::coordinator_handoff::server_state();
+    let (state, dir) = server_state();
     let socket = dir.path().join("handoff.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let server = state.clone();

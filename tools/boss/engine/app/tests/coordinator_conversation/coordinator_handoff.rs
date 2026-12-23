@@ -9,22 +9,11 @@ use crate::app::coordinator_handoff;
 use boss_engine_runtime::coordinator_handoff::MAX_HANDOFF_BYTES;
 use boss_work_db::HANDOFF_METADATA_KEY;
 
-pub(super) fn server_state() -> (Arc<ServerState>, tempfile::TempDir) {
-    let temp = tempfile::tempdir().unwrap();
-    let cfg = Arc::new(RuntimeConfig::from_parts(
-        boss_engine_runtime::config::WorkConfig::builder()
-            .cwd(temp.path().to_path_buf())
-            .db_path(temp.path().join("state.db"))
-            .build(),
-        None,
-    ));
-    let state =
-        ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
+fn server_state() -> (TestServer, tempfile::TempDir) {
+    let (cfg, temp) = boss_engine_test_support::frontend::handoff_config();
+    let state = TestServer::from_runtime_config(cfg, None, None, ServerStateOverrides::default()).unwrap();
     state.set_boss_pid(std::process::id() as libc::pid_t);
-    state
-        .work_db
-        .record_coordinator_tmux_spawn_intent("boss-coordinator", "test-token", "opus", None)
-        .unwrap();
+    boss_engine_test_support::frontend::seed_handoff(&state.work_db);
     (state, temp)
 }
 
@@ -98,17 +87,8 @@ async fn codex_handoff_preserves_root_authorization_and_provider_identity() {
     assert_eq!(state.effective_coordinator_model(), "opus");
 }
 
-fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id("session-test")
-        .request_id("req-1")
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .peer_pid(std::process::id() as libc::pid_t)
-        .build()
+fn dispatch(state: &TestServer, sink: &Arc<SessionSink>) -> Dispatch {
+    state.dispatch_ctx_with_peer_pid(sink, "session-test", "req-1", Some(std::process::id() as libc::pid_t))
 }
 
 async fn sole_response(sink: &SessionSink) -> FrontendEvent {
@@ -118,7 +98,7 @@ async fn sole_response(sink: &SessionSink) -> FrontendEvent {
     response
 }
 
-async fn get(state: &Arc<ServerState>) -> FrontendEvent {
+async fn get(state: &TestServer) -> FrontendEvent {
     let sink = make_session_sink();
     coordinator_handoff::handle_get_coordinator_handoff(
         dispatch(state, &sink),
@@ -128,7 +108,7 @@ async fn get(state: &Arc<ServerState>) -> FrontendEvent {
     sole_response(&sink).await
 }
 
-async fn set(state: &Arc<ServerState>, body: &str) -> FrontendEvent {
+async fn set(state: &TestServer, body: &str) -> FrontendEvent {
     let sink = make_session_sink();
     coordinator_handoff::handle_set_coordinator_handoff(
         dispatch(state, &sink),
@@ -162,7 +142,7 @@ fn error_message(event: FrontendEvent) -> String {
     }
 }
 
-async fn verify(state: &Arc<ServerState>, pending_id: &str) -> FrontendEvent {
+async fn verify(state: &TestServer, pending_id: &str) -> FrontendEvent {
     let sink = make_session_sink();
     coordinator_handoff::handle_verify_coordinator_reset_request(
         dispatch(state, &sink),
@@ -188,7 +168,7 @@ async fn verify_rejects_forged_and_empty_ids() {
     }
 }
 
-async fn write_as(state: &Arc<ServerState>, peer: Option<libc::pid_t>, authorization: &str) -> FrontendEvent {
+async fn write_as(state: &TestServer, peer: Option<libc::pid_t>, authorization: &str) -> FrontendEvent {
     let sink = make_session_sink();
     let mut ctx = dispatch(state, &sink);
     ctx.peer_pid = peer;
@@ -227,7 +207,7 @@ async fn valid_credential_does_not_authorize_missing_peer_or_unrelated_process()
         assert!(error_message(write_as(&state, peer, &token).await).contains("private session credential"));
     }
     assert!(result_view(get(&state).await).is_none());
-    *state.boss_pid.lock().unwrap() = None;
+    state.clear_boss_pid();
     assert!(
         error_message(write_as(&state, Some(std::process::id() as libc::pid_t), &token).await)
             .contains("coordinator pid unknown")

@@ -1,14 +1,26 @@
 use super::*;
+pub(super) use boss_engine_test_support::frontend::forbidden;
 use boss_work_db::WorkDbTestCreators;
-use serde_json::json;
+use serde_json::{Value, json};
+
+pub(super) fn snapshot(state: &TestServer) -> Vec<String> {
+    boss_engine_test_support::frontend::snapshot(&state.work_db)
+}
+
+pub(super) async fn child_requests(state: TestServer, requests: &[Value]) -> Vec<Value> {
+    child_requests_with_identity(state, requests, true).await
+}
+
+async fn child_requests_with_identity(state: TestServer, requests: &[Value], identity: bool) -> Vec<Value> {
+    boss_engine_test_support::frontend::child_requests(requests, identity, move |stream, pid| async move {
+        handle_frontend_connection(stream, state, pid).await.unwrap();
+    })
+    .await
+}
 
 fn pid() -> libc::pid_t {
     std::process::id() as libc::pid_t
 }
-
-pub(super) use super::super::test_api::socket_peer::{child_requests, child_requests_with_identity, snapshot};
-
-pub(super) use super::super::test_api::socket_peer::forbidden;
 
 #[tokio::test]
 async fn background_child_cannot_mutate_even_with_flags_off_or_forged_human_claims() {

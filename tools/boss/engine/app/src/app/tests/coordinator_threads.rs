@@ -1,7 +1,7 @@
 //! Automatic attribution through the real chat service and frontend socket.
-use super::coordinator_chat::{seed_thread, thread_socket_request};
 use super::*;
 use boss_engine_coordinator_chat::{ChatService, CredentialRedactor, GenerationStore, HostEndpoint, ServiceConfig};
+use boss_engine_test_support::frontend::{seed_thread, thread_socket_request};
 use boss_protocol::{CreateProductInput, WorkItemPatch};
 use boss_work_db::WorkDbTestCreators;
 use serde_json::json;
@@ -12,7 +12,7 @@ mod native_completion;
 #[tokio::test]
 async fn detached_notice_flushes_when_an_empty_chat_is_attached() {
     let (state, _dir) = test_server_state();
-    let thread = seed_thread(&state);
+    let thread = seed_thread(&state.work_db);
     state
         .work_db
         .queue_coordinator_thread_notice(

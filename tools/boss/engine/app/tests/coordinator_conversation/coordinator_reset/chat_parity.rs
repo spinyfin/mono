@@ -51,7 +51,7 @@ async fn wait_for_reset_prompt(f: &ChatFixture) -> String {
     .expect("the reset request must reach the host")
 }
 
-async fn wait_for_pending_cleared(state: &Arc<ServerState>) {
+async fn wait_for_pending_cleared(state: &TestServer) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while state
             .coordinator

@@ -93,6 +93,7 @@ _APP_PRODUCTION_SWAPS = APP_TEST_SWAPS + ["//tools/boss/engine/core:runtime"]
 
 APP_FIXTURE_LIB_DEPS = [d for d in APP_DEPS if d not in _APP_PRODUCTION_SWAPS] + APP_TEST_DEPS + [
     "//tools/boss/engine/app-test-support",
+    "//tools/boss/engine/engine-test-support",
     "//tools/boss/worker-processes",
 ]
 
@@ -147,6 +148,44 @@ _FRONTEND_SESSION_DEPS = [
     "//tools/boss/engine/work-db:work_db_test_support",
     "//tools/boss/protocol",
 ]
+
+_COORDINATOR_CONVERSATION_DEPS = _FRONTEND_SESSION_DEPS + [
+    "//tools/boss/engine/ci-log-reader",
+    "//tools/boss/engine/coordinator-chat",
+    "//tools/boss/engine/coordinator-chat:mock_host",
+    "//tools/boss/engine/design-docs",
+    "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/merge-poller:merge_poller_test_support",
+    "//tools/boss/engine/observation-contracts:observation_contracts_test_support",
+    "//tools/boss/engine/storage-values",
+    "//tools/boss/engine/utils",
+    "//tools/boss/github",
+    "//tools/boss/log-files",
+    "//tools/boss/tmux",
+]
+
+rust_test(
+    name = "coordinator_conversation_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["tests/coordinator_conversation/**/*.rs"]),
+    aliases = app_fixture_aliases(_COORDINATOR_CONVERSATION_DEPS),
+    crate_root = "tests/coordinator_conversation/main.rs",
+    data = [":socket_peer"],
+    edition = "2024",
+    env = {
+        "SOCKET_PEER_TEST_BINARY": "$(rootpath :socket_peer)",
+        "HOME": "/tmp",
+    },
+    experimental_enable_sharding = True,
+    shard_count = 8,
+    visibility = ["//visibility:private"],
+    deps = _COORDINATOR_CONVERSATION_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
 
 rust_test(
     name = "frontend_session_test",
@@ -416,6 +455,7 @@ rust_test(
     deps = APP_TEST_DEPS + [
         "//tools/boss/engine/app-test-support",
         "//tools/boss/engine/coordinator-chat:mock_host",
+        "//tools/boss/engine/engine-test-support",
         "//tools/boss/engine/prose-vocabulary",
         "//tools/boss/engine/recovery-fixtures",
         "//tools/boss/engine/task-scope",

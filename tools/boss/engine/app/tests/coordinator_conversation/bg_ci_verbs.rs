@@ -188,7 +188,7 @@ fn bk_job(id: &str, step_key: &str, agent: &str, exit_status: i64) -> BuildkiteJ
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct BgCiFixture {
-    state: Arc<ServerState>,
+    state: TestServer,
     _dir: tempfile::TempDir,
     item: Task,
     pr_url: String,
@@ -242,20 +242,21 @@ impl BgCiFixture {
 
         let probes = Arc::new(StdMutex::new(probes));
         let pr_head = Arc::new(StdMutex::new("feature".to_owned()));
-        let (state, dir) = test_server_state_with_overrides(ServerStateOverrides {
-            merge_probe: Some(Arc::new(StubMergeProbe { probes: probes.clone() })),
-            pr_state_checker: Some(Arc::new(worker_reads::HeadBranchChecker(pr_head.clone()))),
-            ci_log_reader: Some(Arc::new(move |_provider, _url| {
-                Box::new(StubCiLogReader {
-                    behavior: behavior.clone(),
-                    log: log_owned.clone(),
-                    build: build.clone(),
-                    retry_calls: calls_for_factory.clone(),
-                    retried_job_ids: ids_for_factory.clone(),
-                })
-            })),
-            ..Default::default()
-        });
+        // Independent crates cannot FRU `ServerStateOverrides` over crate-private
+        // skip fields (`org_recheck`, `trunk_token_store`).
+        let mut overrides = ServerStateOverrides::default();
+        overrides.merge_probe = Some(Arc::new(StubMergeProbe { probes: probes.clone() }));
+        overrides.pr_state_checker = Some(Arc::new(worker_reads::HeadBranchChecker(pr_head.clone())));
+        overrides.ci_log_reader = Some(Arc::new(move |_provider, _url| {
+            Box::new(StubCiLogReader {
+                behavior: behavior.clone(),
+                log: log_owned.clone(),
+                build: build.clone(),
+                retry_calls: calls_for_factory.clone(),
+                retried_job_ids: ids_for_factory.clone(),
+            })
+        }));
+        let (state, dir) = test_server_state_with_overrides(overrides);
 
         let product = boss_engine_runtime::test_support::create_test_product_with_repo(
             &state.work_db,

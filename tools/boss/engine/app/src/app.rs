@@ -6,8 +6,6 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-#[cfg(test)]
-use tokio::io::AsyncWriteExt;
 
 use anyhow::{Context, Result, bail};
 use boss_event_bus::{Event, EventBus, EventKind, TopicFilter};
@@ -639,15 +637,15 @@ pub struct ServerStateOverrides {
     /// `coordinator_guidance::MAX_CONCURRENT_FETCHES` permits.
     pub guidance_fetches: Option<Arc<tokio::sync::Semaphore>>,
     #[builder(skip)]
-    org_recheck: Option<Arc<github_auth::OrgRecheck>>,
+    pub(in crate::app) org_recheck: Option<Arc<github_auth::OrgRecheck>>,
     /// Fake live-CI probe. `None` uses `CommandMergeProbe`.
     pub merge_probe: Option<Arc<dyn MergeProbe>>,
     /// Fake CI log reader / job retry factory. `None` uses `boss_ci_log_reader::reader_for`.
     #[builder(skip)]
-    ci_log_reader: Option<ci_jobs::DynamicCiLogReaderFactory>,
+    pub ci_log_reader: Option<ci_jobs::DynamicCiLogReaderFactory>,
     /// Fake Trunk token store. `None` uses `boss_trunk_auth::TrunkTokenStore`.
     #[builder(skip)]
-    trunk_token_store: Option<Arc<dyn trunk_auth::TrunkTokenSource>>,
+    pub(in crate::app) trunk_token_store: Option<Arc<dyn trunk_auth::TrunkTokenSource>>,
     /// Fake Trunk REST client. `None` builds a production `TrunkClient`.
     pub trunk_client: Option<boss_trunk_client::TrunkClient>,
     /// Fake Direct-merge executor. `None` uses `CommandDirectMergeExecutor`.

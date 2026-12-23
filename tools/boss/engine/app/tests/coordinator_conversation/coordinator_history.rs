@@ -30,19 +30,11 @@ use boss_protocol::{
 };
 use boss_work_db::CoordinatorDriver;
 
-fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>, session_id: &str) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id(session_id)
-        .request_id("req-hist")
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .build()
+fn dispatch(state: &TestServer, sink: &Arc<SessionSink>, session_id: &str) -> Dispatch {
+    state.dispatch_ctx(sink, session_id, "req-hist")
 }
 
-async fn ask_chat(state: &Arc<ServerState>, session_id: &str, operation: CoordinatorChatOperation) -> FrontendEvent {
+async fn ask_chat(state: &TestServer, session_id: &str, operation: CoordinatorChatOperation) -> FrontendEvent {
     let sink = make_session_sink();
     handle_coordinator_chat(
         dispatch(state, &sink, session_id),
@@ -54,7 +46,7 @@ async fn ask_chat(state: &Arc<ServerState>, session_id: &str, operation: Coordin
 }
 
 async fn fetch_history_page(
-    state: &Arc<ServerState>,
+    state: &TestServer,
     before_cursor: Option<String>,
     product_id: Option<String>,
     limit: u32,
@@ -923,7 +915,7 @@ async fn generation_identity_suppresses_matching_claude_transcript_after_pruning
         claude_projects_dir: Some(claude.clone()),
         codex_homes: Vec::new(),
     });
-    let backfill = super::super::coordinator_history::spawn_startup_history_import(state.clone(), true).await;
+    let backfill = crate::app::coordinator_history::spawn_startup_history_import(state.clone(), true).await;
     // Adoption remains available, but retention cannot delete the unarchived
     // generation. Exercise the same barrier passed to chat launch.
     assert!(state.coordinator.tmux_lock.try_lock().is_ok());
@@ -983,7 +975,7 @@ async fn generation_identity_suppresses_matching_claude_transcript_after_pruning
 fn disabling_history_mid_import_stops_subsequent_files_and_writes() {
     use crate::app::coordinator_history::{HistoryImportSources, import_sources_blocking};
     struct StopRedactor {
-        state: Arc<ServerState>,
+        state: TestServer,
     }
     impl ConversationRedactor for StopRedactor {
         fn redact_message(&self, text: &str, _: &CredentialRedactor) -> Result<Option<String>, RedactionError> {
@@ -1034,10 +1026,10 @@ fn disabling_history_mid_import_stops_subsequent_files_and_writes() {
 
 #[tokio::test]
 async fn clearing_chat_during_import_holds_lifecycle_until_final_archive_drains() {
-    use crate::app::coordinator_history::LiveHistoryArchiver;
+    use crate::app::coordinator_history::live_history_archiver;
     let (state, _dir) = test_server_state();
     let history = state.coordinator.history_import_lock.lock().await;
-    let (mut archive, worker) = LiveHistoryArchiver::new(state.clone(), "cleared-generation");
+    let (mut archive, worker) = live_history_archiver(&state, "cleared-generation");
     archive.upsert_item(history_message("reply", 2, "final reply before clear"));
     drop(archive);
     state.coordinator.chat.lock().unwrap().history_worker = Some(worker);
@@ -1066,12 +1058,12 @@ async fn clearing_chat_during_import_holds_lifecycle_until_final_archive_drains(
 
 #[tokio::test]
 async fn live_archive_waits_for_import_then_drains_the_latest_snapshot() {
-    use crate::app::coordinator_history::LiveHistoryArchiver;
+    use crate::app::coordinator_history::live_history_archiver;
     let (state, _dir) = test_server_state();
     let history = state.coordinator.history_import_lock.lock().await;
     let generation_id = "surviving-chat-generation";
     let metadata = live_session_metadata(&state, generation_id);
-    let (mut archive, mut worker) = LiveHistoryArchiver::new(state.clone(), generation_id);
+    let (mut archive, mut worker) = live_history_archiver(&state, generation_id);
     archive.upsert_item(history_message("reply", 2, "fresh live reply"));
     drop(archive);
     assert!(
@@ -1111,7 +1103,7 @@ async fn live_archive_waits_for_import_then_drains_the_latest_snapshot() {
 
 #[tokio::test]
 async fn archive_queue_coalesces_and_drains_without_waiting_on_a_blocked_redactor() {
-    use crate::app::coordinator_history::LiveHistoryArchiver;
+    use crate::app::coordinator_history::live_history_archiver;
     struct BlockingRedactor {
         started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
         release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
@@ -1166,7 +1158,7 @@ async fn archive_queue_coalesces_and_drains_without_waiting_on_a_blocked_redacto
     let sink = make_session_sink();
     state.register_app_session("session-app".into(), sink.clone()).await;
     state.topic_broker.register_session("session-app", sink.clone()).await;
-    super::super::subscriptions::handle_subscribe(
+    crate::app::subscriptions::handle_subscribe(
         dispatch(&state, &sink, "session-app"),
         FrontendRequest::Subscribe {
             topics: vec![boss_protocol::TOPIC_COORDINATOR_CHAT.to_owned()],
@@ -1174,11 +1166,11 @@ async fn archive_queue_coalesces_and_drains_without_waiting_on_a_blocked_redacto
     )
     .await;
     sink.next().await.unwrap();
-    let (mut archive, worker) = LiveHistoryArchiver::new(state.clone(), service.generation_id());
+    let (mut archive, worker) = live_history_archiver(&state, service.generation_id());
     archive.upsert_item(history_message("reply", 2, "initial"));
     wait.await.unwrap();
     let (pushes, receiver) = tokio::sync::broadcast::channel(16);
-    let forwarder = tokio::spawn(super::super::coordinator_chat::forward_chat_service_events(
+    let forwarder = tokio::spawn(crate::app::coordinator_chat::forward_chat_service_events(
         state.clone(),
         service.clone(),
         receiver,

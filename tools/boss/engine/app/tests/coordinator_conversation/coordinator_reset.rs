@@ -244,7 +244,7 @@ impl LiveCoordinatorRunner {
 }
 
 struct Fixture {
-    state: Arc<ServerState>,
+    state: TestServer,
     sink: Arc<SessionSink>,
     runner: Arc<LiveCoordinatorRunner>,
     session_dir: PathBuf,
@@ -263,7 +263,7 @@ async fn fixture(timeout: Duration) -> Fixture {
             .build(),
         None,
     ));
-    let state = ServerState::new_arc_with_app_pid_and_merge_probe(
+    let state = TestServer::from_runtime_config(
         cfg,
         None,
         None,
@@ -305,7 +305,7 @@ async fn fixture(timeout: Duration) -> Fixture {
 #[tokio::test]
 async fn coordinator_pid_refresh_works_without_app_and_clears_stale_pid() {
     let f = fixture(Duration::from_secs(1)).await;
-    *f.state.app_session.lock().await = None;
+    f.state.clear_app_session().await;
     f.state.clear_boss_pid();
     let tmux = f.state.tmux_from_program("/usr/bin/tmux".into()).unwrap();
     let record = f.state.work_db.coordinator_tmux_record().unwrap().unwrap();
@@ -428,7 +428,7 @@ fn request_id_from_reset_prompt(prompt: &str) -> &str {
         .expect("reset request prompt must carry an id")
 }
 
-async fn verify_pending(state: &Arc<ServerState>, pending_id: &str) -> bool {
+async fn verify_pending(state: &TestServer, pending_id: &str) -> bool {
     let sink = make_session_sink();
     let mut ctx = dispatch(state, &sink, "verify");
     ctx.peer_pid = Some(std::process::id() as libc::pid_t);
@@ -446,16 +446,8 @@ async fn verify_pending(state: &Arc<ServerState>, pending_id: &str) -> bool {
     }
 }
 
-fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>, request_id: &str) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id("session-app")
-        .request_id(request_id)
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .build()
+fn dispatch(state: &TestServer, sink: &Arc<SessionSink>, request_id: &str) -> Dispatch {
+    state.dispatch_ctx(sink, "session-app", request_id)
 }
 
 fn reset_request() -> FrontendRequest {
@@ -506,7 +498,7 @@ async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
 
 /// Answers the app-side attach request a coordinator attach sends, so the
 /// attach flow under test completes the way it does with a live app.
-async fn acknowledge_attach(state: &Arc<ServerState>, sink: &SessionSink) -> String {
+async fn acknowledge_attach(state: &TestServer, sink: &SessionSink) -> String {
     let (request_id, event) = next_event(sink).await;
     let FrontendEvent::EngineRequest {
         request_id,
@@ -1330,13 +1322,13 @@ async fn a_pending_delivery_to_a_replaced_session_does_not_suppress_its_replacem
     assert!(prompts[1].contains(&credential_b), "{prompts:?}");
 }
 
-fn state_bound_to(socket: Option<PathBuf>, temp: &Path) -> Arc<ServerState> {
+fn state_bound_to(socket: Option<PathBuf>, temp: &Path) -> TestServer {
     let mut work = boss_engine_runtime::config::WorkConfig::builder()
         .cwd(temp.to_path_buf())
         .db_path(temp.join("state.db"))
         .build();
     work.frontend_socket_path = socket;
-    ServerState::new_arc_with_app_pid_and_merge_probe(
+    TestServer::from_runtime_config(
         Arc::new(RuntimeConfig::from_parts(work, None)),
         None,
         None,

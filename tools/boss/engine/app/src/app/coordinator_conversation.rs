@@ -25,7 +25,7 @@ impl ServerState {
             .clone()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_conversation_redactor(&self, redactor: Arc<dyn ConversationRedactor>) {
         *self.conversation_redactor.lock().expect("conversation_redactor lock") = redactor;
     }

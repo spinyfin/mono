@@ -186,7 +186,7 @@ impl boss_tmux::CommandRunner for FakeTmux {
     }
 }
 
-struct ServerObserver(Arc<ServerState>);
+struct ServerObserver(TestServer);
 
 impl BgCoordinatorObserver for ServerObserver {
     fn trust_root(&self, pid: Option<libc::pid_t>) {
@@ -196,25 +196,13 @@ impl BgCoordinatorObserver for ServerObserver {
         self.0.bind_gatekeeper_event(binding);
     }
     fn unbind(&self, event_id: &str) {
-        let mut active = self.0.background.bg_coordinator_event.lock().unwrap();
-        if active.as_ref().is_some_and(|b| b.event_id == event_id) {
-            *active = None;
-        }
+        self.0.unbind_gatekeeper_event(event_id);
     }
     fn health(&self, _failure: Option<String>) {}
 }
 
-fn dispatch_ctx(state: &Arc<ServerState>, sink: &Arc<SessionSink>, peer_pid: Option<libc::pid_t>) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id("handoff-sync-test")
-        .request_id("req-sync")
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .maybe_peer_pid(peer_pid)
-        .build()
+fn dispatch_ctx(state: &TestServer, sink: &Arc<SessionSink>, peer_pid: Option<libc::pid_t>) -> Dispatch {
+    state.dispatch_ctx_with_peer_pid(sink, "handoff-sync-test", "req-sync", peer_pid)
 }
 
 async fn sole_response(sink: &SessionSink) -> FrontendEvent {
@@ -224,7 +212,7 @@ async fn sole_response(sink: &SessionSink) -> FrontendEvent {
     response
 }
 
-async fn write_interactive_handoff(state: &Arc<ServerState>, body: &str) -> String {
+async fn write_interactive_handoff(state: &TestServer, body: &str) -> String {
     let auth = state.work_db.coordinator_handoff_authorization().unwrap().unwrap();
     let sink = make_session_sink();
     coordinator_handoff::handle_set_coordinator_handoff(
@@ -275,7 +263,7 @@ async fn wait_idle(session: &lifecycle::Session) {
     .unwrap();
 }
 
-fn enqueue_event(state: &ServerState, product_id: &str, name: &str, payload: &str) -> (String, String) {
+fn enqueue_event(state: &TestServer, product_id: &str, name: &str, payload: &str) -> (String, String) {
     let item = create_test_chore_manual(&state.work_db, product_id.to_owned(), name);
     let exec = state
         .work_db
@@ -304,10 +292,11 @@ async fn interactive_handoff_and_shared_guidance_flow_to_bg_coordinator_with_wri
         "# Shared Product Rules\n- Never auto-enable feature flags.\n",
     );
     let design_docs = Arc::new(DesignDocsService::with_source(guidance_source.clone()));
-    let (state, dir) = test_server_state_with_overrides(ServerStateOverrides {
-        design_docs: Some(design_docs.clone()),
-        ..Default::default()
-    });
+    // Independent crates cannot FRU `ServerStateOverrides` over crate-private
+    // skip fields (`org_recheck`, `trunk_token_store`).
+    let mut overrides = ServerStateOverrides::default();
+    overrides.design_docs = Some(design_docs.clone());
+    let (state, dir) = test_server_state_with_overrides(overrides);
     state.feature_flags.set("background_coordinator", true).unwrap();
     state.set_boss_pid(std::process::id() as libc::pid_t);
     state

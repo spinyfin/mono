@@ -125,7 +125,7 @@ pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendR
 /// parse the write command out of this text, so keep its shape stable. The
 /// id is an engine-held pending delivery; the coordinator confirms it with
 /// `boss handoff verify` before using the credential.
-pub(crate) fn authorization_prompt(
+pub fn authorization_prompt(
     authorization: &str,
     request_id: &str,
     form: boss_engine_runtime::coordinator_tmux::handoff_write_recipe::HandoffWriteForm,
@@ -197,14 +197,14 @@ pub(super) async fn handle_verify_coordinator_reset_request(ctx: Dispatch, req: 
 /// Past this, a lost, held, or denied frame, or a confirmed turn that never
 /// ends (transcript error, compaction, `/clear`), is retried with a new id
 /// instead of being reported as pending.
-pub(super) const PENDING_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+pub const PENDING_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// A credential delivery awaiting confirmation or turn end, keyed to the coordinator
 /// generation it targets so a replacement session is never suppressed by its
 /// predecessor's outstanding attempt.
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
-pub(super) struct PendingAuthorizationDelivery {
+pub struct PendingAuthorizationDelivery {
     spawn_token: String,
     attempt_id: u64,
     delivery_id: Option<String>,
@@ -672,7 +672,7 @@ pub(super) fn rejected_caller(peer: Option<libc::pid_t>, expected: &str, present
     })
 }
 
-pub(super) fn rejected_caller_details(
+pub fn rejected_caller_details(
     chain: &[libc::pid_t],
     expected: &str,
     presented: &str,
@@ -697,7 +697,7 @@ pub(super) fn rejected_caller_details(
 /// Use OS argument boundaries for CLI flags. Shell payloads have their own
 /// quoting, expansion and redirection grammar, so retain only the executable
 /// instead of attempting to recover safe boundaries within a script.
-pub(super) fn redact_inline_handoff_text(arguments: &[String]) -> String {
+pub fn redact_inline_handoff_text(arguments: &[String]) -> String {
     let Some(executable) = arguments.first() else {
         return "[argv unavailable]".to_owned();
     };
@@ -718,7 +718,7 @@ pub(super) fn redact_inline_handoff_text(arguments: &[String]) -> String {
     }
 }
 
-pub(super) fn redact_rejected_caller_argv(argv: &str, expected: &str, presented: &str) -> String {
+pub fn redact_rejected_caller_argv(argv: &str, expected: &str, presented: &str) -> String {
     let mut out = argv.to_owned();
     if !expected.is_empty() {
         out = out.replace(expected, "[redacted]");

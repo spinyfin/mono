@@ -1,4 +1,4 @@
-pub(super) use super::test_api::{engine_request_envelope, make_session_sink, topic_envelope};
+pub(super) use super::test_api::{engine_request_envelope, make_session_sink};
 use super::*;
 use boss_engine_runtime::test_support::request_manual_execution;
 
@@ -88,12 +88,6 @@ pub(super) fn test_server_state_with_fakes_branch_verifier_and_pr_state(
 
 pub(super) use boss_engine_app_test_support::tmux_stub;
 pub(super) use boss_engine_app_test_support::worker_helpers::*;
-mod coordinator_chat;
-mod coordinator_chat_stream;
-mod coordinator_guidance;
-mod coordinator_handoff;
-mod coordinator_history;
-mod coordinator_reset;
 mod coordinator_thread_followup;
 mod coordinator_threads;
 
@@ -615,10 +609,6 @@ async fn gh_pr_view_output_does_not_announce_a_head() {
             .is_none()
     );
 }
-
-mod background_confinement;
-mod bg_ci_verbs;
-mod bg_coordinator_handoff_sync;
 
 pub(crate) use super::test_api::test_credentials;
 
