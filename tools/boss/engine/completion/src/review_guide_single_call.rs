@@ -24,10 +24,14 @@ use boss_engine_utility_model::{UtilityAttribution, UtilityTask, provider};
 use boss_execution_contracts::ExecutionPublisher;
 use boss_metrics::Registry;
 use boss_pr_review_sources::SourcePacket;
+use boss_review_guide::{
+    CorrectionRound, GuideValidationIssue, SINGLE_CALL_CORRECTION_LIMIT, render_correction_prompt,
+};
 use boss_work_db::PrReviewGuideAttempt;
 
 use crate::feature_flags::{
-    ExperimentArm, FeatureFlagsStore, REVIEW_GUIDE_CONCISE_FORMAT_FLAG, REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT,
+    ExperimentArm, FeatureFlagsStore, REVIEW_GUIDE_CONCISE_FORMAT_FLAG, REVIEW_GUIDE_SINGLE_CALL_CORRECTION_FLAG,
+    REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT,
 };
 use crate::review_guide_wait::ReviewGuideWaits;
 use crate::work::{PublishReviewGuideOutcome, WorkDb};
@@ -176,13 +180,21 @@ struct TokenTotals {
 enum Rejection {
     Call(String),
     InvalidGuide {
-        issues: Vec<boss_review_guide::GuideValidationIssue>,
+        issues: Vec<GuideValidationIssue>,
         reply: String,
     },
 }
 
-fn describe(issues: &[boss_review_guide::GuideValidationIssue]) -> String {
+fn describe(issues: &[GuideValidationIssue]) -> String {
     issues.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
+}
+
+/// The one regeneration made while single-call correction is switched off.
+fn wording_retry_prompt(request: &str, reply: &str, issues: &[GuideValidationIssue]) -> String {
+    format!(
+        "{request}\n\nThe previous reply was rejected: {}. Rewrite the entire guide. Cite commits as Markdown links whose text is the first 7 characters of the hash plus a few words on what the commit did; do not paste 40-character hashes or capture wording. Do not strip or mechanically rewrite the labels.\n\nRejected reply:\n{reply}",
+        describe(issues)
+    )
 }
 
 /// Everything a spawned run needs, owned, so the run outlives the caller.
@@ -264,37 +276,65 @@ impl SingleCallContext {
         };
         // The format was fixed when the attempt was admitted.
         let format = boss_review_guide::GuideFormat::for_single_call_version(&attempt.prompt_version);
-        let mut prompt = boss_review_guide::render_single_call_prompt_in(format, packet, &context, &screenshots);
+        let request = boss_review_guide::render_single_call_prompt_in(format, packet, &context, &screenshots);
 
         // Only a treated family's guide is written by this path, so the call
         // carries that arm even when no execution of the family recorded it.
         let attribution = UtilityAttribution::for_task(capture.root_task_id.as_str()).with_experiment_arms(
             serde_json::json!({ REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT: ExperimentArm::Treatment.as_str() }).to_string(),
         );
+        let correcting = self.feature_flags.is_enabled(REVIEW_GUIDE_SINGLE_CALL_CORRECTION_FLAG);
+        let mut prompt = correcting
+            .then(|| self.correct_earlier_reply(attempt, packet, &request))
+            .flatten()
+            .unwrap_or_else(|| request.clone());
         let mut usage = TokenTotals::default();
-        let mut generated = self
-            .generate(attempt, &attribution, packet, format, &prompt, &mut usage)
-            .await;
-        // Wording the model can rewrite earns one regeneration; nothing else does.
-        if let Err(Rejection::InvalidGuide { issues, reply }) = &generated
-            && issues
-                .iter()
-                .any(boss_review_guide::GuideValidationIssue::earns_wording_retry)
-        {
-            prompt.push_str(&format!("\n\nThe previous reply was rejected: {}. Rewrite the entire guide. Cite commits as Markdown links whose text is the first 7 characters of the hash plus a few words on what the commit did; do not paste 40-character hashes or capture wording. Do not strip or mechanically rewrite the labels.\n\nRejected reply:\n{reply}", describe(issues)));
-            generated = self
+        let mut regenerations = 0;
+        let (validated, completion) = loop {
+            let (issues, reply) = match self
                 .generate(attempt, &attribution, packet, format, &prompt, &mut usage)
-                .await;
-        }
-        let (validated, completion) = match generated {
-            Ok(generated) => generated,
-            Err(Rejection::Call(error)) => return self.fail(attempt, &error),
-            Err(Rejection::InvalidGuide { issues, .. }) => {
+                .await
+            {
+                Ok(generated) => break generated,
+                Err(Rejection::Call(error)) => return self.fail(attempt, &error),
+                Err(Rejection::InvalidGuide { issues, reply }) => (issues, reply),
+            };
+            if let Err(error) = self.work_db.keep_pr_review_guide_rejected_reply(&attempt.id, &reply) {
+                tracing::warn!(attempt_id = %attempt.id, ?error, "review-guide single call: could not keep the rejected reply");
+            }
+            let next = if correcting {
+                (regenerations < SINGLE_CALL_CORRECTION_LIMIT)
+                    .then(|| {
+                        let round = CorrectionRound::Regeneration(regenerations + 1);
+                        render_correction_prompt(&request, &reply, &issues, round)
+                    })
+                    .flatten()
+            } else {
+                (regenerations == 0 && issues.iter().any(GuideValidationIssue::earns_wording_retry))
+                    .then(|| wording_retry_prompt(&request, &reply, &issues))
+            };
+            let Some(next) = next else {
+                let after = match regenerations {
+                    1 if correcting => " after 1 correction".to_owned(),
+                    n if correcting && n > 1 => format!(" after {n} corrections"),
+                    _ => String::new(),
+                };
                 return self.fail(
                     attempt,
-                    &format!("the reply was not a valid guide: {}", describe(&issues)),
+                    &format!("the reply was not a valid guide{after}: {}", describe(&issues)),
                 );
-            }
+            };
+            regenerations += 1;
+            tracing::info!(
+                attempt_id = %attempt.id,
+                pr_url = %packet.canonical_pr_url,
+                root_task_id = %capture.root_task_id,
+                comparison_id = %attempt.comparison_id,
+                regeneration = regenerations,
+                errors = %describe(&issues),
+                "review-guide single call: regenerating to correct a rejected reply",
+            );
+            prompt = next;
         };
         match self
             .work_db
@@ -307,6 +347,41 @@ impl SingleCallContext {
             }
             Err(error) => self.fail(attempt, &format!("could not publish the review guide: {error:#}")),
         }
+    }
+
+    /// The request for an attempt that follows a refused reply, so a Retry does
+    /// not resend the request that already failed. `None` when there is no such
+    /// reply or it cannot be corrected.
+    fn correct_earlier_reply(
+        &self,
+        attempt: &PrReviewGuideAttempt,
+        packet: &SourcePacket,
+        request: &str,
+    ) -> Option<String> {
+        let reply = match self.work_db.pr_review_guide_reply_to_correct(attempt) {
+            Ok(reply) => reply?,
+            Err(error) => {
+                tracing::warn!(attempt_id = %attempt.id, ?error, "review-guide single call: could not load the earlier rejected reply");
+                return None;
+            }
+        };
+        // Validating again yields the errors as they stand now.
+        let issues = boss_review_guide::validate_single_call_output(&reply, packet, self.checks()).err()?;
+        let prompt = render_correction_prompt(request, &reply, &issues, CorrectionRound::EarlierAttempt)?;
+        tracing::info!(
+            attempt_id = %attempt.id,
+            pr_url = %packet.canonical_pr_url,
+            comparison_id = %attempt.comparison_id,
+            errors = %describe(&issues),
+            "review-guide single call: correcting the reply an earlier attempt was refused for",
+        );
+        Some(prompt)
+    }
+
+    fn checks(&self) -> boss_review_guide::ConciseCheckPolicy {
+        boss_review_guide::ConciseCheckPolicy::from_concise_enabled(
+            self.feature_flags.is_enabled(REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
+        )
     }
 
     /// Make one model call, record the attempt's usage so far, and validate the
@@ -341,10 +416,7 @@ impl SingleCallContext {
             tracing::warn!(attempt_id = %attempt.id, ?error, "review-guide single call: could not record usage");
         }
 
-        let checks = boss_review_guide::ConciseCheckPolicy::from_concise_enabled(
-            self.feature_flags.is_enabled(REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
-        );
-        match boss_review_guide::validate_single_call_output(&completion.text, packet, checks) {
+        match boss_review_guide::validate_single_call_output(&completion.text, packet, self.checks()) {
             Ok(validated) => Ok((validated, completion)),
             Err(issues) => Err(Rejection::InvalidGuide {
                 issues,
@@ -355,7 +427,22 @@ impl SingleCallContext {
 
     /// Record a failure on the attempt. Always returns `false` (not published).
     fn fail(&self, attempt: &PrReviewGuideAttempt, reason: &str) -> bool {
-        tracing::warn!(attempt_id = %attempt.id, reason, "review-guide single call: attempt failed");
+        let (root_task_id, pr_url) = match self.work_db.pr_review_guide_series_identity(&attempt.series_id) {
+            Ok(Some(identity)) => identity,
+            Ok(None) => Default::default(),
+            Err(error) => {
+                tracing::warn!(attempt_id = %attempt.id, ?error, "review-guide single call: could not load the series");
+                Default::default()
+            }
+        };
+        tracing::warn!(
+            attempt_id = %attempt.id,
+            %pr_url,
+            %root_task_id,
+            comparison_id = %attempt.comparison_id,
+            reason,
+            "review-guide single call: attempt failed",
+        );
         if let Err(error) = self.work_db.fail_pr_review_guide_attempt(&attempt.id, reason) {
             tracing::error!(attempt_id = %attempt.id, ?error, "review-guide single call: could not record the failure");
         }

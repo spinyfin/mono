@@ -21,6 +21,7 @@ use boss_pr_template::{HeadingToken, parse_all_headings};
 // First: its macros are used by the modules below.
 #[macro_use]
 mod composition;
+mod correction;
 
 mod automation;
 pub use automation::SourceAutomation;
@@ -36,6 +37,7 @@ pub use composition::{
     PREVIOUS_SINGLE_CALL_PROMPT_VERSION, PREVIOUS_UPDATE_PROMPT_VERSION, compose_prompt, linked_range_ok,
     valid_linked_path,
 };
+pub use correction::{CorrectionRound, SINGLE_CALL_CORRECTION_LIMIT, render_correction_prompt};
 pub use single_call::{
     SINGLE_CALL_DRIVER, SINGLE_CALL_INSTRUCTIONS, SINGLE_CALL_PROMPT_VERSION, SINGLE_CALL_SOURCE_BUDGET_BYTES,
     render_single_call_prompt, render_single_call_prompt_in, validate_single_call_output,
@@ -478,7 +480,8 @@ impl fmt::Display for GuideValidationIssue {
 }
 
 impl GuideValidationIssue {
-    /// Single-call generation retries once for wording a rewrite can fix.
+    /// With single-call correction switched off, only wording a rewrite can fix
+    /// earns the one regeneration.
     pub fn earns_wording_retry(&self) -> bool {
         matches!(
             self,

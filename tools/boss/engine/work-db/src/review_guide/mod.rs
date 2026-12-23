@@ -4,6 +4,7 @@ pub(crate) mod review_guide_context;
 pub(crate) mod review_guide_findings;
 pub(crate) mod review_guide_jobs;
 pub(crate) mod review_guide_recovery;
+pub(crate) mod review_guide_rejected_replies;
 pub(crate) mod review_guide_sources;
 pub(crate) mod review_guide_submission;
 pub(crate) mod review_guide_when_ready;

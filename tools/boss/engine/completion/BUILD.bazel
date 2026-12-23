@@ -81,6 +81,7 @@ FIXTURE_LIBRARY_DEPS = [
 # service library: editing one recompiles only the crate's own test target.
 TEST_CASE_SOURCES = [
     "src/review_guide_capture_tests.rs",
+    "src/review_guide_single_call_correction_tests.rs",
     "src/review_guide_single_call_tests.rs",
     "src/tests/**",
 ]
