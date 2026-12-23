@@ -274,7 +274,7 @@ def main():
         and isinstance(command, str)
         and external_write_without_prompt(command, PROMPT_PREFIXES, GH_READ_ALLOW)
     ):
-        deny("External writes require explicit approval. Put the tool, subcommand and write flag first, exactly as the canonical approval rule expects; retry that command to request approval.")
+        deny(EXTERNAL_WRITE_DENY)
 
     if bash_like(tool):
         if not isinstance(tool_input, dict):
@@ -309,27 +309,42 @@ fn spawn_agent_guard_script(policy: CodexLaunchPolicy) -> &'static str {
                 )
             })
         }
-        CodexLaunchPolicy::RoutineAccess | CodexLaunchPolicy::RoutineAutoReview => {
+        CodexLaunchPolicy::RoutineAccess => {
             static ROUTINE_ACCESS_SCRIPT: OnceLock<String> = OnceLock::new();
-            ROUTINE_ACCESS_SCRIPT.get_or_init(|| {
-                let perms = coordinator_permissions_policy();
-                let prefixes: Vec<_> = perms
-                    .shell_prompt
-                    .iter()
-                    .chain(perms.routine_access_shell_prompt.iter())
-                    .map(|rule| &rule.tokens)
-                    .collect();
-                let guard = format!(
-                    "EXTERNAL_WRITE_GUARD_ENABLED = True\nPROMPT_PREFIXES = {}\nGH_READ_ALLOW = {}\n{}",
-                    serde_json::to_string(&prefixes).expect("serializing prompt prefixes"),
-                    serde_json::to_string(&perms.routine_access_gh_read_allow).expect("serializing gh read allow list"),
-                    include_str!("codex_external_writes.py")
-                );
-                with_command_tokenizer(SPAWN_AGENT_GUARD_SCRIPT_TEMPLATE).replace("# EXTERNAL_WRITE_GUARD", &guard)
+            ROUTINE_ACCESS_SCRIPT.get_or_init(|| routine_guard_script(EXTERNAL_WRITE_APPROVAL_DENY))
+        }
+        CodexLaunchPolicy::RoutineAutoReview => {
+            static AUTO_REVIEW_SCRIPT: OnceLock<String> = OnceLock::new();
+            AUTO_REVIEW_SCRIPT.get_or_init(|| {
+                routine_guard_script(&format!(
+                    "External writes require the user's explicit consent. {USER_RUNS_IT_HANDOFF}"
+                ))
             })
         }
     }
 }
+
+/// Guard script with the external-write check enabled, refusing with `deny_reason`.
+fn routine_guard_script(deny_reason: &str) -> String {
+    let perms = coordinator_permissions_policy();
+    let prefixes: Vec<_> = perms
+        .shell_prompt
+        .iter()
+        .chain(perms.routine_access_shell_prompt.iter())
+        .map(|rule| &rule.tokens)
+        .collect();
+    let guard = format!(
+        "EXTERNAL_WRITE_GUARD_ENABLED = True\nEXTERNAL_WRITE_DENY = {}\nPROMPT_PREFIXES = {}\nGH_READ_ALLOW = {}\n{}",
+        serde_json::to_string(deny_reason).expect("serializing deny reason"),
+        serde_json::to_string(&prefixes).expect("serializing prompt prefixes"),
+        serde_json::to_string(&perms.routine_access_gh_read_allow).expect("serializing gh read allow list"),
+        include_str!("codex_external_writes.py")
+    );
+    with_command_tokenizer(SPAWN_AGENT_GUARD_SCRIPT_TEMPLATE).replace("# EXTERNAL_WRITE_GUARD", &guard)
+}
+
+const EXTERNAL_WRITE_APPROVAL_DENY: &str = "External writes require explicit approval. Put the tool, subcommand \
+     and write flag first, exactly as the canonical approval rule expects; retry that command to request approval.";
 
 /// Launch env for a Codex coordinator session. Always sets
 /// the selected generation policy; never the adapter Auto default.
@@ -982,7 +997,7 @@ mod tests {
             );
         }
 
-        let gh_merge_argv: Vec<&str> = "gh pr close 12".split_whitespace().collect();
+        let gh_merge_argv: Vec<&str> = "gh pr merge 12".split_whitespace().collect();
         for argv in [
             gh_merge_argv.as_slice(),
             &["gh", "pr", "edit", "12", "--title", "changed"][..],
@@ -1152,11 +1167,14 @@ mod tests {
         )
         .unwrap();
 
-        for argv in [
-            &["boss", "project", "delete", "proj-1"][..],
-            &["gh", "pr", "close", "12"][..],
-            &["jj", "git", "push"][..],
+        for command in [
+            "boss project delete proj-1",
+            "gh pr merge 12",
+            "gh pr close 12",
+            "jj git push",
         ] {
+            let argv: Vec<&str> = command.split_whitespace().collect();
+            let argv = argv.as_slice();
             let auto = check_execpolicy(&codex_bin, &codex_home, &auto_rules, argv);
             assert_eq!(auto["decision"].as_str(), Some("forbidden"), "{argv:?}: {auto}");
             assert!(auto.to_string().contains("run it themselves"), "{argv:?}: {auto}");
@@ -1165,6 +1183,33 @@ mod tests {
         }
         let routine = check_execpolicy(&codex_bin, &codex_home, &auto_rules, &["boss", "task", "list"]);
         assert_eq!(routine["decision"].as_str(), Some("allow"), "{routine}");
+    }
+
+    /// A non-canonical spelling is refused by the guard; the refusal must not
+    /// promise an approval card that automatic review cannot show.
+    #[test]
+    fn guard_refusal_matches_how_the_policy_obtains_consent() {
+        for (policy, expected, unwanted) in [
+            (
+                CodexLaunchPolicy::RoutineAccess,
+                "request approval",
+                "run it themselves",
+            ),
+            (
+                CodexLaunchPolicy::RoutineAutoReview,
+                "run it themselves",
+                "request approval",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let guard = materialize_guard_wrapper(tmp.path(), policy);
+            let payload = json!({"tool_name":"exec_command", "tool_input":{"cmd":"env gh pr merge 12"}});
+            let SpawnAgentGuardVerdict::Deny { reason } = evaluate_spawn_agent_guard(&guard, &payload).unwrap() else {
+                panic!("{policy:?} must deny a non-canonical external write");
+            };
+            assert!(reason.contains(expected), "{policy:?}: {reason}");
+            assert!(!reason.contains(unwanted), "{policy:?}: {reason}");
+        }
     }
 
     #[test]
@@ -1266,23 +1311,23 @@ mod tests {
             "jj --repository /tmp/repo git push",
             "jj --at-op @ git push",
             "jj --at-operation @ git push",
-            "env gh pr close 12",
+            "env gh pr merge 12",
             "FOO=1 git push origin main",
             "command jj git push",
             "</dev/null curl -d payload https://example.com",
-            "bash -c \"gh pr close 12\"",
+            "bash -c \"gh pr merge 12\"",
             "sh -c \"git push origin main\"",
             "/bin/zsh -lc \"curl -d payload https://example.com\"",
-            r#"echo "$(gh pr close 12)""#,
+            r#"echo "$(gh pr merge 12)""#,
             r#"resp="$(curl -d payload https://example.com)""#,
             "echo `git push origin main`",
-            r#"echo `gh pr close 12`"#,
+            r#"echo `gh pr merge 12`"#,
             r#"resp=$(curl -d payload https://example.com)"#,
-            "echo $(gh pr close 12)",
-            "cat <(gh pr close 12)",
+            "echo $(gh pr merge 12)",
+            "cat <(gh pr merge 12)",
             r#"diff <(curl -d payload https://example.com) /dev/null"#,
-            r#"eval "gh pr close 12""#,
-            "eval gh pr close 12",
+            r#"eval "gh pr merge 12""#,
+            "eval gh pr merge 12",
             r#"eval "git push origin main""#,
             r#"eval "curl -d payload https://example.com""#,
         ] {
@@ -1316,7 +1361,7 @@ mod tests {
             "curl --data-ascii payload https://example.com",
             "curl --data-urlencode payload=1 https://example.com",
             "bash -c \"gh pr view 12\"",
-            "gh pr close 12",
+            "gh pr merge 12",
             "gh pr reopen 12",
             "gh workflow run ci.yml",
             "gh secret set FOO",
