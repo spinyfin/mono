@@ -169,8 +169,11 @@ impl Tracker {
         {
             let mut titles = self.titles.lock().unwrap();
             for thread in upserted {
-                if thread.creation_trigger == CoordinatorThreadCreationTrigger::Subagent
-                    && thread.title_source == "seed"
+                // A batch of filed work starts with a placeholder name too.
+                if matches!(
+                    thread.creation_trigger,
+                    CoordinatorThreadCreationTrigger::Subagent | CoordinatorThreadCreationTrigger::WorkItem
+                ) && thread.title_source == "seed"
                     && !titles.done.contains(&thread.id)
                     && titles.inflight.insert(thread.id.clone())
                 {
@@ -179,6 +182,13 @@ impl Tracker {
             }
         }
         let grouping = coordinator_threads::topic_grouping_enabled(state);
+        let per_request = coordinator_threads::filing_resolution_enabled(state);
+        // A turn's own new thread is placed again when it may belong to an
+        // earlier conversation: a filing's thread may belong to the discussion
+        // that led to it.
+        let regroup = |thread: &CoordinatorThreadSummary| {
+            grouping || (per_request && thread.creation_trigger == CoordinatorThreadCreationTrigger::WorkItem)
+        };
         let mut turn_by_item = HashMap::new();
         for turn in turns {
             for item in &turn.items {
@@ -212,7 +222,8 @@ impl Tracker {
                 Ok(threads) if threads.is_empty() => {}
                 // The turn's own agent or item opened its thread without
                 // looking at the conversation, which may have started earlier.
-                Ok(threads) if grouping && threads.len() == 1 && opened_by(db, &turn.turn_uid, &threads[0]) => {}
+                Ok(threads)
+                    if threads.len() == 1 && regroup(&threads[0]) && opened_by(db, &turn.turn_uid, &threads[0]) => {}
                 Ok(_) => continue,
                 Err(err) => {
                     tracing::warn!(?err, turn = %turn.turn_uid, "could not read thread tags for follow-up classification");
@@ -283,8 +294,15 @@ fn excerpt(turn: &CoordinatorTurnExcerpt) -> TurnExcerpt {
     }
 }
 
-/// `None` when there is nothing the turn could attach to or promote.
-fn build_context(db: &WorkDb, turn: &PendingTurn) -> Result<Option<Context>> {
+/// `None` when there is nothing the turn could attach to, promote or open. With
+/// `per_request`, an unfinished request can open a thread, and resolved threads
+/// stay on offer longer because filing resolves them straight away.
+fn build_context(db: &WorkDb, turn: &PendingTurn, per_request: bool) -> Result<Option<Context>> {
+    let resolved_window = if per_request {
+        PRIOR_TURN_WINDOW_MS
+    } else {
+        RECENT_THREAD_WINDOW_MS
+    };
     // Open threads first, so the cap below drops closed ones before them.
     let (mut candidates, closed): (Vec<_>, Vec<_>) = db
         .list_coordinator_threads(Some(&turn.product_id), true, None, MAX_THREADS)?
@@ -299,7 +317,7 @@ fn build_context(db: &WorkDb, turn: &PendingTurn) -> Result<Option<Context>> {
         matches!(
             thread.status,
             CoordinatorThreadStatus::Resolved | CoordinatorThreadStatus::Expired
-        ) && thread.last_activity_at >= turn.started_at_ms - RECENT_THREAD_WINDOW_MS
+        ) && thread.last_activity_at >= turn.started_at_ms - resolved_window
     }));
     // The turn's own thread is what is being placed, not a place to put it.
     let own = db.coordinator_turn_threads(&turn.turn_uid)?;
@@ -326,7 +344,8 @@ fn build_context(db: &WorkDb, turn: &PendingTurn) -> Result<Option<Context>> {
         turn.started_at_ms,
         MAX_PRIOR_TURNS,
     )?;
-    if threads.is_empty() && prior.is_empty() {
+    let allow_open_request = per_request && own.is_empty();
+    if threads.is_empty() && prior.is_empty() && !allow_open_request {
         return Ok(None);
     }
     Ok(Some(Context {
@@ -338,6 +357,7 @@ fn build_context(db: &WorkDb, turn: &PendingTurn) -> Result<Option<Context>> {
             },
             threads,
             prior_turns: prior.iter().map(excerpt).collect(),
+            allow_open_request,
         },
         prior,
     }))
@@ -353,7 +373,8 @@ async fn classify_turn(state: &Arc<ServerState>, turn: &PendingTurn) {
     };
     let db = state.work_db.clone();
     let pending = turn.clone();
-    let context = match tokio::task::spawn_blocking(move || build_context(&db, &pending)).await {
+    let per_request = coordinator_threads::filing_resolution_enabled(state);
+    let context = match tokio::task::spawn_blocking(move || build_context(&db, &pending, per_request)).await {
         Ok(Ok(Some(context))) => context,
         Ok(Ok(None)) => return,
         result => {
@@ -375,11 +396,20 @@ async fn classify_turn(state: &Arc<ServerState>, turn: &PendingTurn) {
     let db = state.work_db.clone();
     let pending = turn.clone();
     let grouping = coordinator_threads::topic_grouping_enabled(state);
-    match tokio::task::spawn_blocking(move || apply(&db, &pending, &context, decision, grouping)).await {
+    let per_request = coordinator_threads::filing_resolution_enabled(state);
+    let switches = Switches { grouping, per_request };
+    match tokio::task::spawn_blocking(move || apply(&db, &pending, &context, decision, switches)).await {
         Ok(Ok(changes)) if !changes.threads.is_empty() => coordinator_threads::publish_changes(state, changes).await,
         Ok(Ok(_)) => {}
         result => tracing::warn!(?result, turn = %turn.turn_uid, "could not apply follow-up classification"),
     }
+}
+
+/// The kill switches as they stood when the decision arrived.
+#[derive(Debug, Clone, Copy)]
+struct Switches {
+    grouping: bool,
+    per_request: bool,
 }
 
 /// Apply a validated decision. Returns the changed threads and the item tags of
@@ -391,13 +421,14 @@ fn apply(
     turn: &PendingTurn,
     context: &Context,
     decision: FollowupDecision,
-    grouping: bool,
+    switches: Switches,
 ) -> Result<Changes> {
+    let Switches { grouping, per_request } = switches;
     let _applying = APPLYING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let now = coordinator_threads::now_ms();
     // What this turn filed belongs to whatever conversation the turn joins.
     let mut filed = Vec::new();
-    if grouping {
+    if grouping || per_request {
         filed = db.coordinator_turn_latent_work(&turn.turn_uid)?;
         filed.truncate(MAX_LINKED_WORK_ITEMS);
     }
@@ -405,6 +436,13 @@ fn apply(
     let mut tagged_turns = vec![turn.turn_uid.clone()];
     match decision {
         FollowupDecision::None => {}
+        FollowupDecision::OpenRequest { title, status_line } => {
+            // Anything that threaded the turn meanwhile already covers it.
+            if db.coordinator_turn_threads(&turn.turn_uid)?.is_empty() {
+                let seed = new_thread(turn, "thr_request", title, status_line, turn.started_at_ms, now);
+                saved.push(save_tagged(db, seed, &tagged_turns, false, now)?);
+            }
+        }
         FollowupDecision::AttachExisting { thread_ids } => {
             for id in thread_ids {
                 let Some(mut seed) = db.get_coordinator_thread(&id)? else {
@@ -450,7 +488,7 @@ fn apply(
                     seed.last_activity_at = seed.last_activity_at.max(turn.started_at_ms);
                     seed.updated_at = now;
                     saved.push(save_tagged(db, seed, &tagged_turns, true, now)?);
-                    return finish(db, saved, &tagged_turns, grouping, now);
+                    return finish(db, turn, saved, &tagged_turns, switches, now);
                 }
             }
             let earliest = chosen.iter().map(|t| t.started_at).min().unwrap_or(turn.started_at_ms);
@@ -460,29 +498,46 @@ fn apply(
                     latent.push(id.clone());
                 }
             }
-            let source = if turn.product_source == "selected_product" {
-                "ambient_selection"
-            } else {
-                &turn.product_source
-            };
-            let mut seed = CoordinatorThreadSummary::builder()
-                .id(format!("thr_followup_{}", turn.turn_uid))
-                .primary_product_id(&turn.product_id)
-                .product_source(source)
-                .title(title)
-                .title_source("utility_refined")
-                .status_line(status_line)
-                .creation_trigger(CoordinatorThreadCreationTrigger::Followup)
-                .created_at(earliest)
-                .updated_at(now)
-                .last_activity_at(turn.started_at_ms)
-                .build();
+            let mut seed = new_thread(turn, "thr_followup", title, status_line, earliest, now);
             tagged_turns.extend(prior_turn_uids.iter().cloned());
             seed.links = work_item_links(&latent);
-            saved.push(save_tagged(db, seed, &tagged_turns, false, now)?);
+            let thread = save_tagged(db, seed, &tagged_turns, false, now)?;
+            // Opened to discuss earlier filings, so those do not resolve it.
+            if per_request && filed.is_empty() {
+                db.acknowledge_coordinator_thread_filings(&thread.id)?;
+            }
+            saved.push(thread);
         }
     }
-    finish(db, saved, &tagged_turns, grouping, now)
+    finish(db, turn, saved, &tagged_turns, switches, now)
+}
+
+/// A thread the classifier opens on the newest turn's topic.
+fn new_thread(
+    turn: &PendingTurn,
+    kind: &str,
+    title: String,
+    status_line: String,
+    created_at: i64,
+    now: i64,
+) -> CoordinatorThreadSummary {
+    let source = if turn.product_source == "selected_product" {
+        "ambient_selection"
+    } else {
+        &turn.product_source
+    };
+    CoordinatorThreadSummary::builder()
+        .id(format!("{kind}_{}", turn.turn_uid))
+        .primary_product_id(&turn.product_id)
+        .product_source(source)
+        .title(title)
+        .title_source("utility_refined")
+        .status_line(status_line)
+        .creation_trigger(CoordinatorThreadCreationTrigger::Followup)
+        .created_at(created_at)
+        .updated_at(now)
+        .last_activity_at(turn.started_at_ms)
+        .build()
 }
 
 fn work_item_links(ids: &[String]) -> Vec<CoordinatorThreadLink> {
@@ -525,23 +580,46 @@ fn save_tagged(
 }
 
 /// Combine what the decision showed to be one topic and collect the live push.
+/// With `per_request`, the thread the turn's own filing opened joins the
+/// conversation the decision found, which then resolves like any filed request.
 fn finish(
     db: &WorkDb,
+    turn: &PendingTurn,
     saved: Vec<CoordinatorThreadSummary>,
     tagged_turns: &[String],
-    grouping: bool,
+    switches: Switches,
     now: i64,
 ) -> Result<Changes> {
     let mut threads: BTreeMap<String, CoordinatorThreadSummary> =
         saved.into_iter().map(|thread| (thread.id.clone(), thread)).collect();
     let mut item_ids: BTreeSet<String> = db.coordinator_turn_item_ids(tagged_turns)?.into_iter().collect();
     let mut removed = Vec::new();
-    if grouping && !threads.is_empty() {
+    if switches.per_request
+        && let Some(survivor) = threads.keys().next().cloned()
+    {
+        for own in db.coordinator_threads_opened_by_turn(&turn.turn_uid)? {
+            if own.creation_trigger != CoordinatorThreadCreationTrigger::WorkItem || threads.contains_key(&own.id) {
+                continue;
+            }
+            if let Some(merge) = db.merge_coordinator_threads(&survivor, &own.id, now)? {
+                threads.insert(merge.thread.id.clone(), merge.thread);
+                item_ids.extend(merge.item_uids);
+                removed.push(merge.retired_id);
+            }
+        }
+    }
+    if switches.grouping && !threads.is_empty() {
         let combined = combine_duplicate_threads(db, now)?;
         threads.extend(combined.threads.into_iter().map(|thread| (thread.id.clone(), thread)));
         threads.retain(|id, _| !combined.removed.contains(id));
         item_ids.extend(combined.item_uids);
-        removed = combined.removed;
+        removed.extend(combined.removed);
+    }
+    if switches.per_request && !threads.is_empty() {
+        db.track_coordinator_threads(&threads.keys().cloned().collect::<Vec<_>>())?;
+        let settled = db.settle_coordinator_threads(now)?;
+        threads.extend(settled.into_iter().map(|thread| (thread.id.clone(), thread)));
+        threads.retain(|id, _| !removed.contains(id));
     }
     Ok(Changes {
         threads: threads.into_values().collect(),

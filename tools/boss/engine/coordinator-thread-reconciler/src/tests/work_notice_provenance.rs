@@ -88,7 +88,7 @@ fn kill_switch_restores_automatic_notices() {
     reconcile(&db, "work", &snapshot, &turns, 200).unwrap();
     db.update_work_item(&task.id, WorkItemPatch::builder().status("done").build())
         .unwrap();
-    reconcile_work_with_notice_policy(&db, &[task.id], 300, false).unwrap();
+    reconcile_work_with_notice_policy(&db, &[task.id], 300, false, false).unwrap();
     assert_eq!(db.pending_coordinator_thread_notices().unwrap().len(), 1);
 
     let (_dir2, db2, p2) = fixture();

@@ -351,6 +351,8 @@ impl LiveHistoryArchiver {
                                 progress
                                     .reconciler
                                     .set_topic_grouping(super::coordinator_threads::topic_grouping_enabled(&state));
+                                let per_request = super::coordinator_threads::filing_resolution_enabled(&state);
+                                progress.reconciler.set_resolve_on_filing(per_request);
                                 match progress
                                     .reconciler
                                     .reconcile(
@@ -372,6 +374,17 @@ impl LiveHistoryArchiver {
                                                 .threads
                                                 .retain(|thread| !completed.iter().any(|done| done.id == thread.id));
                                             changes.threads.extend(completed);
+                                        }
+                                        // A reported result can be the last thing
+                                        // a filed request was waiting for.
+                                        if per_request {
+                                            let settled = state
+                                                .work_db
+                                                .settle_coordinator_threads(super::coordinator_threads::now_ms())?;
+                                            changes
+                                                .threads
+                                                .retain(|thread| !settled.iter().any(|done| done.id == thread.id));
+                                            changes.threads.extend(settled);
                                         }
                                         Ok(changes)
                                     }) {
@@ -863,6 +876,16 @@ pub(super) async fn run_startup_history_import(
             threads: completed,
             ..Changes::default()
         };
+        if tag_threads()
+            && flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
+            && flags.is_enabled(boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG)
+        {
+            let settled = work_db.settle_coordinator_threads(super::coordinator_threads::now_ms())?;
+            changes
+                .threads
+                .retain(|thread| !settled.iter().any(|done| done.id == thread.id));
+            changes.threads.extend(settled);
+        }
         // Repairs duplicates that were already open before this start.
         if tag_threads()
             && flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)

@@ -5,16 +5,18 @@ use boss_engine_coordinator_chat::{AttributionSnapshot, ImportedHistoryTurn, Tur
 use boss_protocol::{
     CoordinatorChatAgentLaunchMode as LaunchMode, CoordinatorChatAgentStatus as AgentStatus,
     CoordinatorChatItemThreadTags, CoordinatorChatTurnOrigin as Origin, CoordinatorThreadCreationTrigger as Trigger,
-    CoordinatorThreadLink as Link, CoordinatorThreadLinkKind as LinkKind, CoordinatorThreadStatus as Status,
+    CoordinatorThreadLink as Link, CoordinatorThreadLinkKind as LinkKind, CoordinatorThreadStatus as ThreadStatus,
     CoordinatorThreadSummary as Thread,
 };
-use boss_work_db::WorkDb;
+use boss_work_db::{CoordinatorThreadRpc, WorkDb};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod completion;
+mod filing;
 mod grouping;
 mod memo;
 mod proof;
+mod questions;
 mod selectors;
 mod work;
 pub use completion::reconcile_completed_agents;
@@ -52,6 +54,14 @@ impl Reconciler {
         for thread in db.clear_stale_coordinator_thread_agent_activity(generation, now)? {
             updated.insert(thread.id.clone(), thread);
         }
+        let per_request = self.resolve_on_filing;
+        if per_request {
+            // Before anything is tracked, so threads work alone holds open are
+            // taken in first.
+            for thread in db.settle_coordinator_threads(now)? {
+                updated.insert(thread.id.clone(), thread);
+            }
+        }
         // Committed only once the whole pass succeeds, so a failure is retried.
         let mut reconciled = Vec::new();
         let mut history_by_item = HashMap::new();
@@ -86,31 +96,47 @@ impl Reconciler {
             // Threads the owner's own words put this turn in.
             let mut mentioned = BTreeSet::new();
             let mut latent = Vec::new();
+            // Wait for the whole root turn before reading what it filed.
+            let filed = if span.completed {
+                filing::filed(db, &span.turn_id, snapshot, &observations)?
+            } else {
+                BTreeMap::new()
+            };
             if span.kind == TurnKind::Operator {
-                for entity in selectors::owner_mentions(db, turn)? {
-                    let candidates = db.coordinator_thread_candidates(&entity.link)?;
-                    let latent = db.coordinator_latent_turns(&entity.link.target_id)?;
-                    if candidates.is_empty() && latent.is_empty() {
-                        continue;
-                    }
-                    let mut anchors = latent;
-                    anchors.push(turn.turn_uid.clone());
-                    item_ids.extend(db.coordinator_turn_item_ids(&anchors)?);
-                    let seeds = if candidates.is_empty() {
-                        vec![entity.seed(
-                            &format!("thr_followup_{}", entity.link.target_id),
-                            Trigger::Followup,
+                let entities = selectors::owner_mentions(db, turn)?;
+                let count = entities.len();
+                for entity in entities {
+                    let mention = if per_request {
+                        filing::mention(
+                            db,
+                            &entity,
+                            &turn.turn_uid,
+                            span.completed,
+                            count,
+                            !filed.is_empty(),
                             activity_at,
-                        )]
+                        )?
                     } else {
-                        candidates
+                        legacy_mention(db, &entity, &turn.turn_uid, activity_at)?
                     };
-                    for mut seed in seeds {
+                    let Some(mention) = mention else {
+                        continue;
+                    };
+                    item_ids.extend(db.coordinator_turn_item_ids(&mention.anchors)?);
+                    for mut seed in mention.seeds {
                         // Storage unions these with what the thread already holds.
                         // It may redirect to the project's open thread, which must
                         // not inherit this one's other links.
                         seed.links = vec![entity.link.clone()];
-                        let saved = db.reconcile_coordinator_thread(&seed, &anchors, "engine_selector", true)?;
+                        let saved = db.reconcile_coordinator_thread(
+                            &seed,
+                            &mention.anchors,
+                            "engine_selector",
+                            mention.reopen,
+                        )?;
+                        if mention.promoted && per_request {
+                            db.acknowledge_coordinator_thread_filings(&saved.id)?;
+                        }
                         mentioned.insert(saved.id.clone());
                         attached.insert(saved.id.clone(), saved);
                     }
@@ -124,7 +150,7 @@ impl Reconciler {
             let mut joined = BTreeSet::new();
             if self.topic_grouping {
                 senders.retain(|id, thread| {
-                    let open = matches!(thread.status, Status::Active | Status::Reported);
+                    let open = matches!(thread.status, ThreadStatus::Active | ThreadStatus::Reported);
                     if open {
                         joined.insert(id.clone());
                         attached.insert(id.clone(), thread.clone());
@@ -133,49 +159,32 @@ impl Reconciler {
                 });
             }
 
-            // Wait for the whole root turn before deciding single kickoff vs batch.
-            // RPC peer ancestry alone is insufficient: a completed root Execute
-            // must also identify the observed target in this exact turn.
-            if span.completed {
-                let mut correlated = BTreeMap::new();
-                for rpc in observations.iter().filter(|rpc| rpc.turn_id == span.turn_id) {
-                    let Some(entity) = selectors::entity(db, &rpc.target_id)? else {
-                        continue;
-                    };
-                    let mut proven = false;
-                    for tool in &snapshot.root_executions {
-                        if tool.turn_id.as_ref() == Some(&span.turn_id)
-                            && proof::proves(db, tool, &rpc.operation, &rpc.target_id, &entity)?
-                        {
-                            proven = true;
-                            break;
-                        }
-                    }
-                    if proven {
-                        let active = rpc.operation == "project" || rpc.operation == "start" || rpc.started;
-                        correlated
-                            .entry(entity.link.target_id.clone())
-                            .and_modify(|(_, kickoff, force): &mut (selectors::Entity, bool, bool)| {
-                                *kickoff |= active;
-                                *force |= matches!(rpc.operation.as_str(), "project" | "start");
-                            })
-                            .or_insert((entity, active, matches!(rpc.operation.as_str(), "project" | "start")));
-                    }
+            work_ids.extend(filed.keys().cloned());
+            if per_request && !filed.is_empty() {
+                let ids = filed.keys().cloned().collect::<Vec<_>>();
+                db.record_coordinator_latent_work(&turn.turn_uid, &ids)?;
+                let mut conversation = attached.clone();
+                if self.topic_grouping {
+                    conversation.extend(by_id(db.coordinator_turn_topic_threads(&turn.turn_uid)?));
                 }
-                let shared_project = correlated
+                for saved in filing::attach(db, &turn.turn_uid, &filed, conversation, activity_at)? {
+                    attached.insert(saved.id.clone(), saved);
+                }
+            } else if !filed.is_empty() {
+                let shared_project = filed
                     .values()
                     .next()
-                    .and_then(|(e, _, _)| e.project.clone())
-                    .filter(|project| correlated.values().all(|(e, _, _)| e.project.as_ref() == Some(project)));
-                let batch = correlated.len() > 1 && shared_project.is_none();
+                    .and_then(|f| f.entity.project.clone())
+                    .filter(|project| filed.values().all(|f| f.entity.project.as_ref() == Some(project)));
+                let batch = filed.len() > 1 && shared_project.is_none();
                 let preexisting: BTreeSet<String> = attached
                     .keys()
                     .filter(|id| joined.contains(*id) || !own_kickoffs.contains(*id))
                     .cloned()
                     .collect();
-                for (entity, active, force) in correlated.values() {
-                    work_ids.insert(entity.link.target_id.clone());
-                    if !force && (batch || !active) {
+                for found in filed.values() {
+                    let entity = &found.entity;
+                    if !found.deliberate && (batch || !found.kickoff) {
                         latent.push(entity.link.target_id.clone());
                         continue;
                     }
@@ -268,15 +277,21 @@ impl Reconciler {
                         .build();
                     attached.insert(seed.id.clone(), seed);
                 }
+                // New agent work the owner asked for reopens the conversation.
+                let reopen = per_request && span.kind == TurnKind::Operator;
                 for mut seed in std::mem::take(&mut attached).into_values() {
                     seed.links = links.clone();
                     let saved = db.reconcile_coordinator_thread(
                         &seed,
                         std::slice::from_ref(&turn.turn_uid),
                         "engine_subagent",
-                        false,
+                        reopen,
                     )?;
                     attached.insert(saved.id.clone(), saved);
+                }
+                if per_request {
+                    let ids = attached.keys().cloned().collect::<Vec<_>>();
+                    db.record_coordinator_thread_agent_launch(&ids, activity_at)?;
                 }
             }
 
@@ -306,6 +321,14 @@ impl Reconciler {
             // Without topic grouping the sender's thread is only tagged, after the
             // turn's own work and agents have been placed.
             attached.extend(senders);
+            if per_request {
+                let operator = span.kind == TurnKind::Operator;
+                let asks = span.completed && questions::asks_owner(turn);
+                if span.completed && (operator || asks) {
+                    db.record_coordinator_turn_exchange(&turn.turn_uid, operator, asks)?;
+                }
+                db.track_coordinator_threads(&attached.keys().cloned().collect::<Vec<_>>())?;
+            }
             for mut seed in attached.into_values() {
                 work_ids.extend(
                     seed.links
@@ -368,11 +391,22 @@ impl Reconciler {
             }
         }
         tags.extend(notices);
-        let work =
-            reconcile_work_with_notice_policy(db, &work_ids.into_iter().collect::<Vec<_>>(), now, provenance_notices)?;
+        let work = reconcile_work_with_notice_policy(
+            db,
+            &work_ids.into_iter().collect::<Vec<_>>(),
+            now,
+            provenance_notices,
+            per_request,
+        )?;
         tags.extend(work.tags);
         for thread in work.threads {
             updated.insert(thread.id.clone(), thread);
+        }
+        // Last, so a request filed in this pass is only ever published resolved.
+        if per_request {
+            for thread in db.settle_coordinator_threads(now)? {
+                updated.insert(thread.id.clone(), thread);
+            }
         }
         self.turns.extend(reconciled);
         tags.retain(|tag| {
@@ -384,6 +418,37 @@ impl Reconciler {
             removed,
         })
     }
+}
+
+/// Behaviour with `coordinator_thread_per_request` off: every thread about the
+/// item takes the turn and reopens, promoting latent filings.
+fn legacy_mention(
+    db: &WorkDb,
+    entity: &selectors::Entity,
+    turn_uid: &str,
+    activity_at: i64,
+) -> Result<Option<filing::Mention>> {
+    let candidates = db.coordinator_thread_candidates(&entity.link)?;
+    let mut anchors = db.coordinator_latent_turns(&entity.link.target_id)?;
+    if candidates.is_empty() && anchors.is_empty() {
+        return Ok(None);
+    }
+    anchors.push(turn_uid.to_owned());
+    let seeds = if candidates.is_empty() {
+        vec![entity.seed(
+            &format!("thr_followup_{}", entity.link.target_id),
+            Trigger::Followup,
+            activity_at,
+        )]
+    } else {
+        candidates
+    };
+    Ok(Some(filing::Mention {
+        seeds,
+        anchors,
+        reopen: true,
+        promoted: false,
+    }))
 }
 
 fn by_id(threads: Vec<Thread>) -> BTreeMap<String, Thread> {

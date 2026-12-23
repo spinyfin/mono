@@ -13,6 +13,7 @@ pub struct Reconciler {
     /// Thread ids last published for each item.
     pub(super) tags: HashMap<String, Vec<String>>,
     pub(super) topic_grouping: bool,
+    pub(super) resolve_on_filing: bool,
 }
 
 impl Reconciler {
@@ -20,6 +21,12 @@ impl Reconciler {
     /// are combined. Off by default, so the caller's kill switch decides.
     pub fn set_topic_grouping(&mut self, enabled: bool) {
         self.topic_grouping = enabled;
+    }
+
+    /// Whether each request has a thread that resolves once its work is filed.
+    /// Off by default, so the caller's kill switch decides.
+    pub fn set_resolve_on_filing(&mut self, enabled: bool) {
+        self.resolve_on_filing = enabled;
     }
 }
 

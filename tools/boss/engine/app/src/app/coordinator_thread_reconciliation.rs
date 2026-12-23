@@ -115,6 +115,7 @@ async fn reconcile_work_change(state: &ServerState, ids: &[String]) {
             &ids,
             coordinator_threads::now_ms(),
             flags.is_enabled("coordinator_work_notice_provenance"),
+            flags.is_enabled(boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG),
         )
         .map(Some)
     })
@@ -147,6 +148,7 @@ pub(super) async fn deliver_notices(state: &ServerState) {
     drop(state.coordinator.history_import_lock.lock().await);
     let db = state.work_db.clone();
     let provenance_notices = state.feature_flags.is_enabled("coordinator_work_notice_provenance");
+    let per_request = coordinator_threads::filing_resolution_enabled(state);
     let (changes, notices) = match tokio::task::spawn_blocking(move || {
         let tags = db.archive_coordinator_thread_notices()?;
         let mut ids = std::collections::BTreeSet::new();
@@ -168,6 +170,7 @@ pub(super) async fn deliver_notices(state: &ServerState) {
             &ids.into_iter().collect::<Vec<_>>(),
             coordinator_threads::now_ms(),
             provenance_notices,
+            per_request,
         )?;
         changes.tags.extend(tags);
         Ok::<_, anyhow::Error>((changes, db.pending_coordinator_thread_notices()?))

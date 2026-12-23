@@ -16,6 +16,7 @@ use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod grouping;
+mod per_request;
 
 const BASE_MS: i64 = 1_800_000_000_000;
 
@@ -452,16 +453,24 @@ async fn unsure_or_ungrounded_answers_change_nothing() {
 }
 
 #[tokio::test]
-async fn a_turn_with_nothing_to_continue_makes_no_model_call() {
+async fn a_turn_with_nothing_to_continue_is_only_asked_about_as_a_new_request() {
     let server = replying(r#"{"action":"none"}"#).await;
     let (state, _dir) = state_for(&server);
     let product = product(&state);
     let only = SeedTurn::new(1, "Hello", "Hi.");
     seed_history(&state, &product, std::slice::from_ref(&only));
+    let flag = boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG;
+    state.feature_flags.set(flag, false).unwrap();
 
     run(&state, work_for(&product, &only)).await;
 
     assert_eq!(server.calls(), 0);
+
+    state.feature_flags.set(flag, true).unwrap();
+    run(&state, work_for(&product, &only)).await;
+
+    assert_eq!(server.calls(), 1);
+    assert!(all_threads(&state, &product).is_empty());
 }
 
 #[tokio::test]

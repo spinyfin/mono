@@ -317,6 +317,9 @@ impl WorkDb {
 /// finished agent's report from being shown. Without topic grouping every
 /// non-terminal item counts.
 pub(super) fn has_open_work(conn: &Connection, thread_id: &str) -> Result<bool> {
+    if super::requests::is_tracked(conn, thread_id)? {
+        return Ok(false);
+    }
     conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM coordinator_thread_links l JOIN tasks t ON t.id=l.target_id
@@ -353,8 +356,10 @@ pub(super) fn resume_if_running(conn: &Connection, thread_id: &str) -> Result<()
         "UPDATE coordinator_threads SET status='active',reported_at=NULL,unrelated_turns_since_report=0
          WHERE id=?1 AND status='reported' AND (
             EXISTS(SELECT 1 FROM coordinator_thread_agent_activity WHERE thread_id=?1 AND status_line!='')
-            OR EXISTS(SELECT 1 FROM coordinator_thread_links l JOIN tasks t ON t.id=l.target_id
-                WHERE l.thread_id=?1 AND l.target_kind='work_item' AND t.status='active' AND t.deleted_at IS NULL))",
+            OR (NOT EXISTS(SELECT 1 FROM coordinator_thread_requests WHERE thread_id=?1)
+                AND EXISTS(SELECT 1 FROM coordinator_thread_links l JOIN tasks t ON t.id=l.target_id
+                    WHERE l.thread_id=?1 AND l.target_kind='work_item' AND t.status='active'
+                      AND t.deleted_at IS NULL)))",
         [thread_id],
     )?;
     Ok(())
