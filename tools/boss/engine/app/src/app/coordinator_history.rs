@@ -317,6 +317,8 @@ impl LiveHistoryArchiver {
                             let completion_enabled = state
                                 .feature_flags
                                 .is_enabled(boss_feature_flags::COORDINATOR_THREAD_COMPLETION_FLAG);
+                            let provenance_notices =
+                                state.feature_flags.is_enabled("coordinator_work_notice_provenance");
                             if archived
                                 && super::coordinator_threads::enabled(&state)
                                 && (progress.reconciled_attribution.as_ref() != Some(&snapshot.attribution)
@@ -331,6 +333,7 @@ impl LiveHistoryArchiver {
                                         &snapshot.attribution,
                                         &progress.turns,
                                         super::coordinator_threads::now_ms(),
+                                        provenance_notices,
                                     )
                                     .and_then(|mut changes| {
                                         if completion_enabled {

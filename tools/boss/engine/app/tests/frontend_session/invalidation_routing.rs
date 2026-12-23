@@ -273,6 +273,84 @@ async fn deleting_a_prerequisite_reaches_the_dependents_product() {
 }
 
 #[tokio::test]
+async fn handle_delete_work_item_records_resolved_actor() {
+    let seeded = seeded().await;
+    let state = &seeded.state;
+    let self_pid = std::process::id() as libc::pid_t;
+
+    let make_chore = |name: &str| {
+        state
+            .work_db
+            .create_chore(
+                boss_protocol::CreateChoreInput::builder()
+                    .product_id(seeded.product_id.clone())
+                    .name(name)
+                    .build(),
+            )
+            .expect("create chore")
+    };
+
+    // 1. Coordinator peer is recorded as "boss".
+    state.set_boss_pid(self_pid);
+    let boss_chore = make_chore("Deleted by coordinator");
+    let sink = make_session_sink();
+    let mut ctx = dispatch(state, &sink, "req-delete-boss");
+    ctx.peer_pid = Some(self_pid);
+    handle_delete_work_item(
+        ctx,
+        FrontendRequest::DeleteWorkItem {
+            id: boss_chore.id.clone(),
+        },
+    )
+    .await;
+    let deleted = state
+        .work_db
+        .get_task_including_deleted(&boss_chore.id)
+        .unwrap()
+        .expect("deleted task");
+    assert_eq!(deleted.last_status_actor, boss_protocol::LAST_STATUS_ACTOR_BOSS);
+
+    // 2. Worker peer is recorded as "engine", not "human".
+    state.worker_registry.register(self_pid, "exec_delete_worker");
+    let worker_chore = make_chore("Deleted by worker");
+    let mut ctx = dispatch(state, &sink, "req-delete-worker");
+    ctx.peer_pid = Some(self_pid);
+    handle_delete_work_item(
+        ctx,
+        FrontendRequest::DeleteWorkItem {
+            id: worker_chore.id.clone(),
+        },
+    )
+    .await;
+    let deleted = state
+        .work_db
+        .get_task_including_deleted(&worker_chore.id)
+        .unwrap()
+        .expect("deleted task");
+    assert_eq!(deleted.last_status_actor, boss_protocol::LAST_STATUS_ACTOR_ENGINE);
+
+    // 3. Unregistered peer without boss ancestry is recorded as "human".
+    state.worker_registry.unregister(self_pid);
+    state.set_boss_pid(999_999);
+    let human_chore = make_chore("Deleted by owner");
+    let mut ctx = dispatch(state, &sink, "req-delete-human");
+    ctx.peer_pid = Some(self_pid);
+    handle_delete_work_item(
+        ctx,
+        FrontendRequest::DeleteWorkItem {
+            id: human_chore.id.clone(),
+        },
+    )
+    .await;
+    let deleted = state
+        .work_db
+        .get_task_including_deleted(&human_chore.id)
+        .unwrap()
+        .expect("deleted task");
+    assert_eq!(deleted.last_status_actor, boss_protocol::LAST_STATUS_ACTOR_HUMAN);
+}
+
+#[tokio::test]
 async fn the_doc_pointer_handler_answers_and_pushes_runtime_class_without_reconciling() {
     let seeded = seeded().await;
     let sink = make_session_sink();

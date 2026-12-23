@@ -4,6 +4,15 @@ use boss_protocol::{OperatorQuestionStatus, ProjectStatus, TaskStatus, WorkItem}
 /// Reconcile only the invalidated work items. Human questions can promote a
 /// latent filing; hidden gatekeeper traffic never appears as an open question.
 pub fn reconcile_work(db: &WorkDb, ids: &[String], now: i64) -> Result<Changes> {
+    reconcile_work_with_notice_policy(db, ids, now, true)
+}
+
+pub fn reconcile_work_with_notice_policy(
+    db: &WorkDb,
+    ids: &[String],
+    now: i64,
+    provenance_notices: bool,
+) -> Result<Changes> {
     let mut changes = Changes::default();
     for id in ids {
         let Some(entity) = selectors::entity(db, id)? else {
@@ -40,7 +49,7 @@ pub fn reconcile_work(db: &WorkDb, ids: &[String], now: i64) -> Result<Changes> 
             || entity.name.clone(),
             |label| format!("[{label}](boss-work-item://reveal/{label})"),
         );
-        let Some(snapshot) = work_snapshot(db, &entity.link.target_id)? else {
+        let Some(snapshot) = work_snapshot(db, &entity.link.target_id, provenance_notices)? else {
             continue;
         };
         let suffix = snapshot
@@ -51,7 +60,11 @@ pub fn reconcile_work(db: &WorkDb, ids: &[String], now: i64) -> Result<Changes> 
         let completed_at_ms = snapshot.completed_at.parse::<i64>().ok().map(|secs| secs * 1000 + 999);
         db.queue_coordinator_thread_notice(
             &format!("work:{}", entity.link.target_id),
-            if snapshot.terminal { "terminal" } else { "" },
+            if snapshot.terminal && !(provenance_notices && snapshot.automatic_revision) {
+                "terminal"
+            } else {
+                ""
+            },
             &format!("{link} {}{suffix}.", snapshot.verb),
             completed_at_ms.map(|at| (entity.link.target_id.as_str(), at)),
             &thread_ids,
@@ -86,12 +99,27 @@ pub fn reconcile_work(db: &WorkDb, ids: &[String], now: i64) -> Result<Changes> 
 
 struct WorkSnapshot {
     terminal: bool,
-    verb: &'static str,
+    automatic_revision: bool,
+    verb: String,
     pr: Option<String>,
     completed_at: String,
 }
 
-fn work_snapshot(db: &WorkDb, id: &str) -> Result<Option<WorkSnapshot>> {
+fn actor_label(actor: &str) -> &str {
+    match actor {
+        "human" => "the owner",
+        "boss" | "coordinator" | "bg_coordinator" => "the coordinator",
+        "boothby" => "Boothby",
+        "engine" | "progression" => "Boss",
+        other => other,
+    }
+}
+
+fn is_deliberate_delete_actor(actor: &str) -> bool {
+    matches!(actor, "human" | "boss" | "coordinator" | "bg_coordinator" | "boothby")
+}
+
+fn work_snapshot(db: &WorkDb, id: &str, provenance_notices: bool) -> Result<Option<WorkSnapshot>> {
     let item = match db.get_work_item(id) {
         Ok(item) => item,
         Err(_) => match db.get_task_including_deleted(id)? {
@@ -103,14 +131,38 @@ fn work_snapshot(db: &WorkDb, id: &str) -> Result<Option<WorkSnapshot>> {
         WorkItem::Task(t) | WorkItem::Chore(t) => {
             let deleted = t.deleted_at.is_some();
             let archived = t.status == TaskStatus::Archived && !deleted;
-            WorkSnapshot {
-                terminal: t.status.is_terminal() || deleted,
-                verb: if deleted {
-                    "was deleted"
-                } else if archived {
-                    "was archived"
+            let actor = actor_label(t.last_status_actor.as_str());
+            let description = if t.status == TaskStatus::Archived || deleted {
+                let action = if deleted && is_deliberate_delete_actor(t.last_status_actor.as_str()) {
+                    "deleted"
                 } else {
-                    "finished"
+                    "archived"
+                };
+                let reason = t
+                    .archived_reason
+                    .as_deref()
+                    .map(|reason| reason.trim().trim_end_matches('.').trim())
+                    .filter(|reason| !reason.is_empty());
+                format!(
+                    "was {action} by {actor}{}",
+                    reason.map(|reason| format!(": {reason}")).unwrap_or_default()
+                )
+            } else {
+                "finished".to_owned()
+            };
+            WorkSnapshot {
+                automatic_revision: boss_protocol::AUTOMATIC_REVISION_PREFIXES
+                    .iter()
+                    .any(|prefix| t.created_via.starts_with(prefix)),
+                terminal: t.status.is_terminal() || deleted,
+                verb: if provenance_notices {
+                    description
+                } else if deleted {
+                    "was deleted".to_owned()
+                } else if archived {
+                    "was archived".to_owned()
+                } else {
+                    "finished".to_owned()
                 },
                 pr: t.pr_url,
                 completed_at: if deleted {
@@ -123,8 +175,16 @@ fn work_snapshot(db: &WorkDb, id: &str) -> Result<Option<WorkSnapshot>> {
         WorkItem::Project(p) => {
             let archived = p.status == ProjectStatus::Archived;
             WorkSnapshot {
+                automatic_revision: false,
+                verb: if archived && provenance_notices {
+                    format!("was archived by {}", actor_label(p.last_status_actor.as_str()))
+                } else if archived {
+                    "was archived".to_owned()
+                } else {
+                    "finished".to_owned()
+                },
                 terminal: matches!(p.status, ProjectStatus::Done | ProjectStatus::Archived),
-                verb: if archived { "was archived" } else { "finished" },
+
                 pr: None,
                 completed_at: p.updated_at,
             }

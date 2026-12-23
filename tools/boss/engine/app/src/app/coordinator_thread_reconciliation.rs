@@ -110,7 +110,13 @@ async fn reconcile_work_change(state: &ServerState, ids: &[String]) {
         if !db.coordinator_work_reconciliation_needed(&ids)? {
             return Ok(None);
         }
-        boss_coordinator_thread_reconciler::reconcile_work(&db, &ids, coordinator_threads::now_ms()).map(Some)
+        boss_coordinator_thread_reconciler::reconcile_work_with_notice_policy(
+            &db,
+            &ids,
+            coordinator_threads::now_ms(),
+            flags.is_enabled("coordinator_work_notice_provenance"),
+        )
+        .map(Some)
     })
     .await
     {
@@ -140,6 +146,7 @@ pub(super) async fn deliver_notices(state: &ServerState) {
     // import finish, then acknowledge that copy before delivering to a new one.
     drop(state.coordinator.history_import_lock.lock().await);
     let db = state.work_db.clone();
+    let provenance_notices = state.feature_flags.is_enabled("coordinator_work_notice_provenance");
     let (changes, notices) = match tokio::task::spawn_blocking(move || {
         let tags = db.archive_coordinator_thread_notices()?;
         let mut ids = std::collections::BTreeSet::new();
@@ -156,10 +163,11 @@ pub(super) async fn deliver_notices(state: &ServerState) {
                 }
             }
         }
-        let mut changes = boss_coordinator_thread_reconciler::reconcile_work(
+        let mut changes = boss_coordinator_thread_reconciler::reconcile_work_with_notice_policy(
             &db,
             &ids.into_iter().collect::<Vec<_>>(),
             coordinator_threads::now_ms(),
+            provenance_notices,
         )?;
         changes.tags.extend(tags);
         Ok::<_, anyhow::Error>((changes, db.pending_coordinator_thread_notices()?))

@@ -17,7 +17,7 @@ mod selectors;
 mod work;
 pub use completion::reconcile_completed_agents;
 pub use memo::Reconciler;
-pub use work::reconcile_work;
+pub use work::{reconcile_work, reconcile_work_with_notice_policy};
 
 #[derive(Debug, Default)]
 pub struct Changes {
@@ -38,6 +38,7 @@ impl Reconciler {
         snapshot: &AttributionSnapshot,
         history: &[ImportedHistoryTurn],
         now: i64,
+        provenance_notices: bool,
     ) -> Result<Changes> {
         let observations = db.coordinator_thread_rpcs(generation)?;
         let mut updated = BTreeMap::new();
@@ -341,7 +342,8 @@ impl Reconciler {
             }
         }
         tags.extend(notices);
-        let work = reconcile_work(db, &work_ids.into_iter().collect::<Vec<_>>(), now)?;
+        let work =
+            reconcile_work_with_notice_policy(db, &work_ids.into_iter().collect::<Vec<_>>(), now, provenance_notices)?;
         tags.extend(work.tags);
         for thread in work.threads {
             updated.insert(thread.id.clone(), thread);
