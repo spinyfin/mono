@@ -85,12 +85,14 @@ earlier retry attempts, while retaining minimal downloads for other remote outpu
 
 In a branch build, `flaky_test_gate.py` fails
 `buildkite/mono/bazel-build-test` when a `FLAKY` target is a test the pull
-request adds or changes. A branch build is any build that is not of `main`, a
-merge-queue branch, a release branch or a tag. It is decided by branch because
-Buildkite builds a new branch's first push before its pull request exists. It names the target and failing cases, says where each
-failed attempt's log is, and records the result (below). The fix is to the test
-or the code it tests; running the build again does not clear it. Merge-queue
-and `main` builds are not affected.
+request adds or changes. A branch build is a build of a branch other than
+`main`, a merge-queue branch or a tag. A pull request build is gated even when
+its branch name starts with `release`; a release branch build without pull
+request metadata is not. The branch decides because Buildkite builds a new
+branch's first push before its pull request exists. It names the target and
+failing cases, says where each failed attempt's log is, and records the result
+(below). The fix is to the test or the code it tests; running the build again
+does not clear it. Merge-queue and `main` builds are not affected.
 
 Compared with the merge base with the pull request's base branch, a test target
 is added or changed when:
@@ -155,11 +157,12 @@ infrastructure interruption without a new commit.
 An ordinary failed record write still blocks later builds, including manual
 retries. The EXIT handler changes an interruption to exit 1 if it cannot record
 the results, so it is not eligible for an infrastructure retry. An exit 1 is
-never exempted, even if Buildkite also reports cancellation or a retry. Running
-jobs, missing job data, unreadable responses, and unknown job outcomes remain
-blocking; rebuild once a running job finishes or the lookup recovers. The
-public job-data lookup needs no additional credential; a private pipeline
-would need an authenticated job lookup before using this recovery path.
+never exempted, even if Buildkite also reports cancellation or a retry. A
+running job warns when this build did not reuse a cached result for a changed
+test; otherwise it blocks. Missing job data, unreadable responses, and unknown
+job outcomes remain blocking; rebuild once a running job finishes or the lookup
+recovers. The public job-data lookup needs no additional credential; a private
+pipeline would need an authenticated job lookup before using this recovery path.
 
 **When it cannot tell.** If the merge base, the changed files or Bazel's answer
 cannot be had, the step fails with the reason rather than passing. The affected

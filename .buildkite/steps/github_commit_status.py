@@ -58,10 +58,12 @@ def _gh_once(run, arguments):
 
 
 def write_commit_status(slug, sha, context, state, description, url, run, sleep=time.sleep):
-    gh_api(run, ['repos/%s/%s/statuses/%s' % (slug + (sha,)),
-              '-f', 'state=' + state,
-              '-f', 'context=' + context,
-              '-f', 'description=' + description[:DESCRIPTION_LIMIT],
-              '-f', 'target_url=' + url], sleep)
+    arguments = ['repos/%s/%s/statuses/%s' % (slug + (sha,)),
+                 '-f', 'state=' + state,
+                 '-f', 'context=' + context,
+                 '-f', 'description=' + description[:DESCRIPTION_LIMIT]]
+    if url:
+        arguments += ['-f', 'target_url=' + url]
+    gh_api(run, arguments, sleep)
 
 
