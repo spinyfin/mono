@@ -162,9 +162,9 @@ The default is filled in on the hub, after the client has computed the action's 
 
 Measured on 2026-11-22 against a hub with this `hub.json5` and three workers on loopback, one declaring `macos` and two `linux`, eight actions per row: the first four rows of the table ran where it says, and with the `macos` worker stopped an untagged action stayed queued (the hub's queue listing showed it as `OSFamily=macos`) while both `linux` workers sat idle.
 
-**Naming one worker.** Every worker also declares `worker-host` with its own name. A build that adds `--remote_default_exec_properties=worker-host=<name>` runs only on that worker. The hub does not list the key, and a key it does not list restricts only the workers that declare it, so every worker on either operating system must declare one. For a Linux worker the build must also carry `OSFamily=linux`: without it the action is a macOS action and no macOS worker has that name, so it waits and fails.
+**Naming one worker.** Every worker also declares `worker-host` with its own name. A build that adds `--remote_default_exec_properties=worker-host=<name>` runs only on that worker. The hub matches it exactly (`worker-host: "exact"` in `hub.json5`) and refuses to register a worker without one. For a Linux worker the build must also carry `OSFamily=linux`: without it the action is a macOS action and no macOS worker has that name, so it waits and fails.
 
-**Adding a worker.** It must declare `OSFamily` with one of the two values, and `worker-host`. A worker that declares neither `macos` nor `linux` is never offered anything. A Linux worker must also run every action inside the sandbox the Linux runbook describes, because `ci-remote-linux` sends tests to whatever Linux worker is on this hub.
+**Adding a worker.** It must declare `OSFamily` with one of the two values, `worker-host`, `worker_tier=local` and `local_only=1` (the two worker templates declare all four; see [Azure Spot spillover](#azure-spot-spillover)). A worker that declares neither `macos` nor `linux` is never offered anything. A Linux worker must also run every action inside the sandbox the Linux runbook describes, because `ci-remote-linux` sends tests to whatever Linux worker is on this hub.
 
 **A target with its own `exec_properties`** keeps `--remote_default_exec_properties`: Bazel merges the two, and the target's value wins for a name both set. Checked on Bazel 9.3.3 with an execution log: a target setting only `cpu_count=5`, built with `OSFamily=macos`, `cpu_count=1` and `worker-host=<name>` as defaults, ran remotely with `OSFamily=macos`, `cpu_count=5` and `worker-host=<name>`. A Linux build's target therefore stays a Linux action without repeating `OSFamily=linux`.
 
@@ -200,24 +200,66 @@ About 700 `bazel-build-test` jobs, 2026-12-22 to 2026-12-24, Linux medians, befo
 - With 150-300 actions queued, reserved compiles waited 178 s against 30 s for ordinary actions. Before, both waited about 40 s.
 - Builds that ran these compiles took roughly 3 to 5 minutes longer. The exact size is uncertain: there were only 30 same-day comparison builds, from different hours.
 
+## Azure Spot spillover
+
+`hub.json5` carries `MAIN_SCHEDULER`'s `spot_spillover` block **switched off** (`enabled: false`). While it is off no action is given to a Spot worker, and macOS and Linux actions match the static workers as they did without the block. Nothing here provisions a Spot VM. The field contract is the fork's [`linux_test_spot_spillover.json5`](https://github.com/spinyfin/nativelink/blob/v1.8.6-spinyfin/nativelink-config/examples/linux_test_spot_spillover.json5).
+
+Switched on, the only actions that can overflow to Spot are Linux tests (Bazel's `TestRunner` action with `OSFamily=linux`) that no static Linux worker has room for. The hub decides eligibility itself and discards a client's own claim to it, after the client has computed the action digest, so no cache key changes. Every other action carries `local_only=1`, which only static workers declare.
+
+| Worker property | Static worker (macOS and Linux) | Spot worker                   |
+| --------------- | ------------------------------- | ----------------------------- |
+| `worker_tier`   | `local`                         | `spot`                        |
+| `local_only`    | `1`                             | not declared                  |
+| `worker-host`   | its host name                   | a name listed in `spot_hosts` |
+| `OSFamily`      | `macos` or `linux`              | `linux`                       |
+
+The hub refuses to register any other combination, whether spillover is on or off. The hub lists `worker_tier`, `local_only` and `worker-host` as `exact`.
+
+**Rollout order: workers, then hub.** A hub without the block accepts the two labels and ignores them; a hub with it refuses a worker that lacks them. Merging rolls the workers automatically, but the hub deploy waits only for its own approval, so `hub_install.py` preflight checks the order: it refuses to deploy a `spot_spillover` hub.json5, leaving the running hub untouched, if a connected worker would be turned away, or, on the first such deploy, if a host in `hosts.json` is not connected and so cannot be checked. Finish the worker rollout (and bring absent hosts back), then retry the hub step. The hub's automatic rollback is safe either way. After the new hub is up, a static worker put back to a config without the labels is refused; roll the hub back first, or roll the worker forward.
+
+**Switching it on or off.**
+
+- **To keep it:** change `enabled` in `hub.json5`, merge, and approve the hub release. A hub restart reads this value.
+- **Now, without a restart** (on the hub's host; lost at the next hub restart):
+
+  ```sh
+  curl -fsS -X POST http://127.0.0.1:50071/admin/scheduler/MAIN_SCHEDULER/set_spot_spillover/1   # on
+  curl -fsS -X POST http://127.0.0.1:50071/admin/scheduler/MAIN_SCHEDULER/set_spot_spillover/0   # off
+  ```
+
+  Off stops new dispatches to Spot workers at once.
+
+Do not connect a Spot worker yet. A worker rollout requires the workers connected to the hub to be exactly the hosts in `hosts.json` (`fleet_ready` in [`controller.py`](nativelink/release/controller.py)), so one extra registration, quarantined or not, stops rollouts for the whole fleet.
+
+**Quarantine.** With `quarantine_on_connect: true` every newly connected Spot worker, including a replacement VM under the same name, is quarantined and gets no ordinary work. `GET http://127.0.0.1:50071/admin/scheduler/MAIN_SCHEDULER/workers` shows `"is_quarantined": true` for it (the field is absent otherwise). To check the host, with spillover on, run an eligible test pinned to it (`--remote_default_exec_properties=worker-host=horza` alongside the `ci-remote-linux` flags, with `--nocache_test_results --noremote_accept_cached` so that it executes). Then release it, or put it back:
+
+```sh
+curl -fsS -X POST http://127.0.0.1:50071/admin/scheduler/MAIN_SCHEDULER/set_spot_quarantine/horza/0   # release
+curl -fsS -X POST http://127.0.0.1:50071/admin/scheduler/MAIN_SCHEDULER/set_spot_quarantine/horza/1   # quarantine
+```
+
+A release is not persisted: a reconnect or a hub restart quarantines the host again.
+
 ## Version and fork changes
 
-Every host builds from the same pinned [`spinyfin/nativelink`](https://github.com/spinyfin/nativelink) fork commit on `v1.8.6-spinyfin` (`c64e4bb75ff38473caa4fcf2467885e123a1d6a7`, based on upstream NativeLink **1.8.6** `37f3b206a8e6d55613abae2b18a0665fff24e096`). One source tree serves all three roles (the hub, Linux workers, and macOS workers); Darwin-only code (`clonefile(2)`, local-network probe specifics) is `cfg`-gated on Linux. There are no per-role patch subsets or feature switches, the retired `*.patch` files have been removed. `config_test` rejects reintroduced patches; historical design and metric notes remain available through the pinned source links below.
+Every host builds from the same pinned [`spinyfin/nativelink`](https://github.com/spinyfin/nativelink) fork commit on `v1.8.6-spinyfin` (`8f78cbfd566016bc3e16cfa1a9994977067f4d9d`, based on upstream NativeLink **1.8.6** `37f3b206a8e6d55613abae2b18a0665fff24e096`). One source tree serves all three roles (the hub, Linux workers, and macOS workers); Darwin-only code (`clonefile(2)`, local-network probe specifics) is `cfg`-gated on Linux. There are no per-role patch subsets or feature switches, the retired `*.patch` files have been removed. `config_test` rejects reintroduced patches; historical design and metric notes remain available through the pinned source links below.
 
-- **Binary version string.** `build-worker.sh` stamps `BUILD.bazel` with `1.8.6+spinyfin.c64e4bb75ff3` (upstream version plus the 12-character pinned fork commit SHA) so every hub, Linux worker, and macOS worker binary reports `nativelink 1.8.6+spinyfin.c64e4bb75ff3` instead of `0.0.0`.
+- **Binary version string.** `build-worker.sh` stamps `BUILD.bazel` with `1.8.6+spinyfin.8f78cbfd5660` (upstream version plus the 12-character pinned fork commit SHA) so every hub, Linux worker, and macOS worker binary reports `nativelink 1.8.6+spinyfin.8f78cbfd5660` instead of `0.0.0`.
 - **Two-repo change workflow.** Make NativeLink changes as real commits/PRs in `spinyfin/nativelink` targeting `v1.8.6-spinyfin` (fork CI runs `rustfmt`, `clippy`, and integration tests on Linux and macOS). After the fork PR merges, bump `NATIVELINK_COMMIT` in `build-worker.sh` in a `spinyfin/mono` PR, update the version string here, and run the [cross-host side-by-side canary](nativelink/release/README.md#validate-the-candidate-before-review) before review.
 - **Hub and workers move together on upgrades.** An older binary rejects fields these configs use, and an older worker does not acknowledge a dispatch, which `dispatch_ack_timeout_s` relies on. Installation of the hub remains behind the separate [gated hub rollout](nativelink/release/README.md#hub-zstd-cas-rollout). The metrics and fork-cutover updates keep existing CAS namespaces; roll back the saved binary and config together if needed.
 - **macOS signing stays in `build-worker.sh`.** `macos_metadata.py embed-build` still embeds `__TEXT,__info_plist` with the Local Network usage description, and `stamp_developer_id` still links `__DATA,__nlsign` so the Developer ID build carries a distinct `LC_UUID` (the fork omits both).
 
 The table below summarizes the key changes carried on `v1.8.6-spinyfin` above upstream 1.8.6 (the fork's [SPINYFIN_PATCHES.md](https://github.com/spinyfin/nativelink/blob/v1.8.6-spinyfin/SPINYFIN_PATCHES.md) is the authoritative ledger):
 
-| Change                                      | Runtime/build affected | Why                                                                                                                                       |
-| ------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `rules-rust-objcopy` (fork ledger)          | all builds             | Pinned `rules_rust` omits `rust_objcopy` on its non-bootstrap `rust_toolchain`, breaking remote macOS `-Cstrip=debuginfo` builds.         |
-| `macos-clonefile-executables` (fork ledger) | macOS (`cfg`-gated)    | Upstream stages an executable as a hardlink out of the worker's store, and `rustc` then cannot load its own library.                      |
-| `stale-entry-recovery` (fork ledger)        | macOS and Linux        | A store entry whose file is gone is never fetched again, and every action that needs the blob fails on that worker until it is restarted. |
-| `compressed-upload-restart` (fork ledger)   | the hub                | A compressed upload that is cut off fails the client's build instead of restarting.                                                       |
-| `duration-histogram-buckets` (fork ledger)  | the hub                | Queue, total and stage duration histograms need finer boundaries between one and five minutes.                                            |
+| Change                                       | Runtime/build affected | Why                                                                                                                                       |
+| -------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `rules-rust-objcopy` (fork ledger)           | all builds             | Pinned `rules_rust` omits `rust_objcopy` on its non-bootstrap `rust_toolchain`, breaking remote macOS `-Cstrip=debuginfo` builds.         |
+| `macos-clonefile-executables` (fork ledger)  | macOS (`cfg`-gated)    | Upstream stages an executable as a hardlink out of the worker's store, and `rustc` then cannot load its own library.                      |
+| `stale-entry-recovery` (fork ledger)         | macOS and Linux        | A store entry whose file is gone is never fetched again, and every action that needs the blob fails on that worker until it is restarted. |
+| `compressed-upload-restart` (fork ledger)    | the hub                | A compressed upload that is cut off fails the client's build instead of restarting.                                                       |
+| `duration-histogram-buckets` (fork ledger)   | the hub                | Queue, total and stage duration histograms need finer boundaries between one and five minutes.                                            |
+| `linux-test-spot-spillover` (fork ledger)    | the hub                | Opt-in overflow of Linux tests to Azure Spot workers when static capacity is full, with quarantine.                                       |
+| `action-cache-hit-output-size` (fork ledger) | the hub                | The dashboard needs the action cache hit rate by output size.                                                                             |
 
 **Fork toolchain inputs.** Pinned NativeLink 1.8.6 overrides `rules_rust` to `hermeticbuild/rules_rust` commit `d11dcf615d6eddeb48d524d464563ca06c3b2a98`, whose `_build_file_for_rust_toolchain_template` sets `rust_objcopy` on `{toolchain_name}_bootstrap` only and omits it on the non-bootstrap `{toolchain_name}`. As a result `rust-objcopy` is omitted from the generated sysroot and declared `Rustc` action inputs; local macOS `darwin-sandbox` builds find it anyway through the `rustc` symlink into the local external repo, whereas macOS remote workers stage only declared inputs and fail `-Cstrip=debuginfo` compiles (including build scripts and `cargo_build_script_runner`) with `unable to run rust-objcopy: No such file or directory`. The fork carries a `rules_rust` diff setting `rust_objcopy = {rust_objcopy_label}` on the non-bootstrap `rust_toolchain` and carries no binary version marker because it changes only Bazel action inputs.
 
@@ -696,7 +738,7 @@ On a Mac worker the same helper applies to files that are installed unmodified (
 
 ### Updating the hub's binary
 
-The Linux gated release includes a separately built and tested hub binary (`nativelink 1.8.6+spinyfin.c64e4bb75ff3`), `hub.json5`, rendered `hub.env` (from `nativelink/release/hub.json`), `worker-slots-exporter.py`, and `grafana/alerting/nativelink-hub.yaml`. Approve **"Roll out NativeLink hub `<version>`?"** on a main release build to deploy them automatically through the [gated hub rollout](nativelink/release/README.md#hub-zstd-cas-rollout) (preflight diffs and disk budget, snapshot, declared one-time data-directory retirement, health/worker/probe verification, ByteStream watch window, and automatic rollback on failure; restarting the hub interrupts in-flight actions). The worker rollout gate stays independent and does not restart the hub.
+The Linux gated release includes a separately built and tested hub binary (`nativelink 1.8.6+spinyfin.8f78cbfd5660`), `hub.json5`, rendered `hub.env` (from `nativelink/release/hub.json`), `worker-slots-exporter.py`, and `grafana/alerting/nativelink-hub.yaml`. Approve **"Roll out NativeLink hub `<version>`?"** on a main release build to deploy them automatically through the [gated hub rollout](nativelink/release/README.md#hub-zstd-cas-rollout) (preflight diffs and disk budget, snapshot, declared one-time data-directory retirement, health/worker/probe verification, ByteStream watch window, and automatic rollback on failure; restarting the hub interrupts in-flight actions). The worker rollout gate stays independent and does not restart the hub.
 
 ### The hub unit and the host's memory
 
@@ -858,7 +900,7 @@ REPO=<checkout>/tools/remote-execution/nativelink
 export BOSS_DEVELOPER_TEAM_ID=<the same ten-character team as Boss>
 bash "$REPO/install-macos-worker.sh" "$HOME/nativelink/nativelink-1.8.6"
 cd ~/nativelink
-./nativelink --version                                    # nativelink 1.8.6+spinyfin.c64e4bb75ff3
+./nativelink --version                                    # nativelink 1.8.6+spinyfin.8f78cbfd5660
 copy_if_changed() {
   src=$1 dest=$2 mode=$3
   if [[ -e "$dest" ]] && cmp -s "$src" "$dest"; then

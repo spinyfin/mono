@@ -230,6 +230,42 @@ def _parse_json5_subset(text):
     return json.loads(re.sub(r",\s*([}\]])", r"\1", quoted))
 
 
+def spot_spillover(hub_json5_text):
+    """MAIN_SCHEDULER's spot_spillover block, or None if hub.json5 has none."""
+    for entry in _parse_json5_subset(hub_json5_text).get("schedulers", []):
+        if entry.get("name") != "MAIN_SCHEDULER":
+            continue
+        # property_modifier wraps the scheduler that holds the block.
+        while "property_modifier" in entry:
+            entry = entry["property_modifier"]["scheduler"]
+        return entry.get("simple", {}).get("spot_spillover")
+    return None
+
+
+def spot_spillover_refusal(spec, properties):
+    """Why a hub with this spot_spillover block refuses a worker, or None.
+
+    These are the registration rules of the pinned NativeLink fork
+    (nativelink-config/examples/linux_test_spot_spillover.json5).
+    """
+    tier = properties.get("worker_tier")
+    host = properties.get("worker-host")
+    spot_hosts = spec.get("spot_hosts", [])
+    if tier == "local":
+        if properties.get("local_only") != "1":
+            return "worker_tier=local without local_only=1"
+        if not host or host in spot_hosts:
+            return "a local worker needs a worker-host that is not in spot_hosts"
+        return None
+    if tier == "spot":
+        if host not in spot_hosts:
+            return "a spot worker needs a worker-host listed in spot_hosts"
+        if properties.get("OSFamily") != "linux" or "local_only" in properties:
+            return "a spot worker must be OSFamily=linux and declare no local_only"
+        return None
+    return f"worker_tier is {tier!r}, expected 'local' or 'spot'"
+
+
 def _relative_hub_data_dir(template_path):
     prefix = "${NL_HUB_DATA}/"
     if not isinstance(template_path, str) or not template_path.startswith(prefix):

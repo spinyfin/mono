@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -225,6 +226,8 @@ class HubReleaseTests(unittest.TestCase):
                 "platform_properties": {
                     "worker-host": name,
                     "OSFamily": "linux" if name == "headcrash" else "macos",
+                    "worker_tier": "local",
+                    "local_only": "1",
                 },
             }
             for name in hosts
@@ -938,6 +941,75 @@ class HubReleaseTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(OSError, "connection refused"):
             inst_err.preflight()
+
+    def _static_properties(self, host):
+        """The platform properties a host's rendered worker config declares."""
+        files = config.render(host, SOURCE)
+        text = next(
+            data for name, data in files.items() if name.startswith("worker") and name.endswith(".json5")
+        ).decode()
+        block = text.split("platform_properties: {", 1)[1].split("\n        },", 1)[0]
+        values = dict(re.findall(r'^\s*"?([\w-]+)"?: \{ values: \["([^"]*)"\] \},', block, re.M))
+        env = {"${NL_WORKER_NAME}": host["name"], "${NL_WORKER_SLOTS}": str(host["slots"])}
+        return {key: env.get(value, value) for key, value in values.items()}
+
+    def _spot_preflight(self, workers, installed_hub_json5=None, fleet=None):
+        install_dir, data_dir, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-v1")
+        if installed_hub_json5 is not None:
+            (install_dir / "hub.json5").write_text(installed_hub_json5)
+        release = self.root / "releases" / ("36690-" + "c" * 40)
+        if not release.is_dir():
+            _, release = self._pack_linux(
+                version=release.name, hub_bin_content="hub-bin-v2", hub_cfg_override=cfg
+            )
+        scheduler = Mock()
+        scheduler.workers.return_value = [
+            {"id": f"worker-{index}", "platform_properties": properties}
+            for index, properties in enumerate(workers)
+        ]
+        inst = hub_install.HubInstallation(
+            release, cfg, fleet or self.fleet, runtime, scheduler=scheduler, run_probe=False,
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+test",
+        )
+        return inst, runtime
+
+    def test_every_rendered_static_worker_is_accepted_by_the_hub_spot_rules(self):
+        spec = config.spot_spillover(self.hub_json5_text)
+        self.assertIs(spec["enabled"], False)
+        for host in self.fleet["hosts"]:
+            with self.subTest(host=host["name"]):
+                properties = self._static_properties(host)
+                self.assertEqual(properties["worker-host"], host["name"])
+                self.assertIsNone(config.spot_spillover_refusal(spec, properties))
+
+    def test_preflight_refuses_spot_config_while_workers_lack_tier_labels(self):
+        workers = [self._static_properties(host) for host in self.fleet["hosts"]]
+        del workers[1]["worker_tier"], workers[1]["local_only"]
+        inst, runtime = self._spot_preflight(workers)
+        with self.assertRaisesRegex(
+            RuntimeError, f"{workers[1]['worker-host']}: worker_tier is None.*running hub was not touched"
+        ):
+            inst.preflight()
+        self.assertNotIn("stop", runtime.events)
+
+    def test_first_spot_config_requires_every_static_worker_to_be_checked(self):
+        workers = [self._static_properties(host) for host in self.fleet["hosts"]]
+        absent = workers.pop()["worker-host"]
+        # The installed hub predates the block, so an offline host is unknown.
+        inst, _ = self._spot_preflight(workers, installed_hub_json5='{ schedulers: [] }')
+        with self.assertRaisesRegex(RuntimeError, f"{absent}: not connected"):
+            inst.preflight()
+        inst, _ = self._spot_preflight(
+            [*workers, self._static_properties(self.fleet["hosts"][-1])],
+            installed_hub_json5='{ schedulers: [] }',
+        )
+        inst.preflight()
+        # Once the installed hub enforces the labels, an offline host cannot
+        # have registered without them and does not block later releases.
+        inst, _ = self._spot_preflight(workers)
+        inst.preflight()
 
     def test_preflight_requires_ext4_large_dir_on_the_data_filesystem(self):
         _, data_dir, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-v1")

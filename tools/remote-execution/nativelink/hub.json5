@@ -1,6 +1,7 @@
 // NativeLink hub for remote execution: one scheduler, CAS and action cache
-// for the macOS and the Linux workers. For NativeLink 1.8.6; an older binary
-// rejects several of the fields below.
+// for the macOS and the Linux workers. For NativeLink 1.8.6 as built from the
+// spinyfin fork (build-worker.sh pins the commit); an older binary rejects
+// several of the fields below, spot_spillover among them.
 //
 // Runs on a Linux host as nativelink-macos-hub.service (the name is from when
 // it served the Macs only). It runs no actions itself: every worker is a
@@ -161,6 +162,40 @@
               // modifications above.
               OSFamily: "exact",
               "container-image": "priority",
+              // The next three are what spot_spillover (below) routes on; the
+              // scheduler refuses to start it unless all are "exact".
+              //
+              // worker_tier: "local" on every static worker, "spot" on an
+              // Azure Spot VM. No action asks for it.
+              worker_tier: "exact",
+              // Stamped as "1" by the scheduler on every action that may not
+              // run on a Spot worker, which with spillover configured is all
+              // of them except Linux Bazel tests (TestRunner). Added after the
+              // digest is computed, so it changes no cache key.
+              local_only: "exact",
+              // Names one worker. An action that asks for a host runs there.
+              "worker-host": "exact",
+            },
+
+            // Sends Linux tests to Azure Spot workers only when no static
+            // Linux worker has room. ../README.md, "Azure Spot spillover",
+            // has how to switch it and how to release a quarantined host.
+            //
+            // enabled: false means no action is offered to a Spot worker, not
+            // even a probe pinned to it. Spot workers may still register, and
+            // wait. Changing it here takes an approved hub release.
+            //
+            // With this block present, registration is strict: a static
+            // worker must declare worker_tier=local, local_only=1 and a
+            // worker-host that is not one of spot_hosts, or the hub refuses
+            // it. The workers therefore have to run those labels before a hub
+            // with this block starts; release/hub_install.py checks that.
+            spot_spillover: {
+              enabled: false,
+              spot_hosts: ["horza", "balveda"],
+              // Every Spot worker that connects, or reconnects, takes only
+              // actions pinned to its own worker-host until it is released.
+              quarantine_on_connect: true,
             },
 
             // Every timeout below is written out, including the ones that equal
@@ -238,8 +273,10 @@
 
             // Times an action may lose its worker (evicted, disconnected, timed
             // out) before the client is told. NativeLink's default is 10, sized
-            // for pools where losing a worker is routine. No worker here is
-            // preemptible, and the larger pool (macOS) has six: an action that
+            // for pools where losing a worker is routine. No worker offered
+            // work here is preemptible (Spot workers get none while
+            // spot_spillover is off; revisit this before turning it on), and
+            // the larger pool (macOS) has six: an action that
             // has lost a worker six times has lost as many as there are, and
             // the pool is what is wrong. Each loss takes 30 to 60 s to detect,
             // so a build caught in an eviction loop fails in about five minutes
