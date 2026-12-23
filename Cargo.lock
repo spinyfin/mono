@@ -663,6 +663,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-client-grpc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "bon",
+ "boss-client-auth",
+ "boss-engine-utils",
+ "boss-feature-flags",
+ "boss-protocol-client",
+ "boss-work-db",
+ "futures",
+ "hyper-util",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tonic",
+ "tower 0.4.13",
+ "tracing",
+]
+
+[[package]]
 name = "boss-client-listen"
 version = "0.1.0"
 dependencies = [
@@ -966,6 +988,8 @@ dependencies = [
  "bon",
  "boss-bedrock-throttle",
  "boss-ci-log-reader",
+ "boss-client-auth",
+ "boss-client-grpc",
  "boss-command-runner",
  "boss-comment-anchor",
  "boss-coordinator-thread-reconciler",
@@ -2146,6 +2170,7 @@ dependencies = [
  "boss-protocol",
  "serde",
  "tempfile",
+ "tokio",
  "toml",
 ]
 
@@ -8054,6 +8079,7 @@ version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
+ "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",

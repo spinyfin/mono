@@ -1,0 +1,25 @@
+[package]
+name = "boss-client-grpc"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+async-stream = { workspace = true }
+boss-client-auth = { path = "../client-auth" }
+boss-engine-utils = { path = "../utils" }
+boss-feature-flags = { path = "../feature-flags" }
+boss-protocol-client = { path = "../../protocol-client" }
+boss-work-db = { path = "../work-db" }
+futures = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "sync", "macros", "process"] }
+tokio-rustls = { workspace = true }
+tonic = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+bon = { workspace = true }
+tempfile = { workspace = true }
+hyper-util = { workspace = true, features = ["tokio"] }
+tower = { workspace = true, features = ["util"] }

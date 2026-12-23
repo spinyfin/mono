@@ -44,6 +44,7 @@ members = [
   "tools/boss/engine/board-projection",
   "tools/boss/engine/ci-log-reader",
   "tools/boss/engine/client-auth",
+  "tools/boss/engine/client-grpc",
   "tools/boss/engine/client-listen",
   "tools/boss/engine/comment-classifier",
   "tools/boss/engine/finding-decision",
@@ -213,6 +214,9 @@ edition = "2024"
 
 [workspace.dependencies]
 time = { version = "0.3", default-features = false }
+async-stream = "0.3.6"
+hyper-util = "0.1.20"
+tower = "0.4.13"
 pulldown-cmark = { version = "0.13", default-features = false }
 # Official Agent Client Protocol SDK: the typed v1 schema and the SDK's own
 # connection type. Pinned exactly because the crate ships a minor release every

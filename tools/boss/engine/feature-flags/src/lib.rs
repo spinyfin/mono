@@ -57,6 +57,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 mod experiment_history;
+mod watch;
 pub use experiment_history::ExperimentSwitchTime;
 mod experiment_key;
 pub use experiment_key::{ExperimentKey, KnownExperimentKey, RetiredExperimentKey, UnknownExperimentKey};
@@ -383,8 +384,10 @@ fn state_path_for(path: &Path) -> Option<PathBuf> {
 /// Mutable runtime state of [`FeatureFlagsStore`], kept under a single mutex
 /// so override values, state-since records, change generations, and replica
 /// snapshot generations always update atomically with no lock-ordering hazards.
-#[derive(Debug)]
+#[derive(Debug, bon::Builder)]
+#[builder(on(String, into))]
 struct StoreState {
+    watchers: HashMap<String, tokio::sync::watch::Sender<(bool, u64)>>,
     overrides: HashMap<String, bool>,
     state_since: HashMap<String, FlagStateRecord>,
     experiment_state_since: HashMap<String, ExperimentStateRecord>,
@@ -399,6 +402,7 @@ struct StoreState {
 impl Default for StoreState {
     fn default() -> Self {
         Self {
+            watchers: HashMap::new(),
             overrides: HashMap::new(),
             state_since: HashMap::new(),
             experiment_state_since: HashMap::new(),
@@ -633,6 +637,7 @@ impl FeatureFlagsStore {
             inner.state_since = reconciled.clone();
             inner.experiment_state_since = reconciled_experiments.clone();
             bump_snapshot_generation(&mut inner.snapshot_generation);
+            self.notify_watchers(&inner);
         }
 
         if can_write_sidecar
@@ -803,6 +808,7 @@ impl FeatureFlagsStore {
         inner.state_since = proposed_since;
         inner.experiment_state_since = proposed_exp_since;
         bump_snapshot_generation(&mut inner.snapshot_generation);
+        self.notify_watchers(&inner);
         Ok(())
     }
 
@@ -853,6 +859,7 @@ impl FeatureFlagsStore {
         inner.state_since = proposed_since;
         inner.experiment_state_since = proposed_exp_since;
         bump_snapshot_generation(&mut inner.snapshot_generation);
+        self.notify_watchers(&inner);
         Ok(true)
     }
 

@@ -1,0 +1,220 @@
+//! Session operations share the existing durable pairing and revocation store.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use boss_client_auth::{InviteSecret, RedeemInviteInput, RedeemInviteResult};
+use boss_protocol_client::{Validate, negotiate, v1::*};
+use boss_work_db::RevokePairedClientOutcome;
+use futures::stream::BoxStream;
+use tokio::sync::watch;
+use tonic::{Request, Response, Status};
+
+use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor};
+
+#[derive(Clone)]
+pub struct Sessions {
+    pub auth: ClientAuthInterceptor,
+    pub status: watch::Receiver<EngineStatus>,
+    pub shutdown: watch::Receiver<bool>,
+}
+
+pub fn now_epoch_s() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs() as i64)
+}
+
+fn internal(error: impl std::fmt::Display) -> Status {
+    tracing::error!(%error, "client session storage operation failed");
+    Status::internal("client session storage is unavailable")
+}
+
+impl Sessions {
+    async fn touch(&self, caller: &CallerIdentity, version: Option<String>) -> Result<(), Box<Status>> {
+        if let CallerIdentity::RemotePairedDevice(device) = caller {
+            let store = self.auth.store.clone();
+            let id = device.device_id.clone();
+            let active =
+                tokio::task::spawn_blocking(move || store.touch_last_seen(&id, now_epoch_s(), version.as_deref()))
+                    .await
+                    .map_err(internal)?
+                    .map_err(internal)?;
+            if !active {
+                return Err(Status::unauthenticated("device revoked").into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tonic::async_trait]
+impl session_service_server::SessionService for Sessions {
+    async fn redeem_pairing_token(
+        &self,
+        mut request: Request<RedeemPairingTokenRequest>,
+    ) -> Result<Response<RedeemPairingTokenResponse>, Status> {
+        self.auth.authorize(&mut request, true, false).map_err(|error| *error)?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let input = request.into_inner();
+        let secret = InviteSecret::decode(&input.pairing_token)
+            .ok_or_else(|| Status::unauthenticated("invalid pairing token"))?;
+        let store = self.auth.store.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            store.redeem_invite(
+                &RedeemInviteInput::builder()
+                    .invite_secret(secret)
+                    .device_name(input.device_name)
+                    .platform(input.client_platform)
+                    .client_version(input.client_version)
+                    .build(),
+                now_epoch_s(),
+            )
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+        match result {
+            RedeemInviteResult::Redeemed { device, bearer_token } => {
+                tracing::info!(device_id = %device.device_id, "client_device_paired");
+                Ok(Response::new(RedeemPairingTokenResponse {
+                    device_id: device.device_id,
+                    bearer_token: bearer_token.as_str().to_owned(),
+                }))
+            }
+            RedeemInviteResult::Rejected {
+                locked_out_invite_ids, ..
+            } => {
+                for id in locked_out_invite_ids {
+                    tracing::warn!(invite_id = %id, "client_pairing_lockout");
+                }
+                Err(Status::unauthenticated("pairing token is invalid or no longer active"))
+            }
+        }
+    }
+
+    async fn handshake(&self, mut request: Request<HandshakeRequest>) -> Result<Response<HandshakeResponse>, Status> {
+        let caller = self.auth.authorize(&mut request, false, true).map_err(|error| *error)?;
+        let result = negotiate::handshake(request.get_ref(), &self.status.borrow().engine_version, &[])
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        self.touch(&caller, Some(request.get_ref().client_version.clone()))
+            .await
+            .map_err(|error| *error)?;
+        Ok(Response::new(result))
+    }
+
+    async fn list_paired_devices(
+        &self,
+        mut request: Request<ListPairedDevicesRequest>,
+    ) -> Result<Response<ListPairedDevicesResponse>, Status> {
+        let caller = self
+            .auth
+            .authorize(&mut request, false, false)
+            .map_err(|error| *error)?;
+        caller.require_operator().map_err(|error| *error)?;
+        self.touch(&caller, None).await.map_err(|error| *error)?;
+        let store = self.auth.store.clone();
+        let devices = tokio::task::spawn_blocking(move || store.list_devices(true))
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+        let millis = |seconds: i64| u64::try_from(seconds).unwrap_or_default().saturating_mul(1000);
+        Ok(Response::new(ListPairedDevicesResponse {
+            devices: devices
+                .into_iter()
+                .map(|device| PairedDevice {
+                    device_id: device.device_id,
+                    name: device.device_name,
+                    client_platform: device.platform,
+                    last_client_version: device.last_client_version.unwrap_or_default(),
+                    paired_at_ms: millis(device.created_at),
+                    last_seen_at_ms: device.last_seen_at.map(millis),
+                    revoked_at_ms: device.revoked_at.map(millis),
+                })
+                .collect(),
+        }))
+    }
+
+    async fn revoke_paired_device(
+        &self,
+        mut request: Request<RevokePairedDeviceRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let caller = self
+            .auth
+            .authorize(&mut request, false, false)
+            .map_err(|error| *error)?;
+        caller.require_operator().map_err(|error| *error)?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        self.touch(&caller, None).await.map_err(|error| *error)?;
+        let store = self.auth.store.clone();
+        let id = request.into_inner().device_id;
+        let result = tokio::task::spawn_blocking(move || {
+            let result = store.revoke_device(&id, now_epoch_s())?;
+            tracing::info!(device_id = %id, "client_device_revoked");
+            anyhow::Ok(result)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+        if result == RevokePairedClientOutcome::NotFound {
+            return Err(Status::not_found("device not found"));
+        }
+        Ok(Response::new(Empty {}))
+    }
+
+    type WatchEngineStatusStream = BoxStream<'static, Result<EngineStatus, Status>>;
+
+    async fn watch_engine_status(
+        &self,
+        mut request: Request<WatchEngineStatusRequest>,
+    ) -> Result<Response<Self::WatchEngineStatusStream>, Status> {
+        let caller = self
+            .auth
+            .authorize(&mut request, false, false)
+            .map_err(|error| *error)?;
+        let mut network = if matches!(caller, CallerIdentity::RemotePairedDevice(_)) {
+            Some(self.auth.network_watch().map_err(|error| *error)?)
+        } else {
+            None
+        };
+        let generation = network.as_ref().map(|rx| rx.borrow().1);
+        self.touch(&caller, None).await.map_err(|error| *error)?;
+        let mut status = self.status.clone();
+        let mut shutdown = self.shutdown.clone();
+        let stream = async_stream::try_stream! {
+            let mut first = true;
+            loop {
+                if *shutdown.borrow() { break; }
+                if let Some(rx) = &network {
+                    let current = *rx.borrow();
+                    if !current.0 || Some(current.1) != generation {
+                        Err(Status::unavailable("remote client API disabled"))?;
+                    }
+                }
+                if let CallerIdentity::RemotePairedDevice(device) = &caller
+                    && (*device.revocation_rx.borrow() || device.revocation_rx.has_changed().is_err()) {
+                    Err(Status::unauthenticated("device revoked"))?;
+                }
+                if first || status.has_changed().unwrap_or(false) {
+                    first = false;
+                    let snapshot = status.borrow_and_update().clone();
+                    yield snapshot;
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => break,
+                    _ = async { match &mut network { Some(rx) => { let _ = rx.changed().await; }, None => std::future::pending().await } } => {},
+                    _ = async { match &caller { CallerIdentity::RemotePairedDevice(device) => { let mut rx = device.revocation_rx.clone(); let _ = rx.changed().await; }, _ => std::future::pending().await } } => {},
+                    changed = status.changed() => { if changed.is_err() { break; } first = true; },
+                }
+            }
+        };
+        Ok(Response::new(Box::pin(stream)))
+    }
+}

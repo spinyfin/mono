@@ -19,6 +19,8 @@ filegroup(
 )
 
 APP_DEPS = [
+    "//tools/boss/engine/client-auth",
+    "//tools/boss/engine/client-grpc",
     "//tools/boss/engine/rpc-handler-context",
     "//tools/boss/engine/rpc-read-admission",
     "//tools/boss/engine/rpc-reporting",

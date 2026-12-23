@@ -5,6 +5,7 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+tokio = { workspace = true, features = ["sync"] }
 anyhow = { workspace = true }
 bon = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

@@ -5,6 +5,8 @@
 
 use super::*;
 
+mod client_grpc;
+
 pub async fn run(cli: Cli, credentials: Credentials) -> Result<()> {
     let socket_path = cli
         .socket_path
@@ -883,6 +885,9 @@ async fn serve_scoped(
     if let Some(observer) = overrides.hub_listener_ready {
         let _ = observer.send(server_state.hub_stream().is_some());
     }
+
+    let _client_grpc = client_grpc::start(server_state.clone(), &socket_path, &isolation).await?;
+    pre_bind.mark("client_grpc");
 
     // Always attempt to unlink any existing file at the path before
     // binding. `path.exists()` lies for dangling symlinks and races
