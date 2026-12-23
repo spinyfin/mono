@@ -11,7 +11,10 @@ pub(super) async fn start(
 ) -> Result<RunningServer> {
     let root = state.settings.path().parent().context("settings path has no parent")?;
     let config = boss_client_auth::ClientApiConfig::load_from(
-        state.settings.get_string("client_api.listen").as_deref(),
+        state
+            .settings
+            .get_string(boss_engine_runtime::settings::CLIENT_API_LISTEN_SETTING)
+            .as_deref(),
         root,
         |key| std::env::var_os(key),
     )?
@@ -26,21 +29,9 @@ pub(super) async fn start(
         PeerClass::Coordinator | PeerClass::BackgroundCoordinator => LocalPeerClass::Coordinator,
         PeerClass::Other => LocalPeerClass::Operator,
     });
-    let session_id = state.allocate_session_id();
-    let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel();
-    let sink = Arc::new(SessionSink::new(closed_tx, state.metrics.clone()));
-    state.topic_broker.register_session(&session_id, sink.clone()).await;
-    state
-        .topic_broker
-        .subscribe(
-            &session_id,
-            &[TOPIC_ENGINE_HEALTH.to_owned(), TOPIC_WORK_PRODUCTS.to_owned()],
-        )
-        .await;
-    let mut product_topics = Vec::new();
-    let initial = refresh(&state, &session_id, &mut product_topics).await;
+    let initial = snapshot(&state).await;
     let (status_tx, status_rx) = tokio::sync::watch::channel(initial);
-    let started = ClientServer::start(
+    let server = ClientServer::start(
         path,
         config,
         isolation.is_test_fixture,
@@ -49,28 +40,37 @@ pub(super) async fn start(
         classify,
         status_rx,
     )
-    .await;
-    let server = match started {
-        Ok(server) => server,
-        Err(error) => {
-            state.topic_broker.remove_session(&session_id).await;
-            return Err(error);
-        }
-    };
+    .await?;
+    let session_id = state.allocate_session_id();
+    let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel();
+    let sink = Arc::new(SessionSink::new(closed_tx, state.metrics.clone()));
+    state.topic_broker.register_session(&session_id, sink.clone()).await;
     let mut shutdown = server.subscribe_shutdown();
+    let mut watchers = server.subscribe_status_watchers();
+    let topics = [TOPIC_ENGINE_HEALTH.to_owned(), TOPIC_WORK_PRODUCTS.to_owned()];
     boss_task_scope::spawn(async move {
+        let mut subscribed = false;
         loop {
+            let active = *watchers.borrow_and_update() > 0;
+            if active && !subscribed {
+                state.topic_broker.subscribe(&session_id, &topics).await;
+                subscribed = true;
+                publish_snapshot(&state, &status_tx).await;
+            } else if !active && subscribed {
+                state.topic_broker.unsubscribe(&session_id, &topics).await;
+                subscribed = false;
+            }
             tokio::select! {
                 _ = shutdown.changed() => break,
                 _ = &mut closed_rx => break,
-                next = sink.next_laned() => {
+                changed = watchers.changed() => {
+                    if changed.is_err() { break; }
+                }
+                next = sink.next_laned(), if subscribed => {
                     if next.is_none() { break; }
-                    let next = refresh(&state, &session_id, &mut product_topics).await;
-                    status_tx.send_if_modified(|current| {
-                        if *current == next { return false; }
-                        *current = next;
-                        true
-                    });
+                    if *watchers.borrow() > 0 {
+                        publish_snapshot(&state, &status_tx).await;
+                    }
                 }
             }
         }
@@ -79,22 +79,15 @@ pub(super) async fn start(
     Ok(server)
 }
 
-async fn refresh(state: &Arc<ServerState>, session_id: &str, topics: &mut Vec<String>) -> EngineStatus {
-    let current = snapshot(state).await;
-    let wanted: Vec<_> = current
-        .products
-        .iter()
-        .map(|product| work_product_topic(&product.product_id))
-        .collect();
-    if *topics == wanted {
-        return current;
-    }
-    let removed: Vec<_> = topics.iter().filter(|topic| !wanted.contains(topic)).cloned().collect();
-    state.topic_broker.subscribe(session_id, &wanted).await;
-    state.topic_broker.unsubscribe(session_id, &removed).await;
-    *topics = wanted;
-    // Close the read/subscribe race for product renames during startup or creation.
-    snapshot(state).await
+async fn publish_snapshot(state: &Arc<ServerState>, status_tx: &tokio::sync::watch::Sender<EngineStatus>) {
+    let next = snapshot(state).await;
+    status_tx.send_if_modified(|current| {
+        if *current == next {
+            return false;
+        }
+        *current = next;
+        true
+    });
 }
 
 async fn snapshot(state: &Arc<ServerState>) -> EngineStatus {
@@ -110,16 +103,22 @@ async fn snapshot(state: &Arc<ServerState>) -> EngineStatus {
     if health_unavailable {
         messages.push("Engine health details unavailable".to_owned());
     }
-    let products = match state.work_db.list_products() {
-        Ok(products) => products
+    let work_db = state.work_db.clone();
+    let products = match tokio::task::spawn_blocking(move || work_db.list_products()).await {
+        Ok(Ok(products)) => products
             .into_iter()
             .map(|product| ProductSummary {
                 product_id: product.id,
                 name: product.name,
             })
             .collect(),
-        Err(error) => {
+        Ok(Err(error)) => {
             tracing::warn!(%error, "client status product list unavailable");
+            messages.push("Product list unavailable".to_owned());
+            Vec::new()
+        }
+        Err(error) => {
+            tracing::warn!(%error, "client status product list task failed");
             messages.push("Product list unavailable".to_owned());
             Vec::new()
         }

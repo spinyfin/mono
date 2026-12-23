@@ -13,7 +13,8 @@ boss-feature-flags = { path = "../feature-flags" }
 boss-protocol-client = { path = "../../protocol-client" }
 boss-work-db = { path = "../work-db" }
 futures = { workspace = true }
-tokio = { workspace = true, features = ["net", "rt", "sync", "macros", "process"] }
+libc = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "sync", "macros", "process", "time"] }
 tokio-rustls = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }

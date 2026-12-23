@@ -15,7 +15,23 @@ use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor};
 pub struct Sessions {
     pub auth: ClientAuthInterceptor,
     pub status: watch::Receiver<EngineStatus>,
+    pub status_watchers: watch::Sender<usize>,
     pub shutdown: watch::Receiver<bool>,
+}
+
+struct WatcherGuard(watch::Sender<usize>);
+
+impl WatcherGuard {
+    fn enter(sender: watch::Sender<usize>) -> Self {
+        sender.send_modify(|count| *count += 1);
+        Self(sender)
+    }
+}
+
+impl Drop for WatcherGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
+    }
 }
 
 pub fn now_epoch_s() -> i64 {
@@ -99,9 +115,11 @@ impl session_service_server::SessionService for Sessions {
         let caller = self.auth.authorize(&mut request, false, true).map_err(|error| *error)?;
         let result = negotiate::handshake(request.get_ref(), &self.status.borrow().engine_version, &[])
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        self.touch(&caller, Some(request.get_ref().client_version.clone()))
-            .await
-            .map_err(|error| *error)?;
+        let version = match &result.outcome {
+            Some(handshake_response::Outcome::Accepted(_)) => Some(request.get_ref().client_version.clone()),
+            _ => None,
+        };
+        self.touch(&caller, version).await.map_err(|error| *error)?;
         Ok(Response::new(result))
     }
 
@@ -153,17 +171,15 @@ impl session_service_server::SessionService for Sessions {
         self.touch(&caller, None).await.map_err(|error| *error)?;
         let store = self.auth.store.clone();
         let id = request.into_inner().device_id;
-        let result = tokio::task::spawn_blocking(move || {
-            let result = store.revoke_device(&id, now_epoch_s())?;
-            tracing::info!(device_id = %id, "client_device_revoked");
-            anyhow::Ok(result)
-        })
-        .await
-        .map_err(internal)?
-        .map_err(internal)?;
+        let log_id = id.clone();
+        let result = tokio::task::spawn_blocking(move || store.revoke_device(&id, now_epoch_s()))
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
         if result == RevokePairedClientOutcome::NotFound {
             return Err(Status::not_found("device not found"));
         }
+        tracing::info!(device_id = %log_id, "client_device_revoked");
         Ok(Response::new(Empty {}))
     }
 
@@ -186,7 +202,9 @@ impl session_service_server::SessionService for Sessions {
         self.touch(&caller, None).await.map_err(|error| *error)?;
         let mut status = self.status.clone();
         let mut shutdown = self.shutdown.clone();
+        let watcher_guard = WatcherGuard::enter(self.status_watchers.clone());
         let stream = async_stream::try_stream! {
+            let _watcher_guard = watcher_guard;
             let mut first = true;
             loop {
                 if *shutdown.borrow() { break; }

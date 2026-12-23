@@ -886,7 +886,13 @@ async fn serve_scoped(
         let _ = observer.send(server_state.hub_stream().is_some());
     }
 
-    let _client_grpc = client_grpc::start(server_state.clone(), &socket_path, &isolation).await?;
+    let _client_grpc = match client_grpc::start(server_state.clone(), &socket_path, &isolation).await {
+        Ok(server) => Some(server),
+        Err(error) => {
+            tracing::warn!(%error, "client gRPC server failed to start; continuing with legacy sockets");
+            None
+        }
+    };
     pre_bind.mark("client_grpc");
 
     // Always attempt to unlink any existing file at the path before

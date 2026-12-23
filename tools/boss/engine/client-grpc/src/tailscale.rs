@@ -3,6 +3,9 @@
 use anyhow::{Context, Result, ensure};
 use boss_client_auth::{ListenSpec, is_tailscale_ip};
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+const TAILSCALE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn allowed_ip(ip: IpAddr, fixture: bool) -> bool {
     is_tailscale_ip(ip) || (fixture && ip.is_loopback())
@@ -12,12 +15,16 @@ pub async fn resolve(spec: ListenSpec, fixture: bool) -> Result<SocketAddr> {
     let address = match spec {
         ListenSpec::Addr(address) => address,
         ListenSpec::TailscalePort(port) => {
-            let output = tokio::process::Command::new("tailscale")
-                .args(["ip", "-4"])
-                .kill_on_drop(true)
-                .output()
-                .await
-                .context("resolve Tailscale IPv4 address")?;
+            let output = tokio::time::timeout(
+                TAILSCALE_RESOLVE_TIMEOUT,
+                tokio::process::Command::new("tailscale")
+                    .args(["ip", "-4"])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .context("timed out resolving Tailscale IPv4 address")?
+            .context("resolve Tailscale IPv4 address")?;
             ensure!(output.status.success(), "tailscale ip -4 failed: {}", output.status);
             let ip = std::str::from_utf8(&output.stdout)?.trim().parse::<IpAddr>()?;
             SocketAddr::new(ip, port)

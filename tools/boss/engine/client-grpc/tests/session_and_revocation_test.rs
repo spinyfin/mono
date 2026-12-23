@@ -366,44 +366,183 @@ async fn unix_credentials_epoch_checks_and_invite_replay() {
 
 #[tokio::test]
 async fn refuses_non_tailnet_bind_and_does_not_replace_live_sockets() {
+    use std::os::unix::fs::PermissionsExt;
     let (directory, db) = boss_work_db::test_support::open_db();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let store = ClientAuthStore::open(db).unwrap();
     let flags = Arc::new(FeatureFlagsStore::new(directory.path().join("flags.toml")));
     let (_status, receiver) = watch::channel(EngineStatus::default());
     let path = directory.path().join("engine.grpc.sock");
     for listen in ["0.0.0.0:9443", "[::]:9443", "192.168.1.1:9443", "127.0.0.1:9443"] {
+        let error = match ClientServer::start(
+            path.clone(),
+            ClientApiConfig::builder()
+                .listen(listen)
+                .tls_dir(directory.path().join("tls"))
+                .build(),
+            false,
+            store.clone(),
+            flags.clone(),
+            Arc::new(|_| LocalPeerClass::Operator),
+            receiver.clone(),
+        )
+        .await
+        {
+            Ok(_) => panic!("expected {listen} to be rejected"),
+            Err(error) => error,
+        };
         assert!(
-            ClientServer::start(
-                path.clone(),
-                ClientApiConfig::builder()
-                    .listen(listen)
-                    .tls_dir(directory.path().join("tls"))
-                    .build(),
-                false,
-                store.clone(),
-                flags.clone(),
-                Arc::new(|_| LocalPeerClass::Operator),
-                receiver.clone()
-            )
-            .await
-            .is_err()
+            format!("{error:#}").contains("outside Tailscale ranges"),
+            "unexpected error for {listen}: {error:#}"
         );
         assert!(!path.exists());
     }
     let live = tokio::net::UnixListener::bind(&path).unwrap();
+    let error = match ClientServer::start(
+        path.clone(),
+        ClientApiConfig::default(),
+        true,
+        store,
+        flags,
+        Arc::new(|_| LocalPeerClass::Operator),
+        receiver,
+    )
+    .await
+    {
+        Ok(_) => panic!("expected live socket collision to fail"),
+        Err(error) => error,
+    };
     assert!(
-        ClientServer::start(
-            path.clone(),
-            ClientApiConfig::default(),
-            true,
-            store,
-            flags,
-            Arc::new(|_| LocalPeerClass::Operator),
-            receiver
-        )
-        .await
-        .is_err()
+        format!("{error:#}").contains("already has a live listener"),
+        "unexpected live-socket error: {error:#}"
     );
     let _connected = tokio::net::UnixStream::connect(&path).await.unwrap();
     live.accept().await.unwrap();
+}
+
+#[tokio::test]
+async fn tightens_owner_owned_state_dir_for_production_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let (directory, db) = boss_work_db::test_support::open_db();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let store = ClientAuthStore::open(db).unwrap();
+    let flags = Arc::new(FeatureFlagsStore::new(directory.path().join("flags.toml")));
+    let (_status, receiver) = watch::channel(EngineStatus {
+        health: EngineHealth::Healthy as i32,
+        engine_version: "test-engine".into(),
+        ..Default::default()
+    });
+    let server = ClientServer::start(
+        directory.path().join("engine.grpc.sock"),
+        ClientApiConfig::default(),
+        false,
+        store,
+        flags,
+        Arc::new(|_| LocalPeerClass::Operator),
+        receiver,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::metadata(directory.path()).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_setup_failure_and_flag_off_keep_local_serving() {
+    let (directory, db) = boss_work_db::test_support::open_db();
+    let store = ClientAuthStore::open(db).unwrap();
+    let flags = Arc::new(FeatureFlagsStore::new(directory.path().join("flags.toml")));
+    let (_status, receiver) = watch::channel(EngineStatus {
+        health: EngineHealth::Healthy as i32,
+        engine_version: "test-engine".into(),
+        ..Default::default()
+    });
+
+    // Missing TLS override files fail remote setup, but local Unix socket still serves.
+    let server = ClientServer::start(
+        directory.path().join("engine-bad-tls.grpc.sock"),
+        ClientApiConfig::builder()
+            .listen("127.0.0.1:0")
+            .tls_cert(directory.path().join("missing.crt"))
+            .tls_key(directory.path().join("missing.key"))
+            .build(),
+        true,
+        store.clone(),
+        flags.clone(),
+        Arc::new(|_| LocalPeerClass::Operator),
+        receiver.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(server.remote_address.is_none());
+    let path = server.local_path.clone();
+    let channel = Endpoint::from_static("http://localhost")
+        .connect_with_connector(tower::service_fn(move |_| {
+            let path = path.clone();
+            async move { tokio::net::UnixStream::connect(path).await.map(TokioIo::new) }
+        }))
+        .await
+        .unwrap();
+    let mut local = SessionServiceClient::new(channel);
+    let response = local.handshake(handshake()).await.unwrap().into_inner();
+    assert!(matches!(
+        response.outcome,
+        Some(handshake_response::Outcome::Accepted(_))
+    ));
+    server.shutdown().await;
+
+    // Starting with client_network_api disabled skips remote setup until re-enabled.
+    flags.set(CLIENT_NETWORK_API_FLAG, false).unwrap();
+    let server = ClientServer::start(
+        directory.path().join("engine-flag-off.grpc.sock"),
+        ClientApiConfig::builder()
+            .listen("127.0.0.1:0")
+            .tls_cert(directory.path().join("missing.crt"))
+            .tls_key(directory.path().join("missing.key"))
+            .build(),
+        true,
+        store,
+        flags,
+        Arc::new(|_| LocalPeerClass::Operator),
+        receiver,
+    )
+    .await
+    .unwrap();
+    assert!(server.remote_address.is_none());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejected_handshake_does_not_store_client_version() {
+    let mut fixture = Fixture::start(LocalPeerClass::Operator).await;
+    let paired = fixture.pair().await;
+    let incompatible = HandshakeRequest {
+        min_wire_epoch: 99,
+        max_wire_epoch: 100,
+        client_version: "incompatible-unvalidated-version".into(),
+        ..handshake()
+    };
+    let response = fixture
+        .remote
+        .handshake(request(incompatible, Some(&paired.bearer_token)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        response.outcome,
+        Some(handshake_response::Outcome::Rejected(_))
+    ));
+    let devices = fixture
+        .local
+        .list_paired_devices(request(ListPairedDevicesRequest {}, None))
+        .await
+        .unwrap()
+        .into_inner()
+        .devices;
+    let device = devices.into_iter().find(|d| d.device_id == paired.device_id).unwrap();
+    assert_eq!(device.last_client_version, "1");
+    fixture.server.shutdown().await;
 }
