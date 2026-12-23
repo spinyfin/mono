@@ -104,9 +104,33 @@ fn a_retired_id_keeps_resolving_to_its_survivor() {
         )
         .unwrap();
     let replayed = db
-        .reconcile_coordinator_thread(&thread("a", &product.id), &[turn], "engine_turn", false)
+        .reconcile_coordinator_thread(
+            &thread("a", &product.id),
+            std::slice::from_ref(&turn),
+            "engine_turn",
+            false,
+        )
         .unwrap();
     assert_eq!(replayed.id, "c");
+    // The CLI verbs take a retired id too.
+    assert_eq!(db.resolve_coordinator_thread("a").unwrap().id, "c");
+    assert_eq!(db.count_coordinator_thread_items("a").unwrap(), 2);
+    assert_eq!(db.rename_coordinator_thread("a", "Renamed", None, 230).unwrap().id, "c");
+    let manual = link(LinkKind::Subagent, "gen:manual");
+    assert_eq!(db.link_coordinator_thread_target("a", &manual, 240).unwrap().id, "c");
+    assert!(
+        db.unlink_coordinator_thread_target("b", &manual, 250)
+            .unwrap()
+            .links
+            .is_empty()
+    );
+    assert_eq!(db.untag_coordinator_thread_turn("a", &turn).unwrap(), 2);
+    let (tagged, added, _) = db
+        .tag_coordinator_thread_cli(None, "a", None, Some(&turn), "cli_manual", 260)
+        .unwrap();
+    assert_eq!((tagged.id.as_str(), added), ("c", 2));
+    let (untagged, removed, _) = db.untag_coordinator_thread_cli("b", None, Some(&turn), 270).unwrap();
+    assert_eq!((untagged.id.as_str(), removed), ("c", 2));
     assert_eq!(
         db.list_coordinator_threads(&product.id, false, None, 10).unwrap().len(),
         1
