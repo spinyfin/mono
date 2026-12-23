@@ -138,6 +138,12 @@ pub struct PrLifecycleProbe {
     /// to `tasks.pr_updated_at` so the Review column can order its Pending
     /// section by recency. `None` when GitHub omitted the field.
     pub updated_at: Option<String>,
+    /// GitHub's `isDraft`. `None` means the probe did not learn it, which is
+    /// never evidence that the PR is or is not a draft.
+    pub is_draft: Option<bool>,
+    /// GraphQL node id of the pull request, which mutations such as
+    /// `markPullRequestReadyForReview` take in place of the URL.
+    pub node_id: Option<String>,
     /// Names of required checks that are still queued or running when CI is
     /// [`OpenPrCiStatus::InFlight`]. Empty when CI is Clean or Failing
     /// (failing names live on [`OpenPrCiStatus::Failing`]) and when the

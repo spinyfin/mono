@@ -1671,6 +1671,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-engine-pr-publication"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "boss-github",
+ "boss-github-graphql-schema",
+ "boss-observation-contracts",
+ "boss-protocol",
+ "boss-work-db",
+ "boss-work-db-test-support",
+ "rusqlite",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "boss-engine-proposal-validation"
 version = "0.1.0"
 dependencies = [

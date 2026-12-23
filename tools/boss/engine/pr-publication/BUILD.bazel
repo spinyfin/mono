@@ -1,0 +1,42 @@
+load("@mono_crates_rs//boss-engine-pr-publication:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+# No consumer is wired up yet. Add each caller's package to this list together
+# with its dependency edge.
+rust_library(
+    name = "pr-publication",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_engine_pr_publication",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//tools/boss/engine/observation-contracts",
+        "//tools/boss/engine/work-db",
+        "//tools/boss/github",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "pr-publication_test",
+    size = "small",
+    crate = ":pr-publication",
+    edition = "2024",
+    deps = [
+        "//tools/boss/engine/observation-contracts",
+        "//tools/boss/engine/work-db",
+        "//tools/boss/engine/work-db-test-support",
+        "//tools/boss/github",
+        "//tools/boss/github-graphql-schema",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
