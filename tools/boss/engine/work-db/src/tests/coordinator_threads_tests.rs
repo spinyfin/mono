@@ -4,7 +4,7 @@ use boss_protocol::{
     CoordinatorThreadStatus as Status, CoordinatorThreadSummary as Thread,
 };
 
-fn thread(id: &str, product: &str) -> Thread {
+pub(super) fn thread(id: &str, product: &str) -> Thread {
     Thread::builder()
         .id(id)
         .primary_product_id(product)
@@ -15,7 +15,7 @@ fn thread(id: &str, product: &str) -> Thread {
         .last_activity_at(100)
         .build()
 }
-fn link(kind: LinkKind, id: &str) -> Link {
+pub(super) fn link(kind: LinkKind, id: &str) -> Link {
     Link {
         target_kind: kind,
         target_id: id.into(),
@@ -32,7 +32,7 @@ fn project(db: &WorkDb, product: &str) -> Project {
     )
     .unwrap()
 }
-fn task(db: &WorkDb, product: &str, project: Option<&str>) -> Task {
+pub(super) fn task(db: &WorkDb, product: &str, project: Option<&str>) -> Task {
     match project {
         Some(project) => db
             .create_task(
@@ -58,7 +58,7 @@ fn revision(db: &WorkDb, product: &str, parent: &str) -> Task {
         .unwrap();
     revision
 }
-fn history(db: &WorkDb, session: &str) -> Vec<String> {
+pub(super) fn history(db: &WorkDb, session: &str) -> Vec<String> {
     use crate::{CoordinatorHistoryItemInput, CoordinatorHistorySessionInput, CoordinatorHistoryTurnInput};
     use boss_protocol::{
         CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageItem, CoordinatorChatMessageRole,

@@ -42,18 +42,6 @@ pub(super) fn project(conn: &Connection, thread: &CoordinatorThreadSummary) -> R
         .filter(|l| l.target_kind == CoordinatorThreadLinkKind::Project)
         .collect();
     projects.sort_by_key(|l| (Some(&l.target_id) != thread.primary_project_id.as_ref(), &l.target_id));
-    // Prefer an unfinished project over a completed sibling.
-    let mut completed = None;
-    for link in projects {
-        let Some(p) = query_project(conn, &link.target_id)? else {
-            continue;
-        };
-        let line = project_line(conn, &p)?;
-        if !matches!(p.status, ProjectStatus::Done | ProjectStatus::Archived) {
-            return Ok(bounded(&line));
-        }
-        completed.get_or_insert(line);
-    }
     let mut tasks = Vec::new();
     for link in thread
         .links
@@ -67,8 +55,27 @@ pub(super) fn project(conn: &Connection, thread: &CoordinatorThreadSummary) -> R
     // A tombstone is finished work, whatever status it was deleted in.
     let finished = |t: &Task| t.deleted_at.is_some() || t.status.is_terminal();
     tasks.sort_by_key(|t| (finished(t), t.deleted_at.is_some(), t.id.clone()));
-    if let Some(task) = tasks.iter().find(|t| !finished(t)) {
-        return Ok(bounded(&task_line(conn, task)?));
+    let unfinished = unfinished_line(conn, tasks.iter().filter(|t| !finished(t)))?;
+    // Prefer an unfinished project over a completed sibling.
+    let mut completed = None;
+    for link in projects {
+        let Some(p) = query_project(conn, &link.target_id)? else {
+            continue;
+        };
+        let line = project_line(conn, &p)?;
+        if !matches!(p.status, ProjectStatus::Done | ProjectStatus::Archived) {
+            // A project that is not active yet must not hide a running item.
+            if p.status != ProjectStatus::Active
+                && let Some(running) = unfinished.as_ref().filter(|line| line.running)
+            {
+                return Ok(bounded(&running.text));
+            }
+            return Ok(bounded(&line));
+        }
+        completed.get_or_insert(line);
+    }
+    if let Some(line) = unfinished {
+        return Ok(bounded(&line.text));
     }
     if let Some(line) = completed {
         return Ok(bounded(&line));
@@ -79,6 +86,32 @@ pub(super) fn project(conn: &Connection, thread: &CoordinatorThreadSummary) -> R
     // Subagent live state and conversational outcomes are owned by the chat
     // reconciler, not WorkDb. Preserve its latest caption when no work is linked.
     Ok(thread.status_line.clone())
+}
+
+struct UnfinishedLine {
+    text: String,
+    running: bool,
+}
+
+/// One item keeps its own caption; several are counted by state, running
+/// first, so a queued item never hides a running one.
+fn unfinished_line<'a>(conn: &Connection, tasks: impl Iterator<Item = &'a Task>) -> Result<Option<UnfinishedLine>> {
+    const ORDER: [&str; 5] = ["Running", "Merging", "In review", "Blocked", "Queued"];
+    let mut lines = tasks.map(|t| task_line(conn, t)).collect::<Result<Vec<_>>>()?;
+    let state = |line: &str| line.split(" · ").next().unwrap_or_default().to_owned();
+    let running = lines.iter().any(|line| state(line) == ORDER[0]);
+    if lines.len() < 2 {
+        return Ok(lines.pop().map(|text| UnfinishedLine { text, running }));
+    }
+    let text = ORDER
+        .iter()
+        .filter_map(|name| {
+            let count = lines.iter().filter(|line| state(line) == *name).count();
+            (count > 0).then(|| format!("{count} {}", name.to_lowercase()))
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Ok(Some(UnfinishedLine { text, running }))
 }
 
 fn project_line(conn: &Connection, project: &Project) -> Result<String> {

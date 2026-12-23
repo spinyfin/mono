@@ -615,7 +615,8 @@ impl WorkDb {
             let p = bound.len() + 1;
             sql.push_str(&format!(
                 " AND EXISTS (SELECT 1 FROM coordinator_thread_items ti
-                    WHERE ti.item_uid = i.item_uid AND ti.thread_id = ?{p})"
+                    WHERE ti.item_uid = i.item_uid AND ti.thread_id = COALESCE(
+                        (SELECT thread_id FROM coordinator_thread_aliases WHERE retired_id = ?{p}), ?{p}))"
             ));
             bound.push(SqlValue::Text(thread_id.to_owned()));
         }

@@ -298,6 +298,15 @@ When a human-initiated root turn completes with no thread attached by Tier 1 (an
 - `promote_ongoing_effort { prior_turn_uids, product_id, title, status_line }` (`confidence >= 0.80`, **Trigger 3b**, sequenced in the ongoing-effort slice) — promotes a sustained pre-project or unlinked technical effort when the current turn + $\ge 2$ prior substantive turns ($\ge 3$ turns total spanning $\ge 30$ minutes or $\ge 2$ sessions) coordinate on the same specific topic.
 - **One-time title refinement:** Polishes generic `'seed'` subagent labels (`"Agent"`, `"Explore"`) once into a 3–6 word noun phrase (`title_source = 'utility_refined'`), never renaming settled titles and degrading cleanly if API credentials are absent.
 
+#### One topic, one thread
+
+A conversation, the background agents it launches and the work items it files are one topic. They are recorded by different paths (the reconciler and the detached classifier) in either order, so membership is settled on structural evidence and never by comparing titles:
+
+- **Joining.** An agent or a kickoff joins the thread its launching turn is already on. A queued-only or batch filing also joins, but only a thread that holds the turn as conversation (`utility_followup`, `active_filter`) or through the turn's own agent (`engine_subagent`); with no such thread it stays latent.
+- **Late classification.** A turn whose only thread was opened by its own agent or work item is still offered to the classifier, because that thread was opened without looking at the earlier conversation. After the model answers, membership is read again: if the chosen earlier turns have since joined one thread, the current turn joins it too; if they joined several, nothing changes.
+- **Combining.** Two open threads in one product are combined when one was opened by a turn that the other holds as conversation, when both have the same main work item, or when the same agent opened both. A turn that holds several conversation threads or opened several threads is ambiguous and combines nothing. A hand-made thread is never absorbed, and threads with different primary projects are never combined. This runs in the reconciliation pass, after a classifier decision, and once at startup for duplicates that are already open.
+- **What survives.** The hand-made thread, else the conversation, else the older one. It takes over the other's messages, links, products, agent activity and notices, and is unread if either was. The retired id is kept in `coordinator_thread_aliases` and resolves to the survivor, so a deterministic id such as `thr_agent_<gen>_<turn>` cannot reopen the duplicate and a client holding the old id keeps working. Clients receive the retired ids in `removed_ids`.
+
 ### Ongoing-effort threads (Trigger 3): project relationship, promotion threshold, and cross-session backfill
 
 1. **Relationship between threads and projects:**
@@ -319,7 +328,7 @@ When a human-initiated root turn completes with no thread attached by Tier 1 (an
 - **Live status line (`status_line`, <= 80 chars):**
   1. Open human blocker: `"Needs attention · <short-id> question open"`.
   2. Running subagents: `"Agent running · <agent.name>"` (or `"N agents running"`).
-  3. Live linked projects / work items: Project `"Design running"`, `"Design in review · PR #<n>"`, `"Active · <done>/<total> tasks done (<active> running)"`, `"Done · <total>/<total> tasks complete"`; Task/chore `"Queued"`, `"Running · <driver>"`, `"In review · PR #<n>"`, `"Merging · PR #<n>"`, `"Done · PR #<n> merged"`.
+  3. Live linked projects / work items: Project `"Design running"`, `"Design in review · PR #<n>"`, `"Active · <done>/<total> tasks done (<active> running)"`, `"Done · <total>/<total> tasks complete"`; Task/chore `"Queued"`, `"Running · <driver>"`, `"In review · PR #<n>"`, `"Merging · PR #<n>"`, `"Done · PR #<n> merged"`. Several unfinished items are counted by state, running first (`"1 running · 1 queued"`), and a running item is never hidden behind a queued one or an idle project. A reported thread returns to `active` when an agent or item on it starts running.
   4. Conversational / subagent report: concise 1-line outcome summary (`"Result reported in chat"`, `"Answered"`).
 - **Product scoping and cross-product threads:** Every linked project or work item inserts its `product_id` into `coordinator_thread_products`. Cross-product efforts appear in the Threads pane under either product with a `+ <other-slug>` pill. Switching `ChatViewModel.selectedProduct` swaps the Threads pane instantaneously and clears `activeFilterThreadID` only if the filtered thread does not belong to the newly selected product.
 
@@ -373,11 +382,12 @@ Passive session awareness:
 
 ### Kill switches
 
-Three runtime flags in `tools/boss/engine/feature-flags/src/flags/` (all `default_enabled: true`, toggled live via `bossctl flags` with no restart or DB edit):
+Four runtime flags in `tools/boss/engine/feature-flags/src/flags/` (all `default_enabled: true`, toggled live via `bossctl flags` with no restart or DB edit):
 
 - `coordinator_persistent_history`: gates live `WorkDb` turn archival, startup transcript import, and `FetchHistory` cross-session scroll-back (falling back cleanly to single-generation `Fetch`).
 - `coordinator_threads`: master threads kill switch; turning it off disables thread creation, tagging, backfill, completion notices, `thread_lifecycle_sweep`, and `boss coordinator thread` mutations, and pushes `threads_enabled: false` so `app-macos` hides `CoordinatorThreadsPane`, hides badges, and clears any active filter.
 - `coordinator_thread_followup_classifier`: isolates Tier 2 `UtilityTask::CoordinatorThread` LLM calls while keeping deterministic Tier 1 threads, project-cluster ongoing-effort promotion, cross-session history, UI filtering, and CLI commands operational.
+- `coordinator_thread_topic_grouping`: gates joining filings to the turn's thread, re-placing turns whose own agent or item opened their thread, and combining duplicates. Turning it off stops further grouping; threads already combined stay combined, and their retired ids keep resolving.
 
 ## Risks / open questions
 

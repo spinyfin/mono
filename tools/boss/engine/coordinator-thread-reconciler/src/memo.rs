@@ -12,6 +12,15 @@ pub struct Reconciler {
     pub(super) turns: HashMap<String, u64>,
     /// Thread ids last published for each item.
     pub(super) tags: HashMap<String, Vec<String>>,
+    pub(super) topic_grouping: bool,
+}
+
+impl Reconciler {
+    /// Whether work a turn files joins the turn's thread and duplicate threads
+    /// are combined. Off by default, so the caller's kill switch decides.
+    pub fn set_topic_grouping(&mut self, enabled: bool) {
+        self.topic_grouping = enabled;
+    }
 }
 
 /// Hash of the revision markers reconciliation reads from the chat and the

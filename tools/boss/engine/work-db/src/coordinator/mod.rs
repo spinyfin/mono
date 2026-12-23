@@ -18,9 +18,11 @@ pub use coordinator_history::{
     DEFAULT_COORDINATOR_HISTORY_LIMIT, MAX_COORDINATOR_HISTORY_LIMIT, PRODUCT_SOURCE_EXPLICIT,
     PRODUCT_SOURCE_SELECTED_PRODUCT, PRODUCT_SOURCE_UNSCOPED, PRODUCT_SOURCE_WORK_ITEM,
 };
-pub use coordinator_threads::CoordinatorTurnExcerpt;
 pub use coordinator_threads::reconciliation::{
     CoordinatorThreadAgentEvidence, CoordinatorThreadNotice, CoordinatorThreadRpc,
+};
+pub use coordinator_threads::{
+    CoordinatorThreadEvidence, CoordinatorThreadMerge, CoordinatorThreadTurn, CoordinatorTurnExcerpt,
 };
 pub use coordinator_tmux::{CoordinatorDriver, CoordinatorTmuxRecord, MAIN_COORDINATOR_INSTANCE_ID};
 pub use coordinator_usage::{

@@ -8,6 +8,7 @@ use boss_work_db::{
 };
 use boss_work_db_fixtures::WorkDbFixtures;
 
+mod grouping;
 mod native_completions;
 mod work_notice_provenance;
 
@@ -19,7 +20,9 @@ fn reconcile(
     history: &[ImportedHistoryTurn],
     now: i64,
 ) -> Result<Changes> {
-    Reconciler::default().reconcile(db, generation, snapshot, history, now, true)
+    let mut reconciler = Reconciler::default();
+    reconciler.set_topic_grouping(true);
+    reconciler.reconcile(db, generation, snapshot, history, now, true)
 }
 
 fn fixture() -> (tempfile::TempDir, WorkDb, Product) {
