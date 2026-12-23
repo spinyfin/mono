@@ -1,6 +1,7 @@
 //! Merge lifecycle observations in the existing, unpruned task-field ledger.
 //! Triggers observe writes; they never change merge decisions or card state.
 use crate::*;
+use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 
 pub(crate) const MIGRATION_ID: &str = "20261203_1757_merge_intent_audit";
 
@@ -238,12 +239,18 @@ pub(crate) fn drop_for_upgrade_test(conn: &Connection) {
 impl WorkDb {
     /// Best-effort observation: failures must not alter merge handling.
     #[track_caller]
-    pub fn observe_merge_lifecycle(&self, work_item_id: &str, event: &str, reason: &str) {
+    pub fn observe_merge_lifecycle(&self, work_item_id: &str, event: MergeLedgerEvent, reason: &str) {
         self.observe_merge_lifecycle_detail(work_item_id, event, reason, None);
     }
 
     #[track_caller]
-    pub fn observe_merge_lifecycle_detail(&self, work_item_id: &str, event: &str, reason: &str, detail: Option<&str>) {
+    pub fn observe_merge_lifecycle_detail(
+        &self,
+        work_item_id: &str,
+        event: MergeLedgerEvent,
+        reason: &str,
+        detail: Option<&str>,
+    ) {
         let caller = std::panic::Location::caller();
         let path = format!("{}:{}", caller.file(), caller.line());
         if let Err(err) = self.record_merge_observation_detail(
@@ -257,7 +264,7 @@ impl WorkDb {
             tracing::warn!(
                 ?err,
                 work_item_id,
-                event,
+                event = event.as_str(),
                 "could not record merge lifecycle observation"
             );
         }
@@ -303,7 +310,7 @@ impl WorkDb {
     pub fn record_merge_observation(
         &self,
         work_item_id: &str,
-        event: &str,
+        event: MergeLedgerEvent,
         reason: &str,
         attribution: (&str, &str, &str),
     ) -> Result<()> {
@@ -313,7 +320,7 @@ impl WorkDb {
     pub fn record_merge_observation_detail(
         &self,
         work_item_id: &str,
-        event: &str,
+        event: MergeLedgerEvent,
         reason: &str,
         attribution: (&str, &str, &str),
         detail: Option<&str>,
@@ -348,7 +355,7 @@ impl WorkDb {
         let inserted = insert_merge_observation(
             &tx,
             work_item_id,
-            ("attempt_failed", reason_code),
+            (MergeLedgerEvent::AttemptFailed, reason_code),
             (actor, surface, path),
             (detail, head_sha),
             (Some(pr_url), Some(classification)),
@@ -424,6 +431,38 @@ fn format_audit_timestamp(raw: Option<String>) -> Option<String> {
 }
 
 #[cfg(test)]
+mod event_name_tests {
+    use super::*;
+
+    /// Names written by SQL never pass through the typed writers, so every
+    /// value a trigger's `event` expression can produce must parse.
+    #[test]
+    fn every_trigger_event_name_has_a_history_mapping() {
+        for spec in LIFECYCLE_TRIGGER_SPECS {
+            let results: Vec<&str> = if spec.event.starts_with('\'') {
+                vec![spec.event]
+            } else {
+                spec.event
+                    .split("THEN ")
+                    .flat_map(|part| part.split("ELSE "))
+                    .skip(1)
+                    .filter_map(|part| part.split_whitespace().next())
+                    .collect()
+            };
+            assert!(!results.is_empty(), "{}: no event names found", spec.name);
+            for quoted in results {
+                let name = quoted.trim_matches('\'');
+                assert!(
+                    MergeLedgerEvent::parse(name).is_some(),
+                    "{}: unmapped {name}",
+                    spec.name
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 #[path = "merge_intent_audit_tests.rs"]
 mod tests;
 
@@ -431,7 +470,7 @@ mod tests;
 fn insert_merge_observation(
     tx: &rusqlite::Transaction<'_>,
     work_item_id: &str,
-    (event, reason): (&str, &str),
+    (event, reason): (MergeLedgerEvent, &str),
     (actor, surface, path): (&str, &str, &str),
     (detail, head_sha): (Option<&str>, Option<&str>),
     (pr_url, classification): (Option<&str>, Option<&str>),
@@ -452,7 +491,7 @@ fn insert_merge_observation(
             AND (?2 != 'disarm_failed' OR IFNULL(detail, '') = IFNULL(?7, ''))))",
         params![
             work_item_id,
-            event,
+            event.as_str(),
             reason,
             actor,
             surface,

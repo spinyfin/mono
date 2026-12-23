@@ -237,7 +237,7 @@ fn load_audit_rows(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histo
          WHERE work_item_id IN ({ph})
            AND property IN (
                'status', 'ci_required_state', 'pr_url', 'pr_head_sha', 'deleted_at',
-               'merge_intent', 'execution_abandoned', 'review_guide_viewed'
+               'merge_intent', 'execution_abandoned', 'review_guide_viewed', 'pr_head_published'
            )
          ORDER BY id ASC"
     );
@@ -635,6 +635,21 @@ fn load_decisions(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histor
 }
 
 impl WorkDb {
+    /// Record when a worker's own push put `sha` on its PR, so history can date
+    /// the head update by the publication rather than by when it was noticed.
+    /// The first publication of a head wins.
+    pub fn record_pr_head_published(&self, work_item_id: &str, sha: &str) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO task_status_audit (work_item_id, property, new_value, actor, changed_at, basis)
+             SELECT ?1, 'pr_head_published', ?2, 'worker', strftime('%s', 'now'), 'worker_events::publication'
+             WHERE NOT EXISTS (SELECT 1 FROM task_status_audit
+                 WHERE work_item_id = ?1 AND property = 'pr_head_published' AND new_value = ?2)",
+            params![work_item_id, sha],
+        )?;
+        Ok(())
+    }
+
     /// Collect all raw records needed to assemble the unified chronological
     /// history for `work_item_id`, its revision family, and its bound PR.
     pub fn work_item_history_snapshot(&self, work_item_id: &str) -> Result<WorkItemHistorySnapshot> {

@@ -1,11 +1,12 @@
 use super::*;
+use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 
 #[test]
 fn overlapping_drains_cannot_move_the_cursor_backwards() {
     let (_dir, db, task) = fixture();
-    db.observe_merge_lifecycle(&task, "requested", "merge_when_ready");
+    db.observe_merge_lifecycle(&task, MergeLedgerEvent::Requested, "merge_when_ready");
     db.emit_merge_intent_audit(|_| {
-        db.observe_merge_lifecycle(&task, "merge_attempted", "retry");
+        db.observe_merge_lifecycle(&task, MergeLedgerEvent::MergeAttempted, "retry");
         let mut count = 0;
         db.emit_merge_intent_audit(|_| {
             count += 1;
@@ -25,7 +26,7 @@ fn explicit_heads_control_coalescing_and_reason_is_separate_from_detail() {
     for head in ["observed-a", "observed-a", "observed-b"] {
         db.record_merge_observation_detail(
             &task,
-            "deferred",
+            MergeLedgerEvent::Deferred,
             "github_error",
             ("engine", "engine_internal", "test"),
             Some("network unavailable"),
@@ -54,7 +55,7 @@ fn identical_disarm_failures_coalesce_and_a_changed_error_is_kept() {
     for detail in ["permissions", "permissions", "schema rejected"] {
         db.record_merge_observation_detail(
             &task,
-            "disarm_failed",
+            MergeLedgerEvent::DisarmFailed,
             "github_withdrawal_failed",
             ("engine", "engine_internal", "test"),
             Some(detail),
@@ -90,13 +91,13 @@ fn observations_survive_restart_and_failed_emission_retries() {
     let (dir, db, task) = fixture();
     db.record_merge_observation(
         &task,
-        "requested",
+        MergeLedgerEvent::Requested,
         "merge_when_ready",
         ("human", "app_button", "handler request=one"),
     )
     .unwrap();
-    db.observe_merge_lifecycle(&task, "deferred", "waiting_for_review");
-    db.observe_merge_lifecycle(&task, "deferred", "waiting_for_review");
+    db.observe_merge_lifecycle(&task, MergeLedgerEvent::Deferred, "waiting_for_review");
+    db.observe_merge_lifecycle(&task, MergeLedgerEvent::Deferred, "waiting_for_review");
     let path = db.path().to_path_buf();
     drop(db);
     let db = crate::test_support::open_with_cached_schema(path).unwrap();
@@ -143,7 +144,7 @@ fn emission_releases_database_locks_and_keeps_new_events_pending() {
     let (_dir, db, task) = fixture();
     db.observe_merge_lifecycle_detail(
         &task,
-        "attempt_failed",
+        MergeLedgerEvent::AttemptFailed,
         "direct_merge_error",
         Some("network unavailable"),
     );
@@ -151,7 +152,12 @@ fn emission_releases_database_locks_and_keeps_new_events_pending() {
         assert_eq!(event["reason"], "direct_merge_error");
         assert_eq!(event["detail"], "network unavailable");
         // A second connection must be able to write while the log sink runs.
-        db.record_merge_observation(&task, "merge_attempted", "retry", ("engine", "engine_internal", "test"))?;
+        db.record_merge_observation(
+            &task,
+            MergeLedgerEvent::MergeAttempted,
+            "retry",
+            ("engine", "engine_internal", "test"),
+        )?;
         Ok(())
     })
     .unwrap();
@@ -282,7 +288,7 @@ fn merge_events_keep_epoch_seconds_in_ledger_and_preserve_stuck_report_age() {
     let (_dir, db, task) = fixture();
     let pr = "https://github.com/example/repo/pull/1";
     db.record_merge_intent(&task, pr, Some("head-fresh")).unwrap();
-    db.observe_merge_lifecycle(&task, "deferred", "waiting_for_review");
+    db.observe_merge_lifecycle(&task, MergeLedgerEvent::Deferred, "waiting_for_review");
 
     let rows: Vec<_> = db
         .list_task_field_audit(&task)

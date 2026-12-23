@@ -483,6 +483,7 @@ dependencies = [
  "boss-deterministic-resolvers",
  "boss-editorial",
  "boss-engine",
+ "boss-engine-storage-values",
  "boss-engine-test-git",
  "boss-engine-utils",
  "boss-github",

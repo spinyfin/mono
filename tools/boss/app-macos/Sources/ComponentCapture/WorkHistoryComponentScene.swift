@@ -23,6 +23,9 @@ enum WorkHistoryComponentScene {
         "routed-single",
         "routed-multiple",
         "routed-details",
+        "merge-before",
+        "merge",
+        "merge-details",
     ]
 
     static let scene = ComponentCaptureScene(
@@ -140,7 +143,8 @@ enum WorkHistoryComponentScene {
                 context: context,
                 initiallyExpandedEventID: state == "history-details" ? "event-2"
                     : state == "history-attempts-details" ? "event-2"
-                    : state == "history-routed-details" ? "event-1" : nil
+                    : state == "history-routed-details" ? "event-1"
+                    : state == "history-merge-details" ? "event-8" : nil
             )
         }
         .padding(24)

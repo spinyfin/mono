@@ -16,6 +16,7 @@ pub mod dispatch_pause;
 pub mod dispatch_wait;
 pub mod driver_failure_streak;
 pub mod environment_failure;
+pub mod merge_ledger;
 pub mod merge_mechanism;
 pub mod merge_parent_signoff;
 pub mod merge_queue_section;

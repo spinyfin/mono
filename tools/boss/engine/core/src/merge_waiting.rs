@@ -7,6 +7,7 @@ use super::{
 use crate::merge_conflict_handoff::{ConflictReport, ConflictSource, report_conflict};
 use crate::work::{GithubMergeIntentInsertInput, MergeIntentEnd, PendingMergeCheck, WorkDb};
 use anyhow::Result;
+use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 use boss_execution_contracts::ExecutionPublisher;
 use boss_observation_contracts::{
     OpenPrCiStatus, OpenPrMergeability, PrLifecycleProbe, PrLifecycleState, PrReviewState,
@@ -256,7 +257,11 @@ async fn resume(
     {
         return Ok(ResumeOutcome::Unchanged);
     }
-    db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", "waiting_checks_passed");
+    db.observe_merge_lifecycle(
+        &candidate.work_item_id,
+        MergeLedgerEvent::MergeAttempted,
+        "waiting_checks_passed",
+    );
     let result = executor.execute_matching_head(&candidate.pr_url, Some(head)).await;
     let failure_observation = result
         .as_ref()

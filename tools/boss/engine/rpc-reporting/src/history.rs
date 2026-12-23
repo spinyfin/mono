@@ -44,12 +44,16 @@ pub async fn handle_get_work_item_history(ctx: Dispatch, req: FrontendRequest) {
     let attempt_story = services
         .feature_flags()
         .is_enabled(boss_feature_flags::WORK_ITEM_HISTORY_ATTEMPT_STORY_FLAG);
+    let plain_timeline = services
+        .feature_flags()
+        .is_enabled(boss_feature_flags::WORK_ITEM_HISTORY_PLAIN_TIMELINE_FLAG);
     let history = boss_work_item_history::build_work_item_history_with(
         &snapshot,
         boss_work_item_history::WorkItemHistoryBuildOptions {
             estimate_usd,
             generated_at_epoch_s,
             attempt_story,
+            plain_timeline,
         },
     );
     send_response(

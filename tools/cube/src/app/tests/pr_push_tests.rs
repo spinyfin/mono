@@ -159,7 +159,10 @@ fn pr_push_noop_idempotency() {
     let result = run_with_dependencies(cli, None, &runner).expect("pr_push noop");
     runner.assert_exhausted();
     assert_eq!(result.payload["action"], "noop");
-    assert_eq!(result.message, "https://github.com/spinyfin/mono/pull/42\nhead abc123");
+    assert_eq!(
+        result.message,
+        "https://github.com/spinyfin/mono/pull/42\nhead abc123\nnothing pushed"
+    );
     assert_eq!(result.payload["number"], 42);
     assert_eq!(result.payload["head"], "abc123");
 }

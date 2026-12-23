@@ -104,6 +104,26 @@ final class WorkItemHistoryTests: XCTestCase {
         XCTAssertEqual(rows.first?.title, "Review run running")
     }
 
+    func testImplementationStartsStayAsTheirOwnRow() {
+        var start = runEvent("start", kind: "run_started", runID: "run", at: 100)
+        start.metadata["folds_into_finish"] = nil
+        let finish = runEvent("finish", kind: "run_finished", runID: "run", at: 160)
+        let rows = WorkHistoryRowPresentation.rows([start, finish])
+        XCTAssertEqual(rows.map(\.records), [[start], [finish]])
+        XCTAssertEqual(rows.first?.title, "Review run started.")
+    }
+
+    func testANamedPullRequestIsSplitOutAsItsLink() {
+        let pr = WorkItemHistoryLink(kind: "pull_request", label: "A title", target: "https://example.org/pull/12")
+        let merged = WorkItemHistoryEvent(id: "merged", workItemId: "root", kind: "pr_merged",
+                                          title: "Pull request merged: PR #12", links: [pr], occurredAtEpochS: 100)
+        let row = WorkHistoryRowPresentation(event: merged)
+        XCTAssertEqual(row.namedPR?.prefix, "Pull request merged:")
+        XCTAssertEqual(row.namedPR?.label, "PR #12")
+        XCTAssertEqual(row.inlineLinks(ownPR: nil).map(\.link), [])
+        XCTAssertEqual(row.links.map(\.link), [pr])
+    }
+
     func testRunFoldingHandlesUnknownFinishTimeAndNeverGuessesMissingIdentity() {
         let start = runEvent("start", kind: "run_started", runID: "run", at: 100)
         let finish = runEvent("finish", kind: "run_finished", runID: "run", at: nil)
@@ -134,7 +154,8 @@ final class WorkItemHistoryTests: XCTestCase {
     private func runEvent(_ id: String, kind: String, runID: String, at: Int64?) -> WorkItemHistoryEvent {
         WorkItemHistoryEvent(id: id, workItemId: "root", kind: kind,
                              title: "codex review run " + (kind == "run_started" ? "started" : "finished"),
-                             metadata: ["run_id": .string(runID), "execution_id": .string("same-execution")],
+                             metadata: ["run_id": .string(runID), "execution_id": .string("same-execution"),
+                                        "folds_into_finish": .bool(true)],
                              actor: "codex", occurredAtEpochS: at)
     }
 
@@ -267,6 +288,30 @@ final class WorkItemHistoryTests: XCTestCase {
         XCTAssertEqual(WorkItemHistoryPresentation.duration(nil), "Duration unknown")
         XCTAssertEqual(WorkItemHistoryPresentation.duration(300), "5m")
         XCTAssertEqual(WorkItemHistoryPresentation.duration(3660), "1h 1m")
+    }
+
+    func testExpandedDetailsKeepEveryCombinedLedgerRow() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        func record(_ id: Int, _ time: Int64, _ basis: String, _ intent: String) -> HistoryDetailValue {
+            .object([
+                "audit_id": .number(Double(id)), "time": .number(Double(time)), "event": .string("merged"),
+                "basis": .string(basis), "intent_id": .string(intent),
+            ])
+        }
+        var merged = event("merged", at: 1_797_264_000)
+        merged.metadata["merge_records"] = .array([
+            record(1, 1_797_264_000, "first_path", "intent-a"),
+            record(2, 1_797_264_007, "second_path", "intent-b"),
+        ])
+        let records = WorkHistoryEventRow.mergeRecords(for: merged, calendar: calendar)
+        XCTAssertEqual(records.map(\.summary), ["Merged", "Merged"])
+        for label in ["Audit id", "Basis", "Intent id"] {
+            let values = records.map { $0.fields.first { $0.label == label }?.value }
+            XCTAssertEqual(Set(values).count, 2, label)
+        }
+        XCTAssertEqual(Set(records.map { $0.fields.first { $0.label == "Time" }?.help }).count, 2)
+        XCTAssertFalse(WorkHistoryEventRow.metadataFields(for: merged).contains { $0.label.contains("Merge") })
     }
 
     func testWireMetadataPreservesNestedValuesAndUnknownEventKinds() throws {

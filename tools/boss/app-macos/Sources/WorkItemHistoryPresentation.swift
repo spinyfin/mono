@@ -108,6 +108,8 @@ enum WorkItemHistoryPresentation {
         case "review_guide_failed": "doc.badge.ellipsis"
         case "revision_created", "revision_delivered": "arrow.triangle.2.circlepath"
         case "merge_requested": "arrow.triangle.merge"
+        case "merge_queued": "text.badge.plus"
+        case "merge_note": "info.circle"
         case "merge_deferred": "pause.circle"
         case "merge_ended": "xmark.circle"
         case "pr_merged": "checkmark.circle.fill"

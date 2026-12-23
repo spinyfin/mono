@@ -1309,6 +1309,23 @@ fn announce_from_publication_output_binds_the_json_url_when_output_cites_another
     assert!(observations.announced_head(origin).is_none());
 }
 
+#[test]
+fn publication_pushed_nothing_recognises_both_output_forms() {
+    let url = "https://github.com/spinyfin/mono/pull/25";
+    for action in ["already_exists", "noop"] {
+        let json = format!(r#"{{"action":"{action}","url":"{url}","head":"{CHECKS_HEAD}"}}"#);
+        assert!(pr_status::publication_pushed_nothing(&json), "{action}");
+    }
+    assert!(pr_status::publication_pushed_nothing(&format!(
+        "{url}\nhead {CHECKS_HEAD}\nnothing pushed\n"
+    )));
+    assert!(!pr_status::publication_pushed_nothing(&format!(
+        "{url}\nhead {CHECKS_HEAD}\n"
+    )));
+    let created = format!(r#"{{"action":"created","url":"{url}","head":"{CHECKS_HEAD}"}}"#);
+    assert!(!pr_status::publication_pushed_nothing(&created));
+}
+
 #[tokio::test]
 async fn checks_snapshot_without_announced_head_is_no_data() {
     let fx = PrFixture::new();

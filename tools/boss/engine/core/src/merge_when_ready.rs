@@ -7,6 +7,7 @@
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
+use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 
 use boss_engine_gh_invocation::gh_output;
 use boss_gh_telemetry::{callers, scope as gh_scope};
@@ -221,7 +222,7 @@ async fn execute_observed(
     executor: &dyn DirectMergeExecutor,
     basis: &str,
 ) -> Result<DirectMergeSuccess> {
-    db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", basis);
+    db.observe_merge_lifecycle(&candidate.work_item_id, MergeLedgerEvent::MergeAttempted, basis);
     executor.execute(&candidate.pr_url).await
 }
 
@@ -315,7 +316,7 @@ pub async fn disarm_stopped_merge(
                 {
                     match execute_observed(db, candidate, executor, "rearm_after_disarm_race").await {
                         Ok(_) => {
-                            db.observe_merge_lifecycle(&candidate.work_item_id, "enqueued", "rearm_after_disarm_race");
+                            db.observe_merge_lifecycle(&candidate.work_item_id, MergeLedgerEvent::Enqueued, "rearm_after_disarm_race");
                             let _ = db.complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?;
                             Ok(None)
                         }
@@ -425,7 +426,7 @@ pub async fn disarm_stopped_merge(
                 _ => {
                     db.observe_merge_lifecycle_detail(
                         &candidate.work_item_id,
-                        "disarm_failed",
+                        MergeLedgerEvent::DisarmFailed,
                         "github_withdrawal_failed",
                         Some(&format!("{err:#}")),
                     );

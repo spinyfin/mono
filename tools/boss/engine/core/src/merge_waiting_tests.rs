@@ -1,6 +1,7 @@
 use super::super::DirectMergeSuccess;
 use super::*;
 use crate::work::WorkItemPatch;
+use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 use boss_execution_contracts::NoopExecutionPublisher;
 use boss_observation_contracts::OpenPrStatus;
 use std::sync::Mutex;
@@ -65,7 +66,7 @@ fn fixture() -> (tempfile::TempDir, WorkDb, PendingMergeCheck, Executor) {
     .unwrap();
     db.record_merge_observation(
         &task.id,
-        "requested",
+        MergeLedgerEvent::Requested,
         "merge_when_ready",
         ("human", "app_button", "handle_merge_when_ready"),
     )
@@ -104,7 +105,7 @@ async fn merge_lifecycle_records_head_change_retry_enqueue_and_merge_across_rest
     );
     db.record_merge_observation(
         &candidate.work_item_id,
-        "requested",
+        MergeLedgerEvent::Requested,
         "merge_when_ready",
         ("human", "cli_or_socket", "handle_merge_when_ready request=retry"),
     )

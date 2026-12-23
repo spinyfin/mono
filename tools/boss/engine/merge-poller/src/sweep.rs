@@ -3,6 +3,7 @@ use super::host::{ConflictCleared, ConflictResponse, PopulationRequest, SweepHos
 use super::post_merge_review::maybe_trigger_post_merge_review;
 use super::*;
 use boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED;
+use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 
 #[path = "merged_transition.rs"]
 mod merged_transition;
@@ -1664,7 +1665,11 @@ async fn sweep_one_inner(
             .merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)
             .unwrap_or(false)
         {
-            work_db.observe_merge_lifecycle(&candidate.work_item_id, "deferred", "waiting_for_conflict_resolution");
+            work_db.observe_merge_lifecycle(
+                &candidate.work_item_id,
+                MergeLedgerEvent::Deferred,
+                "waiting_for_conflict_resolution",
+            );
         }
         // Trunk merge-queue episodes Boss did not initiate. Runs for every
         // open PR regardless of which mergeability arm above fired: a

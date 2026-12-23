@@ -20,15 +20,7 @@ struct WorkHistoryEventRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                FullRowDisclosureHeader(isExpanded: $expanded) {
-                    Image(systemName: WorkItemHistoryPresentation.icon(row.event.kind))
-                        .foregroundStyle(.tint)
-                        .frame(width: 18)
-                    Text(row.title)
-                        .lineLimit(1)
-                        .help(row.title)
-                }
-                .accessibilityIdentifier("history-disclosure-" + row.id)
+                header
                 ForEach(row.inlineLinks(ownPR: ownPR)) { item in
                     linkButton(item, compact: true)
                 }
@@ -45,6 +37,35 @@ struct WorkHistoryEventRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// A named pull request sits outside the disclosure button, as its own
+    /// link; the empty rest of the row still toggles.
+    @ViewBuilder private var header: some View {
+        let named = row.namedPR
+        HStack(spacing: 4) {
+            FullRowDisclosureHeader(isExpanded: $expanded, fillsWidth: named == nil) {
+                Image(systemName: WorkItemHistoryPresentation.icon(row.event.kind))
+                    .foregroundStyle(.tint)
+                    .frame(width: 18)
+                Text(named?.prefix ?? row.title)
+                    .lineLimit(1)
+                    .help(row.title)
+            }
+            .accessibilityIdentifier("history-disclosure-" + row.id)
+            if let named {
+                Button(named.label) { openLink(named.link.link, named.link.event) }
+                    .buttonStyle(.link)
+                    .fixedSize()
+                    .accessibilityIdentifier("history-link-pull_request-" + named.link.link.target)
+                    .help(named.link.link.label + "\n" + named.link.link.target)
+                Color.clear
+                    .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
+                    .contentShape(Rectangle())
+                    .onTapGesture { expanded.toggle() }
+                    .accessibilityHidden(true)
+            }
+        }
     }
 
     private var details: some View {
@@ -68,6 +89,14 @@ struct WorkHistoryEventRow: View {
                             .help(item.help ?? "")
                     }
                     field("Event", event.id)
+                    ForEach(Array(Self.mergeRecords(for: event).enumerated()), id: \.offset) { index, record in
+                        Divider().gridCellUnsizedAxes(.horizontal)
+                        field("Record \(index + 1)", record.summary)
+                        ForEach(Array(record.fields.enumerated()), id: \.offset) { _, item in
+                            field(item.label, item.value)
+                                .help(item.help ?? "")
+                        }
+                    }
                 }
             }
             .textSelection(.enabled)
@@ -76,6 +105,34 @@ struct WorkHistoryEventRow: View {
         .font(.caption)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+
+    /// The merge ledger rows folded into `event`, in recorded order.
+    static func mergeRecords(
+        for event: WorkItemHistoryEvent,
+        calendar: Calendar = .current
+    ) -> [(summary: String, fields: [(label: String, value: String, help: String?)])] {
+        guard case let .array(records)? = event.metadata[mergeRecordsKey] else { return [] }
+        return records.compactMap { value in
+            guard case let .object(record) = value else { return nil }
+            var fields: [(label: String, value: String, help: String?)] = []
+            if let time = record["time"]?.int64.flatMap({ FriendlyDate.parse(epochSeconds: $0) }) {
+                fields.append(("Time", FriendlyDate.format(time, calendar: calendar, includeTodayLabel: true),
+                               FriendlyDate.absolute(time, calendar: calendar)))
+            }
+            for (label, key) in [
+                ("Actor", "actor"), ("Reason", "reason"), ("Details", "detail"), ("Basis", "basis"),
+                ("Audit id", "audit_id"), ("Intent id", "intent_id"), ("Head SHA", "head_sha"),
+                ("Surface", "surface"), ("Origin", "origin"), ("Decision id", "decision_id"),
+                ("Policy digest", "policy_digest"),
+            ] {
+                if let text = record[key]?.text, !text.isEmpty { fields.append((label, text, nil)) }
+            }
+            let name = record["event"]?.text ?? "unknown"
+            return (name.replacingOccurrences(of: "_", with: " ").capitalized, fields)
+        }
+    }
+
+    private static let mergeRecordsKey = "merge_records"
 
     static func metadataFields(
         for event: WorkItemHistoryEvent,
@@ -93,7 +150,7 @@ struct WorkHistoryEventRow: View {
                 help: FriendlyDate.absolute(lastActivity, calendar: calendar)
             ))
         }
-        for key in event.metadata.keys.sorted() {
+        for key in event.metadata.keys.sorted() where key != "folds_into_finish" && key != mergeRecordsKey {
             if lastActivity != nil && (key == "last_activity_epoch_s" || key == "last_activity_rfc3339") {
                 continue
             }

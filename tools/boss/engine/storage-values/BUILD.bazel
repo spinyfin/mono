@@ -10,6 +10,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = [
+        "//tools/boss/cli:__pkg__",
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/bedrock-throttle:__pkg__",
         "//tools/boss/engine/completion:__pkg__",

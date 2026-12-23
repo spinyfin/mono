@@ -565,6 +565,7 @@ mod tests {
                 estimate_usd: false,
                 generated_at_epoch_s: 1_790_040_000,
                 attempt_story: false,
+                plain_timeline: true,
             },
         );
         let off_finish = off.events.iter().find(|e| e.id == "run_finished:run_1").unwrap();

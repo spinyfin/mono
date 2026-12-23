@@ -15,6 +15,8 @@ private enum FullRowDisclosureMetrics {
 struct FullRowDisclosureHeader<Label: View>: View {
     @Binding var isExpanded: Bool
     var isExpandable = true
+    /// False leaves the rest of the row to whatever follows the header.
+    var fillsWidth = true
     @ViewBuilder var label: () -> Label
 
     var body: some View {
@@ -40,9 +42,9 @@ struct FullRowDisclosureHeader<Label: View>: View {
                     .frame(width: FullRowDisclosureMetrics.chevronWidth, alignment: .center)
                     .accessibilityHidden(true)
                 label()
-                Spacer(minLength: 0)
+                if fillsWidth { Spacer(minLength: 0) }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: fillsWidth ? .infinity : nil, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
