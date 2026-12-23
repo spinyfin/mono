@@ -904,25 +904,51 @@ mod tests {
         parse_tracked_file_list, resolve_jj_repo_slug_from_remote_list, try_expand_brace_notation,
     };
     use crate::github_http::GITHUB_RETRY_MAX_ATTEMPTS;
+    use crate::github_http::retry_timing::report_unexpected;
 
     #[tokio::test]
     async fn pr_description_timeout_is_an_error() {
         let server = MockServer::start().await;
+        // Every attempt must reach the server before the client cancels it, or
+        // the request count comes up short on a loaded host. The mock delay has
+        // to exceed the timeout so that every attempt is cancelled.
+        let request_timeout = Duration::from_millis(250);
+        let mock_delay = Duration::from_secs(1);
         Mock::given(method("GET"))
             .and(path("/repos/o/r/pulls/42"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(80)))
+            .respond_with(ResponseTemplate::new(200).set_delay(mock_delay))
             .expect(u64::from(GITHUB_RETRY_MAX_ATTEMPTS))
             .mount(&server)
             .await;
 
-        let error = github_pull_request_description(
-            GithubApiContext::testing(&server.uri(), Duration::from_millis(10)),
+        let started = Instant::now();
+        let result = github_pull_request_description(
+            GithubApiContext::testing(&server.uri(), request_timeout),
             "o/r",
             "42",
             None,
         )
-        .await
-        .expect_err("a delayed GitHub response must not degrade to no description");
+        .await;
+        let elapsed = started.elapsed();
+
+        let timed_out_every_attempt = result.as_ref().is_err_and(|error| {
+            error.downcast_ref::<GithubApiTimeout>().is_some()
+                && error
+                    .to_string()
+                    .contains(&format!("after {GITHUB_RETRY_MAX_ATTEMPTS} attempts"))
+        });
+        report_unexpected(
+            &server,
+            "pr_description_timeout_is_an_error",
+            request_timeout,
+            mock_delay,
+            elapsed,
+            GITHUB_RETRY_MAX_ATTEMPTS,
+            timed_out_every_attempt,
+        )
+        .await;
+
+        let error = result.expect_err("a delayed GitHub response must not degrade to no description");
 
         assert!(error.downcast_ref::<GithubApiTimeout>().is_some());
         let message = error.to_string();
