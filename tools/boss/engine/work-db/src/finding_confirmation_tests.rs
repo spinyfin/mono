@@ -1147,3 +1147,24 @@ fn routing_kill_switch_restores_followup_filing_when_a_scope_card_is_presented()
     assert_eq!(filed.len(), 1);
     assert!(!filed[0].autostart);
 }
+
+#[test]
+fn evidence_display_preserves_citations_and_replaces_only_complete_record_ids() {
+    let citations = "src/task_status_audit.rs:40 candidate_tasks.rs:150 run_done; the guard is kept at foo.rs:12; unreviewed code, task_, run_, rev_, proj_";
+    assert_eq!(display_worker_evidence(citations).as_deref(), Some(citations));
+    let rows = vec![OwedRejection {
+        finding_id: "C1".into(),
+        severity: "critical".into(),
+        disposition: "rejected_premise".into(),
+        evidence: citations.into(),
+        review_round: 1,
+    }];
+    assert!(decision_explanation(&rows, &HashMap::new()).contains(citations));
+    for id in ["cand_ab12_cd34", "gap_ab12_cd34", "task_ab12_cd34", "exec_ab12_cd34"] {
+        let text = format!("See {id}, candidate_tasks.rs:150; the guard is kept at foo.rs:12.");
+        let shown = display_worker_evidence(&text).unwrap();
+        assert!(!shown.contains(id));
+        assert!(shown.contains("[internal record reference omitted]"));
+        assert!(shown.contains("candidate_tasks.rs:150; the guard is kept at foo.rs:12."));
+    }
+}
