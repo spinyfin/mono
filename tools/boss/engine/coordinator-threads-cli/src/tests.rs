@@ -6,7 +6,7 @@ use boss_protocol::{
 };
 use boss_work_db::{
     COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION, CoordinatorHistoryItemInput, CoordinatorHistorySessionInput,
-    CoordinatorHistoryTurnInput, PRODUCT_SOURCE_EXPLICIT,
+    CoordinatorHistoryTurnInput, PRODUCT_SOURCE_EXPLICIT, WorkDbTestCreators,
 };
 
 fn fixture() -> (tempfile::TempDir, WorkDb) {
