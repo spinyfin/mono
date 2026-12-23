@@ -43,7 +43,8 @@ reclaiming merged bookmarks. Recovery flags (`--allow-dirty`,
 or quarantined instead of being silently wiped. `pr create` pushes the
 current `jj` bookmark and opens a GitHub PR via `gh`; it is safe to call
 again for a branch that already has an open PR — it returns that PR's
-URL (`action: "already_exists"`) instead of pushing again or erroring, so
+URL (`action: "already_exists"`) instead of pushing again or erroring (the
+text output then ends `nothing pushed`, as for a no-op push), so
 a caller killed by its own timeout mid-push can retry without ceremony.
 `pr update` pushes new commits to an existing PR (erroring if none does);
 both resolve the GitHub remote and verify the push the same way. A single

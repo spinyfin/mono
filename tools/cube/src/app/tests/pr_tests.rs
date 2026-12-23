@@ -879,7 +879,7 @@ fn pr_create_is_idempotent_when_pr_already_exists() {
     assert_eq!(
         result.message,
         format!(
-            "https://github.com/spinyfin/mono/pull/7\nhead {}",
+            "https://github.com/spinyfin/mono/pull/7\nhead {}\nnothing pushed",
             result.payload["head"].as_str().unwrap()
         )
     );

@@ -778,8 +778,12 @@ fn describe_head_update(event: &mut WorkItemHistoryEvent, rows: &[HistoryAuditRo
     if let Some(url) = pr_url {
         event.title = format!("{}: {}", event.title, short_pr_label(url));
     }
-    let published =
-        timeline::publication_of(rows, head).and_then(|row| parse_timestamp_or_record_bad(&row.changed_at).0);
+    // A head cannot have been published after Boss saw it: such a record came
+    // from a command that pushed nothing.
+    let noticed = event.occurred_at_epoch_s;
+    let published = timeline::publication_of(rows, head)
+        .and_then(|row| parse_timestamp_or_record_bad(&row.changed_at).0)
+        .filter(|ts| noticed.is_none_or(|noticed| ts.epoch_s <= noticed));
     let note = match published {
         Some(ts) => {
             if let Some(noticed) = &event.occurred_at_rfc3339 {

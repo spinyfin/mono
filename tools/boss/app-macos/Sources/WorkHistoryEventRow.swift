@@ -89,6 +89,14 @@ struct WorkHistoryEventRow: View {
                             .help(item.help ?? "")
                     }
                     field("Event", event.id)
+                    ForEach(Array(Self.mergeRecords(for: event).enumerated()), id: \.offset) { index, record in
+                        Divider().gridCellUnsizedAxes(.horizontal)
+                        field("Record \(index + 1)", record.summary)
+                        ForEach(Array(record.fields.enumerated()), id: \.offset) { _, item in
+                            field(item.label, item.value)
+                                .help(item.help ?? "")
+                        }
+                    }
                 }
             }
             .textSelection(.enabled)
@@ -97,6 +105,34 @@ struct WorkHistoryEventRow: View {
         .font(.caption)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+
+    /// The merge ledger rows folded into `event`, in recorded order.
+    static func mergeRecords(
+        for event: WorkItemHistoryEvent,
+        calendar: Calendar = .current
+    ) -> [(summary: String, fields: [(label: String, value: String, help: String?)])] {
+        guard case let .array(records)? = event.metadata[mergeRecordsKey] else { return [] }
+        return records.compactMap { value in
+            guard case let .object(record) = value else { return nil }
+            var fields: [(label: String, value: String, help: String?)] = []
+            if let time = record["time"]?.int64.flatMap({ FriendlyDate.parse(epochSeconds: $0) }) {
+                fields.append(("Time", FriendlyDate.format(time, calendar: calendar, includeTodayLabel: true),
+                               FriendlyDate.absolute(time, calendar: calendar)))
+            }
+            for (label, key) in [
+                ("Actor", "actor"), ("Reason", "reason"), ("Details", "detail"), ("Basis", "basis"),
+                ("Audit id", "audit_id"), ("Intent id", "intent_id"), ("Head SHA", "head_sha"),
+                ("Surface", "surface"), ("Origin", "origin"), ("Decision id", "decision_id"),
+                ("Policy digest", "policy_digest"),
+            ] {
+                if let text = record[key]?.text, !text.isEmpty { fields.append((label, text, nil)) }
+            }
+            let name = record["event"]?.text ?? "unknown"
+            return (name.replacingOccurrences(of: "_", with: " ").capitalized, fields)
+        }
+    }
+
+    private static let mergeRecordsKey = "merge_records"
 
     static func metadataFields(
         for event: WorkItemHistoryEvent,
@@ -114,7 +150,7 @@ struct WorkHistoryEventRow: View {
                 help: FriendlyDate.absolute(lastActivity, calendar: calendar)
             ))
         }
-        for key in event.metadata.keys.sorted() where key != "folds_into_finish" {
+        for key in event.metadata.keys.sorted() where key != "folds_into_finish" && key != mergeRecordsKey {
             if lastActivity != nil && (key == "last_activity_epoch_s" || key == "last_activity_rfc3339") {
                 continue
             }

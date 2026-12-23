@@ -986,9 +986,10 @@ fn publication_payload(action: &str, url: &str, number: Option<u64>, head: impl 
 
 /// Default (non-`--json`) publication output: the PR URL on the first line
 /// and a `head <sha>` line so PostToolUse capture can announce the push
-/// without an optional flag.
+/// without an optional flag. A command that pushed nothing says so, so that
+/// its time is not taken for when the head was published.
 fn publication_result(url: String, payload: serde_json::Value) -> Result<RunResult> {
-    let message = match payload
+    let mut message = match payload
         .get("head")
         .and_then(|head| head.as_str())
         .map(str::trim)
@@ -997,6 +998,10 @@ fn publication_result(url: String, payload: serde_json::Value) -> Result<RunResu
         Some(head) => format!("{url}\nhead {head}"),
         None => url,
     };
+    let action = payload.get("action").and_then(|action| action.as_str());
+    if matches!(action, Some("already_exists" | "noop")) {
+        message.push_str("\nnothing pushed");
+    }
     RunResult::new(message, payload)
 }
 

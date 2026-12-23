@@ -290,6 +290,30 @@ final class WorkItemHistoryTests: XCTestCase {
         XCTAssertEqual(WorkItemHistoryPresentation.duration(3660), "1h 1m")
     }
 
+    func testExpandedDetailsKeepEveryCombinedLedgerRow() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        func record(_ id: Int, _ time: Int64, _ basis: String, _ intent: String) -> HistoryDetailValue {
+            .object([
+                "audit_id": .number(Double(id)), "time": .number(Double(time)), "event": .string("merged"),
+                "basis": .string(basis), "intent_id": .string(intent),
+            ])
+        }
+        var merged = event("merged", at: 1_797_264_000)
+        merged.metadata["merge_records"] = .array([
+            record(1, 1_797_264_000, "first_path", "intent-a"),
+            record(2, 1_797_264_007, "second_path", "intent-b"),
+        ])
+        let records = WorkHistoryEventRow.mergeRecords(for: merged, calendar: calendar)
+        XCTAssertEqual(records.map(\.summary), ["Merged", "Merged"])
+        for label in ["Audit id", "Basis", "Intent id"] {
+            let values = records.map { $0.fields.first { $0.label == label }?.value }
+            XCTAssertEqual(Set(values).count, 2, label)
+        }
+        XCTAssertEqual(Set(records.map { $0.fields.first { $0.label == "Time" }?.help }).count, 2)
+        XCTAssertFalse(WorkHistoryEventRow.metadataFields(for: merged).contains { $0.label.contains("Merge") })
+    }
+
     func testWireMetadataPreservesNestedValuesAndUnknownEventKinds() throws {
         let raw: [String: Any] = [
             "id": "new-event", "work_item_id": "root", "kind": "future_event", "title": "Something happened",

@@ -1,17 +1,18 @@
 //! Folds the merge ledger's rows into the few things that happened: a request,
-//! its stay in the merge queue, and how it ended. Internal steps stay readable
-//! under `merge_steps` on the event they were folded into.
+//! its stay in the merge queue, and how it ended. Every row stays readable as a
+//! record under `merge_records` on the event it was folded into.
 
 use std::collections::HashMap;
 
 use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 use boss_protocol::{WorkItemHistoryEvent, WorkItemHistoryEventKind as Kind};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{format_duration, humanize_code, short_pr_label};
 
-/// A wait, or a gap between request and merge, shorter than this did not last.
+/// A wait shorter than this did not last.
 const LASTING_SECS: i64 = 60;
+const RECORDS: &str = "merge_records";
 
 /// Where a request's events sit in the output.
 #[derive(Default)]
@@ -37,7 +38,17 @@ struct Request {
     entries: Entries,
     seen: Seen,
     merged_at: Option<i64>,
+    open: Open,
+    /// Boss holds a standing request, which records its own end.
+    accepted: bool,
+}
+
+/// Rows held until what follows them says how to show them.
+#[derive(Default)]
+struct Open {
     wait: Option<(String, WorkItemHistoryEvent)>,
+    /// A retired merge submission that nothing has followed yet.
+    stopped: Option<(String, WorkItemHistoryEvent)>,
 }
 
 #[derive(Default)]
@@ -73,24 +84,44 @@ fn named(what: String, pr_url: &str) -> String {
     }
 }
 
-fn step_text(event: &WorkItemHistoryEvent) -> String {
-    let mut step = humanize_code(text(event, "merge_event").unwrap_or("unknown"));
-    if let Some(reason) = text(event, "reason_code") {
-        step.push_str(&format!(" ({})", humanize_code(reason)));
+/// Everything one ledger row said, kept whatever event it ends up in.
+fn record(event: &WorkItemHistoryEvent) -> Value {
+    let mut record = Map::new();
+    for (name, key) in [
+        ("audit_id", "audit_id"),
+        ("event", "merge_event"),
+        ("reason", "reason_code"),
+        ("basis", "basis"),
+        ("intent_id", "intent_id"),
+        ("head_sha", "head_sha"),
+        ("surface", "surface"),
+        ("origin", "origin"),
+        ("decision_id", "decision_id"),
+        ("policy_digest", "policy_digest"),
+    ] {
+        if let Some(value) = event.metadata.get(key).filter(|v| !v.is_null()) {
+            record.insert(name.into(), value.clone());
+        }
+    }
+    if let Some(time) = event.occurred_at_epoch_s {
+        record.insert("time".into(), json!(time));
+    }
+    if let Some(actor) = &event.actor {
+        record.insert("actor".into(), json!(actor));
     }
     if let Some(detail) = event.detail.as_deref().filter(|d| !d.is_empty()) {
-        step.push_str(&format!(": {detail}"));
+        record.insert("detail".into(), json!(detail));
     }
-    step
+    Value::Object(record)
 }
 
 fn add_step(host: &mut WorkItemHistoryEvent, step: &WorkItemHistoryEvent) {
     for (key, value) in &step.metadata {
         host.metadata.entry(key.clone()).or_insert_with(|| value.clone());
     }
-    let steps = host.metadata.entry("merge_steps".into()).or_insert_with(|| json!([]));
-    if let Some(steps) = steps.as_array_mut() {
-        steps.push(json!(step_text(step)));
+    let records = host.metadata.entry(RECORDS.into()).or_insert_with(|| json!([]));
+    if let Some(records) = records.as_array_mut() {
+        records.push(record(step));
     }
 }
 
@@ -111,10 +142,10 @@ fn wait_subject(reason: &str) -> Option<&'static str> {
 impl Folder {
     /// Append `event` as its own entry, listing itself as its first step.
     fn push(&mut self, mut event: WorkItemHistoryEvent, kind: Kind, title: String) -> usize {
-        let step = step_text(&event);
+        let record = record(&event);
         event.kind = kind;
         event.title = title;
-        event.metadata.insert("merge_steps".into(), json!([step]));
+        event.metadata.insert(RECORDS.into(), json!([record]));
         self.out.push(Some(event));
         self.out.len() - 1
     }
@@ -159,7 +190,7 @@ impl Folder {
 
     /// End an open wait at `until`: its own entry if it lasted, else a step.
     fn close_wait(&mut self, r: usize, pr: &str, until: Option<i64>, ongoing: bool) {
-        let Some((reason, event)) = self.requests[r].wait.take() else {
+        let Some((reason, event)) = self.requests[r].open.wait.take() else {
             return;
         };
         let lasted = event.occurred_at_epoch_s.zip(until).map(|(start, end)| end - start);
@@ -210,13 +241,29 @@ impl Folder {
             E::Accepted | E::Enqueued | E::MergeAttempted => ended,
             _ => false,
         };
+        // The request being replaced keeps the wait it was in.
+        if fresh && let Some(&replaced) = self.current.get(&pr) {
+            self.close_wait(replaced, &pr, event.occurred_at_epoch_s, false);
+        }
         let r = self.request(&pr, fresh);
+        // Anything that moves the merge on shows a retired submission was a step.
         if !matches!(
             name,
-            E::Accepted | E::OwnerOverride | E::AttemptRecorded | E::QueueState
+            E::Accepted | E::OwnerOverride | E::Deferred | E::ConfirmationRequired | E::DisarmFailed
+        ) && let Some((_, stopped)) = self.requests[r].open.stopped.take()
+        {
+            self.absorb(r, &pr, stopped);
+        }
+        if !matches!(
+            name,
+            E::Accepted | E::OwnerOverride | E::AttemptRecorded | E::QueueState | E::AttemptEnded
         ) {
-            let same_wait =
-                name == E::Deferred && self.requests[r].wait.as_ref().is_some_and(|(open, _)| *open == reason);
+            let same_wait = name == E::Deferred
+                && self.requests[r]
+                    .open
+                    .wait
+                    .as_ref()
+                    .is_some_and(|(open, _)| *open == reason);
             if !same_wait {
                 self.close_wait(r, &pr, event.occurred_at_epoch_s, false);
             }
@@ -230,16 +277,20 @@ impl Folder {
                     None => self.ask(r, &pr, event),
                 }
             }
-            E::Accepted | E::OwnerOverride | E::MergeAttempted => self.absorb(r, &pr, event),
+            E::Accepted => {
+                self.requests[r].accepted = true;
+                self.absorb(r, &pr, event);
+            }
+            E::OwnerOverride | E::MergeAttempted => self.absorb(r, &pr, event),
             E::AttemptRecorded | E::QueueState => {
                 self.requests[r].seen.used_trunk_queue = true;
                 self.absorb(r, &pr, event);
             }
             E::Deferred => {
-                if self.requests[r].wait.is_some() {
+                if self.requests[r].open.wait.is_some() {
                     self.absorb(r, &pr, event);
                 } else {
-                    self.requests[r].wait = Some((reason, event));
+                    self.requests[r].open.wait = Some((reason, event));
                 }
             }
             E::Enqueued => {
@@ -274,7 +325,11 @@ impl Folder {
                     }
                 }
             }
-            E::Cleared | E::AttemptEnded => {
+            E::AttemptEnded if ended || self.merged.contains_key(&pr) => self.absorb(r, &pr, event),
+            // Retiring a submission leaves the request standing: it may be
+            // re-armed, and the request records its own end.
+            E::AttemptEnded => self.requests[r].open.stopped = Some((reason, event)),
+            E::Cleared => {
                 let replaced = matches!(reason.as_str(), "new_request" | "superseded");
                 if ended || replaced || self.requests[r].entries.host.is_none() && self.merged.contains_key(&pr) {
                     self.absorb(r, &pr, event);
@@ -307,45 +362,56 @@ impl Folder {
             self.close_wait(r, &pr, Some(now_epoch_s), true);
         }
         for r in 0..self.requests.len() {
+            self.settle_stopped(r);
             let request = &self.requests[r];
-            let (Some(asked), queued, merged_at) = (request.entries.asked, request.entries.queued, request.merged_at)
-            else {
+            let Some(asked) = request.entries.asked else {
                 continue;
             };
-            let (used_trunk_queue, stopped_short) = (request.seen.used_trunk_queue, request.seen.stopped_short);
-            let Some(event) = self.out[asked].as_ref() else {
+            let unqueued = request.entries.queued.is_none() && request.merged_at.is_none();
+            let how = if request.seen.stopped_short && unqueued {
+                ""
+            } else {
+                " when ready"
+            };
+            let Some(event) = self.out[asked].as_mut() else {
                 continue;
             };
-            let immediately = !used_trunk_queue
-                && event
-                    .occurred_at_epoch_s
-                    .zip(merged_at)
-                    .is_some_and(|(asked, merged)| merged - asked < LASTING_SECS);
             let verb = match event.actor.as_deref() {
                 Some("human") => "You asked to merge",
                 Some("engine") => "Boss started a merge",
                 _ => "Merge requested",
             };
-            let how = match (immediately, stopped_short && queued.is_none() && merged_at.is_none()) {
-                (true, _) => " now",
-                (false, true) => "",
-                (false, false) => " when ready",
-            };
             let pr = pr_of(event);
-            if let Some(event) = self.out[asked].as_mut() {
-                event.title = named(format!("{verb}{how}"), &pr);
-            }
-            // A merge that went straight through never sat in a queue.
-            if immediately
-                && let Some(queued) = queued.and_then(|index| self.out[index].take())
-                && let Some(host) = self.out[asked].as_mut()
-                && let (Some(Value::Array(into)), Some(Value::Array(from))) =
-                    (host.metadata.get_mut("merge_steps"), queued.metadata.get("merge_steps"))
-            {
-                into.extend(from.iter().cloned());
+            event.title = named(format!("{verb}{how}"), &pr);
+        }
+        let mut events: Vec<_> = self.out.into_iter().flatten().collect();
+        for event in &mut events {
+            if let Some(Value::Array(records)) = event.metadata.get_mut(RECORDS) {
+                records.sort_by_key(|record| record["audit_id"].as_i64());
             }
         }
-        self.out.into_iter().flatten().collect()
+        events
+    }
+
+    /// A retirement nothing followed is shown only where no standing request
+    /// will say how things ended, or the merge queue gave the PR up.
+    fn settle_stopped(&mut self, r: usize) {
+        let Some((reason, event)) = self.requests[r].open.stopped.take() else {
+            return;
+        };
+        let seen = &self.requests[r].seen;
+        let pr = pr_of(&event);
+        if self.requests[r].accepted && !seen.used_trunk_queue {
+            self.absorb(r, &pr, event);
+            return;
+        }
+        let what = if seen.used_trunk_queue {
+            "Merge queue attempt stopped"
+        } else {
+            "Merge attempt stopped"
+        };
+        let title = named(format!("{what} ({})", humanize_code(&reason)), &pr);
+        self.separate(r, event, Kind::MergeEnded, title);
     }
 }
 

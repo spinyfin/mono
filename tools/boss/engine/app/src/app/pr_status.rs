@@ -648,6 +648,19 @@ pub fn parse_published_announcement(output: &str) -> Option<PublishedAnnouncemen
     Some(PublishedAnnouncement { sha, pr_url })
 }
 
+/// Whether a `cube pr` command reported a head without pushing anything, so
+/// its time is not when that head was published.
+pub fn publication_pushed_nothing(output: &str) -> bool {
+    let trimmed = output.trim();
+    let json = trimmed
+        .find('{')
+        .zip(trimmed.rfind('}'))
+        .filter(|(start, end)| end > start)
+        .and_then(|(start, end)| serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]).ok());
+    let action = json.as_ref().and_then(|value| value.get("action")?.as_str());
+    matches!(action, Some("already_exists" | "noop")) || trimmed.lines().any(|line| line.trim() == "nothing pushed")
+}
+
 /// Announce a publication's head for the PR it actually published. Ignores
 /// read-only `gh pr view|list|edit` output and unverified SHA-shaped text.
 /// Returns the announced head.

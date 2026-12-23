@@ -163,6 +163,7 @@ enum WorkHistoryCaptureFixture {
         if state.hasPrefix("history-merge") {
             events = mergeEvents(task: task, morning: morning, links: (pr, transcript),
                                  before: state.hasSuffix("before"))
+            if state == "history-merge-details" { events = events.filter { $0.id == "event-8" } }
         }
         let runs = state == "history-empty" ? 0
             : state == "history-single" ? 1
@@ -190,8 +191,9 @@ enum WorkHistoryCaptureFixture {
         links: (pr: WorkItemHistoryLink, transcript: WorkItemHistoryLink), before: Bool
     ) -> [WorkItemHistoryEvent] {
         var events: [WorkItemHistoryEvent] = []
+        var recorded = 0
         func append(_ kind: String, _ title: String, at minute: Int64, detail: String? = nil,
-                    run: (id: String, kind: String)? = nil, steps: [String] = []) {
+                    run: (id: String, kind: String)? = nil, rows: [(event: String, reason: String)] = []) {
             var metadata: [String: HistoryDetailValue] = [:]
             if let run {
                 metadata = ["execution_id": .string(run.id), "run_id": .string("run-" + run.id),
@@ -200,7 +202,19 @@ enum WorkHistoryCaptureFixture {
                     metadata["folds_into_finish"] = .bool(true)
                 }
             }
-            if !steps.isEmpty { metadata["merge_steps"] = .array(steps.map(HistoryDetailValue.string)) }
+            if !rows.isEmpty {
+                metadata["merge_records"] = .array(rows.map { row in
+                    recorded += 1
+                    let pressed = row.event == "requested"
+                    return .object([
+                        "audit_id": .number(Double(recorded)), "event": .string(row.event),
+                        "reason": .string(row.reason), "time": .number(Double(morning + minute * 60)),
+                        "actor": .string(pressed ? "human" : "engine"),
+                        "basis": .string(pressed ? "handle_merge_when_ready" : "merge_intent_audit"),
+                        "intent_id": .string("intent-fixture"), "head_sha": .string("85b42b5aaaa111"),
+                    ])
+                })
+            }
             events.append(WorkItemHistoryEvent(
                 id: "event-\(events.count)", workItemId: task.id, kind: kind, title: title,
                 links: run == nil ? [links.pr] : [links.transcript], metadata: metadata,
@@ -231,10 +245,12 @@ enum WorkHistoryCaptureFixture {
             append("pr_merged", "Pull request merged", at: 194)
         } else {
             append("merge_requested", "You asked to merge when ready: PR #4879", at: 173,
-                   steps: ["requested (merge when ready)", "merge attempted (direct merge)"])
+                   rows: [("requested", "merge_when_ready"), ("merge_attempted", "direct_merge"),
+                          ("accepted", "active")])
             append("merge_queued", "Added to the merge queue: PR #4879", at: 173,
-                   steps: ["enqueued (github accepted)", "accepted", "deferred (waiting for queue)"])
-            append("pr_merged", "Pull request merged: PR #4879", at: 194, steps: ["merged", "merged"])
+                   rows: [("enqueued", "github_accepted"), ("deferred", "waiting_for_queue")])
+            append("pr_merged", "Pull request merged: PR #4879", at: 194,
+                   rows: [("merged", "merged"), ("merged", "merged")])
         }
         return events
     }

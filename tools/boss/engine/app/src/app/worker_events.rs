@@ -1120,6 +1120,7 @@ async fn dispatch_live_worker_state_outcome(
                             &candidates,
                         );
                         if let Some(sha) = published
+                            && !pr_status::publication_pushed_nothing(&feed.output_text)
                             && server_state
                                 .feature_flags
                                 .is_enabled(boss_feature_flags::WORK_ITEM_HISTORY_PLAIN_TIMELINE_FLAG)
