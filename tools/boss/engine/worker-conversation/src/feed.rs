@@ -84,6 +84,11 @@ impl Feed {
         }
     }
 
+    /// The latest lookup, with every credential seen so far.
+    pub(crate) fn info(&self) -> &RunInfo {
+        &self.info
+    }
+
     /// Takes a fresh lookup of the run. A credential not seen before may
     /// already be in what was read, so the history is read again, as it is when
     /// the directory the files must stay inside changes. Earlier

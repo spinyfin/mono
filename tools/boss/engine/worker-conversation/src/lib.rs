@@ -13,16 +13,29 @@ mod translate;
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use boss_protocol::WorkerConversationView;
+use boss_transcript_tail::raw::{self, Cursor};
 
 use crate::feed::Feed;
 
 /// Ticks between lookups of a watched run's status.
 const LOOKUP_EVERY: u32 = 5;
+
+/// Longest credential file read.
+const CREDENTIAL_BYTES: usize = 64 << 10;
+
+/// The credential in `path`, a file a run was launched with, for
+/// [`RunInfo::secrets`]. The file sits where the worker can reach it, so it is
+/// read like the journal: no links, and a bounded amount.
+pub fn read_launch_credential(path: &Path) -> Option<String> {
+    let chunk = raw::read_contained_sync(path, path.parent(), &Cursor::default(), CREDENTIAL_BYTES).ok()?;
+    let text = String::from_utf8(chunk.data).ok()?;
+    Some(text.trim().to_owned()).filter(|credential| !credential.is_empty())
+}
 
 /// What the engine knows about a run.
 #[derive(Debug, Clone)]
@@ -105,12 +118,14 @@ impl<S: RunSource> ConversationHub<S> {
         let shared = lock(&self.watched).get(run_id).cloned();
         let (source, limits, run_id) = (self.source.clone(), self.limits, run_id.to_owned());
         let read = move || {
-            let info = source.lookup(&run_id)?;
+            let mut info = source.lookup(&run_id)?;
             let live = info.live;
             if let Some(shared) = shared {
                 let mut slot = lock(&shared);
                 let feed = slot.get_or_insert_with(|| Feed::new(info.clone(), limits, None));
                 feed.set_info(info.clone());
+                // Including the credentials this reading has seen before.
+                info = feed.info().clone();
                 feed.refresh().map_err(unreadable)?;
                 if before_seq.is_none() || !feed.dropped_older() {
                     return finish(feed, before_seq, limit, live);

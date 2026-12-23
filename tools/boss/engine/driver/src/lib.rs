@@ -1883,8 +1883,12 @@ pub enum PaneConversation {
     TerminalInterface,
     /// The pane process prints nothing, so the engine serves the conversation
     /// from the run's ACP journal. `None` when the run's journal cannot be
-    /// located.
-    ConversationFeed { journal: Option<std::path::PathBuf> },
+    /// located. `launch_credential` is the file holding the credential this
+    /// run was launched with, for as long as the driver keeps it.
+    ConversationFeed {
+        journal: Option<std::path::PathBuf>,
+        launch_credential: Option<std::path::PathBuf>,
+    },
 }
 
 /// An agent driver: the abstraction layer between Boss and a coding-agent CLI.

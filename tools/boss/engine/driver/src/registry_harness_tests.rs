@@ -125,7 +125,7 @@ fn every_registered_driver_gives_its_pane_a_readable_conversation() {
             crate::PaneConversation::TerminalInterface => {
                 assert!(!hosted, "{name} is agent-hosted, so its pane has no terminal interface");
             }
-            crate::PaneConversation::ConversationFeed { journal } => {
+            crate::PaneConversation::ConversationFeed { journal, .. } => {
                 assert!(journal.is_some(), "{name} declares a feed without a journal to read");
             }
         }

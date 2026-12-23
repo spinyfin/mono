@@ -1065,11 +1065,9 @@ async fn coordinator_missing_thread_tag_does_not_abort_other_turns() {
     );
 }
 
-#[tokio::test]
-async fn worker_conversation_is_app_only_and_follows_the_runs_journal() {
-    use std::io::Write as _;
-
-    let (state, _dir) = test_server_state();
+/// A started opencode execution, its journal path and the file its launch
+/// credential is kept in.
+fn opencode_run(state: &TestServer) -> (String, std::path::PathBuf, std::path::PathBuf) {
     let product = create_test_product(&state.work_db);
     let chore = boss_work_db::test_support::create_test_chore(&state.work_db, product.id, "Watch me");
     let execution = boss_work_db::test_support::create_execution_started_now(&state.work_db, &chore.id);
@@ -1082,14 +1080,59 @@ async fn worker_conversation_is_app_only_and_follows_the_runs_journal() {
         .work_db
         .set_driver_runtime_state(&execution, Some(&runtime))
         .unwrap();
-    let Some(boss_engine_driver::PaneConversation::ConversationFeed { journal: Some(journal) }) =
-        boss_engine_driver::DriverRegistry::shared()
-            .require_for_runtime_state("bedrock", Some(&runtime))
-            .unwrap()
-            .pane_conversation(&execution)
+    let Some(boss_engine_driver::PaneConversation::ConversationFeed {
+        journal: Some(journal),
+        launch_credential: Some(credential),
+    }) = boss_engine_driver::DriverRegistry::shared()
+        .require_for_runtime_state("bedrock", Some(&runtime))
+        .unwrap()
+        .pane_conversation(&execution)
     else {
         panic!("an opencode run serves a conversation feed");
     };
+    (execution, journal, credential)
+}
+
+#[tokio::test]
+async fn a_finished_runs_launch_credential_stays_redacted_after_rotation() {
+    let (state, _dir) = test_server_state();
+    let (execution, journal, credential) = opencode_run(&state);
+    // The Settings token is some other value by now.
+    let launched = "launch-token-before-rotation";
+    for path in [&journal, &credential] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    std::fs::write(&credential, launched).unwrap();
+    let prompt = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+        "params": {"sessionId": "s", "prompt": [{"type": "text", "text": format!("use {launched}")}]}});
+    let record = serde_json::json!({"seq": 1, "ts_ms": 1, "dir": "to_agent", "line": prompt.to_string()});
+    std::fs::write(&journal, format!("{record}\n")).unwrap();
+    state.work_db.cancel_execution(&execution).unwrap();
+
+    let (engine, client) = tokio::net::UnixStream::pair().unwrap();
+    let connection = tokio::spawn(handle_frontend_connection(engine, state.clone(), None));
+    let (reader, mut writer) = client.into_split();
+    let mut reader = tokio::io::BufReader::new(reader).lines();
+    thread_socket_request(
+        &mut reader,
+        &mut writer,
+        "register",
+        serde_json::json!({"type": "register_app_session"}),
+    )
+    .await;
+    let read = serde_json::json!({"type": "worker_conversation", "run_id": execution});
+    let (page, _) = thread_socket_request(&mut reader, &mut writer, "read", read).await;
+    let items = page["view"]["items"].to_string();
+    assert!(items.contains("[redacted]") && !items.contains(launched), "{page}");
+    connection.abort();
+}
+
+#[tokio::test]
+async fn worker_conversation_is_app_only_and_follows_the_runs_journal() {
+    use std::io::Write as _;
+
+    let (state, _dir) = test_server_state();
+    let (execution, journal, _) = opencode_run(&state);
     std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
     let mut file = std::fs::File::create(&journal).unwrap();
     let mut append = |seq: u64, dir: &str, line: serde_json::Value| {

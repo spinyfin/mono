@@ -347,6 +347,7 @@ impl AgentDriver for OpencodeBedrockDriver {
         let journal = self.progress_directory(run).ok();
         Some(PaneConversation::ConversationFeed {
             journal: journal.map(|directory| directory.join("acp-journal.jsonl")),
+            launch_credential: self.home_for_run(run).ok().map(|home| home.join("bedrock-token")),
         })
     }
 

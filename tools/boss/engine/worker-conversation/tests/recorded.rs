@@ -433,6 +433,33 @@ async fn a_rotated_credential_stays_redacted() {
     viewer.watching.store(false, Ordering::SeqCst);
 }
 
+#[tokio::test]
+async fn an_older_page_keeps_a_rotated_credential_redacted() {
+    let dir = recorded(usize::MAX);
+    let old = "launch-token-before-rotation";
+    let journal = JOURNAL.replace("Exercise the root and subagent contract.", old);
+    std::fs::write(dir.path().join("acp-journal.jsonl"), journal).unwrap();
+    let mut live = source(dir.path());
+    live.live = true;
+    let current = Arc::new(Mutex::new(old.to_owned()));
+    // Too small a window to still hold the first prompt.
+    let limits = Limits {
+        window_items: 3,
+        ..Default::default()
+    };
+    let engine = Arc::new(ConversationHub::new(Rotating(live, current.clone()), limits));
+    let viewer = Viewer::default();
+    viewer.watching.store(true, Ordering::SeqCst);
+    engine.follow(RUN, viewer.clone());
+    assert!(engine.page(RUN, None, None).await.has_older);
+
+    *current.lock().unwrap() = "launch-token-after-rotation".to_owned();
+    // The first prompt is journal record 6.
+    let older = serde_json::to_string(&engine.page(RUN, Some(7), None).await).unwrap();
+    assert!(older.contains("[redacted]") && !older.contains(old), "{older}");
+    viewer.watching.store(false, Ordering::SeqCst);
+}
+
 fn throttle(ts_ms: u64, call: &str, status: u16, backoff_ms: u64) -> String {
     format!(
         "{}\n",

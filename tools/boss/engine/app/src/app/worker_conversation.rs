@@ -7,7 +7,9 @@
 use std::sync::Weak;
 
 use boss_engine_driver::PaneConversation;
-use boss_engine_worker_conversation::{ConversationHub, RunInfo, RunSource, ViewSink, unavailable};
+use boss_engine_worker_conversation::{
+    ConversationHub, RunInfo, RunSource, ViewSink, read_launch_credential, unavailable,
+};
 use boss_feature_flags::WORKER_CONVERSATION_FEED_FLAG;
 use boss_protocol::{WorkerConversationView, worker_conversation_topic};
 
@@ -30,7 +32,10 @@ impl RunSource for Runs {
         let driver = boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, run_id);
         let conversation = driver.as_ref().and_then(|driver| driver.pane_conversation(run_id));
         match conversation {
-            Some(PaneConversation::ConversationFeed { journal: Some(journal) }) => Ok(RunInfo {
+            Some(PaneConversation::ConversationFeed {
+                journal: Some(journal),
+                launch_credential,
+            }) => Ok(RunInfo {
                 journal,
                 root: driver
                     .map(|driver| driver.transcript_containment_root(run_id))
@@ -39,7 +44,13 @@ impl RunSource for Runs {
                     .flatten(),
                 status: execution.status.as_str().to_owned(),
                 live: !execution.status.is_terminal(),
-                secrets: boss_engine_driver::read_bedrock_bearer_token().into_iter().collect(),
+                // The one the run started with, and the current one in case
+                // the run has seen it since.
+                secrets: launch_credential
+                    .and_then(|path| read_launch_credential(&path))
+                    .into_iter()
+                    .chain(boss_engine_driver::read_bedrock_bearer_token())
+                    .collect(),
             }),
             Some(PaneConversation::TerminalInterface) => {
                 Err("this run's pane shows the agent's own terminal interface".to_owned())
