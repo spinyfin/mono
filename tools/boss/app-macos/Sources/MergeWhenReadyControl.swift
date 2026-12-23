@@ -6,6 +6,30 @@ enum MergeWhenReadyConsent {
     static let confirmTitle = "Confirm Merge When Ready"
     static let message = "This will queue the PR for merging once all required checks pass. This action cannot be undone."
 
+    /// Confirmation copy for a merge request. When a design plan is awaiting
+    /// merge approval, states what Merge approves, the plan size, and every
+    /// verbatim scope decision so surfaces without an inline disclosure card
+    /// (such as the board card footer) still show what the owner is approving.
+    static func message(for designPlanSignoff: WorkDesignPlanSignoff?) -> String {
+        guard let signoff = designPlanSignoff, signoff.state == .pendingMerge else {
+            return message
+        }
+        var sections = [
+            signoff.approvalStatement,
+            "Plan size: \(signoff.sizeSummary)",
+        ]
+        if let sizeNote = signoff.sizeNote?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sizeNote.isEmpty {
+            sections.append(sizeNote)
+        }
+        if !signoff.scopeDecisions.isEmpty {
+            let items = signoff.scopeDecisions.enumerated().map { "\($0.offset + 1). \($0.element)" }
+            sections.append("Scope decisions:\n" + items.joined(separator: "\n"))
+        }
+        sections.append(message)
+        return sections.joined(separator: "\n\n")
+    }
+
     /// One line in the merge-request diagnostics log.
     static func record(_ event: String, workItemID: String?, surface: String, _ extra: [String: Any] = [:]) {
         var body: [String: Any] = ["work_item_id": workItemID ?? "", "surface": surface]
@@ -39,12 +63,15 @@ struct MergeWhenReadyControl: View {
     /// action; `WorkItemMergeAction` records it as a blocked press instead.
     var workItemID: String? = nil
     var surface = "unknown"
+    var designPlanSignoff: WorkDesignPlanSignoff? = nil
     var onPresentConfirmation: () -> Void = {}
-    var onConfirm: () -> Void
+    var onConfirmWithSignoff: ((WorkDesignPlanSignoff?) -> Void)? = nil
+    var onConfirm: () -> Void = {}
 
     @State private var showConfirmation = false
     @State private var dialogAnswered = false
     @State private var clickID = ""
+    @State private var capturedDesignPlanSignoff: WorkDesignPlanSignoff? = nil
 
     private func record(_ event: String, _ extra: [String: Any] = [:]) {
         var fields = extra
@@ -81,15 +108,20 @@ struct MergeWhenReadyControl: View {
         ) {
             Button(MergeWhenReadyConsent.confirmTitle) {
                 dialogAnswered = true
+                let captured = capturedDesignPlanSignoff
                 record("confirmation_answer", ["dialog": "merge_when_ready", "answer": "confirm"])
-                onConfirm()
+                if let onConfirmWithSignoff {
+                    onConfirmWithSignoff(captured)
+                } else {
+                    onConfirm()
+                }
             }
             Button("Cancel", role: .cancel) {
                 dialogAnswered = true
                 record("confirmation_answer", ["dialog": "merge_when_ready", "answer": "cancel"])
             }
         } message: {
-            Text(MergeWhenReadyConsent.message)
+            Text(MergeWhenReadyConsent.message(for: capturedDesignPlanSignoff))
         }
     }
 
@@ -98,8 +130,13 @@ struct MergeWhenReadyControl: View {
         dialogAnswered = false
         record("button_clicked", input.map { ["input": $0] } ?? [:])
         if isRequesting {
-            onConfirm()
+            if let onConfirmWithSignoff {
+                onConfirmWithSignoff(designPlanSignoff)
+            } else {
+                onConfirm()
+            }
         } else {
+            capturedDesignPlanSignoff = designPlanSignoff
             showConfirmation = true
             onPresentConfirmation()
         }

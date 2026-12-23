@@ -378,6 +378,119 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         XCTAssertGreaterThan(hosting.fittingSize.width, 0)
     }
 
+    func testMergeWhenReadyConsentMessageIncludesDesignPlanDisclosures() {
+        XCTAssertEqual(MergeWhenReadyConsent.message(for: nil), MergeWhenReadyConsent.message)
+
+        let pending = WorkDesignPlanSignoff(
+            state: .pendingMerge,
+            proposalId: "prop-1",
+            reviewedPrUrl: "https://github.com/x/y/pull/1",
+            reviewedPrHeadSha: "abc1234def5678",
+            inScopeEntryCount: 3,
+            estimatedChangedFiles: 12,
+            estimatedChangedLines: 450,
+            sizeSignoffRequired: true,
+            sizeNote: "Touches three crates.",
+            sizeSummary: "3 implementation tasks (~12 files, ~450 lines)",
+            scopeDecisions: ["Decision S1: Keep flag experimental.", "Decision S2: Reuse existing table."],
+            approvalStatement: "Choosing Merge approves this 3-task plan for commit abc1234.",
+            blocksMerge: false
+        )
+        let msg = MergeWhenReadyConsent.message(for: pending)
+        XCTAssertTrue(msg.contains("Choosing Merge approves this 3-task plan for commit abc1234."))
+        XCTAssertTrue(msg.contains("Plan size: 3 implementation tasks (~12 files, ~450 lines)"))
+        XCTAssertTrue(msg.contains("Touches three crates."))
+        XCTAssertTrue(msg.contains("1. Decision S1: Keep flag experimental."))
+        XCTAssertTrue(msg.contains("2. Decision S2: Reuse existing table."))
+        XCTAssertTrue(msg.contains(MergeWhenReadyConsent.message))
+
+        var approved = pending
+        approved.state = .approved
+        XCTAssertEqual(MergeWhenReadyConsent.message(for: approved), MergeWhenReadyConsent.message)
+    }
+
+    func testBoardCardAndFooterInvalidateWhenDesignPlanSignoffChanges() {
+        let task = makeMergeTask(id: "design_card")
+        let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
+        let slice = WorkBoardCardBadgeStripSlice(snapshot: snapshot)
+        let signoffA = WorkDesignPlanSignoff(
+            state: .pendingMerge,
+            proposalId: "prop-a",
+            reviewedPrUrl: "https://github.com/x/y/pull/1",
+            reviewedPrHeadSha: "1111111",
+            inScopeEntryCount: 2,
+            estimatedChangedFiles: 8,
+            estimatedChangedLines: 200,
+            sizeSignoffRequired: true,
+            sizeSummary: "2 implementation tasks (~8 files, ~200 lines)",
+            scopeDecisions: ["S1"],
+            approvalStatement: "Approves plan A.",
+            blocksMerge: false
+        )
+        var signoffB = signoffA
+        signoffB.proposalId = "prop-b"
+        signoffB.reviewedPrHeadSha = "2222222"
+
+        XCTAssertNotEqual(
+            WorkBoardCardView(snapshot: snapshot, designPlanSignoff: signoffA),
+            WorkBoardCardView(snapshot: snapshot, designPlanSignoff: signoffB)
+        )
+        XCTAssertNotEqual(
+            WorkBoardCardFooterActions(slice: slice, designPlanSignoff: signoffA),
+            WorkBoardCardFooterActions(slice: slice, designPlanSignoff: signoffB)
+        )
+    }
+
+    func testMergeWhenReadyUsesCapturedDesignPlanConsentOverReplacedTaskPlan() throws {
+        let model = makeModel()
+        model.engine.simulateConnectedForTesting = true
+        var requests: [[String: Any]] = []
+        model.engine.outboundRecorder = { requests.append($0) }
+
+        let captured = WorkDesignPlanSignoff(
+            state: .pendingMerge,
+            proposalId: "prop-reviewed",
+            reviewedPrUrl: "https://github.com/x/y/pull/1",
+            reviewedPrHeadSha: "aaaaaaa",
+            inScopeEntryCount: 2,
+            estimatedChangedFiles: 6,
+            estimatedChangedLines: 150,
+            sizeSignoffRequired: true,
+            sizeSummary: "2 implementation tasks (~6 files, ~150 lines)",
+            scopeDecisions: ["S1"],
+            approvalStatement: "Approves reviewed plan.",
+            blocksMerge: false
+        )
+        var replaced = captured
+        replaced.proposalId = "prop-replaced"
+        replaced.reviewedPrHeadSha = "bbbbbbb"
+
+        var task = makeMergeTask(id: "design_capture")
+        task.designPlanSignoff = replaced
+        model.taskIndexByID = [task.id: task]
+
+        model.mergeWhenReady(for: task, origin: .board, consent: .captured(captured))
+        XCTAssertEqual(requests.count, 1)
+        let firstConsent = try XCTUnwrap(requests[0]["design_plan_consent"] as? [String: String])
+        XCTAssertEqual(firstConsent["proposal_id"], "prop-reviewed")
+        XCTAssertEqual(firstConsent["reviewed_head_sha"], "aaaaaaa")
+
+        // The captured consent must also survive open-revision confirmation.
+        model.handleMergeConfirmation(
+            workItemID: task.id,
+            requestID: model.mergeRequestIDsByTaskID[task.id],
+            revisions: [OpenMergeRevision(id: "rev-1", label: "rev", status: "open")]
+        )
+        model.confirmMergeRevision(
+            workItemID: task.id,
+            confirmationID: try XCTUnwrap(model.pendingMergeRevisionConfirmation?.id)
+        )
+        XCTAssertEqual(requests.count, 2)
+        let secondConsent = try XCTUnwrap(requests[1]["design_plan_consent"] as? [String: String])
+        XCTAssertEqual(secondConsent["proposal_id"], "prop-reviewed")
+        XCTAssertEqual(secondConsent["reviewed_head_sha"], "aaaaaaa")
+    }
+
     func testConfirmationAlertListsHumanStatusWithoutIdPrefix() {
         let confirmation = ChatViewModel.MergeRevisionConfirmation(
             workItemID: "root",

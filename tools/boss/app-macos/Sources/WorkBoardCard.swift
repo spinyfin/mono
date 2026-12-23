@@ -115,6 +115,9 @@ struct WorkBoardCardItem: View {
         let onMergeWhenReady: (() -> Void)? = snapshot.showsMergeWhenReady
             ? { model.mergeWhenReady(for: task, origin: .board) }
             : nil
+        let onMergeWhenReadyWithConsent: ((WorkDesignPlanSignoff?) -> Void)? = snapshot.showsMergeWhenReady
+            ? { captured in model.mergeWhenReady(for: task, origin: .board, consent: .captured(captured)) }
+            : nil
         let onOpenReviewGuide: (() -> Void)? = snapshot.reviewGuidePresentation?.showsDocumentButton == true
             ? { model.openReviewGuide(for: task) }
             : nil
@@ -180,6 +183,11 @@ struct WorkBoardCardItem: View {
             },
             requestMerge: onMergeWhenReady
                 ?? (task.offersMergeRetryInMerging ? { model.mergeWhenReady(for: task, origin: .board) } : nil),
+            requestMergeWithConsent: onMergeWhenReadyWithConsent
+                ?? (task.offersMergeRetryInMerging
+                    ? { captured in model.mergeWhenReady(for: task, origin: .board, consent: .captured(captured)) }
+                    : nil),
+            designPlanSignoff: task.designPlanSignoff,
             willConfirmMergeRequest: { model.presentInitialMergeConfirmation(for: task.id) },
             openRevision: task.hasInProgressRevision ? revealActiveRevision : nil,
             openRunningRevision: revealRunningRevision,
@@ -216,7 +224,9 @@ struct WorkBoardCardItem: View {
                 },
                 mergeActions: mergeActions,
                 onOpenTerminal: onOpenTerminal,
+                designPlanSignoff: task.designPlanSignoff,
                 onPresentMergeConfirmation: { model.presentInitialMergeConfirmation(for: task.id) },
+                onMergeWhenReadyWithConsent: onMergeWhenReadyWithConsent,
                 onMergeWhenReady: onMergeWhenReady,
                 repairReviewActions: popover.repairReviewActions,
                 isRequestingMerge: isRequestingMerge,
@@ -547,6 +557,10 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     var onOpenTerminal: (() -> Void)? = nil
     /// Records the click before the initial consent dialog is answered.
     var onPresentMergeConfirmation: (() -> Void)? = nil
+    /// Design plan signoff displayed and captured by the board card's Merge confirmation.
+    var designPlanSignoff: WorkDesignPlanSignoff? = nil
+    /// Invoked after the user confirms "Merge When Ready" with the captured signoff.
+    var onMergeWhenReadyWithConsent: ((WorkDesignPlanSignoff?) -> Void)? = nil
     /// Invoked after the user confirms "Merge When Ready".
     var onMergeWhenReady: (() -> Void)? = nil
     var repairReviewActions: MergeRepairReviewActions? = nil
@@ -589,6 +603,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.snapshot == rhs.snapshot
             && lhs.isRequestingMerge == rhs.isRequestingMerge
+            && lhs.designPlanSignoff == rhs.designPlanSignoff
             && lhs.isRevisionHighlighted == rhs.isRevisionHighlighted
             && lhs.aiReviewFindingsTooltipNote == rhs.aiReviewFindingsTooltipNote
     }
@@ -600,7 +615,9 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 onOpenAttachments: onOpenAttachments,
                 onOpenTerminal: onOpenTerminal,
                 mergeWorkItemID: snapshot.id,
+                designPlanSignoff: designPlanSignoff,
                 onPresentMergeConfirmation: onPresentMergeConfirmation,
+                onMergeWhenReadyWithConsent: onMergeWhenReadyWithConsent,
                 onMergeWhenReady: onMergeWhenReady,
                 isRequestingMerge: isRequestingMerge,
                 onOpenReviewGuide: onOpenReviewGuide,

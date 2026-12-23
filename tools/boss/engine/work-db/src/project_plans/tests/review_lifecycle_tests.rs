@@ -1904,6 +1904,63 @@ fn stale_merge_approval_invalidates_on_head_or_intent_changes_and_unsigned_exter
 }
 
 #[test]
+fn merge_observed_without_head_sha_clears_approval_and_falls_back_to_owner_card() {
+    let (_dir, db, design, execution) = fixture();
+    let pr_url = "https://github.com/spinyfin/mono/pull/999";
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = ?2, pr_head_sha = 'head-1' WHERE id = ?1",
+            params![design, pr_url],
+        )
+        .unwrap();
+    submit_with_bg(&db, &design, &execution, &plan("Plan missing merged head"), "no-head-1");
+    let binding = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Defer scope signoff to Merge."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: true,
+            size_note: None,
+            scope_decisions: vec!["Decision S1: Keep CLI flag experimental.".into()],
+        },
+    )
+    .unwrap();
+    let prop = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&design])
+        .unwrap();
+    assert!(
+        db.record_design_plan_merge_approval(&design, &prop.id, pr_url, "head-1", "board_card")
+            .unwrap()
+    );
+
+    // Merge probe reported no head SHA: must NOT fall back to the stored task head.
+    db.observe_chore_pr_merged_with_plan_gate_at_head(&design, pr_url, None, true)
+        .unwrap();
+
+    assert_eq!(task(&db, &design).status, TaskStatus::Done);
+    let post_merge = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(post_merge.review.status, ProjectPlanReviewStatus::Escalated);
+    assert!(
+        post_merge.review.merge_approval.is_none(),
+        "merge approval must be cleared when no merged head SHA was observed"
+    );
+    assert!(
+        post_merge.review.escalation_question_id.is_some(),
+        "missing merged head SHA must fall through to the owner disclosure card"
+    );
+}
+
+#[test]
 fn project_plan_merge_approval_kill_switch_restores_legacy_behavior_and_converts_in_flight_rows() {
     let (_dir, db, design, execution) = fixture();
     assert!(db.project_plan_merge_approval_enabled().unwrap());

@@ -81,15 +81,16 @@ struct WorkItemMergeAction: View {
                     MergeWhenReadyControl(
                         isRequesting: value.requesting, style: .regular,
                         workItemID: task.id, surface: surface,
+                        designPlanSignoff: task.designPlanSignoff,
                         onPresentConfirmation: { model.presentInitialMergeConfirmation(for: task.id) },
-                        onConfirm: {
+                        onConfirmWithSignoff: { captured in
                             guard !isReadOnly, let live = model.task(withID: task.id),
                                   Value(task: live, connected: model.isConnected,
                                         requesting: model.mergingWhenReadyIDs.contains(task.id)).disabledReason == nil else {
                                 MergeWhenReadyConsent.record("click_dropped", workItemID: task.id, surface: surface, ["reason": "surface_guard"])
                                 return
                             }
-                            model.mergeWhenReady(for: live, origin: origin)
+                            model.mergeWhenReady(for: live, origin: origin, consent: .captured(captured))
                         }
                     )
                     .disabled(reason != nil)

@@ -68,12 +68,12 @@ extension ChatViewModel {
         recordMergeClick(for: taskID, outcome: "showing confirmation")
     }
 
-    func beginMergeRequestFeedback(for taskID: String) {
+    func beginMergeRequestFeedback(for taskID: String, designPlanConsent: WorkDesignPlanSignoff?) {
         let task = task(withID: taskID)
         mergeRequestBaselines[taskID] = MergeRequestBaseline(
             prURL: task?.prURL,
             intentID: task?.mergeIntent?.id,
-            designPlanConsent: task?.designPlanSignoff
+            designPlanConsent: designPlanConsent
         )
         let started = ContinuousClock.now
         mergeRequestStartedAt[taskID] = started

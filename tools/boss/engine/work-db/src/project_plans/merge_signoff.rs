@@ -5,11 +5,10 @@
 //! only remaining items are owner signoff on plan size and/or verbatim scope
 //! decisions, editorial review records structured disclosures in
 //! `project_plan_proposals.merge_disclosures_json` (`review_status =
-//! 'awaiting_merge_approval'`) instead of interrupting before Review with a
-//! separate Yes/No operator question. The disclosures are projected onto the
-//! design task (`Task::design_plan_signoff`) so the user sees plan size,
-//! verbatim scope decisions, and what Merge approves directly in Review, and
-//! approves once by choosing Merge on that exact reviewed head and plan.
+//! 'awaiting_merge_approval'`). The disclosures are projected onto the design
+//! task (`Task::design_plan_signoff`) so the user sees plan size, verbatim
+//! scope decisions, and what Merge approves directly in Review, and approves
+//! once by choosing Merge on that exact reviewed head and plan.
 
 use std::collections::HashMap;
 
@@ -371,27 +370,16 @@ pub(crate) fn finalize_merge_approved_design_plan_in_tx(
     let Some(proposal_id) = current_proposal_id(tx, design_task_id)? else {
         return Ok(false);
     };
-    let task_head: Option<String> = tx
-        .query_row("SELECT pr_head_sha FROM tasks WHERE id = ?1", [design_task_id], |row| {
-            row.get(0)
-        })
-        .optional()?
-        .and_then(non_blank);
-    let effective_head = observed_merged_head_sha
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(task_head.as_deref());
-    let Some(merged_head) = effective_head else {
+    let Some(merged_head) = observed_merged_head_sha.map(str::trim).filter(|s| !s.is_empty()) else {
         tx.execute(
             "UPDATE project_plan_proposals SET merge_approval_json = NULL WHERE design_task_id = ?1",
             [design_task_id],
         )?;
         return Ok(false);
     };
-    // If both the task's last observed head and the merge probe's head exist
-    // and disagree, trust the merge probe (`merged_head`): `approval_matches`
-    // checks `merged_head` directly against `approved_head_sha` and
-    // `reviewed_pr_head_sha`, rejecting any external push-before-merge.
+    // `approval_matches` checks the observed merged head directly against
+    // `approved_head_sha` and `reviewed_pr_head_sha`, rejecting any external
+    // push-before-merge.
     if !approval_matches(&stored, &proposal_id, pr_url, merged_head) {
         tx.execute(
             "UPDATE project_plan_proposals SET merge_approval_json = NULL WHERE design_task_id = ?1",

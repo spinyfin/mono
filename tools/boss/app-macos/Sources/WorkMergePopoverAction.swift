@@ -45,6 +45,10 @@ struct WorkMergeActionHandlers {
     var startReview: (() -> Void)? = nil
     /// Sends the merge request, after the person confirms it.
     var requestMerge: (() -> Void)? = nil
+    /// Sends the merge request with the signoff captured when confirmation opened.
+    var requestMergeWithConsent: ((WorkDesignPlanSignoff?) -> Void)? = nil
+    /// Design plan signoff shown and captured by the inline merge confirmation.
+    var designPlanSignoff: WorkDesignPlanSignoff? = nil
     /// Records that the confirmation is on screen, before it is answered.
     var willConfirmMergeRequest: (() -> Void)? = nil
     var openRevision: (() -> Void)? = nil

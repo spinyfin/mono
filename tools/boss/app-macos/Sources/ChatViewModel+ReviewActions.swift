@@ -39,13 +39,26 @@ extension ChatViewModel {
         }
     }
 
+    /// Source of design-plan consent sent with a merge request. Surfaces that
+    /// present a confirmation dialog capture the signoff at presentation time
+    /// and pass `.captured(...)` so a plan replaced while the dialog is open
+    /// is never approved unseen.
+    enum DesignPlanConsentSource {
+        case task
+        case captured(WorkDesignPlanSignoff?)
+    }
+
     /// Ask the engine to merge (or queue for merging) the PR for the given
     /// Review-column task. Guards against a duplicate tap while the RPC is
     /// in flight. The engine runs `gh pr merge --auto --squash` and kicks
     /// the PR-reconciler so the kanban state updates promptly on success.
     /// `origin` is the window whose merge control was used, so the
     /// open-revision confirmation can present on that window.
-    func mergeWhenReady(for task: WorkTask, origin: MergeRevisionConfirmationOrigin = .board) {
+    func mergeWhenReady(
+        for task: WorkTask,
+        origin: MergeRevisionConfirmationOrigin = .board,
+        consent: DesignPlanConsentSource = .task
+    ) {
         MergeRequestDiagnostics.record("request_started", body: [
             "work_item_id": task.id, "origin": String(describing: origin),
             "pr_url": task.prURL ?? "", "head_sha": task.lastReviewedSha ?? "",
@@ -86,6 +99,10 @@ extension ChatViewModel {
             }
             return
         }
+        let effectiveConsent: WorkDesignPlanSignoff? = switch consent {
+        case .task: task.designPlanSignoff
+        case .captured(let captured): captured
+        }
         // A prior failure banner must not survive a fresh attempt — otherwise
         // a later accept shows the green notice for five seconds and then
         // falls through to the stale error for the rest of the session.
@@ -96,10 +113,10 @@ extension ChatViewModel {
         if origin == .board { beginNavigatorReadyMerge(for: task.id) }
         mergeViewerPresentationIDsByTaskID[task.id] =
             origin == .reviewGuideViewer && isReviewGuideViewerWindowOpen ? reviewGuideViewerPresentationID : nil
-        beginMergeRequestFeedback(for: task.id)
+        beginMergeRequestFeedback(for: task.id, designPlanConsent: effectiveConsent)
         // A send dropped while disconnected never gets a reply; release the
         // in-flight state now so the control isn't stuck.
-        if let requestID = engine.sendMergeWhenReady(workItemID: task.id, designPlanConsent: task.designPlanSignoff) {
+        if let requestID = engine.sendMergeWhenReady(workItemID: task.id, designPlanConsent: effectiveConsent) {
             mergeRequestIDsByTaskID[task.id] = requestID
             mergeRequestBaselines[task.id]?.requestID = requestID
         } else {
@@ -119,6 +136,7 @@ extension ChatViewModel {
     func handleMergeConfirmation(workItemID: String, requestID: String?, revisions: [OpenMergeRevision]) {
         guard let requestID, mergeRequestIDsByTaskID[workItemID] == requestID else { return }
         MergeRequestDiagnostics.record("confirmation_accepted", requestID: requestID, body: ["work_item_id": workItemID])
+        let capturedConsent = mergeRequestBaselines[workItemID]?.designPlanConsent
         mergingWhenReadyIDs.remove(workItemID)
         mergeRequestStartedAt.removeValue(forKey: workItemID)
         mergeRequestIDsByTaskID.removeValue(forKey: workItemID)
@@ -131,7 +149,7 @@ extension ChatViewModel {
         let origin = mergeRevisionConfirmationOrigins[workItemID] ?? .board
         let confirmation = MergeRevisionConfirmation(
             workItemID: workItemID, revisions: revisions, origin: origin, requestID: requestID,
-            designPlanConsent: mergeRequestBaselines[workItemID]?.designPlanConsent
+            designPlanConsent: capturedConsent
         )
         if pendingMergeRevisionConfirmation == nil {
             pendingMergeRevisionConfirmation = confirmation
@@ -171,7 +189,7 @@ extension ChatViewModel {
         mergingWhenReadyIDs.insert(workItemID)
         mergeErrorNoticesByTaskID.removeValue(forKey: workItemID)
         mergeRevisionConfirmationOrigins[workItemID] = confirmation.origin
-        beginMergeRequestFeedback(for: workItemID)
+        beginMergeRequestFeedback(for: workItemID, designPlanConsent: confirmation.designPlanConsent)
         if let requestID = engine.sendMergeWhenReady(
             workItemID: confirmation.workItemID,
             confirmedRevisions: confirmation.revisions,
