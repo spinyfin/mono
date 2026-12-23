@@ -293,12 +293,15 @@ mod commands {
             flags.generation,
             Some(last_generation),
         ) {
-            Ok(_) => CommandResult {
-                command_id: command_id.into(),
-                code: ResultCode::Ok.into(),
-                reason: String::new(),
-                value: None,
-            },
+            Ok(_) => {
+                boss_engine_driver::codex::apply_batched_command_results_flag(&path);
+                CommandResult {
+                    command_id: command_id.into(),
+                    code: ResultCode::Ok.into(),
+                    reason: String::new(),
+                    value: None,
+                }
+            }
             Err(error) => CommandResult {
                 command_id: command_id.into(),
                 code: ResultCode::Rejected.into(),
@@ -587,6 +590,9 @@ async fn serve(args: Args, homes_root: PathBuf) -> Result<()> {
         host_id: args.host_id.clone(),
     };
     let hook_path = args.state_dir.join("events.sock");
+    boss_engine_driver::codex::apply_batched_command_results_flag(
+        &boss_engine_driver::github_repo_admin_guard::replica_path(&hook_path),
+    );
     let hooks = boss_spoke_ingress::hooks::bind(&hook_path)?;
     let worker_path = args.state_dir.join("worker.sock");
     let workers = boss_spoke_ingress::hooks::bind(&worker_path)?;

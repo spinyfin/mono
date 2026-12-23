@@ -12,6 +12,7 @@
 //! (`turn started` / `turn completed`) — those are progress-pipeline
 //! concerns that belong only in the driver.
 
+pub mod batch;
 pub mod cell;
 
 use serde_json::{Map, Value, json};
@@ -36,6 +37,11 @@ pub struct CanonicalRolloutToolCall {
     /// `boss_engine_driver::codex::rollout_calls::RolloutCallTracker::observe_output`,
     /// the sole consumer, for why the distinction matters.
     pub issues_command: bool,
+    /// For a cell making several command calls, or only polls: its static
+    /// plan, or [`batch::CellScriptPlan::UnplannedMultiCommand`] when a
+    /// multi-command (or mixed command + literal `write_stdin`) cell could not
+    /// be planned. `None` for single-command and non-cell calls.
+    pub cell_plan: Option<batch::CellScriptPlan>,
 }
 
 /// Parsed tool-output body plus error flag derived from the rollout dialect.
@@ -95,6 +101,14 @@ pub fn canonical_rollout_tool_call(item_type: &str, payload: &Map<String, Value>
         name if cell::is_write_stdin_tool(name) => false,
         _ => true,
     };
+    let cell_plan = match (provider_name, parsed_input.as_str()) {
+        ("exec" | "exec_command", Some(source)) => match batch::plan_cell_script(source) {
+            Some(plan) => Some(batch::CellScriptPlan::Planned(plan)),
+            None if batch::has_multiple_command_calls(source) => Some(batch::CellScriptPlan::UnplannedMultiCommand),
+            None => None,
+        },
+        _ => None,
+    };
     let (tool_name, tool_input) = match provider_name {
         "exec" | "exec_command" => match exec_command(&parsed_input) {
             Some(command) => ("Bash".to_owned(), json!({"command": command})),
@@ -107,6 +121,7 @@ pub fn canonical_rollout_tool_call(item_type: &str, payload: &Map<String, Value>
         tool_name,
         tool_input,
         issues_command,
+        cell_plan,
     })
 }
 
@@ -333,7 +348,7 @@ fn structured_tool_output(value: &Value) -> Option<CanonicalRolloutToolOutput> {
     Some(CanonicalRolloutToolOutput { body, is_error })
 }
 
-fn parse_exit_code_value(value: &Value) -> Option<i64> {
+pub(crate) fn parse_exit_code_value(value: &Value) -> Option<i64> {
     match value {
         Value::Number(n) => n.as_i64().or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok())),
         Value::String(s) => s.trim().parse::<i64>().ok(),

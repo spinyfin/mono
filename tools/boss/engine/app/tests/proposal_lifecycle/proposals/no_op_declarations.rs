@@ -769,6 +769,96 @@ async fn a_completed_functions_exec_wrapper_does_not_block_no_op_completion() {
     );
 }
 
+/// Verify with two commands in one Codex cell, declare no changes needed, and
+/// return what the turn's Stop made of the declaration.
+async fn stop_after_batched_no_op_declaration(
+    second_result: &str,
+) -> (boss_engine_completion::StopOutcome, boss_protocol::ExecutionStatus) {
+    use boss_engine_driver::{AgentDriver, CodexDriver, ProgressSessionConfig, ProgressStreamSource};
+    let (state, _dir, execution_id, _) = live_chore_execution();
+    let driver = CodexDriver::default();
+    let mut session = driver
+        .progress_session(&ProgressSessionConfig {
+            source: ProgressStreamSource::AgentJsonlFile,
+            ..Default::default()
+        })
+        .unwrap();
+    for envelope in [
+        json!({"type": "session_meta", "payload": {"id": "thread-batched-no-op"}}),
+        json!({"type": "response_item", "payload": {
+            "type": "custom_tool_call", "name": "exec", "call_id": "validation",
+            "input": concat!(
+                r#"const results = await Promise.allSettled([tools.exec_command({cmd: "bazel test //a"}),"#,
+                r#" tools.exec_command({cmd: "bazel test //b"})]);"#,
+                "for (const result of results) text(result);"
+            )
+        }}),
+        json!({"type": "response_item", "payload": {
+            "type": "custom_tool_call_output", "call_id": "validation",
+            "output": [
+                {"type":"input_text","text":"Script completed\nWall time 17.7 seconds\nOutput:\n"},
+                {"type":"input_text","text":r#"{"status":"fulfilled","value":{"exit_code":0,"output":""}}"#},
+                {"type":"input_text","text":format!(r#"{{"status":"fulfilled","value":{second_result}}}"#)}
+            ]
+        }}),
+    ] {
+        session.normalize_progress_events(&envelope).unwrap();
+    }
+    submitted(
+        call_with_peer(
+            &state,
+            Some(std::process::id() as libc::pid_t),
+            submit_request(
+                &execution_id,
+                ProposalKind::RunDone,
+                json!({"outcome": "no_changes_needed", "summary": "Already fixed"}),
+            ),
+        )
+        .await,
+    );
+    let mut outcome = None;
+    for event in session
+        .normalize_progress_events(&json!({"type": "event_msg", "payload": {"type": "task_complete"}}))
+        .unwrap()
+    {
+        let incoming = boss_engine_runtime::events_socket::IncomingHookEvent::resolve(
+            &driver,
+            event,
+            Some(execution_id.clone()),
+            None,
+            None,
+        );
+        worker_events::dispatch_codex_unobserved_command_on_notification(&state, &incoming);
+        if let Some(boundary) = incoming.turn_boundary() {
+            outcome = Some(
+                state
+                    .completion_handler
+                    .on_stop_with_turn_end(&execution_id, Some(boundary))
+                    .await,
+            );
+        }
+    }
+    let status = state.work_db.get_execution(&execution_id).unwrap().status;
+    (outcome.expect("a turn boundary"), status)
+}
+
+#[tokio::test]
+async fn a_finished_batched_verification_does_not_block_no_op_completion() {
+    let (outcome, status) = stop_after_batched_no_op_declaration(r#"{"exit_code":0,"output":""}"#).await;
+    assert!(
+        matches!(outcome, boss_engine_completion::StopOutcome::NoChangesNeeded { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(status, boss_protocol::ExecutionStatus::Completed);
+}
+
+#[tokio::test]
+async fn one_running_batched_command_still_blocks_no_op_completion() {
+    let (outcome, status) = stop_after_batched_no_op_declaration(r#"{"session_id":7,"output":""}"#).await;
+    assert_eq!(outcome, boss_engine_completion::StopOutcome::AwaitingInput);
+    assert!(status.is_live());
+}
+
 /// Hold both original and replay RPCs at response delivery, let Stop consume
 /// their declaration, then release both finalizers concurrently.
 #[tokio::test]

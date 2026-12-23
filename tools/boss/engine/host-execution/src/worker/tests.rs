@@ -1011,6 +1011,29 @@ async fn replica_kill_switch_stops_the_buildkite_cli_link_on_a_remote_host() {
 }
 
 #[test]
+fn replica_switches_apply_codex_batched_command_results_flag() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("events.sock");
+    let mut env = BTreeMap::from([(
+        boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV.to_owned(),
+        "codex_batched_command_results = false\n".to_owned(),
+    )]);
+    super::materialise_feature_flags_replica(&mut env, Some(&socket), None).unwrap();
+    super::apply_replica_switches(&env);
+    let path = boss_engine_driver::github_repo_admin_guard::replica_path(&socket);
+    let flags = boss_feature_flags::FeatureFlagsStore::new(path);
+    assert!(!flags.peek_enabled(boss_feature_flags::CODEX_BATCHED_COMMAND_RESULTS_FLAG));
+
+    // Restore default on for the process.
+    let mut env_on = BTreeMap::from([(
+        boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV.to_owned(),
+        String::new(),
+    )]);
+    super::materialise_feature_flags_replica(&mut env_on, Some(&socket), None).unwrap();
+    super::apply_replica_switches(&env_on);
+}
+
+#[test]
 fn brief_budget_covers_every_launcher_stage_with_a_margin() {
     assert_eq!(
         BRIEF_DELIVERY_BUDGET,

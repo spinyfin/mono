@@ -55,6 +55,7 @@ mod review_guide_guard;
 pub use review_guide_guard::{review_guide_allow_rules, review_guide_deny_rules};
 mod reviewer_publish_guard;
 mod rollout_calls;
+pub use rollout_calls::batch::{apply_batched_command_results_flag, set_batched_command_results_enabled};
 mod tool_surface_guard;
 
 #[cfg(test)]

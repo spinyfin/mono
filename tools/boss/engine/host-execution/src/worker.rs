@@ -85,8 +85,10 @@ pub(crate) fn apply_replica_switches(environment: &BTreeMap<String, String>) -> 
     let Some(path) = environment.get(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV) else {
         return false;
     };
-    boss_engine_driver::scoped_home::apply_buildkite_cli_delegate_flag(Path::new(path));
-    boss_engine_driver::agy::credit_preference_enabled(Path::new(path))
+    let path = Path::new(path);
+    boss_engine_driver::scoped_home::apply_buildkite_cli_delegate_flag(path);
+    boss_engine_driver::codex::apply_batched_command_results_flag(path);
+    boss_engine_driver::agy::credit_preference_enabled(path)
 }
 
 pub const HOST_ENV_DENY: &[&str] = &[

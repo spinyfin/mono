@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 
 use super::guard_chain::{self, ArmedChainStatus};
 use super::guard_trace;
+use super::rollout_calls::batch::CallBatch;
 use super::rollout_calls::{
     CallDisposition, CorrelationError, MAX_TRACKED_TRANSCRIPT_TOOL_CALLS, OutputDisposition, RolloutCallSnapshot,
     RolloutCallTracker, RolloutToolCall, abandoned_call_display, cell_aware_tool_output,
@@ -43,6 +44,7 @@ fn canonical_rollout_tool_call(item_type: &str, payload: &Map<String, Value>) ->
         tool_name,
         tool_input,
         issues_command,
+        cell_plan,
     } = shared_canonical_rollout_tool_call(item_type, payload)?;
     let call_id = call_id?;
     Some((
@@ -52,6 +54,10 @@ fn canonical_rollout_tool_call(item_type: &str, payload: &Map<String, Value>) ->
             tool_input,
             issues_command,
             open_poll: None,
+            batch: cell_plan.map(|plan| match plan {
+                boss_engine_codex_rollout::batch::CellScriptPlan::Planned(plan) => CallBatch::from_plan(plan),
+                boss_engine_codex_rollout::batch::CellScriptPlan::UnplannedMultiCommand => CallBatch::UnplannedCommands,
+            }),
         },
     ))
 }
@@ -476,6 +482,7 @@ impl CodexRolloutProgressSession {
                         }
                         Err(err) => return Ok(vec![correlation_failure_notification(&session_id, &err)]),
                     };
+                    let response = call.batch_response().unwrap_or_else(|| raw_output.clone());
                     let mut events = vec![WorkerEvent::PostToolUse {
                         session_id: session_id.clone(),
                         tool_name: call.tool_name.clone(),
@@ -483,8 +490,10 @@ impl CodexRolloutProgressSession {
                         // Preserve the rollout dialect's exact `payload.output`
                         // value. Codex's PR capture override flattens the
                         // observed string/array forms without pretending this
-                        // is stdout's `aggregated_output`.
-                        tool_response: raw_output.clone(),
+                        // is stdout's `aggregated_output`. A multi-command
+                        // cell is the exception: no one block states its
+                        // result, so it reports the batch's.
+                        tool_response: response.clone(),
                     }];
                     // `reported_failure` comes only from a structured chunk
                     // that actually carries an exit code — under the cell
@@ -493,7 +502,7 @@ impl CodexRolloutProgressSession {
                     // what catches the masked-denial case either way, since a
                     // denial mid-compound-command reports exit 0 honestly.
                     if call.tool_name == "Bash" {
-                        let canonical = cell_aware_tool_output(&raw_output);
+                        let canonical = cell_aware_tool_output(&response);
                         if let Some(message) = command_denial_notification(canonical.is_error, None, &canonical.body) {
                             events.push(WorkerEvent::Notification { session_id, message });
                         }
@@ -853,7 +862,8 @@ impl CodexTranscriptSession {
                     ));
                 }
             };
-            let output = cell_aware_tool_output(&raw_output);
+            let response = call.batch_response().unwrap_or(raw_output);
+            let output = cell_aware_tool_output(&response);
             return Some(json!({
                 "type":"tool_result",
                 "content":output.body,
