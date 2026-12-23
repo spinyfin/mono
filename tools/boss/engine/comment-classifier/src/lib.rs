@@ -495,7 +495,8 @@ mod tests {
 
     #[test]
     fn classifier_request_omits_effort_for_haiku_4_5() {
-        let body = serde_json::to_value(classifier_request("claude-haiku-4-5-20251001", "classify this".into())).unwrap();
+        let body =
+            serde_json::to_value(classifier_request("claude-haiku-4-5-20251001", "classify this".into())).unwrap();
         assert_eq!(body["model"], "claude-haiku-4-5-20251001");
         assert!(body.get("output_config").is_none(), "{body}");
     }

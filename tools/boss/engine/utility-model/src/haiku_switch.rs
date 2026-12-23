@@ -75,9 +75,8 @@ mod tests {
         for on in [true, false, true] {
             enabled.store(on, Ordering::SeqCst);
             for task in ALL_TASKS {
-                let switched = !on
-                    && task.default_family() == UtilityModelFamily::Haiku
-                    && task != UtilityTask::CommentIntent;
+                let switched =
+                    !on && task.default_family() == UtilityModelFamily::Haiku && task != UtilityTask::CommentIntent;
                 let expected = if switched {
                     PREVIOUS_HAIKU_MODEL
                 } else {
