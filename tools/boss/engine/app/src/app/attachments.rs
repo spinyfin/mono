@@ -102,30 +102,6 @@ pub(super) async fn handle_submit_attachment(ctx: Dispatch, req: FrontendRequest
         }
     };
 
-    // Caps before bytes. Checking here — rather than only inside the insert
-    // transaction — means a worker that is looping never causes a single blob
-    // to be written, so there is nothing for the orphan sweep to clean up
-    // afterwards. The transaction re-checks; this is the pre-flight.
-    match work_db.attachment_counts(&caller.execution_id, &caller.work_item_id) {
-        Ok((for_execution, for_work_item)) => {
-            if let Err(refusal) = boss_work_db::check_attachment_caps(for_execution, for_work_item) {
-                ATTACHMENT_RATE_LIMITED.inc(&server_state.metrics);
-                return proposals::send_rejection(&sink, &request_id, refusal);
-            }
-        }
-        Err(err) => {
-            tracing::error!(execution_id = %caller.execution_id, ?err, "submit_attachment: cap pre-flight failed");
-            return proposals::send_rejection(
-                &sink,
-                &request_id,
-                ProposalSubmissionError::new(
-                    ProposalErrorCode::Internal,
-                    format!("failed to count attachments: {err}"),
-                ),
-            );
-        }
-    }
-
     // The workspace comes from the *attributed* execution's row, never from
     // the request: that is what stops a worker widening its own confinement.
     let workspace_path = work_db
@@ -135,29 +111,65 @@ pub(super) async fn handle_submit_attachment(ctx: Dispatch, req: FrontendRequest
         .map(std::path::PathBuf::from);
     let allowed = AllowedRoots::for_workspace(workspace_path.as_deref());
 
-    let image = match server_state
+    let refuse_ingest = |rejection: IngestRejection| {
+        ATTACHMENT_VALIDATION_FAILED.inc(&server_state.metrics);
+        tracing::debug!(
+            execution_id = %caller.execution_id,
+            path = %path,
+            rejection = %rejection,
+            "submit_attachment rejected: ingest validation failed",
+        );
+        let error = match rejection {
+            // A store write failure is the engine's fault, not the
+            // caller's — it must not read as "fix your path and retry".
+            IngestRejection::StoreWriteFailed { ref detail } => {
+                ProposalSubmissionError::new(ProposalErrorCode::Internal, detail.clone())
+            }
+            other => ProposalSubmissionError::validation(vec![other.into_field_error()]),
+        };
+        proposals::send_rejection(&sink, &request_id, error);
+    };
+
+    let inspected = match server_state
         .attachment_store
-        .ingest(std::path::Path::new(&path), &allowed)
+        .inspect(std::path::Path::new(&path), &allowed)
     {
-        Ok(image) => image,
-        Err(rejection) => {
-            ATTACHMENT_VALIDATION_FAILED.inc(&server_state.metrics);
-            tracing::debug!(
-                execution_id = %caller.execution_id,
-                path = %path,
-                rejection = %rejection,
-                "submit_attachment rejected: ingest validation failed",
-            );
-            let error = match rejection {
-                // A store write failure is the engine's fault, not the
-                // caller's — it must not read as "fix your path and retry".
-                IngestRejection::StoreWriteFailed { ref detail } => {
-                    ProposalSubmissionError::new(ProposalErrorCode::Internal, detail.clone())
-                }
-                other => ProposalSubmissionError::validation(vec![other.into_field_error()]),
-            };
-            return proposals::send_rejection(&sink, &request_id, error);
+        Ok(inspected) => inspected,
+        Err(rejection) => return refuse_ingest(rejection),
+    };
+
+    // Caps before bytes are written. Checking here — rather than only inside
+    // the insert transaction — means a worker that is looping never causes a
+    // single blob to be written, so there is nothing for the orphan sweep to
+    // clean up afterwards. An exact replay passes even at the cap; telling one
+    // apart needs the digest, hence inspection first.
+    match work_db.preflight_work_attachment(&SubmitAttachmentInput {
+        execution_id: &caller.execution_id,
+        work_item_id: &caller.work_item_id,
+        image: inspected.image(),
+        caption: &caption,
+    }) {
+        Ok(Ok(())) => {}
+        Ok(Err(refusal)) => {
+            ATTACHMENT_RATE_LIMITED.inc(&server_state.metrics);
+            return proposals::send_rejection(&sink, &request_id, refusal);
         }
+        Err(err) => {
+            tracing::error!(execution_id = %caller.execution_id, ?err, "submit_attachment: cap pre-flight failed");
+            return proposals::send_rejection(
+                &sink,
+                &request_id,
+                ProposalSubmissionError::new(
+                    ProposalErrorCode::Internal,
+                    format!("failed to check attachment caps: {err}"),
+                ),
+            );
+        }
+    }
+
+    let image = match server_state.attachment_store.persist(inspected) {
+        Ok(image) => image,
+        Err(rejection) => return refuse_ingest(rejection),
     };
 
     let outcome = work_db.submit_work_attachment(SubmitAttachmentInput {

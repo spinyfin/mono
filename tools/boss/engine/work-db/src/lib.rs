@@ -993,7 +993,7 @@ mod workitems;
 
 // ---- local re-exports ----
 
-pub use attachments::{SubmitAttachmentInput, SubmitAttachmentOutcome, check_attachment_caps};
+pub use attachments::{SubmitAttachmentInput, SubmitAttachmentOutcome};
 pub use attention_filing::reraise_open_work_item_attention;
 // Exported for core's attention_lifecycle; its references to this helper use plain
 // code spans rather than intra-doc links.

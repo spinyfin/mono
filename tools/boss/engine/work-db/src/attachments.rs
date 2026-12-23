@@ -163,16 +163,18 @@ fn find_by_replay_key(
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Count live attachments this run and this work item have already stored.
+    /// Whether [`Self::submit_work_attachment`] would currently accept these
+    /// bytes and caption: an exact replay, or a new attachment under both caps.
     ///
-    /// Reclaimed tombstones are excluded: the caps are runaway-loop protection
-    /// against bytes landing on disk, not a lifetime ledger. Read before the
-    /// store writes any bytes, so a worker at its cap is refused without a
-    /// blob ever landing on disk. The transaction below re-checks; this is
-    /// the cheap pre-flight, not the authority.
-    pub fn attachment_counts(&self, execution_id: &str, work_item_id: &str) -> Result<(usize, usize)> {
+    /// Asked before the store writes any bytes, so a worker at its cap is
+    /// refused without a blob ever landing on disk. The insert transaction
+    /// re-checks; this is the cheap pre-flight, not the authority.
+    pub fn preflight_work_attachment(
+        &self,
+        input: &SubmitAttachmentInput<'_>,
+    ) -> Result<std::result::Result<(), ProposalSubmissionError>> {
         let conn = self.connect()?;
-        count_attachments(&conn, execution_id, work_item_id)
+        Ok(admit_attachment(&conn, input)?.map(|_replay| ()))
     }
 
     /// Insert an attachment row, or return the existing one when this
@@ -181,11 +183,8 @@ impl WorkDb {
     /// Identical bytes submitted under a different caption get their own row
     /// while sharing the single content-addressed blob on disk.
     ///
-    /// Ordering inside the transaction mirrors `submit_worker_proposal`:
-    /// replay lookup first (an exact resubmission is not charged against the
-    /// caps — a worker whose connection dropped mid-reply must not retry
-    /// itself out of its own budget for work it already did), then the caps
-    /// (a new caption counts as a new attachment), then the insert.
+    /// The replay and cap decision is [`admit_attachment`], made inside the
+    /// same transaction as the insert.
     ///
     /// Returns `Err` for a storage failure and `Ok(Err(_))` for a cap
     /// refusal, which is a normal typed outcome the worker is meant to read.
@@ -196,17 +195,15 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        if let Some(existing) = find_by_replay_key(&tx, input.execution_id, &input.image.content_digest, input.caption)?
-        {
-            return Ok(Ok(SubmitAttachmentOutcome {
-                attachment: existing,
-                already_stored: true,
-            }));
-        }
-
-        let (for_execution, for_work_item) = count_attachments(&tx, input.execution_id, input.work_item_id)?;
-        if let Err(refusal) = check_attachment_caps(for_execution, for_work_item) {
-            return Ok(Err(refusal));
+        match admit_attachment(&tx, &input)? {
+            Ok(Some(existing)) => {
+                return Ok(Ok(SubmitAttachmentOutcome {
+                    attachment: existing,
+                    already_stored: true,
+                }));
+            }
+            Ok(None) => {}
+            Err(refusal) => return Ok(Err(refusal)),
         }
 
         let id = next_id("atc");
@@ -389,6 +386,28 @@ impl WorkDb {
     }
 }
 
+/// Decide one submission: `Ok(Some(row))` for an exact replay, `Ok(None)` for a
+/// new attachment under both caps, `Err` for a cap refusal.
+///
+/// The replay lookup comes first, mirroring `submit_worker_proposal`: an exact
+/// resubmission is not charged against the caps, because a worker whose
+/// connection dropped mid-reply must be able to retry work it already did. A
+/// new caption counts as a new attachment.
+fn admit_attachment(
+    conn: &Connection,
+    input: &SubmitAttachmentInput<'_>,
+) -> Result<std::result::Result<Option<WorkAttachment>, ProposalSubmissionError>> {
+    if let Some(existing) = find_by_replay_key(conn, input.execution_id, &input.image.content_digest, input.caption)? {
+        return Ok(Ok(Some(existing)));
+    }
+    let (for_execution, for_work_item) = count_attachments(conn, input.execution_id, input.work_item_id)?;
+    Ok(check_attachment_caps(for_execution, for_work_item).map(|()| None))
+}
+
+/// Count live attachments this run and this work item have already stored.
+///
+/// Reclaimed tombstones are excluded: the caps are runaway-loop protection
+/// against bytes landing on disk, not a lifetime ledger.
 fn count_attachments(conn: &Connection, execution_id: &str, work_item_id: &str) -> Result<(usize, usize)> {
     let for_execution: i64 = conn.query_row(
         "SELECT COUNT(*) FROM work_attachments
@@ -409,7 +428,7 @@ fn count_attachments(conn: &Connection, execution_id: &str, work_item_id: &str) 
 /// scarcity — a run that legitimately needs two dozen renders is already an
 /// unusually visual PR — so the message says what is going on rather than
 /// inviting a retry that cannot succeed.
-pub fn check_attachment_caps(
+fn check_attachment_caps(
     for_execution: usize,
     for_work_item: usize,
 ) -> std::result::Result<(), ProposalSubmissionError> {
@@ -650,15 +669,22 @@ mod tests {
         let (dir, db) = open_db();
         let path = db.path().to_path_buf();
         let (execution_id, work_item_id) = seed(&db);
+        let index_definitions = |conn: &Connection| -> Vec<String> {
+            conn.prepare(
+                "SELECT sql FROM sqlite_master
+                 WHERE type = 'index' AND tbl_name = 'work_attachments' AND sql IS NOT NULL
+                 ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        let indexes_before;
         {
             let conn = db.connect().unwrap();
-            let indexes: Vec<String> = conn
-                .prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'work_attachments' AND sql IS NOT NULL")
-                .unwrap()
-                .query_map([], |row| row.get(0))
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap();
+            indexes_before = index_definitions(&conn);
             let triggers: Vec<String> = conn
                 .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'work_attachments' AND sql IS NOT NULL")
                 .unwrap()
@@ -666,7 +692,7 @@ mod tests {
                 .unwrap()
                 .collect::<rusqlite::Result<_>>()
                 .unwrap();
-            assert!(!indexes.is_empty());
+            assert!(!indexes_before.is_empty());
             assert!(!triggers.is_empty());
 
             // Recreate the pre-migration table shape with existing rows.
@@ -696,8 +722,8 @@ mod tests {
                  DELETE FROM schema_migrations WHERE id = '{REPLAY_KEY_MIGRATION_ID}';"
             ))
             .unwrap();
-            for sql in indexes {
-                conn.execute_batch(&sql).unwrap();
+            for sql in &indexes_before {
+                conn.execute_batch(sql).unwrap();
             }
             for sql in triggers {
                 conn.execute_batch(&sql).unwrap();
@@ -756,14 +782,11 @@ mod tests {
                 max_seq_after > max_seq_before,
                 "board_changes trigger must survive table rebuild"
             );
-            let index_count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'work_attachments' AND name IN ('work_attachments_digest_idx', 'work_attachments_work_item_idx')",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(index_count, 2, "both indexes must survive table rebuild");
+            assert_eq!(
+                index_definitions(&conn),
+                indexes_before,
+                "every index must survive table rebuild"
+            );
             let dup = conn.execute(
                 "INSERT INTO work_attachments
                      (id, execution_id, work_item_id, caption, content_digest, media_type,
@@ -839,7 +862,10 @@ mod tests {
             db.mark_attachments_reclaimed(&ids).unwrap(),
             ATTACHMENT_CAP_PER_EXECUTION
         );
-        assert_eq!(db.attachment_counts(&execution_id, &work_item_id).unwrap(), (0, 0));
+        assert_eq!(
+            count_attachments(&db.connect().unwrap(), &execution_id, &work_item_id).unwrap(),
+            (0, 0)
+        );
 
         db.submit_work_attachment(SubmitAttachmentInput {
             execution_id: &execution_id,

@@ -44,7 +44,7 @@ Because the engine reads a path the _worker_ chose, that is a confused-deputy sh
 
 1. **Path confinement.** The path is canonicalised (so a symlink out of the workspace is resolved and _then_ caught, not followed blindly) and must land under the _attributed_ execution's own cube workspace, one of its `bazel-*` symlink targets, or a system temp dir. The execution is peer-resolved, so a worker cannot borrow another run's workspace by claiming its id.
 2. **Format sniffing.** The bytes must be a real PNG or JPEG by magic number, with dimensions read from the header. The filename extension is never consulted — it is a claim, the header is evidence. No database, key file, or transcript passes.
-3. **Caps.** 8 MiB per image, 1..=10000 px per side, 24 per execution, 96 per work item. Count caps are checked _before_ any bytes are written, so a looping worker never leaves a blob behind.
+3. **Caps.** 8 MiB per image, 1..=10000 px per side, 24 per execution, 96 per work item. Count caps are checked _before_ any bytes are written, so a looping worker never leaves a blob behind. The image is inspected first to obtain its digest, so an exact replay is recognised and accepted even at a cap.
 
 Every breach is a typed refusal naming the offending field. Oversize is refused, never downscaled: storing something other than what the worker rendered would make the evidence a lie.
 
