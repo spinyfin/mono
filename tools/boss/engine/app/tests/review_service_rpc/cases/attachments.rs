@@ -170,6 +170,52 @@ async fn re_attaching_the_same_image_replays_instead_of_duplicating() {
 }
 
 #[tokio::test]
+async fn same_image_with_different_captions_shows_both_in_app_listing_with_one_blob() {
+    let fixture = AttachFixture::new();
+    let png = fixture.write_png(&fixture.workspace, "shot.png", 400, 300);
+
+    let (before, before_already) = expect_stored(fixture.attach(&png, Some("Before: 3 threads")).await);
+    let (after, after_already) = expect_stored(fixture.attach(&png, Some("After: 6 threads")).await);
+
+    assert!(!before_already);
+    assert!(!after_already);
+    assert_ne!(before.id, after.id);
+    assert_eq!(before.content_digest, after.content_digest);
+
+    // Exactly one blob file on disk holds the shared image bytes.
+    let mut blob_count = 0usize;
+    let root = fixture.server_state.attachment_store.root();
+    for shard in std::fs::read_dir(root).unwrap() {
+        let shard = shard.unwrap();
+        if shard.path().is_dir() {
+            blob_count += std::fs::read_dir(shard.path()).unwrap().count();
+        }
+    }
+    assert_eq!(blob_count, 1, "both rows must share one stored blob");
+
+    for include_revision_chain in [false, true] {
+        let response = fixture
+            .call(
+                None,
+                FrontendRequest::ListAttachmentsForWorkItem {
+                    work_item_id: fixture.work_item_id.clone(),
+                    include_revision_chain,
+                },
+            )
+            .await;
+        match response {
+            FrontendEvent::AttachmentsList { attachments, .. } => {
+                let captions: Vec<_> = attachments.iter().map(|a| a.caption.as_str()).collect();
+                assert_eq!(captions.len(), 2, "include_revision_chain={include_revision_chain}");
+                assert!(captions.contains(&"Before: 3 threads"));
+                assert!(captions.contains(&"After: 6 threads"));
+            }
+            other => panic!("expected AttachmentsList, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn refuses_a_system_file_the_run_never_wrote() {
     let fixture = AttachFixture::new();
 

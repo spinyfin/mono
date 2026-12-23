@@ -53,7 +53,7 @@ Every breach is a typed refusal naming the offending field. Oversize is refused,
 `<state_root>/attachments/<first two hex chars>/<sha256>.<png|jpg>`, with metadata in a new `work_attachments` table.
 
 - **Why the state root:** a cube workspace is ephemeral scratch, released at the end of a run and re-leased by unrelated work. Evidence there would be gone before a reviewer looked. The state root's lifetime is the install's.
-- **Why content addressing:** deduplication falls out (a revision chain that re-renders an unchanged view stores one blob), and ingest is idempotent without a separate key — `UNIQUE (execution_id, content_digest)` makes resubmitting the same image a replay rather than a duplicate. The bytes already are an idempotency key.
+- **Why content addressing:** deduplication falls out (a revision chain that re-renders an unchanged view — or a "before" and "after" capture that are byte-identical — stores one blob), and ingest is idempotent without a separate key: `UNIQUE (execution_id, content_digest, caption)` makes resubmitting the same image with the same caption inside one run a replay rather than a duplicate, while attaching the same bytes under a different caption creates its own row sharing the single blob. An exact replay is not charged against the count caps; a new caption counts as a new attachment.
 - **Why not in SQLite:** a screenshot is not a database row, and keeping bytes outside means retention can reclaim them while leaving the row.
 
 ### Association — both execution and work item

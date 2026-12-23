@@ -407,6 +407,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reclaiming_one_caption_for_a_shared_blob_keeps_the_blob_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store_at(tmp.path());
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "shared");
+        let execution = create_ready_chore_execution(&db, &chore.id);
+
+        let before = db
+            .submit_work_attachment(SubmitAttachmentInput {
+                execution_id: &execution.id,
+                work_item_id: &chore.id,
+                image: &image("shared"),
+                caption: "Before: view",
+            })
+            .unwrap()
+            .unwrap();
+        let after = db
+            .submit_work_attachment(SubmitAttachmentInput {
+                execution_id: &execution.id,
+                work_item_id: &chore.id,
+                image: &image("shared"),
+                caption: "After: view",
+            })
+            .unwrap()
+            .unwrap();
+        store.write_blob("shared", AttachmentMediaType::Png, b"data").unwrap();
+        let blob_path = store.blob_path("shared", AttachmentMediaType::Png);
+
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+                rusqlite::params![execution.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE work_attachments SET created_at = ?2 WHERE id = ?1",
+                rusqlite::params![before.attachment.id, (now - 200 * DAY).to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE work_attachments SET created_at = ?2 WHERE id = ?1",
+                rusqlite::params![after.attachment.id, (now - DAY).to_string()],
+            )
+            .unwrap();
+        }
+
+        let policy = AttachmentRetentionPolicy::new(Duration::from_secs(90 * DAY as u64), u64::MAX);
+        let first_pass = run_one_pass_with_policy(&db, &store, &policy, false).await;
+        assert_eq!(first_pass.errors, 0, "{first_pass:?}");
+        assert_eq!(first_pass.reclaimed_rows, 1, "{first_pass:?}");
+        assert_eq!(first_pass.deleted_blobs, 0, "{first_pass:?}");
+        assert!(
+            db.get_work_attachment(&before.attachment.id)
+                .unwrap()
+                .unwrap()
+                .is_reclaimed()
+        );
+        assert!(
+            !db.get_work_attachment(&after.attachment.id)
+                .unwrap()
+                .unwrap()
+                .is_reclaimed()
+        );
+        assert!(
+            blob_path.exists(),
+            "shared blob must survive while the second caption row is live"
+        );
+
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE work_attachments SET created_at = ?2 WHERE id = ?1",
+                rusqlite::params![after.attachment.id, (now - 200 * DAY).to_string()],
+            )
+            .unwrap();
+        }
+        let second_pass = run_one_pass_with_policy(&db, &store, &policy, false).await;
+        assert_eq!(second_pass.errors, 0, "{second_pass:?}");
+        assert_eq!(second_pass.reclaimed_rows, 1, "{second_pass:?}");
+        assert_eq!(second_pass.deleted_blobs, 1, "{second_pass:?}");
+        assert!(
+            !blob_path.exists(),
+            "shared blob is deleted once every row referencing it is reclaimed"
+        );
+    }
+
+    #[tokio::test]
     async fn empty_store_is_a_noop() {
         let tmp = tempfile::tempdir().unwrap();
         let store = store_at(tmp.path());

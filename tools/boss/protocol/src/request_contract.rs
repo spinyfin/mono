@@ -51,8 +51,8 @@
 //!   * *Keyed by an engine-side idempotency key*: `SubmitProposal` (unique on
 //!     `(execution_id, idempotency_key)`, and the engine derives a key from the
 //!     payload when the caller gives none) and `SubmitAttachment` (unique on
-//!     `(execution_id, content_digest)`). A replay returns the original row
-//!     instead of making a second one.
+//!     `(execution_id, content_digest, caption)`). A replay returns the
+//!     original row instead of making a second one.
 //!   * `GetCoordinatorHandoff` only when `redeliver` is false; a redelivery
 //!     re-pushes the handoff to the coordinator and is [`Never`](ReplayContract::Never).
 //! * [`ReplayContract::DuplicateGuarded`]: protected by the engine's

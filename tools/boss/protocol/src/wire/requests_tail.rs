@@ -818,11 +818,12 @@ macro_rules! remaining_requests {
             /// Every violation is a **loud** typed refusal — nothing is downscaled,
             /// truncated, or silently dropped.
             ///
-            /// Idempotent on `(execution_id, content_digest)`: resubmitting the same
-            /// image inside one run returns the existing row with
-            /// `already_stored: true` rather than duplicating it, so a retried
-            /// command is safe. There is no caller-supplied idempotency key because
-            /// the bytes already are one.
+            /// Idempotent on `(execution_id, content_digest, caption)`:
+            /// resubmitting the same image with the same caption inside one
+            /// run returns the existing row with `already_stored: true` rather
+            /// than duplicating it, so a retried command is safe. Submitting
+            /// the same image with a different caption creates its own row
+            /// sharing the single stored blob.
             ///
             /// Replies with [`FrontendEvent::AttachmentStored`] or
             /// [`FrontendEvent::ProposalRejected`].

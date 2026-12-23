@@ -46,7 +46,7 @@ boss_metrics::register_counter!(
 boss_metrics::register_counter!(
     ATTACHMENT_REPLAYED,
     "work_attachments.replayed",
-    "SubmitAttachment matched bytes this execution had already stored and returned the existing row.",
+    "SubmitAttachment matched bytes and caption this execution had already stored and returned the existing row.",
 );
 boss_metrics::register_counter!(
     ATTACHMENT_VALIDATION_FAILED,

@@ -12,9 +12,10 @@
 //! ## Why content addressing
 //!
 //! `<root>/<first two hex chars>/<sha256>.<ext>`. Deduplication falls out for
-//! free — a revision chain that re-renders an unchanged view stores one blob,
-//! not five — and it makes ingest idempotent without a separate key: the same
-//! bytes from the same execution are the same attachment.
+//! free — a revision chain that re-renders an unchanged view, or a "before"
+//! and "after" pair that are byte-identical, stores one blob, not two — and
+//! makes ingest idempotent without a separate key: the same bytes and caption
+//! from the same execution are the same attachment.
 //!
 //! ## Why the submitted path is confined
 //!
