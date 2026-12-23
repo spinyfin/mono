@@ -986,6 +986,13 @@ remaining_requests! {
         id: String,
     },
 
+    /// Every recorded press of a Merge control in the app's click journal,
+    /// joined with the engine's `requested` merge receipts, narrowed by the
+    /// filter. Read-only. Replies with [`FrontendEvent::MergeClickHistory`].
+    GetMergeClickHistory {
+        filter: crate::MergeClickHistoryFilter,
+    },
+
     /// Read-only: fetch structured selectable non-blocking review findings and
     /// their current routing state for a PR family, plus live routing
     /// capability (`routing_enabled`). When `verdict_id` is omitted, resolves
@@ -1000,13 +1007,6 @@ remaining_requests! {
 
     /// Read the `[backup.offsite]` off-machine backup configuration.
     /// Replies with [`FrontendEvent::OffsiteBackupSettings`]. Read-only.
-    /// Every recorded press of a Merge control in the app's click journal,
-    /// joined with the engine's `requested` merge receipts, narrowed by the
-    /// filter. Read-only. Replies with [`FrontendEvent::MergeClickHistory`].
-    GetMergeClickHistory {
-        filter: crate::MergeClickHistoryFilter,
-    },
-
     GetOffsiteBackup,
 
     /// Worker → engine, read-only: the caller's own PR's body as Boss
