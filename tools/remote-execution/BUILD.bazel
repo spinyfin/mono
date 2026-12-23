@@ -304,7 +304,10 @@ sh_test(
         "//tools/remote-execution/grafana:dashboards/nativelink-workers.json",
         "//tools/remote-execution/grafana:preview-alerts.py",
         "//tools/remote-execution/grafana:provisioning/nativelink.yaml",
-    ],
+    ] + glob(
+        ["nativelink/**/*.patch"],
+        allow_empty = True,
+    ),
 )
 
 exports_files(

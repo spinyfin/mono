@@ -37,6 +37,15 @@ fail() {
   failures=$((failures + 1))
 }
 
+# Retired patches must never silently become unused build inputs again.
+# BUILD.bazel includes any reintroduced patch in this tests runfiles.
+python3 -c '
+import pathlib, sys
+patches = list(pathlib.Path(sys.argv[1]).rglob("*.patch"))
+if patches:
+    sys.exit("Change the NativeLink fork instead of adding patches: " + str(patches))
+' "${dir}/nativelink" || fail "retired NativeLink patches must remain absent"
+
 # Prints the lines of a JSON5 file that are not comments, without indentation.
 settings() {
   grep -v -E '^[[:space:]]*//' "$1" | sed -E 's/^[[:space:]]+//'
@@ -427,6 +436,17 @@ if grep -q -E 'HTTPServer\(\("0\.0\.0\.0"' "$slots_exporter"; then
 fi
 grep -q -F '/admin/scheduler/MAIN_SCHEDULER/workers' "$slots_exporter" ||
   fail "worker-slots-exporter.py must ask the admin API about MAIN_SCHEDULER"
+repo="$(sed -n -E 's/^NATIVELINK_REPOSITORY="([^"]+)"$/\1/p' "$build")"
+version="$(sed -n -E 's/^NATIVELINK_VERSION="([0-9.]+)"$/\1/p' "$build")"
+commit="$(sed -n -E 's/^NATIVELINK_COMMIT="([0-9a-f]{40})"$/\1/p' "$build")"
+if [[ "$repo" != "https://github.com/spinyfin/nativelink" ]]; then
+  fail "build-worker.sh must set NATIVELINK_REPOSITORY to https://github.com/spinyfin/nativelink (found: '${repo}')"
+fi
+if [[ -z "$version" || -z "$commit" ]]; then
+  fail "build-worker.sh must pin NATIVELINK_VERSION and NATIVELINK_COMMIT"
+fi
+reported_version="${version}+spinyfin.${commit:0:12}"
+
 # Routine copies must not install the zstd hub.json5 under a binary that
 # cannot parse it (Restart=always would crash-loop the hub). During the fork
 # transition, accept either the fork version format (+spinyfin.<12-char-sha>)
@@ -446,7 +466,7 @@ gates = [" ".join(match.group(1).splitlines()) for match in pattern.finditer(tex
 if len(gates) != 2:
     sys.exit(f"expected 2 hub.json5 version-gate blocks in README.md (hub-file sync and new-hub setup), found {len(gates)}")
 ok_versions = [
-    "nativelink 1.8.6+spinyfin.c64e4bb75ff3",
+    "nativelink " + sys.argv[2],
     "nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire-retry.workload-metrics.cache-events.store-lookups.fast-startup",
 ]
 bad_versions = [
@@ -464,7 +484,7 @@ for idx, gate_cond in enumerate(gates, start=1):
     for ver in bad_versions:
         if subprocess.run(["bash", "-c", script, "_", ver]).returncode == 0:
             sys.exit(f"README.md hub.json5 gate #{idx} accepted invalid version: {ver}")
-' "$readme" || fail "README.md hub.json5 version gate check failed"
+' "$readme" "$reported_version" || fail "README.md hub.json5 version gate check failed"
 grep -q -F 'if [[ "$hub_has_zstd" == 1 ]]; then' "$readme" ||
   fail "README.md's routine sync must install hub.json5 only when the hub binary passes the version gate"
 # Metrics come from the native map. The exporter must not stat/walk blobs
@@ -504,15 +524,6 @@ grep -q -x '## Installing or updating hub files' "$readme" ||
 # One NativeLink fork commit: the build script, configs, and runbook agree.
 # ---------------------------------------------------------------------------
 
-repo="$(sed -n -E 's/^NATIVELINK_REPOSITORY="([^"]+)"$/\1/p' "$build")"
-version="$(sed -n -E 's/^NATIVELINK_VERSION="([0-9.]+)"$/\1/p' "$build")"
-commit="$(sed -n -E 's/^NATIVELINK_COMMIT="([0-9a-f]{40})"$/\1/p' "$build")"
-if [[ "$repo" != "https://github.com/spinyfin/nativelink" ]]; then
-  fail "build-worker.sh must set NATIVELINK_REPOSITORY to https://github.com/spinyfin/nativelink (found: '${repo}')"
-fi
-if [[ -z "$version" || -z "$commit" ]]; then
-  fail "build-worker.sh must pin NATIVELINK_VERSION and NATIVELINK_COMMIT"
-fi
 if grep -q -E '^PATCHES=\(' "$build"; then
   fail "build-worker.sh must not define a PATCHES array after switching to the spinyfin/nativelink fork"
 fi
@@ -520,7 +531,6 @@ if grep -q -F 'TraceMachina/nativelink' "$build"; then
   fail "build-worker.sh must not reference TraceMachina/nativelink after switching to the spinyfin/nativelink fork"
 fi
 
-reported_version="${version}+spinyfin.${commit:0:12}"
 grep -q -F "nativelink ${reported_version}" "$readme" ||
   fail "README.md does not name the version fork-built binaries report (nativelink ${reported_version})"
 grep -q -F "$commit" "$readme" ||

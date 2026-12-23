@@ -1,5 +1,7 @@
 # Per-store lookup counts
 
+> Historical implementation note: the patch files and per-role version markers described here are retired. Current builds use the unified [spinyfin/nativelink fork](https://github.com/spinyfin/nativelink/blob/v1.8.6-spinyfin/SPINYFIN_PATCHES.md); no local patches are applied. The behavior and metric definitions below remain reference material.
+
 The `store-lookups` patch counts, separately for the small CAS, the large CAS and the action cache, how often a lookup finds what it asked for and how many bytes the hits return. The counts are taken where the store answers the lookup and go out through the existing OTLP collector. Nothing is inferred from eviction or occupancy.
 
 The existing `cache.operations` metric of the `cache_metrics` wrapper is left as it is. It cannot answer this question: it files existence checks and content reads under one `read` operation, and the action cache's completeness check reads an entry once to check it and again to serve it, counting an entry that is never served as a hit.

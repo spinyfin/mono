@@ -1,5 +1,7 @@
 # Zstd at-rest CAS backport
 
+> Historical implementation note: the patch files and per-role version markers described here are retired. Current builds use the unified [spinyfin/nativelink fork](https://github.com/spinyfin/nativelink/blob/v1.8.6-spinyfin/SPINYFIN_PATCHES.md); no local patches are applied. The behavior and metric definitions below remain reference material.
+
 Source: [TraceMachina/nativelink#2641](https://github.com/TraceMachina/nativelink/pull/2641), commit `0fc7ba343250d103dcba3a4458eb0b3c0c67ff7a`, compared with merge base `df7de0dca26a025064740283a8d8dc3718d7e89d`. The complete implementation, tests, examples, and documentation changes are carried on NativeLink 1.8.6 (`37f3b206a8e6d55613abae2b18a0665fff24e096`). There is no floating PR download during a release.
 
 `build-worker.sh` applies the existing compressed-upload restart patch ([#2891](https://github.com/TraceMachina/nativelink/pull/2891)) and duration histogram patch first, then these four parts in order:

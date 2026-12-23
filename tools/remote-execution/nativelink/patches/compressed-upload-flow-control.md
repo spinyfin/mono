@@ -1,5 +1,7 @@
 # Compressed upload connection starvation
 
+> Historical implementation note: the patch files and per-role version markers described here are retired. Current builds use the unified [spinyfin/nativelink fork](https://github.com/spinyfin/nativelink/blob/v1.8.6-spinyfin/SPINYFIN_PATCHES.md); no local patches are applied. The behavior and metric definitions below remain reference material.
+
 `compressed-upload-flow-control.patch` applies after `size-partitioning-wire.patch` to NativeLink 1.8.6 (`37f3b206a8e6d55613abae2b18a0665fff24e096`). It adds the hub-only `compressed-flow` version marker. Worker builds are unchanged.
 
 ## Root cause

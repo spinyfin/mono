@@ -1,5 +1,7 @@
 # Fast filesystem store startup
 
+> Historical implementation note: the patch files and per-role version markers described here are retired. Current builds use the unified [spinyfin/nativelink fork](https://github.com/spinyfin/nativelink/blob/v1.8.6-spinyfin/SPINYFIN_PATCHES.md); no local patches are applied. The behavior and metric definitions below remain reference material.
+
 The `fast-startup` patches (`fast-filesystem-startup-core.patch`, `fast-filesystem-startup-store.patch`, and `fast-filesystem-startup-tests.patch`) remove the synchronous full-directory scan from `FilesystemStore` construction on the hub's critical startup path, persist a checksummed `EvictingMap` index across clean shutdowns, and subscribe to the process shutdown broadcast before building stores.
 
 ## Problem
