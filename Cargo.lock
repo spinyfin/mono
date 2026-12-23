@@ -643,7 +643,9 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bon",
+ "boss-client-listen",
  "boss-engine-utils",
+ "boss-tls-material",
  "boss-work-db",
  "rand 0.8.6",
  "rcgen",
@@ -658,6 +660,13 @@ dependencies = [
  "tracing",
  "url",
  "x509-parser",
+]
+
+[[package]]
+name = "boss-client-listen"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]
@@ -1832,6 +1841,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bon",
+ "boss-client-listen",
  "boss-engine-host-load",
  "boss-engine-offsite-backup",
  "serde",
@@ -2198,6 +2208,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "boss-protocol-spoke",
+ "boss-tls-material",
  "rand 0.8.6",
  "rcgen",
  "rusqlite",
@@ -2916,6 +2927,17 @@ dependencies = [
  "boss-event-bus",
  "boss-task-scope",
  "tokio",
+]
+
+[[package]]
+name = "boss-tls-material"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "rand 0.8.6",
+ "rcgen",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

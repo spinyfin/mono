@@ -8,10 +8,10 @@ pub mod store;
 pub mod tls;
 
 use std::ffi::OsString;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
 pub use pairing::{
     BEARER_TOKEN_BYTES, BEARER_TOKEN_PREFIX, DEFAULT_INVITE_TTL_SECS, DEFAULT_MAX_INVITE_FAILED_ATTEMPTS,
@@ -36,72 +36,7 @@ pub const TLS_KEY_ENV: &str = "BOSS_CLIENT_TLS_KEY";
 /// Directory under `<state_root>` storing the engine-owned client-API CA and leaf cert.
 pub const TLS_DIR_NAME: &str = "client-api-tls";
 
-/// True when `ip` lies in Tailscale's IPv4 CGNAT prefix (`100.64.0.0/10`).
-pub fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000
-}
-
-/// True when `ip` lies in Tailscale's IPv6 ULA prefix (`fd7a:115c:a1e0::/48`).
-pub fn is_tailscale_ipv6(ip: Ipv6Addr) -> bool {
-    let segments = ip.segments();
-    segments[0] == 0xfd7a && segments[1] == 0x115c && segments[2] == 0xa1e0
-}
-
-/// True when `ip` falls inside either Tailscale prefix.
-pub fn is_tailscale_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_tailscale_ipv4(v4),
-        IpAddr::V6(v6) => is_tailscale_ipv6(v6),
-    }
-}
-
-/// Parsed listen target for the client API network listener.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ListenSpec {
-    /// Auto-resolve the host's active Tailscale IPv4 address on the given port.
-    TailscalePort(u16),
-    /// Explicit socket address (verified to be Tailscale, or loopback in isolated fixtures).
-    Addr(SocketAddr),
-}
-
-impl ListenSpec {
-    /// Parse a `client_api.listen` / `BOSS_CLIENT_LISTEN` value.
-    pub fn parse(raw: &str, allow_loopback: bool) -> Result<Self> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            bail!("client API listen spec must not be empty");
-        }
-        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            bail!("client API listen spec must not contain whitespace or control characters: {raw:?}");
-        }
-        if let Some(port_str) = trimmed.strip_prefix("tailscale:") {
-            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-                bail!("invalid port in `tailscale:<port>`: {raw:?}");
-            }
-            let port: u16 = port_str
-                .parse()
-                .with_context(|| format!("port out of range 1..=65535 in {raw:?}"))?;
-            if port == 0 {
-                bail!("client API listen port must be in 1..=65535: {raw:?}");
-            }
-            return Ok(Self::TailscalePort(port));
-        }
-        let addr: SocketAddr = trimmed.parse().with_context(|| {
-            format!("invalid client API listen address {raw:?}; expected `tailscale:<port>` or `<tailscale-ip>:<port>`")
-        })?;
-        if addr.port() == 0 && !(allow_loopback && addr.ip().is_loopback()) {
-            bail!("client API listen port must be in 1..=65535: {raw:?}");
-        }
-        if !is_tailscale_ip(addr.ip()) && !(allow_loopback && addr.ip().is_loopback()) {
-            bail!(
-                "client API listen IP {} is outside Tailscale ranges (100.64.0.0/10, fd7a:115c:a1e0::/48)",
-                addr.ip()
-            );
-        }
-        Ok(Self::Addr(addr))
-    }
-}
+pub use boss_client_listen::{ListenSpec, is_tailscale_ip, is_tailscale_ipv4, is_tailscale_ipv6};
 
 /// Configuration for the client API network listener and TLS identity.
 #[derive(Debug, Clone, Default, bon::Builder)]
@@ -150,7 +85,6 @@ impl ClientApiConfig {
         let nonempty = |name: &str| -> Option<String> {
             lookup(name)
                 .map(|val| val.to_string_lossy().into_owned())
-                .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
         };
         let path = |name: &str| {
@@ -158,12 +92,7 @@ impl ClientApiConfig {
                 .filter(|val| !val.to_string_lossy().trim().is_empty())
                 .map(PathBuf::from)
         };
-        let listen = nonempty(LISTEN_ENV).or_else(|| {
-            settings_listen
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
+        let listen = nonempty(LISTEN_ENV).or_else(|| settings_listen.filter(|s| !s.is_empty()).map(str::to_owned));
         let config = Self {
             listen,
             tls_cert: path(TLS_CERT_ENV),
@@ -226,7 +155,7 @@ impl ClientApiConfig {
 
     /// Validate and resolve the listener plan. Returns `Ok(None)` when disabled.
     pub fn listener_plan(&self, is_test_fixture: bool) -> Result<Option<ClientListenerPlan>> {
-        let Some(raw_listen) = self.listen.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(raw_listen) = self.listen.as_deref().filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
         let listen = ListenSpec::parse(raw_listen, is_test_fixture)?;
@@ -249,9 +178,7 @@ impl ClientApiConfig {
 }
 
 fn fixture_safe_listen(raw: &str) -> bool {
-    raw.trim()
-        .parse::<SocketAddr>()
-        .is_ok_and(|addr| addr.ip().is_loopback())
+    raw.parse::<SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback())
 }
 
 fn fixture_owned_path(path: &Path, root: &Path) -> bool {

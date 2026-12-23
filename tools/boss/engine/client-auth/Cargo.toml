@@ -5,6 +5,8 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+boss-tls-material = { path = "../tls-material" }
+boss-client-listen = { path = "../client-listen" }
 anyhow = { workspace = true }
 base64 = { workspace = true }
 bon = { workspace = true }
@@ -21,7 +23,7 @@ tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-rustls = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
-x509-parser = { workspace = true }
+x509-parser = { workspace = true, features = ["verify"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

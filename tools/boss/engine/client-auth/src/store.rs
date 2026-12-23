@@ -79,6 +79,9 @@ pub struct VerifiedDevice {
 pub struct ClientAuthStore {
     db: WorkDb,
     active: Arc<Mutex<HashMap<String, ActiveDeviceEntry>>>,
+    // Redemption/revocation lock mutation before the DB, then active.
+    // Verification only needs active and never waits on the database.
+    mutation: Arc<Mutex<()>>,
     revoked_broadcast_tx: broadcast::Sender<String>,
     max_invite_failed_attempts: i64,
 }
@@ -111,6 +114,7 @@ impl ClientAuthStore {
         Ok(Self {
             db,
             active: Arc::new(Mutex::new(active)),
+            mutation: Arc::new(Mutex::new(())),
             revoked_broadcast_tx,
             max_invite_failed_attempts,
         })
@@ -148,6 +152,16 @@ impl ClientAuthStore {
     /// 256-bit bearer token, persists only its SHA-256 digest, and activates its
     /// live revocation `watch` channel.
     pub fn redeem_invite(&self, input: &RedeemInviteInput, now_epoch_s: i64) -> Result<RedeemInviteResult> {
+        self.redeem_invite_with_activation(input, now_epoch_s, |_, _| {})
+    }
+
+    fn redeem_invite_with_activation(
+        &self,
+        input: &RedeemInviteInput,
+        now_epoch_s: i64,
+        before_activation: impl FnOnce(&PairedClient, watch::Receiver<bool>),
+    ) -> Result<RedeemInviteResult> {
+        let _mutation = self.mutation.lock().unwrap_or_else(PoisonError::into_inner);
         let device_id = random_prefixed_id("dev_");
         let bearer_token = DeviceBearerToken::generate();
         let token_sha256 = bearer_token.sha256_digest();
@@ -160,11 +174,13 @@ impl ClientAuthStore {
                 .maybe_client_version(input.client_version.clone())
                 .token_sha256(token_sha256)
                 .now_epoch_s(now_epoch_s)
+                .max_failed_attempts(self.max_invite_failed_attempts)
                 .build(),
         )?;
         match outcome {
             RedeemPairedClientInviteOutcome::Redeemed(device) => {
-                let (tx, _rx) = watch::channel(false);
+                let (tx, rx) = watch::channel(false);
+                before_activation(&device, rx);
                 self.active.lock().unwrap_or_else(PoisonError::into_inner).insert(
                     device.device_id.clone(),
                     ActiveDeviceEntry {
@@ -174,15 +190,10 @@ impl ClientAuthStore {
                 );
                 Ok(RedeemInviteResult::Redeemed { device, bearer_token })
             }
-            RedeemPairedClientInviteOutcome::NotFound => {
-                let locked_out_invite_ids = self
-                    .db
-                    .record_open_invite_failed_attempts(self.max_invite_failed_attempts, now_epoch_s)?;
-                Ok(RedeemInviteResult::Rejected {
-                    reason: RedeemRejection::InvalidSecret,
-                    locked_out_invite_ids,
-                })
-            }
+            RedeemPairedClientInviteOutcome::NotFound { locked_out_invite_ids } => Ok(RedeemInviteResult::Rejected {
+                reason: RedeemRejection::InvalidSecret,
+                locked_out_invite_ids,
+            }),
             RedeemPairedClientInviteOutcome::AlreadyRedeemed { .. } => Ok(RedeemInviteResult::Rejected {
                 reason: RedeemRejection::AlreadyRedeemed,
                 locked_out_invite_ids: Vec::new(),
@@ -242,6 +253,7 @@ impl ClientAuthStore {
     /// cache, and immediately fire its `watch` cancellation channel so all open
     /// streams terminate.
     pub fn revoke_device(&self, device_id: &str, now_epoch_s: i64) -> Result<RevokePairedClientOutcome> {
+        let _mutation = self.mutation.lock().unwrap_or_else(PoisonError::into_inner);
         let outcome = self.db.revoke_paired_client(device_id, now_epoch_s)?;
         let removed = self
             .active
@@ -283,6 +295,52 @@ fn random_prefixed_id(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revocation_during_activation_cannot_resurrect_a_device() {
+        let (_dir, db) = boss_work_db::test_support::open_db();
+        let store = ClientAuthStore::open(db.clone()).unwrap();
+        let invite = store.create_invite("Phone", 1000).unwrap();
+        let (committed_tx, committed_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let redeem_store = store.clone();
+        let redeem = std::thread::spawn(move || {
+            redeem_store
+                .redeem_invite_with_activation(
+                    &RedeemInviteInput::builder()
+                        .invite_secret(invite.secret)
+                        .device_name("Phone")
+                        .platform("ios")
+                        .build(),
+                    1010,
+                    |device, rx| {
+                        committed_tx.send((device.device_id.clone(), rx)).unwrap();
+                        resume_rx.recv().unwrap();
+                    },
+                )
+                .unwrap()
+        });
+        let (device_id, rx) = committed_rx.recv().unwrap();
+        assert!(db.get_paired_client(&device_id).unwrap().is_some());
+        // The row is visible but its cache entry has not been installed yet.
+        assert!(store.active.lock().unwrap().is_empty());
+        assert!(store.mutation.try_lock().is_err());
+        let revoke_store = store.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let revoke = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            revoke_store.revoke_device(&device_id, 1020).unwrap()
+        });
+        started_rx.recv().unwrap();
+        resume_tx.send(()).unwrap();
+        let RedeemInviteResult::Redeemed { bearer_token, .. } = redeem.join().unwrap() else {
+            panic!("expected redemption");
+        };
+        assert_eq!(revoke.join().unwrap(), RevokePairedClientOutcome::Revoked);
+        assert!(store.verify_bearer_token(bearer_token.as_str()).is_none());
+        assert!(*rx.borrow());
+        assert_eq!(store.active_device_count(), 0);
+    }
 
     #[tokio::test]
     async fn pairing_verify_and_live_revocation_watch() {

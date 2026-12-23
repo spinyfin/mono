@@ -21,6 +21,7 @@ rust_library(
         "//tools/boss/engine/core:__pkg__",
     ],
     deps = [
+        "//tools/boss/engine/client-listen",
         "//tools/boss/engine/host-load",
         "//tools/boss/engine/offsite-backup",
     ] + all_crate_deps(
@@ -35,6 +36,7 @@ rust_test(
     crate = ":settings",
     edition = "2024",
     deps = [
+        "//tools/boss/engine/client-listen",
         "//tools/boss/engine/host-load",
         "//tools/boss/engine/offsite-backup",
     ] + all_crate_deps(

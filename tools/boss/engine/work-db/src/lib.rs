@@ -1106,8 +1106,8 @@ pub use output_types::WorkerPrCompletion;
 pub use output_types::WorkerPrCompletionTarget;
 pub use output_types::{ProgressionCompletion, WorkerFailureCompletion};
 pub use paired_clients::{
-    CreatePairedClientInviteInput, InviteFailureOutcome, PairedClient, PairedClientInvite,
-    RedeemPairedClientInviteInput, RedeemPairedClientInviteOutcome, RevokePairedClientOutcome,
+    CreatePairedClientInviteInput, PairedClient, PairedClientInvite, RedeemPairedClientInviteInput,
+    RedeemPairedClientInviteOutcome, RevokePairedClientOutcome,
 };
 pub use planner_runs::ClaimPlannerRunInput;
 pub use planner_runs::PLANNER_RUN_ENGINE_RESTART_SUMMARY;

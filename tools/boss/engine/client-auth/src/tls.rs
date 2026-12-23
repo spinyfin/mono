@@ -12,22 +12,19 @@
 //! users, or if a CA certificate exists without its key.
 
 use std::collections::BTreeSet;
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Write as _};
+use std::fs;
+use std::io;
 use std::net::IpAddr;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
-use rand::RngCore as _;
-use rand::rngs::OsRng;
 use rcgen::string::Ia5String;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType, SerialNumber,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -57,6 +54,8 @@ pub enum TlsError {
     Io { path: PathBuf, source: io::Error },
     #[error("{path} is accessible by other users; TLS material must be owner-only")]
     InsecurePermissions { path: PathBuf },
+    #[error("{path} must be a regular file or directory of the expected type, not a symlink")]
+    InvalidFileType { path: PathBuf },
     #[error("{path} exists without its private key; refusing to replace the pinned CA")]
     CaKeyMissing { path: PathBuf },
     #[error("no SAN entries (IP addresses or DNS names) were provided for the server certificate")]
@@ -186,7 +185,8 @@ pub fn load_or_create_tls_identity(
 /// Load operator-supplied PEM certificate and key files (e.g. `tailscale cert`).
 pub fn load_override_tls_identity(cert_path: &Path, key_path: &Path) -> Result<ClientTlsIdentity, TlsError> {
     let server_cert_pem = fs::read_to_string(cert_path).map_err(io_error(cert_path))?;
-    let server_key_pem = fs::read_to_string(key_path).map_err(io_error(key_path))?;
+    let server_key_pem = read_private_file(key_path)?
+        .ok_or_else(|| io_error(key_path)(io::Error::new(io::ErrorKind::NotFound, "TLS private key is missing")))?;
     // Validate that the pair actually builds a rustls ServerConfig immediately.
     let _ = build_server_config(&server_cert_pem, &server_key_pem)?;
     Ok(ClientTlsIdentity {
@@ -211,17 +211,8 @@ pub fn build_server_config(cert_pem: &str, key_pem: &str) -> Result<ServerConfig
     Ok(config)
 }
 
-/// Encode DER bytes as a 64-column-wrapped PEM block.
-pub fn pem_encode(label: &str, der: &[u8]) -> String {
-    let body = STANDARD.encode(der);
-    let mut pem = format!("-----BEGIN {label}-----\n");
-    for line in body.as_bytes().chunks(64) {
-        pem.push_str(std::str::from_utf8(line).unwrap_or_default());
-        pem.push('\n');
-    }
-    pem.push_str(&format!("-----END {label}-----\n"));
-    pem
-}
+pub use boss_tls_material::pem_encode;
+use boss_tls_material::random_serial;
 
 fn self_sign_ca(key: &KeyPair, now: SystemTime) -> Result<String, TlsError> {
     let mut params = CertificateParams::default();
@@ -294,7 +285,7 @@ fn leaf_is_reusable(
     ) else {
         return false;
     };
-    if leaf.issuer().as_raw() != ca.subject().as_raw() {
+    if leaf.issuer().as_raw() != ca.subject().as_raw() || leaf.verify_signature(Some(ca.public_key())).is_err() {
         return false;
     }
     let renew_after = unix_secs(now + LEAF_RENEWAL_WINDOW);
@@ -380,33 +371,6 @@ fn to_offset(time: SystemTime) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(unix_secs(time)).unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
-fn random_serial() -> SerialNumber {
-    let mut bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut bytes);
-    bytes[0] = (bytes[0] & 0x7f) | 0x40;
-    SerialNumber::from_slice(&bytes)
-}
-
-fn io_error(path: &Path) -> impl FnOnce(io::Error) -> TlsError + '_ {
-    move |source| TlsError::Io {
-        path: path.to_owned(),
-        source,
-    }
-}
-
-fn ensure_private_dir(dir: &Path) -> Result<(), TlsError> {
-    match fs::metadata(dir) {
-        Ok(meta) if meta.permissions().mode() & 0o077 == 0 => Ok(()),
-        Ok(_) => Err(TlsError::InsecurePermissions { path: dir.to_owned() }),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(io_error(dir)),
-        Err(err) => Err(io_error(dir)(err)),
-    }
-}
-
 fn read_optional_string(path: &Path) -> Result<Option<String>, TlsError> {
     match fs::read_to_string(path) {
         Ok(contents) => Ok(Some(contents)),
@@ -415,36 +379,33 @@ fn read_optional_string(path: &Path) -> Result<Option<String>, TlsError> {
     }
 }
 
+fn ensure_private_dir(path: &Path) -> Result<(), TlsError> {
+    boss_tls_material::ensure_private_dir(path, boss_tls_material::FileTypePolicy::RejectSymlinks).map_err(Into::into)
+}
+
 fn read_private_file(path: &Path) -> Result<Option<String>, TlsError> {
-    match fs::metadata(path) {
-        Ok(meta) if meta.permissions().mode() & 0o077 != 0 => {
-            return Err(TlsError::InsecurePermissions { path: path.to_owned() });
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(io_error(path)(err)),
-    }
-    fs::read_to_string(path).map(Some).map_err(io_error(path))
+    boss_tls_material::read_private_file(path, boss_tls_material::FileTypePolicy::RejectSymlinks).map_err(Into::into)
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), TlsError> {
-    let temp = path.with_extension("tmp");
-    let write = || -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&temp, path)?;
-        if let Some(parent) = path.parent() {
-            fs::File::open(parent)?.sync_all()?;
+    boss_tls_material::write_private_file(path, bytes).map_err(Into::into)
+}
+
+impl From<boss_tls_material::MaterialError> for TlsError {
+    fn from(error: boss_tls_material::MaterialError) -> Self {
+        match error {
+            boss_tls_material::MaterialError::Io { path, source } => Self::Io { path, source },
+            boss_tls_material::MaterialError::InsecurePermissions { path } => Self::InsecurePermissions { path },
+            boss_tls_material::MaterialError::InvalidFileType { path } => Self::InvalidFileType { path },
         }
-        Ok(())
-    };
-    write().map_err(io_error(path))
+    }
+}
+
+fn io_error(path: &Path) -> impl FnOnce(io::Error) -> TlsError + '_ {
+    move |source| TlsError::Io {
+        path: path.to_owned(),
+        source,
+    }
 }
 
 #[cfg(test)]
@@ -527,6 +488,26 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("client-api-tls");
         let identity = load_or_create_tls_identity(&dir, &spec("127.0.0.1", "localhost"), SystemTime::now()).unwrap();
+        assert_pinned_handshake(identity).await;
+    }
+
+    #[tokio::test]
+    async fn replacing_ca_rotates_surviving_leaf_and_handshakes_with_new_pin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tls");
+        let requested = spec("127.0.0.1", "localhost");
+        let now = SystemTime::now();
+        let old = load_or_create_tls_identity(&dir, &requested, now).unwrap();
+        fs::remove_file(dir.join(CA_CERT_FILE)).unwrap();
+        fs::remove_file(dir.join(CA_KEY_FILE)).unwrap();
+        let recovered = load_or_create_tls_identity(&dir, &requested, now).unwrap();
+        assert!(recovered.leaf_rotated);
+        assert_ne!(old.ca_cert_der, recovered.ca_cert_der);
+        assert_ne!(old.server_cert_pem, recovered.server_cert_pem);
+        assert_pinned_handshake(recovered).await;
+    }
+
+    async fn assert_pinned_handshake(identity: ClientTlsIdentity) {
         let server_cfg = Arc::new(identity.server_config().unwrap());
         let acceptor = TlsAcceptor::from(server_cfg);
 
@@ -568,6 +549,30 @@ mod tests {
         assert_eq!(&reply, b"pong");
 
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn override_loader_accepts_matching_pair_and_refuses_mismatch_or_public_key_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tls");
+        let requested = spec("127.0.0.1", "localhost");
+        let managed = load_or_create_tls_identity(&dir, &requested, SystemTime::now()).unwrap();
+        let cert = dir.join(SERVER_CERT_FILE);
+        let key = dir.join(SERVER_KEY_FILE);
+        let loaded = load_override_tls_identity(&cert, &key).unwrap();
+        assert_eq!(loaded.server_cert_pem, managed.server_cert_pem);
+        assert!(loaded.ca_cert_der.is_none());
+        assert!(!loaded.leaf_rotated);
+        loaded.server_config().unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            load_override_tls_identity(&cert, &key),
+            Err(TlsError::InsecurePermissions { .. })
+        ));
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let other_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        write_private_file(&key, other_key.serialize_pem().as_bytes()).unwrap();
+        assert!(load_override_tls_identity(&cert, &key).is_err());
     }
 
     #[test]

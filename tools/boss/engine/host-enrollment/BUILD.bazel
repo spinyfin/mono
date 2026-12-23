@@ -25,7 +25,10 @@ rust_library(
         "//tools/boss/spoke-credentials:__pkg__",
         "//tools/boss/spoke-package:__pkg__",
     ],
-    deps = ["//tools/boss/protocol-spoke"] + all_crate_deps(
+    deps = [
+        "//tools/boss/engine/tls-material",
+        "//tools/boss/protocol-spoke",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),
@@ -36,7 +39,10 @@ rust_test(
     size = "small",
     crate = ":host-enrollment",
     edition = "2024",
-    deps = ["//tools/boss/protocol-spoke"] + all_crate_deps(
+    deps = [
+        "//tools/boss/engine/tls-material",
+        "//tools/boss/protocol-spoke",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,

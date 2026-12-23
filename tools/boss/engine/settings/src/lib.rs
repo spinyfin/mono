@@ -251,66 +251,14 @@ pub const BG_COORDINATOR_MODEL_SETTING: &str = "bg_coordinator.model";
 pub const BG_COORDINATOR_EFFORT_SETTING: &str = "bg_coordinator.effort";
 pub const CLIENT_API_LISTEN_SETTING: &str = "client_api.listen";
 
-/// True when `ip` falls inside Tailscale's CGNAT IPv4 range (`100.64.0.0/10`)
-/// or Tailscale's ULA IPv6 range (`fd7a:115c:a1e0::/48`).
-pub fn is_tailscale_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000
-        }
-        std::net::IpAddr::V6(v6) => {
-            let segments = v6.segments();
-            segments[0] == 0xfd7a && segments[1] == 0x115c && segments[2] == 0xa1e0
-        }
-    }
-}
+pub use boss_client_listen::is_tailscale_ip;
 
-/// Validate the `client_api.listen` setting.
-///
-/// Accepts:
-/// - `""` (disabled / off)
-/// - `"tailscale:<port>"` where `<port>` is `1..=65535`
-/// - `"<tailscale-ip>:<port>"` where `<tailscale-ip>` is in `100.64.0.0/10`
-///   or `fd7a:115c:a1e0::/48` (IPv6 bracketed per [`std::net::SocketAddr`])
-///   and `<port>` is `1..=65535`
-///
-/// Rejects whitespace, control characters, wildcard/loopback/public IPs, and
-/// port `0`.
+/// Validate a client API listen address, accepting an empty value to disable it.
 pub fn validate_client_api_listen(raw: &str) -> Result<()> {
     if raw.is_empty() {
         return Ok(());
     }
-    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        anyhow::bail!("client_api.listen must not contain whitespace or control characters: {raw:?}");
-    }
-    if let Some(port_str) = raw.strip_prefix("tailscale:") {
-        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-            anyhow::bail!("client_api.listen port in `tailscale:<port>` must be digits 1..=65535: {raw:?}");
-        }
-        let port: u16 = port_str
-            .parse()
-            .with_context(|| format!("client_api.listen port out of range 1..=65535: {raw:?}"))?;
-        if port == 0 {
-            anyhow::bail!("client_api.listen port must be in 1..=65535, got 0: {raw:?}");
-        }
-        return Ok(());
-    }
-    let addr: std::net::SocketAddr = raw.parse().with_context(|| {
-        format!(
-            "unsupported client_api.listen value {raw:?}; expected empty, `tailscale:<port>`, or `<tailscale-ip>:<port>`"
-        )
-    })?;
-    if addr.port() == 0 {
-        anyhow::bail!("client_api.listen port must be in 1..=65535, got 0: {raw:?}");
-    }
-    if !is_tailscale_ip(addr.ip()) {
-        anyhow::bail!(
-            "client_api.listen IP {} is outside Tailscale ranges (100.64.0.0/10, fd7a:115c:a1e0::/48)",
-            addr.ip()
-        );
-    }
-    Ok(())
+    boss_client_listen::ListenSpec::parse(raw, false).map(|_| ())
 }
 
 const CLAUDE_COORDINATOR_MODEL_OPTIONS: &[&str] = &["opus", "sonnet", "fable"];

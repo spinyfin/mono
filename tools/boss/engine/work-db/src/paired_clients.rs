@@ -101,24 +101,17 @@ pub struct RedeemPairedClientInviteInput {
     pub client_version: Option<String>,
     pub token_sha256: [u8; 32],
     pub now_epoch_s: i64,
+    pub max_failed_attempts: i64,
 }
 
 /// Outcome of [`WorkDb::redeem_paired_client_invite`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RedeemPairedClientInviteOutcome {
     Redeemed(PairedClient),
-    NotFound,
+    NotFound { locked_out_invite_ids: Vec<String> },
     AlreadyRedeemed { invite_id: String },
     LockedOut { invite_id: String },
     Expired { invite_id: String },
-}
-
-/// Outcome of [`WorkDb::record_paired_client_invite_failure`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InviteFailureOutcome {
-    pub invite_id: String,
-    pub failed_attempts: i64,
-    pub newly_locked_out: bool,
 }
 
 /// Outcome of [`WorkDb::revoke_paired_client`].
@@ -175,6 +168,42 @@ fn validate_non_empty(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+// Called inside the same immediate transaction as the failed secret lookup.
+fn record_open_invite_failed_attempts(
+    tx: &rusqlite::Transaction<'_>,
+    max_attempts: i64,
+    now_epoch_s: i64,
+) -> Result<Vec<String>> {
+    let open_ids: Vec<(String, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT invite_id, failed_attempts
+                   FROM paired_client_invites
+                  WHERE redeemed_at IS NULL
+                    AND locked_out_at IS NULL
+                    AND expires_at > ?1
+                  ORDER BY invite_id",
+        )?;
+        let rows = stmt.query_map([now_epoch_s], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut newly_locked = Vec::new();
+    for (invite_id, failed_attempts) in open_ids {
+        let next_attempts = failed_attempts.saturating_add(1);
+        let lock_now = next_attempts >= max_attempts;
+        tx.execute(
+            "UPDATE paired_client_invites
+                    SET failed_attempts = ?2,
+                        locked_out_at = CASE WHEN ?3 THEN ?4 ELSE locked_out_at END
+                  WHERE invite_id = ?1",
+            params![invite_id, next_attempts, lock_now, now_epoch_s],
+        )?;
+        if lock_now {
+            newly_locked.push(invite_id);
+        }
+    }
+    Ok(newly_locked)
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Insert a new single-use pairing invite storing only the SHA-256 digest
@@ -226,107 +255,6 @@ impl WorkDb {
         .map_err(Into::into)
     }
 
-    /// Fetch a pairing invite by its SHA-256 secret digest.
-    pub fn find_paired_client_invite_by_secret_hash(
-        &self,
-        secret_sha256: &[u8; 32],
-    ) -> Result<Option<PairedClientInvite>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            &format!("SELECT {INVITE_COLUMNS} FROM paired_client_invites WHERE secret_sha256 = ?1"),
-            [secret_sha256.as_slice()],
-            map_invite,
-        )
-        .optional()
-        .map_err(Into::into)
-    }
-
-    /// Increment `failed_attempts` for one open invite and lock it out once
-    /// `max_attempts` is reached.
-    pub fn record_paired_client_invite_failure(
-        &self,
-        invite_id: &str,
-        max_attempts: i64,
-        now_epoch_s: i64,
-    ) -> Result<Option<InviteFailureOutcome>> {
-        anyhow::ensure!(max_attempts >= 1, "max_attempts must be at least 1");
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(invite) = tx
-            .query_row(
-                &format!("SELECT {INVITE_COLUMNS} FROM paired_client_invites WHERE invite_id = ?1"),
-                [invite_id],
-                map_invite,
-            )
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        if invite.redeemed_at.is_some() || invite.locked_out_at.is_some() {
-            return Ok(Some(InviteFailureOutcome {
-                invite_id: invite.invite_id,
-                failed_attempts: invite.failed_attempts,
-                newly_locked_out: false,
-            }));
-        }
-        let next_attempts = invite.failed_attempts.saturating_add(1);
-        let newly_locked_out = next_attempts >= max_attempts;
-        let locked_out_at = newly_locked_out.then_some(now_epoch_s);
-        tx.execute(
-            "UPDATE paired_client_invites
-                SET failed_attempts = ?2,
-                    locked_out_at = COALESCE(locked_out_at, ?3)
-              WHERE invite_id = ?1",
-            params![invite_id, next_attempts, locked_out_at],
-        )?;
-        tx.commit()?;
-        Ok(Some(InviteFailureOutcome {
-            invite_id: invite.invite_id,
-            failed_attempts: next_attempts,
-            newly_locked_out,
-        }))
-    }
-
-    /// Increment `failed_attempts` on all currently open (unredeemed,
-    /// unexpired, unlocked) invites after an unrecognized pairing secret is
-    /// presented, locking out any that reach `max_attempts`.
-    ///
-    /// Returns the `invite_id`s that transitioned to locked-out during this call.
-    pub fn record_open_invite_failed_attempts(&self, max_attempts: i64, now_epoch_s: i64) -> Result<Vec<String>> {
-        anyhow::ensure!(max_attempts >= 1, "max_attempts must be at least 1");
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let open_ids: Vec<(String, i64)> = {
-            let mut stmt = tx.prepare(
-                "SELECT invite_id, failed_attempts
-                   FROM paired_client_invites
-                  WHERE redeemed_at IS NULL
-                    AND locked_out_at IS NULL
-                    AND expires_at > ?1
-                  ORDER BY invite_id",
-            )?;
-            let rows = stmt.query_map([now_epoch_s], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        let mut newly_locked = Vec::new();
-        for (invite_id, failed_attempts) in open_ids {
-            let next_attempts = failed_attempts.saturating_add(1);
-            let lock_now = next_attempts >= max_attempts;
-            tx.execute(
-                "UPDATE paired_client_invites
-                    SET failed_attempts = ?2,
-                        locked_out_at = CASE WHEN ?3 THEN ?4 ELSE locked_out_at END
-                  WHERE invite_id = ?1",
-                params![invite_id, next_attempts, lock_now, now_epoch_s],
-            )?;
-            if lock_now {
-                newly_locked.push(invite_id);
-            }
-        }
-        tx.commit()?;
-        Ok(newly_locked)
-    }
-
     /// Atomically redeem an invite matching `input.secret_sha256` and persist
     /// the newly paired device row (storing only the token's SHA-256 digest).
     ///
@@ -336,6 +264,7 @@ impl WorkDb {
         &self,
         input: &RedeemPairedClientInviteInput,
     ) -> Result<RedeemPairedClientInviteOutcome> {
+        anyhow::ensure!(input.max_failed_attempts >= 1, "max_failed_attempts must be at least 1");
         validate_non_empty("device_id", &input.device_id)?;
         validate_non_empty("device_name", &input.device_name)?;
         validate_non_empty("platform", &input.platform)?;
@@ -360,7 +289,10 @@ impl WorkDb {
             matched
         };
         let Some(invite) = invite else {
-            return Ok(RedeemPairedClientInviteOutcome::NotFound);
+            let locked_out_invite_ids =
+                record_open_invite_failed_attempts(&tx, input.max_failed_attempts, input.now_epoch_s)?;
+            tx.commit()?;
+            return Ok(RedeemPairedClientInviteOutcome::NotFound { locked_out_invite_ids });
         };
         if invite.redeemed_at.is_some() {
             return Ok(RedeemPairedClientInviteOutcome::AlreadyRedeemed {
@@ -498,6 +430,45 @@ mod tests {
         [byte; 32]
     }
 
+    fn failed_redemption(db: &WorkDb, now_epoch_s: i64) -> Vec<String> {
+        let outcome = db
+            .redeem_paired_client_invite(
+                &RedeemPairedClientInviteInput::builder()
+                    .secret_sha256(digest(0xff))
+                    .device_id("unknown")
+                    .device_name("Unknown")
+                    .platform("ios")
+                    .token_sha256(digest(0xfe))
+                    .now_epoch_s(now_epoch_s)
+                    .max_failed_attempts(2)
+                    .build(),
+            )
+            .unwrap();
+        let RedeemPairedClientInviteOutcome::NotFound { locked_out_invite_ids } = outcome else {
+            panic!("expected unknown secret");
+        };
+        locked_out_invite_ids
+    }
+
+    #[test]
+    fn failed_redemption_does_not_charge_a_later_invite() {
+        let (_dir, db) = crate::test_support::open_db();
+        assert!(failed_redemption(&db, 100).is_empty());
+        db.create_paired_client_invite(
+            &CreatePairedClientInviteInput::builder()
+                .invite_id("new")
+                .label("New")
+                .secret_sha256(digest(1))
+                .created_at(101)
+                .expires_at(200)
+                .build(),
+        )
+        .unwrap();
+        assert_eq!(db.get_paired_client_invite("new").unwrap().unwrap().failed_attempts, 0);
+        assert!(failed_redemption(&db, 102).is_empty());
+        assert_eq!(db.get_paired_client_invite("new").unwrap().unwrap().failed_attempts, 1);
+    }
+
     #[test]
     fn invite_redeem_is_single_use_and_device_revokes_idempotently() {
         let (_dir, db) = crate::test_support::open_db();
@@ -522,6 +493,7 @@ mod tests {
             .platform("ios")
             .client_version("1.0.0")
             .token_sha256(digest(0x22))
+            .max_failed_attempts(2)
             .now_epoch_s(1200)
             .build();
 
@@ -540,6 +512,7 @@ mod tests {
                     .device_name("Other")
                     .platform("ios")
                     .token_sha256(digest(0x33))
+                    .max_failed_attempts(2)
                     .now_epoch_s(1201)
                     .build(),
             )
@@ -600,6 +573,7 @@ mod tests {
                     .device_name("Phone")
                     .platform("ios")
                     .token_sha256(digest(0x51))
+                    .max_failed_attempts(2)
                     .now_epoch_s(200)
                     .build(),
             )
@@ -621,8 +595,8 @@ mod tests {
                 .build(),
         )
         .unwrap();
-        assert!(db.record_open_invite_failed_attempts(2, 250).unwrap().is_empty());
-        let locked = db.record_open_invite_failed_attempts(2, 251).unwrap();
+        assert!(failed_redemption(&db, 250).is_empty());
+        let locked = failed_redemption(&db, 251);
         assert_eq!(locked, vec!["inv_lock".to_owned()]);
         assert_eq!(
             db.get_paired_client_invite("inv_exp").unwrap().unwrap().failed_attempts,
@@ -637,6 +611,7 @@ mod tests {
                     .device_name("Phone")
                     .platform("ios")
                     .token_sha256(digest(0x52))
+                    .max_failed_attempts(2)
                     .now_epoch_s(260)
                     .build(),
             )
