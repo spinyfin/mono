@@ -199,4 +199,53 @@ final class AppIdleModelTests: XCTestCase {
         XCTAssertTrue(model.deferredScopeAttentions(forWorkItemID: "idle-task-0").isEmpty)
         XCTAssertEqual(model.deferredScopeAttentions(forWorkItemID: "idle-task-1").first?.item.convertedTaskID, followup.id)
     }
+
+    func testMissingCPUReadsDoNotBecomeLifetimeCPU() {
+        XCTAssertEqual(AppIdleThreadCPU.milliseconds(from: nil, to: 600), -1)
+        XCTAssertEqual(AppIdleThreadCPU.milliseconds(from: 600, to: nil), -1)
+        XCTAssertEqual(AppIdleThreadCPU.milliseconds(from: 600, to: 600.025), 25, accuracy: 0.001)
+        XCTAssertEqual(AppIdleTypingSample.percentile([], 95), -1)
+        XCTAssertEqual(AppIdleTypingSample.percentile([-1, -1], 95), -1)
+        XCTAssertEqual(AppIdleTypingSample.percentile([-1, 25], 95), 25)
+    }
+
+    func testTypingSampleLineCarriesLatenciesHostAndLoad() {
+        let sample = AppIdleTypingSample(
+            latenciesMs: [10, 12, 50, 11, 13],
+            scheduleMs: [8, 9, 48, 9, 10],
+            scheduleCpuMs: [4, 5, 40, 5, 6],
+            workMs: [2, 3, 2, 2, 3],
+            workCpuMs: [1, 2, 2, 1, 2],
+            mainCPUMs: 40,
+            wallMs: 5_000,
+            replayedEvents: 75,
+            host: "ci-host.local",
+            processors: 10,
+            loadAverage: (4.5, 3.2, 2.1)
+        )
+        XCTAssertTrue(sample.line.hasPrefix("APPIDLE_TYPING_SAMPLE "))
+        XCTAssertEqual(sample.p95Ms, 50)
+        XCTAssertEqual(sample.maxMs, 50)
+        for token in [
+            "p95_ms=50.00",
+            "max_ms=50.00",
+            "main_cpu_ms=40.00",
+            "wall_ms=5000.00",
+            "replayed_events=75",
+            "host=ci-host.local",
+            "processors=10",
+            "loadavg=4.50,3.20,2.10",
+            "inputs=5",
+            "latencies_ms=10.00,12.00,50.00,11.00,13.00",
+            "schedule_p95_ms=48.00",
+            "schedule_ms=8.00,9.00,48.00,9.00,10.00",
+            "schedule_cpu_ms=4.00,5.00,40.00,5.00,6.00",
+            "work_ms=2.00,3.00,2.00,2.00,3.00",
+            "work_cpu_ms=1.00,2.00,2.00,1.00,2.00",
+            "work_p95_ms=3.00",
+            "work_cpu_p95_ms=2.00",
+        ] {
+            XCTAssertTrue(sample.line.contains(token), token)
+        }
+    }
 }

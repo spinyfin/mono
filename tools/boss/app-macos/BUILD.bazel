@@ -1048,12 +1048,21 @@ sh_test(
 )
 
 # Full-window idle, event replay, and composer latency budgets on every PR.
+# Composer typing latency is wall-clock, so it includes waiting on shared CI
+# hosts. cpu_count (NativeLink) and cpu:8 (local Bazel) charge scheduler
+# capacity to reduce contention. They are not isolation or a CPU reservation:
+# Darwin workers advertise 10-28 slots (see
+# tools/remote-execution/nativelink/release/hosts.json), so neighboring actions
+# can still run, and other host processes are unaffected. The cause of the
+# latency spikes is unresolved.
 macos_unit_test(
     name = "AppIdleTests",
     size = "medium",
     env = XCODE_TEST_ENV,
+    exec_properties = {"cpu_count": "8"},
     minimum_os_version = "15.0",
     runner = "//tools/test-sandbox:macos_direct_test_runner",
+    tags = ["cpu:8"],
     deps = [":app_idle_tests_lib"],
 )
 

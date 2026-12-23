@@ -3,6 +3,115 @@ import Darwin
 import os
 import SwiftUI
 
+/// Host contention sample shared by idle CPU and typing-latency diagnostics.
+/// `hostName` can DNS-resolve, so capture this outside a timed window.
+struct AppIdleHostEnvironment: Sendable {
+    let host: String
+    let processors: Int
+    let loadAverage: (Double, Double, Double)
+
+    static func current() -> Self {
+        var load = [0.0, 0.0, 0.0]
+        let count = getloadavg(&load, 3)
+        let host = ProcessInfo.processInfo.hostName.replacingOccurrences(of: " ", with: "_")
+        return Self(
+            host: host.isEmpty ? "unknown" : host,
+            processors: ProcessInfo.processInfo.activeProcessorCount,
+            loadAverage: (
+                count > 0 ? load[0] : -1,
+                count > 1 ? load[1] : -1,
+                count > 2 ? load[2] : -1
+            )
+        )
+    }
+}
+
+/// Composer input-to-layout sample for the idle typing budget.
+/// `line` is the greppable `APPIDLE_TYPING_SAMPLE` record; keep field names stable.
+struct AppIdleTypingSample: Sendable {
+    let latenciesMs: [Double]
+    let scheduleMs: [Double]
+    let scheduleCpuMs: [Double]
+    let workMs: [Double]
+    let workCpuMs: [Double]
+    let mainCPUMs: Double
+    let wallMs: Double
+    let replayedEvents: Int
+    let host: String
+    let processors: Int
+    let loadAverage: (Double, Double, Double)
+
+    var inputs: Int { latenciesMs.count }
+    var p95Ms: Double { Self.percentile(latenciesMs, 95) }
+    var maxMs: Double { latenciesMs.max() ?? 0 }
+    var scheduleP95Ms: Double { Self.percentile(scheduleMs, 95) }
+    var scheduleMaxMs: Double { scheduleMs.max() ?? 0 }
+    var workP95Ms: Double { Self.percentile(workMs, 95) }
+    var workMaxMs: Double { workMs.max() ?? 0 }
+    var workCpuP95Ms: Double { Self.percentile(workCpuMs, 95) }
+    var workCpuMaxMs: Double { workCpuMs.max() ?? -1 }
+
+    /// Same nearest-rank index the idle budget has always used.
+    static func percentile(_ values: [Double], _ percent: Int) -> Double {
+        let sorted = values.filter { $0 >= 0 }.sorted()
+        guard !sorted.isEmpty else { return -1 }
+        return sorted[sorted.count * percent / 100]
+    }
+
+    var metrics: [String: Double] {
+        [
+            "inputs": Double(inputs),
+            "p95_ms": p95Ms,
+            "max_ms": maxMs,
+            "main_cpu_ms": mainCPUMs,
+            "wall_ms": wallMs,
+            "replayed_events": Double(replayedEvents),
+            "processors": Double(processors),
+            "loadavg_1": loadAverage.0,
+            "loadavg_5": loadAverage.1,
+            "loadavg_15": loadAverage.2,
+            "schedule_p95_ms": scheduleP95Ms,
+            "schedule_max_ms": scheduleMaxMs,
+            "schedule_cpu_p95_ms": Self.percentile(scheduleCpuMs, 95),
+            "work_p95_ms": workP95Ms,
+            "work_max_ms": workMaxMs,
+            "work_cpu_p95_ms": workCpuP95Ms,
+            "work_cpu_max_ms": workCpuMaxMs,
+        ]
+    }
+
+    var line: String {
+        let latencies = latenciesMs.map(Self.field).joined(separator: ",")
+        return [
+            "APPIDLE_TYPING_SAMPLE",
+            "p95_ms=\(Self.field(p95Ms))",
+            "max_ms=\(Self.field(maxMs))",
+            "main_cpu_ms=\(Self.field(mainCPUMs))",
+            "wall_ms=\(Self.field(wallMs))",
+            "replayed_events=\(replayedEvents)",
+            "host=\(host)",
+            "processors=\(processors)",
+            "loadavg=\(Self.field(loadAverage.0)),\(Self.field(loadAverage.1)),\(Self.field(loadAverage.2))",
+            "inputs=\(inputs)",
+            "latencies_ms=\(latencies)",
+            "schedule_ms=\(scheduleMs.map(Self.field).joined(separator: ","))",
+            "schedule_cpu_ms=\(scheduleCpuMs.map(Self.field).joined(separator: ","))",
+            "work_ms=\(workMs.map(Self.field).joined(separator: ","))",
+            "work_cpu_ms=\(workCpuMs.map(Self.field).joined(separator: ","))",
+            "schedule_p95_ms=\(Self.field(scheduleP95Ms))",
+            "schedule_max_ms=\(Self.field(scheduleMaxMs))",
+            "work_p95_ms=\(Self.field(workP95Ms))",
+            "work_max_ms=\(Self.field(workMaxMs))",
+            "work_cpu_p95_ms=\(Self.field(workCpuP95Ms))",
+            "work_cpu_max_ms=\(Self.field(workCpuMaxMs))",
+        ].joined(separator: " ")
+    }
+
+    private static func field(_ value: Double) -> String {
+        String(format: "%.2f", value)
+    }
+}
+
 /// Opt-in attribution shared by the quiet app capture and the hosted CI guard.
 /// Keeping these counters outside observed state prevents the probe itself
 /// from scheduling SwiftUI work.
@@ -95,9 +204,24 @@ final class AppIdleMeasurement {
         ]
     }
 
-    private static func cpuSeconds() throws -> Double {
-        let thread = mach_thread_self()
-        defer { mach_port_deallocate(mach_task_self_, thread) }
+    static func cpuSeconds() throws -> Double {
+        try AppIdleThreadCPU().seconds()
+    }
+}
+
+/// Owns a send right for the measured thread, so the replay queue reads main
+/// thread CPU rather than its own. Retained until the final input is drained.
+final class AppIdleThreadCPU: @unchecked Sendable {
+    private let thread = mach_thread_self()
+
+    deinit { mach_port_deallocate(mach_task_self_, thread) }
+
+    static func milliseconds(from start: Double?, to end: Double?) -> Double {
+        guard let start, let end, end >= start else { return -1 }
+        return (end - start) * 1_000
+    }
+
+    func seconds() throws -> Double {
         var info = thread_basic_info()
         var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<integer_t>.size)
         let status = withUnsafeMutablePointer(to: &info) {
