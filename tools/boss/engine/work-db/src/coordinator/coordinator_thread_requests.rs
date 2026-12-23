@@ -7,6 +7,7 @@
 //! newer is filed from it.
 
 use super::*;
+use boss_protocol::{CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageRole};
 
 pub(crate) const MIGRATION_ID: &str = "20261223_2040_coordinator_thread_requests";
 
@@ -72,6 +73,19 @@ impl WorkDb {
         Ok(())
     }
 
+    /// True when a background agent launched from this thread has not yet been
+    /// reported by a coordinator turn.
+    pub fn coordinator_thread_agent_awaiting_report(&self, id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coordinator_thread_requests
+             WHERE thread_id=?1 AND agent_at>COALESCE(agent_reported_at,-1))",
+            [canonical_id(&conn, id)?],
+            |r| r.get(0),
+        )
+        .map_err(Into::into)
+    }
+
     /// Threads that work never holds open: their filings decide when they are
     /// finished.
     pub fn track_coordinator_threads(&self, ids: &[String]) -> Result<()> {
@@ -114,6 +128,7 @@ impl WorkDb {
             [now],
         )? > 0;
         if converting {
+            backfill_turn_exchanges(&tx)?;
             // -2 is below "no filing", so these settle once nothing is unfinished.
             tx.execute(
                 "INSERT OR IGNORE INTO coordinator_thread_requests (thread_id,settled_filed_at)
@@ -122,6 +137,15 @@ impl WorkDb {
                    AND EXISTS(SELECT 1 FROM coordinator_thread_links l WHERE l.thread_id=t.id
                        AND l.target_kind IN ('work_item','project')
                        AND (t.creation_trigger IN ('work_item','subagent') OR t.id='thr_followup_' || l.target_id))",
+                [],
+            )?;
+            // Existing discussion threads already have their filings; keep them open.
+            tx.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO coordinator_thread_requests (thread_id,settled_filed_at)
+                     SELECT t.id, COALESCE(({FILED_AT}),-1) FROM coordinator_threads t
+                     WHERE t.creation_trigger!='manual' AND COALESCE(({FILED_AT}),-1)>-1"
+                ),
                 [],
             )?;
         }
@@ -198,4 +222,175 @@ pub(super) fn merge_requests(conn: &Connection, survivor: &str, retired: &str, r
         params![survivor, retired, retired_open],
     )?;
     Ok(())
+}
+
+const COURTESIES: [&str; 6] = [
+    "anything else",
+    "does that help",
+    "does this help",
+    "make sense",
+    "any questions",
+    "any other questions",
+];
+
+const ACK_WORDS: [&str; 32] = [
+    "thanks",
+    "thank",
+    "thx",
+    "ty",
+    "got",
+    "it",
+    "you",
+    "for",
+    "the",
+    "a",
+    "an",
+    "and",
+    "on",
+    "to",
+    "of",
+    "noted",
+    "lgtm",
+    "looks",
+    "good",
+    "saw",
+    "merged",
+    "done",
+    "ok",
+    "okay",
+    "cool",
+    "great",
+    "perfect",
+    "understood",
+    "ack",
+    "cheers",
+    "nice",
+    "its",
+];
+
+/// A coordinator reply asks the owner something, anywhere in the message other
+/// than fenced code, quotes, or a courtesy sign-off.
+pub fn coordinator_reply_asks(reply: &str) -> bool {
+    let mut fenced = false;
+    for line in reply.lines().map(str::trim) {
+        if line.starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || line.is_empty() || line.starts_with('>') {
+            continue;
+        }
+        if asks(line) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The owner is asking about or discussing an item, not only acknowledging it.
+pub fn coordinator_owner_discussing(text: &str) -> bool {
+    if coordinator_reply_asks(text) {
+        return true;
+    }
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|token| !token.is_empty() && !id_token(token))
+        .any(|token| !ACK_WORDS.contains(&token.to_ascii_lowercase().as_str()))
+}
+
+fn id_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("task") || lower.starts_with("proj") || lower.starts_with("chore") {
+        return true;
+    }
+    let rest = lower.trim_start_matches(['t', 'p']);
+    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+}
+
+fn asks(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let mut offset = 0;
+    for sentence in lower.split_inclusive(['.', '!', '?']) {
+        let end = offset + sentence.len();
+        let rest = &lower[end..];
+        let ends_line_or_word = rest.is_empty() || rest.starts_with([' ', ')', '*', '_', '"']);
+        if sentence.ends_with('?') && ends_line_or_word && !COURTESIES.iter().any(|c| sentence.contains(c)) {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn backfill_turn_exchanges(conn: &rusqlite::Connection) -> Result<()> {
+    let turns = conn
+        .prepare(
+            "SELECT DISTINCT i.turn_uid FROM coordinator_thread_items i
+             JOIN coordinator_threads t ON t.id=i.thread_id
+             WHERE t.creation_trigger!='manual' AND i.tag_source!='engine_notice'
+               AND NOT EXISTS(SELECT 1 FROM coordinator_turn_exchanges e WHERE e.turn_uid=i.turn_uid)
+             ORDER BY i.turn_uid",
+        )?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for turn in turns {
+        let items = conn
+            .prepare("SELECT item_json FROM coordinator_history_items WHERE turn_uid=?1 ORDER BY item_seq, item_uid")?
+            .query_map([&turn], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut operator = false;
+        let mut asks_owner = false;
+        for json in items {
+            let item: CoordinatorChatItem = serde_json::from_str(&json)?;
+            match item.kind {
+                CoordinatorChatItemKind::Message(message) if message.role == CoordinatorChatMessageRole::Operator => {
+                    operator = true;
+                }
+                CoordinatorChatItemKind::Message(message)
+                    if message.role == CoordinatorChatMessageRole::Coordinator =>
+                {
+                    asks_owner |= coordinator_reply_asks(&message.text);
+                }
+                _ => {}
+            }
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO coordinator_turn_exchanges VALUES (?1,?2,?3)",
+            params![turn, operator, asks_owner],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod question_text {
+    use super::*;
+
+    #[test]
+    fn trailing_prose_does_not_hide_an_earlier_question() {
+        assert!(coordinator_reply_asks(
+            "Filed it. Should downloads retry too?\n\nI will watch CI."
+        ));
+    }
+
+    #[test]
+    fn a_question_in_an_earlier_sentence_is_kept() {
+        assert!(coordinator_reply_asks("Should downloads retry too? I will watch CI."));
+    }
+
+    #[test]
+    fn a_courtesy_sign_off_is_ignored() {
+        assert!(!coordinator_reply_asks("Done. Does that help?"));
+    }
+
+    #[test]
+    fn sentence_end_uses_the_current_occurrence() {
+        assert!(coordinator_reply_asks("Open https://example.com/why?q=1 later. why?"));
+    }
+
+    #[test]
+    fn thanks_for_one_item_is_not_discussion() {
+        assert!(!coordinator_owner_discussing("Thanks, saw task_abc merged"));
+        assert!(coordinator_owner_discussing("How many attempts will task_abc make?"));
+        assert!(coordinator_owner_discussing("The retry on task_abc is too aggressive."));
+    }
 }

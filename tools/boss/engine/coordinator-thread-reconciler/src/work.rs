@@ -91,12 +91,13 @@ pub fn reconcile_work_with_notice_policy(
         }
         for thread in threads {
             // Work completion must not finish a thread that also has a live
-            // background agent; the chat snapshot owns that lifecycle.
+            // background agent; the chat snapshot owns that lifecycle. Under
+            // per-request, work state never drives listed/reported either.
             let live_agents = db.coordinator_thread_has_live_agents(&thread.id)?;
             changes.threads.push(db.refresh_coordinator_thread_activity(
                 &thread.id,
                 None,
-                snapshot.terminal && !live_agents,
+                snapshot.terminal && !live_agents && !per_request,
                 now,
             )?);
         }

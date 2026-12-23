@@ -1,5 +1,6 @@
 //! Durable inputs and atomic mutations for automatic coordinator threads.
 use super::*;
+use rusqlite::OptionalExtension;
 
 pub(crate) const MIGRATION_ID: &str = "20261216_2110_coordinator_thread_reconciliation";
 
@@ -317,7 +318,7 @@ impl WorkDb {
 /// finished agent's report from being shown. Without topic grouping every
 /// non-terminal item counts.
 pub(super) fn has_open_work(conn: &Connection, thread_id: &str) -> Result<bool> {
-    if super::requests::is_tracked(conn, thread_id)? {
+    if per_request_enabled(conn)? && super::requests::is_tracked(conn, thread_id)? {
         return Ok(false);
     }
     conn.query_row(
@@ -352,17 +353,29 @@ pub(super) fn resume_if_running(conn: &Connection, thread_id: &str) -> Result<()
     if !topic_grouping(conn)? {
         return Ok(());
     }
+    let per_request = per_request_enabled(conn)?;
     conn.execute(
         "UPDATE coordinator_threads SET status='active',reported_at=NULL,unrelated_turns_since_report=0
          WHERE id=?1 AND status='reported' AND (
             EXISTS(SELECT 1 FROM coordinator_thread_agent_activity WHERE thread_id=?1 AND status_line!='')
-            OR (NOT EXISTS(SELECT 1 FROM coordinator_thread_requests WHERE thread_id=?1)
+            OR ((NOT ?2 OR NOT EXISTS(SELECT 1 FROM coordinator_thread_requests WHERE thread_id=?1))
                 AND EXISTS(SELECT 1 FROM coordinator_thread_links l JOIN tasks t ON t.id=l.target_id
                     WHERE l.thread_id=?1 AND l.target_kind='work_item' AND t.status='active'
                       AND t.deleted_at IS NULL)))",
-        [thread_id],
+        rusqlite::params![thread_id, per_request],
     )?;
     Ok(())
+}
+
+fn per_request_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key=?1",
+            [boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(!matches!(value.as_deref().map(str::trim), Some("false" | "0" | "off")))
 }
 
 #[path = "coordinator_thread_notices.rs"]

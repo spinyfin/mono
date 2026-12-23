@@ -57,8 +57,9 @@ pub(super) struct Mention {
 
 /// What the owner naming `entity` does to the threads about it. An open thread
 /// takes the turn. A finished one is touched only when the finished turn names
-/// this item alone: reopened to discuss it, or left resolved when the turn went
-/// on to file more work.
+/// this item alone and is asking about or discussing it: reopened to discuss
+/// it, or left resolved when the turn went on to file more work. Closed threads
+/// are never the conversation a new filing attaches to.
 pub(super) fn mention(
     db: &WorkDb,
     entity: &selectors::Entity,
@@ -66,6 +67,7 @@ pub(super) fn mention(
     completed: bool,
     mentions: usize,
     filing: bool,
+    discussing: bool,
     activity_at: i64,
 ) -> Result<Option<Mention>> {
     let mut candidates = db.coordinator_thread_candidates(&entity.link)?;
@@ -82,6 +84,11 @@ pub(super) fn mention(
         }));
     }
     if !completed || mentions != 1 {
+        return Ok(None);
+    }
+    if filing {
+        finished.retain(|thread| thread.status != ThreadStatus::Closed);
+    } else if !discussing {
         return Ok(None);
     }
     finished.sort_by_key(|thread| thread.last_activity_at);

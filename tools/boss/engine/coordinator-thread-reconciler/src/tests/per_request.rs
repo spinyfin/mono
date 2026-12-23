@@ -117,6 +117,27 @@ impl Chat {
         );
     }
 
+    fn complete_agent_natively(&mut self) {
+        self.session.snapshot.subagents[0].status = AgentStatus::Completed;
+        let seq = self.session.items.len() as u64 + 1;
+        let ended = u64::try_from(self.session.now).unwrap() + 5_000;
+        self.session.items.push(CoordinatorChatItem {
+            id: "agent".into(),
+            seq,
+            updated_seq: seq,
+            ts_ms: ended,
+            kind: CoordinatorChatItemKind::Agent(
+                CoordinatorChatAgentItem::builder()
+                    .session_id("child")
+                    .name("Investigate cache")
+                    .launch_mode(LaunchMode::Background)
+                    .status(AgentStatus::Completed)
+                    .ended_ts_ms(ended)
+                    .build(),
+            ),
+        });
+    }
+
     /// The agent finishes and the coordinator reports its result.
     fn report_agent(&mut self) {
         self.session.snapshot.subagents[0].status = AgentStatus::Completed;
@@ -371,4 +392,162 @@ fn existing_threads_held_only_by_work_are_resolved_and_keep_their_history() {
     assert_eq!(closed[0].id, held[0].id);
     assert_eq!(closed[0].links, held[0].links);
     assert_eq!(chat.history_len(&held[0].id), history);
+}
+
+#[test]
+fn reopening_a_thread_about_a_done_item_stays_active() {
+    let mut chat = Chat::new();
+    let task = chat.chore("Retry uploads");
+    let turn = chat.say("Add a retry to uploads", "Filed it.");
+    chat.file(&turn, &task);
+    chat.pass();
+    let filed = chat.closed().remove(0);
+    chat.db
+        .update_work_item(&task.id, WorkItemPatch::builder().status("done").build())
+        .unwrap();
+
+    chat.say(&format!("How many attempts will {} make?", task.id), "Three.");
+    chat.pass();
+    reconcile_work_with_notice_policy(&chat.db, std::slice::from_ref(&task.id), chat.session.now, true, true).unwrap();
+    chat.pass();
+
+    let active = chat.active();
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_eq!(active[0].id, filed.id);
+    assert_eq!(active[0].status, Status::Active);
+}
+
+#[test]
+fn native_agent_completion_does_not_resolve_before_the_report_turn() {
+    let mut chat = Chat::new();
+    let task = chat.chore("Retry uploads");
+    let turn = chat.say(
+        "File a retry and check why the cache is slow",
+        "Filed; an agent is checking.",
+    );
+    chat.file(&turn, &task);
+    chat.launch_agent(&turn);
+    chat.pass();
+    let id = chat.active()[0].id.clone();
+    chat.complete_agent_natively();
+    chat.pass();
+    reconcile_completed_agents(&chat.db, Some("chat")).unwrap();
+    chat.db.settle_coordinator_threads(chat.session.now).unwrap();
+
+    let thread = chat.db.get_coordinator_thread(&id).unwrap().unwrap();
+    assert_eq!(thread.status, Status::Active, "{thread:?}");
+    assert!(chat.active().iter().any(|t| t.id == id), "{:?}", chat.active());
+}
+
+#[test]
+fn existing_work_held_thread_with_a_pending_question_stays_open() {
+    let mut chat = Chat::new();
+    chat.reconciler.set_resolve_on_filing(false);
+    let task = chat.chore("Retry uploads");
+    let turn = chat.say("Start the upload retry", "Started. Should downloads retry too?");
+    chat.record_filing(&turn, &task, true);
+    chat.pass();
+    let held = chat.active();
+    assert_eq!(held.len(), 1, "{held:?}");
+
+    chat.reconciler.set_resolve_on_filing(true);
+    chat.pass();
+
+    let active = chat.active();
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_eq!(active[0].id, held[0].id);
+    assert_eq!(active[0].status, Status::Active);
+}
+
+#[test]
+fn existing_discussion_of_a_filed_item_stays_open_on_conversion() {
+    let mut chat = Chat::new();
+    chat.reconciler.set_resolve_on_filing(false);
+    let task = chat.chore("Retry uploads");
+    let turn = chat.say("File a retry", "Filed it.");
+    chat.file(&turn, &task);
+    chat.pass();
+    let turns = chat.archive();
+    let seed = Thread::builder()
+        .id(format!("thr_followup_{}", turns[0].turn_uid))
+        .primary_product_id(&chat.product.id)
+        .title("Upload retries")
+        .creation_trigger(Trigger::Followup)
+        .created_at(chat.session.now)
+        .updated_at(chat.session.now)
+        .last_activity_at(chat.session.now)
+        .build();
+    let saved = chat
+        .db
+        .reconcile_coordinator_thread(&seed, &[turns[0].turn_uid.clone()], "utility_followup", false)
+        .unwrap();
+
+    chat.reconciler.set_resolve_on_filing(true);
+    chat.pass();
+
+    let active = chat.active();
+    assert!(
+        active.iter().any(|t| t.id == saved.id && t.status == Status::Active),
+        "{active:?}"
+    );
+}
+
+#[test]
+fn a_question_before_trailing_prose_holds_the_thread() {
+    let mut chat = Chat::new();
+    let task = chat.chore("Retry uploads");
+    let turn = chat.say(
+        "Add a retry to uploads",
+        "Filed it. Should downloads retry too?\n\nI will watch CI.",
+    );
+    chat.file(&turn, &task);
+    chat.pass();
+    assert_eq!(chat.active().len(), 1, "{:?}", chat.active());
+}
+
+#[test]
+fn a_bare_thanks_for_one_item_does_not_reopen_its_thread() {
+    let mut chat = Chat::new();
+    let task = chat.chore("Retry uploads");
+    let turn = chat.say("Add a retry to uploads", "Filed it.");
+    chat.file(&turn, &task);
+    chat.pass();
+    let filed = chat.closed().remove(0);
+
+    chat.say(&format!("Thanks, saw {} merged", task.id), "You're welcome.");
+    chat.pass();
+
+    assert!(chat.active().is_empty(), "{:?}", chat.active());
+    assert_eq!(
+        chat.db.get_coordinator_thread(&filed.id).unwrap().unwrap().status,
+        Status::Resolved
+    );
+}
+
+#[test]
+fn filing_does_not_attach_new_work_to_a_closed_thread() {
+    let mut chat = Chat::new();
+    let first = chat.chore("Retry uploads");
+    let turn = chat.say("Add a retry to uploads", "Filed it.");
+    chat.file(&turn, &first);
+    chat.pass();
+    let closed = chat.closed().remove(0);
+    chat.db
+        .set_coordinator_thread_closed(&closed.id, true, chat.session.now)
+        .unwrap();
+
+    let second = chat.chore("Drop old blobs");
+    let turn = chat.say(&format!("Also clean blobs next to {}", first.id), "Filed it.");
+    chat.file(&turn, &second);
+    chat.pass();
+
+    let closed = chat.db.get_coordinator_thread(&closed.id).unwrap().unwrap();
+    assert!(!closed.links.iter().any(|l| l.target_id == second.id), "{closed:?}");
+    assert!(
+        chat.closed()
+            .iter()
+            .any(|t| t.id != closed.id && t.links.iter().any(|l| l.target_id == second.id)),
+        "{:?}",
+        chat.closed()
+    );
 }

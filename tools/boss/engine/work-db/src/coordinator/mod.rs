@@ -21,6 +21,7 @@ pub use coordinator_history::{
 pub use coordinator_threads::reconciliation::{
     CoordinatorThreadAgentEvidence, CoordinatorThreadNotice, CoordinatorThreadRpc,
 };
+pub use coordinator_threads::requests::{coordinator_owner_discussing, coordinator_reply_asks};
 pub use coordinator_threads::{
     CoordinatorThreadEvidence, CoordinatorThreadMerge, CoordinatorThreadTurn, CoordinatorTurnExcerpt,
 };

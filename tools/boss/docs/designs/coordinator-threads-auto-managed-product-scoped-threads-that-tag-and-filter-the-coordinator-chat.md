@@ -280,7 +280,7 @@ The engine decides all of this; the app hides nothing.
 
 1. A request gets a thread named after its topic. A message on a topic that already has a thread joins it.
 2. When a task, chore, project, batch or started run is filed from the conversation, in the same turn or after a long discussion, the item is attached and the thread resolved.
-3. A thread is not resolved while something in it is unfinished: a background agent whose result has not been reported, or a question the coordinator asked in chat that the owner has not answered. A question is recognised deterministically, as a question in the closing paragraph of the reply other than a courtesy sign-off.
+3. A thread is not resolved while something in it is unfinished: a background agent whose result has not been reported in a coordinator reporting turn, or a question the coordinator asked in chat that the owner has not answered. A question is recognised deterministically from any coordinator message in the turn, scanning the whole reply other than fenced code, quotes, and a courtesy sign-off. Native agent completion in the transcript is not that report.
 4. A linked work item never keeps a thread active, and its progress, review, merge or completion never brings one back. Its notices are still recorded in the thread's history.
 5. Asking about or discussing the item later reopens the same thread. A turn that merely mentions several items reopens nothing.
 6. The list does not flicker. Filings are processed once the whole turn has completed and the thread is resolved in the same pass, so a request filed in one turn is never published as active. A new thread is listed only if it is still open when the turn ends, or as soon as it starts a background agent.

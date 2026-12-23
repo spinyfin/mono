@@ -114,6 +114,7 @@ impl Reconciler {
                             span.completed,
                             count,
                             !filed.is_empty(),
+                            questions::owner_discussing(turn),
                             activity_at,
                         )?
                     } else {

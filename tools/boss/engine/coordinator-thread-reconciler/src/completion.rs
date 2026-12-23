@@ -33,12 +33,20 @@ pub fn reconcile_completed_agents(db: &WorkDb, generation: Option<&str>) -> Resu
         if !all_completed || completed_at < evidence.thread.last_activity_at {
             continue;
         }
-        let saved = db.refresh_coordinator_thread_activity(
-            &evidence.thread.id,
-            Some("Result reported in chat"),
-            true,
-            completed_at,
-        )?;
+        // Native completion is not the coordinator reporting the result. A
+        // filed thread stays open until that reporting turn, or until the
+        // agent can no longer report (stale-generation cleanup).
+        let waiting = db.coordinator_thread_agent_awaiting_report(&evidence.thread.id)?;
+        let saved = if waiting {
+            db.refresh_coordinator_thread_activity(&evidence.thread.id, Some(""), false, completed_at)?
+        } else {
+            db.refresh_coordinator_thread_activity(
+                &evidence.thread.id,
+                Some("Result reported in chat"),
+                true,
+                completed_at,
+            )?
+        };
         if saved != evidence.thread {
             changed.push(saved);
         }
