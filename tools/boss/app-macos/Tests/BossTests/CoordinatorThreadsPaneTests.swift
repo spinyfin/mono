@@ -603,12 +603,29 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
 
     // MARK: - Presentation
 
-    func testListHeightCapsAtThreeAndAHalfRows() {
-        let row = CoordinatorThreadsPane.rowHeight
-        XCTAssertEqual(CoordinatorThreadsPane.listHeight(forRowCount: 1), row)
-        XCTAssertEqual(CoordinatorThreadsPane.listHeight(forRowCount: 3), 3 * row)
-        XCTAssertEqual(CoordinatorThreadsPane.listHeight(forRowCount: 4), 3.5 * row)
-        XCTAssertEqual(CoordinatorThreadsPane.listHeight(forRowCount: 40), 3.5 * row)
+    /// Measures the hosted pane against a hosted row, so the expectation
+    /// follows the row's real laid-out height.
+    func testPaneShowsAtMostThreeWholeRows() {
+        let row = hostHeight(of: CoordinatorThreadRow(thread: thread("t"), otherProducts: [], chips: []))
+        XCTAssertGreaterThan(row, 0)
+        let divider = hostHeight(of: VStack(spacing: 0) { Divider() })
+
+        for (count, visibleRows) in [(1, 1), (3, 3), (6, 3)] {
+            let (model, _) = makeModel()
+            model.setSelectedProduct("prod_a")
+            model.applyUpdate(
+                upserted: (0..<count).map { thread("t\($0)", activity: UInt64($0)) },
+                removedIds: [],
+                itemThreads: [],
+                threadsEnabled: true
+            )
+            XCTAssertEqual(
+                hostHeight(of: CoordinatorThreadsPane(threads: model)),
+                CGFloat(visibleRows) * row + divider,
+                accuracy: 0.5,
+                "\(count) threads"
+            )
+        }
     }
 
     func testPaneCollapsesWhenEmptyAndStopsAtTheCapWhenFull() {

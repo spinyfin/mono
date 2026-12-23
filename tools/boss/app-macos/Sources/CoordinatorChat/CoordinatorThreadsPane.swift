@@ -5,8 +5,8 @@ import SwiftUI
 /// Collapses to nothing when the selected product has no threads (or the
 /// engine's `coordinator_threads` kill switch is off). Open threads list
 /// active threads above reported threads, newest-activity first within each
-/// group, capped at three and a half rows so the half row
-/// shows there is more to scroll to. When only closed threads exist, a slim
+/// group; the list shows at most three whole rows and scrolls to the rest.
+/// When only closed threads exist, a slim
 /// bar keeps the "Closed" popover reachable.
 struct CoordinatorThreadsPane: View {
     @ObservedObject var threads: CoordinatorThreadsModel
@@ -16,12 +16,12 @@ struct CoordinatorThreadsPane: View {
     @State private var showingClosed = false
 
     static let rowHeight: CGFloat = 38
-    static let maxVisibleRows: CGFloat = 3.5
+    static let maxVisibleRows = 3
     static let closedBarHeight: CGFloat = 24
 
     /// Height of the scrolling thread list for `count` open threads.
     static func listHeight(forRowCount count: Int) -> CGFloat {
-        min(CGFloat(count), maxVisibleRows) * rowHeight
+        CGFloat(min(count, maxVisibleRows)) * rowHeight
     }
 
     var body: some View {
