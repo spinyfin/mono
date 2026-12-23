@@ -1,6 +1,8 @@
 use boss_work_db::WorkDbTestCreators;
 #[path = "merge_intent_tests/append_fixes.rs"]
 mod append_fixes;
+#[path = "merge_intent_tests/base_freshness.rs"]
+mod base_freshness;
 
 struct EquivalentReview;
 #[async_trait::async_trait]
@@ -324,6 +326,10 @@ struct Fixture {
 /// A chore in review on [`PR`], probed green and mergeable at `head`.
 fn fixture(head: &str) -> Fixture {
     let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
+    fixture_in(db, head)
+}
+
+fn fixture_in(db: WorkDb, head: &str) -> Fixture {
     let product = boss_work_db::test_support::create_test_product_named(&db, "Merge intent");
     let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Ship it");
     db.update_work_item(

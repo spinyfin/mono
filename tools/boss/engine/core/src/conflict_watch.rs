@@ -78,7 +78,7 @@ use boss_feature_flags::ConflictDeferralArm;
 ///
 /// Phase 6 #18 / design Q7: both gates fire on either the conflict
 /// flip or the retire path; "opted out" means leave the row alone.
-fn auto_pr_maintenance_disabled(work_db: &WorkDb, candidate: &PendingMergeCheck, labels: &[String]) -> bool {
+pub(crate) fn auto_pr_maintenance_disabled(work_db: &WorkDb, candidate: &PendingMergeCheck, labels: &[String]) -> bool {
     if pr_labels_opt_out(labels) {
         tracing::debug!(
             work_item_id = %candidate.work_item_id,

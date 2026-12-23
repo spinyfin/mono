@@ -48,6 +48,9 @@ fn merge_intent_repair_pending_in(conn: &Connection, intent: &MergeIntent) -> Re
     if conflict_owed {
         return Ok(true);
     }
+    if crate::merge_freshness::update_in_flight_on(conn, intent)? {
+        return Ok(true);
+    }
     let settlement_enabled = review_fix_settlement_enabled_in(conn)?;
     let unfinished_revision_sql = if settlement_enabled {
         "(t.status IN ('todo', 'active')
@@ -639,11 +642,22 @@ impl WorkDb {
     /// replacing its id, original head or request time.
     pub fn hold_merge_intent_for_repair(&self, intent_id: &str) -> Result<bool> {
         let conn = self.connect()?;
+        // A base update's card text still explains the wait, unless this hold
+        // is for a failed check or a conflict on the updated head.
         Ok(conn.execute(
             "UPDATE merge_intents SET reason = NULL,
-                 detail = 'Merge requested: waiting for automatic repairs'
+                 detail = CASE WHEN (detail LIKE ?2 || '%' OR detail LIKE ?3 || '%')
+                        AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.id = merge_intents.work_item_id
+                            AND (COALESCE(t.ci_required_state, '') LIKE 'fail%'
+                                OR COALESCE(t.blocked_reason, '') IN
+                                    ('ci_failure', 'ci_failure_exhausted', 'merge_conflict')))
+                     THEN detail ELSE 'Merge requested: waiting for automatic repairs' END
              WHERE id = ?1 AND status = 'active' AND reason = 'waiting_for_checks'",
-            [intent_id],
+            params![
+                intent_id,
+                crate::merge_freshness::MERGE_FRESHNESS_UPDATING_PREFIX,
+                crate::merge_freshness::MERGE_FRESHNESS_UPDATED_PREFIX
+            ],
         )? > 0)
     }
 
@@ -1395,9 +1409,15 @@ impl WorkDb {
         }
         let updated = tx.execute(
             "UPDATE merge_intents SET automatic_merges = CASE WHEN decided_head_sha = ?2
-                THEN automatic_merges ELSE 0 END, decided_head_sha = ?2, reason = NULL, detail = ?3
+                THEN automatic_merges ELSE 0 END, decided_head_sha = ?2, reason = NULL,
+                detail = CASE WHEN detail LIKE ?4 || '%' THEN detail ELSE ?3 END
              WHERE id = ?1 AND status = 'active'",
-            params![intent_id, head, format!("Merge requested: {detail}")],
+            params![
+                intent_id,
+                head,
+                format!("Merge requested: {detail}"),
+                crate::merge_freshness::MERGE_FRESHNESS_UPDATED_PREFIX
+            ],
         )?;
         tx.commit()?;
         Ok(updated > 0)

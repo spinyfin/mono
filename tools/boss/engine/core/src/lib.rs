@@ -146,6 +146,7 @@ pub use boss_work_db::merge_conflict_handoff;
 pub mod merge_flow_test_stubs;
 pub mod merge_intent;
 pub use boss_engine_merge_intent_review as merge_intent_review;
+pub mod merge_freshness_wiring;
 pub mod merge_mechanism;
 pub mod merge_when_ready;
 pub mod run_cost_adapter;

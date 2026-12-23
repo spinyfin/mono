@@ -75,6 +75,7 @@ boss-engine-driver = { path = "../../driver" }
 boss-engine-driver-home-retention = { path = "../../driver-home-retention" }
 boss-engine-acp-worker = { path = "../../acp-worker" }
 boss-engine-live-worker-state = { path = "../../live-worker-state" }
+boss-engine-merge-freshness = { path = "../../merge-freshness" }
 boss-engine-merge-poller = { path = "../../merge-poller" }
 boss-engine-driver-quota = { path = "../../driver-quota" }
 boss-engine-attachments = { path = "../../attachments" }

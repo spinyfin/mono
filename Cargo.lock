@@ -1604,6 +1604,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-engine-merge-freshness"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bon",
+ "boss-engine-storage-values",
+ "boss-engine-utils",
+ "boss-gh-telemetry",
+ "boss-github",
+ "boss-protocol",
+ "boss-work-db",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "boss-engine-merge-intent-review"
 version = "0.1.0"
 dependencies = [
@@ -1886,6 +1904,7 @@ dependencies = [
  "boss-engine-live-status-redact",
  "boss-engine-live-status-runtime",
  "boss-engine-live-worker-state",
+ "boss-engine-merge-freshness",
  "boss-engine-merge-intent-review",
  "boss-engine-merge-poller",
  "boss-engine-network-verification",

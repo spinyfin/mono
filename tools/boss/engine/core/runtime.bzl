@@ -376,6 +376,7 @@ def runtime_libraries():
             "//tools/boss/engine/driver-home-retention",
             "//tools/boss/engine/live-status-redact",
             "//tools/boss/engine/live-status-runtime",
+            "//tools/boss/engine/merge-freshness",
             "//tools/boss/engine/merge-poller",
             "//tools/boss/engine/metrics",
             "//tools/boss/engine/network-verification",

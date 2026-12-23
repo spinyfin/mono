@@ -475,6 +475,9 @@ pub const REGISTRY: &[SettingSpec] = &[
 /// setting too.
 pub const KIRO_CREDIT_ALLOWANCE_SETTING: &str = "kiro.credit_allowance";
 pub const KIRO_BILLING_PERIOD_DAYS_SETTING: &str = "kiro.billing_period_days";
+/// Age, in hours, past which a PR's CI base is brought up to date before the
+/// PR is submitted to GitHub's merge queue.
+pub const MERGE_FRESHNESS_MAX_BASE_AGE_HOURS_SETTING: &str = "merge.freshness_max_base_age_hours";
 
 /// Integer settings. Read with [`SettingsStore::get_int`]; applied at
 /// engine start (a restart picks up an edited file).
@@ -510,6 +513,13 @@ pub const INT_REGISTRY: &[IntSettingSpec] = &[
         default: boss_engine_host_load::DEFAULT_RETENTION_DAYS as i64,
         min: boss_engine_host_load::MIN_RETENTION_DAYS as i64,
         max: 365,
+    },
+    IntSettingSpec {
+        key: MERGE_FRESHNESS_MAX_BASE_AGE_HOURS_SETTING,
+        description: "Oldest base, in hours, that a PR's passing CI may have run against and still be submitted to GitHub's merge queue without first being brought up to date. Used by the merge_base_freshness_update feature.",
+        default: 6,
+        min: 1,
+        max: 720,
     },
 ];
 

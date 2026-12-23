@@ -257,6 +257,10 @@ async fn resume(
     {
         return Ok(ResumeOutcome::Unchanged);
     }
+    // An old base is brought up to date first; the request keeps waiting.
+    if executor.hold_before_submit(candidate, head).await {
+        return Ok(ResumeOutcome::Unchanged);
+    }
     db.observe_merge_lifecycle(
         &candidate.work_item_id,
         MergeLedgerEvent::MergeAttempted,

@@ -203,6 +203,19 @@ pub trait DirectMergeExecutor: Send + Sync {
     async fn auto_merge_enabled(&self, _pr_url: &str) -> Result<bool> {
         Err(anyhow!("this executor cannot read auto-merge state"))
     }
+
+    /// Asked just before a standing request's head is submitted. `true` means
+    /// the PR is being brought up to date first, so it must not be submitted
+    /// now.
+    async fn hold_before_submit(&self, _candidate: &crate::work::PendingMergeCheck, _head_sha: &str) -> bool {
+        false
+    }
+
+    /// For a Merge click: the head to record as a waiting request instead of
+    /// submitting it now, because its base has to be updated first.
+    async fn defers_for_base_update(&self, _work_item_id: &str, _pr_url: &str) -> Option<String> {
+        None
+    }
 }
 
 /// `DirectMergeExecutor` that shells out to `gh pr merge --auto --squash`

@@ -176,6 +176,24 @@ Handing a conflict or CI fix to a revision worker disarms GitHub while the worke
 
 A standing intent also counts as "a merge has been requested" for [just-in-time conflict resolution](conflict-resolution-deferral.md): a conflict that appears after a failed attempt is resolved for the merge that was asked for, instead of waiting to be asked again.
 
+## Updating an old base before queueing
+
+A PR whose checks passed against an old `main` can merge cleanly in git and still fail to build in GitHub's merge queue, which ejects it and rebuilds every entry behind it. So just before the engine submits a requested merge to GitHub's native merge queue (the Merge click, the waiting request resuming, or a re-merge after a repair), it checks how old the base is that the passing checks ran against. The update runs only when all of these hold:
+
+- the product merges directly and the PR's base branch has a GitHub merge queue;
+- required checks passed on the head and nothing else blocks queueing it;
+- the base commit is older than the `merge.freshness_max_base_age_hours` setting (default 6) and the base branch has moved past it;
+- a person asked for the merge, and the work item's priority is not `critical`;
+- this merge request has not been updated before.
+
+A PR with a fresh base costs two small GitHub reads here (its head and base branch, then the comparison that dates the base). The engine reads the whole PR only once the base is known to be old.
+
+The engine then rebases the PR with the same mechanical rebase it uses after a queue failure, and holds the submission. The click remains the approval. The request waits for required checks on the new head and continues through the ordinary repair continuation, so the review rules for a changed head apply unchanged. A conflict goes to conflict resolution and a failed check to CI repair. The card says "Updating to the latest main before queueing (base was 11 hours old)", then "Updated to the latest main …; waiting for checks".
+
+A request is updated at most once, so a fast-moving `main` cannot keep a PR out of the queue, and a re-merge after an ejection does not update again. A new Merge click is a new request. Each update is recorded in `merge_freshness_updates` with the old and new base and head, how far behind the head was, and the result, so its cost can be compared with the ejections it prevents.
+
+Anything that stops the update (the base age cannot be read, the rebase cannot run, or the engine restarts mid-rebase) submits the head as before. To skip the update for an urgent merge, set the work item's priority to `critical` before clicking Merge. The feature flag `merge_base_freshness_update` (on by default) turns it off.
+
 ## Where it shows
 
 - **Card.** Outside the Merging section, a request that ended shows the engine's sentence under the title, ahead of an earlier "Merge paused" label. A failure to disarm GitHub auto-merge outranks both the ended sentence and live status, because the PR can still merge. Otherwise, a live worker or dispatch status (including a queued revision's "Next up") outranks that sentence. A request that still stands shows "Merge requested" when nothing more specific is showing. A card in Merging shows the merge's own progress.

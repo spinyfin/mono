@@ -1464,6 +1464,10 @@ async fn remerge(
     if merge_transient_retry_enabled() && !db.merge_retry_due(&intent.id, now)? {
         return Ok(None);
     }
+    // An old base is brought up to date first; the request keeps waiting.
+    if executor.hold_before_submit(candidate, &head).await {
+        return Ok(None);
+    }
     db.observe_merge_lifecycle(
         &candidate.work_item_id,
         MergeLedgerEvent::MergeAttempted,
