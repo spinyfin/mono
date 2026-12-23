@@ -49,14 +49,6 @@ impl TestServer {
         self.inner.coordinator_denial(peer, peer_pid, request)
     }
 
-    pub fn worker_tier_denial(
-        &self,
-        peer: &PeerClass,
-        request: &FrontendRequest,
-    ) -> Option<boss_protocol::WorkerTierDenial> {
-        self.inner.worker_tier_denial(peer, request)
-    }
-
     pub fn worker_tier_denial_for_peer(
         &self,
         peer: &PeerClass,
