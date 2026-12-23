@@ -422,6 +422,11 @@ immediately before the terminal write, so a worker that appears while those
 reads are in flight is not reaped. Binding repair restores an association
 only; it never completes a run.
 
+The default-branch base guards answer to the same authority: a run it does not
+cover is deferred to the declaration ladder before they can park or fail it.
+A cleared conflict or CI signal retires its attempt only after a completed
+transition; with the switch off it retires the attempt first, as before.
+
 Recovery outcomes are counted as
 `completion_recovery.<source>.<reason>.<outcome>` with `attempted`,
 `deferred` and `completed` outcomes. Sources are `hook`, `cold_lookup`,
@@ -594,12 +599,14 @@ and do not claim to repeat that survey.
 ### Recovery liveness after an engine restart
 
 The recovery-only PR completion adapter consults the live worker registry first,
-then the durable local shell pid. The durable probe trusts run rows within
-`REDISPATCH_PID_TRUST_SECS` (one hour) of `finished_at`, or `created_at` when
-unfinished; it does not extend that window based on heartbeat activity. After a restart, an older run without a live registry slot
-therefore has `Unknown` liveness, even if its recorded process has exited. This
-fails closed: PR discovery cannot authorize confirmed-dead recovery for that run.
-The stable-idle unanswered-declaration backstop remains available and rechecks
-holds, waits, tools in flight, and live delegated descendants before closing.
-The age bound protects destructive callers from recycled process identifiers;
-it must not be removed without a process-start identity check.
+then the durable local shell pid. A missing process is
+accepted as death however old the run row is, unless recent hook activity for
+that execution contradicts it. An existing process is trusted only for run rows
+within `REDISPATCH_PID_TRUST_SECS` (one hour) of `finished_at`, or `created_at`
+when unfinished; the window is not extended by heartbeat activity. An older run
+whose pid still exists therefore has `Unknown` liveness, because the pid may
+have been recycled. This fails closed: PR discovery cannot authorize
+confirmed-dead recovery for that run. The stable-idle unanswered-declaration
+backstop remains available and rechecks holds, waits, tools in flight, and live
+delegated descendants before closing. The age bound on an existing process must
+not be removed without a process-start identity check.

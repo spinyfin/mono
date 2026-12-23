@@ -584,11 +584,11 @@ async fn signal_cleared_retires_when_finalize_finds_the_execution_already_termin
         .with_enable_revision_triggered_reviews(true);
     let execution = db.get_execution(&execution_id).unwrap();
 
-    let BlockingSignalOutcome::Retired(outcome) = handler
+    let BlockingSignalOutcome::Handled(outcome) = handler
         .try_retire_cleared_blocking_signal(&execution_id, &execution, pr)
         .await
     else {
-        panic!("expected Retired");
+        panic!("expected Handled");
     };
 
     assert!(

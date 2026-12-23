@@ -16,6 +16,7 @@ use boss_pr_review_sources::SourcePacket;
 use boss_review_guide::ConciseCheckPolicy;
 
 use crate::completion::{CompletionCollaborators, ReviewGuideValidation};
+use crate::durable_liveness::WorkerProcess;
 use crate::work::WorkDb;
 use crate::{attentions_detector, design_detector, review_guide_validation};
 
@@ -33,6 +34,8 @@ pub fn completion_collaborators() -> CompletionCollaborators {
 /// Host recovery-liveness adapter. The in-memory registry is authoritative
 /// while the engine has the worker registered; after a restart or a crash,
 /// the durable `work_runs.shell_pid` probe decides whether a survivor remains.
+/// A missing process is death however old the run row is; an existing one is
+/// only trusted within the pid-reuse window, and is unknown beyond it.
 /// Unknown stays unknown — recovery must not turn it into death.
 pub struct CoreRecoveryLiveness {
     work_db: Arc<WorkDb>,
@@ -52,15 +55,48 @@ impl crate::completion::recovery::RecoveryLivenessProbe for CoreRecoveryLiveness
         if self.live_states.is_run_live(execution_id) {
             return RecoveryWorkerLiveness::Alive;
         }
-        match crate::durable_liveness::probe_execution_worker_within(
-            &self.work_db,
+        match crate::durable_liveness::probe_execution_worker(&self.work_db, execution_id) {
+            WorkerProcess::Gone { shell_pid } => self.corroborated_death(execution_id, shell_pid),
+            // A pid this old may have been recycled by an unrelated process.
+            WorkerProcess::Alive { .. } => match crate::durable_liveness::probe_execution_worker_within(
+                &self.work_db,
+                execution_id,
+                crate::work::REDISPATCH_PID_TRUST_SECS,
+                boss_engine_utils::epoch_time::now_epoch_secs(),
+            ) {
+                WorkerProcess::Alive { .. } => RecoveryWorkerLiveness::Alive,
+                WorkerProcess::Gone { shell_pid } => self.corroborated_death(execution_id, shell_pid),
+                WorkerProcess::Unknown => RecoveryWorkerLiveness::Unknown,
+            },
+            WorkerProcess::Unknown => RecoveryWorkerLiveness::Unknown,
+        }
+    }
+}
+
+impl CoreRecoveryLiveness {
+    /// A `Gone` pid is death only when recent hook activity does not
+    /// contradict it, as for the other durable-pid reapers.
+    fn corroborated_death(
+        &self,
+        execution_id: &str,
+        shell_pid: i32,
+    ) -> crate::completion::recovery::RecoveryWorkerLiveness {
+        use crate::completion::recovery::RecoveryWorkerLiveness;
+
+        let Ok(execution) = self.work_db.get_execution(execution_id) else {
+            return RecoveryWorkerLiveness::Unknown;
+        };
+        let (process, _) = crate::durable_liveness::corroborate_against_live_registry(
+            WorkerProcess::Gone { shell_pid },
+            self.live_states.as_ref(),
             execution_id,
-            crate::work::REDISPATCH_PID_TRUST_SECS,
+            execution.started_epoch().unwrap_or(0),
             boss_engine_utils::epoch_time::now_epoch_secs(),
-        ) {
-            crate::durable_liveness::WorkerProcess::Alive { .. } => RecoveryWorkerLiveness::Alive,
-            crate::durable_liveness::WorkerProcess::Gone { .. } => RecoveryWorkerLiveness::Dead,
-            crate::durable_liveness::WorkerProcess::Unknown => RecoveryWorkerLiveness::Unknown,
+        );
+        match process {
+            WorkerProcess::Alive { .. } => RecoveryWorkerLiveness::Alive,
+            WorkerProcess::Gone { .. } => RecoveryWorkerLiveness::Dead,
+            WorkerProcess::Unknown => RecoveryWorkerLiveness::Unknown,
         }
     }
 }
@@ -230,6 +266,29 @@ mod recovery_liveness_tests {
             adapter(db, states).recovery_liveness(&execution_id),
             RecoveryWorkerLiveness::Dead
         );
+    }
+
+    #[test]
+    fn run_older_than_the_trust_window_is_dead_or_unknown_never_alive() {
+        for (pid, expected) in [
+            (dead_pid(), RecoveryWorkerLiveness::Dead),
+            (i64::from(std::process::id()), RecoveryWorkerLiveness::Unknown),
+        ] {
+            let (_dir, db) = open_db();
+            let product_id = create_product(&db);
+            let work_item_id = create_active_chore(&db, &product_id, "test chore");
+            let execution_id = create_spawned_execution(&db, &work_item_id, pid);
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_runs SET created_at = '1', finished_at = NULL WHERE execution_id = ?1",
+                    rusqlite::params![execution_id],
+                )
+                .unwrap();
+            let states = Arc::new(LiveWorkerStateRegistry::new());
+
+            assert_eq!(adapter(Arc::new(db), states).recovery_liveness(&execution_id), expected);
+        }
     }
 
     #[test]

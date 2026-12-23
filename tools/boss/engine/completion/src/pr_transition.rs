@@ -583,6 +583,28 @@ impl WorkerCompletionHandler {
                 .refuse_foreign_pr_binding(&execution, &pr_url, &conflict, source)
                 .await;
         }
+        let recovery_source = RecoverySource::from_finalize_source(source);
+        let at_stop = source == "metadata_only_fix" || source.starts_with("stop");
+        // A run that completion authority does not cover must not be judged
+        // by the base guards below: they park it, or fail it and release its
+        // slot when the PR already merged. Defer it to the declaration
+        // backstop first. The probe has no accounting side effects, and it is
+        // always granted with `pr_inference_recovery_only` off.
+        if self
+            .completion_authority(&execution, recovery_source, eligible)
+            .is_err()
+        {
+            if let Some(outcome) = self.unapproved_plan_outcome(execution_id, &pr_url, target, source) {
+                return outcome;
+            }
+            if let Err(outcome) = on_heap(|| {
+                self.enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, false)
+            })
+            .await
+            {
+                return outcome;
+            }
+        }
         // Revisions and already-bound PRs skip the default-branch policy.
         // A new bind of an open PR parks for a retarget; a new bind of a
         // PR merged into a non-default base fails the execution instead,
@@ -600,53 +622,11 @@ impl WorkerCompletionHandler {
         let mut target = target;
         let mut merged = matches!(target, WorkerPrCompletionTarget::Done);
 
-        // A design task (or design-PR revision) with a submitted project plan
-        // that requires editorial review cannot complete through this guarded
-        // boundary (Stop, metadata gate, merge-poller recheck, or the
-        // undeclared-close backstop) until editorial review approves it.
-        // Returning `AwaitingInput` keeps the execution and its worker live so
-        // review findings can be delivered over the probe queue. The merge
-        // poller's mark-merged path applies the same shared policy in
-        // `observe_chore_pr_merged_with_plan_gate`; the explicit
-        // `run_done --outcome delivered` path relies on the submission-time
-        // refusal in `apply_run_done`.
-        if !matches!(target, WorkerPrCompletionTarget::DoneUnmerged) {
-            match self.work_db.unapproved_project_plan_blocker_for_execution(
-                execution_id,
-                self.feature_flags.is_enabled("background_coordinator"),
-            ) {
-                Ok(Some(reason)) => {
-                    tracing::info!(
-                        execution_id,
-                        pr_url = %pr_url,
-                        target = ?target,
-                        source,
-                        reason = %reason,
-                        "pr completion: deferring design completion while stored project plan awaits editorial approval",
-                    );
-                    return StopOutcome::AwaitingInput;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    // Fail closed: an unreadable plan must not let an
-                    // unreviewed design complete. Retry through the normal
-                    // DB-error path rather than treating it as approved.
-                    tracing::error!(
-                        execution_id,
-                        pr_url = %pr_url,
-                        target = ?target,
-                        source,
-                        ?err,
-                        "pr completion: could not read stored project plan; refusing completion",
-                    );
-                    return StopOutcome::DbError;
-                }
-            }
+        if let Some(outcome) = self.unapproved_plan_outcome(execution_id, &pr_url, target, source) {
+            return outcome;
         }
 
         let mut accepted_contribution = None;
-        let recovery_source = RecoverySource::from_finalize_source(source);
-        let at_stop = source == "metadata_only_fix" || source.starts_with("stop");
         // Reject undeclared PR-state completion before admitting reviewers or
         // writing any other completion side effect. The final transition
         // repeats this check after every external await below.
@@ -1930,6 +1910,59 @@ impl WorkerCompletionHandler {
                 }
             });
             StopOutcome::PrDetected { pr_url }
+        }
+    }
+
+    /// A design task (or design-PR revision) with a submitted project plan
+    /// that requires editorial review cannot complete through the guarded
+    /// boundary (Stop, metadata gate, merge-poller recheck, or the
+    /// undeclared-close backstop) until editorial review approves it.
+    /// Returning `AwaitingInput` keeps the execution and its worker live so
+    /// review findings can be delivered over the probe queue. The merge
+    /// poller's mark-merged path applies the same shared policy in
+    /// `observe_chore_pr_merged_with_plan_gate`; the explicit
+    /// `run_done --outcome delivered` path relies on the submission-time
+    /// refusal in `apply_run_done`.
+    fn unapproved_plan_outcome(
+        &self,
+        execution_id: &str,
+        pr_url: &str,
+        target: WorkerPrCompletionTarget,
+        source: &'static str,
+    ) -> Option<StopOutcome> {
+        if matches!(target, WorkerPrCompletionTarget::DoneUnmerged) {
+            return None;
+        }
+        match self.work_db.unapproved_project_plan_blocker_for_execution(
+            execution_id,
+            self.feature_flags.is_enabled("background_coordinator"),
+        ) {
+            Ok(Some(reason)) => {
+                tracing::info!(
+                    execution_id,
+                    pr_url = %pr_url,
+                    target = ?target,
+                    source,
+                    reason = %reason,
+                    "pr completion: deferring design completion while stored project plan awaits editorial approval",
+                );
+                Some(StopOutcome::AwaitingInput)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                // Fail closed: an unreadable plan must not let an
+                // unreviewed design complete. Retry through the normal
+                // DB-error path rather than treating it as approved.
+                tracing::error!(
+                    execution_id,
+                    pr_url = %pr_url,
+                    target = ?target,
+                    source,
+                    ?err,
+                    "pr completion: could not read stored project plan; refusing completion",
+                );
+                Some(StopOutcome::DbError)
+            }
         }
     }
 

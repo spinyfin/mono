@@ -1395,7 +1395,7 @@ impl WorkerCompletionHandler {
                     })
                     .await
                     {
-                        BlockingSignalOutcome::Retired(outcome) => return outcome,
+                        BlockingSignalOutcome::Handled(outcome) => return outcome,
                         BlockingSignalOutcome::NotRetired(prefetch) => prefetch,
                     };
                     if let Some(outcome) = on_heap(|| {
@@ -1482,7 +1482,7 @@ impl WorkerCompletionHandler {
                 })
                 .await
                 {
-                    BlockingSignalOutcome::Retired(outcome) => return outcome,
+                    BlockingSignalOutcome::Handled(outcome) => return outcome,
                     BlockingSignalOutcome::NotRetired(prefetch) => prefetch,
                 };
                 // Positive-evidence metadata-only CI-fix gate (issue #1252):

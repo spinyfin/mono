@@ -1122,3 +1122,88 @@ async fn descendant_probe_error_cannot_authorize_dead_worker_recovery() {
     assert!(pane.calls.lock().await.is_empty());
     assert!(cube.release_calls.lock().await.is_empty());
 }
+
+#[tokio::test]
+async fn refused_base_does_not_park_or_fail_a_live_undeclared_run() {
+    use crate::work::{FakePrStateChecker, PrBaseVerdict, PrOpenState};
+    for target in [WorkerPrCompletionTarget::InReview, WorkerPrCompletionTarget::Done] {
+        for enabled in [true, false] {
+            let workspace = tempdir().unwrap();
+            let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+            let flags = recovery_flags(workspace.path());
+            flags.set("pr_inference_recovery_only", enabled).unwrap();
+            let states = active_states(&execution_id);
+            let TestHarness { handler, pane, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+            let handler = handler
+                .with_feature_flags(flags)
+                .with_live_worker_states(states.clone())
+                .with_recovery_liveness(registry_liveness(&states))
+                .with_pr_state_checker(Arc::new(
+                    FakePrStateChecker::always(PrOpenState::Open)
+                        .with_base(PrBaseVerdict::Refused("feature/parent".into())),
+                ));
+
+            let outcome = handler
+                .finalize_pr_transition(&execution_id, PR.into(), target, "stop_staged")
+                .await;
+
+            let attentions = db.list_attention_items(&execution_id).unwrap().len()
+                + db.list_attention_items_for_work_item(&chore_id).unwrap().len();
+            if enabled {
+                assert!(
+                    matches!(outcome, StopOutcome::AwaitingRunDoneDeclaration { .. }),
+                    "{target:?}: {outcome:?}"
+                );
+                assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+                assert!(pane.calls.lock().await.is_empty());
+                assert_eq!(attentions, 0, "{target:?}");
+            } else {
+                assert!(
+                    matches!(
+                        outcome,
+                        StopOutcome::PrBaseRefused { .. } | StopOutcome::MergedUnsupportedBaseRefused { .. }
+                    ),
+                    "rollback {target:?}: {outcome:?}"
+                );
+                assert_ne!(attentions, 0, "rollback {target:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cleared_signal_retirement_order_follows_the_recovery_switch() {
+    for enabled in [true, false] {
+        let workspace = tempdir().unwrap();
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let (_dir, db, _, _, _, execution_id, attempt_id) = conflict_revision_fixture(workspace.path(), PR, head);
+        let flags = recovery_flags(workspace.path());
+        flags.set("pr_inference_recovery_only", enabled).unwrap();
+        let states = active_states(&execution_id);
+        let verifier = StubBranchVerifier::ok("boss/parent");
+        verifier.set_head_oid(Ok(head.into())).await;
+        verifier.set_fresh_head_oid(Ok(head.into())).await;
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_feature_flags(flags)
+            .with_live_worker_states(states.clone())
+            .with_recovery_liveness(registry_liveness(&states))
+            // The published head cannot be read, so the transition does not
+            // complete whichever way the switch is set.
+            .with_branch_verifier(super::conflict_delivery::published_verifier(
+                verifier,
+                Err("gh unavailable"),
+            ))
+            .with_merge_probe(Arc::new(RecoveryPrProbe {
+                merged: false,
+                queued: false,
+                head,
+            }));
+
+        let outcome = handler.on_stop(&execution_id).await;
+
+        assert!(db.get_execution(&execution_id).unwrap().status.is_live(), "{outcome:?}");
+        let status = db.get_conflict_resolution(&attempt_id).unwrap().unwrap().status;
+        assert_eq!(status == "succeeded", !enabled, "enabled={enabled}: {outcome:?}");
+    }
+}
