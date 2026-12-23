@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mac-app-build.sh — build and test macOS Swift targets on a macos-arm64 agent.
+# mac-app-build.sh — build and test Apple Swift targets on a macos-arm64 agent.
 # Linux agents have no Swift toolchain; this step runs on Zakalwe-1 instead.
 # Also builds the installer/pkg targets whose boss_pkg_payload rule transitively
 # depends on //tools/boss/app-macos:Boss and therefore requires macOS.
@@ -57,10 +57,10 @@ fi
 echo "--- :bazel: [mac-app-build] building"
 if ((assemble_app)); then
   echo "[mac-app-build] assembling Boss.app and the installer payload"
-  bazel_verify_only build //tools/boss/app-macos/... //tools/boss/installer/... //lib/swift/... //tools/capture-service/macos/...
+  bazel_verify_only build //tools/boss/app-macos/... //tools/boss/app-ios/... //tools/boss/installer/... //lib/swift/... //tools/capture-service/macos/...
 else
   echo "[mac-app-build] skipping debug Boss.app assembly; building artifact-independent targets"
-  bazel_verify_only build -- //tools/boss/app-macos/... //tools/boss/installer/... //lib/swift/... //tools/capture-service/macos/... -//tools/boss/app-macos:Boss -//tools/boss/installer:boss_pkg_payload -//tools/boss/installer:boss_pkg_unsigned -//tools/boss/installer:release -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test -//tools/boss/installer:sign_boss_app_plan_test
+  bazel_verify_only build -- //tools/boss/app-macos/... //tools/boss/app-ios/... //tools/boss/installer/... //lib/swift/... //tools/capture-service/macos/... -//tools/boss/app-macos:Boss -//tools/boss/installer:boss_pkg_payload -//tools/boss/installer:boss_pkg_unsigned -//tools/boss/installer:release -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test -//tools/boss/installer:sign_boss_app_plan_test
 fi
 
 # Wildcards skip `manual` Rust targets. Linux bazel-build-test lints the
@@ -84,7 +84,7 @@ fi
 echo "--- :test_tube: [mac-app-build] testing macOS app"
 # The pinned OpenCode runtime is macOS-only. Exercise fresh local dispatch,
 # including ingress validation and the real worker, against a loopback Bedrock peer.
-bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/app-macos/... //lib/swift/... //tools/capture-service/macos/... //tools/boss/engine/core:opencode_dispatch_test
+bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/app-macos/... //tools/boss/app-ios/... //lib/swift/... //tools/capture-service/macos/... //tools/boss/engine/core:opencode_dispatch_test
 
 # Gate the bundled-engine layout: boss_pkg_payload_contains_engine_binary_test
 # asserts the packaged .pkg payload actually contains the engine binary at the

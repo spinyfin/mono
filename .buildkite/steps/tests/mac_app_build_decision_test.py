@@ -78,6 +78,8 @@ FILES = {
     'lib/swift/diff-viewer/Model.swift': '',
     'tools/capture-service/macos/BUILD.bazel': '',
     'tools/capture-service/macos/Helper.swift': '',
+    'tools/boss/app-ios/ClientKit/BUILD.bazel': '',
+    'tools/boss/app-ios/ClientKit/Sources/Client.swift': '',
     'tools/boss/app-macos/BUILD.bazel': '',
     'tools/boss/app-macos/Sources/App.swift': '',
     'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh': '',
@@ -113,6 +115,8 @@ RULES = {
     '//lib/swift/diff-viewer:DiffModel': dict(inputs=['//lib/swift/diff-viewer:Model.swift']),
     '//tools/capture-service/macos:capture-helper': dict(
         inputs=['//tools/capture-service/macos:Helper.swift']),
+    '//tools/boss/app-ios/ClientKit:boss_client_kit': dict(
+        inputs=['//tools/boss/app-ios/ClientKit:Sources/Client.swift']),
     '//tools/boss/app-macos:Boss': dict(inputs=[
         '//tools/boss/app-macos:Sources/App.swift',
         '//tools/boss/engine/core:engine',
@@ -258,6 +262,10 @@ class DecisionTest(unittest.TestCase):
     def test_app_only_change_runs(self):
         self.assert_runs([('M', 'tools/boss/app-macos/Sources/App.swift')],
                          'is under tools/boss/app-macos, which the step builds')
+
+    def test_ios_only_change_runs_on_macos(self):
+        self.assert_runs([('M', 'tools/boss/app-ios/ClientKit/Sources/Client.swift')],
+                         'is under tools/boss/app-ios, which the step builds')
 
     def test_standalone_swift_change_runs(self):
         self.assert_runs([('M', 'lib/swift/diff-viewer/Model.swift')], 'is under lib/swift')
@@ -1002,6 +1010,8 @@ class AssemblySelectionTest(unittest.TestCase):
         self.assertIn('--build_tests_only', commands[1])
         self.assertIn('--build_tests_only', commands[2])
         self.assertIn('//tools/boss/app-macos/...', commands[1])
+        self.assertIn('//tools/boss/app-ios/...', commands[0])
+        self.assertIn('//tools/boss/app-ios/...', commands[1])
         self.assertIn('//tools/boss/engine/core:opencode_dispatch_test', commands[1])
         self.assertIn('//tools/boss/installer/...', commands[2])
         excluded = {word[1:] for word in commands[0] if word.startswith('-//')}
