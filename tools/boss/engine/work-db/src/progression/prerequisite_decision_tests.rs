@@ -541,6 +541,15 @@ fn card_only_reconciliation_reports_decision_reconciled_not_unblocked() {
 
 #[test]
 fn gatekeeper_parked_merge_card_is_withdrawn_and_event_resolved_on_completion() {
+    merge_card_completion(false);
+}
+
+#[test]
+fn gatekeeper_forwards_merge_card_with_truthful_keep_waiting_decline() {
+    merge_card_completion(true);
+}
+
+fn merge_card_completion(forward: bool) {
     let fx = fx();
     let prerequisite = fx.pr_item("Repair green tests", "pass");
     let dependent = fx.chore("Rebase and test through gatekeeper");
@@ -597,6 +606,31 @@ fn gatekeeper_parked_merge_card_is_withdrawn_and_event_resolved_on_completion() 
         OperatorQuestionStatus::PendingGatekeeper
     );
 
+    if forward {
+        fx.db
+            .mark_gatekeeper_event_evaluating(&event.id, Some("merge-forward"))
+            .unwrap();
+        let question = fx.db.list_operator_questions(&dependent).unwrap().remove(0);
+        fx.db
+            .resolve_gatekeeper_event(
+                &crate::gatekeeper_guard::GatekeeperBinding {
+                    event_id: event.id.clone(),
+                    spawn_token: "merge-forward".into(),
+                },
+                "Ask whether to merge the prerequisite or keep waiting",
+                boss_protocol::GatekeeperResolution::Forward {
+                    text: question.question.text,
+                    explanation: question.question.explanation,
+                    retry_ci_on_yes: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            fx.db.list_operator_questions(&dependent).unwrap()[0].status,
+            OperatorQuestionStatus::Open
+        );
+    }
+
     merge(&fx, &prerequisite);
 
     let question = fx.db.list_operator_questions(&dependent).unwrap().remove(0);
@@ -604,7 +638,15 @@ fn gatekeeper_parked_merge_card_is_withdrawn_and_event_resolved_on_completion() 
     assert_eq!(question.withdrawn_reason.as_deref(), Some("prerequisite_completed"));
     let stored_event = fx.db.get_gatekeeper_event(&event.id).unwrap().unwrap();
     assert_eq!(stored_event.state, GatekeeperEventState::Resolved);
-    assert_eq!(stored_event.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
+    assert_eq!(
+        stored_event.disposition,
+        Some(if forward {
+            // Forward already resolved the evaluation; withdrawal preserves its history.
+            GatekeeperDisposition::Forwarded
+        } else {
+            GatekeeperDisposition::QuestionWithdrawn
+        })
+    );
     let task = fx.task(&dependent);
     assert_eq!(task.status, TaskStatus::Todo);
     assert!(task.autostart);
