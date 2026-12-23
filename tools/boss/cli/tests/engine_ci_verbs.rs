@@ -19,6 +19,7 @@ use anyhow::Result;
 use boss_client::BossClient;
 use boss_engine::ladder_lease_registry;
 use boss_engine::work::{CiRemediationInsertInput, ConflictResolutionInsertInput, WorkDb};
+use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 use boss_host_execution::types::CubeWorkspaceLease;
 use boss_protocol::{CreateChoreInput, WorkItemPatch};
 use boss_work_db_fixtures::WorkDbFixtures;
@@ -50,7 +51,7 @@ async fn task_show_exposes_merge_state_and_ordered_history_after_request_ends() 
     )?;
     db.record_merge_observation(
         &chore.id,
-        "requested",
+        MergeLedgerEvent::Requested,
         "merge_when_ready",
         ("human", "app_button", "handle_merge_when_ready"),
     )?;
