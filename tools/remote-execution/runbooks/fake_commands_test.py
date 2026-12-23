@@ -20,7 +20,8 @@ class FakeCommandTest(unittest.TestCase):
 
     def _interpreter(self, length: int) -> str:
         """Return a working interpreter whose path is exactly ``length`` characters."""
-        deep = self.tmp / "it's deep"
+        # The quote checks shell quoting. A space would end the interpreter name in a "#!" line.
+        deep = self.tmp / "it's-deep"
         while (missing := length - len(str(deep / "python3"))) > 0:
             # Each new directory also adds a separator, so never leave one character over.
             deep /= "d" * (missing - 1 if missing <= 100 else 50)
