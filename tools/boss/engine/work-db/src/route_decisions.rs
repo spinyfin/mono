@@ -118,7 +118,23 @@ impl RouteDecision {
             && self.next_eligible_at == input.next_eligible_at
             && self.trial_key == input.trial_key
             && self.trial_arm == input.trial_arm
+            // A cleared snapshot has no explanation left to compare.
+            && self
+                .snapshot_json
+                .as_deref()
+                .is_none_or(|latest| legacy_explanation(latest) == legacy_explanation(&input.snapshot_json))
     }
+}
+
+/// Why the legacy path decided as it did: the reason and exclusions a snapshot
+/// records under `legacy`.
+fn legacy_explanation(snapshot_json: &str) -> (serde_json::Value, serde_json::Value) {
+    let snapshot: serde_json::Value = serde_json::from_str(snapshot_json).unwrap_or_default();
+    let legacy = &snapshot["legacy"];
+    (
+        legacy["reason"].clone(),
+        legacy["split_at_decision"]["exclusions"].clone(),
+    )
 }
 
 /// Plain column values and serialized snapshot JSON for recording a decision.

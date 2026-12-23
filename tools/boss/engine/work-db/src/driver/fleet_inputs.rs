@@ -30,11 +30,16 @@ pub struct RouterFleetInputs {
     pub finished: Vec<RouterFleetFinished>,
     pub kiro_concurrency: Option<KiroConcurrencyLimit>,
     pub bedrock_concurrency: Option<BedrockConcurrencyLimit>,
+    /// Executions counted in a concurrency occupancy above, by id, with the
+    /// driver whose slot each holds.
+    #[builder(default)]
+    pub(crate) concurrency_slots: BTreeMap<String, String>,
 }
 
 /// A live launch (`claimed` / `running` / `waiting_human`) with a resolved driver.
 #[derive(Debug, Clone)]
 pub struct RouterFleetLive {
+    pub execution_id: String,
     pub driver: String,
     pub started_at_epoch_s: Option<i64>,
 }
@@ -55,6 +60,27 @@ pub struct RouterFleetFinished {
     pub driver: String,
     pub started_at_epoch_s: i64,
     pub finished_at_epoch_s: i64,
+}
+
+impl RouterFleetInputs {
+    /// The fleet as `execution_id` sees it when it is admitted: without itself,
+    /// so a claimed row can fill the slot it already holds. A read made before
+    /// the row was live holds nothing to remove.
+    pub(crate) fn excluding_execution(&self, execution_id: &str) -> Self {
+        let mut fleet = self.clone();
+        fleet.live.retain(|row| row.execution_id != execution_id);
+        let occupancy = match fleet.concurrency_slots.remove(execution_id).as_deref() {
+            Some(boss_protocol::DRIVER_SLUG_KIRO) => fleet.kiro_concurrency.as_mut().map(|cap| &mut cap.occupancy),
+            Some(boss_protocol::DRIVER_SLUG_BEDROCK) => {
+                fleet.bedrock_concurrency.as_mut().map(|cap| &mut cap.occupancy)
+            }
+            _ => None,
+        };
+        if let Some(occupancy) = occupancy {
+            *occupancy = occupancy.saturating_sub(1);
+        }
+        fleet
+    }
 }
 
 #[work_db_boundary::instrument]
@@ -119,6 +145,7 @@ pub(crate) fn load_router_fleet_inputs_conn(conn: &Connection, now_epoch_s: i64)
         finished,
         kiro_concurrency,
         bedrock_concurrency,
+        concurrency_slots: crate::kiro_concurrency::slot_holders(conn)?,
     })
 }
 
@@ -126,6 +153,7 @@ fn load_live(conn: &Connection) -> Result<Vec<RouterFleetLive>> {
     Ok(super::execution_slices::query_live_executions(conn, true)?
         .into_iter()
         .map(|row| RouterFleetLive {
+            execution_id: row.id,
             driver: row.driver,
             started_at_epoch_s: row.started_at,
         })

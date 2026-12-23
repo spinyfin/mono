@@ -79,9 +79,12 @@ fn route_request(request: &ShadowRouteRequest, now_epoch_s: i64) -> RouteRequest
             .pinned_model
             .clone()
             .map(|model| pin(PinSource::Owner, PinTarget::Model(model))),
+        // Both driver pins would bind, so the row's own driver replaces the
+        // product default, as it does on the legacy path.
         request
             .product_default_driver
             .clone()
+            .filter(|_| request.pinned_driver.is_none())
             .map(|driver| pin(PinSource::ProductDefault, PinTarget::Driver(driver))),
     ]
     .into_iter()

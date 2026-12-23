@@ -7,6 +7,10 @@
 //! committed legacy decision, and nothing it does or fails to do reaches the
 //! caller.
 //!
+//! A mark carries only the execution id, so a decision reflects the state at
+//! the time the thread evaluates it, not at the time of the mark. A thread that
+//! is behind evaluates an insert mark against admission-time state.
+//!
 //! Policy lives above storage: the engine installs a [`ShadowRouter`].
 
 use std::collections::HashMap;
@@ -277,7 +281,10 @@ impl Worker {
             return Ok(());
         };
         // The policy runs off the connection.
-        let route = guarded(|| self.router.route(&fleet.1, &request, now));
+        let route = guarded(|| {
+            self.router
+                .route(&fleet.1.excluding_execution(execution_id), &request, now)
+        });
         self.fleet = Some(fleet);
         let route = route?;
         let snapshot = serde_json::json!({ "decision": route.decision_json, "legacy": legacy });
@@ -457,7 +464,23 @@ fn load_facts(conn: &Connection, execution_id: &str) -> Result<Option<(ShadowRou
         .optional()?
         .flatten();
 
-    let legacy = load_legacy_decision(conn, execution_id)?;
+    // An answer agent has no row; it runs under the product that owns the
+    // document it answers on. A hop that no longer resolves leaves no product,
+    // as on the launch path.
+    let answer_product = if kind == ExecutionKind::AnswerAgent {
+        crate::driver_lookup::answer_agent_owner_product_on(conn, &work_item_id)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let legacy = load_legacy_decision(
+        conn,
+        execution_id,
+        answer_product
+            .as_ref()
+            .and_then(|product| product.default_driver.as_deref()),
+    )?;
     let present = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
     let mut request = ShadowRouteRequest::builder()
         .execution_id(execution_id)
@@ -489,12 +512,22 @@ fn load_facts(conn: &Connection, execution_id: &str) -> Result<Option<(ShadowRou
             request.product_default_model = present(task.product_default_model);
         }
     }
+    if let Some(product) = answer_product {
+        request.product = Some(product.slug);
+        request.product_default_driver = present(product.default_driver);
+        request.product_default_model = present(product.default_model);
+    }
     Ok(Some((request, legacy)))
 }
 
 /// The recorded legacy decision. An execution the legacy path records nothing
-/// for (an answer agent) runs on the default driver, which is reported as such.
-fn load_legacy_decision(conn: &Connection, execution_id: &str) -> Result<LegacyDecision> {
+/// for (an answer agent) runs on the default driver — `product_default_driver`
+/// if set, else the engine's — which is reported as such.
+fn load_legacy_decision(
+    conn: &Connection,
+    execution_id: &str,
+    product_default_driver: Option<&str>,
+) -> Result<LegacyDecision> {
     let recorded = conn
         .query_row(
             "SELECT driver, reason, split_at_decision FROM execution_driver_decisions WHERE execution_id = ?1",
@@ -512,7 +545,7 @@ fn load_legacy_decision(conn: &Connection, execution_id: &str) -> Result<LegacyD
         recorded.unwrap_or_else(|| (None, crate::driver_allocation::REASON_DEFAULT.to_owned(), None));
     let driver = driver.or_else(|| {
         (reason == crate::driver_allocation::REASON_DEFAULT)
-            .then(|| boss_engine_effort::ENGINE_DEFAULT_DRIVER.to_owned())
+            .then(|| boss_engine_effort::resolve_driver(None, product_default_driver))
     });
     Ok(LegacyDecision {
         driver,

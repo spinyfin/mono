@@ -475,6 +475,7 @@ _COORDINATOR_LAUNCH_DEPS = [
     ":runtime_test_support",
     "//tools/boss/engine/engine-test-support",
     "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/feature-flags",
     "//tools/boss/engine/recovery",
     "//tools/boss/engine/recovery-fixtures",
     "//tools/boss/engine/review-guide",
