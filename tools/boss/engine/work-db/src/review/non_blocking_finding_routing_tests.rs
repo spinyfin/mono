@@ -1029,6 +1029,7 @@ fn apply_real_pre_merge_verdict(
         head_observation_generation: db.pr_head_observation_generation(&root.id).unwrap(),
         deletions: Some(vec![]),
         severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar::Any,
+        post_merge_pr_metadata_followup_completion: true,
     };
     db.apply_observed_review_verdict_proposal_reporting(&proposal_id, &open, observation)
         .unwrap();
