@@ -630,7 +630,11 @@ fn append_run_events(
         let duration_suffix = duration_secs
             .map(|d| format!(", {}", format_duration(d)))
             .unwrap_or_default();
-        let detail = run_finished_detail(run, exec);
+        let detail = run
+            .error_text
+            .clone()
+            .or_else(|| run.result_summary.clone())
+            .or_else(|| exec.and_then(|e| e.last_error.clone()));
         events.push(
             WorkItemHistoryEvent::builder()
                 .id(format!("run_finished:{}", run.id))
@@ -1658,18 +1662,6 @@ fn extract_json_text(raw: &str, keys: &[&str]) -> Option<String> {
         }
     }
     None
-}
-
-fn run_finished_detail(run: &HistoryRunRecord, exec: Option<&HistoryExecutionRecord>) -> Option<String> {
-    let primary = run.error_text.as_deref().filter(|s| !s.is_empty());
-    let summary = run.result_summary.as_deref().filter(|s| !s.is_empty());
-    let last_error = exec.and_then(|e| e.last_error.as_deref()).filter(|s| !s.is_empty());
-    match (primary.or(summary), last_error) {
-        (Some(base), Some(err)) if !base.contains(err) => Some(format!("{base}\n{err}")),
-        (Some(base), _) => Some(base.to_owned()),
-        (None, Some(err)) => Some(err.to_owned()),
-        (None, None) => None,
-    }
 }
 
 fn truncate_inline(text: &str, max_chars: usize) -> String {

@@ -19,8 +19,17 @@ use crate::{
 /// Include last-activity when it lags the recorded end by at least this long.
 const MATERIAL_LAST_ACTIVITY_SECS: i64 = 60;
 
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 struct AttemptStory {
     execution_id: String,
+    /// The execution's latest run. An execution gains a run each time it is
+    /// deferred or refused and dispatched again; only this one ends it.
+    final_run_id: Option<String>,
+    /// Each run's own error or summary, keyed by run id.
+    run_details: HashMap<String, String>,
+    /// Appended to the final run's detail.
+    last_error: Option<String>,
     number: u32,
     label: String,
     outcome: AttemptOutcomeRecord,
@@ -41,7 +50,8 @@ struct AttemptWindow {
     finish_epoch_s: Option<i64>,
 }
 
-/// Stamp attempt metadata, rewrite finish titles from recorded outcomes, and
+/// Stamp attempt metadata, rewrite finish titles from recorded outcomes (the
+/// execution's on its final run, each earlier run's own otherwise), and
 /// attribute PR events that match a producing execution's recorded `pr_url`.
 pub(crate) fn apply_attempt_story(events: &mut [WorkItemHistoryEvent], snapshot: &WorkItemHistorySnapshot) {
     let attempts = number_attempts(snapshot);
@@ -86,7 +96,13 @@ fn number_attempts(snapshot: &WorkItemHistorySnapshot) -> HashMap<String, Attemp
         let mut predecessor: Option<(u32, String, bool)> = None;
         for (index, exec) in execs.iter().enumerate() {
             let number = (index + 1) as u32;
-            let outcome = recorded_outcome(exec, &snapshot.runs);
+            let mut runs = snapshot.runs.iter().filter(|run| run.execution_id == exec.id);
+            let final_run = runs.next_back();
+            let has_earlier_runs = runs.next().is_some();
+            let outcome = recorded_outcome(exec, final_run);
+            // `last_error` survives a redispatch, so after a successful retry it
+            // still describes why an earlier run stopped.
+            let stale_error = has_earlier_runs && matches!(outcome.as_str(), "completed" | "succeeded");
             let stale_reaped = exec.stale_reap_path.is_some() || exec.stale_reap_threshold_secs.is_some();
             let kind_is_implementation = matches!(
                 kind,
@@ -107,23 +123,32 @@ fn number_attempts(snapshot: &WorkItemHistorySnapshot) -> HashMap<String, Attemp
             };
             let started = exec.started_at.as_deref().and_then(parse_timestamp).map(|t| t.epoch_s);
             let created = parse_timestamp(&exec.created_at).map(|t| t.epoch_s);
-            let story = AttemptStory {
-                execution_id: exec.id.clone(),
-                number,
-                label,
-                outcome: AttemptOutcomeRecord {
+            let run_details = snapshot
+                .runs
+                .iter()
+                .filter(|run| run.execution_id == exec.id)
+                .filter_map(|run| Some((run.id.clone(), own_detail(run)?)))
+                .collect();
+            let story = AttemptStory::builder()
+                .execution_id(exec.id.clone())
+                .maybe_final_run_id(final_run.map(|run| run.id.clone()))
+                .run_details(run_details)
+                .maybe_last_error(exec.last_error.clone().filter(|err| !stale_error && !err.is_empty()))
+                .number(number)
+                .label(label)
+                .outcome(AttemptOutcomeRecord {
                     status: outcome.clone(),
-                    cause: outcome_cause(exec, &snapshot.runs, &outcome),
-                    last_activity: last_activity(exec, &snapshot.runs),
+                    cause: outcome_cause(exec, final_run, &outcome),
+                    last_activity: last_activity(exec, final_run),
                     predecessor_number: predecessor.as_ref().map(|(n, _, _)| *n),
                     predecessor_outcome: predecessor.as_ref().map(|(_, o, _)| o.clone()),
-                },
-                window: AttemptWindow {
+                })
+                .window(AttemptWindow {
                     pr_url: exec.pr_url.clone().filter(|url| !url.is_empty()),
                     start_epoch_s: started.or(created),
                     finish_epoch_s: exec.finished_at.as_deref().and_then(parse_timestamp).map(|t| t.epoch_s),
-                },
-            };
+                })
+                .build();
             predecessor = Some((number, outcome, stale_reaped));
             out.insert(exec.id.clone(), story);
         }
@@ -151,6 +176,17 @@ fn stamp_attempt(event: &mut WorkItemHistoryEvent, attempt: &AttemptStory, attri
     if event.kind != WorkItemHistoryEventKind::RunFinished {
         return;
     }
+    let run_id = event.metadata.get("run_id").and_then(Value::as_str);
+    let own = run_id.and_then(|id| attempt.run_details.get(id)).cloned();
+    if run_id != attempt.final_run_id.as_deref() {
+        event.detail = own;
+        restate_earlier_run(event);
+        return;
+    }
+    event.detail = match (own, attempt.last_error.clone()) {
+        (Some(base), Some(err)) if !base.contains(&err) => Some(format!("{base}\n{err}")),
+        (base, err) => base.or(err),
+    };
     event.outcome = Some(attempt.outcome.status.clone());
     event
         .metadata
@@ -163,6 +199,30 @@ fn stamp_attempt(event: &mut WorkItemHistoryEvent, attempt: &AttemptStory, attri
             .metadata
             .insert("last_activity_rfc3339".into(), json!(last.rfc3339));
     }
+    set_finish_title(event, &attempt.outcome.cause);
+}
+
+/// A run the execution continued past reports its own status and error, not the
+/// execution-level result.
+fn restate_earlier_run(event: &mut WorkItemHistoryEvent) {
+    event.metadata.remove("run_done_outcome");
+    event.metadata.remove("terminal_cause");
+    let status = event
+        .metadata
+        .get("run_status")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    set_finish_title(event, &humanize_code(&status));
+    event.outcome = Some(status);
+}
+
+fn own_detail(run: &HistoryRunRecord) -> Option<String> {
+    let non_empty = |text: &Option<String>| text.clone().filter(|s| !s.is_empty());
+    non_empty(&run.error_text).or_else(|| non_empty(&run.result_summary))
+}
+
+fn set_finish_title(event: &mut WorkItemHistoryEvent, result: &str) {
     let duration_suffix = event
         .duration_secs
         .map(|d| format!(", {}", format_duration(d)))
@@ -174,10 +234,7 @@ fn stamp_attempt(event: &mut WorkItemHistoryEvent, attempt: &AttemptStory, attri
         .and_then(Value::as_str)
         .map(human_execution_kind)
         .unwrap_or_else(|| "run".to_owned());
-    event.title = format!(
-        "{driver} {kind_label} run finished ({}{duration_suffix})",
-        attempt.outcome.cause
-    );
+    event.title = format!("{driver} {kind_label} run finished ({result}{duration_suffix})");
 }
 
 fn attribute_pr_event<'a>(
@@ -231,13 +288,12 @@ fn time_overlaps(attempt: &AttemptStory, epoch: i64) -> bool {
     epoch >= start && epoch <= end
 }
 
-fn recorded_outcome(exec: &HistoryExecutionRecord, runs: &[HistoryRunRecord]) -> String {
+fn recorded_outcome(exec: &HistoryExecutionRecord, final_run: Option<&HistoryRunRecord>) -> String {
     if is_terminal_status(&exec.status) {
         return exec.status.clone();
     }
-    runs.iter()
-        .filter(|run| run.execution_id == exec.id)
-        .rfind(|run| is_terminal_status(&run.status) || run.finished_at.is_some())
+    final_run
+        .filter(|run| is_terminal_status(&run.status) || run.finished_at.is_some())
         .map(|run| run.status.clone())
         .filter(|status| !status.is_empty())
         .unwrap_or_else(|| exec.status.clone())
@@ -276,12 +332,10 @@ fn retry_clause(prev_number: u32, prev_outcome: &str, prev_stale: bool) -> Optio
     Some(format!("retry after attempt {prev_number} {what}"))
 }
 
-fn recorded_error_reason(exec: &HistoryExecutionRecord, runs: &[HistoryRunRecord]) -> Option<String> {
-    let raw = runs
-        .iter()
-        .filter(|run| run.execution_id == exec.id)
-        .rfind(|run| run.error_text.as_deref().is_some_and(|s| !s.trim().is_empty()))
+fn recorded_error_reason(exec: &HistoryExecutionRecord, final_run: Option<&HistoryRunRecord>) -> Option<String> {
+    let raw = final_run
         .and_then(|run| run.error_text.as_deref())
+        .filter(|s| !s.trim().is_empty())
         .or_else(|| exec.last_error.as_deref().filter(|s| !s.trim().is_empty()))?;
     let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if single_line.is_empty() {
@@ -290,12 +344,12 @@ fn recorded_error_reason(exec: &HistoryExecutionRecord, runs: &[HistoryRunRecord
     Some(truncate_inline(&single_line, 80))
 }
 
-fn outcome_cause(exec: &HistoryExecutionRecord, runs: &[HistoryRunRecord], outcome: &str) -> String {
+fn outcome_cause(exec: &HistoryExecutionRecord, final_run: Option<&HistoryRunRecord>, outcome: &str) -> String {
     match outcome {
-        "orphaned" => orphaned_cause(exec, runs),
+        "orphaned" => orphaned_cause(exec, final_run),
         "failed" | "error" => match exec.terminal_cause.as_deref().filter(|s| !s.is_empty()) {
             Some(cause) => format!("failed ({})", humanize_code(cause)),
-            None => match recorded_error_reason(exec, runs) {
+            None => match recorded_error_reason(exec, final_run) {
                 Some(reason) => format!("failed ({reason})"),
                 None => "failed".to_owned(),
             },
@@ -308,7 +362,7 @@ fn outcome_cause(exec: &HistoryExecutionRecord, runs: &[HistoryRunRecord], outco
     }
 }
 
-fn orphaned_cause(exec: &HistoryExecutionRecord, runs: &[HistoryRunRecord]) -> String {
+fn orphaned_cause(exec: &HistoryExecutionRecord, final_run: Option<&HistoryRunRecord>) -> String {
     let idle = exec
         .stale_reap_threshold_secs
         .filter(|secs| *secs > 0)
@@ -317,21 +371,21 @@ fn orphaned_cause(exec: &HistoryExecutionRecord, runs: &[HistoryRunRecord]) -> S
     match (idle, reaped) {
         (Some(idle), Some(reaped)) => format!("orphaned ({idle}, {reaped})"),
         (None, Some(reaped)) => format!("orphaned ({reaped})"),
-        _ => match recorded_error_reason(exec, runs) {
+        _ => match recorded_error_reason(exec, final_run) {
             Some(reason) => format!("orphaned ({reason})"),
             None => "orphaned".to_owned(),
         },
     }
 }
 
-fn last_activity(exec: &HistoryExecutionRecord, runs: &[HistoryRunRecord]) -> Option<NormalizedTimestamp> {
+fn last_activity(exec: &HistoryExecutionRecord, final_run: Option<&HistoryRunRecord>) -> Option<NormalizedTimestamp> {
     let mut best = exec.stale_reap_last_progress_at.as_deref().and_then(parse_timestamp);
-    for run in runs.iter().filter(|run| run.execution_id == exec.id) {
-        if let Some(ts) = run.semantic_progress_at.as_deref().and_then(parse_timestamp)
-            && best.as_ref().is_none_or(|cur| ts.epoch_s > cur.epoch_s)
-        {
-            best = Some(ts);
-        }
+    if let Some(ts) = final_run
+        .and_then(|run| run.semantic_progress_at.as_deref())
+        .and_then(parse_timestamp)
+        && best.as_ref().is_none_or(|cur| ts.epoch_s > cur.epoch_s)
+    {
+        best = Some(ts);
     }
     best
 }
@@ -550,10 +604,10 @@ mod tests {
     fn idle_threshold_formats_as_greater_than_duration() {
         let mut exec = exec("e", "orphaned", "1", "1", Some("2"));
         exec.stale_reap_threshold_secs = Some(7200);
-        assert_eq!(orphaned_cause(&exec, &[]), "orphaned (idle >2h, reaped as stale)");
+        assert_eq!(orphaned_cause(&exec, None), "orphaned (idle >2h, reaped as stale)");
         exec.stale_reap_threshold_secs = None;
         exec.stale_reap_path = Some("cadence_fallback".into());
-        assert_eq!(orphaned_cause(&exec, &[]), "orphaned (reaped as stale)");
+        assert_eq!(orphaned_cause(&exec, None), "orphaned (reaped as stale)");
     }
 
     #[test]
@@ -653,5 +707,43 @@ mod tests {
         let q_resolved = history.events.iter().find(|e| e.id == "question_resolved:q_1").unwrap();
         assert_eq!(q_resolved.metadata.get("execution_id"), Some(&json!("exec_1")));
         assert_eq!(q_resolved.metadata.get("attempt_number"), Some(&json!(1)));
+    }
+
+    #[test]
+    fn earlier_runs_of_an_execution_keep_their_own_status_and_error() {
+        let mut retried = exec("exec_1", "completed", "100", "100", Some("500"));
+        retried.last_error = Some("driver refused: quota".into());
+        retried.run_done_outcome = Some("delivered".into());
+        let mut deferred = run("run_1", "exec_1", "cancelled", "100", Some("200"), Some("110"));
+        deferred.error_text = Some("waiting for driver quota".into());
+        let silent = run("run_2", "exec_1", "cancelled", "210", Some("220"), None);
+        let done = run("run_3", "exec_1", "completed", "300", Some("500"), None);
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(root())
+            .executions(vec![retried])
+            .runs(vec![deferred, silent, done])
+            .build();
+
+        let history = crate::build_work_item_history(&snapshot, false, 600);
+        let finish = |id: &str| history.events.iter().find(|e| e.id == id).unwrap();
+
+        let first = finish("run_finished:run_1");
+        assert_eq!(first.outcome.as_deref(), Some("cancelled"));
+        assert_eq!(first.title, "codex implementation run finished (cancelled, 1m 40s)");
+        assert_eq!(first.detail.as_deref(), Some("waiting for driver quota"));
+        assert!(!first.metadata.contains_key("outcome_cause"));
+        assert!(!first.metadata.contains_key("last_activity_epoch_s"));
+        assert!(!first.metadata.contains_key("run_done_outcome"));
+
+        assert_eq!(finish("run_finished:run_2").detail, None);
+
+        let last = finish("run_finished:run_3");
+        assert_eq!(last.outcome.as_deref(), Some("completed"));
+        assert_eq!(last.title, "codex implementation run finished (completed, 3m 20s)");
+        assert_eq!(
+            last.detail, None,
+            "the refusal reason is stale after a successful retry"
+        );
     }
 }

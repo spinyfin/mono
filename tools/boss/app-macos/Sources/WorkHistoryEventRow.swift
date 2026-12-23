@@ -65,6 +65,7 @@ struct WorkHistoryEventRow: View {
                     }
                     ForEach(Array(Self.metadataFields(for: event).enumerated()), id: \.offset) { _, item in
                         field(item.label, item.value)
+                            .help(item.help ?? "")
                     }
                     field("Event", event.id)
                 }
@@ -79,34 +80,27 @@ struct WorkHistoryEventRow: View {
     static func metadataFields(
         for event: WorkItemHistoryEvent,
         calendar: Calendar = .current
-    ) -> [(label: String, value: String)] {
-        let hasLastActivityEpoch: Int64? = {
-            if case .number(let raw) = event.metadata["last_activity_epoch_s"] {
-                return Int64(raw)
-            }
-            return nil
-        }()
-        let lastActivityFallback: Int64? = {
-            guard hasLastActivityEpoch == nil,
-                  case .string(let rfc) = event.metadata["last_activity_rfc3339"],
-                  let date = ISO8601DateFormatter().date(from: rfc) else { return nil }
-            return Int64(date.timeIntervalSince1970)
-        }()
-        let lastActivityEpoch = hasLastActivityEpoch ?? lastActivityFallback
-        let suppressRawLastActivity = lastActivityEpoch != nil
+    ) -> [(label: String, value: String, help: String?)] {
+        let lastActivity = event.metadata["last_activity_epoch_s"]?.int64
+            .flatMap { FriendlyDate.parse(epochSeconds: $0) }
+            ?? event.metadata["last_activity_rfc3339"]?.string.flatMap { FriendlyDate.parse($0) }
 
-        var fields: [(label: String, value: String)] = []
-        if let epoch = lastActivityEpoch,
-           let formatted = FriendlyDate.format(epochSeconds: epoch, calendar: calendar, includeTodayLabel: true) {
-            fields.append((label: "Last activity", value: formatted))
+        var fields: [(label: String, value: String, help: String?)] = []
+        if let lastActivity {
+            fields.append((
+                label: "Last activity",
+                value: FriendlyDate.format(lastActivity, calendar: calendar, includeTodayLabel: true),
+                help: FriendlyDate.absolute(lastActivity, calendar: calendar)
+            ))
         }
         for key in event.metadata.keys.sorted() {
-            if suppressRawLastActivity && (key == "last_activity_epoch_s" || key == "last_activity_rfc3339") {
+            if lastActivity != nil && (key == "last_activity_epoch_s" || key == "last_activity_rfc3339") {
                 continue
             }
             fields.append((
                 label: key.replacingOccurrences(of: "_", with: " ").capitalized,
-                value: event.metadata[key]?.text ?? ""
+                value: event.metadata[key]?.text ?? "",
+                help: nil
             ))
         }
         return fields

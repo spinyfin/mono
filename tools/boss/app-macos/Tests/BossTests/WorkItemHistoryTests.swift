@@ -80,6 +80,15 @@ final class WorkItemHistoryTests: XCTestCase {
         let expected = try XCTUnwrap(FriendlyDate.format(epochSeconds: epoch, calendar: calendar, includeTodayLabel: true))
         XCTAssertEqual(fields.first { $0.label == "Last activity" }?.value, expected)
         XCTAssertFalse(fields.contains { $0.value == String(epoch) })
+        XCTAssertEqual(fields.first { $0.label == "Last activity" }?.help,
+                       FriendlyDate.absolute(last, calendar: calendar))
+
+        var rfcOnly = finished
+        rfcOnly.metadata["last_activity_epoch_s"] = nil
+        rfcOnly.metadata["last_activity_rfc3339"] = .string("2026-12-14T18:03:00.000Z")
+        let fallback = WorkHistoryEventRow.metadataFields(for: rfcOnly, calendar: calendar)
+        XCTAssertEqual(fallback.first { $0.label == "Last activity" }?.help,
+                       FriendlyDate.absolute(last, calendar: calendar))
     }
 
     func testRunFoldingPreservesBothRecordsAndSeparatesRetries() {
