@@ -227,7 +227,6 @@ _PROPOSAL_COMMON_DEPS = [
 ]
 
 _PROPOSAL_LIFECYCLE_DEPS = _PROPOSAL_COMMON_DEPS + [
-    "//tools/boss/engine/work-db-fixtures",
     "//tools/boss/engine/completion:completion_test_support",
     "//tools/boss/engine/execution-runner:runner_test_support",
     "//tools/boss/engine/merge-poller:merge_poller_test_support",

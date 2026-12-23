@@ -7,11 +7,7 @@ use crate::work::{
     REVIEW_GATE_OUTCOME_COMPLETED_CLEAN, RequestExecutionInput, ReviewVerdictInput, WorkItemPatch, WorkerFailureBasis,
     WorkerPrCompletionTarget,
 };
-use boss_protocol::{
-    CreateInvestigationInput, CreationTrigger, LAST_STATUS_ACTOR_ENGINE, OperatorAnswer, OperatorAnswerType,
-    OperatorQuestion,
-};
-use boss_work_db_fixtures::WorkDbFixtures;
+use boss_protocol::{CreateInvestigationInput, OperatorAnswer, OperatorAnswerType, OperatorQuestion};
 
 fn assert_has(db: &WorkDb, work_item_id: &str, property: &str, basis: &str, actor: &str) {
     let row: (String, String) = db
@@ -133,7 +129,7 @@ fn create_revision_records_caller_actor() {
         .unwrap();
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let engine = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(&parent.id)
                 .description("Engine-minted revision")
@@ -152,7 +148,7 @@ fn create_revision_records_caller_actor() {
     assert_eq!(actor, "engine");
 
     let human = db
-        .fixture_revision_as_actor(
+        .create_revision_as_actor(
             CreateRevisionInput::builder()
                 .parent_task_id(&parent.id)
                 .description("Human-filed revision")
@@ -352,7 +348,7 @@ fn explicit_start_clears_record_exact_bases_on_all_five_paths() {
         .unwrap();
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let revision = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(&parent.id)
                 .description("Resolve conflict")
@@ -674,7 +670,7 @@ fn dispatch_and_execution_producers_record_exact_bases() {
     bind_pr(&db, &revision_parent.id, pr);
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let revision = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(&revision_parent.id)
                 .description("Stale")
@@ -894,7 +890,7 @@ fn pr_flow_and_binding_producers_record_exact_bases() {
 fn insert_and_update_producers_record_exact_bases() {
     let (db, product) = memory_db();
     let project = db
-        .fixture_project(
+        .create_project(
             CreateProjectInput::builder()
                 .product_id(&product)
                 .name("Ledger project")
@@ -917,7 +913,7 @@ fn insert_and_update_producers_record_exact_bases() {
     assert_eq!(insert_ledger(&db, &design_id, "status").1, "engine");
 
     let task = db
-        .fixture_task(
+        .create_task(
             CreateTaskInput::builder()
                 .product_id(&product)
                 .project_id(&project.id)
@@ -931,18 +927,11 @@ fn insert_and_update_producers_record_exact_bases() {
     );
 
     let investigation = db
-        .create_investigation_with_creation_provenance(
+        .create_investigation(
             CreateInvestigationInput::builder()
                 .product_id(&product)
                 .name("Investigate")
                 .build(),
-            LAST_STATUS_ACTOR_ENGINE,
-            None,
-            None,
-            CreationTrigger::DirectRequest {
-                actor: LAST_STATUS_ACTOR_ENGINE.to_string(),
-                created_via: "test_fixture".to_string(),
-            },
         )
         .unwrap();
     assert_eq!(
@@ -1012,7 +1001,7 @@ fn chain_conflict_and_queue_producers_record_exact_bases() {
     bind_pr(&db, &parent.id, pr);
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let in_review_rev = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(&parent.id)
                 .description("In review revision")
@@ -1028,7 +1017,7 @@ fn chain_conflict_and_queue_producers_record_exact_bases() {
         )
         .unwrap();
     let moot = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(&parent.id)
                 .description("Moot CI fix")
@@ -1055,7 +1044,7 @@ fn chain_conflict_and_queue_producers_record_exact_bases() {
     let findings_pr = "https://github.com/spinyfin/mono/pull/1051";
     bind_pr(&db, &findings_parent.id, findings_pr);
     let findings = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(&findings_parent.id)
                 .description("Review findings")
@@ -1088,7 +1077,7 @@ fn chain_conflict_and_queue_producers_record_exact_bases() {
     let todo_pr = "https://github.com/spinyfin/mono/pull/1053";
     bind_pr(&db, &todo_parent.id, todo_pr);
     let todo_findings = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(&todo_parent.id)
                 .description("Review findings still in todo")
@@ -1118,7 +1107,7 @@ fn chain_conflict_and_queue_producers_record_exact_bases() {
     let delivered_pr = "https://github.com/spinyfin/mono/pull/1052";
     bind_pr(&db, &delivered_parent.id, delivered_pr);
     let delivered = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(&delivered_parent.id)
                 .description("Already delivered findings")
@@ -1357,7 +1346,7 @@ fn reconcile_revision_execution_records_its_basis() {
         .unwrap();
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let revision = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(&parent.id)
                 .description("Reconcile me")

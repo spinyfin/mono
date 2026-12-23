@@ -10,7 +10,6 @@
 //! (`WorkerCompletionHandler::collect_remote_structured_output`).
 
 use super::*;
-use boss_work_db_fixtures::WorkDbFixtures;
 
 /// Build a `pr_review` execution attributed to `host_id` (via
 /// `start_execution_run_on_host`) instead of `pr_review_exec_fixture`'s
@@ -27,7 +26,7 @@ fn remote_pr_review_exec_fixture(
 
     let product = create_test_product(&db);
     let chore = db
-        .fixture_chore(
+        .create_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("Implement feature X")

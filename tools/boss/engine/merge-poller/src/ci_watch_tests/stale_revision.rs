@@ -3,7 +3,6 @@
 //! [`retire_moot_ci_fix_revisions`].
 
 use super::helpers::*;
-use boss_work_db_fixtures::WorkDbFixtures;
 
 const PARKED: &str = "spawning_attempt_retired_unsuccessfully";
 
@@ -166,7 +165,7 @@ async fn human_filed_revision_is_untouched() {
     // same parent. Even if the human one is (wrongly) linked from an ended
     // attempt row, the `ci-fix:` provenance check must keep it out.
     let human = db
-        .fixture_revision(
+        .create_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(chore.clone())
                 .description("Please rename the helper")
@@ -176,7 +175,7 @@ async fn human_filed_revision_is_untouched() {
         )
         .unwrap();
     let review = db
-        .fixture_revision(
+        .create_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(chore.clone())
                 .description("Address review findings")

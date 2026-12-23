@@ -3,7 +3,6 @@
 //! in the parent [`super`] module (`completion/tests.rs`).
 
 use super::*;
-use boss_work_db_fixtures::WorkDbFixtures;
 
 #[test]
 fn tail_snippet_collapses_whitespace_and_keeps_tail() {
@@ -2491,7 +2490,7 @@ not be reintroduced as-is. Out-of-scope section of prior PR #379 \
 applies. Discussion in PR #379 still relevant. PR #379. PR #379. \
 PR #379. PR #379.";
     let chore = db
-        .fixture_chore(
+        .create_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("Engine PR-auto-bind regression returned")
@@ -2578,7 +2577,7 @@ async fn chore_with_pr_references_in_description_binds_to_worker_created_pr_not_
 Follow-up to PR #379. See PR #379. Reverted in #381. PR #379. PR #379. \
 PR #379. PR #379. PR #379. PR #379. PR #379.";
     let chore = db
-        .fixture_chore(
+        .create_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("Engine PR-auto-bind regression returned")

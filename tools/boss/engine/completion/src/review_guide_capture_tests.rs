@@ -350,7 +350,6 @@ use crate::test_support::{create_active_chore, create_product, open_db, source_c
 use crate::work::{FakePrStateChecker, PrOpenState, PublishReviewGuideOutcome, WorkDb};
 use boss_github::pr_files::PrComparisonMetadata;
 use boss_protocol::{CreateExecutionInput, CreateRevisionInput, ExecutionKind, ExecutionStatus, WorkItemPatch};
-use boss_work_db_fixtures::WorkDbFixtures;
 
 #[test]
 fn unpolled_future_releases_its_claim_and_coalesces_sequences() {
@@ -383,7 +382,7 @@ async fn execution_reconciler_persists_a_revision_capture_on_its_canonical_root(
         )
         .unwrap();
     let revision = work_db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(root.clone())
                 .description("refresh the implementation")
@@ -815,7 +814,7 @@ async fn revision_completion_coalesces_from_published_head_and_failure_keeps_pre
         let mut revision_execution = None;
         for head in ["revision-one", "revision-two"] {
             let revision = db
-                .fixture_revision(
+                .create_revision(
                     CreateRevisionInput::builder()
                         .parent_task_id(&root)
                         .description("fix finding")
@@ -1015,7 +1014,7 @@ async fn revision_metadata_failure_keeps_revision_status_and_published_guide() {
         panic!("publish");
     };
     let revision = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(&root)
                 .description("fix finding")

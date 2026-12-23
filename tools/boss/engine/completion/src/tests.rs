@@ -23,7 +23,6 @@ use crate::work::{
     CreateChoreInput, CreateExecutionInput, CreateProductInput, FakePrStateChecker, PrOpenState, WorkDb,
 };
 use boss_observation_contracts::{MergeProbe, PrLifecycleProbe, PrLifecycleState};
-use boss_work_db_fixtures::WorkDbFixtures;
 
 /// Captured arguments from one `detect_pr` call. Tests assert on
 /// these to confirm the branch name passed in is execution-unique
@@ -1247,7 +1246,7 @@ pub fn seed_workspace_occupant(
     workspace_path: &str,
 ) -> (String, String) {
     let chore = db
-        .fixture_chore(
+        .create_chore(
             CreateChoreInput::builder()
                 .product_id(product_id)
                 .name(name)
@@ -1429,7 +1428,7 @@ pub fn revision_fixture_no_execution_pr_url(
     }
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let revision = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(parent.id.clone())
                 .description("Fix conflict")
@@ -1531,7 +1530,7 @@ pub fn revision_fixture(
     // Revision task: created against the parent.
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let revision = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(parent.id.clone())
                 .description("Add missing builder derive")
@@ -1648,7 +1647,7 @@ pub fn pure_rebase_revision_fixture(
 
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let revision = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(parent.id.clone())
                 .description("Rebase onto latest main")
@@ -1840,7 +1839,7 @@ pub fn conflict_revision_fixture(
     // Revision task with created_via = "merge-conflict:<attempt_id>".
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let revision = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(parent.id.clone())
                 .description("Resolve merge conflict against main")
@@ -1951,7 +1950,7 @@ pub fn ci_revision_fixture_with_kind(
 
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let revision = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(parent.id.clone())
                 .description("Add the required PR description sections")
@@ -2117,7 +2116,7 @@ pub fn pr_review_exec_fixture_with_jsonl(
     // can find the PR (mirrors what finalize_pr_transition writes on
     // PendingReview).
     let chore = db
-        .fixture_chore(
+        .create_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("Implement feature X")
@@ -2732,7 +2731,7 @@ async fn merged_design_pr_skips_design_doc_question_reconcile() {
     let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let project = db
-        .fixture_project(
+        .create_project(
             CreateProjectInput::builder()
                 .product_id(product.id.clone())
                 .name("Design project")

@@ -46,7 +46,6 @@ TEST_SUPPORT_DEPS = [
     "//tools/boss/engine/observation-contracts:observation_contracts_test_support",
     "//tools/boss/engine/recovery",
     "//tools/boss/engine/work-db:work_db_test_support",
-    "//tools/boss/engine/work-db-fixtures",
 ]
 
 # Fixture-only crates the test-support library links as normal dependencies;

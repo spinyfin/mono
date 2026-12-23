@@ -45,7 +45,6 @@ tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
-boss-work-db-fixtures = { path = "../work-db-fixtures" }
 boss-engine-recovery = { path = "../recovery" }
 boss-github-graphql-schema = { path = "../../github-graphql-schema" }
 boss-execution-contracts = { path = "../execution-contracts", features = ["test-support"] }

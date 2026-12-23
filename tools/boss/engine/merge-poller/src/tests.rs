@@ -20,7 +20,6 @@ use crate::work::{
     CreateProjectInput, CreateTaskInput, ExecutionStatus, FinishExecutionRunInput, PendingMergeCheck, PrStateChecker,
     WorkDb, WorkItemPatch,
 };
-use boss_work_db_fixtures::WorkDbFixtures;
 
 pub struct StubProbe {
     pub states: std::sync::Mutex<std::collections::HashMap<String, Result<PrLifecycleProbe, String>>>,
@@ -217,7 +216,7 @@ impl MergeProbe for StubProbe {
 pub fn make_project_task_in_review(db: &WorkDb, name: &str, pr_url: &str) -> (String, String) {
     let product = create_test_product_with_repo(db, &format!("Product-{name}"), Some("git@github.com:foo/bar.git"));
     let project = db
-        .fixture_project(CreateProjectInput {
+        .create_project(CreateProjectInput {
             product_id: product.id.clone(),
             name: format!("Project-{name}"),
             description: None,
@@ -228,7 +227,7 @@ pub fn make_project_task_in_review(db: &WorkDb, name: &str, pr_url: &str) -> (St
         })
         .unwrap();
     let task = db
-        .fixture_task(
+        .create_task(
             CreateTaskInput::builder()
                 .product_id(product.id.clone())
                 .project_id(project.id.clone())

@@ -3,7 +3,6 @@ use boss_observation_contracts::{CompletionRequests, ReviewBatchEnqueuer, StopOu
 use boss_protocol::{ExecutionKind, WorkExecution};
 use boss_work_db::WorkDbTestCreators;
 use boss_work_db::{CreateExecutionInput, ReviewBatchDispatch};
-use boss_work_db_fixtures::WorkDbFixtures;
 use std::sync::Mutex;
 
 struct RecordingCompletionHandler {
@@ -2181,7 +2180,7 @@ async fn merge_into_parent_branch_preserves_dependency_hold() {
         let pr = "https://github.com/foo/bar/pull/42";
         let (product, parent) = make_chore_in_review(&db, "prerequisite", pr);
         let dependent = db
-            .fixture_chore(
+            .create_chore(
                 boss_protocol::CreateChoreInput::builder()
                     .product_id(product)
                     .name("dependent")
@@ -2370,7 +2369,7 @@ async fn mark_merged_refuses_a_merge_into_a_non_default_branch() {
     let pr = "https://github.com/foo/bar/pull/42";
     let (product, parent) = make_chore_in_review(&db, "prerequisite", pr);
     let dependent = db
-        .fixture_chore(
+        .create_chore(
             boss_protocol::CreateChoreInput::builder()
                 .product_id(product.clone())
                 .name("dependent")
@@ -2411,7 +2410,7 @@ async fn pending_disarm_drain_refuses_a_merge_into_a_non_default_branch() {
     let pr = "https://github.com/foo/bar/pull/42";
     let (product, parent) = make_chore_in_review(&db, "prerequisite", pr);
     let dependent = db
-        .fixture_chore(
+        .create_chore(
             boss_protocol::CreateChoreInput::builder()
                 .product_id(product.clone())
                 .name("dependent")
@@ -2695,7 +2694,7 @@ async fn merged_sweep_after_green_observation_keeps_ci_repair_outcome_through_ca
         .unwrap()
         .unwrap();
     let revision = db
-        .fixture_revision(
+        .create_revision(
             crate::work::CreateRevisionInput::builder()
                 .parent_task_id(&chore)
                 .name("fix-ci")

@@ -2,7 +2,6 @@ use super::super::ConflictDeliveryDecision;
 use super::*;
 use boss_observation_contracts::OpenPrMergeability;
 use boss_protocol::WorkItemPatch;
-use boss_work_db_fixtures::WorkDbFixtures;
 #[tokio::test]
 async fn conflict_no_op_cannot_complete_after_attempt_retired_while_pr_still_conflicts() {
     let workspace = tempdir().unwrap();
@@ -864,7 +863,7 @@ async fn conflict_revision_declared_blocked_stops_attempt_immediately_on_repeat(
         .id;
     let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open);
     let revision_2 = db
-        .fixture_revision(
+        .create_revision(
             crate::work::CreateRevisionInput::builder()
                 .parent_task_id(parent_chore_id.clone())
                 .description("Resolve merge conflict against main")

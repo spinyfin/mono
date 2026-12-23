@@ -15,7 +15,6 @@ use crate::work::{
     CiRemediationInsertInput, CreateRevisionInput, PrOpenState, StaticPrStateChecker, WorkDb, WorkItem, WorkItemPatch,
 };
 use crate::{OpenPrCiStatus, OpenPrStatus, PrLifecycleProbe, PrLifecycleState, PrReviewState};
-use boss_work_db_fixtures::WorkDbFixtures;
 
 struct FlagPublisher {
     infra_flag_enabled: bool,
@@ -517,7 +516,7 @@ async fn infra_failure_following_ci_fix_attempt_refunds_attempt_even_at_budget_l
         .unwrap()
         .unwrap();
     let rev = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(candidate.work_item_id.clone())
                 .description("Fix CI")
@@ -856,7 +855,7 @@ async fn seed_follow_up_at_budget_limit(
         .unwrap()
         .unwrap();
     let rev = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(candidate.work_item_id.clone())
                 .description("Fix CI")

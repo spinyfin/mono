@@ -2,7 +2,6 @@
 //! Only external GitHub, workspace and pane collaborators are deterministic.
 use super::*;
 use boss_engine_runtime::worker_setup::{WorkerSetupInput, write_workspace_files};
-use boss_work_db_fixtures::WorkDbFixtures as _;
 
 const URL: &str = "https://github.com/spinyfin/mono/pull/42";
 
@@ -123,7 +122,7 @@ fn make_revision(fx: &mut WorkerFixture) {
     .unwrap();
     drop(conn);
     let revision = db
-        .fixture_revision(
+        .create_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(&fx.work_item_id)
                 .description("Apply the reviewed correction")

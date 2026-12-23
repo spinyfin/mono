@@ -4,7 +4,6 @@
 use super::*;
 use crate::work::{PrSourceCapturePersistOutcome, PrSourceCaptureTrigger};
 use boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX;
-use boss_work_db_fixtures::WorkDbFixtures;
 
 const ORIGIN_PR_NUMBER: i64 = 5253;
 const ORIGIN_PR: &str = "https://github.com/spinyfin/mono/pull/5253";
@@ -72,7 +71,7 @@ fn metadata_followup_fixture(workspace_path: &Path, description: String) -> (Tem
     let origin = create_test_chore(&db, product.id.clone(), "Extract reporting RPC owners");
     persist_reviewed_capture(&db, &origin.id);
     let followup = db
-        .fixture_chore(
+        .create_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("Address post-merge review findings")

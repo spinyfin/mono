@@ -74,7 +74,6 @@ mod tests {
 
     use crate::test_support::{create_active_chore, create_test_product, open_db};
     use crate::work::WorkDb;
-    use boss_work_db_fixtures::WorkDbFixtures;
 
     /// A fixed epoch used across the format assertions so the expected
     /// string is deterministic.
@@ -169,7 +168,7 @@ mod tests {
         let (_dir, db) = open_db();
         let product = create_test_product(&db);
         let project = db
-            .fixture_project(
+            .create_project(
                 CreateProjectInput::builder()
                     .product_id(product.id.clone())
                     .name("some project")

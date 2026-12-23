@@ -166,8 +166,10 @@ pub struct RowTrigger(Option<boss_protocol::CreationTrigger>);
 
 impl RowTrigger {
     /// A row made by a test fixture, which records no trigger.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn fixture() -> Self {
+    ///
+    /// Crate-private so production callers outside this crate cannot omit a
+    /// trigger; [`super::WorkDbTestCreators`] is the test-facing wrapper.
+    pub(crate) fn fixture() -> Self {
         Self(None)
     }
 

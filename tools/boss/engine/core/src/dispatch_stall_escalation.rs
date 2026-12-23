@@ -231,7 +231,7 @@ mod tests {
     use super::*;
     use crate::dispatch_events::{DispatchEvent, DispatchEventSink, JsonlFileSink, Outcome, Stage};
     use crate::test_support::*;
-    use crate::work::DISPATCH_STAGE_STALLED_ATTENTION_KIND;
+    use crate::work::{DISPATCH_STAGE_STALLED_ATTENTION_KIND, WorkDbTestCreators};
     use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus};
     use boss_work_db::WorkDbTestCreators;
 

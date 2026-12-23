@@ -1,6 +1,5 @@
 use super::*;
 use boss_observation_contracts::OpenPrMergeability;
-use boss_work_db_fixtures::WorkDbFixtures;
 
 const PR: &str = "https://github.com/spinyfin/mono/pull/3639";
 
@@ -60,7 +59,7 @@ async fn applied_revision_no_op_with_body_edit_finishes_before_ci_and_releases_n
         set_work_item_driver(&db, &revision_id, slug);
         let parent_id = task(&db, &revision_id).parent_task_id.unwrap();
         let next = db
-            .fixture_revision(
+            .create_revision(
                 boss_protocol::CreateRevisionInput::builder()
                     .parent_task_id(parent_id.clone())
                     .description("Repair the failing CI check")

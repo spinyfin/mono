@@ -283,18 +283,6 @@ impl WorkDb {
         Ok(projects)
     }
 
-    /// Test-fixture create, which records no trigger. Production code names one
-    /// through [`Self::create_project_as_actor_with_provenance`].
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn create_project(&self, input: CreateProjectInput) -> Result<Project> {
-        self.create_project_as_actor_with_provenance(
-            input,
-            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
-            None,
-            RowTrigger::fixture(),
-        )
-    }
-
     /// Create a project with the resolved caller, so a `--no-autostart` seed
     /// design task records who staged it. `trigger` is what caused the project.
     pub fn create_project_as_actor_with_provenance(
@@ -309,20 +297,6 @@ impl WorkDb {
         let project = create_project_in_tx(&tx, input, "", actor, provenance, trigger)?;
         tx.commit()?;
         Ok(project)
-    }
-
-    /// Test-fixture create as the `'engine'` actor, which records no trigger.
-    /// Production code uses [`Self::create_task_for_trigger`].
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn create_task(&self, input: CreateTaskInput) -> Result<Task> {
-        self.create_task_as_actor(input, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
-    }
-
-    /// Like [`Self::create_task`] with the resolved caller tier; only
-    /// `'human'` may create the row at `critical`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn create_task_as_actor(&self, input: CreateTaskInput, actor: &str) -> Result<Task> {
-        self.create_task_with_creation_provenance(input, actor, None, None, RowTrigger::fixture())
     }
 
     /// Engine-internal create (sweeps, follow-up minting): resolves to the
@@ -348,12 +322,6 @@ impl WorkDb {
             insert_task_in_tx_with_creation_provenance(&tx, input, actor, provenance, creation_provenance, trigger)?;
         tx.commit()?;
         Ok(task)
-    }
-
-    /// Test-fixture create, which records no trigger — see [`Self::create_task`].
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn create_chore(&self, input: CreateChoreInput) -> Result<Task> {
-        self.create_chore_as_actor(input, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
     }
 
     /// Resolve or create a flag cleanup atomically, regardless of its chosen
@@ -393,13 +361,6 @@ impl WorkDb {
         };
         tx.commit()?;
         Ok(task)
-    }
-
-    /// Like [`Self::create_chore`] with the resolved caller tier; only
-    /// `'human'` may create the row at `critical`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn create_chore_as_actor(&self, input: CreateChoreInput, actor: &str) -> Result<Task> {
-        self.create_chore_with_creation_provenance(input, actor, None, None, RowTrigger::fixture())
     }
 
     /// Create a chore with the caller tier, socket identity and structured
@@ -445,23 +406,13 @@ impl WorkDb {
         Ok(task)
     }
 
-    /// Create a `kind = 'revision'` task bound to an existing parent task.
-    /// Runs the create-time gate (`assert_parent_revisable`) to confirm the
-    /// chain root's PR is open and unmerged before inserting.
+    /// Create a revision for an engine flow that names what caused it, as the
+    /// `'engine'` actor. Runs the create-time gate (`assert_parent_revisable`)
+    /// to confirm the chain root's PR is open and unmerged before inserting.
     ///
     /// `pr_checker` supplies the live PR state for chains where the cached
     /// DB state alone cannot distinguish open from closed-unmerged. Pass
     /// `&GhPrStateChecker` in production; pass `&FakePrStateChecker` in tests.
-    ///
-    /// This form is a test fixture that records no trigger; production code uses
-    /// [`Self::create_revision_for_trigger`].
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn create_revision(&self, input: CreateRevisionInput, pr_checker: &dyn PrStateChecker) -> Result<Task> {
-        self.create_revision_as_actor(input, pr_checker, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
-    }
-
-    /// Create a revision for an engine flow that names what caused it, as the
-    /// `'engine'` actor.
     pub fn create_revision_for_trigger(
         &self,
         input: CreateRevisionInput,
@@ -476,18 +427,6 @@ impl WorkDb {
             None,
             trigger,
         )
-    }
-
-    /// Like [`Self::create_revision`] with the resolved caller tier recorded in the
-    /// ledger insert row instead of `engine`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn create_revision_as_actor(
-        &self,
-        input: CreateRevisionInput,
-        pr_checker: &dyn PrStateChecker,
-        actor: &str,
-    ) -> Result<Task> {
-        self.create_revision_with_creation_provenance(input, pr_checker, actor, None, None, RowTrigger::fixture())
     }
 
     /// Create a revision with the caller tier, socket identity and structured
@@ -647,26 +586,6 @@ impl WorkDb {
         Ok(chore)
     }
 
-    /// Insert N tasks atomically. The whole batch is wrapped in a
-    /// single sqlite transaction; any per-item validation failure
-    /// rolls back the entire batch (no partial state). Errors are
-    /// annotated with the offending item index so the CLI can map
-    /// them back to the input file.
-    ///
-    /// Batch creates are the planner / import path and carry no caller
-    /// tier, so an item at priority `critical` is refused (with the
-    /// `'engine'` tier named); a human raises such a row afterwards.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn create_many_tasks(&self, input: CreateManyTasksInput) -> Result<Vec<Task>> {
-        self.create_many_tasks_with_creation_provenance(
-            input,
-            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
-            None,
-            None,
-            RowTrigger::fixture(),
-        )
-    }
-
     /// Batch task creation carrying the resolved RPC actor and structured
     /// creation-time provenance.
     pub fn create_many_tasks_with_creation_provenance(
@@ -695,19 +614,6 @@ impl WorkDb {
         }
         tx.commit()?;
         Ok(created)
-    }
-
-    /// Insert N chores atomically. See [`Self::create_many_tasks`] for
-    /// atomicity contract.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn create_many_chores(&self, input: CreateManyChoresInput) -> Result<Vec<Task>> {
-        self.create_many_chores_with_creation_provenance(
-            input,
-            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
-            None,
-            None,
-            RowTrigger::fixture(),
-        )
     }
 
     /// Batch chore creation carrying the resolved RPC actor and structured
@@ -740,6 +646,32 @@ impl WorkDb {
         Ok(created)
     }
 
+    /// Trigger-less batch task create for this crate's own tests. Production
+    /// callers use [`Self::create_many_tasks_with_creation_provenance`].
+    #[cfg(test)]
+    pub fn create_many_tasks(&self, input: CreateManyTasksInput) -> Result<Vec<Task>> {
+        self.create_many_tasks_with_creation_provenance(
+            input,
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            None,
+            None,
+            RowTrigger::fixture(),
+        )
+    }
+
+    /// Trigger-less batch chore create for this crate's own tests. See
+    /// [`Self::create_many_tasks`].
+    #[cfg(test)]
+    pub fn create_many_chores(&self, input: CreateManyChoresInput) -> Result<Vec<Task>> {
+        self.create_many_chores_with_creation_provenance(
+            input,
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            None,
+            None,
+            RowTrigger::fixture(),
+        )
+    }
+
     pub fn create_execution(&self, input: CreateExecutionInput) -> Result<WorkExecution> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -749,7 +681,9 @@ impl WorkDb {
     }
 }
 
-/// Trigger-less creation helpers, kept available to all builds until production callers migrate.
+/// Trigger-less creation helpers for tests. Production code uses the
+/// `*_for_trigger` / `*_with_creation_provenance` methods, which require a
+/// [`RowTrigger`].
 pub trait WorkDbTestCreators {
     fn create_project(&self, input: CreateProjectInput) -> Result<Project>;
 
@@ -868,56 +802,55 @@ pub trait WorkDbTestCreators {
         provenance: Option<&str>,
         creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
     ) -> Result<Task>;
+
+    /// Insert N tasks atomically. The whole batch is wrapped in a
+    /// single sqlite transaction; any per-item validation failure
+    /// rolls back the entire batch (no partial state).
+    fn create_many_tasks(&self, input: CreateManyTasksInput) -> Result<Vec<Task>>;
+
+    /// Insert N chores atomically. See [`Self::create_many_tasks`] for
+    /// the atomicity contract.
+    fn create_many_chores(&self, input: CreateManyChoresInput) -> Result<Vec<Task>>;
 }
 
 #[work_db_boundary::instrument]
 impl WorkDbTestCreators for WorkDb {
     fn create_project(&self, input: CreateProjectInput) -> Result<Project> {
-        self.create_project_as_actor_with_provenance(input, boss_protocol::LAST_STATUS_ACTOR_ENGINE, None)
+        WorkDb::create_project_as_actor_with_provenance(
+            self,
+            input,
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            None,
+            RowTrigger::fixture(),
+        )
     }
 
-    /// [`Self::create_project`] with the resolved caller so a
-    /// `--no-autostart` seed design task records who staged it.
     fn create_project_as_actor_with_provenance(
         &self,
         input: CreateProjectInput,
         actor: &str,
         provenance: Option<&str>,
     ) -> Result<Project> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let project = create_project_in_tx(&tx, input, "", actor, provenance, None)?;
-        tx.commit()?;
-        Ok(project)
+        WorkDb::create_project_as_actor_with_provenance(self, input, actor, provenance, RowTrigger::fixture())
     }
 
-    /// Engine-internal create (sweeps, automations, follow-up minting):
-    /// resolves to the `'engine'` actor, so a `critical` priority is
-    /// refused — see [`super::critical_priority`]. RPC handlers that have
-    /// resolved the caller tier use [`Self::create_task_as_actor`].
     fn create_task(&self, input: CreateTaskInput) -> Result<Task> {
         self.create_task_as_actor(input, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
     }
 
-    /// Like [`Self::create_task`] with the resolved caller tier; only
-    /// `'human'` may create the row at `critical`.
     fn create_task_as_actor(&self, input: CreateTaskInput, actor: &str) -> Result<Task> {
         self.create_task_as_actor_with_provenance(input, actor, None)
     }
 
-    /// [`Self::create_task_as_actor`] with the socket caller identity so a
-    /// `--deferred` / `--no-autostart` create records who filed it.
     fn create_task_as_actor_with_provenance(
         &self,
         input: CreateTaskInput,
         actor: &str,
         provenance: Option<&str>,
     ) -> Result<Task> {
-        self.create_task_with_creation_provenance(input, actor, provenance, None)
+        WorkDb::create_task_with_creation_provenance(self, input, actor, provenance, None, RowTrigger::fixture())
     }
 
-    /// [`Self::create_task_as_actor_with_provenance`] with structured
-    /// creation-time provenance (for example coordinator session context).
     fn create_task_with_creation_provenance(
         &self,
         input: CreateTaskInput,
@@ -925,37 +858,33 @@ impl WorkDbTestCreators for WorkDb {
         provenance: Option<&str>,
         creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
     ) -> Result<Task> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let task = insert_task_in_tx_with_creation_provenance(&tx, input, actor, provenance, creation_provenance)?;
-        tx.commit()?;
-        Ok(task)
+        WorkDb::create_task_with_creation_provenance(
+            self,
+            input,
+            actor,
+            provenance,
+            creation_provenance,
+            RowTrigger::fixture(),
+        )
     }
 
-    /// Engine-internal create — see [`Self::create_task`] for the actor rule.
     fn create_chore(&self, input: CreateChoreInput) -> Result<Task> {
         self.create_chore_as_actor(input, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
     }
 
-    /// Like [`Self::create_chore`] with the resolved caller tier; only
-    /// `'human'` may create the row at `critical`.
     fn create_chore_as_actor(&self, input: CreateChoreInput, actor: &str) -> Result<Task> {
         self.create_chore_as_actor_with_provenance(input, actor, None)
     }
 
-    /// [`Self::create_chore_as_actor`] with the socket caller identity so a
-    /// `--deferred` / `--no-autostart` create records who filed it.
     fn create_chore_as_actor_with_provenance(
         &self,
         input: CreateChoreInput,
         actor: &str,
         provenance: Option<&str>,
     ) -> Result<Task> {
-        self.create_chore_with_creation_provenance(input, actor, provenance, None)
+        WorkDb::create_chore_with_creation_provenance(self, input, actor, provenance, None, RowTrigger::fixture())
     }
 
-    /// [`Self::create_chore_as_actor_with_provenance`] with structured
-    /// creation-time provenance (for example coordinator session context).
     fn create_chore_with_creation_provenance(
         &self,
         input: CreateChoreInput,
@@ -963,11 +892,14 @@ impl WorkDbTestCreators for WorkDb {
         provenance: Option<&str>,
         creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
     ) -> Result<Task> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let chore = insert_chore_in_tx_with_creation_provenance(&tx, input, actor, provenance, creation_provenance)?;
-        tx.commit()?;
-        Ok(chore)
+        WorkDb::create_chore_with_creation_provenance(
+            self,
+            input,
+            actor,
+            provenance,
+            creation_provenance,
+            RowTrigger::fixture(),
+        )
     }
 
     /// Create a `kind = 'investigation'` task. Parallel to `create_chore`
@@ -984,7 +916,7 @@ impl WorkDbTestCreators for WorkDb {
         input: boss_protocol::CreateInvestigationInput,
         actor: &str,
     ) -> Result<Task> {
-        self.create_investigation_with_creation_provenance(input, actor, None, None, RowTrigger::fixture())
+        WorkDb::create_investigation_with_creation_provenance(self, input, actor, None, None, RowTrigger::fixture())
     }
 
     /// Create a `kind = 'revision'` task bound to an existing parent task.
@@ -998,8 +930,6 @@ impl WorkDbTestCreators for WorkDb {
         self.create_revision_as_actor(input, pr_checker, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
     }
 
-    /// Like [`Self::create_revision`] with the resolved caller tier recorded in the
-    /// ledger insert row instead of `engine`.
     fn create_revision_as_actor(
         &self,
         input: CreateRevisionInput,
@@ -1009,8 +939,6 @@ impl WorkDbTestCreators for WorkDb {
         self.create_revision_as_actor_with_provenance(input, pr_checker, actor, None)
     }
 
-    /// [`Self::create_revision_as_actor`] with the socket caller identity so a
-    /// `--no-autostart` revision records who filed it.
     fn create_revision_as_actor_with_provenance(
         &self,
         input: CreateRevisionInput,
@@ -1018,11 +946,17 @@ impl WorkDbTestCreators for WorkDb {
         actor: &str,
         provenance: Option<&str>,
     ) -> Result<Task> {
-        self.create_revision_inner(input, pr_checker, actor, provenance, None, false, None)
+        WorkDb::create_revision_with_creation_provenance(
+            self,
+            input,
+            pr_checker,
+            actor,
+            provenance,
+            None,
+            RowTrigger::fixture(),
+        )
     }
 
-    /// [`Self::create_revision_as_actor_with_provenance`] with structured
-    /// creation-time provenance (for example coordinator session context).
     fn create_revision_with_creation_provenance(
         &self,
         input: CreateRevisionInput,
@@ -1031,6 +965,36 @@ impl WorkDbTestCreators for WorkDb {
         provenance: Option<&str>,
         creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
     ) -> Result<Task> {
-        self.create_revision_inner(input, pr_checker, actor, provenance, creation_provenance, false, None)
+        WorkDb::create_revision_with_creation_provenance(
+            self,
+            input,
+            pr_checker,
+            actor,
+            provenance,
+            creation_provenance,
+            RowTrigger::fixture(),
+        )
+    }
+
+    fn create_many_tasks(&self, input: CreateManyTasksInput) -> Result<Vec<Task>> {
+        WorkDb::create_many_tasks_with_creation_provenance(
+            self,
+            input,
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            None,
+            None,
+            RowTrigger::fixture(),
+        )
+    }
+
+    fn create_many_chores(&self, input: CreateManyChoresInput) -> Result<Vec<Task>> {
+        WorkDb::create_many_chores_with_creation_provenance(
+            self,
+            input,
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            None,
+            None,
+            RowTrigger::fixture(),
+        )
     }
 }

@@ -4,8 +4,7 @@
 use super::*;
 use boss_engine_runtime::test_support::{create_test_chore, create_test_product};
 use boss_protocol::CreateRevisionInput;
-use boss_work_db::{FakePrStateChecker, PrOpenState};
-use boss_work_db_fixtures::WorkDbFixtures as _;
+use boss_work_db::{FakePrStateChecker, PrOpenState, WorkDbTestCreators};
 use rusqlite::params;
 
 #[tokio::test]
@@ -215,7 +214,7 @@ async fn batch_triggers_preserve_human_and_worker_callers() {
         let product = create_test_product(&state.work_db);
         let project = state
             .work_db
-            .fixture_project(
+            .create_project(
                 boss_protocol::CreateProjectInput::builder()
                     .product_id(&product.id)
                     .name("Batch")

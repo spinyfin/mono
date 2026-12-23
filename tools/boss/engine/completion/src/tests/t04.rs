@@ -3,7 +3,6 @@
 //! in the parent [`super`] module (`completion/tests.rs`).
 
 use super::*;
-use boss_work_db_fixtures::WorkDbFixtures;
 
 #[test]
 fn parse_api_pr_tsv_treats_null_and_empty_merged_at_as_none() {
@@ -2038,7 +2037,7 @@ async fn pure_rebase_skip_gate_falls_through_when_no_attempt_row_exists() {
     }
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let revision = db
-        .fixture_revision(
+        .create_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(parent.id.clone())
                 .description("Rebase onto latest main")

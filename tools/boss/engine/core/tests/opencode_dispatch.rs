@@ -11,7 +11,6 @@ use boss_engine_driver::test_support::*;
 use boss_protocol::{
     CreateChoreInput, CreateProductInput, DriverTrafficSplit, FrontendEvent, FrontendRequest, RequestExecutionInput,
 };
-use boss_work_db_fixtures::WorkDbFixtures;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -206,7 +205,7 @@ async fn exercise(socket: &Path, db_path: &Path, root: &Path, mock_state: &Path)
             .repo_remote_url("https://example.invalid/opencode-fixture.git")
             .build(),
     )?;
-    let chore = db.fixture_chore(
+    let chore = db.create_chore(
         CreateChoreInput::builder()
             .product_id(&product.id)
             .name("Reply with contract complete")

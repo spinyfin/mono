@@ -5,7 +5,6 @@
 use super::super::tests::{make_session_sink, test_services};
 use super::*;
 use boss_protocol::{RunCoverage, UsageDimension};
-use boss_work_db_fixtures::WorkDbFixtures;
 
 const SINCE: i64 = 1_000;
 const UNTIL: i64 = 9_000;
@@ -533,7 +532,7 @@ async fn usage_rows_handler_reports_duration_across_real_dispatch_resume_and_fin
         )
         .unwrap();
     let task = db
-        .fixture_chore(
+        .create_chore(
             boss_protocol::CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("resumed duration handler test")

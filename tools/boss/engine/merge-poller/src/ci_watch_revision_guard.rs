@@ -2,7 +2,6 @@
 
 use crate::work::{CreateRevisionInput, PrStateChecker, WorkDb};
 use anyhow::Result;
-use boss_work_db::WorkDbTestCreators;
 
 /// Creates the CI-fix revision for an inserted attempt row exactly once: from
 /// [`Self::create`] on the normal path, or from `Drop` when the spawning

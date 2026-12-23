@@ -1,5 +1,4 @@
 use super::*;
-use boss_work_db_fixtures::WorkDbFixtures;
 
 async fn staged_design_requires_plan(revision: bool, gate_enabled: bool) {
     let workspace = tempdir().unwrap();
@@ -20,7 +19,7 @@ async fn staged_design_requires_plan(revision: bool, gate_enabled: bool) {
     };
     drop(conn);
     let project = db
-        .fixture_project(boss_protocol::CreateProjectInput {
+        .create_project(boss_protocol::CreateProjectInput {
             product_id: product,
             name: "Design plan completion".into(),
             description: None,

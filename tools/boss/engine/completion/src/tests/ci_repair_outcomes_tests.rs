@@ -14,7 +14,6 @@ use crate::work::{
     PrPollStateInput, WorkItemPatch,
 };
 use boss_protocol::ExecutionKind;
-use boss_work_db_fixtures::WorkDbFixtures;
 
 const PR_URL: &str = "https://github.com/spinyfin/mono/pull/4126";
 
@@ -34,7 +33,7 @@ fn ci_fix_fixture(
         )
         .unwrap();
     let chore = db
-        .fixture_chore(
+        .create_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("parent-pr")
@@ -68,7 +67,7 @@ fn ci_fix_fixture(
         .unwrap()
         .unwrap();
     let revision = db
-        .fixture_revision(
+        .create_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(&chore.id)
                 .name("fix-ci-rev")
@@ -343,7 +342,7 @@ async fn pure_rebase_exclusion_applies_to_ci_remediation_executions() {
         )
         .unwrap();
     let chore = db
-        .fixture_chore(
+        .create_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("parent-pr")
