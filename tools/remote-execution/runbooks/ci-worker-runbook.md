@@ -58,19 +58,19 @@ hosts:
       status: onboarding,
       notes: "4 TB; being set up as a Linux worker + Buildkite agents (no hub role)",
     }
-  azurespotalpha:
+  horza:
     {
       class: azure-spot,
       os: linux,
       status: planned,
       notes: "First D16ads v5 Spot Linux worker (16 slots, 600 GiB disposable NVMe, 240 GiB initial ext4 CAS cap / provisional 450 GiB target; test-only routing gate, no Buildkite agent)",
     }
-  azurespotbravo:
+  balveda:
     {
       class: azure-spot,
       os: linux,
       status: planned,
-      notes: "Second D16ads v5 Spot Linux worker (onboard only after azurespotalpha passes test-only routing, drain, and eviction/rejoin gates)",
+      notes: "Second D16ads v5 Spot Linux worker (onboard only after horza passes test-only routing, drain, and eviction/rejoin gates)",
     }
 ---
 
@@ -178,10 +178,10 @@ Common to every local Linux host (`beelink-ser`, `nuc11`):
 
 Post-provisioning Azure Spot Linux worker hosts (`azure-spot`, remote-execution worker only):
 
-| Host             | Hardware                                                                              | Role                                                                | Worker slots                    | Local CAS cap (`max_bytes`)                                                                     | Worker data                                   | Hub address in worker config                    | Buildkite agents |
-| ---------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------- | ---------------- |
-| `azurespotalpha` | Azure Spot `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe) | Planned first cloud Linux worker (gated on verified test-only pool) | 16 (`MemoryHigh=32G`/`Max=36G`) | Provisional 450 GiB (`483183820800` B); start at 240 GiB (`257698037760` B) on non-reflink ext4 | `/mnt/ephemeral/nativelink-linux-worker/v1.8` | Private endpoint (`rbe.dubh.org` via Tailscale) | none             |
-| `azurespotbravo` | Azure Spot `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe) | Planned second cloud Linux worker (only after `azurespotalpha` L10) | 16 (`MemoryHigh=32G`/`Max=36G`) | Provisional 450 GiB (`483183820800` B); start at 240 GiB (`257698037760` B) on non-reflink ext4 | `/mnt/ephemeral/nativelink-linux-worker/v1.8` | Private endpoint (`rbe.dubh.org` via Tailscale) | none             |
+| Host      | Hardware                                                                              | Role                                                                | Worker slots                    | Local CAS cap (`max_bytes`)                                                                     | Worker data                                   | Hub address in worker config                    | Buildkite agents |
+| --------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------- | ---------------- |
+| `horza`   | Azure Spot `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe) | Planned first cloud Linux worker (gated on verified test-only pool) | 16 (`MemoryHigh=32G`/`Max=36G`) | Provisional 450 GiB (`483183820800` B); start at 240 GiB (`257698037760` B) on non-reflink ext4 | `/mnt/ephemeral/nativelink-linux-worker/v1.8` | Private endpoint (`rbe.dubh.org` via Tailscale) | none             |
+| `balveda` | Azure Spot `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe) | Planned second cloud Linux worker (only after `horza` L10)          | 16 (`MemoryHigh=32G`/`Max=36G`) | Provisional 450 GiB (`483183820800` B); start at 240 GiB (`257698037760` B) on non-reflink ext4 | `/mnt/ephemeral/nativelink-linux-worker/v1.8` | Private endpoint (`rbe.dubh.org` via Tailscale) | none             |
 
 Azure Spot boundaries:
 
@@ -194,7 +194,7 @@ Azure Spot boundaries:
   - Eligible tests go to local workers first and reach Spot only when every eligible local worker is full.
   - While spillover is off, a connected Spot worker stays registered but receives nothing, **including probes**. Without a `spot_spillover` setting the hub refuses any `worker_tier=spot` worker.
   - With `quarantine_on_connect: true`, every connect, reconnect and replacement VM starts quarantined. A quarantined host accepts only an eligible Linux test pinned to its exact `worker-host`, until someone releases it.
-- **Order.** Connectivity (E8) and sustained upload (E9) → admission gate and first connect (J24) → turn spillover on (J26) → pinned test probe (J25) → release quarantine (J27). Repeat the probe and release after **every** reconnect: a planned restart (L7, L9), an eviction (L8) and a hub restart. Bring `azurespotalpha` through L10 before starting `azurespotbravo`.
+- **Order.** Connectivity (E8) and sustained upload (E9) → admission gate and first connect (J24) → turn spillover on (J26) → pinned test probe (J25) → release quarantine (J27). Repeat the probe and release after **every** reconnect: a planned restart (L7, L9), an eviction (L8) and a hub restart. Bring `horza` through L10 before starting `balveda`.
 - **Not deployed yet.** The fork pin in `nativelink/build-worker.sh`, `nativelink/hub.json5` and the worker configs do not carry this policy at the time of writing. A15 lists what must be merged and deployed first; J20 and J24 refuse until it is.
 
 ---
@@ -253,9 +253,9 @@ Azure Spot boundaries:
 
   This path starts **after** an Azure `Standard_D16ads_v5` Ubuntu Server 26.04 LTS (`x86_64`) Spot VM has been provisioned externally; do not run `az vm create` or change production repo configs here. Before connecting:
 
-  1. **One then two VMs.** Onboard `azurespotalpha` end-to-end first. Do not begin `azurespotbravo` until `azurespotalpha` completes J24–J27 and L7–L10 on the verified test-only route.
-  2. **Provisioned VM contract.** `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB local ephemeral NVMe temp SSD), Ubuntu Server 26.04 LTS, Spot priority with eviction policy **`Deallocate`** (never `Delete`, which destroys the persistent OS disk on preemption), login user `bduff` with SSH public-key auth, no Azure Managed Identity, and zero public inbound NSG ports once on the private network.
-  3. **Single-word lowercase identity (`^[a-z]+$`), until mono#5401 is deployed.** `headcrash`'s deployed `worker-slots-exporter.py` parses each worker ID (`<host>-<uuid>`) with `^([a-z]+)-`. A hostname containing digits maps to `host="unknown"`, and a hyphenated prefix (`az-spot-1`, `az-spot-2`) collapses both workers onto `host="az"`. Keep `azurespotalpha` and `azurespotbravo` (or, if provisioned under different names, update the `hosts:` front-matter keys to single-word `^[a-z]+$` names that do not collide with `release/hosts.json` before starting `runbooks:serve`). **This rule becomes unnecessary once [mono#5401](https://github.com/spinyfin/mono/pull/5401) is merged and its hub release is deployed on `headcrash`:** the exporter then reads the host from the exact `worker-host` property, so hyphenated names stay distinct. Merging alone is not enough. At that point drop the `^[a-z]+$` checks here and in C24, J21 and J24; the rule against colliding with `release/hosts.json` stays.
+  1. **One then two VMs.** Onboard `horza` end-to-end first. Do not begin `balveda` until `horza` completes J24–J27 and L7–L10 on the verified test-only route.
+  2. **Provisioned VM contract.** The VMs belong in the Azure subscription named **"Boss"**, in **East US** (`eastus`): `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB local ephemeral NVMe temp SSD), Ubuntu Server 26.04 LTS, Spot priority with eviction policy **`Deallocate`** (never `Delete`, which destroys the persistent OS disk on preemption), login user `bduff` with SSH public-key auth, no Azure Managed Identity, and zero public inbound NSG ports once on the private network. Azure CLI commands must select that subscription explicitly (for example `az ... --subscription "Boss"`): the CLI default on the laptop is a different subscription with only 3 Spot vCPUs, while `"Boss"` has 32 approved.
+  3. **Single-word lowercase identity (`^[a-z]+$`), until mono#5401 is deployed.** `headcrash`'s deployed `worker-slots-exporter.py` parses each worker ID (`<host>-<uuid>`) with `^([a-z]+)-`. A hostname containing digits maps to `host="unknown"`, and a hyphenated prefix (`az-spot-1`, `az-spot-2`) collapses both workers onto `host="az"`. Keep `horza` and `balveda` (or, if provisioned under different names, update the `hosts:` front-matter keys to single-word `^[a-z]+$` names that do not collide with `release/hosts.json` before starting `runbooks:serve`), keeping each name identical across the guest hostname, `worker-host`, and `spot_hosts`. **This rule becomes unnecessary once [mono#5401](https://github.com/spinyfin/mono/pull/5401) is merged and its hub release is deployed on `headcrash`:** the exporter then reads the host from the exact `worker-host` property, so hyphenated names stay distinct. Merging alone is not enough. At that point drop the `^[a-z]+$` checks here and in C24, J21 and J24; the rule against colliding with `release/hosts.json` stays.
   4. **External prerequisites.** All of these come from separate reviewed changes. Confirm each is merged **and deployed** before J20; do not hand-edit any of them on a host:
      - Approved private connectivity and home-upload budget between Azure and `headcrash` (`mono#5371`; checked in E8 and E9), plus the Linux worker HTTP/2 keepalive parity it calls for.
      - `NATIVELINK_COMMIT` in `nativelink/build-worker.sh` is a fork commit that contains `466e6c9d54ef`, and the hub and every worker run that release. An older hub rejects the `spot_spillover` field.
@@ -2519,7 +2519,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
 - [ ] Verify unique worker identity and render persistent `worker.json5` (Azure Spot) {#j21 who=claude hosts=azure-spot}
 
-  Confirm `<host>` has a unique `^[a-z]+$` short hostname, does not collide with `release/hosts.json` or any sibling Spot VM (`/etc/machine-id`, SSH host key, and Tailscale IPv4 must all differ when bringing up `azurespotbravo` alongside `azurespotalpha`), and render `/home/bduff/nativelink/worker.json5` on the persistent OS disk using `E8`'s verified private `NL_SPOT_HUB_HOST`, `SLOTS=16`, `remote_cache_compression=True`, `DATA=/mnt/ephemeral/nativelink-linux-worker/v1.8`, and the conservative non-reflink `ext4` cap `CAP=257698037760` (`240 GiB`). Because `FilesystemStore` `<content_path>.exec` `0o555` copies are uncounted by `max_bytes` and allocate full blocks on non-reflink `ext4` (up to `2 * max_bytes`), the proposed `450 GiB` (`483183820800` B) CAS figure is **provisional** and is refused by default on `ext4` unless `ALLOW_PROVISIONAL_CAS_CAP=1` is explicitly passed after verifying `content.exec / content` headroom or CoW reflink sharing (F11, `mono#5371`). Keep `nativelink-worker.service` stopped and disabled here.
+  Confirm `<host>` has a unique `^[a-z]+$` short hostname, does not collide with `release/hosts.json` or any sibling Spot VM (`/etc/machine-id`, SSH host key, and Tailscale IPv4 must all differ when bringing up `balveda` alongside `horza`), and render `/home/bduff/nativelink/worker.json5` on the persistent OS disk using `E8`'s verified private `NL_SPOT_HUB_HOST`, `SLOTS=16`, `remote_cache_compression=True`, `DATA=/mnt/ephemeral/nativelink-linux-worker/v1.8`, and the conservative non-reflink `ext4` cap `CAP=257698037760` (`240 GiB`). Because `FilesystemStore` `<content_path>.exec` `0o555` copies are uncounted by `max_bytes` and allocate full blocks on non-reflink `ext4` (up to `2 * max_bytes`), the proposed `450 GiB` (`483183820800` B) CAS figure is **provisional** and is refused by default on `ext4` unless `ALLOW_PROVISIONAL_CAS_CAP=1` is explicitly passed after verifying `content.exec / content` headroom or CoW reflink sharing (F11, `mono#5371`). Keep `nativelink-worker.service` stopped and disabled here.
 
   The rendered file must also carry `worker_tier=spot` and no `local_only`. That comes from the reviewed renderer (A15), never from a hand edit. A renderer without it still produces a file here, and J24 then refuses it.
 
@@ -2586,7 +2586,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   PY
   ```
 
-  When onboarding `azurespotbravo`, first copy `azurespotalpha:nativelink/spot-identity.json` to `/tmp/peer-spot-identity.json` on `azurespotbravo` and pass `PEER_IDENTITY_JSON=/tmp/peer-spot-identity.json` so a cloned OS image is caught immediately.
+  When onboarding `balveda`, first copy `horza:nativelink/spot-identity.json` to `/tmp/peer-spot-identity.json` on `balveda` and pass `PEER_IDENTITY_JSON=/tmp/peer-spot-identity.json` so a cloned OS image is caught immediately.
 
 - [ ] Install the isolated action sandbox, sync timer, and Tailscale-bound status reporter (Azure Spot) {#j22 who=claude hosts=azure-spot}
 
@@ -3989,16 +3989,16 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   ssh -o BatchMode=yes <host> hostname
   ```
 
-- [ ] Single-VM soak gate before onboarding `azurespotbravo` (Azure Spot) {#l10 who=laptop hosts=azurespotalpha}
+- [ ] Single-VM soak gate before onboarding `balveda` (Azure Spot) {#l10 who=laptop hosts=horza}
 
-  Complete and soak `azurespotalpha` on the verified test-only route before provisioning or starting `azurespotbravo`:
+  Complete and soak `horza` on the verified test-only route before provisioning or starting `balveda`:
 
-  1. `azurespotalpha` passed E9 (sustained upload), J25 (pinned test probe, pinned compile refused), J27 (quarantine released), L7 (graceful drain), L8 (ungraceful Spot deallocate + cold ephemeral SSD rejoin + probe and release), and L9 (fail-closed unmounted check).
+  1. `horza` passed E9 (sustained upload), J25 (pinned test probe, pinned compile refused), J27 (quarantine released), L7 (graceful drain), L8 (ungraceful Spot deallocate + cold ephemeral SSD rejoin + probe and release), and L9 (fail-closed unmounted check).
   2. Under representative test-only traffic, measure physical block usage of `content` and uncounted `content.exec` on `/mnt/ephemeral/nativelink-linux-worker/v1.8` (`du -sB1`: allocated blocks in bytes; never `-b` or `--apparent-size`) and confirm `/mnt/ephemeral` maintains at least `15%` (`~88 GiB`) free space with zero `No space left on device (os error 28)` lines. Keep the conservative `240 GiB` (`257698037760` B) `ext4` cap unless the observed `content.exec / content` ratio (or a verified CoW reflink filesystem) proves a higher cap within the provisional `450 GiB` (`483183820800` B) proposal cannot breach `85%` volume occupancy (`mono#5371`).
-  3. Worker and hub journals show zero compressed ByteStream upload timeouts/decode errors across the private Azure-to-hub link, `headcrash` 5-minute WAN/Tailscale egress stays within the `mono#5371` 70% home-upload budget (warm `azurespotalpha`'s cache before bringing `azurespotbravo` online so two cold caches never burst simultaneously), and `hub-health.sh` on `headcrash` stayed healthy (`forced evictions <= 2` per 600 s window).
+  3. Worker and hub journals show zero compressed ByteStream upload timeouts/decode errors across the private Azure-to-hub link, `headcrash` 5-minute WAN/Tailscale egress stays within the `mono#5371` 70% home-upload budget (warm `horza`'s cache before bringing `balveda` online so two cold caches never burst simultaneously), and `hub-health.sh` on `headcrash` stayed healthy (`forced evictions <= 2` per 600 s window).
 
   ```sh
-  ssh azurespotalpha 'df -h /mnt/ephemeral /; du -sh /mnt/ephemeral/nativelink-linux-worker/v1.8/*; du -sB1 /mnt/ephemeral/nativelink-linux-worker/v1.8/content /mnt/ephemeral/nativelink-linux-worker/v1.8/content.exec 2>/dev/null || true; journalctl --user -u nativelink-worker --since -1h --no-pager | grep -cE "os error 28|executable-variant copy failed|ByteStream" || true'
+  ssh horza 'df -h /mnt/ephemeral /; du -sh /mnt/ephemeral/nativelink-linux-worker/v1.8/*; du -sB1 /mnt/ephemeral/nativelink-linux-worker/v1.8/content /mnt/ephemeral/nativelink-linux-worker/v1.8/content.exec 2>/dev/null || true; journalctl --user -u nativelink-worker --since -1h --no-pager | grep -cE "os error 28|executable-variant copy failed|ByteStream" || true'
   ssh headcrash "bash -s" <<'SH'
   set -euo pipefail
   set -a; . ~/nativelink-macos-hub/hub.env; set +a; ~/nativelink-macos-hub/hub-health.sh --journal-unit nativelink-macos-hub.service
@@ -4071,7 +4071,7 @@ What the rollout check does: after each Mac's deploy has gone healthy, it runs a
 
 ### N9. Drain, post-eviction check, and teardown of an Azure Spot worker (Linux)
 
-Azure Spot workers (`azurespotalpha`, `azurespotbravo`) are outside `release/hosts.json`, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, and `CI_LINUX_SANDBOX_STATUS_URLS`, and run no Buildkite agent.
+Azure Spot workers (`horza`, `balveda`) are outside `release/hosts.json`, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, and `CI_LINUX_SANDBOX_STATUS_URLS`, and run no Buildkite agent.
 
 - **Planned maintenance or binary upgrade:** run the L7 shell block with `RESUME=0` (keep its `set -euo pipefail`), draining the worker via `headcrash`'s loopback admin API as in L7 (`POST /admin/scheduler/MAIN_SCHEDULER/set_drain_worker/<worker_id>/1`, wait for `running_actions == 0`), stop `nativelink-worker.service`, apply the update (for a NativeLink fleet upgrade, repeat J20 with the newly approved `<build>-<commit>` bundle while stopped), produce a new routing attestation and re-run J24's admission check, start `nativelink-worker.service`, then run `~/.config/ci-runbook/spot-requalify.sh <host>` to probe and release it.
 - **Involuntary Spot eviction recovery:** when Azure preempts (`Deallocate`) a Spot VM, `headcrash` evicts the silent worker after `worker_timeout_s` (30 s). Check `hub-health.sh` on `headcrash` (`forced evictions` must stay `<= 2` per 600 s; if repeated rapid preemption flaps the VM more than twice in 10 minutes, leave the VM deallocated until capacity stabilizes so `hub-health.sh` is not tripped). After starting/reallocating the VM, run L8's post-reallocation check (`findmnt /mnt/ephemeral`, `.ready`, active units), then `~/.config/ci-runbook/spot-requalify.sh <host>`. The rejoined worker stays quarantined, and takes no ordinary tests, until that passes.

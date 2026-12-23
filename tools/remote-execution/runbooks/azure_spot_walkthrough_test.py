@@ -228,7 +228,7 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
 
     def test_failed_drain_never_stops_or_restarts_worker(self) -> None:
         step = self._step_by_marker("DRAINED_OK")
-        code = _step_code_texts(step)[0].replace("<host>", "azurespotalpha")
+        code = _step_code_texts(step)[0].replace("<host>", "horza")
         log = self.tmp / "ssh.log"
         ssh = self.tmp / "ssh"
         ssh.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SSH_LOG"\nexit 22\n')
@@ -272,7 +272,7 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
         (self.tmp / "nativelink/hub-endpoint.env").write_text("NL_SPOT_HUB_HOST=fixture.invalid\n")
         probe = self.tmp / "nativelink/spot-probe.sh"
         probe.write_text(_extract_installed_script(self._step_by_marker("SPOT_COMPILE_REFUSED_OK $host"), "nativelink/spot-probe.sh")
-                         .replace("<host>", "azurespotalpha"))
+                         .replace("<host>", "horza"))
         probe.chmod(0o755)
         self._fake_command("bazel", """
 with open(os.environ["BAZEL_LOG"], "a") as f:
@@ -320,7 +320,7 @@ sys.exit(int(os.environ.get("BAZEL_EXIT", "0")))
         self.assertNotEqual(run("refuse-compile", BAZEL_EXIT="1", BAZEL_OUT="connection refused")[0].returncode, 0)
 
         for argv in (probe_argv, compile_argv):
-            self.assertIn("--remote_default_exec_properties=worker-host=azurespotalpha", argv)
+            self.assertIn("--remote_default_exec_properties=worker-host=horza", argv)
             self.assertIn("--output_user_root=/mnt/ephemeral/bazel-gate/output", argv)
             for flag, directory in (("repository_cache", "repo_cache"), ("disk_cache", "disk_cache")):
                 option = f"--{flag}=/mnt/ephemeral/bazel-gate/{directory}"
@@ -384,7 +384,7 @@ else:
         step = self._step_by_marker("SPOT_QUARANTINE_RELEASED")
         admin = self.tmp / "admin.py"
         admin.write_text(_extract_python_heredocs(step)[0])
-        host = "azurespotalpha"
+        host = "horza"
         worker = {"id": f"{host}-1", "is_quarantined": True,
                   "platform_properties": {"worker-host": host, "worker_tier": "spot", "OSFamily": "linux"}}
         posts: list[str] = []
@@ -443,7 +443,7 @@ with open(os.environ["SSH_LOG"], "a") as f:
 if "spot-probe.sh" in sys.argv[-1]:
     print(os.environ["PROBE_OUTPUT"])
     sys.exit(int(os.environ["PROBE_EXIT"]))
-print("azurespotalpha-1")
+print("horza-1")
 """)
         log = self.tmp / "ssh.log"
         for probe_exit, output, released in (
@@ -452,10 +452,10 @@ print("azurespotalpha-1")
             ("0", "", False),
         ):
             log.write_text("")
-            result = self._run_bash('"$HOME/spot-requalify.sh" azurespotalpha',
+            result = self._run_bash('"$HOME/spot-requalify.sh" horza',
                                     SSH_LOG=str(log), PROBE_EXIT=probe_exit, PROBE_OUTPUT=output)
             self.assertEqual(result.returncode == 0, released, result.stderr)
-            self.assertEqual("release azurespotalpha azurespotalpha-1" in log.read_text(), released,
+            self.assertEqual("release horza horza-1" in log.read_text(), released,
                              log.read_text() + result.stdout + result.stderr)
 
     def test_vm_imds_preflight_branches(self) -> None:
@@ -983,7 +983,7 @@ print("azurespotalpha-1")
 
         fleet = json.loads((release_dir / "hosts.json").read_text(encoding="utf-8"))
         spot_host = {
-            "name": "azurespotalpha",
+            "name": "horza",
             "platform": "linux-x86_64",
             "user": "bduff",
             "home": "/home/bduff",
