@@ -9,8 +9,8 @@
 mod helpers;
 pub(crate) use helpers::*;
 
-/// Re-export the compiled test API under `crate::app` so moved files keep
-/// existing `crate::app::…` paths.
+/// Re-export the compiled test API as `crate::app`, the path suite modules
+/// use to reach it.
 pub mod app {
     pub use boss_engine_app::app::test_api::*;
 }

@@ -13,16 +13,18 @@ impl ServerState {
             .expect("background event mutex poisoned") = binding;
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn unbind_gatekeeper_event(&self, event_id: &str) {
+    /// Clears the binding only if it still belongs to `event_id`; returns whether it did.
+    pub fn unbind_gatekeeper_event(&self, event_id: &str) -> bool {
         let mut active = self
             .background
             .bg_coordinator_event
             .lock()
             .expect("background event mutex poisoned");
-        if active.as_ref().is_some_and(|binding| binding.event_id == event_id) {
+        let matches = active.as_ref().is_some_and(|binding| binding.event_id == event_id);
+        if matches {
             *active = None;
         }
+        matches
     }
 }
 

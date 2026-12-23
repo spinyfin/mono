@@ -2,9 +2,6 @@
 
 use super::*;
 
-pub type TestCoordinatorHandles = TestCoordinator;
-pub type TestTmuxHandles = TestTmux;
-
 impl TestServer {
     pub fn from_runtime_config(
         cfg: Arc<RuntimeConfig>,
@@ -30,10 +27,6 @@ impl TestServer {
 
     pub async fn clear_app_session(&self) {
         *self.inner.app_session.lock().await = None;
-    }
-
-    pub fn current_bg_coordinator_pid(&self) -> Option<libc::pid_t> {
-        self.inner.current_bg_coordinator_pid()
     }
 
     pub fn unbind_gatekeeper_event(&self, event_id: &str) {
@@ -113,10 +106,6 @@ impl TestServer {
         self.inner.live_coordinator_chat_service()
     }
 
-    pub fn coordinator_chat_store_root(&self) -> Option<std::path::PathBuf> {
-        self.inner.coordinator_chat_store_root()
-    }
-
     pub async fn install_coordinator_chat_service(
         &self,
         service: boss_engine_coordinator_chat::ChatService,
@@ -129,10 +118,6 @@ impl TestServer {
         self.inner.clear_coordinator_chat_service().await;
     }
 
-    pub async fn shutdown_coordinator_chat(&self) {
-        self.inner.shutdown_coordinator_chat().await;
-    }
-
     pub fn coordinator_chat_launch_context(
         &self,
         lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
@@ -142,10 +127,6 @@ impl TestServer {
 
     pub fn coordinator_has_draft(&self) -> Option<bool> {
         self.inner.coordinator_has_draft()
-    }
-
-    pub fn clear_coordinator_draft_state(&self) {
-        self.inner.clear_coordinator_draft_state();
     }
 
     pub fn conversation_redactor(&self) -> Arc<dyn boss_engine_coordinator_chat::ConversationRedactor> {
