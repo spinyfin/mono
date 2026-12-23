@@ -251,6 +251,7 @@ impl WorkDb {
             engine_build_identity: None,
             token_generator: super::default_token_generator(),
             usage_generation: Default::default(),
+            route_shadow: Default::default(),
         })
     }
 
@@ -296,6 +297,7 @@ impl WorkDb {
             engine_build_identity: None,
             token_generator: super::default_token_generator(),
             usage_generation: Default::default(),
+            route_shadow: Default::default(),
         })
     }
 

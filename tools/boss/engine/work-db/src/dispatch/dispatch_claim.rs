@@ -58,6 +58,7 @@ pub(crate) fn claim_execution_in_tx(
         // on an excluded driver or leaving a stranded claimed row. The
         // failed-decision audit is committed without the claim so the
         // row stays `ready` and still names the launch exclusions.
+        crate::route_shadow::mark_decision(conn, execution_id);
         match crate::driver_allocation::dispatch::refresh_execution_driver_decision_conn(conn, execution_id) {
             Ok(Some(decision)) => {
                 if let Some(driver) = decision.driver {

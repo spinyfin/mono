@@ -1779,6 +1779,12 @@ impl ServerState {
                 .is_enabled(boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)
                 .to_string(),
         )?;
+        engine_meta::push_router_flags(&work_db, &feature_flags)?;
+        if let Err(err) =
+            work_db.install_shadow_router(Arc::new(boss_engine_router_fleet::PolicyShadowRouter::default()))
+        {
+            tracing::warn!(?err, "router shadow: not installed; no shadow decisions are recorded");
+        }
         work_db.set_cross_product_dependencies_enabled(
             feature_flags.is_enabled(boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG),
         )?;

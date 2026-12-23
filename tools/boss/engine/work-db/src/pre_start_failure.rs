@@ -233,6 +233,7 @@ impl WorkDb {
                 execution.status
             );
         }
+        crate::route_shadow::mark_launch_outcome(&tx, execution_id, crate::ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF);
 
         let now = now_string();
         let new_count = execution.pre_start_failure_count + 1;

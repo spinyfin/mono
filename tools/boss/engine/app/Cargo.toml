@@ -61,6 +61,7 @@ boss-engine-merge-poller = { path = "../merge-poller" }
 boss-observation-contracts = { path = "../observation-contracts" }
 boss-engine-driver-quota = { path = "../driver-quota" }
 boss-engine-quota-calibration = { path = "../quota-calibration" }
+boss-engine-router-fleet = { path = "../router-fleet" }
 boss-engine-attachments = { path = "../attachments" }
 boss-engine-offsite-backup = { path = "../offsite-backup" }
 boss-engine-pr-diff = { path = "../pr-diff" }

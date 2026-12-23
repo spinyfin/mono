@@ -312,6 +312,15 @@ pub(super) async fn handle_list_feature_flags(ctx: Dispatch, req: FrontendReques
 /// macOS Feature Flags pane, which predates the `source` field.
 const DEFAULT_FLAG_CHANGE_SOURCE: &str = "macos-app";
 
+/// Push the router flags into storage, which holds no flag store of its own.
+pub(super) fn push_router_flags(
+    work_db: &boss_work_db::WorkDb,
+    feature_flags: &boss_feature_flags::FeatureFlagsStore,
+) -> anyhow::Result<()> {
+    let flags = feature_flags.snapshot_all(None);
+    work_db.set_router_flags(flags.iter().map(|flag| (flag.name.as_str(), flag.enabled)))
+}
+
 pub(super) async fn handle_set_experiment_state(ctx: Dispatch, req: FrontendRequest) {
     let FrontendRequest::SetExperimentState { name, state } = req else {
         unreachable!()
@@ -372,6 +381,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
     let before = server_state.feature_flags.get(&name);
     match server_state.feature_flags.set(&name, enabled) {
         Ok(()) => {
+            if boss_work_db::is_router_flag(&name)
+                && let Err(err) = push_router_flags(&server_state.work_db, &server_state.feature_flags)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG {
                 boss_engine_driver::opencode::set_durable_progress_root_enabled(enabled);
             }
@@ -905,6 +920,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
     match server_state.feature_flags.unset(&name) {
         Ok(was_overridden) => {
             let enabled = server_state.feature_flags.get(&name).unwrap_or(false);
+            if boss_work_db::is_router_flag(&name)
+                && let Err(err) = push_router_flags(&server_state.work_db, &server_state.feature_flags)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG {
                 boss_engine_driver::opencode::set_durable_progress_root_enabled(enabled);
             }
@@ -2035,6 +2056,9 @@ pub(super) fn spawn_driver_quota_sampler(server_state: Arc<ServerState>) -> toki
             let cutoff = now.saturating_sub(boss_work_db::DRIVER_QUOTA_RETENTION_DAYS.saturating_mul(86_400));
             if let Err(err) = server_state.work_db.driver_quota_prune(cutoff) {
                 tracing::warn!(?err, "driver_quota: prune failed");
+            }
+            if let Err(err) = server_state.work_db.clear_expired_route_decision_snapshots(now) {
+                tracing::warn!(?err, "route_decisions: snapshot clearing failed");
             }
             let items = if server_state
                 .feature_flags

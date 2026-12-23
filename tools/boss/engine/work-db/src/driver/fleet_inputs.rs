@@ -61,7 +61,7 @@ pub struct RouterFleetFinished {
 impl WorkDb {
     /// Read every input the router fleet snapshot needs inside one deferred
     /// transaction. The adapter that maps this into a `FleetSnapshot` lives in
-    /// `router-fleet` and is unused outside tests until shadow routing lands.
+    /// `router-fleet`.
     pub fn load_router_fleet_inputs(&self, now_epoch_s: i64) -> Result<RouterFleetInputs> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;

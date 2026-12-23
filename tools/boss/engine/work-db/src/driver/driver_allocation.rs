@@ -1578,7 +1578,9 @@ fn record_allocated_driver(
         }
         Err(err) => return Err(err),
     };
-    record_execution_driver_decision_with_overflow(conn, execution_id, work_item_id, now, &routing)
+    record_execution_driver_decision_with_overflow(conn, execution_id, work_item_id, now, &routing)?;
+    crate::route_shadow::mark_decision(conn, execution_id);
+    Ok(())
 }
 
 /// Persist `decision` in the transaction that inserts or claims the
