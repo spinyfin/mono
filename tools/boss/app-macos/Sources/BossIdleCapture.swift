@@ -134,19 +134,22 @@ final class BossIdleScenario {
         let deliveredBefore = UIUpdateCounters.shared.currentCounts().engineEventsMainActor
         var latencies: [Double] = []
         var scheduleMs: [Double] = []
+        var scheduleCpuMs: [Double] = []
         var workMs: [Double] = []
         var workCpuMs: [Double] = []
         let probe = try AppIdleMeasurement()
-        let producer = replay(changing: true) { sent in
+        let mainThread = AppIdleThreadCPU()
+        let producer = replay(changing: true, mainThread: mainThread) { sent, cpuSent in
             let started = DispatchTime.now().uptimeNanoseconds
-            let cpuBefore = (try? AppIdleMeasurement.cpuSeconds()) ?? 0
+            let cpuBefore = try? mainThread.seconds()
             input.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
             host.layoutSubtreeIfNeeded()
-            let cpuAfter = (try? AppIdleMeasurement.cpuSeconds()) ?? 0
+            let cpuAfter = try? mainThread.seconds()
             let ended = DispatchTime.now().uptimeNanoseconds
             scheduleMs.append(Double(started - sent) / 1_000_000)
             workMs.append(Double(ended - started) / 1_000_000)
-            workCpuMs.append((cpuAfter - cpuBefore) * 1_000)
+            scheduleCpuMs.append(AppIdleThreadCPU.milliseconds(from: cpuSent, to: cpuBefore))
+            workCpuMs.append(AppIdleThreadCPU.milliseconds(from: cpuBefore, to: cpuAfter))
             latencies.append(Double(ended - sent) / 1_000_000)
         }
         producer.start()
@@ -167,6 +170,7 @@ final class BossIdleScenario {
         let sample = AppIdleTypingSample(
             latenciesMs: latencies,
             scheduleMs: scheduleMs,
+            scheduleCpuMs: scheduleCpuMs,
             workMs: workMs,
             workCpuMs: workCpuMs,
             mainCPUMs: cpuPercent / 100 * wall * 1000,
@@ -181,8 +185,9 @@ final class BossIdleScenario {
         return sample
     }
 
-    private func replay(changing: Bool, input: (@MainActor (UInt64) -> Void)? = nil) -> BossIdleReplay {
-        BossIdleReplay(engine: model.engine, batches: eventBatches(changing: changing), input: input)
+    private func replay(changing: Bool, mainThread: AppIdleThreadCPU? = nil,
+                        input: (@MainActor (UInt64, Double?) -> Void)? = nil) -> BossIdleReplay {
+        BossIdleReplay(engine: model.engine, batches: eventBatches(changing: changing), mainThread: mainThread, input: input)
     }
 
     private func waitForReplay(_ delivered: () -> Bool) async throws {
@@ -291,15 +296,17 @@ private final class BossIdleReplay: @unchecked Sendable {
     private let timer: DispatchSourceTimer
     private var sent = 0
 
-    init(engine: EngineClient, batches: [[EngineEvent]], input: (@MainActor (UInt64) -> Void)?) {
+    init(engine: EngineClient, batches: [[EngineEvent]], mainThread: AppIdleThreadCPU?,
+         input: (@MainActor (UInt64, Double?) -> Void)?) {
         timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(200))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
+            let timestamp = DispatchTime.now().uptimeNanoseconds
+            let cpuSent = try? mainThread?.seconds()
             for event in batches[sent % batches.count] { engine.emitForTesting(event) }
             if let input {
-                let timestamp = DispatchTime.now().uptimeNanoseconds
-                DispatchQueue.main.async { input(timestamp) }
+                DispatchQueue.main.async { input(timestamp, cpuSent) }
             }
             sent += 1
         }

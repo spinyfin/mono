@@ -31,6 +31,7 @@ struct AppIdleHostEnvironment: Sendable {
 struct AppIdleTypingSample: Sendable {
     let latenciesMs: [Double]
     let scheduleMs: [Double]
+    let scheduleCpuMs: [Double]
     let workMs: [Double]
     let workCpuMs: [Double]
     let mainCPUMs: Double
@@ -48,11 +49,12 @@ struct AppIdleTypingSample: Sendable {
     var workP95Ms: Double { Self.percentile(workMs, 95) }
     var workMaxMs: Double { workMs.max() ?? 0 }
     var workCpuP95Ms: Double { Self.percentile(workCpuMs, 95) }
-    var workCpuMaxMs: Double { workCpuMs.max() ?? 0 }
+    var workCpuMaxMs: Double { workCpuMs.max() ?? -1 }
 
     /// Same nearest-rank index the idle budget has always used.
     static func percentile(_ values: [Double], _ percent: Int) -> Double {
-        let sorted = values.sorted()
+        let sorted = values.filter { $0 >= 0 }.sorted()
+        guard !sorted.isEmpty else { return -1 }
         return sorted[sorted.count * percent / 100]
     }
 
@@ -70,6 +72,7 @@ struct AppIdleTypingSample: Sendable {
             "loadavg_15": loadAverage.2,
             "schedule_p95_ms": scheduleP95Ms,
             "schedule_max_ms": scheduleMaxMs,
+            "schedule_cpu_p95_ms": Self.percentile(scheduleCpuMs, 95),
             "work_p95_ms": workP95Ms,
             "work_max_ms": workMaxMs,
             "work_cpu_p95_ms": workCpuP95Ms,
@@ -91,6 +94,10 @@ struct AppIdleTypingSample: Sendable {
             "loadavg=\(Self.field(loadAverage.0)),\(Self.field(loadAverage.1)),\(Self.field(loadAverage.2))",
             "inputs=\(inputs)",
             "latencies_ms=\(latencies)",
+            "schedule_ms=\(scheduleMs.map(Self.field).joined(separator: ","))",
+            "schedule_cpu_ms=\(scheduleCpuMs.map(Self.field).joined(separator: ","))",
+            "work_ms=\(workMs.map(Self.field).joined(separator: ","))",
+            "work_cpu_ms=\(workCpuMs.map(Self.field).joined(separator: ","))",
             "schedule_p95_ms=\(Self.field(scheduleP95Ms))",
             "schedule_max_ms=\(Self.field(scheduleMaxMs))",
             "work_p95_ms=\(Self.field(workP95Ms))",
@@ -198,8 +205,23 @@ final class AppIdleMeasurement {
     }
 
     static func cpuSeconds() throws -> Double {
-        let thread = mach_thread_self()
-        defer { mach_port_deallocate(mach_task_self_, thread) }
+        try AppIdleThreadCPU().seconds()
+    }
+}
+
+/// Owns a send right for the measured thread, so the replay queue reads main
+/// thread CPU rather than its own. Retained until the final input is drained.
+final class AppIdleThreadCPU: @unchecked Sendable {
+    private let thread = mach_thread_self()
+
+    deinit { mach_port_deallocate(mach_task_self_, thread) }
+
+    static func milliseconds(from start: Double?, to end: Double?) -> Double {
+        guard let start, let end, end >= start else { return -1 }
+        return (end - start) * 1_000
+    }
+
+    func seconds() throws -> Double {
         var info = thread_basic_info()
         var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<integer_t>.size)
         let status = withUnsafeMutablePointer(to: &info) {
