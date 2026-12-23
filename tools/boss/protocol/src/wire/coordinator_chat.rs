@@ -244,6 +244,9 @@ pub enum CoordinatorChatTopicUpdate {
     Threads {
         upserted: Vec<CoordinatorThreadSummary>,
         removed_ids: Vec<String>,
+        /// Each removed id that was merged away, mapped to the surviving thread.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        merged_ids: std::collections::BTreeMap<String, String>,
         item_threads: Vec<CoordinatorChatItemThreadTags>,
         threads_enabled: bool,
     },

@@ -1026,6 +1026,8 @@ final class CoordinatorChatModel: ObservableObject {
             CoordinatorChatImageStaging.removeIfStaged(generated)
             return
         }
+        // A merge may have moved it to another thread while it was being prepared.
+        let threadId = preparingMessage?.threadId
         preparingMessage = nil
         attachmentPreparationTask = nil
         let replaced = submittedGeneration != nil && submittedGeneration != generation
@@ -1042,6 +1044,7 @@ final class CoordinatorChatModel: ObservableObject {
         let used = Set(output.attachments.map(\.fileURL))
         CoordinatorChatImageStaging.removeIfStaged(message.attachments.filter { !used.contains($0.fileURL) })
         var prepared = message
+        prepared.threadId = threadId
         prepared.attachments = output.attachments
         if canSend {
             transmit(prepared)
@@ -1297,6 +1300,16 @@ final class CoordinatorChatModel: ObservableObject {
         isStopPending = false
         pendingCancelRequestId = nil
         pendingStopRequestedAtSeq = nil
+    }
+
+    /// Moves unsent and unechoed messages off merged-away threads, so they stay
+    /// visible under the survivor's filter.
+    func retargetOutgoing(_ mergedIds: [String: String]) {
+        sendLedger.retarget(mergedIds)
+        if let survivor = preparingMessage?.threadId.flatMap({ mergedIds[$0] }) {
+            preparingMessage?.threadId = survivor
+        }
+        publishOutgoing()
     }
 
     private func publishOutgoing() {
@@ -1555,13 +1568,16 @@ final class CoordinatorChatModel: ObservableObject {
     func apply(_ event: CoordinatorChatTopicEvent) {
         // Thread pushes describe the overlay, not the live generation, so they
         // never take part in generation rollover or gap handling.
-        if case let .threads(upserted, removedIds, itemThreads, threadsEnabled) = event.update {
+        if case let .threads(upserted, removedIds, mergedIds, itemThreads, threadsEnabled) = event.update {
+            let filtered = activeThreadFilter?.id
             threads.applyUpdate(
                 upserted: upserted,
                 removedIds: removedIds,
                 itemThreads: itemThreads,
                 threadsEnabled: threadsEnabled
             )
+            followMergedThreads(mergedIds)
+            clearThreadFilterIfRemoved(filtered)
             retireOptimisticFilterTags(for: itemThreads)
             invalidateThreadFilterCaches()
             clearThreadFilterIfDisabled()
@@ -1651,7 +1667,9 @@ final class CoordinatorChatModel: ObservableObject {
             applyHistoryPage(page, requestId: requestId)
             return
         case let .threads(listed, threadsEnabled):
+            let filtered = activeThreadFilter?.id
             threads.applyList(threads: listed, threadsEnabled: threadsEnabled, requestId: requestId)
+            clearThreadFilterIfRemoved(filtered)
             invalidateThreadFilterCaches()
             clearThreadFilterIfDisabled()
             markSeenIfViewingFilteredThread()

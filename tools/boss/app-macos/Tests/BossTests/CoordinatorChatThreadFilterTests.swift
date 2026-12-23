@@ -421,6 +421,52 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         XCTAssertTrue(model.optimisticFilterItemUidsByThread.isEmpty)
     }
 
+    // MARK: - Retired threads
+
+    func testMergingAwayTheFilteredThreadFollowsTheSurvivor() {
+        let (model, recorder) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+        XCTAssertTrue(model.send(text: "Hello cache"))
+        let clientId = model.outgoing.first!.clientMessageId
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-2",
+            update: .item(message(id: "echo-1", seq: 15, role: .operator, text: "Hello cache", clientMessageId: clientId))
+        ))
+        XCTAssertTrue(model.send(text: "Still unsent"))
+
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-2",
+            update: .threads(
+                upserted: [],
+                removedIds: ["thr_cache"],
+                mergedIds: ["thr_cache": "thr_flags"],
+                itemThreads: [],
+                threadsEnabled: true
+            )
+        ))
+
+        XCTAssertEqual(model.activeFilterThreadID, "thr_flags")
+        XCTAssertEqual(model.activeThreadFilter?.id, "thr_flags")
+        XCTAssertEqual(recorder.history.last?.threadId, "thr_flags")
+        XCTAssertTrue(model.itemPassesFilter("gen:gen-2:echo-1"))
+        XCTAssertNil(model.optimisticFilterItemUidsByThread["thr_cache"])
+        XCTAssertEqual(model.outgoing.map(\.threadId), ["thr_flags"])
+    }
+
+    func testRemovingTheFilteredThreadWithoutASurvivorClearsTheFilter() {
+        let (model, _) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-2",
+            update: .threads(upserted: [], removedIds: ["thr_cache"], itemThreads: [], threadsEnabled: true)
+        ))
+
+        XCTAssertNil(model.activeFilterThreadID)
+    }
+
     // MARK: - Viewport anchor snapshot
 
     func testCaptureScrollSnapshotUsesVisibleDurableEntry() {

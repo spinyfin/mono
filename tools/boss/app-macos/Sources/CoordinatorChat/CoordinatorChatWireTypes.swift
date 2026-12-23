@@ -432,6 +432,8 @@ enum CoordinatorChatTopicUpdate: Equatable, Sendable {
     case threads(
         upserted: [CoordinatorThreadSummary],
         removedIds: [String],
+        /// Removed ids that were merged away, mapped to the surviving thread.
+        mergedIds: [String: String] = [:],
         itemThreads: [CoordinatorChatItemThreadTags],
         threadsEnabled: Bool
     )

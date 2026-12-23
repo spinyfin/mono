@@ -149,6 +149,40 @@ extension CoordinatorChatModel {
         _ = requestInitialHistoryIfNeeded(force: true)
     }
 
+    /// Carries everything keyed by a merged-away thread over to its survivor,
+    /// including the active filter.
+    func followMergedThreads(_ mergedIds: [String: String]) {
+        guard !mergedIds.isEmpty else { return }
+        for (retired, survivor) in mergedIds {
+            if let uids = optimisticFilterItemUidsByThread.removeValue(forKey: retired) {
+                optimisticFilterItemUidsByThread[survivor, default: []].formUnion(uids)
+            }
+        }
+        if let turn = optimisticStreamingTurn, let survivor = mergedIds[turn.threadId] {
+            optimisticStreamingTurn = (threadId: survivor, afterSeq: turn.afterSeq)
+        }
+        retargetOutgoing(mergedIds)
+        guard let survivor = activeFilterThreadID.flatMap({ mergedIds[$0] }) else { return }
+        // Not `selectThreadFilter`: the saved unfiltered position stays.
+        activeFilterThreadID = survivor
+        resetFilteredHistoryStore()
+        supersedePendingHistoryFetch()
+        resetHistoryFetchUiState()
+        invalidateThreadFilterCaches()
+        pendingScrollJump = .pinToBottom
+        bumpScrollVersion()
+        _ = requestInitialHistoryIfNeeded(force: true)
+    }
+
+    /// Drops a filter whose thread just left the cache: without a summary there
+    /// is no banner to clear it with. `previous` is the filtered thread's id
+    /// from before the change, when the cache held it.
+    func clearThreadFilterIfRemoved(_ previous: String?) {
+        if let previous, previous == activeFilterThreadID, threads.thread(id: previous) == nil {
+            clearThreadFilter()
+        }
+    }
+
     /// Restore the unfiltered timeline. `jumpToEntryID` wins over the saved
     /// unfiltered anchor ("Show in full chat", off-filter permission).
     func clearThreadFilter(jumpToEntryID: String? = nil) {
