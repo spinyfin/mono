@@ -81,8 +81,32 @@ pub fn compare(old: &Schema, new: &Schema) -> Vec<Violation> {
         }
     }
 
+    compare_public_exports(old, new, &mut out);
+
     out.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.message.cmp(&b.message)));
     out
+}
+
+fn compare_public_exports(old: &Schema, new: &Schema, out: &mut Vec<Violation>) {
+    for (symbol, old_file) in &old.public_symbols {
+        match new.public_symbols.get(symbol) {
+            Some(new_file) if new_file == old_file => {}
+            Some(new_file) => out.push(Violation {
+                line: new.package_line,
+                message: format!(
+                    "re-exported type `{symbol}` changed declaring file from `{old_file}` to `{new_file}`"
+                ),
+                remediation: "Keep the same `import public` chain for released types; unchanged importers depend on both the canonical name and the declaring file.".to_owned(),
+            }),
+            None => out.push(Violation {
+                line: new.package_line,
+                message: format!(
+                    "re-exported type `{symbol}` (from `{old_file}`) is no longer re-exported through `import public`"
+                ),
+                remediation: "Keep the `import public` statement so unchanged importers still resolve the type; remove it only after migrating every importer in the same change.".to_owned(),
+            }),
+        }
+    }
 }
 
 fn display_package(package: Option<&str>) -> String {

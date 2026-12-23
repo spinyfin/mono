@@ -62,6 +62,11 @@ pub fn resolve(schema: &mut Schema, imported: &Imported) -> Result<(), ParseFail
             Some((name, path))
         })
         .collect();
+    schema.public_symbols = imported
+        .public_symbols
+        .iter()
+        .map(|(name, path)| (format!(".{name}"), path.clone()))
+        .collect();
     Ok(())
 }
 

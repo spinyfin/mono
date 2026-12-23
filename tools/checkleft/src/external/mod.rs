@@ -198,6 +198,7 @@ pub use provider::{
 mod component_bindings;
 mod fs_view;
 mod runtime;
+pub(crate) use runtime::with_import_coverage;
 pub use runtime::{
     ComponentAotCache, DefaultExternalCheckExecutor, ExternalCheckExecutor, NoopExternalCheckExecutor, cache_file_name,
     precompile_into_cache_dir,

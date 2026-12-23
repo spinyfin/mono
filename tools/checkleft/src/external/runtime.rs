@@ -35,6 +35,8 @@ mod cwasm_cache;
 pub use cwasm_cache::{ComponentAotCache, cache_file_name, precompile_into_cache_dir};
 mod scoped_imports;
 
+pub(crate) use scoped_imports::with_import_coverage;
+
 /// Default memory cap for component-v1 checks (256 MiB).
 pub(crate) const DEFAULT_COMPONENT_MAX_MEMORY_MB: u64 = 256;
 /// Maximum memory a manifest may request (512 MiB). Requests above this are
@@ -985,100 +987,109 @@ fn resolve_access_scope(
     let config_json =
         serde_json::to_string(run.config).context("failed to serialize config for declare-required-files")?;
     let mut wit_changeset = lower_changeset(run.changeset, run.source_tree, descriptor.needs_base_files);
+    let context = DeclareContext {
+        engine,
+        linker,
+        ceiling,
+        run,
+        config_json: &config_json,
+        max_memory_bytes,
+        timeout_ticks,
+    };
     let declare = |files: &[PathBuf], wit_changeset: &wit_types::ChangeSet| {
-        declare_required_files(
-            engine,
-            linker,
-            ceiling,
-            run,
-            AccessScope::ExplicitFiles(files.to_vec()),
-            wit_changeset,
-            &config_json,
-            max_memory_bytes,
-            timeout_ticks,
-        )
+        context.call(AccessScope::ExplicitFiles(files.to_vec()), wit_changeset)
     };
     let explicit_paths = match run.import_scope {
-        Some(scope) => scoped_imports::resolve(scope, run.source_tree, &mut wit_changeset, declare)?,
+        Some(scope) => {
+            let coverage = scoped_imports::current_import_coverage();
+            let is_covered = |path: &Path| match &coverage {
+                Some(check) => check(path),
+                None => Ok(scope.is_in_scope(path)),
+            };
+            scoped_imports::resolve(is_covered, run.source_tree, &mut wit_changeset, declare)?
+        }
         None => declare(&[], &wit_changeset)?.into_iter().map(PathBuf::from).collect(),
     };
     Ok((AccessScope::ExplicitFiles(explicit_paths), Some(wit_changeset)))
 }
 
-/// One `declare-required-files` call, in a sandbox holding the changeset files
-/// plus `access_scope`.
-#[allow(clippy::too_many_arguments)]
-fn declare_required_files(
-    engine: &Engine,
-    linker: &Linker<HostState>,
-    ceiling: &HostCeiling,
-    run: &ComponentRun<'_>,
-    access_scope: AccessScope,
-    wit_changeset: &wit_types::ChangeSet,
-    config_json: &str,
+struct DeclareContext<'a> {
+    engine: &'a Engine,
+    linker: &'a Linker<HostState>,
+    ceiling: &'a HostCeiling,
+    run: &'a ComponentRun<'a>,
+    config_json: &'a str,
     max_memory_bytes: usize,
     timeout_ticks: u64,
-) -> Result<Vec<String>> {
-    let discovery_fs =
-        prepare_check_filesystem(run.changeset, access_scope, run.source_tree, ceiling).with_context(|| {
+}
+
+impl DeclareContext<'_> {
+    /// One `declare-required-files` call, in a sandbox holding the changeset
+    /// files plus `access_scope`.
+    fn call(&self, access_scope: AccessScope, wit_changeset: &wit_types::ChangeSet) -> Result<Vec<String>> {
+        let run = self.run;
+        let discovery_fs = prepare_check_filesystem(run.changeset, access_scope, run.source_tree, self.ceiling)
+            .with_context(|| {
+                format!(
+                    "failed to build temporary sandbox for declare-required-files in check `{}`",
+                    run.package.id
+                )
+            })?;
+
+        let (host_state, temp_sandbox) =
+            HostState::for_check(discovery_fs, self.max_memory_bytes).with_context(|| {
+                format!(
+                    "failed to configure WASI context for declare-required-files in check `{}`",
+                    run.package.id
+                )
+            })?;
+        let mut store = Store::new(self.engine, host_state);
+        // Apply the same wall-clock budget as run-check: the declare call runs with
+        // real filesystem preopens (the changeset files), so an untrusted component can
+        // loop here just as easily as in run-check. Unlike the list-checks Phase-1
+        // call (no preopens, purely static metadata, EPOCH_DEADLINE_NEVER is safe),
+        // this call must be bounded.
+        store.set_epoch_deadline(self.timeout_ticks);
+
+        let instance = wasmtime(self.linker.instantiate(&mut store, run.component)).with_context(|| {
             format!(
-                "failed to build temporary sandbox for declare-required-files in check `{}`",
+                "failed to instantiate component for declare-required-files in `{}`",
+                run.package.id
+            )
+        })?;
+        let bindings = wasmtime(WitCheck::new(&mut store, &instance)).with_context(|| {
+            format!(
+                "failed to bind component for declare-required-files in `{}`",
                 run.package.id
             )
         })?;
 
-    let (host_state, temp_sandbox) = HostState::for_check(discovery_fs, max_memory_bytes).with_context(|| {
-        format!(
-            "failed to configure WASI context for declare-required-files in check `{}`",
-            run.package.id
-        )
-    })?;
-    let mut store = Store::new(engine, host_state);
-    // Apply the same wall-clock budget as run-check: the declare call runs with
-    // real filesystem preopens (the changeset files), so an untrusted component can
-    // loop here just as easily as in run-check. Unlike the list-checks Phase-1
-    // call (no preopens, purely static metadata, EPOCH_DEADLINE_NEVER is safe),
-    // this call must be bounded.
-    store.set_epoch_deadline(timeout_ticks);
+        let declared =
+            wasmtime(bindings.call_declare_required_files(&mut store, run.check_name, wit_changeset, self.config_json))
+                .map_err(|err| {
+                    if is_interrupt_error(&err) {
+                        anyhow::anyhow!(
+                            "check `{}` in component `{}` exceeded its {} ms wall-clock limit \
+                     during declare-required-files",
+                            run.check_name,
+                            run.package.id,
+                            self.timeout_ticks,
+                        )
+                    } else {
+                        err.context(format!(
+                            "declare-required-files failed for check `{}` in component `{}`",
+                            run.check_name, run.package.id
+                        ))
+                    }
+                })?;
 
-    let instance = wasmtime(linker.instantiate(&mut store, run.component)).with_context(|| {
-        format!(
-            "failed to instantiate component for declare-required-files in `{}`",
-            run.package.id
-        )
-    })?;
-    let bindings = wasmtime(WitCheck::new(&mut store, &instance)).with_context(|| {
-        format!(
-            "failed to bind component for declare-required-files in `{}`",
-            run.package.id
-        )
-    })?;
+        // The guest's filesystem was kept alive through the call above; release it
+        // now that the call is over.
+        drop(store);
+        remove_sandbox(temp_sandbox, &run.package.id);
 
-    let declared =
-        wasmtime(bindings.call_declare_required_files(&mut store, run.check_name, wit_changeset, config_json))
-            .map_err(|err| {
-                if is_interrupt_error(&err) {
-                    anyhow::anyhow!(
-                        "check `{}` in component `{}` exceeded its {} ms wall-clock limit \
-                         during declare-required-files",
-                        run.check_name,
-                        run.package.id,
-                        timeout_ticks,
-                    )
-                } else {
-                    err.context(format!(
-                        "declare-required-files failed for check `{}` in component `{}`",
-                        run.check_name, run.package.id
-                    ))
-                }
-            })?;
-
-    // The guest's filesystem was kept alive through the call above; release it
-    // now that the call is over.
-    drop(store);
-    remove_sandbox(temp_sandbox, &run.package.id);
-
-    Ok(declared)
+        Ok(declared)
+    }
 }
 
 fn list_check_descriptor(

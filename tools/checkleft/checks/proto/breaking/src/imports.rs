@@ -18,6 +18,9 @@ pub type Lookup<'a> = dyn Fn(&str) -> Option<String> + 'a;
 pub struct Imported {
     /// Fully qualified message and enum names, mapped to the declaring file.
     pub symbols: BTreeMap<String, String>,
+    /// Fully qualified message and enum names re-exported through
+    /// `import public`, mapped to the declaring file.
+    pub public_symbols: BTreeMap<String, String>,
     /// Packages of the visible files.
     pub packages: BTreeSet<String>,
     /// Import statements that name no file the check can see.
@@ -39,8 +42,9 @@ fn candidates(importer: &str, import: &str) -> Vec<String> {
     out
 }
 
-/// Receives each visible file's path and parse result.
-type Visit<'a> = dyn FnMut(&str, Result<Schema, ParseFailure>) -> Result<(), ParseFailure> + 'a;
+/// Receives each visible file's path, whether it is re-exported through
+/// `import public`, and its parse result.
+type Visit<'a> = dyn FnMut(&str, bool, Result<Schema, ParseFailure>) -> Result<(), ParseFailure> + 'a;
 
 /// Visit every file `imports` make visible to `importer`. `probe` sees every
 /// candidate path, whether or not it exists.
@@ -52,12 +56,14 @@ fn walk(
     visit: &mut Visit<'_>,
     unavailable: &mut BTreeSet<String>,
 ) -> Result<(), ParseFailure> {
-    let mut queue: VecDeque<(String, String)> = imports
+    let mut queue: VecDeque<(String, String, bool)> = imports
         .iter()
-        .map(|import| (importer.to_owned(), import.path.clone()))
+        .map(|import| (importer.to_owned(), import.path.clone(), import.public))
         .collect();
-    let mut seen = BTreeSet::new();
-    while let Some((from, import)) = queue.pop_front() {
+    // Maps each visited file path to whether it has already been reached through
+    // an `import public` edge.
+    let mut seen: BTreeMap<String, bool> = BTreeMap::new();
+    while let Some((from, import, public)) = queue.pop_front() {
         let mut found = Vec::new();
         for candidate in candidates(&from, &import) {
             probe(&candidate);
@@ -76,8 +82,13 @@ fn walk(
             unavailable.insert(import);
             continue;
         };
-        if !seen.insert(path.clone()) {
-            continue;
+        if let Some(was_public) = seen.get_mut(&path) {
+            if !public || *was_public {
+                continue;
+            }
+            *was_public = true;
+        } else {
+            seen.insert(path.clone(), public);
         }
         let parsed = schema::parse_unresolved(&path, &source);
         if let Ok(parsed) = &parsed {
@@ -86,10 +97,10 @@ fn walk(
                     .imports
                     .iter()
                     .filter(|import| import.public)
-                    .map(|import| (path.clone(), import.path.clone())),
+                    .map(|import| (path.clone(), import.path.clone(), public)),
             );
         }
-        visit(&path, parsed)?;
+        visit(&path, public, parsed)?;
     }
     Ok(())
 }
@@ -103,7 +114,7 @@ pub fn load(importer: &str, imports: &[Import], lookup: &Lookup<'_>) -> Result<I
         imports,
         lookup,
         &mut |_| {},
-        &mut |path, parsed| {
+        &mut |path, public, parsed| {
             let parsed = parsed.map_err(|failure| {
                 ParseFailure::resolution(format!("imported file `{path}` does not parse: {}", failure.message))
             })?;
@@ -113,10 +124,15 @@ pub fn load(importer: &str, imports: &[Import], lookup: &Lookup<'_>) -> Result<I
             }
             for name in parsed.messages.keys().chain(parsed.enums.keys()) {
                 let symbol = schema::qualify(package, name);
-                if let Some(other) = out.symbols.insert(symbol.clone(), path.to_owned()) {
+                if let Some(other) = out.symbols.insert(symbol.clone(), path.to_owned())
+                    && other != path
+                {
                     return Err(ParseFailure::resolution(format!(
                         "`{symbol}` is declared by both `{other}` and `{path}`"
                     )));
+                }
+                if public {
+                    out.public_symbols.insert(symbol, path.to_owned());
                 }
             }
             Ok(())
@@ -142,7 +158,7 @@ pub fn required_paths(importer: &str, source: &str, lookup: &Lookup<'_>, out: &m
         &mut |candidate| {
             out.insert(candidate.to_owned());
         },
-        &mut |_, _| Ok(()),
+        &mut |_, _, _| Ok(()),
         &mut BTreeSet::new(),
     );
 }

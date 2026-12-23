@@ -376,6 +376,7 @@ impl Runner {
                 ScheduledExecution::ExternalResolved { package } => {
                     let external_executor = Arc::clone(&self.external_executor);
                     let source_tree = Arc::clone(&self.source_tree);
+                    let resolver = Arc::clone(&self.resolver);
                     let configured_check_id = run.configured_check_id.clone();
                     let run_changeset = run.changeset;
                     let run_config = run.config;
@@ -421,18 +422,23 @@ impl Runner {
                             let activity_check_id = configured_check_id.clone();
                             let activity: Arc<dyn Fn(&str) + Send + Sync> =
                                 Arc::new(move |label| activity_reporter.note_active(&activity_check_id, label));
+                            let coverage_check_id = configured_check_id.clone();
+                            let import_coverage: Arc<dyn Fn(&Path) -> Result<bool> + Send + Sync> =
+                                Arc::new(move |path| is_covered_by_check(&resolver, &coverage_check_id, path));
                             match crate::timings::with_check(&configured_check_id, || {
                                 crate::progress::with_activity(activity, || {
-                                    external_executor.execute_with_progress(
-                                        &package,
-                                        &run_changeset,
-                                        source_tree.as_ref(),
-                                        &run_config,
-                                        &run_config_dir,
-                                        run_policy.severity_override,
-                                        &path_scope,
-                                        on_file_processed,
-                                    )
+                                    crate::external::with_import_coverage(import_coverage, || {
+                                        external_executor.execute_with_progress(
+                                            &package,
+                                            &run_changeset,
+                                            source_tree.as_ref(),
+                                            &run_config,
+                                            &run_config_dir,
+                                            run_policy.severity_override,
+                                            &path_scope,
+                                            on_file_processed,
+                                        )
+                                    })
                                 })
                             }) {
                                 Ok(mut result) => {
@@ -1519,6 +1525,18 @@ fn skips_removed_candidate(
                 .effective_matcher_for(destination_check)?
                 .is_in_scope(destination)
         {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `path` is covered by `check_id` under its own effective config
+/// (enabled, with its inherited/local `include` and `exclude` rules applied).
+fn is_covered_by_check(resolver: &ConfigResolver, check_id: &str, path: &Path) -> Result<bool> {
+    let resolved = resolver.resolve_for_file(path)?;
+    for candidate in resolved.enabled() {
+        if candidate.id == check_id && resolved.effective_matcher_for(candidate)?.is_in_scope(path) {
             return Ok(true);
         }
     }

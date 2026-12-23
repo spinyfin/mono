@@ -38,6 +38,9 @@ pub struct Schema {
     /// Canonical names of referenced types declared in another file, mapped to
     /// that file's repository path.
     pub external: BTreeMap<String, String>,
+    /// Canonical names of types this file re-exports through `import public`,
+    /// mapped to the declaring file's repository path.
+    pub public_symbols: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +251,7 @@ impl Schema {
                 })
                 .collect(),
             external: BTreeMap::new(),
+            public_symbols: BTreeMap::new(),
         };
 
         for (index, message) in file.message_type.iter().enumerate() {

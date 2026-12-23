@@ -215,3 +215,74 @@ fn an_import_that_does_not_parse_fails() {
     let findings = check(IMPORTER, IMPORTER, STAGED, &[("api/p/v1/common.proto", "message {")]);
     assert!(messages(&findings).contains("does not parse"), "{findings:?}");
 }
+
+#[test]
+fn switching_or_dropping_an_import_public_reexport_fails() {
+    let facade_file = ChangedFile {
+        path: "api/p/v1/facade.proto".into(),
+        old_path: None,
+        kind: ChangeKind::Modified,
+    };
+    let old_facade = "syntax = \"proto3\"; package p.v1; import public \"p/v1/common.proto\";";
+    let switched_pkg_facade = "syntax = \"proto3\"; package p.v1; import public \"p/outer.proto\";";
+    let switched_file_facade = "syntax = \"proto3\"; package p.v1; import public \"p/v1/other.proto\";";
+    let plain_facade = "syntax = \"proto3\"; package p.v1; import \"p/v1/common.proto\";";
+    let outer = "syntax = \"proto3\"; package p; message Cursor {}";
+
+    // Switching from p.v1.Cursor to p.Cursor removes the re-export of .p.v1.Cursor.
+    let findings = check_renaming(
+        &facade_file,
+        old_facade,
+        switched_pkg_facade,
+        STAGED,
+        &[("api/p/outer.proto", outer)],
+        &[],
+    );
+    let text = messages(&findings);
+    assert!(text.contains("`.p.v1.Cursor`"), "{findings:?}");
+    assert!(text.contains("no longer re-exported"), "{findings:?}");
+
+    // Switching to another file declaring the same canonical name fails.
+    let findings = check_renaming(
+        &facade_file,
+        old_facade,
+        switched_file_facade,
+        STAGED,
+        &[("api/p/v1/other.proto", COMMON)],
+        &[],
+    );
+    let text = messages(&findings);
+    assert!(text.contains("changed declaring file"), "{findings:?}");
+    assert!(text.contains("api/p/v1/other.proto"), "{findings:?}");
+
+    // Downgrading `import public` to plain `import` removes the re-export.
+    let findings = check_renaming(&facade_file, old_facade, plain_facade, STAGED, STAGED, &[]);
+    assert!(messages(&findings).contains("no longer re-exported"), "{findings:?}");
+
+    // Renaming the re-exported file within the change preserves identity.
+    let findings = check_renaming(
+        &facade_file,
+        old_facade,
+        switched_file_facade,
+        STAGED,
+        &[("api/p/v1/other.proto", COMMON)],
+        &[("api/p/v1/common.proto", "api/p/v1/other.proto")],
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn promoting_plain_import_to_public_reports_no_duplicate() {
+    let facade_file = ChangedFile {
+        path: "api/p/v1/facade.proto".into(),
+        old_path: None,
+        kind: ChangeKind::Modified,
+    };
+    let old_facade = "syntax = \"proto3\"; package p.v1; import \"p/v1/common.proto\";";
+    let new_facade =
+        "syntax = \"proto3\"; package p.v1; import \"p/v1/common.proto\"; import public \"p/v1/mid.proto\";";
+    let mid = "syntax = \"proto3\"; package p.v1; import public \"p/v1/common.proto\";";
+    let files: Files<'_> = &[("api/p/v1/common.proto", COMMON), ("api/p/v1/mid.proto", mid)];
+    let findings = check_renaming(&facade_file, old_facade, new_facade, files, files, &[]);
+    assert!(findings.is_empty(), "{findings:?}");
+}

@@ -39,15 +39,21 @@
 //!   that file within the change is followed).
 //! - An import is looked up under each ancestor directory of the importing
 //!   file, so the include root must be one of them. Two matches are an error.
-//! - Only files inside this check instance's `include`/`exclude` scope can be
-//!   imported, so each imported declaration is itself compared when it changes.
-//!   A reference that needs any other file (including `google/protobuf/*`)
-//!   is an error. So is a name that such a file could shadow: one found outside
-//!   the file's package while some import is unavailable.
+//! - Only files covered by this check instance's effective config (enabled,
+//!   with `include`/`exclude` applied, including nested `CHECKS.yaml`
+//!   overrides) can be imported, so each imported declaration is itself
+//!   compared when it changes. A reference that needs any other file
+//!   (including `google/protobuf/*`) is an error. So is a name that such a
+//!   file could shadow: one found outside the file's package while some
+//!   import is unavailable.
 //! - The host supplies each imported file's base content; a changed file is
 //!   never compared with imports read only at the current revision.
-//! - Only changed files are compared. A new declaration in an imported file
-//!   that shadows a name in an unchanged importer is not detected.
+//! - Changing a file so a type it re-exported through `import public` is no
+//!   longer re-exported or comes from a different declaring file fails on the
+//!   changed file (renames within the change are followed).
+//! - Only changed files are compared. A new declaration (or new `import public`
+//!   re-export) in an imported file that shadows a name in an unchanged
+//!   importer is not detected unless the importer changes in the same change.
 //!
 //! ## Which files
 //!
@@ -246,6 +252,11 @@ pub fn check_file(file: &ChangedFile, base_source: &str, new_source: &str, revis
     };
 
     for declaring_file in old.external.values_mut() {
+        if let Some(renamed) = revisions.renames.get(declaring_file) {
+            declaring_file.clone_from(renamed);
+        }
+    }
+    for declaring_file in old.public_symbols.values_mut() {
         if let Some(renamed) = revisions.renames.get(declaring_file) {
             declaring_file.clone_from(renamed);
         }
