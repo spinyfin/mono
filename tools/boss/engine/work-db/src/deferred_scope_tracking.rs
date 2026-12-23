@@ -116,3 +116,127 @@ pub(crate) fn covering_tasks(conn: &Connection, work_item_id: &str, finding_id: 
     }
     Ok(tasks)
 }
+
+pub(crate) fn format_record_list(records: &[boss_protocol::ScopeDeferralRecord]) -> String {
+    records
+        .iter()
+        .map(|r| format!("\"{}\"", crate::workitems::truncate_chars(&r.summary, 80)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The part of a choice label that reads as its name in a sentence
+/// (`Confirm: accept the scope disposition` → `Confirm`).
+pub(crate) fn short_label(label: &str) -> &str {
+    label.split(':').next().unwrap_or(label).trim()
+}
+
+pub(crate) fn build_confirm_and_reject_effects(
+    records: &[boss_protocol::ScopeDeferralRecord],
+    accept: &str,
+    fix: &str,
+) -> (String, Option<String>) {
+    let (accept, fix) = (short_label(accept), short_label(fix));
+    if records.is_empty() {
+        return (
+            format!("Choosing \"{accept}\" drops this work; nothing will be filed."),
+            Some(format!(
+                "Choosing \"{fix}\" resumes the revision to fix the finding in this PR."
+            )),
+        );
+    }
+    let is_existing = |record: &&boss_protocol::ScopeDeferralRecord| {
+        record
+            .status
+            .as_deref()
+            .is_some_and(|status| status.starts_with("existing task,"))
+    };
+    let existing: Vec<boss_protocol::ScopeDeferralRecord> = records.iter().filter(is_existing).cloned().collect();
+    let owned: Vec<boss_protocol::ScopeDeferralRecord> = records.iter().filter(|r| !is_existing(r)).cloned().collect();
+    let candidates: Vec<boss_protocol::ScopeDeferralRecord> = owned
+        .iter()
+        .filter(|record| record.id.starts_with("cand_"))
+        .cloned()
+        .collect();
+    let tracked: Vec<boss_protocol::ScopeDeferralRecord> = owned
+        .iter()
+        .filter(|record| !record.id.starts_with("cand_"))
+        .cloned()
+        .collect();
+
+    if owned.is_empty() {
+        let list = format_record_list(&existing);
+        return (
+            format!("Tracked in {list}. Choosing \"{accept}\" leaves the existing task in place."),
+            Some(format!(
+                "Choosing \"{fix}\" resumes the revision to fix this finding. Independently owned tasks remain open."
+            )),
+        );
+    }
+    if existing.is_empty() && tracked.is_empty() {
+        let list = format_record_list(&candidates);
+        return (
+            format!(
+                "Saved for consideration in {list}. Choosing \"{accept}\" keeps these records; this saved work is not a scheduled task."
+            ),
+            Some(format!(
+                "Choosing \"{fix}\" removes this PR's deferral and resumes the revision. Saved work shared with another PR stays available to that PR."
+            )),
+        );
+    }
+    if existing.is_empty() && candidates.is_empty() {
+        let list = format_record_list(&tracked);
+        let pronoun = if tracked.len() == 1 { "it" } else { "them" };
+        let confirm_effect = format!("Tracked in {list}. Choosing \"{accept}\" leaves {pronoun} tracked.");
+        let reject_effect = format!(
+            "Choosing \"{fix}\" archives {list} with the reason recorded and resumes the revision to fix the finding in this PR."
+        );
+        return (confirm_effect, Some(reject_effect));
+    }
+
+    let mut confirm_parts = Vec::new();
+    let mut reject_clauses = Vec::new();
+    if !tracked.is_empty() {
+        let tracked_list = format_record_list(&tracked);
+        let pronoun = if tracked.len() == 1 { "it" } else { "them" };
+        confirm_parts.push(format!(
+            "Tracked in {tracked_list}. Choosing \"{accept}\" leaves {pronoun} tracked."
+        ));
+        reject_clauses.push(format!("archives {tracked_list} with the reason recorded"));
+    }
+    if !candidates.is_empty() {
+        let cand_list = format_record_list(&candidates);
+        confirm_parts.push(format!(
+            "Saved for consideration in {cand_list}. Choosing \"{accept}\" keeps these records; this saved work is not a scheduled task."
+        ));
+        reject_clauses.push(format!("removes this PR's deferral for {cand_list}"));
+    }
+    if !existing.is_empty() {
+        let existing_list = format_record_list(&existing);
+        let (noun, pronoun) = if existing.len() == 1 {
+            ("task", "it")
+        } else {
+            ("tasks", "them")
+        };
+        confirm_parts.push(format!(
+            "Covered by existing {noun} {existing_list}. Choosing \"{accept}\" leaves {pronoun} in place."
+        ));
+    }
+    let mut reject_effect = format!(
+        "Choosing \"{fix}\" {} and resumes the revision to fix the finding in this PR.",
+        reject_clauses.join(" and ")
+    );
+    if !candidates.is_empty() {
+        reject_effect.push_str(" Saved work shared with another PR stays available to that PR.");
+    }
+    if !existing.is_empty() {
+        let existing_list = format_record_list(&existing);
+        let (noun, verb) = if existing.len() == 1 {
+            ("task", "remains")
+        } else {
+            ("tasks", "remain")
+        };
+        reject_effect.push_str(&format!(" Independently owned {noun} {existing_list} {verb} open."));
+    }
+    (confirm_parts.join(" "), Some(reject_effect))
+}

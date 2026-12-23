@@ -1168,3 +1168,42 @@ fn evidence_display_preserves_citations_and_replaces_only_complete_record_ids() 
         assert!(shown.contains("candidate_tasks.rs:150; the guard is kept at foo.rs:12."));
     }
 }
+
+#[test]
+fn mixed_scope_records_describe_owned_archival_candidate_removal_and_existing_tasks() {
+    let record = |id: &str, summary: &str, status: Option<&str>| ScopeDeferralRecord {
+        id: id.into(),
+        work_item_id: "task_origin".into(),
+        summary: summary.into(),
+        status: status.map(str::to_owned),
+    };
+    let existing = record("task_existing", "Existing owner task", Some("existing task, todo"));
+    let followup = record("task_followup", "Chain follow-up", Some("todo"));
+    let candidate = record("cand_saved", "Saved remainder", Some("candidate, unreviewed"));
+
+    let (confirm, reject) =
+        build_confirm_and_reject_effects(&[existing.clone(), followup.clone()], SCOPE_ACCEPT, SCOPE_FIX);
+    let reject = reject.unwrap();
+    assert!(confirm.contains("Tracked in \"Chain follow-up\""));
+    assert!(confirm.contains("Covered by existing task \"Existing owner task\""));
+    assert!(reject.contains("archives \"Chain follow-up\" with the reason recorded"));
+    assert!(reject.contains("Independently owned task \"Existing owner task\" remains open."));
+
+    let (confirm, reject) =
+        build_confirm_and_reject_effects(&[candidate.clone(), followup.clone()], SCOPE_ACCEPT, SCOPE_FIX);
+    let reject = reject.unwrap();
+    assert!(confirm.contains("Tracked in \"Chain follow-up\""));
+    assert!(confirm.contains("this saved work is not a scheduled task"));
+    assert!(reject.contains("archives \"Chain follow-up\" with the reason recorded"));
+    assert!(reject.contains("removes this PR's deferral for \"Saved remainder\""));
+    assert!(reject.contains("Saved work shared with another PR stays available to that PR."));
+
+    let (confirm, reject) = build_confirm_and_reject_effects(&[existing, followup, candidate], SCOPE_ACCEPT, SCOPE_FIX);
+    let reject = reject.unwrap();
+    assert!(confirm.contains("Tracked in \"Chain follow-up\""));
+    assert!(confirm.contains("Saved for consideration in \"Saved remainder\""));
+    assert!(confirm.contains("Covered by existing task \"Existing owner task\""));
+    assert!(reject.contains("archives \"Chain follow-up\" with the reason recorded"));
+    assert!(reject.contains("removes this PR's deferral for \"Saved remainder\""));
+    assert!(reject.contains("Independently owned task \"Existing owner task\" remains open."));
+}

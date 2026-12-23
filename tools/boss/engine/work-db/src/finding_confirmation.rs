@@ -2388,19 +2388,7 @@ fn build_gives_up_summary(
     }
 }
 
-fn format_record_list(records: &[ScopeDeferralRecord]) -> String {
-    records
-        .iter()
-        .map(|r| format!("\"{}\"", crate::workitems::truncate_chars(&r.summary, 80)))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// The part of a choice label that reads as its name in a sentence
-/// (`Confirm: accept the scope disposition` → `Confirm`).
-fn short_label(label: &str) -> &str {
-    label.split(':').next().unwrap_or(label).trim()
-}
+use crate::deferred_scope_tracking::{build_confirm_and_reject_effects, short_label};
 
 /// The `(accept, fix)` labels actually offered on a single-choice card.
 fn offered_labels(answer_type: &OperatorAnswerType) -> (String, String) {
@@ -2413,52 +2401,6 @@ fn offered_labels(answer_type: &OperatorAnswerType) -> (String, String) {
         accept.map_or_else(|| LEGACY_CONFIRM_SCOPE.to_owned(), String::clone),
         fix.map_or_else(|| LEGACY_REJECT_SCOPE.to_owned(), String::clone),
     )
-}
-
-fn build_confirm_and_reject_effects(
-    records: &[ScopeDeferralRecord],
-    accept: &str,
-    fix: &str,
-) -> (String, Option<String>) {
-    let (accept, fix) = (short_label(accept), short_label(fix));
-    if records.is_empty() {
-        return (
-            format!("Choosing \"{accept}\" drops this work; nothing will be filed."),
-            Some(format!(
-                "Choosing \"{fix}\" resumes the revision to fix the finding in this PR."
-            )),
-        );
-    }
-    let list = format_record_list(records);
-    if records.iter().any(|record| {
-        record
-            .status
-            .as_deref()
-            .is_some_and(|status| status.starts_with("existing task,"))
-    }) {
-        return (
-            format!("Tracked in {list}. Choosing \"{accept}\" leaves the existing task in place."),
-            Some(format!(
-                "Choosing \"{fix}\" resumes the revision to fix this finding. Independently owned tasks remain open."
-            )),
-        );
-    }
-    if records.iter().any(|record| record.id.starts_with("cand_")) {
-        return (
-            format!(
-                "Saved for consideration in {list}. Choosing \"{accept}\" keeps these records; this saved work is not a scheduled task."
-            ),
-            Some(format!(
-                "Choosing \"{fix}\" removes this PR's deferral and resumes the revision. Saved work shared with another PR stays available to that PR."
-            )),
-        );
-    }
-    let pronoun = if records.len() == 1 { "it" } else { "them" };
-    let confirm_effect = format!("Tracked in {list}. Choosing \"{accept}\" leaves {pronoun} tracked.");
-    let reject_effect = format!(
-        "Choosing \"{fix}\" archives {list} with the reason recorded and resumes the revision to fix the finding in this PR."
-    );
-    (confirm_effect, Some(reject_effect))
 }
 
 fn format_owed_list_annotating_unverified_claims(

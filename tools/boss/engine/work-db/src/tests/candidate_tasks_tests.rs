@@ -1674,4 +1674,17 @@ fn owner_rejection_clears_all_shared_deferred_scope_notices() {
         notice.kind == "deferred_scope_candidate_notice"
             && matches!(notice.work_item_id.as_ref(), Some(origin) if origin == &first.id || origin == &second.id)
     }));
+    db.restore_candidate(&id).unwrap();
+    for origin in [&first.id, &second.id] {
+        assert!(
+            db.get_work_tree(&product.id)
+                .unwrap()
+                .attention_items
+                .iter()
+                .any(|notice| {
+                    notice.kind == "deferred_scope_candidate_notice" && notice.work_item_id.as_ref() == Some(origin)
+                }),
+            "restoring rejected candidate must restore origin notice on {origin}"
+        );
+    }
 }

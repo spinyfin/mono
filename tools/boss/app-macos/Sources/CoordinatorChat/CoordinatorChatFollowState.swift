@@ -16,28 +16,17 @@ final class CoordinatorChatFollowState {
     private(set) var pinVersion = 0
     private(set) var isFollowing = true
     private(set) var isBottomVisible = true
-    /// Observed, coalesced user-scroll state for rendering.
-    ///
-    /// AppKit delivers a mouse-wheel burst as one live-scroll session, but
-    /// SwiftUI can commit an interacting/idle phase pair for every wheel
-    /// event once the events arrive far enough apart (for example on a loaded
-    /// CI worker). Views must not invalidate on that phase jitter, so the
-    /// observed flag changes once at the start of a burst and once after the
-    /// burst has been quiet for `userScrollEndGrace`.
-    private(set) var isUserScrolling = false
     @ObservationIgnored private(set) var repinnedFromUnpinned = false
     /// Distance from the top of the scroll document (`offsetY == 0`) within
     /// which an unpinned reader triggers top-of-scroll history pagination.
     static let topLoadThreshold: CGFloat = 200
 
-    /// Synchronous user-scroll state used by the intent state machine.
-    ///
-    /// This stays independent of the coalesced observation state above so
-    /// geometry and phase callbacks always reason about the current gesture.
+    /// Synchronous user-scroll state used by the intent state machine and
+    /// prepend anchoring so callbacks always reason about the current gesture.
     @ObservationIgnored private(set) var isUserScrollInProgress = false
     // Pixel offsets and estimated row heights only feed the intent state
     // machine. They are not observed, so a layout pass does not invalidate
-    // views that read isFollowing or isUserScrolling.
+    // views that read isFollowing.
     @ObservationIgnored var layoutChanged: (@MainActor () -> Void)?
     @ObservationIgnored var onNearTop: (@MainActor () -> Void)?
     @ObservationIgnored var clearPrependAnchor: (@MainActor () -> Void)?
@@ -47,14 +36,6 @@ final class CoordinatorChatFollowState {
     @ObservationIgnored private var liveScrollGeometry: CoordinatorChatScrollGeometry?
     @ObservationIgnored private var isNativeLiveScrolling = false
     @ObservationIgnored private var sawPrePhaseClipJump = false
-    @ObservationIgnored private var userScrollEndWork: DispatchWorkItem?
-
-    /// Quiet interval after the last non-idle phase before the observed
-    /// user-scroll state returns to false. Long enough to span a complete
-    /// mouse-wheel burst delivered as separate interacting/idle pairs on a
-    /// loaded main thread, short enough that a genuinely new gesture starts
-    /// its own session.
-    private static let userScrollEndGrace: TimeInterval = 1.0
 
     @ObservationIgnored private var catchUpScheduled = false
     @ObservationIgnored private var pendingScroll: (@MainActor () -> Void)?
@@ -74,7 +55,7 @@ final class CoordinatorChatFollowState {
 
     func trace(_ event: @autoclosure () -> String) {
         guard Self.traceEnabled else { return }
-        let line = "CHAT_SCROLL \(event()) following=\(isFollowing) user=\(isUserScrolling) native=\(isNativeLiveScrolling) offset=\(geometry?.offsetY ?? -1) bottom=\(geometry?.bottomOffset ?? -1)"
+        let line = "CHAT_SCROLL \(event()) following=\(isFollowing) user=\(isUserScrollInProgress) native=\(isNativeLiveScrolling) offset=\(geometry?.offsetY ?? -1) bottom=\(geometry?.bottomOffset ?? -1)"
         Self.emitTrace(line)
     }
 
@@ -287,32 +268,8 @@ final class CoordinatorChatFollowState {
 
     private func setUserScrolling(_ value: Bool) {
         guard isUserScrollInProgress != value else { return }
-        isUserScrollInProgress = value
-        userScrollEndWork?.cancel()
-        userScrollEndWork = nil
-        if value {
-            updateObservedUserScrolling(true)
-            return
-        }
-        // Coalesce the observed end of the gesture. A discrete wheel burst can
-        // arrive as many interacting/idle pairs; only the burst's start and
-        // its quiet end should invalidate views.
-        let work = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.userScrollEndWork = nil
-                self.updateObservedUserScrolling(false)
-            }
-        }
-        userScrollEndWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.userScrollEndGrace, execute: work)
-    }
-
-    private func updateObservedUserScrolling(_ value: Bool) {
-        guard isUserScrolling != value else { return }
         trace("userScrolling -> \(value)")
-        renderProbe?.followStateUpdates += 1
-        isUserScrolling = value
+        isUserScrollInProgress = value
     }
 
     // Commit only the latest requested follow outside the view update, and
