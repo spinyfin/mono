@@ -424,6 +424,20 @@ pub(crate) fn driver_occupancy(conn: &Connection, driver: &str, exclude: Option<
     Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
 }
 
+/// Every execution [`driver_occupancy`] counts for a capped driver, by id.
+pub(crate) fn slot_holders(conn: &Connection) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT id, driver FROM work_executions
+          WHERE driver IN (?1, ?2) AND status IN ({LIVE_DRIVER_STATUSES})"
+    ))?;
+    let holders = stmt
+        .query_map(params![DRIVER_SLUG_KIRO, DRIVER_SLUG_BEDROCK], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(holders)
+}
+
 /// Live Kiro sessions that consume the credit-rate budget.
 pub(crate) fn kiro_occupancy(conn: &Connection, exclude: Option<&str>) -> Result<u32> {
     driver_occupancy(conn, DRIVER_SLUG_KIRO, exclude)
