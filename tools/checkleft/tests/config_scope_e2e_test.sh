@@ -99,13 +99,9 @@ run_in_repo() {
   local repo="$1"
   shift
   # Bazel sh_test uses a clean tmpdir; env -i keeps host CI vars from leaking in.
-  env -i PATH="$PATH" HOME="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" GIT_CONFIG_NOSYSTEM=1 \
+  (cd "$repo" && env -i PATH="$PATH" HOME="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" GIT_CONFIG_NOSYSTEM=1 \
     CHECKLEFT_CWASM_CACHE_DIR="${TEST_SRCDIR}/${CHECKLEFT_PRECOMPILED_CWASM_DIR}" "$@" \
-    python3 -c '
-import os, subprocess, sys
-repo = sys.argv[1]
-sys.exit(subprocess.call(["bin/checkleft", "run"], cwd=repo))
-' "$repo"
+    bin/checkleft run)
 }
 
 # --- Case 1: root CHECKS.yaml config-only rule change (PR + merge_group) ----

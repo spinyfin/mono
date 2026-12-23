@@ -1,5 +1,6 @@
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@mono_crates_rs//checkleft:data.bzl", "all_crate_deps")
+load("@rules_python//python:py_test.bzl", "py_test")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/checkleft/musl:transition.bzl", "musl_binary")
@@ -571,16 +572,16 @@ sh_test(
     },
 )
 
-sh_test(
+py_test(
     name = "config_scope_matrix_test",
     size = "small",
-    srcs = ["tests/config_scope_matrix_test.sh"],
+    srcs = ["tests/config_scope_matrix_test.py"],
     data = [
-        "tests/config_scope_matrix_test.py",
         ":checkleft",
         ":precompiled_cwasm",
     ],
     env = {
         "CHECKLEFT_PRECOMPILED_CWASM_DIR": "$(rlocationpath :precompiled_cwasm)",
     },
+    main = "tests/config_scope_matrix_test.py",
 )

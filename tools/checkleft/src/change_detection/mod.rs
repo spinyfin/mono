@@ -135,32 +135,33 @@ pub fn resolve_change_plan(env: &CiEnvironment, vcs: &Vcs, overrides: &ChangeOve
             .buildkite_merge_queue_base_commit
             .as_deref()
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| ChangesetUndetermined {
-                reason: EmptyReason::NoMergeBase,
-                detail: Some("native Buildkite merge_group requires BUILDKITE_MERGE_QUEUE_BASE_COMMIT".to_owned()),
+            .ok_or_else(|| {
+                merge_group_base_undetermined("native Buildkite merge_group requires BUILDKITE_MERGE_QUEUE_BASE_COMMIT")
             })?;
-        anyhow::ensure!(
-            matches!(base.len(), 40 | 64) && base.bytes().all(|b| b.is_ascii_hexdigit()),
-            "BUILDKITE_MERGE_QUEUE_BASE_COMMIT must be a full commit SHA"
-        );
-        let prober = head_prober_for(kind, root);
-        if prober.resolve(base).is_none() {
-            let status = std::process::Command::new("git")
-                .args(["fetch", "--no-tags", "origin", base])
-                .current_dir(root)
-                .status()?;
-            anyhow::ensure!(
-                status.success(),
-                "cannot fetch BUILDKITE_MERGE_QUEUE_BASE_COMMIT {base}"
+        if !matches!(base.len(), 40 | 64) || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(
+                merge_group_base_undetermined("BUILDKITE_MERGE_QUEUE_BASE_COMMIT must be a full commit SHA").into(),
             );
         }
-        anyhow::ensure!(
-            ensure_history(root, kind, base, &Scenario::Local)?,
-            "BUILDKITE_MERGE_QUEUE_BASE_COMMIT {base} is unreachable after deepening history"
-        );
-        let base_sha = prober.resolve(base).ok_or_else(|| ChangesetUndetermined {
-            reason: EmptyReason::NoMergeBase,
-            detail: Some(format!("BUILDKITE_MERGE_QUEUE_BASE_COMMIT {base} is unreachable")),
+        let prober = head_prober_for(kind, root);
+        if prober.resolve(base).is_none() && !shallow::fetch_origin_commit(root, kind, base)? {
+            return Err(merge_group_base_undetermined(format!(
+                "cannot fetch BUILDKITE_MERGE_QUEUE_BASE_COMMIT {base}"
+            ))
+            .into());
+        }
+        // Native merge_group needs an arbitrary batch-base SHA that can sit
+        // many commits behind HEAD. Scenario::MergeQueue only deepens by 1
+        // for HEAD^1; Local uses the deepen-until-reachable ladder, which is
+        // the right semantics for a named SHA.
+        if !ensure_history(root, kind, base, &Scenario::Local)? {
+            return Err(merge_group_base_undetermined(format!(
+                "BUILDKITE_MERGE_QUEUE_BASE_COMMIT {base} is unreachable after deepening history"
+            ))
+            .into());
+        }
+        let base_sha = prober.resolve(base).ok_or_else(|| {
+            merge_group_base_undetermined(format!("BUILDKITE_MERGE_QUEUE_BASE_COMMIT {base} is unreachable"))
         })?;
         return Ok(ChangePlan::Scoped { base_sha, scenario });
     }
@@ -229,6 +230,13 @@ pub fn resolve_change_plan(env: &CiEnvironment, vcs: &Vcs, overrides: &ChangeOve
             ChangePlan::Empty { reason }
         }
     })
+}
+
+fn merge_group_base_undetermined(detail: impl Into<String>) -> ChangesetUndetermined {
+    ChangesetUndetermined {
+        reason: EmptyReason::NoMergeBase,
+        detail: Some(detail.into()),
+    }
 }
 
 /// Construct the right [`HeadProber`] for the VCS: jj revsets for jj workspaces
@@ -300,6 +308,79 @@ mod tests {
     }
 
     // ── Override precedence ───────────────────────────────────────────────────
+
+    fn auto_overrides() -> ChangeOverrides {
+        ChangeOverrides {
+            all: false,
+            base_ref: None,
+            default_branch: None,
+        }
+    }
+
+    fn native_merge_group_env(base: Option<&str>) -> CiEnvironment {
+        CiEnvironment {
+            buildkite: true,
+            buildkite_github_event: Some("merge_group".to_owned()),
+            buildkite_merge_queue_base_commit: base.map(str::to_owned),
+            ci: true,
+            ..Default::default()
+        }
+    }
+
+    fn assert_merge_group_undetermined(err: &anyhow::Error, needle: &str) {
+        let undetermined = err
+            .downcast_ref::<ChangesetUndetermined>()
+            .unwrap_or_else(|| panic!("expected ChangesetUndetermined, got {err:#}"));
+        assert_eq!(undetermined.reason, EmptyReason::NoMergeBase);
+        let detail = undetermined.detail.as_deref().unwrap_or_default();
+        assert!(detail.contains(needle), "detail must mention `{needle}`: {detail}");
+    }
+
+    #[test]
+    fn native_merge_group_uses_local_base_commit() {
+        let (_tmp, vcs) = make_repo_two_commits();
+        let first = {
+            let out = Command::new("git")
+                .args(["rev-parse", "HEAD^1"])
+                .current_dir(vcs.root())
+                .output()
+                .expect("git rev-parse");
+            String::from_utf8(out.stdout).expect("utf-8").trim().to_owned()
+        };
+        let plan = resolve_change_plan(&native_merge_group_env(Some(&first)), &vcs, &auto_overrides()).unwrap();
+        match plan {
+            ChangePlan::Scoped { base_sha, scenario } => {
+                assert_eq!(base_sha, first);
+                assert_eq!(scenario, Scenario::MergeQueue);
+            }
+            other => panic!("expected Scoped, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn native_merge_group_malformed_sha_is_changeset_undetermined() {
+        let (_tmp, vcs) = make_repo_two_commits();
+        let err = resolve_change_plan(&native_merge_group_env(Some("not-a-sha")), &vcs, &auto_overrides())
+            .expect_err("malformed SHA must not become a generic error");
+        assert_merge_group_undetermined(&err, "full commit SHA");
+    }
+
+    #[test]
+    fn native_merge_group_unfetchable_sha_is_changeset_undetermined() {
+        let (_tmp, vcs) = make_repo_two_commits();
+        let missing = "f".repeat(40);
+        let err = resolve_change_plan(&native_merge_group_env(Some(&missing)), &vcs, &auto_overrides())
+            .expect_err("unfetchable SHA must not become a generic error");
+        assert_merge_group_undetermined(&err, "cannot fetch");
+    }
+
+    #[test]
+    fn native_merge_group_missing_env_is_changeset_undetermined() {
+        let (_tmp, vcs) = make_repo_two_commits();
+        let err = resolve_change_plan(&native_merge_group_env(None), &vcs, &auto_overrides())
+            .expect_err("missing merge-group base must not become a generic error");
+        assert_merge_group_undetermined(&err, "BUILDKITE_MERGE_QUEUE_BASE_COMMIT");
+    }
 
     #[test]
     fn override_all_returns_plan_all() {

@@ -179,11 +179,15 @@ class ConfigScopeTests(unittest.TestCase):
         self.assert_violation(self.run_checks(env), 'untouched.txt')
         del env['BUILDKITE_MERGE_QUEUE_BASE_COMMIT']
         missing = self.run_checks(env)
-        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(missing.returncode, 3, missing.stdout + missing.stderr)
         self.assertIn('BUILDKITE_MERGE_QUEUE_BASE_COMMIT', missing.stderr)
+        env['BUILDKITE_MERGE_QUEUE_BASE_COMMIT'] = 'not-a-sha'
+        malformed = self.run_checks(env)
+        self.assertEqual(malformed.returncode, 3, malformed.stdout + malformed.stderr)
+        self.assertIn('full commit SHA', malformed.stderr)
         env['BUILDKITE_MERGE_QUEUE_BASE_COMMIT'] = 'f' * 40
         unreachable = self.run_checks(env)
-        self.assertNotEqual(unreachable.returncode, 0)
+        self.assertEqual(unreachable.returncode, 3, unreachable.stdout + unreachable.stderr)
         self.assertIn('base', unreachable.stderr.lower())
 
     def test_native_shallow_fetch(self):
