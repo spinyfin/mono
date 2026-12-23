@@ -445,10 +445,6 @@ fn describe_populate_outcome(outcome: &PopulateOutcome, recovery_enabled: bool) 
                 tasks.join(", ")
             ),
         ),
-        PopulateOutcome::NoBreakdown => (
-            outcome.tag().to_owned(),
-            "The design doc has no implementation task-breakdown section. No tasks were created.".to_owned(),
-        ),
         PopulateOutcome::EmptyBreakdown => (
             outcome.tag().to_owned(),
             "A breakdown section was found but no tasks were extracted from it.".to_owned(),
@@ -456,7 +452,7 @@ fn describe_populate_outcome(outcome: &PopulateOutcome, recovery_enabled: bool) 
         PopulateOutcome::RejectedTooMany { count, max } => (
             outcome.tag().to_owned(),
             format!(
-                "The planner proposed {count} tasks, over the cap of {max}. The whole proposal was \
+                "The submitted plan has {count} tasks, over the cap of {max}. The whole proposal was \
                  rejected. Split the project, or re-run with --cap {count} (or higher)."
             ),
         ),
@@ -473,10 +469,16 @@ fn describe_populate_outcome(outcome: &PopulateOutcome, recovery_enabled: bool) 
             "The stored project plan was submitted for a different design PR. No tasks were created; inspect the stored plan with `bossctl work project-plan <design-task>` and create the implementation tasks manually (or disable `stored_plan_merge_validation` and re-run `boss project plan <project>` if the stored plan is still accurate)."
                 .to_owned(),
         ),
-        PopulateOutcome::DesignRequested { task_id } => (
-            outcome.tag().to_owned(),
-            format!("No submitted project plan exists. Design task {task_id} owns plan recovery and must submit it with `boss propose project-plan`. No implementation tasks were created. Inspect that design task for dispatch status."),
-        ),
+        PopulateOutcome::DesignRequested { task_id, hold } => {
+            let next = match hold {
+                Some(hold) => format!("No worker will run for it until you {hold}."),
+                None => "Its worker is running or will be scheduled.".to_owned(),
+            };
+            (
+                outcome.tag().to_owned(),
+                format!("No submitted project plan exists. Design task {task_id} owns plan recovery and must submit it with `boss propose project-plan`. No implementation tasks were created. {next}"),
+            )
+        }
         PopulateOutcome::MissingPlan => (
             outcome.tag().to_owned(),
             boss_engine_runtime::populator::missing_plan_message(recovery_enabled).to_owned(),
@@ -493,7 +495,7 @@ fn describe_populate_outcome(outcome: &PopulateOutcome, recovery_enabled: bool) 
                 "Staged {created} task(s) and {edges} edge(s) ({skipped} deduped).{} Run `boss project release \
                  <project>` to begin dispatch.",
                 if *low_confidence {
-                    " Planner flagged LOW CONFIDENCE in this plan — review before releasing."
+                    " The submitted plan is marked LOW CONFIDENCE — review before releasing."
                 } else {
                     ""
                 }
@@ -554,7 +556,7 @@ fn preview_to_event(project_id: String, preview: PreviewOutcome) -> FrontendEven
             let message = format!(
                 "Would stage {created} task(s) and {edges} edge(s).{}",
                 if low_confidence {
-                    " Planner flagged LOW CONFIDENCE in this plan."
+                    " The submitted plan is marked LOW CONFIDENCE."
                 } else {
                     ""
                 }
@@ -666,7 +668,6 @@ mod tests {
                 existing: 3,
                 tasks: vec!["Foundation".into(), "Investigation".into(), "Cleanup".into()],
             },
-            PopulateOutcome::NoBreakdown,
             PopulateOutcome::EmptyBreakdown,
             PopulateOutcome::RejectedTooMany { count: 40, max: 25 },
             PopulateOutcome::RejectedBadGraph {
@@ -698,11 +699,17 @@ mod tests {
     fn design_recovery_response_names_worker_and_submission_verb() {
         let (tag, message) = describe_populate_outcome(&PopulateOutcome::DesignRequested {
             task_id: "design-recovery".into(),
+            hold: None,
         });
         assert_eq!(tag, "design_requested");
         assert!(message.contains("design-recovery"));
         assert!(message.contains("boss propose project-plan"));
         assert!(message.contains("No implementation tasks were created"));
+        let (_, held) = describe_populate_outcome(&PopulateOutcome::DesignRequested {
+            task_id: "design-recovery".into(),
+            hold: Some("start it".into()),
+        });
+        assert!(held.contains("No worker will run for it until you start it."));
     }
 
     // --- describe_populate_outcome: interpolated values -------------------
@@ -825,7 +832,7 @@ mod tests {
                 tasks: vec!["Foundation".into(), "Investigation".into()],
             },
             PreviewOutcome::Terminal {
-                outcome: PopulateOutcome::NoBreakdown,
+                outcome: PopulateOutcome::EmptyBreakdown,
                 message: "no breakdown".to_owned(),
             },
             PreviewOutcome::Valid {

@@ -1007,19 +1007,18 @@ fn build_qa_brief(group: &AttentionGroup, answered: &[&Attention], file_count_by
 }
 
 /// Insert a fresh `kind = 'design'` task seeded with the answered-questions
-/// brief. Used when a question group's source doc has already merged, so a
-/// revision (which needs an open PR) is impossible: a new design task opens a
-/// new PR instead. Mirrors [`insert_design_task_for_project_in_tx`] but
+/// brief. Used for follow-on design work, such as answered questions on an
+/// already merged doc (a revision needs an open PR, so a new design task opens
+/// a new one) or recovery of a missing project plan. Mirrors [`insert_design_task_for_project_in_tx`] but
 /// carries a real description, a normal ordinal (the project's original
-/// design task occupies ordinal 0), and `created_via = attention`.
-fn insert_seeded_design_task_in_tx(
+/// design task occupies ordinal 0), and the caller's `created_via`.
+pub(crate) fn insert_seeded_design_task_in_tx(
     conn: &Connection,
     product_id: &str,
     project_id: &str,
     name: &str,
     description: &str,
-    actor: &str,
-    provenance: Option<&str>,
+    (created_via, actor, provenance): (&str, &str, Option<&str>),
 ) -> Result<Task> {
     let id = next_id("task");
     let now = now_string();
@@ -1036,7 +1035,7 @@ fn insert_seeded_design_task_in_tx(
             .description(description)
             .ordinal(ordinal)
             .created_at(&now)
-            .created_via(CREATED_VIA_ATTENTION)
+            .created_via(created_via)
             .short_id(short_id)
             .build(),
         crate::task_status_audit::WriteAttribution { actor, provenance },
@@ -1170,7 +1169,14 @@ fn action_question_group(
         .unwrap_or(group.association_project_id.as_deref())
     {
         (
-            insert_seeded_design_task_in_tx(conn, &group.product_id, project_id, &name, &brief, actor, provenance)?,
+            insert_seeded_design_task_in_tx(
+                conn,
+                &group.product_id,
+                project_id,
+                &name,
+                &brief,
+                (CREATED_VIA_ATTENTION, actor, provenance),
+            )?,
             "design_task",
         )
     } else {
@@ -2661,8 +2667,7 @@ fn seeded_design_creation_response_matches_later_provenance() {
         &project.id,
         "Answered design",
         "Answers",
-        LAST_STATUS_ACTOR_HUMAN,
-        None,
+        (CREATED_VIA_ATTENTION, LAST_STATUS_ACTOR_HUMAN, None),
     )
     .unwrap();
     drop(conn);

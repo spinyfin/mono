@@ -1,5 +1,5 @@
 //! Materialise validated worker-submitted project plans after design merge or
-//! an operator request. Missing plans fail explicitly; this path performs no
+//! an explicit `boss project plan` request. Missing plans fail explicitly; this path performs no
 //! inference or network calls. Claims, validation, staging and audit remain
 //! shared by automatic population and manual retries.
 
@@ -138,8 +138,6 @@ pub enum PopulateOutcome {
     /// The project already has implementation tasks (operator pre-seeded).
     /// Refuse-not-merge; attention item raised.
     SkippedPreSeeded { existing: usize, tasks: Vec<String> },
-    /// The design doc had no task-breakdown section. Clean no-op.
-    NoBreakdown,
     /// A breakdown section was present but yielded no tasks. No-op.
     EmptyBreakdown,
     /// Proposal exceeded the cap; rejected whole (never truncated).
@@ -148,7 +146,7 @@ pub enum PopulateOutcome {
     /// handle. Rejected whole.
     RejectedBadGraph { reason: String },
     /// The design doc's author-declared breakdown failed footprint
-    /// validation, or the planner output did not match those entries.
+    /// validation, or the validated output did not match those entries.
     RejectedInvalidBreakdown { reason: String },
     /// The stored project plan was submitted for a different design PR than
     /// the one currently bound to the design task.
@@ -156,7 +154,8 @@ pub enum PopulateOutcome {
     /// No worker-submitted plan exists. No implementation tasks were created.
     MissingPlan,
     /// An existing or newly created design worker owns the missing plan.
-    DesignRequested { task_id: String },
+    /// `hold` says what has to happen before that worker runs, if anything.
+    DesignRequested { task_id: String, hold: Option<String> },
     /// A validated plan could not be applied transactionally.
     PlannerFailed { detail: String },
     /// Tasks were created (staged, `autostart = false`) and graph-wired.
@@ -178,7 +177,6 @@ impl PopulateOutcome {
         match self {
             PopulateOutcome::SkippedAlreadyPopulated => "skipped_already_populated",
             PopulateOutcome::SkippedPreSeeded { .. } => "skipped_pre_seeded",
-            PopulateOutcome::NoBreakdown => "no_breakdown",
             PopulateOutcome::EmptyBreakdown => "empty_breakdown",
             PopulateOutcome::RejectedTooMany { .. } => "rejected_too_many",
             PopulateOutcome::RejectedBadGraph { .. } => "rejected_cycle",
@@ -343,9 +341,9 @@ impl Populator {
         kind != TaskKind::Design.as_str() && kind != TaskKind::Revision.as_str()
     }
 
-    /// Resolve a project's `kind = 'design'` task id — every project has
-    /// exactly one, auto-created at `ordinal = 0` when the project is
-    /// created. Used by [`Self::run_operator`] to build the same
+    /// Resolve the design task for a project: the one that submitted the stored
+    /// plan, else the first `kind = 'design'` task (the original, auto-created
+    /// at `ordinal = 0` with the project). Used by [`Self::run_operator`] to build the same
     /// [`PopulateContext`] shape the merge trigger builds, so operator-
     /// initiated runs get an attention-item target and a
     /// `planner_runs.design_task_id` audit column just like trigger runs.
@@ -381,9 +379,12 @@ impl Populator {
             && steps.project_plan_worker_recovery_enabled()
             && db.live_planner_run_for_project(project_id)?.is_none()
             && db.project_plan_for_project(project_id)?.is_none()
-            && let Some(task) = db.request_project_plan_worker(project_id)?
+            && let Some(recovery) = db.request_project_plan_worker(project_id, has_existing_tasks)?
         {
-            return Ok(PopulateOutcome::DesignRequested { task_id: task.id });
+            return Ok(PopulateOutcome::DesignRequested {
+                task_id: recovery.task.id,
+                hold: recovery.hold,
+            });
         }
         let project = db.get_project(project_id)?;
         let design_task_id = Self::design_task_id_for_project(db, &project.product_id, project_id)?;
@@ -415,7 +416,7 @@ impl Populator {
 
         let project = db.get_project(project_id)?;
         let product_id = project.product_id.clone();
-        let force = force || Self::approved_plan_allows_existing(db, project_id, None)?;
+        let force = force || Self::plan_allows_existing(db, steps, project_id, None)?;
         let project_tasks = db.list_project_task_briefs(project_id)?;
         let existing_impl = project_tasks
             .iter()
@@ -459,10 +460,11 @@ impl Populator {
         publisher: &dyn ExecutionPublisher,
     ) -> anyhow::Result<PopulateOutcome> {
         let run_id = run.id.as_str();
-        // 2. Approved plans may include existing prerequisites or rows that
-        //    already exist. Let validation check the combined graph and the
-        //    Materializer deduplicate names, just as for an operator retry.
-        let force = force || Self::approved_plan_allows_existing(db, &ctx.project_id, Some(&ctx.design_task_id))?;
+        // 2. Approved plans, and plans recovered by a forced request, may include
+        //    existing prerequisites or rows that already exist. Let validation
+        //    check the combined graph and the Materializer deduplicate names,
+        //    just as for a forced retry.
+        let force = force || Self::plan_allows_existing(db, steps, &ctx.project_id, Some(&ctx.design_task_id))?;
         let project_tasks = db.list_project_task_briefs(&ctx.project_id)?;
         let existing_impl = project_tasks
             .iter()
@@ -544,9 +546,8 @@ impl Populator {
         // 3. Stored structured project plan (deterministic source of truth).
         //    When a design task has submitted a project plan, materialisation
         //    uses ONLY that stored plan once editorial review has approved it —
-        //    never an unapproved plan, and never an LLM fallback that bypasses
-        //    editorial review. Invalid stored plans fail loudly and never fall
-        //    back to LLM document parsing.
+        //    never an unapproved plan. Invalid stored plans fail loudly; there is
+        //    no other source of tasks.
         let stored_plan = match params.design_task_id {
             Some(id) => db.project_plan_for_design_task(id)?,
             None => db.project_plan_for_project(params.project_id)?,
@@ -584,8 +585,7 @@ impl Populator {
     /// Deterministically validate and prepare a stored [`boss_protocol::ProjectPlanRecord`]
     /// for materialisation. Uses the shared rollout policy in [`WorkDb`]:
     /// refuses any unapproved plan when editorial review applies (flag on, or
-    /// an active review event / verdict exists) without calling the LLM
-    /// planner, while allowing flag-off and pre-existing rows on completed
+    /// an active review event / verdict exists), while allowing flag-off and pre-existing rows on completed
     /// designs to materialise deterministically.
     fn attempt_stored_project_plan(
         db: &WorkDb,
@@ -684,7 +684,7 @@ impl Populator {
                         .build(),
                     "Auto-populate failed: could not apply task graph",
                     format!(
-                        "The planner's proposal passed validation but could not be applied \
+                        "The submitted plan passed validation but could not be applied \
                          ({err:#}). No tasks were created (the apply is transactional). Re-run \
                          `boss project plan <project>`."
                     ),
@@ -749,7 +749,7 @@ impl Populator {
                 "Auto-populate: review staged tasks (low confidence)",
                 format!(
                     "Auto-populated {created} staged task(s) and {edges} dependency edge(s) from the \
-                     merged design doc, but the planner flagged **low confidence** in the plan. \
+                     merged design doc, but the submitted plan is marked **low confidence**. \
                      Scrutinise the tasks on the kanban, then run `boss project release <project>` to \
                      begin dispatch (or `boss project unpopulate <project>` to undo)."
                 ),
@@ -857,10 +857,9 @@ pub fn missing_plan_message(recovery_enabled: bool) -> &'static str {
 /// Startup-installed configuration for the auto-populate feature. Held in a
 /// process-wide [`OnceLock`] so the merge-trigger hook (deep in the poller's
 /// call chain, which only has a `&WorkDb`) can enqueue a populate without
-/// threading the provider, cap, and publisher through every poller signature.
+/// threading the policy, cap, and publisher through every poller signature.
 /// Contexts that never [`install`] it — the merge-poller unit tests, non-server
-/// callers — make [`enqueue_from_merge`] a no-op, so no test reaches the
-/// network.
+/// callers — make [`enqueue_from_merge`] a no-op.
 pub struct PopulatorConfig {
     /// Hard cap on tasks per populate.
     pub max_tasks: usize,
@@ -1024,11 +1023,11 @@ mod tests {
     mod recovery_tests;
     mod stored_plan_tests;
 
-    struct PanicIfLlmCalledSteps {
+    struct StoredPlanSteps {
         bg_coordinator_enabled: bool,
     }
 
-    impl PopulatorSteps for PanicIfLlmCalledSteps {
+    impl PopulatorSteps for StoredPlanSteps {
         fn background_coordinator_enabled(&self) -> bool {
             self.bg_coordinator_enabled
         }
@@ -1121,16 +1120,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_plan_materialisation_uses_only_approved_stored_plan_without_calling_llm() {
+    async fn project_plan_materialisation_uses_only_approved_stored_plan() {
         let db = open();
         let (product_id, project_id, design_id) = seed(&db);
         seed_stored_plan(&db, &design_id, "Storage capability", "CLI capability");
 
-        let steps = PanicIfLlmCalledSteps {
+        let steps = StoredPlanSteps {
             bg_coordinator_enabled: true,
         };
 
-        // 1. Pending stored plan is refused without calling the LLM.
+        // 1. Pending stored plan is refused.
         let pending_outcome = Populator::run(
             &db,
             &steps,
@@ -1145,7 +1144,7 @@ mod tests {
         ));
         assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
 
-        // 2. ChangesRequested stored plan is also refused without calling the LLM.
+        // 2. ChangesRequested stored plan is also refused.
         let event = db.get_active_gatekeeper_event_for_item(&design_id).unwrap().unwrap();
         db.mark_gatekeeper_event_evaluating(&event.id, Some("tok-bg")).unwrap();
         let binding = boss_work_db::gatekeeper_guard::GatekeeperBinding {
@@ -1181,7 +1180,7 @@ mod tests {
         ));
         assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
 
-        // 3. Resubmit and approve -> deterministic materialisation succeeds with zero LLM calls.
+        // 3. Resubmit and approve -> deterministic materialisation succeeds.
         seed_stored_plan(&db, &design_id, "Storage slice", "CLI slice");
         let event2 = db.get_active_gatekeeper_event_for_item(&design_id).unwrap().unwrap();
         db.mark_gatekeeper_event_evaluating(&event2.id, Some("tok-bg")).unwrap();
@@ -1252,7 +1251,7 @@ mod tests {
         let (product_id, project_id, design_id) = seed(&db);
         seed_stored_plan_with_flag(&db, &design_id, "Flag-off storage", "Flag-off CLI", false);
 
-        let steps = PanicIfLlmCalledSteps {
+        let steps = StoredPlanSteps {
             bg_coordinator_enabled: false,
         };
         let outcome = Populator::run(
@@ -1286,7 +1285,7 @@ mod tests {
             .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&design_id])
             .unwrap();
 
-        let steps = PanicIfLlmCalledSteps {
+        let steps = StoredPlanSteps {
             bg_coordinator_enabled: true,
         };
         let outcome = Populator::run(
@@ -1402,7 +1401,7 @@ mod tests {
 
         // max_tasks = 2 equals entries.len(); edges that name existing tasks
         // resolve as aliases and must not push validation over the cap.
-        let steps = PanicIfLlmCalledSteps {
+        let steps = StoredPlanSteps {
             bg_coordinator_enabled: false,
         };
         let outcome = Populator::run_operator(&db, &steps, &project_id, 2, true, &RecordingPublisher::default())
@@ -1450,7 +1449,7 @@ mod tests {
 
         // Emergency kill switch: turning background_coordinator OFF must allow
         // deterministic materialisation without any database edit.
-        let steps = PanicIfLlmCalledSteps {
+        let steps = StoredPlanSteps {
             bg_coordinator_enabled: false,
         };
         let outcome = Populator::run(

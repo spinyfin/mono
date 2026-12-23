@@ -1,10 +1,13 @@
 use boss_protocol::ProjectPlanReviewStatus;
 
-use super::{Populator, WorkDb};
+use super::{Populator, PopulatorSteps, WorkDb};
 
 impl Populator {
-    pub(super) fn approved_plan_allows_existing(
+    /// Whether the stored plan may be added to existing implementation tasks:
+    /// it is approved, or its design task was requested by a forced recovery.
+    pub(super) fn plan_allows_existing(
         db: &WorkDb,
+        steps: &dyn PopulatorSteps,
         project_id: &str,
         design_task_id: Option<&str>,
     ) -> anyhow::Result<bool> {
@@ -12,7 +15,12 @@ impl Populator {
             Some(id) => db.project_plan_for_design_task(id)?,
             None => db.project_plan_for_project(project_id)?,
         };
-        Ok(stored.is_some_and(|record| record.review.status == ProjectPlanReviewStatus::Approved))
+        let Some(record) = stored else {
+            return Ok(false);
+        };
+        Ok(record.review.status == ProjectPlanReviewStatus::Approved
+            || (steps.project_plan_worker_recovery_enabled()
+                && db.project_plan_recovery_allows_existing(&record.design_task_id)?))
     }
 
     pub(super) fn pre_seed_task_names(tasks: &[(String, String, String)]) -> Vec<String> {

@@ -14,9 +14,10 @@ use boss_protocol::{
     CREATED_VIA_DEFERRED_SCOPE_PREFIX, CREATED_VIA_DOC_COMMENT_PREFIX, CREATED_VIA_ENGINE_AUTO,
     CREATED_VIA_EXTERNAL_TRACKER_SYNC, CREATED_VIA_FLAG_CLEANUP_PREFIX, CREATED_VIA_GUIDE_COMMENT_PREFIX,
     CREATED_VIA_IDEA_GRADUATION_PREFIX, CREATED_VIA_MAC_APP, CREATED_VIA_MERGE_CONFLICT_PREFIX,
-    CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX, CREATED_VIA_PROGRESSION_PREFIX,
-    CREATED_VIA_UNKNOWN, CreationTrigger, LAST_STATUS_ACTOR_BOSS, Task, TaskKind, WorkProvenance,
-    WorkProvenanceAvailability, WorkProvenanceCreatorKind, WorkProvenancePart, WorkProvenanceSource, short_id_label,
+    CREATED_VIA_PLAN_RECOVERY, CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX,
+    CREATED_VIA_PROGRESSION_PREFIX, CREATED_VIA_UNKNOWN, CreationTrigger, LAST_STATUS_ACTOR_BOSS, Task, TaskKind,
+    WorkProvenance, WorkProvenanceAvailability, WorkProvenanceCreatorKind, WorkProvenancePart, WorkProvenanceSource,
+    short_id_label,
 };
 use rusqlite::{Connection, params};
 
@@ -1864,11 +1865,14 @@ fn try_assemble_human_and_cli(ctx: &AssemblyContext<'_>) -> Option<WorkProvenanc
 }
 
 fn try_assemble_engine_auto(ctx: &AssemblyContext<'_>) -> Option<WorkProvenance> {
-    if ctx.via() != CREATED_VIA_ENGINE_AUTO {
+    if ![CREATED_VIA_ENGINE_AUTO, CREATED_VIA_PLAN_RECOVERY].contains(&ctx.via()) {
         return None;
     }
     let mut draft = ctx.draft(WorkProvenanceCreatorKind::EngineAuto, "Boss engine");
     draft.summary = match ctx.task.kind {
+        TaskKind::Design if ctx.via() == CREATED_VIA_PLAN_RECOVERY => {
+            "Design task created to recover a missing project plan".to_owned()
+        }
         TaskKind::Design => "Automatically created design task for project".to_owned(),
         TaskKind::DesignPostmortem => "Automatically scheduled design postmortem".to_owned(),
         _ => "Created automatically by Boss engine".to_owned(),
