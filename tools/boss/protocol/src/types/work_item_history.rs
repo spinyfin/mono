@@ -106,6 +106,7 @@ history_event_kinds! {
    MergeDeferred,
    MergeEnded,
    MergeRequested,
+   ParkScheduleChanged,
    PrHeadUpdated,
    PrMerged,
    PrOpened,

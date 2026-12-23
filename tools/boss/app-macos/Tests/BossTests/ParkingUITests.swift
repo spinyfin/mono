@@ -167,6 +167,83 @@ final class ParkingUITests: XCTestCase {
         XCTAssertNil(snapshot(model, "open").parked)
     }
 
+    // MARK: - Dated parks
+
+    func testTaskDecodesWakeTime() {
+        let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        let task = client.parseTask(taskPayload(extra: ["parked_at": "1799990000", "parked_until": "1800604800"]))
+        XCTAssertEqual(task?.parkedUntil, "1800604800")
+    }
+
+    func testDatedChipSaysWhenItResumesInLocalTime() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Stockholm")!
+        let wake = now.addingTimeInterval(7 * 86400)
+        let chip = ParkedChipPresentation.make(
+            parkedAt: String(Int(now.timeIntervalSince1970) - 3600),
+            reason: "seven days of builds", viaProject: false, finishingCurrentRun: false, now: now,
+            parkedUntil: String(Int(wake.timeIntervalSince1970)), calendar: calendar
+        )
+        let when = FriendlyDate.format(wake, now: now, calendar: calendar)
+        XCTAssertEqual(chip.text, "Parked · resumes \(when) · seven days of builds")
+        XCTAssertTrue(chip.tooltip.contains("Resumes \(FriendlyDate.absolute(wake, calendar: calendar))"))
+        XCTAssertTrue(chip.tooltip.contains("until then, or until you start it"), chip.tooltip)
+    }
+
+    func testOverdueChipDoesNotPromiseAFutureResume() {
+        let chip = ParkedChipPresentation.make(
+            parkedAt: nil, reason: nil, viaProject: false, finishingCurrentRun: false, now: now,
+            parkedUntil: String(Int(now.timeIntervalSince1970) - 60)
+        )
+        XCTAssertTrue(chip.text.hasPrefix("Parked · was due "), chip.text)
+    }
+
+    func testDatedParkMenuOffersStartChangeAndRemove() {
+        var task = parked(makeTask("t"))
+        task.parkedUntil = "1800604800"
+        let model = makeModel(tasks: [task])
+        XCTAssertEqual(
+            model.parkMenuAction(for: model.task(withID: "t")!),
+            .dated(Date(timeIntervalSince1970: 1_800_604_800))
+        )
+    }
+
+    func testParkUntilSendsTheWakeInstant() {
+        let model = makeModel(tasks: [makeTask("t")])
+        let recorder = installRecorder(on: model)
+        model.requestParkUntil(task: makeTask("t"))
+        XCTAssertEqual(model.pendingParkRequest?.mode, .parkUntil)
+
+        let wake = Date(timeIntervalSince1970: 1_800_604_800)
+        model.submitPark(model.pendingParkRequest!, ParkSubmission(reason: "builds", wakeAt: wake))
+
+        let payload = recorder.value.first
+        XCTAssertEqual(payload?["parked"] as? Bool, true)
+        XCTAssertEqual(payload?["reason"] as? String, "builds")
+        let at = (payload?["wake"] as? [String: String])?["at"]
+        XCTAssertEqual(at.flatMap { FriendlyDate.parse($0) }, wake)
+    }
+
+    func testRemoveDateKeepsTheItemParked() {
+        let model = makeModel(tasks: [])
+        let recorder = installRecorder(on: model)
+        model.removeParkDate(id: "t")
+        XCTAssertEqual(recorder.value.first?["parked"] as? Bool, true)
+        XCTAssertEqual(recorder.value.first?["wake"] as? String, "clear")
+    }
+
+    func testSheetDefaultsToNineTomorrowAcrossAClockChange() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Stockholm")!
+        // Saturday 27 March 2027, the day before the clocks go forward.
+        let saturday = calendar.date(from: DateComponents(year: 2027, month: 3, day: 27, hour: 12))!
+        let wake = ParkWorkItemSheet.defaultWakeAt(now: saturday, calendar: calendar)
+        XCTAssertEqual(
+            calendar.dateComponents([.day, .hour, .minute], from: wake),
+            DateComponents(day: 28, hour: 9, minute: 0)
+        )
+    }
+
     // MARK: - Sidebar
 
     func testSidebarSubtitleAndImageForParkedProject() {
@@ -221,7 +298,7 @@ final class ParkingUITests: XCTestCase {
         model.requestPark(task: makeTask("t"))
         XCTAssertEqual(model.pendingParkRequest, ParkRequest(id: "t", name: "Task t", isProject: false))
 
-        model.submitPark(model.pendingParkRequest!, reason: "not now")
+        model.submitPark(model.pendingParkRequest!, ParkSubmission(reason: "not now"))
 
         XCTAssertNil(model.pendingParkRequest)
         XCTAssertEqual(recorder.value.count, 1)
@@ -230,12 +307,13 @@ final class ParkingUITests: XCTestCase {
         XCTAssertEqual(payload["id"] as? String, "t")
         XCTAssertEqual(payload["parked"] as? Bool, true)
         XCTAssertEqual(payload["reason"] as? String, "not now")
+        XCTAssertNil(payload["wake"])
     }
 
     func testParkWithoutReasonOmitsTheKey() {
         let model = makeModel(tasks: [])
         let recorder = installRecorder(on: model)
-        model.submitPark(ParkRequest(id: "proj_test", name: "P", isProject: true), reason: nil)
+        model.submitPark(ParkRequest(id: "proj_test", name: "P", isProject: true), ParkSubmission())
         XCTAssertNil(recorder.value.first?["reason"])
     }
 

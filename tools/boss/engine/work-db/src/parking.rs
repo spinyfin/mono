@@ -154,9 +154,11 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::executions_runs::CancelExecutionOpts;
+use crate::park_wake::ParkOutcome;
 use crate::parking_reconcile::{self, UnparkReport};
 use boss_protocol::{
-    LAST_STATUS_ACTOR_BOSS, LAST_STATUS_ACTOR_ENGINE, LAST_STATUS_ACTOR_HUMAN, PARKED_VIA_DIRECT, parked_via_project,
+    LAST_STATUS_ACTOR_BOSS, LAST_STATUS_ACTOR_ENGINE, LAST_STATUS_ACTOR_HUMAN, PARKED_VIA_DIRECT, ParkWake,
+    parked_via_project,
 };
 
 pub(super) const MIGRATION_ID: &str = "20261104_0145_task_parking";
@@ -641,31 +643,55 @@ impl WorkDb {
         reason: Option<&str>,
         actor: &str,
     ) -> Result<(WorkItem, UnparkReport)> {
+        self.park_work_item_with_wake(id, parked, reason, None, actor)
+            .map(|outcome| (outcome.item, outcome.report))
+    }
+
+    /// [`Self::park_work_item_reporting`] with an optional change to the wake
+    /// time of a dated park (see [`crate::park_wake`]).
+    pub fn park_work_item_with_wake(
+        &self,
+        id: &str,
+        parked: bool,
+        reason: Option<&str>,
+        wake: Option<&ParkWake>,
+        actor: &str,
+    ) -> Result<ParkOutcome> {
         authorize_actor(actor)?;
         let reason = reason.map(str::trim).filter(|reason| !reason.is_empty());
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
         let now = now_string();
-        let (item, report) = match classify_id(id)? {
+        let (item, report, released_executions) = match classify_id(id)? {
             ItemKind::Task => {
-                let report = set_task_parked(&tx, &mut pending, id, parked, reason, actor, &now)?;
+                let (report, released) =
+                    crate::park_wake::apply_to_task(&tx, &mut pending, id, parked, reason, wake, actor, &now)?;
                 let mut task = query_task(&tx, id).require("task", id)?;
                 project_for_work_item_updated(&tx, &mut task, "park_work_item");
-                (task_to_item(task), report)
+                (task_to_item(task), report, released)
             }
             ItemKind::Project => {
+                anyhow::ensure!(
+                    wake.is_none(),
+                    "only a task or chore can be parked until a date, not a project"
+                );
                 let report = set_project_parked(&tx, &mut pending, id, parked, reason, actor, &now)?;
                 (
                     WorkItem::Project(query_project(&tx, id).require("project", id)?),
                     report,
+                    Vec::new(),
                 )
             }
             ItemKind::Product => bail!("cannot park product {id}: parking applies to tasks, chores and projects"),
             ItemKind::Comment | ItemKind::Comparison => bail!("{id} is not a task, chore or project"),
         };
         commit_and_publish(tx, pending, self.event_bus())?;
-        Ok((item, report))
+        Ok(ParkOutcome {
+            item,
+            report,
+            released_executions,
+        })
     }
 
     /// `UpdateWorkItem` with `parked` set. A parking patch carries nothing else:
@@ -673,17 +699,12 @@ impl WorkDb {
     /// or half-apply beside — an unrelated edit.
     pub(crate) fn apply_parking_patch(&self, id: &str, patch: &WorkItemPatch, actor: &str) -> Result<WorkItem> {
         self.apply_parking_patch_reporting(id, patch, actor)
-            .map(|(item, _report)| item)
+            .map(|outcome| outcome.item)
     }
 
     /// [`Self::apply_parking_patch`] with the un-park report, for the request
     /// handler that schedules the reconciliation sequence.
-    pub fn apply_parking_patch_reporting(
-        &self,
-        id: &str,
-        patch: &WorkItemPatch,
-        actor: &str,
-    ) -> Result<(WorkItem, UnparkReport)> {
+    pub fn apply_parking_patch_reporting(&self, id: &str, patch: &WorkItemPatch, actor: &str) -> Result<ParkOutcome> {
         anyhow::ensure!(
             patch.is_parking_only(),
             "`parked` cannot be combined with other fields in one update: send park and un-park as their own request"
@@ -691,7 +712,13 @@ impl WorkDb {
         let Some(parked) = patch.parked else {
             bail!("`parked_reason` needs `parked`: pass `parked = true` to park with a reason");
         };
-        self.park_work_item_reporting(id, parked, patch.parked_reason.as_deref(), actor)
+        self.park_work_item_with_wake(
+            id,
+            parked,
+            patch.parked_reason.as_deref(),
+            patch.parked_wake.as_ref(),
+            actor,
+        )
     }
 
     /// See [`is_parked`].
@@ -1111,6 +1138,8 @@ mod tests {
         CreateExecutionInput, CreateProjectInput, CreateTaskInput, ExecutionKind, ExecutionStatus, StuckBucket,
     };
 
+    #[path = "dated_park.rs"]
+    mod dated_park;
     #[path = "regressions.rs"]
     mod regressions;
 

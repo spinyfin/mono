@@ -69,9 +69,12 @@ impl TimerWheel {
         self.shared.wake.notify_one();
     }
 
-    /// Schedule (or reschedule) `deadline_id` to fire `delay` from now.
+    /// Schedule (or reschedule) `deadline_id` to fire `delay` from now, by the
+    /// clock the loop sleeps on. That is tokio's, which tests can pause: a
+    /// repeating deadline read off the system clock would fall behind it and
+    /// fire at once, forever.
     pub fn schedule_after(&self, deadline_id: impl Into<String>, delay: Duration) {
-        self.schedule_at(deadline_id, Instant::now() + delay);
+        self.schedule_at(deadline_id, tokio::time::Instant::now().into_std() + delay);
     }
 
     /// Cancel a pending deadline. A no-op if `deadline_id` isn't currently

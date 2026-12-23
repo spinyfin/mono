@@ -492,6 +492,7 @@ fn kind_priority(kind: WorkItemHistoryEventKind) -> u8 {
         WorkItemHistoryEventKind::PrMerged => 19,
         WorkItemHistoryEventKind::WorkItemArchived => 20,
         WorkItemHistoryEventKind::WorkItemRestored => 21,
+        WorkItemHistoryEventKind::ParkScheduleChanged => 22,
     }
 }
 
@@ -994,12 +995,54 @@ fn build_audit_event(
                 return None;
             }
         }
+        "park_schedule" => {
+            let payload: Value = row
+                .new_value
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            let event = payload.get("event").and_then(Value::as_str)?;
+            let title = match event {
+                "scheduled" => "Parked until a date",
+                "changed" => "Wake time changed",
+                "removed" => "Wake time removed",
+                "woken" => "Resumed at the scheduled time",
+                "started_early" => "Parked item started early",
+                "held_by_project" => "Wake time passed while the project is parked",
+                "cancelled" => "Scheduled wake cancelled",
+                _ => return None,
+            };
+            metadata.insert("park_event".into(), json!(event));
+            let mut detail = Vec::new();
+            if let Some(wake_at) = payload.get("wake_at").and_then(Value::as_i64) {
+                metadata.insert("wake_at_epoch_s".into(), json!(wake_at));
+                if let Some(wake_at) = try_format_epoch_iso8601(wake_at) {
+                    detail.push(format!("Wake time: {wake_at}"));
+                }
+            }
+            if let Some(reason) = payload.get("reason").and_then(Value::as_str) {
+                detail.push(format!("Reason: {reason}"));
+            }
+            (
+                WorkItemHistoryEventKind::ParkScheduleChanged,
+                title.to_owned(),
+                (!detail.is_empty()).then(|| detail.join("\n")),
+                None,
+                Vec::new(),
+            )
+        }
         _ => return None,
     };
 
+    // Wake events come from their own table, whose ids restart from one.
+    let source = if row.property == "park_schedule" {
+        "park"
+    } else {
+        "audit"
+    };
     Some(
         WorkItemHistoryEvent::builder()
-            .id(format!("audit:{}", row.id))
+            .id(format!("{source}:{}", row.id))
             .work_item_id(&row.work_item_id)
             .maybe_work_item_short_id(short_id)
             .kind(kind)

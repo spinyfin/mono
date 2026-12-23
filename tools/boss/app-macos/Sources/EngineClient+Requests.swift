@@ -845,9 +845,11 @@ extension EngineClient {
     /// Park (`parked == true`) or un-park a task, chore or project. Its own
     /// request rather than an `update_work_item` patch so the engine applies
     /// the parking-only rules (a park never rides along with another edit).
+    /// `wake` sets, moves or removes the date a parked item resumes on; `nil`
+    /// leaves it as it is.
     /// Returns the request id of the line, or `nil` when it was not sent.
     @discardableResult
-    func sendParkWorkItem(id: String, parked: Bool, reason: String? = nil) -> String? {
+    func sendParkWorkItem(id: String, parked: Bool, reason: String? = nil, wake: ParkWakeChange? = nil) -> String? {
         var payload: [String: Any] = [
             "type": "park_work_item",
             "id": id,
@@ -855,6 +857,9 @@ extension EngineClient {
         ]
         if let reason, !reason.isEmpty {
             payload["reason"] = reason
+        }
+        if let wake {
+            payload["wake"] = wake.wireValue
         }
         return sendLine(payload)
     }

@@ -2144,6 +2144,9 @@ remaining_requests! {
         parked: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// Set, move or remove the date the engine un-parks the item on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake: Option<ParkWake>,
     },
 
     /// Materialise a worker-submitted project plan. When no plan exists, an

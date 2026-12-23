@@ -242,7 +242,7 @@ fn load_audit_rows(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histo
          ORDER BY id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map(params_from_iter(family_ids.iter()), |row| {
             let lower_bound: i64 = row.get(8)?;
             Ok(HistoryAuditRow {
@@ -263,6 +263,7 @@ fn load_audit_rows(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histo
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.extend(crate::park_wake::history_rows(conn, family_ids)?);
     Ok(rows)
 }
 

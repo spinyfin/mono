@@ -1100,6 +1100,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::paired_clients::migrate,
         },
         Migration {
+            id: crate::park_wake::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::park_wake::migrate,
+        },
+        Migration {
             id: "20261108_2100_parking_cancel_provenance".into(),
             legacy_version: None,
             apply: parking_reconcile::migrate_cancel_provenance,

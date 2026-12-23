@@ -975,13 +975,20 @@ pub(super) async fn handle_update_work_item(ctx: Dispatch, req: FrontendRequest)
 /// through the same path, so both requests share one tier rule.
 #[tracing::instrument(name = "park_work_item", level = "debug", skip_all, fields(request_id = %ctx.request_id, item_id = tracing::field::Empty))]
 pub(super) async fn handle_park_work_item(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::ParkWorkItem { id, parked, reason } = req else {
+    let FrontendRequest::ParkWorkItem {
+        id,
+        parked,
+        reason,
+        wake,
+    } = req
+    else {
         unreachable!()
     };
     tracing::Span::current().record("item_id", &id);
     let patch = WorkItemPatch::builder()
         .parked(parked)
         .maybe_parked_reason(reason)
+        .maybe_parked_wake(wake)
         .build();
     apply_work_item_patch(ctx, id, patch, None).await;
 }
@@ -1243,8 +1250,9 @@ pub(super) async fn apply_work_item_patch_from(
         peer_pid,
         ..
     } = ctx;
-    if (patch.parked.is_some() || patch.parked_reason.is_some())
+    if patch.touches_park()
         && let Err(err) = refuse_agent_parking(&server_state, peer_pid)
+            .and_then(|()| park_wake::admit_wake(&server_state, patch.parked_wake.as_ref()))
     {
         send_work_error(&sink, &request_id, &err);
         return;
@@ -1485,10 +1493,13 @@ pub(super) async fn apply_work_item_patch_from(
         // An un-park reports the rows it released, so the reconciliation
         // sequence's background steps can be scheduled from them below.
         let unparking = patch.parked == Some(false);
-        let applied = if patch.parked.is_some() || patch.parked_reason.is_some() {
+        let applied = if patch.touches_park() {
             work_db
                 .apply_parking_patch_reporting(&id, &patch, actor)
-                .map(|(item, report)| (item, Some(report)))
+                .map(|outcome| {
+                    park_wake::release_workers(&server_state, outcome.released_executions);
+                    (outcome.item, Some(outcome.report))
+                })
         } else {
             let basis = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, source).await;
             work_db

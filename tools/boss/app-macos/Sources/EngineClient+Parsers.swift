@@ -276,6 +276,7 @@ extension EngineClient {
             parkedBy: payload["parked_by"] as? String,
             parkedReason: payload["parked_reason"] as? String,
             parkedVia: payload["parked_via"] as? String,
+            parkedUntil: payload["parked_until"] as? String,
             aiReviewing: (payload["ai_reviewing"] as? Bool) ?? false,
             aiReviewStage: payload["ai_review_stage"] as? String,
             boardFoldedRevision: payload["board_folded_revision"] as? Bool ?? false,

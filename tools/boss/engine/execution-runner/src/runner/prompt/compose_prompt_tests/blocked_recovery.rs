@@ -131,3 +131,39 @@ fn workspace_identity_and_legacy_markers_cannot_claim_recovery() {
         assert!(!prompt.contains("@origin"));
     }
 }
+
+#[test]
+fn the_run_after_a_dated_park_is_told_why_and_how_long_it_waited() {
+    use crate::test_support::{create_test_chore_manual, create_test_product_named};
+    let (_dir, db) = crate::test_support::open_db();
+    let product = create_test_product_named(&db, "parked prompt");
+    let chore = create_test_chore_manual(&db, product.id, "Measure CI speed");
+    let wake = boss_engine_utils::epoch_time::now_epoch_secs() + 7 * 86_400;
+    let until = boss_engine_utils::iso8601::format_epoch_iso8601(wake);
+    db.park_work_item_with_wake(
+        &chore.id,
+        true,
+        Some("needs seven days of builds"),
+        Some(&boss_protocol::ParkWake::At(until.clone())),
+        "human",
+    )
+    .unwrap();
+    assert_eq!(db.wake_due_parks(wake).unwrap().len(), 1);
+
+    let prompt = render(
+        &base_execution(),
+        &db.get_work_item(&chore.id).unwrap(),
+        None,
+        std::path::Path::new("/nonexistent/scratch"),
+    );
+
+    for expected in [
+        "## Parked and resumed",
+        "This item was parked by human at ",
+        &format!("until {until}."),
+        "Reason: needs seven days of builds",
+        "Do not ask again whether to wait",
+    ] {
+        assert!(prompt.contains(expected), "{expected} missing from: {prompt}");
+    }
+}

@@ -1131,6 +1131,11 @@ fn print_park_fields(
     }
 }
 
+/// The wake line of a dated park. Only a task or chore can carry one.
+fn park_until_line(parked_until: Option<&str>) -> Option<String> {
+    parked_until.map(|at| format!("Parked until: {}", format_stored_epoch(at)))
+}
+
 /// Lines `boss task show` prints for a parked row. Empty when the row has
 /// no stamp: a revision born parked from its parent carries its own stamp,
 /// so this is the same projection the list filter uses.
@@ -1241,6 +1246,9 @@ pub(crate) fn print_task_details(title: &str, task: &Task, parent_product: Optio
         task.parked_reason.as_deref(),
         task.parked_via.as_deref(),
     );
+    if let Some(line) = park_until_line(task.parked_until.as_deref()) {
+        println!("{line}");
+    }
     if task.human_driven {
         println!("Human-driven: yes (no agent worker; close with `boss task complete --summary \"…\"`)");
     }

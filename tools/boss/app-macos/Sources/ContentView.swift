@@ -504,7 +504,7 @@ private struct WindowContentView: View, @MainActor Equatable {
             ParkWorkItemSheet(
                 request: request,
                 onCancel: { model.dismissParkRequest() },
-                onPark: { reason in model.submitPark(request, reason: reason) }
+                onPark: { submission in model.submitPark(request, submission) }
             )
         }
         .sheet(isPresented: Binding(

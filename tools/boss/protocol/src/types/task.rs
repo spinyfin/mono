@@ -1052,6 +1052,12 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_via: Option<String>,
 
+    /// When the engine will un-park this row (epoch seconds, decimal string,
+    /// UTC). Only ever set on a row parked directly; `None` for a park with no
+    /// date and for every unparked row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_until: Option<String>,
+
     pub status: TaskStatus,
     pub updated_at: String,
 

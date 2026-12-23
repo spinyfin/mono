@@ -61,6 +61,7 @@ pub(crate) use boss_protocol::IdeaPatch;
 pub(crate) use boss_protocol::LinkExternalRefInput;
 pub(crate) use boss_protocol::ListDependenciesInput;
 pub(crate) use boss_protocol::OrgAuthState;
+pub(crate) use boss_protocol::ParkWake;
 pub(crate) use boss_protocol::PlannerOutput;
 pub(crate) use boss_protocol::PlannerRun;
 pub(crate) use boss_protocol::PrWorkItemMatch;

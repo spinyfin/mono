@@ -101,6 +101,7 @@ enum ComponentCaptureRegistry {
         WorkHistoryComponentScene.scene,
         DoneHistoryComponentScene.scene,
         FriendlyDatesComponentScene.scene,
+        ParkUntilComponentScene.scene,
         FindingDecisionComponentScene.scene,
         ConditionsComponentScene.scene,
         DriverQuotaComponentScene.scene,

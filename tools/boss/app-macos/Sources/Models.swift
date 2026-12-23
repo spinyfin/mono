@@ -216,6 +216,9 @@ struct WorkTask: Identifiable, Hashable {
     var parkedBy: String? = nil
     var parkedReason: String? = nil
     var parkedVia: String? = nil
+    /// Epoch seconds (decimal string) at which the engine resumes a parked
+    /// task by itself. `nil` for a park with no date.
+    var parkedUntil: String? = nil
     /// Engine-resolved review activity, including a held revision's started
     /// batch across reviewer re-admission, consolidation and verdict apply.
     /// First admission to the review pool remains queued.
