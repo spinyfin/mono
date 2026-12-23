@@ -39,8 +39,8 @@ pub mod pr_status {
     use boss_protocol::FrontendRequest;
 
     pub use crate::app::pr_status::{
-        PR_STATUS_REFRESHED_REASON, PrStatusRefreshBudget, announce_from_publication_output,
-        invalidate_unverified_push, parse_published_head,
+        PR_STATUS_REFRESHED_REASON, PrStatusRefreshBudget, PublishedAnnouncement, announce_from_publication_output,
+        invalidate_unverified_push, parse_published_announcement, parse_published_head,
     };
 
     pub async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {

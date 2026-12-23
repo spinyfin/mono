@@ -487,6 +487,106 @@ async fn default_cube_pr_create_output_announces_the_published_head() {
     );
 }
 
+/// Follow-up create output cites the origin PR before the new URL. The
+/// deployed two-line `{url}\nhead {sha}` form must still announce the new
+/// PR's SHA before `boss propose pr-created` binds the work item.
+#[tokio::test]
+async fn cube_pr_create_output_citing_origin_announces_the_published_head_before_bind() {
+    const ORIGIN_URL: &str = "https://github.com/spinyfin/mono/pull/9";
+    let (server_state, _dir) = test_server_state();
+    let (execution_id, chore_id) = spawned_source_capture_worker(&server_state);
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        WorkerEvent::PostToolUse {
+            session_id: "claude-sess-1".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({ "command": "cube pr create --branch b --title t --body-file f" }),
+            tool_response: serde_json::json!({
+                "stdout": format!(
+                    "checkleft: Found in post-merge review of {ORIGIN_URL}\n{SOURCE_CAPTURE_PR_URL}\nhead {head}\n"
+                )
+            }),
+        },
+        Some(execution_id.clone()),
+        None,
+    );
+    dispatch_worker_event_fanout(&server_state, &event).await;
+    assert!(
+        server_state.ci_observations.announced_head(ORIGIN_URL).is_none(),
+        "origin PR must not receive the published SHA"
+    );
+    assert_eq!(
+        server_state
+            .ci_observations
+            .announced_head(SOURCE_CAPTURE_PR_URL)
+            .as_deref(),
+        Some(head)
+    );
+    let published = server_state.work_db.get_work_item(&chore_id).unwrap();
+    let (boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task)) = published else {
+        panic!("expected a task row")
+    };
+    assert!(
+        task.pr_url.is_none(),
+        "announcement must not depend on the work item already being bound"
+    );
+}
+
+/// Grok's Bash `tool_response` carries combined stdout+stderr in
+/// `output_for_prompt` (`exit: N\n` prefix), not Claude's `stdout`. The
+/// launched-driver feed must still announce the two-line `{url}\nhead {sha}`
+/// form when that text also cites an origin PR.
+#[tokio::test]
+async fn grok_cube_pr_create_output_citing_origin_announces_the_published_head() {
+    const ORIGIN_URL: &str = "https://github.com/spinyfin/mono/pull/9";
+    let (server_state, _dir) = test_server_state();
+    let (execution_id, chore_id) = spawned_source_capture_worker(&server_state);
+    server_state
+        .work_db
+        .record_execution_launch_config(&execution_id, "grok", "grok-4.6", None)
+        .unwrap();
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        WorkerEvent::PostToolUse {
+            session_id: "grok-sess-1".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({
+                "command": r#""$CUBE_BIN" pr create --branch b --title t --body-file f"#
+            }),
+            tool_response: serde_json::json!({
+                "type": "Bash",
+                "output_for_prompt": format!(
+                    "exit: 0\ncheckleft: Found in post-merge review of {ORIGIN_URL}\n\
+                     {SOURCE_CAPTURE_PR_URL}\nhead {head}\n\
+                     github: head confirmed, mergeable (merge state clean), waited 0.4s\n"
+                )
+            }),
+        },
+        Some(execution_id.clone()),
+        None,
+    );
+    dispatch_worker_event_fanout(&server_state, &event).await;
+    assert!(
+        server_state.ci_observations.announced_head(ORIGIN_URL).is_none(),
+        "origin PR must not receive the published SHA"
+    );
+    assert_eq!(
+        server_state
+            .ci_observations
+            .announced_head(SOURCE_CAPTURE_PR_URL)
+            .as_deref(),
+        Some(head)
+    );
+    let published = server_state.work_db.get_work_item(&chore_id).unwrap();
+    let (boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task)) = published else {
+        panic!("expected a task row")
+    };
+    assert!(
+        task.pr_url.is_none(),
+        "announcement must not depend on the work item already being bound"
+    );
+}
+
 /// Read-only `gh pr view` output must not become an authoritative head,
 /// even when it contains a SHA-shaped `head` field.
 #[tokio::test]
