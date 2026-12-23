@@ -8,6 +8,17 @@ fn candidate(fleet: &FleetSnapshot, driver: &str) -> Candidate {
     for (slug, state) in &mut fleet.drivers {
         state.enabled = slug == driver;
     }
+    candidate_among_enabled(&fleet, driver)
+}
+
+fn covered(fleet: &FleetSnapshot, driver: &str) -> bool {
+    fleet.drivers[driver]
+        .credit_coverage
+        .as_ref()
+        .is_some_and(DriverCreditCoverage::covers_plan_window)
+}
+
+fn candidate_among_enabled(fleet: &FleetSnapshot, driver: &str) -> Candidate {
     let request = RouteRequest::builder()
         .work_item_id("snapshot-regression")
         .decided_at("2026-12-22T00:00:00Z")
@@ -19,7 +30,7 @@ fn candidate(fleet: &FleetSnapshot, driver: &str) -> Candidate {
                 .build(),
         )
         .build();
-    route(&request, &fleet, &Policy::default())
+    route(&request, fleet, &Policy::default())
         .candidates
         .into_iter()
         .find(|c| c.driver == driver)
@@ -56,9 +67,15 @@ fn funded_exhausted_allowances_route_but_disabled_stale_or_refused_ones_do_not()
     for driver in ["claude", "codex", "agy", "agy-3p"] {
         let flag_driver = if driver == "agy-3p" { "agy" } else { driver };
         let db = open_db();
-        let entry = funded_entry(driver, now - 30);
-        insert(&db, entry.clone());
-        snapshot_now(&db, now, vec![entry]);
+        // One Antigravity probe reports credits for both of its drivers.
+        let mut entries = vec![funded_entry(driver, now - 30)];
+        if driver == "agy" {
+            entries.push(funded_entry("agy-3p", now - 30));
+        }
+        for entry in &entries {
+            insert(&db, entry.clone());
+        }
+        snapshot_now(&db, now, entries);
         let fleet = load_fleet_snapshot(&db, now).unwrap();
         let window = &fleet.drivers[driver].windows[0];
         assert_eq!(window.used_bps, 10_000);
@@ -70,10 +87,11 @@ fn funded_exhausted_allowances_route_but_disabled_stale_or_refused_ones_do_not()
                 IncludedBudget::UsedUp
             }
         );
-        assert!(window.funded_credit_coverage, "{driver}");
+        assert!(covered(&fleet, driver), "{driver}");
         assert_eq!(candidate(&fleet, driver).verdict, Verdict::Chosen, "{driver}");
         if driver == "agy" {
-            assert_ne!(candidate(&fleet, "agy-3p").rejection, Some(Rejection::BudgetStop));
+            assert!(covered(&fleet, "agy-3p"));
+            assert_eq!(candidate(&fleet, "agy-3p").verdict, Verdict::Chosen);
         }
         sql(
             &db,
@@ -82,14 +100,14 @@ fn funded_exhausted_allowances_route_but_disabled_stale_or_refused_ones_do_not()
             ),
         );
         let disabled = load_fleet_snapshot(&db, now).unwrap();
-        assert!(!disabled.drivers[driver].windows[0].funded_credit_coverage);
+        assert!(!covered(&disabled, driver), "{driver}");
         assert_eq!(candidate(&disabled, driver).verdict, Verdict::Rejected);
         sql(
             &db,
             &format!("UPDATE metadata SET value='true' WHERE key='{flag_driver}_credit_aware'"),
         );
         let stale = load_fleet_snapshot(&db, now + 3_601).unwrap();
-        assert!(!stale.drivers[driver].windows[0].funded_credit_coverage);
+        assert!(!covered(&stale, driver), "{driver}");
         assert_eq!(candidate(&stale, driver).verdict, Verdict::Rejected);
         let raw = format!(
             r#"{{"{driver}":{{"provider_message":"credits exhausted","until_epoch_s":{},"source":{{"FailedRun":{{"execution_id":"refused-run"}}}},"reset_reported":true,"refusal_on_credits":true}}}}"#,
@@ -107,6 +125,34 @@ fn funded_exhausted_allowances_route_but_disabled_stale_or_refused_ones_do_not()
             candidate(&load_fleet_snapshot(&db, now).unwrap(), driver).verdict,
             Verdict::Rejected
         );
+    }
+}
+
+#[test]
+fn funded_exhausted_driver_keeps_weight_beside_a_driver_with_free_capacity() {
+    let now = 1_700_000_000;
+    for driver in ["claude", "codex", "agy", "agy-3p"] {
+        let other = if driver == "codex" { "claude" } else { "codex" };
+        let db = open_db();
+        let entry = funded_entry(driver, now - 30);
+        insert(&db, entry.clone());
+        insert(
+            &db,
+            reading(
+                other,
+                now - 30,
+                vec![percent_window("free", 10.0, Some(now + 86_400), true)],
+            ),
+        );
+        snapshot_now(&db, now, vec![entry]);
+        let mut fleet = load_fleet_snapshot(&db, now).unwrap();
+        for (slug, state) in &mut fleet.drivers {
+            state.enabled = slug == driver || slug == other;
+        }
+        assert!(candidate_among_enabled(&fleet, other).weight > 0, "{driver}");
+        let funded = candidate_among_enabled(&fleet, driver);
+        assert_eq!(funded.rejection, None, "{driver}");
+        assert!(funded.weight > 0, "{driver}");
     }
 }
 

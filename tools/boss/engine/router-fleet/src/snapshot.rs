@@ -5,8 +5,8 @@ use std::str::FromStr;
 
 use anyhow::Result;
 use boss_engine_router::{
-    AllowanceId, Band, BurnInterval, DriverState, FleetSnapshot, Hold, IncludedBudget, QuotaWindow, ReviewRole,
-    SampleStatus, WindowRole, WorkContext,
+    AllowanceId, Band, BurnInterval, DriverCreditCoverage, DriverState, FleetSnapshot, Hold, IncludedBudget,
+    QuotaWindow, ReviewRole, SampleStatus, WindowRole, WorkContext,
 };
 use boss_protocol::{
     CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK,
@@ -40,6 +40,7 @@ fn map_fleet_snapshot(inputs: RouterFleetInputs, now_epoch_s: i64) -> FleetSnaps
             (*slug).to_owned(),
             DriverState {
                 enabled: driver_enabled(&inputs, slug),
+                credit_coverage: credit_coverage(&inputs, slug),
                 ..DriverState::default()
             },
         );
@@ -70,6 +71,18 @@ fn driver_enabled(inputs: &RouterFleetInputs, driver: &str) -> bool {
     } else {
         true
     }
+}
+
+/// Work-db stores one effective answer (switch on, observation fresh, credits
+/// usable), so both router fields carry it.
+fn credit_coverage(inputs: &RouterFleetInputs, driver: &str) -> Option<DriverCreditCoverage> {
+    inputs
+        .funded_credit_coverage
+        .get(driver)
+        .map(|&covered| DriverCreditCoverage {
+            enabled: covered,
+            available: covered,
+        })
 }
 
 fn apply_windows_and_burn(drivers: &mut BTreeMap<String, DriverState>, inputs: &RouterFleetInputs, now: i64) {
@@ -116,7 +129,6 @@ fn apply_windows_and_burn(drivers: &mut BTreeMap<String, DriverState>, inputs: &
             } else {
                 IncludedBudget::Available
             };
-            window.funded_credit_coverage = inputs.funded_credit_coverage.get(*slug).copied().unwrap_or(false);
             window.worker_seconds_by_consumer = Some(
                 window
                     .allowance

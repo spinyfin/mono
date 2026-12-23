@@ -353,27 +353,6 @@ fn window_view(
         _ => used_bps >= FULL_WINDOW_BPS,
     };
 
-    if window.funded_credit_coverage
-        && (depleted
-            || matches!(
-                window.included_budget,
-                crate::IncludedBudget::UsedUp | crate::IncludedBudget::InferredUsedUp
-            ))
-    {
-        return Some(AllowanceView {
-            band: CapacityBand::Open,
-            unknown: false,
-            budget_stop: false,
-            stale_capped: false,
-            background_blocked: false,
-            spendable_bps: 0,
-            sustainable_milli: None,
-            occupancy,
-            blocking_reset: BlockingReset::NotBlocked,
-            reason: Some("funded credits cover included budget".into()),
-        });
-    }
-
     let (spendable_bps, mut sustainable_milli) = match (id, used_milli, effective_total_milli) {
         (AllowanceId::KiroPlan, Some(used), Some(total)) => {
             if total == 0 {

@@ -185,10 +185,6 @@ pub struct QuotaWindow {
     #[serde(default)]
     #[builder(default)]
     pub included_budget: IncludedBudget,
-    /// Effective fresh, enabled funded coverage, separate from raw plan readings.
-    #[serde(default)]
-    #[builder(default)]
-    pub funded_credit_coverage: bool,
     /// Per-consumer overlap since this window's observation, including consumers
     /// without their own successful probe. None supports older snapshot callers.
     #[serde(default)]
