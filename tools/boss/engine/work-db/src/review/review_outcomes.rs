@@ -3,10 +3,11 @@
 
 use crate::*;
 use boss_protocol::{
-    ExecutionKind, ProposalState, ReviewFindingDisposition, ReviewFindingOutcome, ReviewOutcomesProposalPayload,
+    ExecutionKind, ProposalState, ReviewChangeOutcome, ReviewFindingDisposition, ReviewFindingOutcome,
+    ReviewOutcomesProposalPayload,
 };
 use rusqlite::Transaction;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
 #[path = "review_outcomes_tests.rs"]
@@ -213,14 +214,19 @@ fn validate_required_changes(
 }
 
 /// Whether a deferral or disposition naming this finding is on record.
+/// An overturned disposition is not a declaration: the owner refused it.
 fn has_declaration(conn: &Connection, work_item_id: &str, finding_id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(
-             SELECT 1 FROM worker_proposals
-             WHERE work_item_id = ?1 AND state IN ('proposed', 'applied')
-               AND ((kind = 'deferred_scope' AND json_extract(payload_json, '$.finding') = ?2)
-                 OR (kind = 'finding_disposition' AND json_extract(payload_json, '$.finding_id') = ?2)))",
-        params![work_item_id, finding_id],
+             SELECT 1 FROM worker_proposals p
+             WHERE p.work_item_id = ?1 AND p.state IN ('proposed', 'applied')
+               AND ((p.kind = 'deferred_scope' AND json_extract(p.payload_json, '$.finding') = ?2)
+                 OR (p.kind = 'finding_disposition'
+                     AND json_extract(p.payload_json, '$.finding_id') = ?2
+                     AND NOT EXISTS (
+                         SELECT 1 FROM pr_review_finding_dispositions d
+                         WHERE d.proposal_id = p.id AND d.owner_answer = ?3))))",
+        params![work_item_id, finding_id, crate::finding_confirmation::ANSWER_OVERTURNED],
         |row| row.get(0),
     )?)
 }
@@ -409,15 +415,42 @@ pub(crate) fn record_description_only_resolutions(tx: &Transaction<'_>, executio
     if latest_outcomes(tx, &assigned.verdict_id, Some(execution_id))?.is_some() {
         return Ok(());
     }
+    let required_by_id = match verdict_payload(tx, &assigned.verdict_id)? {
+        Some(raw) => parse_verdict(&raw)?
+            .findings
+            .into_iter()
+            .filter_map(|finding| {
+                let lines = finding.required_change_lines();
+                finding.id.map(|id| (id, lines))
+            })
+            .collect::<BTreeMap<_, _>>(),
+        None => BTreeMap::new(),
+    };
+    let reason = "resolved by editing the merged origin PR; no remediation commit";
     let outcomes: Vec<ReviewFindingOutcome> = assigned
         .finding_ids
         .iter()
-        .map(|finding_id| ReviewFindingOutcome {
-            finding_id: finding_id.clone(),
-            outcome: ReviewFindingDisposition::NotApplicable,
-            reason: Some("resolved by editing the merged origin PR; no remediation commit".into()),
-            commit_sha: None,
-            changes: Vec::new(),
+        .map(|finding_id| {
+            let required = required_by_id.get(finding_id).map(Vec::as_slice).unwrap_or(&[]);
+            let changes = if required.len() < 2 {
+                Vec::new()
+            } else {
+                (1u32..)
+                    .zip(required)
+                    .map(|(change, _)| ReviewChangeOutcome {
+                        change,
+                        outcome: ReviewFindingDisposition::NotApplicable,
+                        reason: Some(reason.into()),
+                    })
+                    .collect()
+            };
+            ReviewFindingOutcome {
+                finding_id: finding_id.clone(),
+                outcome: ReviewFindingDisposition::NotApplicable,
+                reason: Some(reason.into()),
+                commit_sha: None,
+                changes,
+            }
         })
         .collect();
     let submission = ReviewOutcomesProposalPayload { outcomes };

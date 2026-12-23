@@ -1565,6 +1565,33 @@ mod tests {
     }
 
     #[test]
+    fn batch_reviewer_prompt_uses_required_changes_array_guidance() {
+        let destination = ReviewerReportDestination::builder()
+            .batch_id("rvb_1")
+            .pr_url("https://github.com/org/repo/pull/1")
+            .target_sha("head_1")
+            .phase(boss_protocol::ReviewBatchPhase::PreMerge)
+            .body_path("/tmp/boss-worker-output/exec_1.review-result.json")
+            .build();
+        let prompt = render_batch_reviewer_initial_prompt(
+            "Review change",
+            "Inspect the implementation.",
+            &destination,
+            ReviewScope::Code,
+            None,
+            "org/repo",
+        );
+        assert!(
+            prompt.contains(crate::blocks::REQUIRED_CHANGES_GUIDANCE),
+            "batch leaf prompt must keep the required_changes array guidance:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains(crate::blocks::REQUIRED_CHANGES_IN_DETAIL_GUIDANCE),
+            "batch leaf prompt must not ask for a Required changes list inside detail:\n{prompt}"
+        );
+    }
+
+    #[test]
     fn reviewer_prompt_embeds_engine_flagged_blocks_from_context() {
         let ctx = PrReviewContext {
             pr_number: 753,
