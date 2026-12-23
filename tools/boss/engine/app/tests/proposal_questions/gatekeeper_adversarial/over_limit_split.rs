@@ -1001,6 +1001,15 @@ async fn escalation_for_size_without_worker_split_enacts_two_way_and_three_way_s
         assert_eq!(reply["type"], "gatekeeper_event", "{reply}");
         assert_eq!(reply["detail"]["event"]["disposition"], "answered", "{reply}");
 
+        // The run cancelled to make way for the split is not a failed run to the churn guard.
+        assert!(
+            state
+                .work_db
+                .list_consecutive_unproductive_terminal_execution_ids(&chore.id)
+                .unwrap()
+                .is_empty()
+        );
+
         // Live Run 1 was cancelled; pre-existing question was retired; no owner question remains open.
         assert_eq!(
             state.work_db.get_execution(&run1_id).unwrap().status,

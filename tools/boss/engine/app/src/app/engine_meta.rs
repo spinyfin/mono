@@ -543,6 +543,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::CHURN_GUARD_IGNORES_ACCEPTED_SPLITS_FLAG
+                && let Err(err) = server_state.work_db.set_churn_guard_ignores_accepted_splits(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::MERGE_INTENT_BOARD_FLAG
                 && let Err(err) = server_state.work_db.set_merge_intent_board(enabled)
             {
@@ -1022,6 +1028,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG
                 && let Err(err) = server_state.work_db.set_gatekeeper_over_limit_split_guard(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::CHURN_GUARD_IGNORES_ACCEPTED_SPLITS_FLAG
+                && let Err(err) = server_state.work_db.set_churn_guard_ignores_accepted_splits(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
