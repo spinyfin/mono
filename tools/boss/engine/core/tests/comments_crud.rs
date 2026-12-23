@@ -261,6 +261,9 @@ async fn comment_topic_invalidation_reaches_subscriber() -> Result<()> {
         TopicEventPayload::CoordinatorChat { .. } => {
             panic!("unexpected coordinator chat update on comment topic")
         }
+        TopicEventPayload::WorkerConversation { .. } => {
+            panic!("unexpected worker conversation update on comment topic")
+        }
     }
 
     Ok(())

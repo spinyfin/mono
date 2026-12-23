@@ -101,3 +101,33 @@ fn alternate_only_entry_does_not_enable_dispatch() {
         &acp
     ));
 }
+
+#[test]
+fn every_registered_driver_gives_its_pane_a_readable_conversation() {
+    let registry = DriverRegistry::default();
+    let drivers = registry
+        .drivers
+        .values()
+        .chain(registry.guard_only_drivers.values())
+        .chain(registry.alternate_harnesses.values().flat_map(HashMap::values));
+    for driver in drivers {
+        let descriptor = driver.descriptor();
+        let name = format!("driver '{}' (harness {})", descriptor.name, descriptor.harness);
+        let conversation = driver.pane_conversation("exec_pane").unwrap_or_else(|| {
+            panic!(
+                "{name} declares neither a terminal interface nor a conversation feed; \
+                 override AgentDriver::pane_conversation"
+            )
+        });
+        // An ACP worker sits behind `boss-agent-host`, which prints nothing.
+        let hosted = driver.probe() == crate::ProbeDelivery::AcpPrompt;
+        match conversation {
+            crate::PaneConversation::TerminalInterface => {
+                assert!(!hosted, "{name} is agent-hosted, so its pane has no terminal interface");
+            }
+            crate::PaneConversation::ConversationFeed { journal, .. } => {
+                assert!(journal.is_some(), "{name} declares a feed without a journal to read");
+            }
+        }
+    }
+}

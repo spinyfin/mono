@@ -78,6 +78,22 @@ pub fn pane_capture_topic(run_id: &str) -> String {
     format!("{PANE_CAPTURE_TOPIC_PREFIX}{run_id}")
 }
 
+/// Prefix of the per-run worker conversation topic.
+pub const WORKER_CONVERSATION_TOPIC_PREFIX: &str = "worker_conversation.";
+
+/// Per-run topic carrying [`crate::TopicEventPayload::WorkerConversation`]
+/// updates. Grammar: `worker_conversation.<run_id>`.
+pub fn worker_conversation_topic(run_id: &str) -> String {
+    format!("{WORKER_CONVERSATION_TOPIC_PREFIX}{run_id}")
+}
+
+/// The run a [`worker_conversation_topic`] names, or `None` for any other topic.
+pub fn worker_conversation_topic_run(topic: &str) -> Option<&str> {
+    topic
+        .strip_prefix(WORKER_CONVERSATION_TOPIC_PREFIX)
+        .filter(|run| !run.is_empty())
+}
+
 /// The run a [`pane_capture_topic`] names, or `None` for any other topic.
 pub fn pane_capture_topic_run(topic: &str) -> Option<&str> {
     topic

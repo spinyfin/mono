@@ -550,6 +550,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::VerifyCoordinatorResetRequest { .. } => {
             on_heap(|| coordinator_handoff::handle_verify_coordinator_reset_request(ctx, r))
         }
+        r @ FrontendRequest::WorkerConversation { .. } => {
+            on_heap(|| worker_conversation::handle_worker_conversation(ctx, r))
+        }
         r @ FrontendRequest::WorkerPoolSummary => on_heap(|| engine_meta::handle_worker_pool_summary(ctx, r)),
         r @ FrontendRequest::WorkspacePoolSummary => on_heap(|| engine_meta::handle_workspace_pool_summary(ctx, r)),
         r @ FrontendRequest::WriteGatekeeperNotes { .. } => on_heap(|| gatekeeper::handle(ctx, r)),

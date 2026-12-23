@@ -21,6 +21,7 @@ rust_library(
         "//tools/boss/engine/coordinator-threads-cli:__pkg__",
         "//tools/boss/engine/coordinator-usage:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/worker-conversation:__pkg__",
     ],
     deps = [
         "//tools/boss/acp_client",

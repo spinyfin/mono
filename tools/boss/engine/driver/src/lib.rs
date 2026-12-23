@@ -1875,6 +1875,21 @@ pub fn is_definite_cli_refusal(error: &anyhow::Error) -> bool {
         })
 }
 
+/// How a worker pane stays readable. A blank pane is not an option.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneConversation {
+    /// The agent's own terminal interface, printed in the pane.
+    TerminalInterface,
+    /// The pane process prints nothing, so the engine serves the conversation
+    /// from the run's ACP journal. `None` when the run's journal cannot be
+    /// located. `launch_credential` is the file holding the credential this
+    /// run was launched with, for as long as the driver keeps it.
+    ConversationFeed {
+        journal: Option<std::path::PathBuf>,
+        launch_credential: Option<std::path::PathBuf>,
+    },
+}
+
 /// An agent driver: the abstraction layer between Boss and a coding-agent CLI.
 ///
 /// A driver declares its [`CapabilitySet`] and implements the behavioural
@@ -2491,6 +2506,12 @@ pub trait AgentDriver: Send + Sync {
         _run_id: &str,
         _workspace: &Path,
     ) -> Option<AcpWorkerLaunch> {
+        None
+    }
+
+    /// What a person watching `run_id`'s worker pane reads. Every registered
+    /// driver must declare one; `None`, the default, fails the registry test.
+    fn pane_conversation(&self, _run_id: &str) -> Option<PaneConversation> {
         None
     }
 

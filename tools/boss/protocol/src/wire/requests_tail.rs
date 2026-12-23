@@ -1044,6 +1044,17 @@ macro_rules! remaining_requests {
                 authorization: bool,
             },
 
+            /// A page of a worker run's conversation, newest first page when `before_seq` is absent. For live
+            /// updates, subscribe to [`worker_conversation_topic`](crate::worker_conversation_topic) first. App only.
+            /// Replies with [`FrontendEvent::WorkerConversation`].
+            WorkerConversation {
+                run_id: String,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                before_seq: Option<u64>,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                limit: Option<u32>,
+            },
+
             /// Read-only worker-pool claim snapshot. See [`FrontendEvent::WorkerPoolSummaryResult`].
             WorkerPoolSummary,
 

@@ -786,6 +786,10 @@ impl AgentDriver for AgyDriver {
 
     // All typed delivery uses the engine's blocking-dialog guard and Enter
     // submit key; a probe must never answer an approval or trust dialog.
+    fn pane_conversation(&self, _run_id: &str) -> Option<crate::PaneConversation> {
+        Some(crate::PaneConversation::TerminalInterface)
+    }
+
     fn probe(&self) -> super::ProbeDelivery {
         super::ProbeDelivery::PaneText
     }

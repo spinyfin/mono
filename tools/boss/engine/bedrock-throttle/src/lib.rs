@@ -75,7 +75,8 @@ pub struct ThrottleEvent {
 }
 
 impl ThrottleEvent {
-    fn parse(line: &str) -> Option<Self> {
+    /// Parses one sidecar line; `None` for a damaged or unrecognised one.
+    pub fn parse(line: &str) -> Option<Self> {
         let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
         let number = |key: &str| value.get(key).and_then(serde_json::Value::as_u64);
         Some(Self {

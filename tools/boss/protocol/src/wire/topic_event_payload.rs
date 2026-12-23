@@ -70,6 +70,12 @@ pub enum TopicEventPayload {
         generation: String,
         update: CoordinatorChatTopicUpdate,
     },
+    /// New or changed items of a worker run's conversation, published on the
+    /// run's [`crate::worker_conversation_topic`].
+    WorkerConversation {
+        run_id: String,
+        view: Box<crate::types::WorkerConversationView>,
+    },
 }
 
 /// Whether a [`TopicEventPayload::WorkerPaneCapture`] carries a snapshot.

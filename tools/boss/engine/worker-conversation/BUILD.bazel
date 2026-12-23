@@ -1,0 +1,42 @@
+load("@mono_crates_rs//boss-engine-worker-conversation:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+# A worker run's ACP journal, served in the coordinator chat's item vocabulary.
+rust_library(
+    name = "worker-conversation",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_engine_worker_conversation",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = [
+        "//tools/boss/agent-host:agent_host",
+        "//tools/boss/engine/bedrock-throttle",
+        "//tools/boss/engine/coordinator-chat",
+        "//tools/boss/engine/live-status-redact",
+        "//tools/boss/engine/transcript-tail",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "recorded_test",
+    size = "small",
+    srcs = ["tests/recorded.rs"],
+    compile_data = glob(["testdata/*.jsonl"]),
+    crate_root = "tests/recorded.rs",
+    edition = "2024",
+    deps = [
+        ":worker-conversation",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

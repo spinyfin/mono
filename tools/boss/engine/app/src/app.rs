@@ -226,6 +226,7 @@ mod viewer_reconcile;
 mod wait_resume;
 mod work_items;
 mod work_tree_loads;
+mod worker_conversation;
 mod worker_events;
 
 // Re-export public items from server module for external callers.

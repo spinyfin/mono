@@ -1360,6 +1360,10 @@ impl AgentDriver for ClaudeDriver {
 
     /// Probe is typed pane input via tmux `send-keys` — Claude's interactive
     /// TUI reads stdin as the next user message.
+    fn pane_conversation(&self, _run_id: &str) -> Option<crate::PaneConversation> {
+        Some(crate::PaneConversation::TerminalInterface)
+    }
+
     fn probe(&self) -> ProbeDelivery {
         ProbeDelivery::PaneText
     }

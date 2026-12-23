@@ -33,7 +33,6 @@ Replace `CodexDriver::new(CodexProvider::Bedrock)` behind the existing `"bedrock
 
 - **A parallel second Bedrock driver slug or eighth traffic-split bucket.** Per the repo owner's 2026-12-14 decision, `OpencodeBedrockDriver` replaces `CodexProvider::Bedrock` on the existing `"bedrock"` slug (`DRIVER_SLUG_BEDROCK`); Boss will never expose two Bedrock drivers simultaneously.
 - **Migrating existing interactive-TUI worker drivers (`claude`, `codex`, `grok`, `agy`, `agy-3p`, `kiro`) onto ACP.** The new `tools/boss/engine/acp-worker` crate is driver-agnostic so future ACP workers can adopt it, but converting existing TUI drivers is out of scope.
-- **Building a new SwiftUI native worker-chat pane in `Boss.app`.** Running `boss-agent-host` inside the worker slot's detached tmux session preserves the existing Ghostty Agents-grid tile attachment (`WorkersWorkspaceModel.swift`) while `LiveWorkerState` and `bossctl agents transcript` / `TailRunTranscript` render structured ACP progress and transcripts.
 - **AWS SigV4 IAM credential chains or remote SSH worker hosts in v1.** Authentication uses the existing per-launch Bedrock bearer token from Settings (`APIKeyStore.bedrockBearerTokenAccount`), which resides only on the local Mac (`remote_spawn_host_independent() == false`).
 - **Automated two-reviewer PR review batches (`PrReview`) or dedicated architecture-design / `ReasoningMode::Investigation` allocation in v1.** Pre-merge review pairs remain restricted to `claude`, `codex`, and `agy` (`tools/boss/docs/driver-traffic-and-api-key-settings.md:72-74`), and v1 automatic allocation targets the `ReasoningMode::Standard` coding and revision workloads qualified in the spikes.
 
@@ -287,6 +286,26 @@ Extend `tools/boss/engine/driver/src/lib.rs` and `tools/boss/engine/app/src/app/
 #### Transcripts (`Capability::TranscriptAccess`)
 
 `acp-journal.jsonl` is linked/persisted into Boss's durable worker transcript store under slug `"bedrock"` (`tools/boss/engine/driver/src/transcript_store.rs`) and passed through `CredentialRedactor` initialized with the launched bearer token. `OpencodeTranscriptSession` (`TranscriptSessionNormalizer`) projects ACP user prompts, assistant text, reasoning blocks, and correlated `tool_call` + `tool_call_update` records into the canonical role-structured format consumed by `bossctl agents transcript`, `TailRunTranscript`, and `tools/boss/engine/transcript-markdown`.
+
+#### Worker conversation view
+
+The repo owner decided on 2026-12-23 that a worker pane must show either the agent's own output or a readable, coordinator-chat-like view of its conversation; a blank pane is not acceptable. This replaces the earlier non-goal of a native worker conversation view in `Boss.app`. `opencode` speaks ACP and Boss already has a chat view, so the chosen route is the chat-like view. The engine supplies the data described here; the app renders it in a separate change.
+
+`tools/boss/engine/worker-conversation` reads the run's `acp-journal.jsonl` and its `throttle-events.jsonl` sidecar and produces coordinator-chat items with the same reducer and journal reader the coordinator uses: the brief, messages, tool calls with results, denied actions, rate-limit waits, subagents and final state.
+
+```mermaid
+flowchart LR
+  Host["boss-agent-host"] -->|"append"| Journal["acp-journal.jsonl"]
+  Journal -->|"read"| Feed["engine/worker-conversation"]
+  Feed -->|"history pages and changed items"| App["Boss.app"]
+  App -->|"ProbeRun / InterruptWorkerPane"| Eng["engine"]
+```
+
+- **Protocol.** `WorkerConversation { run_id, before_seq, limit }` returns one page of history with its items in ascending `seq` order. Omitting `before_seq` returns the newest page; `has_older` is set when older history exists. Live updates arrive on the `worker_conversation.<run_id>` topic and carry only changed items; `reset` tells a viewer to discard what it holds. A viewer subscribes first and then requests history, merging items by id. Both are restricted to the app session, so a worker cannot read another run's conversation.
+- **Input.** Messages and interrupts use the existing `ProbeRun` and `InterruptWorkerPane` requests with the execution id as the run id. There is no second delivery path.
+- **Bounds.** The journal and its sidecar are read through the transcript reader: no symlinks, inside the driver's containment directory, a few megabytes at a time, and a record over 16 MiB is left out with a notice. The agent host replaces the launch bearer token before it writes a journal line, so a rotated token is not left there. The reader also redacts the run's own copy of that token while its home keeps it, and every page of a watched run redacts each token seen for it. The reader keeps a window of recent items, a bounded memory of tool calls and rate-limited requests, and a bounded amount of each message. It truncates long text and limits each page and update by bytes, counting the connection state with the items. Recognised credentials and the Bedrock bearer token are redacted before any text is cut.
+- **Isolation from the worker.** The reader only reads files. A slow or absent viewer cannot stall the worker: updates go through the bounded per-session event queue, and following stops when nobody is subscribed.
+- **Kill switch.** The `worker_conversation_feed` feature flag (default on) turns the view off.
 
 ### 4. Bedrock configuration, runtime bearer-token hygiene, and work eligibility
 

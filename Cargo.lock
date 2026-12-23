@@ -1032,6 +1032,7 @@ dependencies = [
  "boss-engine-utility-model",
  "boss-engine-utility-usage",
  "boss-engine-utils",
+ "boss-engine-worker-conversation",
  "boss-engine-worker-policy",
  "boss-event-bus",
  "boss-execution-contracts",
@@ -2080,6 +2081,21 @@ dependencies = [
  "serde",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "boss-engine-worker-conversation"
+version = "0.1.0"
+dependencies = [
+ "boss-agent-host",
+ "boss-bedrock-throttle",
+ "boss-engine-coordinator-chat",
+ "boss-engine-live-status-redact",
+ "boss-protocol",
+ "boss-transcript-tail",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

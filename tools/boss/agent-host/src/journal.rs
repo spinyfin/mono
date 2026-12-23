@@ -14,6 +14,12 @@
 //! - `line` is the line exactly as it was sent or received, without its line
 //!   terminator, never a re-serialised copy.
 //!
+//! The one exception: the credential the host's child was launched with is
+//! replaced by `[redacted]` before a line is written, so neither the file nor
+//! the client holds it, however often it is rotated afterwards. The child
+//! still receives its own lines unchanged. A credential split between two
+//! lines is not found.
+//!
 //! The file is append-only and the host keeps an index of where each record
 //! starts, so a replay is a byte-range copy of the file: a client receives
 //! the same bytes a journal reader sees.
@@ -27,6 +33,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+/// Environment variables holding a credential the child is launched with.
+const CREDENTIAL_ENV: &[&str] = &["AWS_BEARER_TOKEN_BEDROCK"];
+/// A shorter value is a placeholder, and replacing it would damage lines.
+const MIN_CREDENTIAL_BYTES: usize = 16;
 
 /// Which way a line travelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -74,10 +85,17 @@ pub struct Journal {
     path: PathBuf,
     /// Written sequentially by this one owner; readers use their own handle.
     file: File,
+    written: Written,
+    /// Values never written.
+    credentials: Vec<String>,
+    failed: bool,
+}
+
+#[derive(Debug, Default)]
+struct Written {
     /// Byte offset of the start of record `seq`, at index `seq - 1`.
     offsets: Vec<u64>,
     len: u64,
-    failed: bool,
 }
 
 impl Journal {
@@ -88,7 +106,17 @@ impl Journal {
     /// same place is that host's generation and is not appended to: its
     /// sequence numbers would collide with this one's.
     pub fn create(path: &Path) -> io::Result<Self> {
-        Ok(Self::over_file(path, create_private_file(path)?))
+        let credentials = CREDENTIAL_ENV.iter().filter_map(|name| std::env::var(name).ok());
+        Ok(Self::over_file(path, create_private_file(path)?).redacting(credentials))
+    }
+
+    /// Never writes any of `credentials`.
+    fn redacting(mut self, credentials: impl IntoIterator<Item = String>) -> Self {
+        self.credentials = credentials
+            .into_iter()
+            .filter(|credential| credential.len() >= MIN_CREDENTIAL_BYTES)
+            .collect();
+        self
     }
 
     /// A journal that writes to `file`, which must be empty and is reported
@@ -97,8 +125,8 @@ impl Journal {
         Self {
             path: path.to_path_buf(),
             file,
-            offsets: Vec::new(),
-            len: 0,
+            written: Written::default(),
+            credentials: Vec::new(),
             failed: false,
         }
     }
@@ -109,7 +137,7 @@ impl Journal {
 
     /// The sequence number the next record will get.
     pub fn next_seq(&self) -> u64 {
-        self.offsets.len() as u64 + 1
+        self.written.offsets.len() as u64 + 1
     }
 
     /// Appends one line. Once an append has failed the file may end in a
@@ -123,7 +151,9 @@ impl Journal {
             seq: self.next_seq(),
             ts_ms: now_ms(),
             dir,
-            line: line.to_owned(),
+            line: self.credentials.iter().fold(line.to_owned(), |line, credential| {
+                line.replace(credential, "[redacted]")
+            }),
             invalid: None,
         };
         let mut encoded = serde_json::to_vec(&record).map_err(io::Error::other)?;
@@ -132,8 +162,8 @@ impl Journal {
             self.failed = true;
             return Err(err);
         }
-        self.offsets.push(self.len);
-        self.len += encoded.len() as u64;
+        self.written.offsets.push(self.written.len);
+        self.written.len += encoded.len() as u64;
         Ok(Appended {
             record,
             encoded: encoded.into(),
@@ -145,14 +175,14 @@ impl Journal {
     /// is empty.
     pub fn replay_range(&self, from_seq: u64) -> ReplayRange {
         let index = from_seq.max(1) - 1;
-        match self.offsets.get(usize::try_from(index).unwrap_or(usize::MAX)) {
+        match self.written.offsets.get(usize::try_from(index).unwrap_or(usize::MAX)) {
             Some(start) => ReplayRange {
                 start: *start,
-                end: self.len,
+                end: self.written.len,
             },
             None => ReplayRange {
-                start: self.len,
-                end: self.len,
+                start: self.written.len,
+                end: self.written.len,
             },
         }
     }
@@ -290,6 +320,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::create(&dir.path().join("wire.jsonl")).unwrap();
         (dir, journal)
+    }
+
+    #[test]
+    fn the_launch_credential_is_never_written() {
+        let (_dir, journal) = journal();
+        let mut journal = journal.redacting(["launch-token-0123456789".to_owned(), "short".to_owned()]);
+        let appended = journal
+            .append(Direction::FromAgent, "echo launch-token-0123456789 short")
+            .unwrap();
+        assert_eq!(appended.record.line, "echo [redacted] short");
+        let on_disk = std::fs::read_to_string(journal.path()).unwrap();
+        assert!(!on_disk.contains("launch-token"), "{on_disk}");
     }
 
     #[test]
