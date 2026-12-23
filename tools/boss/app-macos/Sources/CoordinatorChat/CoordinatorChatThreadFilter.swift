@@ -333,4 +333,106 @@ extension CoordinatorChatModel {
         hasCompletedInitialFilteredHistoryFetch = false
         emptyHistoryPageHops = 0
     }
+
+    func compareSessions(
+        _ lhs: String,
+        _ rhs: String,
+        groupedHistory: [String: [CoordinatorChatHistoricalItem]]
+    ) -> Bool {
+        let lhsStart = sessionSortTimestamp(lhs, items: groupedHistory[lhs] ?? [])
+        let rhsStart = sessionSortTimestamp(rhs, items: groupedHistory[rhs] ?? [])
+        if lhsStart != rhsStart, lhsStart > 0, rhsStart > 0 {
+            return lhsStart < rhsStart
+        }
+        let lhsOrder = sessionOrderById[lhs] ?? 0
+        let rhsOrder = sessionOrderById[rhs] ?? 0
+        if lhsOrder != rhsOrder {
+            return lhsOrder < rhsOrder
+        }
+        if lhsStart != rhsStart {
+            return lhsStart < rhsStart
+        }
+        return lhs < rhs
+    }
+
+    func sessionSortTimestamp(_ sessionId: String, items: [CoordinatorChatHistoricalItem]) -> UInt64 {
+        let dividerStart = sessionDividersById[sessionId]?.startedAtMs ?? 0
+        if dividerStart > 0 { return dividerStart }
+        return items.map(\.createdAtMs).filter { $0 > 0 }.min() ?? 0
+    }
+
+    static func historicalItemOrder(
+        _ lhs: CoordinatorChatHistoricalItem,
+        _ rhs: CoordinatorChatHistoricalItem
+    ) -> Bool {
+        if lhs.itemSeq != rhs.itemSeq { return lhs.itemSeq < rhs.itemSeq }
+        if lhs.createdAtMs != rhs.createdAtMs { return lhs.createdAtMs < rhs.createdAtMs }
+        return lhs.itemUid < rhs.itemUid
+    }
+
+    static func mergeHistoricalItems(
+        existing: [CoordinatorChatHistoricalItem],
+        incoming: [CoordinatorChatHistoricalItem]
+    ) -> [CoordinatorChatHistoricalItem] {
+        var byUid: [String: CoordinatorChatHistoricalItem] = Dictionary(
+            uniqueKeysWithValues: existing.map { ($0.itemUid, $0) }
+        )
+        for item in incoming {
+            if let old = byUid[item.itemUid] {
+                // Prefer the richer/newer payload while preserving compaction flags.
+                let merged: CoordinatorChatHistoricalItem
+                // Attribution metadata is never lost to a payload that lacks
+                // it (for example a client-synthesized rollover archive row),
+                // whichever payload wins on `updatedSeq`.
+                let compactionBefore = old.compactionBefore || item.compactionBefore
+                let turnUid = item.turnUid.isEmpty ? old.turnUid : item.turnUid
+                let productIds = item.productIds.isEmpty ? old.productIds : item.productIds
+                let primaryProductId = item.primaryProductId ?? old.primaryProductId
+                if (item.turnUid.isEmpty && !old.turnUid.isEmpty) || item.item.updatedSeq < old.item.updatedSeq {
+                    merged = CoordinatorChatHistoricalItem(
+                        itemUid: old.itemUid,
+                        sessionId: old.sessionId,
+                        turnUid: turnUid,
+                        compactionBefore: compactionBefore,
+                        createdAtMs: old.createdAtMs > 0 ? old.createdAtMs : item.createdAtMs,
+                        item: old.item,
+                        itemSeq: old.itemSeq,
+                        productIds: productIds,
+                        primaryProductId: primaryProductId
+                    )
+                } else {
+                    merged = CoordinatorChatHistoricalItem(
+                        itemUid: item.itemUid,
+                        sessionId: item.sessionId,
+                        turnUid: turnUid,
+                        compactionBefore: compactionBefore,
+                        createdAtMs: item.createdAtMs,
+                        item: item.item,
+                        itemSeq: item.itemSeq,
+                        productIds: productIds,
+                        primaryProductId: primaryProductId
+                    )
+                }
+                byUid[item.itemUid] = merged
+            } else {
+                byUid[item.itemUid] = item
+            }
+        }
+        return deduplicatedHistorical(Array(byUid.values))
+    }
+
+    static func deduplicatedHistorical(
+        _ items: [CoordinatorChatHistoricalItem]
+    ) -> [CoordinatorChatHistoricalItem] {
+        var byUid: [String: CoordinatorChatHistoricalItem] = [:]
+        for item in items {
+            byUid[item.itemUid] = item
+        }
+        return byUid.values.sorted { lhs, rhs in
+            if lhs.createdAtMs != rhs.createdAtMs { return lhs.createdAtMs < rhs.createdAtMs }
+            if lhs.sessionId != rhs.sessionId { return lhs.sessionId < rhs.sessionId }
+            if lhs.itemSeq != rhs.itemSeq { return lhs.itemSeq < rhs.itemSeq }
+            return lhs.itemUid < rhs.itemUid
+        }
+    }
 }
