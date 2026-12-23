@@ -79,3 +79,17 @@ pub(crate) fn rollup_complete(node: &Value) -> bool {
             .as_str()
             .is_some_and(|sha| !sha.is_empty() && node["headRefOid"] == sha)
 }
+
+/// [`rollup_complete`] for a connection whose continuation pages were followed
+/// to the end on the same head: `flat` must then hold every context the first
+/// page counted.
+pub(crate) fn paginated_rollup_complete(node: &Value, flat: &Value) -> bool {
+    let commit = &node["commits"]["nodes"][0]["commit"];
+    let total = commit["statusCheckRollup"]["contexts"]["totalCount"].as_u64();
+    let listed = flat["statusCheckRollup"].as_array().map(|leaves| leaves.len() as u64);
+    total.is_some()
+        && total == listed
+        && commit["oid"]
+            .as_str()
+            .is_some_and(|sha| !sha.is_empty() && node["headRefOid"] == sha)
+}

@@ -25,9 +25,17 @@ struct FakeGitHub {
     failures: Mutex<VecDeque<GhRunnerError>>,
     calls: Mutex<Vec<String>>,
     head: Mutex<String>,
-    /// The branch and ruleset responses.
-    base: Mutex<(Value, Value)>,
+    base: FakeBase,
     hang: std::sync::atomic::AtomicBool,
+}
+
+/// The base branch reads of a [`FakeGitHub`].
+struct FakeBase {
+    /// The branch and ruleset responses.
+    responses: Mutex<(Value, Value)>,
+    /// A REST path fragment and the error its next read returns.
+    failure: Mutex<Option<(&'static str, GhRunnerError)>>,
+    reads: std::sync::atomic::AtomicUsize,
 }
 
 /// Classic protection requiring `names`.
@@ -42,7 +50,11 @@ impl Default for FakeGitHub {
             failures: Mutex::default(),
             calls: Mutex::default(),
             head: Mutex::new("a".to_owned()),
-            base: Mutex::new((protected(&["build"]), json!([]))),
+            base: FakeBase {
+                responses: Mutex::new((protected(&["build"]), json!([]))),
+                failure: Mutex::default(),
+                reads: Default::default(),
+            },
             hang: Default::default(),
         }
     }
@@ -51,6 +63,14 @@ impl Default for FakeGitHub {
 impl FakeGitHub {
     fn fail(&self, error: GhRunnerError) {
         self.failures.lock().unwrap().push_back(error);
+    }
+
+    fn fail_read(&self, path_part: &'static str, error: GhRunnerError) {
+        *self.base.failure.lock().unwrap() = Some((path_part, error));
+    }
+
+    fn reads(&self) -> usize {
+        self.base.reads.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn calls(&self) -> usize {
@@ -62,6 +82,7 @@ impl FakeGitHub {
 impl GhRunner for FakeGitHub {
     async fn graphql(&self, query: &str, vars: &[(&str, &str)], _: Option<&str>) -> Result<Value, GhRunnerError> {
         if query == PR_TARGET_QUERY {
+            self.base.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let head = self.head.lock().unwrap().clone();
             return Ok(json!({"data": {"node": {"headRefOid": head, "baseRefName": "main",
                 "baseRepository": {"nameWithOwner": "test/repo"}}}}));
@@ -77,7 +98,12 @@ impl GhRunner for FakeGitHub {
     }
 
     async fn rest_get(&self, path: &str, _: Option<&str>) -> Result<GhResponse, GhRunnerError> {
-        let (branch, rules) = self.base.lock().unwrap().clone();
+        self.base.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut failure = self.base.failure.lock().unwrap();
+        if let Some((_, error)) = failure.take_if(|(part, _)| path.contains(*part)) {
+            return Err(error);
+        }
+        let (branch, rules) = self.base.responses.lock().unwrap().clone();
         Ok(GhResponse {
             body: if path.contains("/rules/") { rules } else { branch },
         })
@@ -329,12 +355,12 @@ async fn publication_needs_proof_of_what_the_base_branch_requires() {
         );
     }
     // A passing required check says nothing about the rest either.
-    f.github.base.lock().unwrap().1 = json!([{"type": "workflows"}]);
+    f.github.base.responses.lock().unwrap().1 = json!([{"type": "workflows"}]);
     assert_eq!(
         f.run(&green("a"), NOW).await,
         waiting("The full check results are not known yet")
     );
-    f.github.base.lock().unwrap().1 = json!([{"type": "required_status_checks",
+    f.github.base.responses.lock().unwrap().1 = json!([{"type": "required_status_checks",
         "parameters": {"required_status_checks": [{"context": "lint"}]}}]);
     assert_eq!(
         f.run(&green("a"), NOW).await,
@@ -351,7 +377,7 @@ async fn a_proven_empty_requirement_set_publishes() {
     ] {
         let f = fixture();
         f.deliver("a");
-        f.github.base.lock().unwrap().0 = json!({"protected": false});
+        f.github.base.responses.lock().unwrap().0 = json!({"protected": false});
         assert_eq!(f.run(&probe_with("a", ci), NOW).await, PublicationOutcome::Published);
     }
 }
@@ -627,4 +653,50 @@ async fn a_paused_call_does_not_use_up_an_attempt() {
     ));
     assert_eq!(f.db.draft_publication(URL).unwrap().unwrap().attempts, 0);
     assert_eq!(f.run(&green("a"), NOW).await, PublicationOutcome::Published);
+}
+
+#[tokio::test]
+async fn refused_and_rate_limited_reads_back_off_before_reading_again() {
+    for (path, error, expected) in [
+        (
+            "/branches/main",
+            GhRunnerError::with_status(403, "Resource not accessible by integration"),
+            "refused to say which checks are required",
+        ),
+        (
+            "/rules/branches/",
+            GhRunnerError::with_status(429, "API rate limit exceeded"),
+            "rate limiting",
+        ),
+    ] {
+        let f = fixture();
+        f.deliver("a");
+        f.github.fail_read(path, error);
+        let first = f.run(&green("a"), NOW).await;
+        assert!(
+            matches!(&first, PublicationOutcome::RetryLater(reason) if reason.contains(expected)),
+            "{first:?}"
+        );
+        let reads = f.github.reads();
+        assert_eq!(f.run(&green("a"), NOW + 899).await, first);
+        assert_eq!(f.github.reads(), reads);
+        assert_eq!(f.github.calls(), 0);
+        assert_eq!(f.run(&green("a"), NOW + 900).await, PublicationOutcome::Published);
+    }
+}
+
+#[tokio::test]
+async fn a_persistently_refused_read_stops() {
+    let f = fixture();
+    f.deliver("a");
+    for attempt in 0..3 {
+        f.github
+            .fail_read("/branches/main", GhRunnerError::with_status(404, "Not Found"));
+        f.run(&green("a"), NOW + attempt * 10_000).await;
+    }
+    let reads = f.github.reads();
+    let outcome = f.run(&green("a"), LATER).await;
+    assert!(matches!(&outcome, PublicationOutcome::Stopped(reason) if reason.contains("refused")));
+    assert_eq!(f.github.reads(), reads);
+    assert_eq!(f.github.calls(), 0);
 }

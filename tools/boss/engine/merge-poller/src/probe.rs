@@ -20,6 +20,7 @@ pub struct CommandMergeProbe {
     commit_status_cache: Mutex<HashMap<String, CachedCommitStatus>>,
     pub(super) merge_queue_cache: Mutex<crate::queue_capability::CapabilityCache>,
     pub(super) merge_queue_failure_backoff: Mutex<crate::queue_capability::CapabilityFailureBackoff>,
+    feature_flags: Option<Arc<boss_feature_flags::FeatureFlagsStore>>,
 }
 
 tokio::task_local! { pub(super) static RATE_LIMIT_REJECTED: std::cell::Cell<bool>; }
@@ -99,6 +100,19 @@ impl CommandMergeProbe {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Read runtime kill switches from `feature_flags`. Without a store every
+    /// switch is at its default.
+    pub fn with_feature_flags(mut self, feature_flags: Arc<boss_feature_flags::FeatureFlagsStore>) -> Self {
+        self.feature_flags = Some(feature_flags);
+        self
+    }
+
+    fn rollup_pagination_completeness_enabled(&self) -> bool {
+        self.feature_flags
+            .as_ref()
+            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::CI_ROLLUP_PAGINATION_COMPLETENESS_FLAG))
     }
 
     /// Fetch the live tip SHA of `base_ref_name` on the single-PR CLI probe
@@ -879,7 +893,13 @@ impl CommandMergeProbe {
             };
             let mut flat = flatten_batched_pr_node(pr_node);
             if let Some(extra) = extra_contexts.get(url) {
-                append_flat_rollup_nodes(&mut flat, extra.clone());
+                append_flat_rollup_nodes(&mut flat, extra.nodes.clone());
+                if extra.reached_end()
+                    && self.rollup_pagination_completeness_enabled()
+                    && crate::probe_ci::paginated_rollup_complete(pr_node, &flat)
+                {
+                    flat["ciRollupComplete"] = true.into();
+                }
             }
             if depth == ProbeDepth::Full && combined_status_path(&flat, url).is_some() {
                 pending.insert(url.clone(), Some(flat.to_string()));
@@ -951,7 +971,7 @@ impl CommandMergeProbe {
         parsed: &HashMap<String, (String, String, u64)>,
         nodes: &HashMap<String, Option<&serde_json::Value>>,
         untrusted: &std::collections::HashSet<String>,
-    ) -> HashMap<String, Vec<serde_json::Value>> {
+    ) -> HashMap<String, ExtraContexts> {
         let mut cursors: HashMap<String, String> = HashMap::new();
         for (url, node) in nodes {
             if untrusted.contains(url) {
@@ -962,7 +982,7 @@ impl CommandMergeProbe {
                 cursors.insert(url.clone(), cursor);
             }
         }
-        let mut extra: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+        let mut extra: HashMap<String, ExtraContexts> = HashMap::new();
         for _ in 0..ROLLUP_CONTEXT_MAX_EXTRA_PAGES {
             if cursors.is_empty() {
                 break;
@@ -1016,14 +1036,25 @@ impl CommandMergeProbe {
                     "merge poller: rollup context page response carried GraphQL errors"
                 );
             }
+            let scope = batch_error_scope(&body, &alias_map);
             let page_nodes = walk_batch_response(&body, &alias_map);
             let mut next = HashMap::new();
             for (url, node) in page_nodes {
                 let Some(node) = node else { continue };
-                let contexts = &node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"];
+                let commit = &node["commits"]["nodes"][0]["commit"];
+                let contexts = &commit["statusCheckRollup"]["contexts"];
+                let pages = extra.entry(url.clone()).or_default();
                 if let Some(arr) = contexts["nodes"].as_array() {
-                    extra.entry(url.clone()).or_default().extend(arr.iter().cloned());
+                    pages.nodes.extend(arr.iter().cloned());
                 }
+                let first_head = nodes.get(&url).copied().flatten().map(|first| &first["headRefOid"]);
+                pages.unreliable |= first_head != Some(&commit["oid"])
+                    || match &scope {
+                        BatchErrorScope::Clean => false,
+                        BatchErrorScope::Urls(urls) => urls.contains(&url),
+                        BatchErrorScope::Whole => true,
+                    };
+                pages.saw_last_page |= contexts["pageInfo"]["hasNextPage"] == false;
                 if let Some(cursor) = rollup_context_end_cursor(node) {
                     next.insert(url, cursor);
                 }
@@ -1031,6 +1062,21 @@ impl CommandMergeProbe {
             cursors = next;
         }
         extra
+    }
+}
+
+/// The rollup contexts one PR's continuation pages returned.
+#[derive(Default)]
+struct ExtraContexts {
+    nodes: Vec<serde_json::Value>,
+    saw_last_page: bool,
+    /// A page described another head commit or carried errors.
+    unreliable: bool,
+}
+
+impl ExtraContexts {
+    fn reached_end(&self) -> bool {
+        self.saw_last_page && !self.unreliable
     }
 }
 

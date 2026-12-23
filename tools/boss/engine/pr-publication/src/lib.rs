@@ -23,7 +23,7 @@ mod checks;
 mod github;
 
 pub use checks::{RequiredChecks, RequiredContexts, required_checks};
-use github::MarkReadyError;
+use github::CallError;
 pub use github::{MARK_READY_MUTATION, PR_TARGET_QUERY};
 
 /// How long a claimed attempt holds off other callers.
@@ -32,6 +32,9 @@ const CLAIM_LEASE_SECS: i64 = 300;
 const MARK_READY_TIMEOUT: Duration = Duration::from_secs(120);
 const FIRST_RETRY_SECS: i64 = 60;
 const RATE_LIMIT_RETRY_SECS: i64 = 900;
+/// First delay after GitHub refuses a read. A missing permission does not clear
+/// quickly, and every retry costs up to three requests.
+const REFUSED_READ_RETRY_SECS: i64 = 900;
 const MAX_RETRY_SECS: i64 = 3600;
 /// Attempts per delivered head when the failure may clear by itself.
 const MAX_TRANSIENT_ATTEMPTS: u32 = 8;
@@ -54,6 +57,13 @@ pub enum PublicationOutcome {
     RetryLater(String),
     /// No further attempt until a new head is delivered.
     Stopped(String),
+}
+
+/// The GitHub call an attempt failed on.
+#[derive(Clone, Copy)]
+enum Call {
+    ReadTarget,
+    MarkReady,
 }
 
 pub struct DraftPrPublisher {
@@ -120,7 +130,14 @@ impl DraftPrPublisher {
             Ok(target) => target,
             Err(error) => {
                 tracing::warn!(pr_url = url, %error, "could not read the draft's publication target");
-                return self.waiting(url, now, "GitHub could not say which checks are required");
+                // A failed read uses the same retry budget as a failed
+                // mutation, so it is bounded and backed off too.
+                return match self.claim(url, head, head_generation, now)? {
+                    DraftClaim::Claimed { attempt, token } => {
+                        self.failed(url, token, attempt, now, Call::ReadTarget, github::classify(error))
+                    }
+                    DraftClaim::Blocked(blocker) => self.blocked(url, now, blocker),
+                };
             }
         };
         if target.head != head {
@@ -133,17 +150,13 @@ impl DraftPrPublisher {
             RequiredChecks::Unknown => return self.waiting(url, now, "The full check results are not known yet"),
         }
 
-        let (attempt, token) =
-            match self
-                .db
-                .claim_draft_publication(url, head, head_generation, now, now + CLAIM_LEASE_SECS)?
-            {
-                DraftClaim::Claimed { attempt, token } => (attempt, token),
-                DraftClaim::Blocked(blocker) => return self.blocked(url, now, blocker),
-            };
+        let (attempt, token) = match self.claim(url, head, head_generation, now)? {
+            DraftClaim::Claimed { attempt, token } => (attempt, token),
+            DraftClaim::Blocked(blocker) => return self.blocked(url, now, blocker),
+        };
         let marked = tokio::time::timeout(MARK_READY_TIMEOUT, github::mark_ready(self.github.as_ref(), node_id))
             .await
-            .unwrap_or_else(|_| Err(MarkReadyError::Transient("the request timed out".to_owned())));
+            .unwrap_or_else(|_| Err(CallError::Transient("the request timed out".to_owned())));
         match marked {
             Ok(()) => {
                 // A failure here leaves the claim in place; the next
@@ -152,8 +165,13 @@ impl DraftPrPublisher {
                     .record_draft_pr_published(url, Some(head), "draft_publication_marked_ready")?;
                 Ok(PublicationOutcome::Published)
             }
-            Err(error) => self.failed(url, token, attempt, now, error),
+            Err(error) => self.failed(url, token, attempt, now, Call::MarkReady, error),
         }
+    }
+
+    fn claim(&self, url: &str, head: &str, head_generation: i64, now: i64) -> Result<DraftClaim> {
+        self.db
+            .claim_draft_publication(url, head, head_generation, now, now + CLAIM_LEASE_SECS)
     }
 
     fn waiting(&self, url: &str, now: i64, reason: &str) -> Result<PublicationOutcome> {
@@ -187,7 +205,8 @@ impl DraftPrPublisher {
         token: i64,
         attempt: u32,
         now: i64,
-        error: MarkReadyError,
+        call: Call,
+        error: CallError,
     ) -> Result<PublicationOutcome> {
         let delay = |first: i64| {
             let delay = boss_backoff::exponential_delay(
@@ -197,25 +216,34 @@ impl DraftPrPublisher {
             );
             now + delay.as_secs() as i64
         };
-        let (failure, reason) = match &error {
-            MarkReadyError::Paused => (DraftAttemptFailure::NotSent, "GitHub traffic is paused".to_owned()),
-            MarkReadyError::RateLimited(_) if attempt < MAX_TRANSIENT_ATTEMPTS => (
-                DraftAttemptFailure::RetryAt(delay(RATE_LIMIT_RETRY_SECS)),
-                "GitHub is rate limiting requests".to_owned(),
+        // How long to wait first, and how many attempts this failure allows.
+        let (retry, reason) = match &error {
+            CallError::Paused => (None, "GitHub traffic is paused".to_owned()),
+            CallError::RateLimited(message) => (
+                Some((RATE_LIMIT_RETRY_SECS, MAX_TRANSIENT_ATTEMPTS)),
+                format!("GitHub is rate limiting requests: {message}"),
             ),
-            MarkReadyError::Transient(message) if attempt < MAX_TRANSIENT_ATTEMPTS => (
-                DraftAttemptFailure::RetryAt(delay(FIRST_RETRY_SECS)),
+            CallError::Transient(message) => (
+                Some((FIRST_RETRY_SECS, MAX_TRANSIENT_ATTEMPTS)),
                 format!("GitHub could not be reached: {message}"),
             ),
-            MarkReadyError::Refused(message) if attempt < MAX_REFUSED_ATTEMPTS => (
-                DraftAttemptFailure::RetryAt(delay(FIRST_RETRY_SECS)),
-                format!("GitHub refused to publish the pull request: {message}"),
-            ),
-            MarkReadyError::RateLimited(message)
-            | MarkReadyError::Transient(message)
-            | MarkReadyError::Refused(message) => (
+            CallError::Refused(message) => {
+                let (first, refused) = match call {
+                    Call::ReadTarget => (REFUSED_READ_RETRY_SECS, "say which checks are required"),
+                    Call::MarkReady => (FIRST_RETRY_SECS, "publish the pull request"),
+                };
+                (
+                    Some((first, MAX_REFUSED_ATTEMPTS)),
+                    format!("GitHub refused to {refused}: {message}"),
+                )
+            }
+        };
+        let (failure, reason) = match retry {
+            None => (DraftAttemptFailure::NotSent, reason),
+            Some((first, limit)) if attempt < limit => (DraftAttemptFailure::RetryAt(delay(first)), reason),
+            Some(_) => (
                 DraftAttemptFailure::Stop,
-                format!("Gave up publishing after {attempt} attempts: {message}"),
+                format!("Gave up publishing after {attempt} attempts: {reason}"),
             ),
         };
         tracing::warn!(pr_url = url, attempt, ?failure, %reason, "draft publication attempt failed");
