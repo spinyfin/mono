@@ -41,25 +41,12 @@ impl BgCoordinatorObserver for Observer {
         }
     }
     fn unbind(&self, event_id: &str) {
-        if let Some(state) = self.0.upgrade() {
-            let changed = {
-                let mut active = state
-                    .background
-                    .bg_coordinator_event
-                    .lock()
-                    .expect("background event mutex poisoned");
-                if active.as_ref().is_some_and(|binding| binding.event_id == event_id) {
-                    *active = None;
-                    true
-                } else {
-                    false
-                }
-            };
-            if changed {
-                tokio::spawn(async move {
-                    state.broadcast_engine_pool_config().await;
-                });
-            }
+        if let Some(state) = self.0.upgrade()
+            && state.unbind_gatekeeper_event(event_id)
+        {
+            tokio::spawn(async move {
+                state.broadcast_engine_pool_config().await;
+            });
         }
     }
     fn health(&self, failure: Option<String>) {

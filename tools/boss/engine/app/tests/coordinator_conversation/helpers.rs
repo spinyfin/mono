@@ -1,5 +1,4 @@
-//! Re-export of the compiled app fixture prelude so each suite
-//! module can keep `use super::*;`.
+//! Shared imports for suite modules, brought in with `use super::*;`.
 
 pub(crate) use std::sync::Mutex as StdMutex;
 
