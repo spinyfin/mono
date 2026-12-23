@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -75,9 +76,28 @@ class CompactBuildTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.script = self.root / "compact_build.py"
         shutil.copyfile(compact_build.__file__, self.script)
-        self.bazel = self.root / "bazel"
-        self.bazel.write_text("#!" + sys.executable + "\n" + FIXTURE)
-        self.bazel.chmod(0o700)
+        self.bazel = self._write_fake_bazel(sys.executable, self.root / "bazel")
+
+    def _write_fake_bazel(self, interpreter, path):
+        # Linux keeps only the first 255 bytes of a "#!" line, so the interpreter
+        # is never named there. exec keeps signals, status, stdin and process identity.
+        fixture = path.with_name(path.name + ".fake.py")
+        fixture.write_text(FIXTURE)
+        path.write_text(
+            f'#!/bin/sh\nexec {shlex.quote(interpreter)} {shlex.quote(str(fixture))} "$@"\n')
+        path.chmod(0o700)
+        return path
+
+    def _interpreter_path_of_length(self, length):
+        """Return a working interpreter whose path is exactly ``length`` characters."""
+        deep = self.root / "it's-deep"
+        while (missing := length - len(str(deep / "python3"))) > 0:
+            deep /= "d" * (missing - 1 if missing <= 100 else 50)
+        deep.mkdir(parents=True)
+        interpreter = deep / "python3"
+        interpreter.symlink_to(sys.executable)
+        self.assertEqual(len(str(interpreter)), length)
+        return str(interpreter)
 
     def invoke(self, mode):
         args = [str(self.bazel), "test", mode]
@@ -352,6 +372,15 @@ class CompactBuildTest(unittest.TestCase):
                                  env=env, capture_output=True, check=False)
         self.assertEqual(original.returncode, wrapped.returncode)
         self.assertEqual(original.stdout, wrapped.stdout)
+
+    def test_fake_bazel_runs_through_an_interpreter_path_too_long_for_a_shebang(self):
+        # Longer than the "#!" line limits of both Linux (255 bytes) and macOS (512 bytes).
+        interpreter = self._interpreter_path_of_length(520)
+        bazel = self._write_fake_bazel(interpreter, self.root / "long-bazel")
+        result = subprocess.run(
+            [str(bazel), "test", "unknown"], capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"a future build format\n")
 
 
 if __name__ == "__main__":
