@@ -196,6 +196,25 @@ final class ConversationProjectionTests: XCTestCase {
         XCTAssertEqual(projection.resumeCursor, cursor(1, epoch: "e2"))
     }
 
+    func testAResumeReplacesOrDiscardsStalePartialText() {
+        var projection = caughtUp(at: 5)
+        _ = projection.apply(Frames.delta(6, "m", offset: 0, "old"))
+
+        projection.prepareForSubscription()
+        var message = Boss_Client_V1_InProgressMessage()
+        message.itemID = "m"
+        message.role = .coordinator
+        message.text = "new"
+        XCTAssertEqual(projection.apply(Frames.frame(7, .inProgress(message))), .applied)
+        XCTAssertEqual(projection.apply(Frames.caughtUp(7)), .caughtUp)
+        XCTAssertEqual(projection.inProgress?.text, "new")
+
+        // A resume that does not send the partial text again drops it.
+        projection.prepareForSubscription()
+        XCTAssertEqual(projection.apply(Frames.caughtUp(7)), .caughtUp)
+        XCTAssertNil(projection.inProgress)
+    }
+
     func testUnknownFramesAreIgnored() {
         var projection = caughtUp(at: 5)
 

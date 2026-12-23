@@ -33,9 +33,18 @@ Persist `SendMessage.client_message_id` before acknowledging a send. Identical
 retries within the device/instance scope return the original result, including
 across a generation change; reusing the key with different content returns
 `ALREADY_EXISTS`. Image uploads use the same rule with `client_upload_id`.
-Permission answers are first-responder-wins within a generation; stale or already
-answered requests return `FAILED_PRECONDITION`. Recreation compares the expected
-generation before replacing the instance.
+Permission answers are first-responder-wins within a generation; a later answer to
+an already answered request returns `ALREADY_EXISTS`, while a stale generation or
+a request cancelled without an answer returns `FAILED_PRECONDITION`. Recreation
+compares the expected generation before replacing the instance.
+
+Stop with `StopTurn`. It returns the queued operator messages it withdrew so the
+composer can restore them, and releases their `client_message_id` for resend.
+`CancelTurn` returns no drafts, so it refuses with `FAILED_PRECONDITION` when a
+queued operator message would be withdrawn.
+
+`ListHistory` filters by instance, product, both or neither. History item ids are
+unique only within a session.
 
 ## Stream recovery
 
@@ -48,8 +57,9 @@ reason. Board cursors are bound to the exact product/section filter; changing
 the filter requires a cold start.
 
 Chat snapshots contain items, connection state and the redacted in-progress
-message. Catch-up must also supply current state and in-progress text (a snapshot
-is always a valid fallback). Items upsert by id and sort by creation sequence.
+message. A resume also supplies current state and, in an `in_progress` frame, any
+streaming text before caught-up (a snapshot is always a valid fallback). Clients
+discard partial text that a resume does not send again. Items upsert by id and sort by creation sequence.
 Text deltas carry UTF-8 byte offsets; an offset mismatch reopens the stream from
 the last durable item cursor. Board deltas apply atomically only when
 `base_seq` matches the local revision. Removals include cards leaving the filter.

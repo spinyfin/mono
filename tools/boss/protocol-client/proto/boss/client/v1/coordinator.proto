@@ -11,7 +11,12 @@ service CoordinatorService {
   rpc UploadChatImage(UploadChatImageRequest) returns (ChatImage);
   rpc GetChatImage(GetChatImageRequest) returns (stream ChatImageChunk);
   rpc AnswerPermission(AnswerPermissionRequest) returns (Empty);
+  // Cancels only when Stop would withdraw no queued operator message. Otherwise it
+  // fails FAILED_PRECONDITION and changes nothing. Clients should call StopTurn.
   rpc CancelTurn(CancelTurnRequest) returns (Empty);
+  // Stop: cancels pending permission requests and the running turn, and withdraws
+  // queued operator messages, returning them to the caller.
+  rpc StopTurn(StopTurnRequest) returns (StopTurnResponse);
   rpc RecreateInstance(RecreateInstanceRequest) returns (CoordinatorInstance);
   rpc ListHistory(ListHistoryRequest) returns (ListHistoryResponse);
 }
@@ -31,6 +36,12 @@ message WatchConversationRequest {
   Cursor resume_cursor = 2; // Omit for a cold-start snapshot.
 }
 // Cold start: SNAPSHOT, CAUGHT_UP, live frames. Resume: replay, CAUGHT_UP, live.
+// A resume replays missing items and current state, then IN_PROGRESS if a message
+// is streaming, all before CAUGHT_UP. IN_PROGRESS replaces (never appends to) any
+// partial text held for its item_id.
+// Clearing partial text: a ChatItem with the same id replaces it; a turn boundary
+// item ends it; at CAUGHT_UP on a resume, discard any partial that this stream did
+// not send again; a SNAPSHOT replaces it with the snapshot's in_progress, if any.
 // An unavailable cursor yields an atomic SNAPSHOT reset, never a partial replay.
 // Cursor sequence increases for changes; CAUGHT_UP can repeat the last watermark.
 // Ignore unknown bodies without crashing; unknown ChatItem bodies render fallback rows.
@@ -42,6 +53,7 @@ message ConversationFrame {
     MessageDelta delta = 4;
     ConversationState state = 5;
     CaughtUp caught_up = 6;
+    InProgressMessage in_progress = 7;
   }
 }
 message ConversationSnapshot {
@@ -70,6 +82,8 @@ enum MessageRole {
   MESSAGE_ROLE_UNSPECIFIED = 0;
   MESSAGE_ROLE_USER = 1;
   MESSAGE_ROLE_COORDINATOR = 2;
+  MESSAGE_ROLE_ENGINE = 3;
+  MESSAGE_ROLE_PEER = 4;
 }
 message InProgressMessage {
   string item_id = 1;
@@ -85,7 +99,7 @@ message MessageDelta {
   // Offset mismatch: reopen from the last durable item cursor to heal.
 }
 message ChatItem {
-  string id = 1;
+  string id = 1; // Unique within one session only; see HistoryEntry.session_id.
   uint64 seq = 2;
   uint64 updated_seq = 3;
   uint64 timestamp_ms = 4;
@@ -96,11 +110,14 @@ message ChatItem {
     TurnBoundary turn_boundary = 8;
   }
 }
+// Never present an unknown role as the user. Servers omit control messages that
+// the engine hides from chat.
 message ChatMessage {
   MessageRole role = 1;
   string text = 2;
   optional string client_message_id = 3;
   repeated ChatImage images = 4;
+  optional string sender = 5; // Display name of an engine or peer sender.
 }
 enum ActivityKind {
   ACTIVITY_KIND_UNSPECIFIED = 0;
@@ -117,6 +134,7 @@ message ChatActivity {
   string text = 3;
   string status = 4;
   optional string parent_item_id = 5;
+  optional string tool_call_id = 6; // Set on tool calls; see PermissionRequest.
 }
 message TurnBoundary {
   string turn_id = 1;
@@ -148,7 +166,7 @@ message PermissionRequest {
   PermissionResolution resolution = 4;
   optional string selected_option_id = 5;
   optional string input = 6;
-  optional string tool_call_id = 7;
+  optional string tool_call_id = 7; // Matches ChatActivity.tool_call_id in this session.
 }
 
 message InlineChatImage {
@@ -174,6 +192,8 @@ message SendMessageRequest {
   string instance_id = 1;
   // Persist before acknowledging. Retries with identical content return the same
   // result; reuse with different content fails ALREADY_EXISTS. Scope: device/instance.
+  // Exception: an id returned by StopTurn was never sent and is released. It may be
+  // sent again, with the same or edited content, as a new message.
   string client_message_id = 2;
   string text = 3;
   repeated ChatImageInput images = 4;
@@ -204,28 +224,49 @@ message AnswerPermissionRequest {
   string generation_id = 2; // Prevent answering a reused id after recreation.
   string request_id = 3;
   string option_id = 4;
-  // Server applies first responder atomically; later answers fail FAILED_PRECONDITION.
+  // Server applies first responder atomically; later answers to an already-answered
+  // request fail ALREADY_EXISTS. A stale generation_id, or a request cancelled
+  // without an answer, fails FAILED_PRECONDITION.
 }
 message CancelTurnRequest {
   string instance_id = 1;
   string generation_id = 2;
+}
+message StopTurnRequest {
+  string instance_id = 1;
+  string generation_id = 2;
+}
+// A queued operator message that was withdrawn without being sent.
+message ReturnedDraft {
+  optional string client_message_id = 1; // Released for resend.
+  string text = 2; // Redacted by the engine.
+  // Fetch with GetChatImage; resend by image_id as uploaded_image_id.
+  repeated ChatImage images = 3;
+}
+message StopTurnResponse {
+  bool cancelled_turn = 1; // False when no turn was running.
+  // Queue order. Returned once: a repeated StopTurn does not return them again.
+  repeated ReturnedDraft returned_to_composer = 2;
 }
 message RecreateInstanceRequest {
   string instance_id = 1;
   string expected_generation_id = 2; // Compare-and-swap; stale calls cannot reset a new turn.
 }
 message ListHistoryRequest {
-  string instance_id = 1;
+  string instance_id = 1; // Empty selects history unified across all instances.
   uint32 page_size = 2; // Zero selects the server default.
-  string page_token = 3; // Opaque, bound to instance and authenticated device.
+  string page_token = 3; // Opaque, bound to these filters and authenticated device.
+  optional string product_id = 4; // Omit to include every product.
 }
 message HistoryEntry {
-  string generation_id = 1;
+  string generation_id = 1; // Empty for sessions without a chat generation.
   uint64 started_at_ms = 2;
   optional uint64 ended_at_ms = 3;
-  repeated ChatItem items = 4; // Page may contain part of a generation.
+  repeated ChatItem items = 4; // Page may contain part of a session.
+  string instance_id = 5;
+  string session_id = 6; // Always set; key items by (session_id, ChatItem.id).
 }
 message ListHistoryResponse {
-  repeated HistoryEntry entries = 1; // Newest generations first, items in seq order.
+  repeated HistoryEntry entries = 1; // Newest sessions first, items in seq order.
   string next_page_token = 2; // Empty means exhausted.
 }

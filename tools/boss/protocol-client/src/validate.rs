@@ -55,7 +55,7 @@ required_fields! {
     AnswerPermissionRequest { instance_id, generation_id, request_id, option_id },
     CancelTurnRequest { instance_id, generation_id },
     RecreateInstanceRequest { instance_id, expected_generation_id },
-    ListHistoryRequest { instance_id },
+    StopTurnRequest { instance_id, generation_id },
     GetWorkItemRequest { work_item_id },
     Cursor { epoch_id },
     ListInstancesRequest {},
@@ -80,6 +80,19 @@ impl Validate for v1::WatchConversationRequest {
         required(&self.instance_id, "instance_id")?;
         if let Some(cursor) = &self.resume_cursor {
             cursor.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl Validate for v1::ListHistoryRequest {
+    fn validate(&self) -> Result<(), ValidationError> {
+        // Empty instance_id asks for history across every instance.
+        if !self.instance_id.is_empty() {
+            required(&self.instance_id, "instance_id")?;
+        }
+        if let Some(product_id) = &self.product_id {
+            required(product_id, "product_id")?;
         }
         Ok(())
     }
