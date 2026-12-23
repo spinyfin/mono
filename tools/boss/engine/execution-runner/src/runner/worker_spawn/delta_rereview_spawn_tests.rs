@@ -638,11 +638,11 @@ async fn solo_delta_spawn_for_rewritten_head_handles_oversized_and_unfetchable_d
 #[tokio::test]
 async fn conflict_fix_under_standing_merge_request_scopes_review_prompts_to_remediation_diff() {
     let workspace = TempDir::new().unwrap();
-    let db = open_memory_db();
+    let (_db_dir, db) = open_memory_db();
     insert_host_capability(&db, "local", "driver=claude", "auto");
     let product = create_test_product(&db);
     let chore = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("Design completion gate")
@@ -795,6 +795,7 @@ async fn conflict_fix_under_standing_merge_request_scopes_review_prompts_to_reme
                 freshness: Some(PreMergeTargetFreshness::Current),
                 deletions: Some(Vec::new()),
                 severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove,
+                post_merge_pr_metadata_followup_completion: true,
             },
         )
         .unwrap()
