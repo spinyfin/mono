@@ -206,11 +206,12 @@ Azure Spot boundaries:
   On the laptop, have Homebrew, `ssh`, `ssh-copy-id`, `gh`, the Buildkite CLI `bk`, `jq`, Python 3, and Bazel available. Sign in to GitHub and Buildkite with access to the mono pipeline, artifacts, agent tokens and secrets. Keep a main checkout of mono on the laptop. The public HTTPS bootstrap checkout needs no host GitHub credential. The hub must already serve `rbe.local` on the wired LAN and `rbe.dubh.org` on the tailnet; this is worker onboarding, not hub creation.
 
   ```sh
+  set -euo pipefail
   for tool in ssh ssh-copy-id gh bk jq python3 bazel; do command -v "$tool" || exit 1; done
   test -f ~/.ssh/home_id_ed25519 && test -f ~/.ssh/home_id_ed25519.pub
   ssh-add ~/.ssh/home_id_ed25519
   gh auth status
-  bk api /organizations/flunge | jq '{slug, name}'
+  bk api / | jq '{slug, name}'
   ssh anaplian 'hostname; test -d /Applications/Xcode-27.2.0.app'
   ssh headcrash 'hostname'
   ```
@@ -2276,7 +2277,7 @@ Buildkite checks out over SSH as you, and release steps push tags with the same 
 
 ## I. Buildkite agents
 
-Agent tokens: one per host in the `flunge` org's Default cluster, described `<host> (Mac OS)` on a Mac or `<host> (Linux)` on Linux. I1 and I9 mint the token with `bk api` and write it straight to the host without displaying it. Never paste a token into a document or a ticket.
+Agent tokens: one per host in the `flunge` org's cluster named `Default cluster`, described `<host> (Mac OS)` on a Mac or `<host> (Linux)` on Linux. I1 and I9 mint the token with `bk api` and write it straight to the host without displaying it. Never paste a token into a document or a ticket.
 
 | Host type    | `macos-arm64` agents       | `bazel-any` agents                         | Notes                                                          |
 | ------------ | -------------------------- | ------------------------------------------ | -------------------------------------------------------------- |
@@ -2294,15 +2295,16 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
 
   ```sh
   # Laptop
+  set -euo pipefail
   HOST='<host>'
-  CLUSTER=$(bk api /organizations/flunge/clusters | jq -r '.[] | select(.name=="Default") | .id')
+  CLUSTER=$(bk api /clusters | jq -er '.[] | select(.name=="Default cluster") | .id')
   test -n "$CLUSTER"
   if ssh "$HOST" 'test -s ~/.buildkite-agent-token'; then
     ssh "$HOST" 'wc -c < ~/.buildkite-agent-token'
   elif ssh "$HOST" 'test -s /opt/homebrew/etc/buildkite-agent/buildkite-agent.cfg'; then
     echo 'I1 already consumed; I2 will reuse the existing config token'
   else
-    bk api -X POST "/organizations/flunge/clusters/${CLUSTER}/tokens" \
+    bk api -X POST "/clusters/${CLUSTER}/tokens" \
       -d "{\"description\":\"${HOST} (Mac OS)\"}" \
       | jq -er '.token' \
       | ssh "$HOST" 'umask 077; cat > ~/.buildkite-agent-token; test -s ~/.buildkite-agent-token && wc -c < ~/.buildkite-agent-token'
@@ -2389,15 +2391,16 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
 
   ```sh
   # Laptop
+  set -euo pipefail
   HOST='<host>'
-  CLUSTER=$(bk api /organizations/flunge/clusters | jq -r '.[] | select(.name=="Default") | .id')
+  CLUSTER=$(bk api /clusters | jq -er '.[] | select(.name=="Default cluster") | .id')
   test -n "$CLUSTER"
   if ssh "$HOST" 'test -s ~/.buildkite-agent-token'; then
     ssh "$HOST" 'wc -c < ~/.buildkite-agent-token'
   elif ssh "$HOST" 'sudo test -s /etc/buildkite-agent/buildkite-agent.cfg'; then
     echo 'I9 already consumed; I10 will reuse the existing config token'
   else
-    bk api -X POST "/organizations/flunge/clusters/${CLUSTER}/tokens" \
+    bk api -X POST "/clusters/${CLUSTER}/tokens" \
       -d "{\"description\":\"${HOST} (Linux)\"}" \
       | jq -er '.token' \
       | ssh "$HOST" 'umask 077; cat > ~/.buildkite-agent-token; test -s ~/.buildkite-agent-token && wc -c < ~/.buildkite-agent-token'
@@ -3532,6 +3535,7 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
 
   ```sh
   # Laptop
+  set -euo pipefail
   HOST='<host>'
   REPO='<absolute-mono-checkout>'
   DEPLOY_PUB='<absolute-deploy-public-key-file>'
@@ -3604,13 +3608,13 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   if failed:
       sys.exit('stop: strict host-key checking failed: ' + ', '.join(failed))
   PY
-  CLUSTER=$(bk api /organizations/flunge/clusters | jq -r '.[] | select(.name=="Default") | .id')
-  SECRET=$(bk api "/organizations/flunge/clusters/${CLUSTER}/secrets" | jq -er '.[] | select(.key=="NATIVELINK_DEPLOY_KNOWN_HOSTS") | .id')
+  CLUSTER=$(bk api /clusters | jq -er '.[] | select(.name=="Default cluster") | .id')
+  SECRET=$(bk api "/clusters/${CLUSTER}/secrets" | jq -er '.[] | select(.key=="NATIVELINK_DEPLOY_KNOWN_HOSTS") | .id')
   test -n "$CLUSTER" && test -n "$SECRET"
-  BEFORE=$(bk api "/organizations/flunge/clusters/${CLUSTER}/secrets/${SECRET}" | jq -er '.updated_at')
+  BEFORE=$(bk api "/clusters/${CLUSTER}/secrets/${SECRET}" | jq -er '.updated_at')
   PAYLOAD=$(python3 -c 'import json,pathlib,sys; print(json.dumps({"value": pathlib.Path(sys.argv[1]).read_text()}))' "$WORKDIR/known_hosts")
-  bk api -X PUT "/organizations/flunge/clusters/${CLUSTER}/secrets/${SECRET}/value" -d "$PAYLOAD" >/dev/null
-  AFTER=$(bk api "/organizations/flunge/clusters/${CLUSTER}/secrets/${SECRET}" | jq -er '.updated_at')
+  bk api -X PUT "/clusters/${CLUSTER}/secrets/${SECRET}/value" -d "$PAYLOAD" >/dev/null
+  AFTER=$(bk api "/clusters/${CLUSTER}/secrets/${SECRET}" | jq -er '.updated_at')
   echo "updated_at $BEFORE -> $AFTER"
   test "$AFTER" != "$BEFORE"
   ```
@@ -3789,6 +3793,7 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
 
   ```sh
   # Laptop
+  set -euo pipefail
   HOST='<host>'
   REPO='<absolute-mono-checkout>'
   DEPLOY_PUB='<absolute-deploy-public-key-file>'
@@ -3861,13 +3866,13 @@ Every step here binds to the Tailscale address: check `tailscale ip -4` prints a
   if failed:
       sys.exit('stop: strict host-key checking failed: ' + ', '.join(failed))
   PY
-  CLUSTER=$(bk api /organizations/flunge/clusters | jq -r '.[] | select(.name=="Default") | .id')
-  SECRET=$(bk api "/organizations/flunge/clusters/${CLUSTER}/secrets" | jq -er '.[] | select(.key=="NATIVELINK_DEPLOY_KNOWN_HOSTS") | .id')
+  CLUSTER=$(bk api /clusters | jq -er '.[] | select(.name=="Default cluster") | .id')
+  SECRET=$(bk api "/clusters/${CLUSTER}/secrets" | jq -er '.[] | select(.key=="NATIVELINK_DEPLOY_KNOWN_HOSTS") | .id')
   test -n "$CLUSTER" && test -n "$SECRET"
-  BEFORE=$(bk api "/organizations/flunge/clusters/${CLUSTER}/secrets/${SECRET}" | jq -er '.updated_at')
+  BEFORE=$(bk api "/clusters/${CLUSTER}/secrets/${SECRET}" | jq -er '.updated_at')
   PAYLOAD=$(python3 -c 'import json,pathlib,sys; print(json.dumps({"value": pathlib.Path(sys.argv[1]).read_text()}))' "$WORKDIR/known_hosts")
-  bk api -X PUT "/organizations/flunge/clusters/${CLUSTER}/secrets/${SECRET}/value" -d "$PAYLOAD" >/dev/null
-  AFTER=$(bk api "/organizations/flunge/clusters/${CLUSTER}/secrets/${SECRET}" | jq -er '.updated_at')
+  bk api -X PUT "/clusters/${CLUSTER}/secrets/${SECRET}/value" -d "$PAYLOAD" >/dev/null
+  AFTER=$(bk api "/clusters/${CLUSTER}/secrets/${SECRET}" | jq -er '.updated_at')
   echo "updated_at $BEFORE -> $AFTER"
   test "$AFTER" != "$BEFORE"
   ```
