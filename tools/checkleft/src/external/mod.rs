@@ -202,6 +202,7 @@ pub use runtime::{
     ComponentAotCache, DefaultExternalCheckExecutor, ExternalCheckExecutor, NoopExternalCheckExecutor, cache_file_name,
     precompile_into_cache_dir,
 };
+pub(crate) use runtime::{ImportCoverageFn, with_import_coverage};
 pub mod sandbox;
 pub use sandbox::{AccessScope, CopyMode, HostCeiling, SandboxResult, create_sandbox, create_sandbox_with_mode};
 

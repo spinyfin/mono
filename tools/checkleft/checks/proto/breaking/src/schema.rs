@@ -5,12 +5,15 @@
 //! service keyed by its name within the file, every field and enum value keyed
 //! by number, and a 1-based line for each definition taken from the parser's
 //! `source_code_info` spans. Named references resolve in their declaration
-//! scope to canonical same-file names; unresolved references fail explicitly.
+//! scope to canonical names declared in the file or made visible by its imports;
+//! unresolved references fail explicitly.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use prost_types::field_descriptor_proto::{Label, Type};
 use prost_types::{DescriptorProto, EnumDescriptorProto, FieldDescriptorProto, FileDescriptorProto};
+
+use crate::imports::{self, Lookup};
 
 /// One parsed `.proto` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +33,21 @@ pub struct Schema {
     pub enums: BTreeMap<String, Enum>,
     /// Services keyed by name.
     pub services: BTreeMap<String, Service>,
+    /// `import` statements in declaration order.
+    pub imports: Vec<Import>,
+    /// Canonical names of referenced types declared in another file, mapped to
+    /// that file's repository path.
+    pub external: BTreeMap<String, String>,
+    /// Canonical names of types this file re-exports through `import public`,
+    /// mapped to the declaring file's repository path.
+    pub public_symbols: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import {
+    pub path: String,
+    /// `import public`, which re-exports the file to importers of this one.
+    pub public: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,16 +142,40 @@ pub struct ParseFailure {
     pub line: Option<u32>,
 }
 
-/// Parse one `.proto` file's text. `name` only labels diagnostics.
+impl ParseFailure {
+    /// A failure to establish what a type name refers to.
+    pub(crate) fn resolution(message: String) -> Self {
+        Self {
+            unresolved_type: true,
+            message,
+            line: None,
+        }
+    }
+}
+
+/// Parse one `.proto` file's text with no imported files available. `name`
+/// labels diagnostics.
 pub fn parse(name: &str, source: &str) -> Result<Schema, ParseFailure> {
+    parse_with_imports(name, source, &|_| None)
+}
+
+/// Parse the file at repository path `name`, resolving its imports through
+/// `lookup`.
+pub fn parse_with_imports(name: &str, source: &str, lookup: &Lookup<'_>) -> Result<Schema, ParseFailure> {
+    let mut schema = parse_unresolved(name, source)?;
+    let imported = imports::load(name, &schema.imports, lookup)?;
+    crate::resolve::resolve(&mut schema, &imported)?;
+    Ok(schema)
+}
+
+/// Parse without rewriting type names.
+pub(crate) fn parse_unresolved(name: &str, source: &str) -> Result<Schema, ParseFailure> {
     let descriptor = protox_parse::parse(name, source).map_err(|err| ParseFailure {
         unresolved_type: false,
         message: err.to_string(),
         line: err.span().map(|span| line_of_byte_offset(source, span.start)),
     })?;
-    let mut schema = Schema::from_descriptor(&descriptor);
-    super::resolve::resolve(&mut schema)?;
-    Ok(schema)
+    Ok(Schema::from_descriptor(&descriptor))
 }
 
 fn line_of_byte_offset(source: &str, offset: usize) -> u32 {
@@ -199,6 +241,17 @@ impl Schema {
             messages: BTreeMap::new(),
             enums: BTreeMap::new(),
             services: BTreeMap::new(),
+            imports: file
+                .dependency
+                .iter()
+                .enumerate()
+                .map(|(index, path)| Import {
+                    path: path.clone(),
+                    public: file.public_dependency.iter().any(|i| usize::try_from(*i) == Ok(index)),
+                })
+                .collect(),
+            external: BTreeMap::new(),
+            public_symbols: BTreeMap::new(),
         };
 
         for (index, message) in file.message_type.iter().enumerate() {
@@ -331,7 +384,7 @@ impl Schema {
     }
 }
 
-fn qualify(prefix: &str, name: &str) -> String {
+pub(crate) fn qualify(prefix: &str, name: &str) -> String {
     if prefix.is_empty() {
         name.to_owned()
     } else {

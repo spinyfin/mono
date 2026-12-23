@@ -342,6 +342,17 @@ fn run_bytes_command(root: &Path, binary: &str, args: &[&str]) -> Result<Vec<u8>
     Ok(output.stdout)
 }
 
+/// Whether an error from [`SourceTree::read_file_versioned`] for
+/// [`TreeVersion::Base`] indicates the path simply does not exist at the base
+/// revision (as opposed to a VCS failure or repository error).
+pub(crate) fn is_base_file_missing(err: &anyhow::Error) -> bool {
+    let message = format!("{err:#}");
+    message.contains("does not exist in")
+        || message.contains("exists on disk, but not in")
+        || message.contains("No such path")
+        || message.contains("no such path")
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
