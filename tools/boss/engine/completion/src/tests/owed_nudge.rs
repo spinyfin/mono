@@ -237,3 +237,137 @@ async fn flag_off_leaves_a_build_wait_unrecorded() {
     assert!(handler.pending_background_nudge_execution_ids().is_empty());
     assert_eq!(db.owed_nudge(&execution_id).unwrap(), None);
 }
+
+/// Run status is live and nothing has been sent.
+fn assert_waiting_quietly(db: &WorkDb, probes: &RecordingProbeQueuer, execution_id: &str) {
+    assert!(probes.snapshot().is_empty(), "{:?}", probes.snapshot());
+    assert!(db.get_execution(execution_id).unwrap().status.is_live());
+}
+
+#[tokio::test]
+async fn a_running_build_holds_a_final_message_wait_until_it_ends() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = fixture(workspace.path());
+    write_turn(&db, workspace.path(), &execution_id, &["Started the build.", WAITING]);
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler.with_background_activity_probe(Arc::new(FixedDescendantProbe(1)));
+
+    assert!(matches!(
+        handler.on_stop(&execution_id).await,
+        StopOutcome::BuildWaitPending { .. }
+    ));
+    assert_waiting_quietly(&db, &probes, &execution_id);
+    assert!(matches!(
+        handler.recheck_background_nudge(&execution_id).await,
+        Some(StopOutcome::BuildWaitPending { .. })
+    ));
+    assert_waiting_quietly(&db, &probes, &execution_id);
+
+    // Past the wording's limit, the build that is still running holds on.
+    let handler = handler.with_build_wait_horizon_secs(0);
+    assert!(matches!(
+        handler.recheck_background_nudge(&execution_id).await,
+        Some(StopOutcome::BackgroundChildrenPending { .. })
+    ));
+    assert_waiting_quietly(&db, &probes, &execution_id);
+
+    // The build ends and the worker says nothing more.
+    let handler = handler.with_background_activity_probe(Arc::new(FixedDescendantProbe(0)));
+    assert_eq!(
+        handler.recheck_background_nudge(&execution_id).await,
+        Some(StopOutcome::AwaitingInput)
+    );
+    assert_eq!(probes.snapshot(), [(execution_id, PROBE_NO_PR.to_owned())]);
+}
+
+#[tokio::test]
+async fn released_refusal_is_sent_by_the_sweep_despite_background_children() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = fixture(workspace.path());
+    let registry = held(&execution_id);
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler
+        .with_hold_registry(registry.clone())
+        .with_background_activity_probe(Arc::new(FixedDescendantProbe(2)));
+    claim_that_will_be_refused(&db, &handler, &execution_id);
+    assert!(matches!(handler.on_stop(&execution_id).await, StopOutcome::Held { .. }));
+    registry.release(&execution_id);
+
+    assert_eq!(
+        handler.recheck_background_nudge(&execution_id).await,
+        Some(StopOutcome::AwaitingInput)
+    );
+    assert_eq!(probes.snapshot(), refusal(&execution_id));
+}
+
+#[tokio::test]
+async fn restarted_refusal_is_sent_despite_background_children() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = fixture(workspace.path());
+    let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler.with_hold_registry(held(&execution_id));
+    claim_that_will_be_refused(&db, &handler, &execution_id);
+    handler.on_stop(&execution_id).await;
+    drop(handler);
+
+    let TestHarness { handler, probes, .. } = TestHarness::new(db, StubPrDetector::ok(None));
+    let handler = handler.with_background_activity_probe(Arc::new(FixedDescendantProbe(2)));
+    assert_eq!(
+        handler.recheck_background_nudge(&execution_id).await,
+        Some(StopOutcome::AwaitingInput)
+    );
+    assert_eq!(probes.snapshot(), refusal(&execution_id));
+}
+
+#[tokio::test]
+async fn delivered_proposal_observation_nudge_leaves_the_refusal_owed() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = fixture(workspace.path());
+    let registry = held(&execution_id);
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler.with_hold_registry(registry.clone());
+    claim_that_will_be_refused(&db, &handler, &execution_id);
+    handler.on_stop(&execution_id).await;
+    registry.release(&execution_id);
+
+    handler
+        .staged_unobserved_commands
+        .record(&execution_id, "boss propose done --outcome delivered");
+    assert_eq!(handler.on_stop(&execution_id).await, StopOutcome::AwaitingInput);
+    let sent = probes.snapshot();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_ne!(sent[0], refusal(&execution_id)[0]);
+
+    // The queuer reports that nudge delivered, which says nothing of the refusal.
+    assert_eq!(
+        handler.recheck_background_nudge(&execution_id).await,
+        Some(StopOutcome::AwaitingInput)
+    );
+    let sent = probes.snapshot();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1], refusal(&execution_id)[0]);
+}
+
+#[tokio::test]
+async fn turning_the_flag_off_drops_a_wait_already_on_the_sweep() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = fixture(workspace.path());
+    write_turn(&db, workspace.path(), &execution_id, &[WAITING]);
+    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+        workspace.path().join("flags.toml"),
+    ));
+    flags.set("stranded_nudge_recovery", true).unwrap();
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler.with_feature_flags(flags.clone());
+    handler.on_stop(&execution_id).await;
+    assert_eq!(
+        handler.pending_background_nudge_execution_ids(),
+        [execution_id.as_str()]
+    );
+
+    flags.set("stranded_nudge_recovery", false).unwrap();
+    let handler = handler.with_build_wait_horizon_secs(0);
+    assert_eq!(handler.recheck_background_nudge(&execution_id).await, None);
+    assert!(handler.pending_background_nudge_execution_ids().is_empty());
+    assert!(probes.snapshot().is_empty());
+}

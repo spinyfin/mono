@@ -125,6 +125,7 @@ impl WorkerCompletionHandler {
                     proceed_outcome,
                     activity_watermark: self.background_activity_probe.activity_watermark(&execution.id),
                     hold: NudgeHold::WorkerWait,
+                    recovery: false,
                 },
             );
             return Some(StopOutcome::WorkerWaitPending {
@@ -189,6 +190,7 @@ impl WorkerCompletionHandler {
                     },
                     activity_watermark: self.background_activity_probe.activity_watermark(&execution.id),
                     hold: NudgeHold::Debounced,
+                    recovery: false,
                 },
             );
         }

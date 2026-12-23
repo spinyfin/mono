@@ -1413,6 +1413,7 @@ impl WorkerCompletionHandler {
                             proceed_outcome: StopOutcome::ReviewPassAwaitingResult,
                             activity_watermark: self.background_activity_probe.activity_watermark(&execution.id),
                             hold: NudgeHold::AwaitingDelivery,
+                            recovery: false,
                         },
                     );
                     return StopOutcome::ReviewPassAwaitingResult;

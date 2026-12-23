@@ -69,9 +69,14 @@ impl WorkerCompletionHandler {
         // A refused done report the worker has not received yet replaces
         // whatever this caller would have said, and neither build-wait wording
         // nor background processes hold it back.
-        let refusal = (!proposal_observation)
-            .then(|| self.owed_refusal(&execution.id, fingerprint))
-            .flatten();
+        let refusal = if proposal_observation {
+            // Not replaced, but retire a delivered one before this nudge takes
+            // over what the queuer reports on.
+            self.settle_owed_nudge(&execution.id);
+            None
+        } else {
+            self.owed_refusal(&execution.id, fingerprint)
+        };
         let (probe_text, fingerprint, bound_pr_url, proceed_outcome) = match &refusal {
             Some(owed) => (
                 owed.probe_text.as_str(),
@@ -93,6 +98,7 @@ impl WorkerCompletionHandler {
                     proceed_outcome: proceed_outcome.clone(),
                     activity_watermark: self.background_activity_probe.activity_watermark(&execution.id),
                     hold: NudgeHold::Debounced,
+                    recovery: false,
                 },
             );
         }
@@ -167,6 +173,7 @@ impl WorkerCompletionHandler {
                     proceed_outcome: proceed_outcome.clone(),
                     activity_watermark: self.background_activity_probe.activity_watermark(&execution.id),
                     hold: NudgeHold::WorkerWait,
+                    recovery: refusal.is_some(),
                 },
             );
             tracing::info!(
@@ -310,6 +317,7 @@ impl WorkerCompletionHandler {
                                 } else {
                                     NudgeHold::BackgroundChildren
                                 },
+                                recovery: refusal.is_some(),
                             },
                         );
                         tracing::info!(
@@ -409,6 +417,7 @@ impl WorkerCompletionHandler {
                     proceed_outcome,
                     activity_watermark: self.background_activity_probe.activity_watermark(&execution.id),
                     hold,
+                    recovery: refusal.is_some(),
                 },
             ),
             None => self.background_children_tracker.forget_intent(&execution.id),
@@ -533,7 +542,7 @@ impl WorkerCompletionHandler {
                 } else {
                     self.probe_queuer.queue_probe(&execution.id, probe_text);
                 }
-                self.note_owed_nudge_queued(&execution.id);
+                self.note_owed_nudge_queued(&execution.id, fingerprint);
                 proceed_outcome.clone()
             }
             NudgeDecision::TooSoon { since_last } => {
@@ -628,6 +637,7 @@ impl WorkerCompletionHandler {
     /// delegated background work. The merge poller includes these in every
     /// recurring pass so the horizon is enforced without another Stop.
     pub(crate) fn pending_background_nudge_execution_ids(&self) -> Vec<String> {
+        self.drop_disabled_recovery_intents();
         let mut ids = self.background_children_tracker.execution_ids();
         for id in self.owed_nudge_execution_ids() {
             if !ids.contains(&id) {
@@ -642,6 +652,7 @@ impl WorkerCompletionHandler {
     /// Stop, so revision nudges remain revision nudges and no-PR nudges remain
     /// no-PR nudges. Returns `None` when the execution has moved on.
     pub(crate) async fn recheck_background_nudge(&self, execution_id: &str) -> Option<StopOutcome> {
+        self.drop_disabled_recovery_intents();
         if let Some(outcome) = self.hold_for_expired_wait(execution_id) {
             return Some(outcome);
         }
@@ -777,10 +788,15 @@ impl WorkerCompletionHandler {
         // lines every sweep for the entire horizon. Only fall through to
         // the full `nudge_or_park` path (which does that IO) once the
         // outcome actually might have changed: the child exited or the
-        // horizon elapsed.
-        if let Ok(descendant_count) = self
-            .background_activity_probe
-            .live_delegated_descendant_count(execution_id)
+        // horizon elapsed. An owed refusal is not held by background
+        // processes, so it skips this check.
+        let replaying_refusal = self
+            .owed_refusal(execution_id, &intent.fingerprint)
+            .is_some_and(|owed| owed.fingerprint == intent.fingerprint);
+        if !replaying_refusal
+            && let Ok(descendant_count) = self
+                .background_activity_probe
+                .live_delegated_descendant_count(execution_id)
             && descendant_count > 0
             && let BuildWaitDecision::Suppress { waited_secs } = self.background_children_tracker.record(
                 execution_id,
@@ -929,6 +945,7 @@ impl WorkerCompletionHandler {
             _ => {}
         }
         let replay = intent.clone();
+        let recovery = intent.recovery;
         // Re-check immediately before replay: a PR can land between the
         // live-row load above and this call. A produce-a-PR replay must
         // never act on a stale "no PR" premise.
@@ -991,6 +1008,10 @@ impl WorkerCompletionHandler {
                     ..replay
                 },
             );
+        }
+        // Whatever replaced a recovery intent is still this feature's retry.
+        if recovery {
+            self.background_children_tracker.mark_recovery(execution_id);
         }
         if Self::nudge_queued_a_probe(&outcome) {
             // A probe queued from here has no Stop fan-out to ride out on:

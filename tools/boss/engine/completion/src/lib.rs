@@ -1573,6 +1573,10 @@ struct BackgroundNudgeIntent {
     /// how [`WorkerCompletionHandler::recheck_background_nudge`] is allowed
     /// to retire it.
     hold: NudgeHold,
+    /// Put on the sweep by stranded-nudge recovery, so turning
+    /// `stranded_nudge_recovery` off drops it.
+    #[builder(default)]
+    recovery: bool,
 }
 
 #[derive(Default)]
@@ -1611,6 +1615,24 @@ impl BackgroundNudgeRegistry {
             .expect("BackgroundNudgeRegistry mutex poisoned")
             .remove(execution_id);
     }
+
+    fn mark_recovery(&self, execution_id: &str) {
+        if let Some(intent) = self
+            .inner
+            .lock()
+            .expect("BackgroundNudgeRegistry mutex poisoned")
+            .get_mut(execution_id)
+        {
+            intent.recovery = true;
+        }
+    }
+
+    fn forget_recovery(&self) {
+        self.inner
+            .lock()
+            .expect("BackgroundNudgeRegistry mutex poisoned")
+            .retain(|_, intent| !intent.recovery);
+    }
 }
 
 pub struct BackgroundNudgeTracker {
@@ -1640,6 +1662,14 @@ impl BackgroundNudgeTracker {
 
     fn execution_ids(&self) -> Vec<String> {
         self.intents.execution_ids()
+    }
+
+    fn mark_recovery(&self, execution_id: &str) {
+        self.intents.mark_recovery(execution_id);
+    }
+
+    fn forget_recovery_intents(&self) {
+        self.intents.forget_recovery();
     }
 
     fn forget_intent(&self, execution_id: &str) {

@@ -8,7 +8,7 @@
 //! whatever nudge would otherwise be sent until the worker has received it or
 //! declared again. All of it is behind the `stranded_nudge_recovery` flag.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Mutex;
 
@@ -18,14 +18,14 @@ use serde::{Deserialize, Serialize};
 use super::*;
 use crate::finalize_passes::AssistantTurnRead;
 
-/// Executions whose owed nudge this process has handed to the probe queue.
-/// In memory on purpose: the queue does not survive a restart either, so a
+/// The owed nudges this process has handed to the probe queue, as the
+/// fingerprint queued for each execution. In memory on purpose: the queue does not survive a restart either, so a
 /// restarted engine sends an unconfirmed nudge again.
 #[derive(Default)]
-pub(super) struct OwedNudgeDeliveries(Mutex<HashSet<String>>);
+pub(super) struct OwedNudgeDeliveries(Mutex<HashMap<String, String>>);
 
 impl OwedNudgeDeliveries {
-    fn queued(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    fn queued(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
         self.0.lock().expect("OwedNudgeDeliveries mutex poisoned")
     }
 }
@@ -144,6 +144,7 @@ impl WorkerCompletionHandler {
                 proceed_outcome,
                 activity_watermark: self.background_activity_probe.activity_watermark(&execution.id),
                 hold: NudgeHold::BuildWait,
+                recovery: true,
             },
         );
     }
@@ -157,7 +158,7 @@ impl WorkerCompletionHandler {
 
     /// The nudge still owed to `execution_id`, retiring it first if the worker
     /// has received it.
-    fn settle_owed_nudge(&self, execution_id: &str) -> Option<OwedNudge> {
+    pub(super) fn settle_owed_nudge(&self, execution_id: &str) -> Option<OwedNudge> {
         if !self.stranded_nudge_recovery() {
             return None;
         }
@@ -168,7 +169,10 @@ impl WorkerCompletionHandler {
                 return None;
             }
         };
-        if self.owed_nudge_deliveries.queued().contains(execution_id) {
+        // The queuer reports on the latest nudge, which says nothing about this
+        // one unless it is the one that was queued.
+        let queued = self.owed_nudge_deliveries.queued().get(execution_id) == Some(&nudge.fingerprint);
+        if queued {
             match self.probe_queuer.nudge_delivery(execution_id) {
                 NudgeDelivery::Settled
                 | NudgeDelivery::Displaced {
@@ -214,9 +218,22 @@ impl WorkerCompletionHandler {
         }
     }
 
-    /// The owed nudge was handed to the probe queue.
-    pub(super) fn note_owed_nudge_queued(&self, execution_id: &str) {
-        self.owed_nudge_deliveries.queued().insert(execution_id.to_owned());
+    /// A nudge was handed to the probe queue. Only the owed one is tracked: any
+    /// other leaves the owed nudge unconfirmed, so it is still to be sent.
+    pub(super) fn note_owed_nudge_queued(&self, execution_id: &str, fingerprint: &str) {
+        if !self.stranded_nudge_recovery() {
+            return;
+        }
+        let owed = matches!(
+            self.work_db.owed_nudge(execution_id),
+            Ok(Some(nudge)) if nudge.fingerprint == fingerprint
+        );
+        let mut queued = self.owed_nudge_deliveries.queued();
+        if owed {
+            queued.insert(execution_id.to_owned(), fingerprint.to_owned());
+        } else {
+            queued.remove(execution_id);
+        }
     }
 
     /// The queued nudge never arrived; it is still owed.
@@ -249,6 +266,14 @@ impl WorkerCompletionHandler {
         self.requeue_owed_nudge(execution_id);
         if let Err(err) = self.work_db.delete_owed_nudge(execution_id) {
             tracing::warn!(execution_id, ?err, "auto-nudge: could not delete the owed nudge");
+        }
+    }
+
+    /// With the flag off, forget the retries this feature put on the recurring
+    /// sweep. Other background-nudge intents stay.
+    pub(super) fn drop_disabled_recovery_intents(&self) {
+        if !self.stranded_nudge_recovery() {
+            self.background_children_tracker.forget_recovery_intents();
         }
     }
 
@@ -334,6 +359,7 @@ impl WorkerCompletionHandler {
                     bound_pr_url: nudge.bound_pr_url,
                     activity_watermark: None,
                     hold,
+                    recovery: true,
                 },
             );
         }
