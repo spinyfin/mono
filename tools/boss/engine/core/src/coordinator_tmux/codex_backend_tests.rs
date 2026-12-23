@@ -402,6 +402,7 @@ async fn prepare_packaged_runtime_fixture(enabled: bool) -> PackagedRuntimeFixtu
     let ctx = chat::ChatLaunchContext::builder()
         .driver(CoordinatorDriver::Codex)
         .codex_routine_access(enabled)
+        .codex_auto_review(enabled)
         .codex_runtime(CodexRuntimePaths {
             host: helper("BOSS_TEST_AGENT_HOST"),
             adapter: helper("BOSS_TEST_COORDINATOR_CODEX_ADAPTER"),
@@ -539,7 +540,7 @@ fn launch_command_keeps_the_generation_policy_when_later_launches_change() {
         },
         home: dir.path().to_owned(),
         version: "0.177.3".to_owned(),
-        policy: codex_policy::CodexLaunchPolicy::from_enabled(enabled),
+        policy: codex_policy::CodexLaunchPolicy::from_flags(enabled, false),
     };
     let running = make(true);
     let replacement = make(false);

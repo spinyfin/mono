@@ -1,19 +1,23 @@
 # Codex coordinator launch policy
 
-`coordinator_codex_routine_access` and `coordinator_codex_auto_review` both
-default on. Each new Codex coordinator generation selects
-`permission-profile:boss-coordinator` in both the adapter's
+`coordinator_codex_routine_access` defaults on and
+`coordinator_codex_auto_review` defaults off. Each new Codex coordinator
+generation selects `permission-profile:boss-coordinator` in both the adapter's
 `INITIAL_AGENT_MODE` and ACP session setup (`codex-agent-acp` `2.14.1-boss.2+`
 wrapping `codex-cli` `0.177.3`). Its private `CODEX_HOME/config.toml` selects
 the same named profile (`extends = ":workspace"` with network access enabled)
-and configures `approval_policy = "on-request"` together with
+and configures `approval_policy = "on-request"`. Escalations and consent rules
+go to the user as approval cards. This permits ordinary network reads,
+session-directory work and shell temporary files without blanket
+`approval_policy = "never"` or `danger-full-access`. The adapter must advertise
+the selected mode or startup fails with a diagnostic; there is no silent
+fallback.
+
+Enabling `coordinator_codex_auto_review` adds
 `approvals_reviewer = "auto_review"` — the Codex equivalent of Claude
-coordinator sessions running under `--permission-mode auto` (`modeId: "auto"`).
-This permits ordinary network reads, session-directory work, shell temporary
-files, and automatic safety review of eligible routine escalations without
-blanket `approval_policy = "never"` or `danger-full-access`. The adapter must
-advertise the selected mode or startup fails with a diagnostic; there is no
-silent fallback.
+coordinator sessions running under `--permission-mode auto` (`modeId: "auto"`) —
+so eligible escalations get automatic safety review, at the cost described
+under "Mandatory consent under automatic review".
 
 The profile uses supported [Codex permission configuration](https://learn.chatgpt.com/docs/permissions).
 It deliberately omits legacy `sandbox_mode` settings, which would override the
@@ -33,9 +37,11 @@ administrator-managed configuration, which Boss does not install. While
 `coordinator_codex_auto_review` is on, Boss therefore renders its consent rules
 as `decision = "forbidden"`, with a justification telling the agent to give the
 user the exact command to run themselves. Running it is the approval; not running
-it is the denial. There is no in-session approval card in this mode. Routine
-allowed commands run unattended. With the flag off, the same rules render as
-`prompt` and show a card.
+it is the denial. There is no in-session approval card in this mode, so the session
+cannot run these commands even after the user authorizes them. That is why the
+flag defaults off: with it off, the same rules render as `prompt`, the user
+approves a card and the session runs the command. Routine allowed commands run
+unattended either way.
 
 This covers commands matched by the consent rules. Other sandbox escalations
 still go to the automatic reviewer, which is instructed by Codex to require
@@ -51,7 +57,7 @@ Network access grants connectivity, not authorization to publish, delete or
 change external state.
 
 Native research children inherit `permission-profile:boss-coordinator`,
-`approval_policy = "on-request"`, and `approvals_reviewer = "auto_review"` on
+`approval_policy = "on-request"`, and the generation's approval reviewer on
 fresh `fork_turns: "none"` launches. They must still receive a self-contained
 brief without private handoff credentials. The named profile denies sandboxed
 tools access to the isolated `auth.json` snapshot as well as well-known local
@@ -109,10 +115,10 @@ disable `coordinator_codex_routine_access`.
 
 ### Runtime kill switches and when running sessions pick up changes
 
-- Disable `coordinator_codex_auto_review` to restore manual `on-request` user
-  approval prompts (`approvalsReviewer: "user"`) and `prompt` consent rules while
-  keeping `permission-profile:boss-coordinator` on subsequent coordinator
-  generations. It does not affect research workspace leases.
+- `coordinator_codex_auto_review` (default off) enables automatic review on
+  subsequent coordinator generations. Disable it again to restore user approval
+  cards and `prompt` consent rules. It does not affect
+  `permission-profile:boss-coordinator` or research workspace leases.
 - Disable `coordinator_research_workspace_leases` (default on) to refuse new
   `bossctl workspace lease` requests immediately. The refusal tells the research
   subagent to use `cube workspace lease` directly, as before this command

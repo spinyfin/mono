@@ -42,10 +42,6 @@ pub enum CodexLaunchPolicy {
 }
 
 impl CodexLaunchPolicy {
-    pub fn from_enabled(enabled: bool) -> Self {
-        Self::from_flags(enabled, true)
-    }
-
     pub fn from_flags(routine_access: bool, auto_review: bool) -> Self {
         if !routine_access {
             Self::ReadOnly

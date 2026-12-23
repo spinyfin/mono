@@ -320,7 +320,7 @@ mod tests {
         harness
             .state
             .feature_flags
-            .set(boss_feature_flags::COORDINATOR_CODEX_AUTO_REVIEW_FLAG, false)
+            .set(boss_feature_flags::COORDINATOR_CODEX_AUTO_REVIEW_FLAG, true)
             .unwrap();
         // Automatic review is a separate switch and leaves leasing alone.
         let event = harness.send(harness.boss_pid, lease(None)).await;

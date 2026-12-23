@@ -1412,7 +1412,7 @@ async fn routine_access_switch_is_sampled_without_replacing_live_session() {
 }
 
 #[tokio::test]
-async fn auto_review_switch_restores_manual_profile_on_replacement_without_replacing_live_session() {
+async fn auto_review_is_opt_in_and_applies_on_replacement_without_replacing_live_session() {
     let (state, sink, _session_dir, _gen, _src_claude, _src_codex, target_codex, _target_claude, store_root, _temp) =
         setup_switch_fixture(CoordinatorDriver::Claude, true, false, true, Duration::from_secs(5)).await;
     state
@@ -1420,10 +1420,10 @@ async fn auto_review_switch_restores_manual_profile_on_replacement_without_repla
         .set_string(COORDINATOR_DRIVER_SETTING, COORDINATOR_DRIVER_CODEX)
         .unwrap();
 
-    // Fresh Codex replacement with default-on `coordinator_codex_auto_review`
-    // emits `approvals_reviewer = "auto_review"` alongside `boss-coordinator`.
+    // With default flags a fresh Codex replacement reviews with the user, so a
+    // consent command shows an approval card and runs once the user accepts.
     sessions::handle_recreate_coordinator(
-        dispatch(&state, &sink, "req-codex-auto-review"),
+        dispatch(&state, &sink, "req-codex-default-review"),
         FrontendRequest::RecreateCoordinator {
             expected_spawn_token: TOKEN.to_owned(),
             reason: CoordinatorRecreateReason::OperatorReset,
@@ -1437,8 +1437,14 @@ async fn auto_review_switch_restores_manual_profile_on_replacement_without_repla
     let first_gen_id = first_rec.chat_generation_id.as_deref().expect("first generation id");
     let first_config = std::fs::read_to_string(store_root.join(first_gen_id).join("codex-home/config.toml")).unwrap();
     assert!(
-        first_config.contains("approvals_reviewer = \"auto_review\""),
-        "default-on auto-review flag must materialize approvals_reviewer = \"auto_review\":\n{first_config}"
+        !first_config.contains("approvals_reviewer"),
+        "default flags must leave review with the user:\n{first_config}"
+    );
+    let first_rules =
+        std::fs::read_to_string(store_root.join(first_gen_id).join("codex-home/rules/coordinator.rules")).unwrap();
+    assert!(
+        first_rules.contains("decision=\"prompt\"") && !first_rules.contains("decision=\"forbidden\""),
+        "default flags must keep consent commands approvable:\n{first_rules}"
     );
     assert!(
         first_config.contains("default_permissions = \"boss-coordinator\""),
@@ -1453,12 +1459,12 @@ async fn auto_review_switch_restores_manual_profile_on_replacement_without_repla
     .await
     .expect("first recreate must clear reset_in_flight");
 
-    // Flipping `coordinator_codex_auto_review` off leaves the running session
-    // untouched, and the next replacement restores manual review while keeping
+    // Flipping `coordinator_codex_auto_review` on leaves the running session
+    // untouched, and the next replacement enables automatic review while keeping
     // `permission-profile:boss-coordinator`.
     state
         .feature_flags
-        .set(boss_feature_flags::COORDINATOR_CODEX_AUTO_REVIEW_FLAG, false)
+        .set(boss_feature_flags::COORDINATOR_CODEX_AUTO_REVIEW_FLAG, true)
         .unwrap();
     assert_eq!(
         state.work_db.coordinator_tmux_record().unwrap().unwrap().spawn_token,
@@ -1466,7 +1472,7 @@ async fn auto_review_switch_restores_manual_profile_on_replacement_without_repla
     );
 
     sessions::handle_recreate_coordinator(
-        dispatch(&state, &sink, "req-codex-manual-review"),
+        dispatch(&state, &sink, "req-codex-auto-review"),
         FrontendRequest::RecreateCoordinator {
             expected_spawn_token: first_rec.spawn_token.clone(),
             reason: CoordinatorRecreateReason::OperatorReset,
@@ -1511,12 +1517,12 @@ async fn auto_review_switch_restores_manual_profile_on_replacement_without_repla
     let second_gen_id = second_rec.chat_generation_id.as_deref().expect("second generation id");
     let second_config = std::fs::read_to_string(store_root.join(second_gen_id).join("codex-home/config.toml")).unwrap();
     assert!(
-        !second_config.contains("approvals_reviewer"),
-        "flag-off replacement must omit approvals_reviewer:\n{second_config}"
+        second_config.contains("approvals_reviewer = \"auto_review\""),
+        "opted-in replacement must materialize automatic review:\n{second_config}"
     );
     assert!(
         second_config.contains("default_permissions = \"boss-coordinator\""),
-        "flag-off replacement must preserve boss-coordinator profile:\n{second_config}"
+        "opted-in replacement must preserve boss-coordinator profile:\n{second_config}"
     );
 }
 
