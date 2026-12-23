@@ -217,7 +217,7 @@ fn rolling_metrics_span_runs() {
     let snapshot = monitor.snapshot(NOW + 10_000);
     assert_eq!(snapshot.occupancy, 2);
     assert_eq!((snapshot.throttled_in_window, snapshot.attempts_in_window), (1, 2));
-    monitor.reset();
+    monitor.reset(NOW + 10_000);
     assert_eq!(monitor.snapshot(NOW).occupancy, 0);
 }
 

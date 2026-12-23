@@ -382,6 +382,24 @@ Two numbers govern how many Bedrock workers run at once:
   100 admitted requests with no throttling storm and under 5% of requests
   throttled. A throttling storm or a terminal 429 steps it down.
 
+Active time is time with a prompt in flight to a Bedrock worker. Everything the
+turn waits on counts, including a long local command or a retry backoff,
+because the worker holds its slot throughout. Time between prompts, and time
+with no Bedrock worker, does not count, and neither does time with fewer
+workers running than the limit.
+
+Progress is stored, so it survives an engine restart. Requests a worker makes
+while the engine is down are counted once the worker is re-adopted, with at
+most 30 seconds of active time after each response. A run that ends while the
+engine is down is not counted. Progress also builds up while the limit is
+already at the maximum and is kept when the maximum is raised, but only a
+completed window ever raises the limit.
+
+A window that completes without raising the limit starts again from zero. The
+engine log then has a "Bedrock step-up window completed without raising the
+limit" line with the admitted and throttled requests, the throttled share and
+the reason.
+
 So the current limit is often below the maximum. When the limiter was
 designed, 9.4–14.5% of a single worker's requests were throttled, above the
 5% step-up threshold: at that rate the limit stays at 1 whatever the maximum

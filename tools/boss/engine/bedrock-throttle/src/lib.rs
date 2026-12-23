@@ -29,6 +29,27 @@
 //!   (streak 1–3, 9–15% `429`s). A storm clears itself after
 //!   [`STORM_QUIET_CLEAR_MS`] without a further breach.
 //!
+//! # Active time
+//!
+//! A run is *active* while a prompt is in flight to its worker. That includes
+//! everything the turn waits on: a model response, a `429` backoff, or a local
+//! command, however long it runs, because the worker holds its slot throughout
+//! and may call Bedrock again at any moment. Time between prompts, and time
+//! with no Bedrock worker, is not active.
+//!
+//! The sweep clocks active time from one poll to the next, at most
+//! [`MAX_ACTIVE_TICK_MS`] a poll. Traffic made while nothing was being clocked
+//! (the engine was down, or its worker not yet re-adopted) is counted when the
+//! run's sidecar is next read: its responses count in full, and the gap after
+//! each one counts as active up to the same maximum. A run that ends while the
+//! engine is down and is never re-adopted is not counted.
+//!
+//! Each sample carries `counted_through_ms`, which the limiter persists beside
+//! its window. A new engine passes it to
+//! [`BedrockThrottleMonitor::resume_from`], so a restart neither loses nor
+//! repeats responses. The point is shared by all runs: what one run did
+//! unobserved while another was being counted is left out.
+//!
 //! The monitor is read-only with respect to concurrency state: it never
 //! touches the work database or dispatch. Consumers (conditions, live worker
 //! state) read it; the adaptive concurrency limiter builds on it separately.
@@ -38,6 +59,10 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use boss_transcript_tail::raw;
+
+mod activity;
+
+use activity::{Activity, Response};
 
 /// Streak at which an in-flight retry is shown on the worker's live state.
 pub const RETRY_STATUS_MIN_STREAK: u32 = 2;
@@ -54,6 +79,9 @@ const RETRY_STALE_GRACE_MS: i64 = 60_000;
 /// Longest gap credited to active execution time by one tick (laptop sleep,
 /// stalled sweep).
 const MAX_ACTIVE_TICK_MS: i64 = 30_000;
+/// How far a response's own timestamp may run ahead of the poll that reads it:
+/// the sweep's clock has whole-second resolution.
+const CLOCK_SLACK_MS: i64 = 1_000;
 /// Active execution buffer before flushing probe progress into `work-db`.
 const PROBE_FLUSH_INTERVAL_MS: u64 = 30_000;
 /// Response-count threshold that also triggers an immediate probe flush.
@@ -202,15 +230,31 @@ struct RunTail {
     partial: Vec<u8>,
     /// Backoffs in flight, keyed by [`ThrottleEvent::call_id`].
     retries: HashMap<String, ActiveRetry>,
+    /// Responses up to here were counted before this tail was opened.
+    counted_through_ms: Option<i64>,
 }
 
 impl RunTail {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, counted_through_ms: Option<i64>) -> Self {
         Self {
             path,
+            counted_through_ms,
             cursor: raw::Cursor::default(),
             partial: Vec::new(),
             retries: HashMap::new(),
+        }
+    }
+
+    /// Whether a response still has to be counted for the limiter. Without a
+    /// usable resume point only recent ones are, so old traffic of unknown
+    /// standing is left out.
+    fn counts(&self, ts_ms: i64, now_ms: i64) -> bool {
+        match self
+            .counted_through_ms
+            .filter(|through| *through <= now_ms.saturating_add(CLOCK_SLACK_MS))
+        {
+            Some(through) => ts_ms > through,
+            None => now_ms.saturating_sub(ts_ms) <= ROLLING_WINDOW_MS,
         }
     }
 
@@ -243,37 +287,48 @@ pub struct BedrockThrottlePoll {
 
 #[derive(Debug, Default)]
 struct PendingProbe {
-    occupancy: u32,
-    active_ms: u64,
-    admitted: u64,
-    throttled: u64,
+    activity: Activity,
+    /// Responses up to here are in `activity` or were counted before it.
+    counted_through_ms: i64,
 }
 
 impl PendingProbe {
     fn has_data(&self) -> bool {
-        self.occupancy > 0 && (self.active_ms > 0 || self.admitted > 0 || self.throttled > 0)
+        self.activity.has_data()
     }
 
     fn ready_to_flush(&self) -> bool {
-        self.active_ms >= PROBE_FLUSH_INTERVAL_MS
-            || self.admitted.saturating_add(self.throttled) >= PROBE_FLUSH_MIN_RESPONSES
+        self.activity.active_ms >= PROBE_FLUSH_INTERVAL_MS
+            || self.activity.admitted.saturating_add(self.activity.throttled) >= PROBE_FLUSH_MIN_RESPONSES
+    }
+
+    fn add(&mut self, activity: Activity, counted_through_ms: i64) {
+        self.activity = Activity {
+            occupancy: activity.occupancy,
+            active_ms: self.activity.active_ms.saturating_add(activity.active_ms),
+            admitted: self.activity.admitted.saturating_add(activity.admitted),
+            throttled: self.activity.throttled.saturating_add(activity.throttled),
+        };
+        self.counted_through_ms = counted_through_ms;
     }
 
     fn take_sample(&mut self) -> Option<boss_engine_storage_values::BedrockActivitySample> {
         if !self.has_data() {
             return None;
         }
-        let sample = boss_engine_storage_values::BedrockActivitySample::builder()
-            .active_occupancy(self.occupancy)
-            .active_ms(self.active_ms)
-            .admitted_requests(self.admitted)
-            .throttled_attempts(self.throttled)
-            .build();
-        self.occupancy = 0;
-        self.active_ms = 0;
-        self.admitted = 0;
-        self.throttled = 0;
-        Some(sample)
+        let Self {
+            activity,
+            counted_through_ms,
+        } = std::mem::take(self);
+        Some(
+            boss_engine_storage_values::BedrockActivitySample::builder()
+                .active_occupancy(activity.occupancy)
+                .active_ms(activity.active_ms)
+                .admitted_requests(activity.admitted)
+                .throttled_attempts(activity.throttled)
+                .counted_through_ms(counted_through_ms)
+                .build(),
+        )
     }
 }
 
@@ -281,6 +336,9 @@ impl PendingProbe {
 struct ProbeTracker {
     clock: ActiveClock,
     pending: PendingProbe,
+    /// Where counting stands; see [`BedrockThrottleMonitor::resume_from`].
+    counted_through_ms: Option<i64>,
+    resumed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -357,6 +415,7 @@ impl BedrockThrottleMonitor {
     /// time by the next [`Self::poll`] and then dropped.
     pub fn sync_runs(&self, live: &[(String, PathBuf)]) {
         let mut guard = self.inner.lock().expect("bedrock throttle monitor poisoned");
+        let counted_through_ms = guard.probe.counted_through_ms;
         let Tails { live: runs, retiring } = &mut guard.tails;
         let gone: Vec<String> = runs
             .iter()
@@ -365,8 +424,27 @@ impl BedrockThrottleMonitor {
             .collect();
         retiring.extend(gone.iter().filter_map(|run_id| runs.remove(run_id)));
         for (run_id, path) in live {
-            runs.entry(run_id.clone()).or_insert_with(|| RunTail::new(path.clone()));
+            runs.entry(run_id.clone())
+                .or_insert_with(|| RunTail::new(path.clone(), counted_through_ms));
         }
+    }
+
+    /// Whether this monitor still needs [`Self::resume_from`].
+    pub fn needs_resume_point(&self) -> bool {
+        !self
+            .inner
+            .lock()
+            .expect("bedrock throttle monitor poisoned")
+            .probe
+            .resumed
+    }
+
+    /// Continue counting where the last persisted sample left off. Call before
+    /// the first [`Self::sync_runs`]: runs already tailed keep their own point.
+    pub fn resume_from(&self, counted_through_ms: Option<i64>) {
+        let probe = &mut self.inner.lock().expect("bedrock throttle monitor poisoned").probe;
+        probe.counted_through_ms = counted_through_ms;
+        probe.resumed = true;
     }
 
     /// Record that the limiter applied the current storm's opening signal.
@@ -382,9 +460,11 @@ impl BedrockThrottleMonitor {
     }
 
     /// Forget every run, window sample and storm. Used when telemetry is
-    /// switched off so nothing stale resurfaces when it is switched back on.
-    pub fn reset(&self) {
+    /// switched off so nothing stale resurfaces when it is switched back on;
+    /// responses up to `now_ms` are never counted for the limiter.
+    pub fn reset(&self, now_ms: i64) {
         *self.inner.lock().expect("bedrock throttle monitor poisoned") = Inner::default();
+        self.resume_from(Some(now_ms));
     }
 
     /// Read newly appended records from every tailed run and fold them into
@@ -411,14 +491,18 @@ impl BedrockThrottleMonitor {
                     episodes: storm_episodes,
                     undelivered,
                 },
-            ..
+            probe: ProbeTracker {
+                counted_through_ms: resume_point,
+                ..
+            },
         } = &mut *inner;
         let mut breach: Option<(i64, StormReason, u32)> = None;
-        let mut admitted_delta = 0u64;
-        let mut throttled_delta = 0u64;
+        let mut counted_runs: Vec<Vec<Response>> = Vec::new();
+        let mut latest_ms = now_ms;
         let mut retired = std::mem::take(retiring);
         for tail in runs.values_mut().chain(retired.iter_mut()) {
-            for event in read_new_events(tail) {
+            let mut counted = Vec::new();
+            for event in read_new_events(tail, *resume_point) {
                 // A clock-skewed record must not outlive the window.
                 let ts_ms = event.ts_ms.min(now_ms);
                 window.push_back(Sample {
@@ -426,12 +510,13 @@ impl BedrockThrottleMonitor {
                     throttled: event.throttled(),
                     streak: event.streak,
                 });
-                if now_ms.saturating_sub(ts_ms) <= ROLLING_WINDOW_MS {
-                    if event.throttled() {
-                        throttled_delta = throttled_delta.saturating_add(1);
-                    } else if (200..300).contains(&event.status) {
-                        admitted_delta = admitted_delta.saturating_add(1);
-                    }
+                latest_ms = latest_ms.max(event.ts_ms);
+                if tail.counts(event.ts_ms, now_ms) {
+                    counted.push(Response {
+                        ts_ms,
+                        status: event.status,
+                        streak: event.streak,
+                    });
                 }
                 if event.throttled()
                     && let Some(id) = &event.request_id
@@ -460,7 +545,11 @@ impl BedrockThrottleMonitor {
                 }
             }
             tail.retries.retain(|_, retry| !retry.stale(now_ms));
+            if !counted.is_empty() {
+                counted_runs.push(counted);
+            }
         }
+        let counted_through_ms = latest_ms.min(now_ms.saturating_add(CLOCK_SLACK_MS));
         window.make_contiguous().sort_by_key(|sample| sample.ts_ms);
         while window
             .front()
@@ -524,6 +613,19 @@ impl BedrockThrottleMonitor {
         }
         let prev_executing = inner.probe.clock.last_executing_runs;
         let (active_ms_delta, credited_occupancy) = inner.probe.clock.tick(now_ms, cur_executing);
+        let activity = if prev_executing == 0 {
+            Activity::reconstructed(&counted_runs, cur_executing, now_ms)
+        } else {
+            let occupancy = if cur_executing > 0 {
+                credited_occupancy
+            } else {
+                prev_executing
+            };
+            Activity::clocked(occupancy, active_ms_delta, counted_runs.iter().flatten())
+        };
+        if storming || activity.has_data() {
+            inner.probe.counted_through_ms = Some(counted_through_ms);
+        }
         let pending = &mut inner.probe.pending;
         let concurrency_sample = if let Some(evidence) = inner.storm.undelivered.clone() {
             *pending = PendingProbe::default();
@@ -532,33 +634,19 @@ impl BedrockThrottleMonitor {
                     .active_occupancy(cur_executing.max(prev_executing).max(live_runs))
                     .storm_active(true)
                     .storm_evidence(evidence)
+                    .counted_through_ms(counted_through_ms)
                     .build(),
             )
         } else if storming {
             *pending = PendingProbe::default();
             None
         } else {
-            let has_tick_data = active_ms_delta > 0 || admitted_delta > 0 || throttled_delta > 0;
-            let tick_occupancy = if credited_occupancy > 0 {
-                credited_occupancy
-            } else if admitted_delta > 0 || throttled_delta > 0 {
-                if cur_executing > 0 {
-                    cur_executing
-                } else {
-                    prev_executing
-                }
-            } else {
-                cur_executing
-            };
             let mut emitted = None;
-            if pending.has_data() && tick_occupancy != pending.occupancy {
-                emitted = pending.take_sample();
-            }
-            if has_tick_data && tick_occupancy > 0 {
-                pending.occupancy = tick_occupancy;
-                pending.active_ms = pending.active_ms.saturating_add(active_ms_delta);
-                pending.admitted = pending.admitted.saturating_add(admitted_delta);
-                pending.throttled = pending.throttled.saturating_add(throttled_delta);
+            if activity.has_data() {
+                if activity.occupancy != pending.activity.occupancy {
+                    emitted = pending.take_sample();
+                }
+                pending.add(activity, counted_through_ms);
             }
             if emitted.is_none() && pending.has_data() && (cur_executing == 0 || pending.ready_to_flush()) {
                 emitted = pending.take_sample();
@@ -620,14 +708,16 @@ impl BedrockThrottleMonitor {
 /// Read complete lines appended since the last poll. A trailing partial line
 /// is held back until its newline arrives; a truncated or replaced file is
 /// re-read from the start. The sidecar sits in a worker-writable directory, so
-/// it is only read while it is a real file inside that directory.
-fn read_new_events(tail: &mut RunTail) -> Vec<ThrottleEvent> {
+/// it is only read while it is a real file inside that directory. Responses a
+/// re-read repeats, up to `counted_through_ms`, are not counted again.
+fn read_new_events(tail: &mut RunTail, counted_through_ms: Option<i64>) -> Vec<ThrottleEvent> {
     let Ok(chunk) = raw::read_contained_sync(&tail.path, tail.path.parent(), &tail.cursor, MAX_READ_BYTES) else {
         return Vec::new();
     };
     tail.cursor = chunk.cursor;
     if chunk.replaced {
         tail.partial.clear();
+        tail.counted_through_ms = counted_through_ms;
     }
     tail.partial.extend_from_slice(&chunk.data);
     let Some(last_newline) = tail.partial.iter().rposition(|byte| *byte == b'\n') else {
@@ -775,5 +865,131 @@ mod concurrency_signal_tests {
         assert_eq!(trailing.active_occupancy, 1);
         assert_eq!(trailing.active_ms, 10_000);
         assert_eq!(trailing.admitted_requests, 1);
+    }
+
+    struct Runs {
+        dir: tempfile::TempDir,
+        monitor: BedrockThrottleMonitor,
+    }
+
+    impl Runs {
+        /// A monitor of a new engine that resumes from `counted_through_ms`.
+        fn resumed(counted_through_ms: i64) -> Self {
+            let monitor = BedrockThrottleMonitor::new();
+            assert!(monitor.needs_resume_point());
+            monitor.resume_from(Some(counted_through_ms));
+            assert!(!monitor.needs_resume_point());
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                monitor,
+            }
+        }
+
+        fn path(&self, run: &str) -> PathBuf {
+            self.dir.path().join(run).join("throttle-events.jsonl")
+        }
+
+        /// Append one response per `(seconds after BASE_MS, status, streak)`.
+        fn responses(&self, run: &str, rows: &[(i64, u16, u32)]) {
+            std::fs::create_dir_all(self.path(run).parent().unwrap()).unwrap();
+            for (at_s, status, streak) in rows {
+                append_row(&self.path(run), BASE_MS + at_s * 1000, *status, *streak, "r");
+            }
+        }
+
+        fn sweep(
+            &self,
+            at_s: i64,
+            runs: &[&str],
+            busy: bool,
+        ) -> Option<boss_engine_storage_values::BedrockActivitySample> {
+            let live: Vec<_> = runs.iter().map(|run| ((*run).to_owned(), self.path(run))).collect();
+            self.monitor.sync_runs(&live);
+            self.monitor
+                .poll_for_concurrency(BASE_MS + at_s * 1000, |_| busy)
+                .concurrency_sample
+        }
+    }
+
+    fn totals(sample: &boss_engine_storage_values::BedrockActivitySample) -> (u32, u64, u64, u64) {
+        (
+            sample.active_occupancy,
+            sample.active_ms / 1000,
+            sample.admitted_requests,
+            sample.throttled_attempts,
+        )
+    }
+
+    #[test]
+    fn a_readopted_run_is_counted_from_the_resume_point_with_long_gaps_capped() {
+        let runs = Runs::resumed(BASE_MS);
+        // The first two were counted by the previous engine.
+        runs.responses("a", &[(-20, 200, 0), (0, 200, 0)]);
+        runs.responses("a", &[(20, 200, 0), (40, 429, 1), (400, 200, 0), (410, 500, 0)]);
+        // Sweeps before the worker is re-adopted must not move the resume point.
+        assert_eq!(runs.sweep(380, &[], false), None);
+        let sample = runs.sweep(415, &["a"], true).expect("downtime activity is flushed");
+        // 20 s, 360 s capped to 30, 10 s, and 5 s up to now.
+        assert_eq!(totals(&sample), (1, 65, 2, 1));
+        assert_eq!(sample.counted_through_ms, Some(BASE_MS + 415_000));
+        // Only clocked time follows; nothing is counted twice.
+        let next = runs.sweep(445, &["a"], true).unwrap();
+        assert_eq!(totals(&next), (1, 30, 0, 0));
+    }
+
+    #[test]
+    fn a_restarted_monitor_continues_exactly_after_the_last_sample() {
+        let first = Runs::resumed(BASE_MS);
+        first.sweep(0, &["a"], true);
+        first.responses("a", &[(10, 200, 0)]);
+        let sample = first.sweep(30, &["a"], true).unwrap();
+        // Buffered but never handed over, so the next engine has to count it.
+        first.responses("a", &[(35, 200, 0)]);
+        assert_eq!(first.sweep(36, &["a"], true), None);
+
+        let second = Runs {
+            dir: first.dir,
+            monitor: BedrockThrottleMonitor::new(),
+        };
+        second.monitor.resume_from(sample.counted_through_ms);
+        let resumed = second.sweep(45, &["a"], false).unwrap();
+        assert_eq!(totals(&resumed), (1, 0, 1, 0));
+    }
+
+    #[test]
+    fn a_new_run_gets_no_credit_for_the_idle_time_before_it() {
+        let runs = Runs::resumed(BASE_MS);
+        runs.responses("a", &[(3_600, 200, 0)]);
+        runs.sweep(3_602, &["a"], true);
+        let sample = runs.sweep(3_603, &["a"], false).unwrap();
+        assert_eq!(totals(&sample), (1, 2, 1, 0));
+    }
+
+    #[test]
+    fn runs_that_overlapped_while_unobserved_count_only_their_shared_span() {
+        let runs = Runs::resumed(BASE_MS);
+        runs.responses("a", &[(10, 200, 0), (30, 200, 0), (50, 200, 0)]);
+        runs.responses("b", &[(30, 200, 0), (45, 200, 0), (60, 200, 0)]);
+        let sample = runs.sweep(70, &["a", "b"], false).unwrap();
+        assert_eq!(totals(&sample), (2, 20, 4, 0));
+    }
+
+    #[test]
+    fn activity_up_to_a_storm_nobody_saw_is_dropped() {
+        let runs = Runs::resumed(BASE_MS);
+        runs.responses("a", &[(10, 200, 0), (20, 429, 5), (30, 200, 0), (40, 200, 0)]);
+        // Long enough ago that the storm itself is over.
+        let sample = runs.sweep(1_000, &["a"], false).unwrap();
+        assert_eq!(totals(&sample), (1, 10, 2, 0));
+    }
+
+    #[test]
+    fn traffic_while_telemetry_was_off_is_not_counted_afterwards() {
+        let runs = Runs::resumed(BASE_MS);
+        runs.responses("a", &[(10, 200, 0)]);
+        runs.monitor.reset(BASE_MS + 20_000);
+        assert_eq!(runs.sweep(22, &["a"], false), None);
+        runs.responses("a", &[(23, 200, 0)]);
+        assert_eq!(totals(&runs.sweep(24, &["a"], false).unwrap()), (1, 0, 1, 0));
     }
 }

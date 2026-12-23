@@ -9,7 +9,8 @@ pub struct BedrockActivitySample {
     /// accrues only when `active_occupancy == limit`.
     #[builder(default)]
     pub active_occupancy: u32,
-    /// Active execution milliseconds credited during this sample.
+    /// Active execution milliseconds credited during this sample: time with a
+    /// prompt in flight, including waits on local commands and retries.
     #[builder(default)]
     pub active_ms: u64,
     /// Admitted (HTTP 2xx) Bedrock responses observed during this sample.
@@ -23,4 +24,7 @@ pub struct BedrockActivitySample {
     pub storm_active: bool,
     /// Set once when a new throttling storm episode opens.
     pub storm_evidence: Option<String>,
+    /// Epoch milliseconds up to which responses have been counted, this sample
+    /// included. Persisted so the next engine resumes from here.
+    pub counted_through_ms: Option<i64>,
 }
