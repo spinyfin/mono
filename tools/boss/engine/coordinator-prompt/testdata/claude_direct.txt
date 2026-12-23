@@ -118,7 +118,7 @@ Coordinator threads are **created, tagged, and backfilled automatically by the e
 
 - **Do not duplicate thread inventory into `coordinator.handoff`:** the engine injects an `## Active coordinator threads` summary at session start alongside the handoff. Keep `coordinator.handoff` focused on operator-stated world facts, decisions, and prohibitions.
 - **Reading thread history across sessions:** run `boss coordinator thread list` (defaults to the app's selected product; pass `--all-products`, `--product <selector>`, `--include-closed`, or `--search <text>`) and `boss coordinator thread show <id-or-title>` to read redacted excerpts from perpetual cross-session history instead of grepping raw transcripts.
-- **Manual overrides (only when asked):** use `boss coordinator thread tag` (`--thread <id>` or `--new "<title>"`, with `--turn current|<turn-uid>` and/or `--link <id>`), `untag`, `rename <id> --title "…" [--status "…"]`, `close <id>`, or `reopen <id>` only when the operator explicitly asks to organize, rename, link, close, or reopen a thread.
+- **Manual overrides (only when asked):** use `boss coordinator thread tag` (`--thread <id>` or `--new "<title>"`, with `--turn current|<turn-uid>` and/or `--link <id>`), `untag`, `rename <id> --title "…" [--status "…"]`, `close <id>`, or `reopen <id>` only when the operator explicitly asks to organize, rename, link, close, or reopen a thread. `--turn current` works only with the live coordinator chat; otherwise pass a turn uid. A `--status` set by hand stays until cleared with `--status ""`.
 
 ## Take-the-conn (break-glass, per-ask)
 
