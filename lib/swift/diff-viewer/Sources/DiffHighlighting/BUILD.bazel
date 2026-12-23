@@ -14,6 +14,7 @@ tree_sitter_embedded_swift(
         "tree-sitter": "//third_party/tree_sitter:license_tree_sitter",
         "tree-sitter-javascript": "//third_party/tree_sitter:license_javascript",
         "tree-sitter-markdown": "//third_party/tree_sitter:license_markdown",
+        "tree-sitter-proto": "//third_party/tree_sitter:license_proto",
         "tree-sitter-python": "//third_party/tree_sitter:license_python",
         "tree-sitter-rust": "//third_party/tree_sitter:license_rust",
         "tree-sitter-starlark": "//third_party/tree_sitter:license_starlark",
@@ -31,6 +32,9 @@ tree_sitter_embedded_swift(
         ],
         "markdownInlineHighlights": [
             "//third_party/tree_sitter:markdown_inline_highlights",
+        ],
+        "protoHighlights": [
+            "//third_party/tree_sitter:proto_highlights",
         ],
         "pythonHighlights": [
             "//third_party/tree_sitter:python_highlights",
@@ -79,6 +83,7 @@ swift_library(
         "//lib/swift/diff-viewer/Sources/DiffModel",
         "//third_party/tree_sitter:markdown",
         "//third_party/tree_sitter:markdown_inline",
+        "//third_party/tree_sitter:proto",
         "//third_party/tree_sitter:python",
         "//third_party/tree_sitter:rust",
         "//third_party/tree_sitter:starlark",

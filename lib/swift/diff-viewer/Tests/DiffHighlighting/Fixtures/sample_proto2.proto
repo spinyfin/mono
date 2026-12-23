@@ -1,0 +1,38 @@
+syntax = "proto2";
+
+package sample.legacy;
+
+import "google/protobuf/descriptor.proto";
+
+option optimize_for = SPEED;
+
+enum Priority {
+  PRIORITY_LOW = 0;
+  PRIORITY_HIGH = 1;
+}
+
+// A record kept in the older wire syntax.
+message Record {
+  required int32 id = 1;
+  optional string name = 2 [default = "unnamed"];
+  optional Priority priority = 3 [default = PRIORITY_LOW];
+  repeated sint64 samples = 4 [packed = true];
+  optional float ratio = 5 [default = 0.5];
+
+  oneof target {
+    string host = 6;
+    fixed32 address = 7;
+  }
+
+  extensions 100 to 199;
+}
+
+extend Record {
+  optional bool archived = 100;
+}
+
+service RecordService {
+  rpc Get(Record) returns (Record);
+  rpc Tail(Record) returns (stream Record);
+  rpc Push(stream Record) returns (Record);
+}

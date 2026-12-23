@@ -12,7 +12,8 @@ enum PRDiffComponentScene {
         summary: "Shared pull request diff surface and navigator tab",
         defaultSize: CGSize(width: 960, height: 760),
         states: ["files", "single", "empty", "error", "loading", "omitted", "oversized", "computed",
-                 "moves", "moves-dest", "moves-reindent", "moves-edit", "markdown", "markdown-anchor", "markdown-resize", "code-resize", "mixed-resize"],
+                 "moves", "moves-dest", "moves-reindent", "moves-edit", "markdown", "markdown-anchor", "markdown-resize", "code-resize", "mixed-resize",
+                 "proto-full", "proto-hunk"],
         prepareCapture: { host, context in
             #if canImport(DiffViewer)
             if context.arguments.contains("--legacy")
@@ -63,6 +64,10 @@ enum PRDiffComponentScene {
                             defaultEnabled: true,
                             enabled: native && !context.arguments.contains("--no-moves"),
                             capabilityPresent: nil),
+                FeatureFlag(name: "native_diff_proto_highlighting", description: "", category: "app",
+                            defaultEnabled: true,
+                            enabled: !context.arguments.contains("--no-proto-highlighting"),
+                            capabilityPresent: nil),
             ]
             BossDefaults.store.set(context.arguments.contains("--side-by-side") ? "sideBySide" : "unified",
                                    forKey: PRDiffLayout.preferenceKey)
@@ -90,12 +95,20 @@ enum PRDiffComponentScene {
             let selected = context.state == "moves-dest" ? "cost_runtime.rs" : nil
             return AnyView(PRDiffCaptureContent(model: model, url: snapshot.prUrl, state: state,
                                                 tab: context.arguments.contains("--tab"),
-                                                computed: context.state == "computed",
+                                                contentsState: context.state,
                                                 initialSelectedPath: selected))
         }
     )
 
     #if canImport(DiffViewer)
+    static func contentsOverride(state: String?) -> (any DiffContentProvider)? {
+        switch state {
+        case "computed": ComputedFixtureContents()
+        case "proto-full": ProtoFixtureContents()
+        default: nil
+        }
+    }
+
     private static func nativeView(_ view: NSView) -> DiffNSView? {
         if let native = view as? DiffNSView { return native }
         return view.subviews.lazy.compactMap(nativeView).first
@@ -151,7 +164,7 @@ enum PRDiffComponentScene {
                                                      additions: 1, deletions: 1, status: "modified",
                                                      omissionReason: nil, patch: patch, previousPath: nil)])
         }
-        if let files = moveFiles(state: state) {
+        if let files = moveFiles(state: state) ?? protoFiles(state: state) {
             return PRDiffSnapshot(prUrl: "https://github.com/spinyfin/mono/pull/4929",
                                   baseSha: "1234567890", headSha: "abcdef1234",
                                   fetchedAt: "2026-12-17T15:00:00Z", files: files)
@@ -179,6 +192,26 @@ enum PRDiffComponentScene {
         return PRDiffSnapshot(prUrl: "https://github.com/spinyfin/mono/pull/4929",
                               baseSha: "1234567890", headSha: "abcdef1234",
                               fetchedAt: "2026-12-17T15:00:00Z", files: files)
+    }
+
+    private static func protoFiles(state: String) -> [PRDiffFile]? {
+        switch state {
+        case "proto-full":
+            let service = ProtoFixture.boardService.split(separator: "\n", omittingEmptySubsequences: false).dropLast()
+            return [
+                PRDiffFile(path: "proto/board_service.proto", additions: UInt64(service.count), deletions: 0,
+                           status: "added", omissionReason: nil,
+                           patch: "@@ -0,0 +1,\(service.count) @@\n" + service.map { "+\($0)\n" }.joined(),
+                           previousPath: nil),
+                PRDiffFile(path: "proto/card.proto", additions: 2, deletions: 1, status: "modified",
+                           omissionReason: nil, patch: ProtoFixture.cardPatch, previousPath: nil),
+            ]
+        case "proto-hunk":
+            return [PRDiffFile(path: "proto/card.proto", additions: 3, deletions: 1, status: "modified",
+                               omissionReason: nil, patch: ProtoFixture.partialPatch, previousPath: nil)]
+        default:
+            return nil
+        }
     }
 
     private static func moveFiles(state: String) -> [PRDiffFile]? {
@@ -242,7 +275,7 @@ private struct PRDiffCaptureContent: View {
     let url: String
     let state: PRDiffReader.State
     let tab: Bool
-    var computed = false
+    var contentsState: String? = nil
     var initialSelectedPath: String? = nil
 
     var body: some View {
@@ -254,12 +287,14 @@ private struct PRDiffCaptureContent: View {
             }
             #if canImport(DiffViewer)
             PRDiffContent(url: url, state: state, nativeViewerEnabled: model.isNativeDiffViewerEnabled,
-                          contentsOverride: computed ? ComputedFixtureContents() : nil,
+                          contentsOverride: PRDiffComponentScene.contentsOverride(state: contentsState),
                           nativeMovesEnabled: model.isNativeDiffMovesEnabled,
+                          nativeProtoHighlightingEnabled: model.isNativeDiffProtoHighlightingEnabled,
                           initialSelectedPath: initialSelectedPath, refresh: {})
             #else
             PRDiffContent(url: url, state: state, nativeViewerEnabled: model.isNativeDiffViewerEnabled,
                           nativeMovesEnabled: model.isNativeDiffMovesEnabled,
+                          nativeProtoHighlightingEnabled: model.isNativeDiffProtoHighlightingEnabled,
                           initialSelectedPath: initialSelectedPath, refresh: {})
             #endif
         }

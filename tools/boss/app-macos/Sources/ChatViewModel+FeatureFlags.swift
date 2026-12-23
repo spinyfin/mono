@@ -106,6 +106,12 @@ extension ChatViewModel {
         #endif
     }
 
+    /// Default-on colour for `.proto` files in the native viewer. Off draws
+    /// them as plain text in open diffs.
+    var isNativeDiffProtoHighlightingEnabled: Bool {
+        featureFlags.first(where: { $0.name == "native_diff_proto_highlighting" })?.enabled ?? true
+    }
+
     /// Toggle a feature flag. Optimistically patches the cached
     /// snapshot so the UI feels instantaneous; the engine's
     /// `feature_flag_set` echo reconciles state once the on-disk

@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+/*
+ * Board sample: the message, enum and service shapes
+ * that the highlighter is expected to colour.
+ */
+package sample.board.v1;
+
+import "google/protobuf/timestamp.proto";
+import public "sample/board/v1/common.proto";
+
+option java_multiple_files = true;
+
+// Lifecycle of one card.
+enum CardState {
+  CARD_STATE_UNSPECIFIED = 0;
+  CARD_STATE_OPEN = 1;
+  CARD_STATE_DONE = 2;
+}
+
+// Everything a client shows for one card.
+message Card {
+  string id = 1;
+  string title = 2;
+  CardState state = 3;
+  /*
+   * Labels keep their insertion order.
+   */
+  repeated string labels = 4;
+  map<string, int64> counters = 5;
+  google.protobuf.Timestamp updated_at = 6;
+  double score = 7 [deprecated = true];
+
+  oneof owner {
+    string user_id = 8;
+    uint32 team_id = 9;
+  }
+
+  message Attachment {
+    bytes payload = 1;
+    bool inline = 2;
+  }
+
+  reserved 10, 12 to 15;
+  reserved "summary";
+}
+
+service CardService {
+  // Creates one card.
+  rpc CreateCard(CreateCardRequest) returns (Card);
+  rpc WatchCards(WatchCardsRequest) returns (stream Card);
+  rpc ImportCards(stream Card) returns (ImportCardsResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+}

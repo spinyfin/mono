@@ -49,6 +49,7 @@ extension HighlightLanguage {
         case "markdown", "md": self = .markdown
         case "markdown_inline": self = .markdownInline
         case "starlark", "bzl", "bazel": self = .starlark
+        case "proto": self = .proto
         default: return nil
         }
     }

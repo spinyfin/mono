@@ -1033,3 +1033,20 @@ tree_sitter_grammar(
     strip_prefix = "tree-sitter-starlark-1.3.0",
     urls = ["https://github.com/tree-sitter-grammars/tree-sitter-starlark/archive/refs/tags/v1.3.0.tar.gz"],
 )
+
+http_archive(
+    name = "tree_sitter_proto",
+    build_file_content = """
+load("@@//third_party/tree_sitter:grammar.bzl", "tree_sitter_grammar")
+
+tree_sitter_grammar(
+    name = "proto",
+    has_scanner = False,
+    header = "bindings/swift/TreeSitterProto/proto.h",
+    module_name = "TreeSitterProto",
+)
+""",
+    sha256 = "4fe63f191b0f9bb23762349be9f2efa3bbc671b1f6ed61a10b81044d7b323c02",
+    strip_prefix = "tree-sitter-proto-0.6.1",
+    urls = ["https://github.com/coder3101/tree-sitter-proto/archive/refs/tags/0.6.1.tar.gz"],
+)

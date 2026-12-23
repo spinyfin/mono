@@ -23,6 +23,9 @@ enum HunkDelimiterRules {
             return containsASCII(line, "/*")
                 || containsASCII(line, "*/")
                 || containsASCII(line, "\"\"\"")
+        case .proto:
+            return containsASCII(line, "/*")
+                || containsASCII(line, "*/")
         case .typeScript, .tsx:
             return containsASCII(line, "/*")
                 || containsASCII(line, "*/")

@@ -2,6 +2,7 @@ import Foundation
 import SwiftTreeSitter
 import TreeSitterMarkdown
 import TreeSitterMarkdownInline
+import TreeSitterProto
 import TreeSitterPython
 import TreeSitterRust
 import TreeSitterStarlark
@@ -24,6 +25,7 @@ public enum HighlightLanguage: String, CaseIterable, Hashable, Sendable {
     case markdown
     case markdownInline = "markdown_inline"
     case starlark
+    case proto
 
     /// Compiled tree-sitter language table for this grammar.
     public var treeSitterLanguage: Language {
@@ -46,6 +48,8 @@ public enum HighlightLanguage: String, CaseIterable, Hashable, Sendable {
             Language(language: tree_sitter_markdown_inline())
         case .starlark:
             Language(language: tree_sitter_starlark())
+        case .proto:
+            Language(language: tree_sitter_proto())
         }
     }
 
@@ -75,6 +79,8 @@ public enum HighlightLanguage: String, CaseIterable, Hashable, Sendable {
             EmbeddedTreeSitterData.markdownInlineHighlights
         case .starlark:
             EmbeddedTreeSitterData.starlarkHighlights
+        case .proto:
+            EmbeddedTreeSitterData.protoHighlights
         }
     }
 
@@ -84,7 +90,7 @@ public enum HighlightLanguage: String, CaseIterable, Hashable, Sendable {
         switch self {
         case .markdown:
             EmbeddedTreeSitterData.markdownInjections
-        case .rust, .swift, .typeScript, .tsx, .python, .yaml, .markdownInline, .starlark:
+        case .rust, .swift, .typeScript, .tsx, .python, .yaml, .markdownInline, .starlark, .proto:
             nil
         }
     }

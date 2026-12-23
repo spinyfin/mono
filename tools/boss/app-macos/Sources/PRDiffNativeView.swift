@@ -16,6 +16,25 @@ import DiffViewer
 /// One compiled-query cache for every open Boss diff surface.
 enum PRDiffHighlighter {
     static let shared = DiffHighlighter()
+
+    static func highlighter(highlightsProto: Bool) -> any SyntaxHighlighting {
+        highlightsProto ? shared : PRDiffPlainProtoHighlighter(base: shared)
+    }
+}
+
+/// Restores plain text for `.proto` files when their highlighting is switched off.
+struct PRDiffPlainProtoHighlighter: SyntaxHighlighting {
+    let base: any SyntaxHighlighting
+
+    func highlights(document: DiffDocument, file: DiffFileID, oldContents: Data?,
+                    newContents: Data?, language: String) async throws -> DiffSyntaxHighlights {
+        guard HighlightLanguage(name: language) != .proto else {
+            return DiffSyntaxHighlights(lines: [:], oldStatus: .unsupportedLanguage,
+                                        newStatus: .unsupportedLanguage)
+        }
+        return try await base.highlights(document: document, file: file, oldContents: oldContents,
+                                         newContents: newContents, language: language)
+    }
 }
 
 /// Parse the whole snapshot off the main actor. File clicks scroll this document
@@ -25,6 +44,7 @@ struct PRDiffNativeView: View {
     let layout: PRDiffLayout
     var showsMoves = true
     var wrapsLines = true
+    var highlightsProto = true
     @Binding var scrollTarget: DiffFileID?
     var contents: (any DiffContentProvider)? = nil
     let onVisibleFileChange: (DiffFileID) -> Void
@@ -36,12 +56,19 @@ struct PRDiffNativeView: View {
         let document: DiffDocument
     }
 
+    /// The viewer takes a new highlighter up with its next document, so a
+    /// change of highlighter rebuilds the document too.
+    private struct Preparation: Equatable {
+        let snapshot: PRDiffSnapshot
+        let highlightsProto: Bool
+    }
+
     var body: some View {
         Group {
             if let prepared, prepared.snapshot == snapshot {
                 DiffView(document: prepared.document,
                          mode: layout == .sideBySide ? .sideBySide : .unified,
-                         highlighter: PRDiffHighlighter.shared,
+                         highlighter: PRDiffHighlighter.highlighter(highlightsProto: highlightsProto),
                          contents: contents,
                          scrollTarget: $scrollTarget,
                          onVisibleFileChange: { id in
@@ -56,7 +83,7 @@ struct PRDiffNativeView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: snapshot) {
+        .task(id: Preparation(snapshot: snapshot, highlightsProto: highlightsProto)) {
             let snapshot = snapshot
             let document = await Task.detached(priority: .userInitiated) {
                 PRDiffDocumentAdapter.document(snapshot)

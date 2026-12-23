@@ -106,6 +106,18 @@ final class GrammarTests: XCTestCase {
                 """,
                 expectedCapture: ("keyword", "def")
             )
+        case .proto:
+            Sample(
+                source: """
+                // Greeting service
+                syntax = "proto3";
+
+                service Greeter {
+                    rpc Greet(GreetRequest) returns (stream GreetReply);
+                }
+                """,
+                expectedCapture: ("keyword", "service")
+            )
         }
     }
 

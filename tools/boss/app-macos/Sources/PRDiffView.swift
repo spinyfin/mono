@@ -11,6 +11,7 @@ struct PRDiffView: View {
     @StateObject private var reader: PRDiffReader
     @State private var nativeViewerEnabled: Bool
     @State private var nativeMovesEnabled: Bool
+    @State private var nativeProtoHighlightingEnabled: Bool
     #if canImport(DiffViewer)
     @State private var contentsEnabled: Bool
     #endif
@@ -20,6 +21,7 @@ struct PRDiffView: View {
         _reader = StateObject(wrappedValue: model.prDiffs.reader(for: url))
         _nativeViewerEnabled = State(initialValue: model.isNativeDiffViewerEnabled)
         _nativeMovesEnabled = State(initialValue: model.isNativeDiffMovesEnabled)
+        _nativeProtoHighlightingEnabled = State(initialValue: model.isNativeDiffProtoHighlightingEnabled)
         #if canImport(DiffViewer)
         _contentsEnabled = State(initialValue: model.isPrFileContentsEnabled)
         #endif
@@ -47,6 +49,9 @@ struct PRDiffView: View {
                 false
                 #endif
             }.removeDuplicates()) { nativeMovesEnabled = $0 }
+            .onReceive(model.$featureFlags.map { flags in
+                flags.first(where: { $0.name == "native_diff_proto_highlighting" })?.enabled ?? true
+            }.removeDuplicates()) { nativeProtoHighlightingEnabled = $0 }
     }
 
     private var diffContent: PRDiffContent {
@@ -54,10 +59,12 @@ struct PRDiffView: View {
         PRDiffContent(url: reader.url, state: reader.state, nativeViewerEnabled: nativeViewerEnabled,
                       contentsEnabled: contentsEnabled, contents: model.prDiffs.contents,
                       nativeMovesEnabled: nativeMovesEnabled,
+                      nativeProtoHighlightingEnabled: nativeProtoHighlightingEnabled,
                       refresh: { load(refresh: true) })
         #else
         PRDiffContent(url: reader.url, state: reader.state, nativeViewerEnabled: nativeViewerEnabled,
                       nativeMovesEnabled: nativeMovesEnabled,
+                      nativeProtoHighlightingEnabled: nativeProtoHighlightingEnabled,
                       refresh: { load(refresh: true) })
         #endif
     }
@@ -79,6 +86,7 @@ struct PRDiffContent: View {
     var contentsOverride: (any DiffContentProvider)? = nil
     #endif
     var nativeMovesEnabled = true
+    var nativeProtoHighlightingEnabled = true
     var initialSelectedPath: String? = nil
     let refresh: () -> Void
     @AppStorage(PRDiffLayout.preferenceKey, store: BossDefaults.store) private var layout = PRDiffLayout.unified
@@ -268,6 +276,7 @@ struct PRDiffContent: View {
         if nativeViewerEnabled {
             PRDiffNativeView(snapshot: snapshot, layout: layout, showsMoves: nativeMovesEnabled,
                              wrapsLines: wrapMarkdown,
+                             highlightsProto: nativeProtoHighlightingEnabled,
                              scrollTarget: $scrollTarget,
                              contents: contentsOverride
                                 ?? contents?.binding(snapshot, enabled: contentsEnabled, owner: surfaceID),
