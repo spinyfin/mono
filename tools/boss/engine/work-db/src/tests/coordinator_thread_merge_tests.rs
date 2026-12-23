@@ -117,14 +117,24 @@ fn a_retired_id_keeps_resolving_to_its_survivor() {
     assert_eq!(db.count_coordinator_thread_items("a").unwrap(), 2);
     assert_eq!(db.rename_coordinator_thread("a", "Renamed", None, 230).unwrap().id, "c");
     let manual = link(LinkKind::Subagent, "gen:manual");
-    assert_eq!(db.link_coordinator_thread_target("a", &manual, 240).unwrap().id, "c");
-    assert!(
-        db.unlink_coordinator_thread_target("b", &manual, 250)
+    assert_eq!(
+        db.tag_coordinator_thread_cli(None, "a", Some(&manual), None, "cli_manual", 240)
             .unwrap()
+            .0
+            .id,
+        "c"
+    );
+    assert!(
+        db.untag_coordinator_thread_cli("b", Some(&manual), None, 250)
+            .unwrap()
+            .0
             .links
             .is_empty()
     );
-    assert_eq!(db.untag_coordinator_thread_turn("a", &turn).unwrap(), 2);
+    assert_eq!(
+        db.untag_coordinator_thread_cli("a", None, Some(&turn), 255).unwrap().1,
+        2
+    );
     let (tagged, added, _) = db
         .tag_coordinator_thread_cli(None, "a", None, Some(&turn), "cli_manual", 260)
         .unwrap();
@@ -132,7 +142,9 @@ fn a_retired_id_keeps_resolving_to_its_survivor() {
     let (untagged, removed, _) = db.untag_coordinator_thread_cli("b", None, Some(&turn), 270).unwrap();
     assert_eq!((untagged.id.as_str(), removed), ("c", 2));
     assert_eq!(
-        db.list_coordinator_threads(&product.id, false, None, 10).unwrap().len(),
+        db.list_coordinator_threads(Some(&product.id), false, None, 10)
+            .unwrap()
+            .len(),
         1
     );
 }
