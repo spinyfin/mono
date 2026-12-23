@@ -739,14 +739,14 @@ mod finding_decision_loop {
             script_dir.path(),
             "stall-after-submit.sh",
             &format!(
-                "printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_stall_1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":210,\"output_tokens\":88,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}}}}'\n\
+                "sleep 60 & echo $! > '{}'\n\
+                 printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_stall_1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":210,\"output_tokens\":88,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}}}}'\n\
                  cat > scratch/decisions.json <<'JSON'\n{payload}\nJSON\n\
                  \"$BOSS_BIN\" propose finding-decision --question-id oq_example --file scratch/decisions.json >/dev/null && printf '1\\n' > '{}'\n\
-                 sleep 60 & grandchild_pid=$!\n\
-                 printf '%s\\n' \"$grandchild_pid\" > '{}' && mv '{}' '{}'\n\
+                 mv '{}' '{}'\n\
                  wait",
-                proposal_marker.display(),
                 pid_tmp.display(),
+                proposal_marker.display(),
                 pid_tmp.display(),
                 pid_file.display()
             ),
@@ -948,6 +948,7 @@ mod finding_decision_loop {
     }
 }
 mod interleaved_frames;
+mod merge_intent_review_loop;
 mod parked_delivery;
 mod pause_bypass_recheck;
 mod proposals;

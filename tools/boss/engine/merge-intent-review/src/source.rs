@@ -37,7 +37,7 @@ impl SourceError {
 }
 
 /// A complete, pinned contribution of one PR head relative to its merge base.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PrDiff {
     pub merge_base: String,
     pub head: String,
@@ -46,7 +46,7 @@ pub struct PrDiff {
     pub positioned_patches: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct FilePatch {
     pub path: String,
     pub previous_path: Option<String>,
@@ -57,7 +57,7 @@ pub struct FilePatch {
 }
 
 /// Content identity and classification for files without a text patch.
-#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct FileEvidence {
     pub blob_sha: Option<String>,
     pub binary: Option<BinaryChange>,
@@ -72,7 +72,7 @@ pub struct BinaryChange {
     pub size_bytes: Option<u64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RangeDiff {
     #[serde(rename = "original_pr_change")]
     pub before: PrDiff,
@@ -87,7 +87,7 @@ pub struct RangeDiff {
     pub current_main: Option<PrDiff>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct VerifiedFilePatches {
     pub before: Vec<FilePatch>,
     pub after: Vec<FilePatch>,

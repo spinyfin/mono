@@ -170,6 +170,11 @@ pub(crate) enum ProposeCommand {
     /// Example: `boss propose finding-decision --question-id oq_abc --file
     /// scratch/decisions.json`
     FindingDecision(FindingDecisionArgs),
+    /// Submit the call a short merge-intent review run made about the repaired
+    /// comparison it was started for.
+    ///
+    /// Example: `boss propose merge-intent-review --file scratch/review.json`
+    MergeIntentReview(MergeIntentReviewArgs),
     /// Submit one structured outcome for every assigned review finding.
     ReviewOutcomes(ReviewOutcomesArgs),
     /// Declare that this run is finished — your terminal statement to the
@@ -752,6 +757,17 @@ pub(crate) struct FindingDecisionArgs {
     common: IdempotencyArgs,
 }
 
+#[derive(Debug, Clone, Args)]
+pub(crate) struct MergeIntentReviewArgs {
+    /// Path to a JSON object carrying the review's call and the heads and
+    /// comparison digest it was made about.
+    #[arg(long = "file", value_name = "PATH")]
+    file: PathBuf,
+
+    #[command(flatten)]
+    common: IdempotencyArgs,
+}
+
 /// Exactly one of `--explanation` / `--explanation-file` supplies the labelled
 /// explanation. Grouped so `--answer-type` can require the pair without
 /// naming one flag.
@@ -1047,6 +1063,7 @@ pub(crate) enum ProposalKindArg {
     ReviewVerdict,
     FindingDisposition,
     FindingDecision,
+    MergeIntentReview,
     ReviewOutcomes,
     RunDone,
     Wait,
@@ -1078,6 +1095,7 @@ impl From<ProposalKindArg> for ProposalKind {
             ProposalKindArg::ReviewVerdict => ProposalKind::ReviewVerdict,
             ProposalKindArg::FindingDisposition => ProposalKind::FindingDisposition,
             ProposalKindArg::FindingDecision => ProposalKind::FindingDecision,
+            ProposalKindArg::MergeIntentReview => ProposalKind::MergeIntentReview,
             ProposalKindArg::RunDone => ProposalKind::RunDone,
             ProposalKindArg::Wait => ProposalKind::Wait,
             ProposalKindArg::Revise => ProposalKind::Revise,
@@ -1420,6 +1438,11 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
             }
             (ProposalKind::FindingDecision, body, args.common.idempotency_key)
         }
+        ProposeCommand::MergeIntentReview(args) => (
+            ProposalKind::MergeIntentReview,
+            read_json_object_file("--file", args.file)?,
+            args.common.idempotency_key,
+        ),
         ProposeCommand::Done(args) => {
             let criterion = args.criterion.clone();
             let same_as = args.same_as.clone();
@@ -2220,6 +2243,7 @@ fn flag_hint_for_field(kind: ProposalKind, field: &str) -> Option<&'static str> 
         (ProposalKind::ReviewVerdict, "verdict") => Some("--verdict-file"),
         (ProposalKind::FindingDecision, "question_id") => Some("--question-id"),
         (ProposalKind::FindingDecision, _) => Some("--file"),
+        (ProposalKind::MergeIntentReview, _) => Some("--file"),
         (ProposalKind::ReviewOutcomes, "outcomes") => Some("--body-file"),
         (ProposalKind::RunDone, "outcome") => Some("--outcome"),
         (ProposalKind::RunDone, "summary") => Some("--summary"),

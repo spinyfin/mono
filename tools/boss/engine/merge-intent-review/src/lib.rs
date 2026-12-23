@@ -25,6 +25,7 @@ use boss_protocol::{MergeRepairReview, MergeRepairReviewItem};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub mod agent;
 mod binary;
 mod diff_text;
 mod ending;
@@ -41,9 +42,19 @@ mod source;
 mod workspace_snapshot;
 pub use workspace_snapshot::{MainSnapshotSource, SnapshotRequest, read_workspace_snapshot};
 #[cfg(test)]
+mod agent_tests;
+#[cfg(test)]
 mod recorded_snapshot_tests;
 #[cfg(test)]
 mod workspace_snapshot_tests;
+pub use agent::{
+    AGENT_SYSTEM_PROMPT, AcceptedReview, RepairReviewAgent, RepairReviewRequest, ReviewBinding, SubmissionCheck,
+    SubmissionRefusal,
+};
+pub(crate) use boss_protocol::{
+    MergeIntentDifferenceKind as DifferenceKind, MergeIntentReviewDecision as Verdict,
+    MergeIntentReviewDifference as Difference,
+};
 #[cfg(test)]
 use lockfile::verify_lockfiles_in_workspace;
 pub use lockfile::{LockfileVerification, LockfileVerifier, LockfileVerifyRequest, verify_lockfiles_at_merge_base};
@@ -63,8 +74,9 @@ const MALFORMED_REPLY_RETRIES: usize = 2;
 /// Serialized comparison ceiling. Larger patches still require human review.
 /// Recent merged PR comparisons reached roughly 437 KB. One MiB leaves room for
 /// repair growth while using about 524,288 tokens at a conservative 2 bytes/token
-/// (real Sonnet 4.6 patch measurements exceeded 2.5 bytes/token). Its 1M-token
-/// context leaves ample room for the prompt, tool schema and 2,000-token reply.
+/// (real Sonnet patch measurements exceeded 2.5 bytes/token). A 1M-token context,
+/// which the model behind either review path has, leaves ample room for the prompt
+/// and the reply.
 pub const MAX_COMPARISON_BYTES: usize = 1024 * 1024;
 
 /// Extra item-level context for a merge-intent repair check.
@@ -213,9 +225,15 @@ struct ComparisonOptions {
 pub struct LiveRepairReview {
     snapshots: SnapshotOptions,
     main_aware_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
-    lockfile_verification_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     rename_comparison_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
-    lockfile_verifier: Option<Arc<dyn LockfileVerifier>>,
+    lockfile: LockfileOptions,
+    agent: Option<Arc<dyn RepairReviewAgent>>,
+}
+
+#[derive(Clone)]
+struct LockfileOptions {
+    enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    verifier: Option<Arc<dyn LockfileVerifier>>,
 }
 
 #[derive(Clone)]
@@ -234,9 +252,12 @@ impl LiveRepairReview {
                 recovery_enabled: Arc::new(|| true),
             },
             main_aware_enabled: Arc::new(|| true),
-            lockfile_verification_enabled: Arc::new(|| true),
             rename_comparison_enabled: Arc::new(|| true),
-            lockfile_verifier: None,
+            lockfile: LockfileOptions {
+                enabled: Arc::new(|| true),
+                verifier: None,
+            },
+            agent: None,
         }
     }
 
@@ -259,7 +280,7 @@ impl LiveRepairReview {
     /// Supply a dynamic flag check evaluated on every [`RepairReview::assess`]
     /// call so runtime flag toggles take effect immediately with no restart.
     pub fn with_lockfile_verification_enabled(mut self, enabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        self.lockfile_verification_enabled = Arc::new(enabled);
+        self.lockfile.enabled = Arc::new(enabled);
         self
     }
 
@@ -278,8 +299,22 @@ impl LiveRepairReview {
     /// Supply the workspace-backed verifier that regenerates generated
     /// lockfiles at the repaired head.
     pub fn with_lockfile_verifier(mut self, verifier: Arc<dyn LockfileVerifier>) -> Self {
-        self.lockfile_verifier = Some(verifier);
+        self.lockfile.verifier = Some(verifier);
         self
+    }
+
+    /// Review through a short agent run while the agent reports itself enabled;
+    /// otherwise, and with no agent, through the structured model call.
+    pub fn with_repair_review_agent(mut self, agent: Arc<dyn RepairReviewAgent>) -> Self {
+        self.agent = Some(agent);
+        self
+    }
+
+    fn reviewer(&self, pr_url: &str) -> Box<dyn SemanticReviewer> {
+        match &self.agent {
+            Some(agent) if agent.enabled() => Box::new(agent::AgentReviewer::new(Arc::clone(agent), pr_url)),
+            _ => Box::new(ModelReviewer::for_pr(pr_url)),
+        }
     }
 
     pub(crate) async fn comparison_with(
@@ -289,8 +324,8 @@ impl LiveRepairReview {
         approved: &str,
         repaired: &str,
     ) -> Result<source::RangeDiff, SourceError> {
-        if (self.lockfile_verification_enabled)() {
-            source::load_verified(fetcher, self.lockfile_verifier.as_deref(), pr_url, approved, repaired).await
+        if (self.lockfile.enabled)() {
+            source::load_verified(fetcher, self.lockfile.verifier.as_deref(), pr_url, approved, repaired).await
         } else {
             source::load_using(fetcher, pr_url, approved, repaired).await
         }
@@ -322,7 +357,7 @@ impl LiveRepairReview {
             .await
         {
             Ok(comparison) => {
-                assess_comparison_with_options(&comparison, &ModelReviewer::for_pr(pr_url), rename_comparison_enabled)
+                assess_comparison_with_options(&comparison, self.reviewer(pr_url).as_ref(), rename_comparison_enabled)
                     .await
             }
             Err(err) => self.repair_source_error(err),
@@ -359,7 +394,7 @@ impl LiveRepairReview {
             Ok(comparison) => {
                 assess_comparison_with_context_and_main_aware(
                     &comparison,
-                    &ModelReviewer::for_pr(pr_url),
+                    self.reviewer(pr_url).as_ref(),
                     context,
                     rename_comparison_enabled,
                     main_aware_enabled,
@@ -384,7 +419,7 @@ impl LiveRepairReview {
     ) -> Result<Decision, TransientFailure> {
         self.assess_for_ready_with_reviewer(
             fetcher,
-            &ModelReviewer::for_pr(pr_url),
+            self.reviewer(pr_url).as_ref(),
             pr_url,
             approved,
             repaired,
@@ -597,7 +632,7 @@ impl LiveRepairReview {
                 review_fix::assess_review_fix_comparison_with_options(
                     &comparison,
                     context,
-                    &ModelReviewer::for_pr(pr_url),
+                    self.reviewer(pr_url).as_ref(),
                     rename_comparison_enabled,
                 )
                 .await
@@ -691,6 +726,20 @@ impl RepairReview for LiveRepairReview {
 #[async_trait]
 trait SemanticReviewer: Send + Sync {
     async fn review(&self, prompt: String) -> StructuredCallOutcome<Reply>;
+
+    /// [`Self::review`] with the comparison `prompt` asks about, for a reviewer
+    /// that validates its answer against that comparison itself.
+    async fn review_submission(&self, prompt: String, _submission: &Submission<'_>) -> StructuredCallOutcome<Reply> {
+        self.review(prompt).await
+    }
+}
+
+/// What one review is being asked about.
+pub(crate) struct Submission<'a> {
+    pub(crate) comparison: &'a RangeDiff,
+    pub(crate) serialized: &'a str,
+    pub(crate) kind: ComparisonKind,
+    pub(crate) rename_comparison_enabled: bool,
 }
 
 struct ModelReviewer {
@@ -1218,7 +1267,13 @@ async fn run_comparison_with_owner_decisions(
     let mut prompt = original_prompt.clone();
     let mut last_reply: Option<Reply> = None;
     for attempt in 0..=MALFORMED_REPLY_RETRIES {
-        let error = match reviewer.review(prompt).await {
+        let submission = Submission {
+            comparison,
+            serialized: &serialized,
+            kind,
+            rename_comparison_enabled,
+        };
+        let error = match reviewer.review_submission(prompt, &submission).await {
             StructuredCallOutcome::Success(reply) => match kind.parse(&reply, comparison, rename_comparison_enabled) {
                 Ok(decision) => {
                     return Ok(maybe_escalate_reversed_owner_decision(
@@ -1485,25 +1540,6 @@ pub(crate) struct Reply {
     pub(crate) files: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Difference {
-    pub(crate) file: String,
-    pub(crate) kind: DifferenceKind,
-    pub(crate) detail: String,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum DifferenceKind {
-    RemovedTest,
-    ChangedTest,
-    RevertedDocs,
-    BehaviorChange,
-    ReversedOwnerDecision,
-    Other,
-}
-
 fn maybe_escalate_reversed_owner_decision(
     decision: Decision,
     reply: &Reply,
@@ -1561,13 +1597,6 @@ fn maybe_escalate_reversed_owner_decision(
         }),
         other => other,
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Verdict {
-    Equivalent,
-    NeedsReview,
 }
 
 #[cfg(test)]

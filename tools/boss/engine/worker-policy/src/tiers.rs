@@ -104,6 +104,7 @@ pub fn proposal_kind_decision(tier: RpcTier, kind: ProposalKind) -> WorkerVerbDe
         | ProposalKind::ReviewVerdict
         | ProposalKind::FindingDisposition
         | ProposalKind::FindingDecision
+        | ProposalKind::MergeIntentReview
         | ProposalKind::ReviewOutcomes
         | ProposalKind::Wait => match tier {
             RpcTier::Progression => WorkerVerbDecision::Deny(Box::new(WorkerTierDenial::progression(

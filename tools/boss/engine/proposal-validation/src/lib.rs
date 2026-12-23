@@ -39,6 +39,7 @@ use boss_protocol::{
     CLEARABLE_BLOCK_REASONS, ClearSignalProposalPayload, DeferredScopeBlockerKind, DeferredScopeCategory,
     DeferredScopeProposalPayload, DependProposalPayload, EffortEscalationProposalPayload, FindingDecisionEntry,
     FindingDecisionProposalPayload, FindingDisposition, FindingDispositionProposalPayload, FollowupTaskProposalPayload,
+    MergeIntentReviewDecision, MergeIntentReviewDifference, MergeIntentReviewProposalPayload,
     PROPOSAL_CAP_PER_KIND_PER_EXECUTION, PROPOSAL_CAP_TOTAL_PER_EXECUTION, PrCreatedProposalPayload,
     PrecursorProposalPayload, ProgressionQuestionCriterion, ProjectPlan, ProjectPlanProposalPayload,
     ProjectPlanValidationContext, ProposalErrorCode, ProposalFieldError, ProposalKind, ProposalSubmissionError,
@@ -394,6 +395,27 @@ pub fn validate_payload_with_options(
             to_json(&FindingDecisionProposalPayload {
                 question_id: question_id.unwrap_or_default(),
                 decisions,
+            })
+        }
+        ProposalKind::MergeIntentReview => {
+            let approved_head = reader.required_text("approved_head", MAX_SHORT_FIELD_CHARS);
+            let repaired_head = reader.required_text("repaired_head", MAX_SHORT_FIELD_CHARS);
+            let comparison_digest = reader.required_text("comparison_digest", MAX_SHORT_FIELD_CHARS);
+            let decision = reader.required_enum::<MergeIntentReviewDecision>("decision");
+            let verdict = reader.required_text("verdict", MAX_SHORT_FIELD_CHARS);
+            let differences = read_review_differences(&mut reader);
+            let primary_concern = read_primary_concern(&mut reader);
+            let files = read_review_files(&mut reader);
+            reader.finish()?;
+            to_json(&MergeIntentReviewProposalPayload {
+                approved_head: approved_head.unwrap_or_default(),
+                repaired_head: repaired_head.unwrap_or_default(),
+                comparison_digest: comparison_digest.unwrap_or_default(),
+                decision: decision.unwrap_or(MergeIntentReviewDecision::NeedsReview),
+                verdict: verdict.unwrap_or_default(),
+                differences,
+                primary_concern,
+                files,
             })
         }
         ProposalKind::RunDone => {
@@ -1046,6 +1068,81 @@ fn read_finding_decisions(reader: &mut PayloadReader<'_>) -> Vec<FindingDecision
         });
     }
     out
+}
+
+/// The `differences` array of a merge-intent review: may be empty, and every
+/// entry must be exactly one typed difference.
+fn read_review_differences(reader: &mut PayloadReader<'_>) -> Vec<MergeIntentReviewDifference> {
+    let Some(items) = required_array(reader, "differences", "difference objects") else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        match serde_json::from_value::<MergeIntentReviewDifference>(item.clone()) {
+            Ok(difference) => out.push(difference),
+            Err(err) => reader.error(&format!("differences[{index}]"), err.to_string()),
+        }
+    }
+    out
+}
+
+/// The primary concern is always present, and empty when there is none.
+fn read_primary_concern(reader: &mut PayloadReader<'_>) -> String {
+    let Some(raw) = reader.raw("primary_concern") else {
+        reader.error(
+            "primary_concern",
+            "required field is missing; pass \"\" when there is none",
+        );
+        return String::new();
+    };
+    let Some(text) = raw.as_str() else {
+        reader.error(
+            "primary_concern",
+            format!("expected a string, got {}", json_type_name(raw)),
+        );
+        return String::new();
+    };
+    if text.chars().count() > MAX_LONG_FIELD_CHARS {
+        reader.error(
+            "primary_concern",
+            format!("exceeds the {MAX_LONG_FIELD_CHARS} character limit"),
+        );
+    }
+    text.to_owned()
+}
+
+/// The files a merge-intent review names. Which paths are acceptable depends on
+/// the comparison under review, so the engine checks that where it holds it.
+fn read_review_files(reader: &mut PayloadReader<'_>) -> Vec<String> {
+    let Some(items) = required_array(reader, "files", "file paths") else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        match item.as_str() {
+            Some(path) => out.push(path.to_owned()),
+            None => reader.error(
+                &format!("files[{index}]"),
+                format!("expected a string, got {}", json_type_name(item)),
+            ),
+        }
+    }
+    out
+}
+
+fn required_array<'a>(reader: &mut PayloadReader<'a>, field: &'static str, what: &str) -> Option<&'a Vec<Value>> {
+    let Some(raw) = reader.raw(field) else {
+        reader.error(field, "required field is missing");
+        return None;
+    };
+    let items = raw.as_array();
+    if items.is_none() {
+        reader.error(
+            field,
+            format!("expected an array of {what}, got {}", json_type_name(raw)),
+        );
+    }
+    items
 }
 
 /// Field-by-field reader over one payload object.
