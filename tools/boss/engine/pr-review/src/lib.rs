@@ -62,9 +62,9 @@ pub use brief::{
     render_brief_conformance_rubric, render_brief_packet_block,
 };
 pub use delta_render::{
-    DeltaRereviewContext, PriorReviewFinding, PriorReviewRound, render_batch_remediation_scope_block,
-    render_delta_rereviewer_initial_prompt, render_out_of_remediation_diff_comment,
-    render_supervisor_remediation_scope_block,
+    DeltaRereviewContext, OutOfRemediationDisposition, PriorReviewFinding, PriorReviewRound,
+    render_batch_remediation_scope_block, render_delta_rereviewer_initial_prompt,
+    render_out_of_remediation_diff_comment, render_supervisor_remediation_scope_block,
 };
 pub use parsing::{
     AlwaysOnCategoryBar, DEEP_CHANGED_FILES_OVER, DEEP_CHANGED_LINES_OVER, DEEP_COMPLEXITY_FLAGS_AT_LEAST,

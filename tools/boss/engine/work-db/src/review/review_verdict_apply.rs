@@ -608,6 +608,10 @@ impl WorkDb {
                 tombstone_orphaned_remediation_in_tx(&tx, &existing_task.id, &now_string())?;
             }
             tombstone_scope_decision_in_tx(&tx, &batch.cycle_root_id, &proposal.id)?;
+            let via = format!("{CREATED_VIA_OUT_OF_DIFF_PREFIX}{}", proposal.id);
+            if let Some(followup) = existing_review_findings_work_item(&tx, &via)? {
+                tombstone_orphaned_remediation_in_tx(&tx, &followup.id, &now_string())?;
+            }
             tx.commit()?;
         }
 
@@ -617,6 +621,7 @@ impl WorkDb {
         // merge request. Findings elsewhere in the PR are preserved on the
         // verdict, surfaced as a PR comment, and—when above the revision bar—
         // materialised as a standalone follow-up gated on the origin PR.
+        // Scope-expanding ones go to the owner's scope decision instead.
         let active_remediation_filter = (!batch.explicit
             && batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
             && !stale_head
@@ -626,9 +631,11 @@ impl WorkDb {
         .flatten();
 
         let mut out_of_diff_comment_findings: Vec<boss_pr_review::ReviewFinding> = Vec::new();
-        let mut out_of_diff_followup_needed = false;
+        let mut out_of_diff_followup: Option<boss_pr_review::ReviewResult> = None;
+        let mut in_diff_blocking = false;
+        let mut scope_holds_merge_intent = true;
+        let mut has_out_of_diff_scoped = false;
         let mut effective_revision_warranted = revision_warranted;
-        let mut effective_raise_scope_decision = raise_scope_decision;
         let mut effective_verdict_revision_warranted = original_revision_warranted;
 
         if let Some(filter) = active_remediation_filter {
@@ -662,30 +669,62 @@ impl WorkDb {
                 .chain(in_diff_scoped.iter().cloned())
                 .collect();
             let in_diff_rem_result = in_diff_rem_verdict.to_review_result();
-            let in_diff_blocking =
+            in_diff_blocking =
                 boss_pr_review::passes_severity_gate_with_bar(&in_diff_rem_result, bar) || !in_diff_scoped.is_empty();
 
+            // Out-of-diff scope-expanding findings are never automatic work:
+            // they stay in the owner's scope decision, which only holds the
+            // merge request when it also covers an in-diff finding.
+            let mut out_ordinary_verdict = verdict.clone();
+            out_ordinary_verdict.findings = out_of_diff_ordinary.clone();
+            let out_ordinary_result = out_ordinary_verdict.to_review_result();
+            if boss_pr_review::passes_severity_gate_with_bar(&out_ordinary_result, bar) {
+                let mut followup = remaining_result.clone();
+                followup.findings = out_ordinary_result.findings;
+                out_of_diff_followup = Some(followup);
+            }
+            scope_holds_merge_intent = !in_diff_scoped.is_empty();
+            has_out_of_diff_scoped = !out_of_diff_scoped.is_empty();
+
             let mut out_verdict = verdict.clone();
-            out_verdict.findings = out_of_diff_ordinary
-                .into_iter()
-                .chain(out_of_diff_scoped.iter().cloned())
-                .collect();
+            out_verdict.findings = out_of_diff_ordinary.into_iter().chain(out_of_diff_scoped).collect();
             out_of_diff_comment_findings = out_verdict.to_review_result().findings;
 
             title = boss_pr_review::render_revision_title(origin, in_diff_ord_result.findings.len());
             instructions = boss_pr_review::render_revision_instructions(&in_diff_ord_result, origin);
             instructions.push_str(&previously_rejected_section);
-            scoped_findings = in_diff_scoped;
-            effective_raise_scope_decision = !scoped_findings.is_empty();
             if in_diff_blocking {
                 effective_revision_warranted = in_diff_ord_warranted;
             } else {
                 effective_revision_warranted = false;
-                effective_raise_scope_decision = false;
                 effective_verdict_revision_warranted = false;
-                out_of_diff_followup_needed = original_revision_warranted || !out_of_diff_scoped.is_empty();
             }
         }
+
+        let mint_out_of_diff_followup = |result: &boss_pr_review::ReviewResult, via: &str| -> Result<Task> {
+            let mut followup_instructions =
+                boss_pr_review::render_out_of_remediation_followup_provenance(&batch.pr_url);
+            followup_instructions.push_str(&boss_pr_review::render_revision_instructions(result, origin));
+            followup_instructions.push_str(&previously_rejected_section);
+            let depends_on = {
+                let conn = self.connect()?;
+                crate::dep_helpers::unfinished_origin_dependency(&conn, &batch.cycle_root_id)?
+            };
+            self.create_review_findings_followup(
+                ReviewFindingsFollowupInsert::builder()
+                    .depends_on(depends_on)
+                    .product_id(origin_task.product_id.clone())
+                    .name(boss_pr_review::render_out_of_remediation_followup_title(
+                        origin,
+                        result.findings.len(),
+                    ))
+                    .created_via(via)
+                    .description(followup_instructions)
+                    .chain_root_id(&batch.cycle_root_id)
+                    .reasoning(ReasoningMode::Standard)
+                    .build(),
+            )
+        };
 
         let remediating_task = if !deletion_signoff.is_empty() || stale_head {
             None
@@ -705,43 +744,31 @@ impl WorkDb {
                 },
                 pr_checker,
             )?)
-        } else if out_of_diff_followup_needed {
-            let followup_title =
-                boss_pr_review::render_out_of_remediation_followup_title(origin, out_of_diff_comment_findings.len());
-            let mut followup_instructions =
-                boss_pr_review::render_out_of_remediation_followup_provenance(&batch.pr_url);
-            let mut followup_result = remaining_result.clone();
-            followup_result.findings = out_of_diff_comment_findings.clone();
-            followup_instructions.push_str(&boss_pr_review::render_revision_instructions(&followup_result, origin));
-            followup_instructions.push_str(&previously_rejected_section);
-            let depends_on = {
-                let conn = self.connect()?;
-                crate::dep_helpers::unfinished_origin_dependency(&conn, &batch.cycle_root_id)?
-            };
-            Some(
-                self.create_review_findings_followup(
-                    ReviewFindingsFollowupInsert::builder()
-                        .depends_on(depends_on)
-                        .product_id(origin_task.product_id.clone())
-                        .name(followup_title)
-                        .created_via(&created_via)
-                        .description(followup_instructions)
-                        .chain_root_id(&batch.cycle_root_id)
-                        .reasoning(ReasoningMode::Standard)
-                        .build(),
-                )?,
-            )
+        } else if let Some(result) = &out_of_diff_followup {
+            Some(mint_out_of_diff_followup(result, &created_via)?)
         } else {
             None
         };
 
-        let scope_decision = if !deletion_signoff.is_empty() || stale_head || !effective_raise_scope_decision {
+        // Alongside an in-PR revision, the out-of-diff findings need their own item.
+        let separate_followup = match &out_of_diff_followup {
+            Some(result) if effective_revision_warranted && deletion_signoff.is_empty() && !stale_head => {
+                let via = format!("{CREATED_VIA_OUT_OF_DIFF_PREFIX}{}", proposal.id);
+                Some(mint_out_of_diff_followup(result, &via)?)
+            }
+            _ => None,
+        };
+
+        let scope_decision = if !deletion_signoff.is_empty() || stale_head || !raise_scope_decision {
             None
         } else {
             Some(self.raise_review_scope_gate_decision(
                 &origin_task,
-                &batch.cycle_root_id,
-                &proposal.id,
+                crate::review_scope_gate::ScopeDecisionRound {
+                    cycle_root_id: &batch.cycle_root_id,
+                    proposal_id: &proposal.id,
+                    holds_merge_intent: scope_holds_merge_intent,
+                },
                 batch.pr_number,
                 &batch.pr_url,
                 &scoped_findings,
@@ -763,10 +790,12 @@ impl WorkDb {
 
         before_commit();
 
-        let extra_orphans = scope_decision
+        let extra_orphans: Vec<String> = scope_decision
             .as_ref()
-            .map(|(task, _)| vec![task.id.clone()])
-            .unwrap_or_default();
+            .map(|(task, _)| task.id.clone())
+            .into_iter()
+            .chain(separate_followup.as_ref().map(|task| task.id.clone()))
+            .collect();
         let silenced: Vec<_> = previously_rejected.iter().filter(|row| row.silenced).cloned().collect();
         let held_back_ids: Vec<String> = silenced
             .iter()
@@ -851,7 +880,14 @@ impl WorkDb {
                 &refs,
                 &filter.approved_head_sha,
                 &verdict.target_sha,
-                out_of_diff_followup_needed && remediating_task.is_some(),
+                boss_pr_review::OutOfRemediationDisposition {
+                    followup_created: separate_followup.is_some()
+                        || (out_of_diff_followup.is_some()
+                            && !effective_revision_warranted
+                            && remediating_task.is_some()),
+                    held_for_scope_decision: has_out_of_diff_scoped && scope_decision.is_some(),
+                    in_diff_blocking,
+                },
             );
             if comment_due {
                 let in_diff_below_bar: Vec<&boss_pr_review::ReviewFinding> =
@@ -1794,8 +1830,11 @@ mod scope_tombstone_tests {
         let decision = db
             .raise_review_scope_gate_decision(
                 &root,
-                &root.id,
-                "proposal-example",
+                crate::review_scope_gate::ScopeDecisionRound {
+                    cycle_root_id: &root.id,
+                    proposal_id: "proposal-example",
+                    holds_merge_intent: true,
+                },
                 42,
                 "https://github.com/o/r/pull/42",
                 &[finding],

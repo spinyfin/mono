@@ -49,7 +49,7 @@ use lockfile::verify_lockfiles_in_workspace;
 pub use lockfile::{LockfileVerification, LockfileVerifier, LockfileVerifyRequest, verify_lockfiles_at_merge_base};
 pub use remediation_diff::{
     ChangedLineSpan, RemediationDiff, RemediationFileScope, extract_remediation_diff, load_remediation_diff,
-    load_remediation_diff_with, parse_location_line_ranges,
+    load_remediation_diff_with,
 };
 pub use review_fix::{MAX_REVIEW_FIX_CHANGED_LINES, MAX_REVIEW_FIX_FILES, ReviewFixContext};
 use source::RangeDiff;

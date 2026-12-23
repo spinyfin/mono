@@ -2,6 +2,9 @@
 
 use std::fmt;
 
+mod location;
+pub use location::parse_location_line_ranges;
+
 /// Returned when a unified patch is malformed, truncated, has overlapping or
 /// out-of-order hunks, or disagrees with the caller's expected line counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

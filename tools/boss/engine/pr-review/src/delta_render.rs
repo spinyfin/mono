@@ -966,13 +966,24 @@ pub fn render_supervisor_remediation_scope_block(rem: &RemediationReviewContext)
     )
 }
 
+/// What happened to the findings outside the automatic remediation diff.
+#[derive(Debug, Clone, Copy)]
+pub struct OutOfRemediationDisposition {
+    /// A standalone follow-up work item carries the ordinary findings.
+    pub followup_created: bool,
+    /// The scope-expanding findings are held for an owner decision.
+    pub held_for_scope_decision: bool,
+    /// Findings inside the remediation diff block the merge request.
+    pub in_diff_blocking: bool,
+}
+
 /// Render the PR comment surfacing findings raised outside the automatic
 /// remediation diff while an owner's merge request was active.
 pub fn render_out_of_remediation_diff_comment(
     findings: &[&ReviewFinding],
     approved_head: &str,
     head_sha: &str,
-    followup_created: bool,
+    disposition: OutOfRemediationDisposition,
 ) -> String {
     let reviewed = crate::render::format_reviewed_sha_suffix(head_sha);
     let approved_note = if approved_head.is_empty() {
@@ -980,15 +991,25 @@ pub fn render_out_of_remediation_diff_comment(
     } else {
         format!(" (approved at `{approved_head}`)")
     };
-    let followup_note = if followup_created {
+    let effect_note = if disposition.in_diff_blocking {
+        "they are not what is blocking the merge request. Findings inside the remediation's own diff are handled separately."
+    } else {
+        "they did not cancel or block the merge request."
+    };
+    let followup_note = if disposition.followup_created {
         " A standalone follow-up work item was created to address them after this PR lands."
+    } else {
+        ""
+    };
+    let decision_note = if disposition.held_for_scope_decision {
+        " Findings that would expand the PR's scope are not part of any follow-up; they are held for an owner scope decision."
     } else {
         ""
     };
     let mut out = format!(
         "Automated review{reviewed} noted {} finding(s) outside the automatic remediation diff \
          while a merge request{approved_note} was active. Because they are outside the \
-         remediation's own diff, they did not cancel or block the merge request.{followup_note}\n\n",
+         remediation's own diff, {effect_note}{followup_note}{decision_note}\n\n",
         findings.len()
     );
     for f in findings {

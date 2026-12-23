@@ -1327,6 +1327,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: review_guide_jobs::migrate_terminal_observations,
         },
         Migration {
+            id: review_scope_gate::MERGE_HOLD_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: review_scope_gate::migrate_review_scope_decision_merge_hold,
+        },
+        Migration {
             id: review_scope_gate::PR_LINKS_MIGRATION_ID.into(),
             legacy_version: None,
             apply: review_scope_gate::migrate_review_scope_decision_pr_links,
@@ -1822,6 +1827,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(applied, 1);
+        drop(dir);
+    }
+
+    #[test]
+    fn review_scope_merge_hold_migration_adds_column_on_upgrade() {
+        let id = super::super::review_scope_gate::MERGE_HOLD_MIGRATION_ID;
+        let (dir, db) = crate::test_support::open_db();
+        let path = db.path().to_path_buf();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute_batch("ALTER TABLE pr_review_scope_decisions DROP COLUMN holds_merge_intent")
+                .unwrap();
+            conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [id])
+                .unwrap();
+        }
+        drop(db);
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
+        let conn = upgraded.connect().unwrap();
+        assert!(super::super::table_has_column(&conn, "pr_review_scope_decisions", "holds_merge_intent").unwrap());
         drop(dir);
     }
 

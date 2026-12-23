@@ -171,6 +171,32 @@ struct ConflictRemediationScene {
 }
 
 impl ConflictRemediationScene {
+    /// Description of the one task whose `created_via` matches `pattern`.
+    fn task_created_via(&self, pattern: &str) -> String {
+        self.db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT description FROM tasks WHERE created_via LIKE ?1 AND deleted_at IS NULL",
+                [pattern],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// `(title, holds_merge_intent)` for every persisted scope decision.
+    fn scope_decisions(&self) -> Vec<(String, bool)> {
+        let conn = self.db.connect().unwrap();
+        let mut statement = conn
+            .prepare("SELECT finding_title, holds_merge_intent FROM pr_review_scope_decisions ORDER BY finding_title")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
     fn stage_with_findings(findings: serde_json::Value) -> Self {
         let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
         crate::test_support::insert_host_capability(&db, "local", "driver=claude", "auto");
@@ -648,13 +674,26 @@ fn finding_inside_conflict_fix_diff_creates_in_pr_revision_and_ends_standing_mer
         },
         {
             "id": "C2",
-            "severity": "medium",
+            "severity": "high",
             "category": "architecture",
             "confidence": "high",
             "file": "tools/boss/engine/work-db/src/project_plans.rs",
             "location": "L88",
             "title": "Unrelated finding outside conflict fix",
             "detail": "Outside remediation diff.",
+            "sources": ["claude-1"]
+        },
+        {
+            "id": "C3",
+            "severity": "high",
+            "category": "architecture",
+            "confidence": "high",
+            "file": "tools/boss/engine/work-db/src/project_plans.rs",
+            "location": "L90",
+            "title": "Unrelated plans need a new capability",
+            "detail": "Requires an additional capability.",
+            "scope_expanding": true,
+            "scope_reason": "A",
             "sources": ["claude-1"]
         }
     ]));
@@ -696,6 +735,17 @@ fn finding_inside_conflict_fix_diff_creates_in_pr_revision_and_ends_standing_mer
             .description
             .contains("Unrelated finding outside conflict fix")
     );
+    // The out-of-diff findings get their own homes: an ordinary one in a
+    // follow-up, a scope-expanding one in the owner's scope decision.
+    let followup = scene.task_created_via("pr_review:out-of-diff:%");
+    assert!(followup.contains("Unrelated finding outside conflict fix"));
+    assert!(!followup.contains("Unrelated plans need a new capability"));
+    assert!(!followup.contains("Conflict resolution dropped lock release"));
+    assert_eq!(
+        scene.scope_decisions(),
+        vec![("Unrelated plans need a new capability".to_owned(), false)]
+    );
+
     let comments = comments.lock().unwrap();
     assert_eq!(comments.len(), 1);
     assert!(comments[0].contains("Unrelated finding outside conflict fix"));
@@ -737,6 +787,46 @@ fn finding_inside_conflict_fix_diff_creates_in_pr_revision_and_ends_standing_mer
     assert_eq!(
         ended_reason.as_deref(),
         Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
+    );
+}
+
+#[test]
+fn out_of_diff_scope_expanding_finding_awaits_the_owner_without_holding_the_merge_request() {
+    let scene = ConflictRemediationScene::stage_with_findings(serde_json::json!([{
+        "id": "C1", "severity": "high", "category": "architecture", "confidence": "high",
+        "file": "tools/boss/engine/work-db/src/project_plans.rs", "location": "L88",
+        "title": "Unrelated plans need a new capability", "detail": "Requires an additional capability.",
+        "scope_expanding": true, "scope_reason": "A", "sources": ["claude-1"]
+    }]));
+    let rem_diff = sample_conflict_remediation_diff();
+    let experiments = ReviewVerdictExperiments::default()
+        .with_comment_poster(Arc::new(|_, _| Ok(())))
+        .with_remediation_diff_observer(Arc::new(move |_, _, _| Ok(rem_diff.clone())));
+    let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha(REPAIRED_HEAD);
+
+    let applied =
+        apply_review_verdict_proposal_with(&scene.db, &scene.proposal_id, &checker, &|_| vec![], &experiments).unwrap();
+
+    assert_eq!(applied.remediation_id, None, "no automatic work for a scoped finding");
+    assert_eq!(
+        scene.scope_decisions(),
+        vec![("Unrelated plans need a new capability".to_owned(), false)]
+    );
+    assert!(
+        applied
+            .below_bar_comment
+            .unwrap()
+            .body
+            .contains("held for an owner scope decision")
+    );
+    let intent = scene
+        .db
+        .active_merge_intent(&scene.candidate.work_item_id, PR_URL)
+        .unwrap()
+        .expect("an out-of-diff decision must not end the merge request");
+    assert_ne!(
+        scene.db.merge_intent_delta_findings_wait(&intent).unwrap(),
+        boss_work_db::MergeIntentDeltaFindingsWait::Waiting,
     );
 }
 

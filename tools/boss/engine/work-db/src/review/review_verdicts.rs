@@ -898,6 +898,7 @@ impl WorkDb {
 
         let origin_token = created_via
             .strip_prefix(crate::review_scope_gate::CREATED_VIA_ACCEPTED_PREFIX)
+            .or_else(|| created_via.strip_prefix(crate::review_findings_followup::CREATED_VIA_OUT_OF_DIFF_PREFIX))
             .or_else(|| {
                 if created_via.starts_with(boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX)
                     || created_via.starts_with(crate::review_scope_gate::CREATED_VIA_PREFIX)

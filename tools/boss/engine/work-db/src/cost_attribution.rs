@@ -36,8 +36,9 @@ pub(crate) fn batch_for_execution_sql() -> &'static str {
        THEN (SELECT v.batch_id FROM tasks minted
              JOIN pr_review_verdicts v ON v.proposal_id IN (
                  replace(minted.created_via, 'pr_review:scope-accepted:', ''),
-                 replace(minted.created_via, 'pr_review:scope-followup:', ''))
-             WHERE minted.id = we.work_item_id AND minted.created_via LIKE 'pr_review:scope-%'
+                 replace(minted.created_via, 'pr_review:scope-followup:', ''),
+                 replace(minted.created_via, 'pr_review:out-of-diff:', ''))
+             WHERE minted.id = we.work_item_id AND (minted.created_via LIKE 'pr_review:scope-%' OR minted.created_via LIKE 'pr_review:out-of-diff:%')
                AND v.batch_id IS NOT NULL) END)"
 }
 
@@ -103,9 +104,10 @@ fn batch_executions_cte() -> &'static str {
         SELECT we.id FROM tasks minted
         CROSS JOIN pr_review_verdicts v ON v.proposal_id IN (
             replace(minted.created_via, 'pr_review:scope-accepted:', ''),
-            replace(minted.created_via, 'pr_review:scope-followup:', ''))
+            replace(minted.created_via, 'pr_review:scope-followup:', ''),
+            replace(minted.created_via, 'pr_review:out-of-diff:', ''))
         JOIN work_executions we ON we.work_item_id=minted.id
-        WHERE minted.created_via LIKE 'pr_review:scope-%'
+        WHERE (minted.created_via LIKE 'pr_review:scope-%' OR minted.created_via LIKE 'pr_review:out-of-diff:%')
           AND v.batch_id IN (SELECT value FROM json_each(?1))
           AND we.kind IN ('revision_implementation','task_implementation','chore_implementation','investigation_implementation')
     )"

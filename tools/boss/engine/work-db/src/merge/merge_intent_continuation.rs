@@ -1018,7 +1018,8 @@ impl WorkDb {
                 AND deleted_at IS NULL AND archived_at IS NULL AND blocked_reason IS NULL)
              OR EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id IN
                 (SELECT id FROM tasks WHERE id = ?1 OR parent_task_id = ?1) AND status = 'open')
-             OR EXISTS(SELECT 1 FROM pr_review_scope_decisions WHERE work_item_id = ?1 AND answer = 'unanswered')
+             OR EXISTS(SELECT 1 FROM pr_review_scope_decisions
+                WHERE work_item_id = ?1 AND answer = 'unanswered' AND holds_merge_intent = 1)
              OR EXISTS(SELECT 1 FROM tasks WHERE parent_task_id = ?1 AND deleted_at IS NULL
                 AND archived_at IS NULL AND created_via LIKE 'pr_review:scope%'
                 AND status NOT IN ('done', 'archived'))
@@ -1659,7 +1660,7 @@ impl WorkDb {
         )?;
         let unanswered_scope: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pr_review_scope_decisions
-                 WHERE work_item_id = ?1 AND answer = 'unanswered')
+                 WHERE work_item_id = ?1 AND answer = 'unanswered' AND holds_merge_intent = 1)
              OR EXISTS(SELECT 1 FROM tasks
                  WHERE parent_task_id = ?1
                    AND created_via LIKE 'pr_review:scope:%'

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 mod line_scope;
 
-use boss_engine_unified_patch::parse_hunk_header;
+use boss_engine_unified_patch::{parse_hunk_header, parse_location_line_ranges};
 use serde::{Deserialize, Serialize};
 
 use crate::source::{FilePatch, RangeDiff, SourceError, SourceFetcher};
@@ -559,7 +559,7 @@ pub async fn load_remediation_diff_with(
 ) -> Result<RemediationDiff, SourceError> {
     let mut comparison = source::load_remediation_using(fetcher, pr_url, approved, repaired).await?;
     if comparison.before.merge_base != comparison.after.merge_base {
-        match source::load_main_snapshot(fetcher, pr_url, &mut comparison, false).await {
+        match source::load_main_snapshot(fetcher, pr_url, &mut comparison, true).await {
             Ok(()) => {
                 if upstream::serialize(&comparison).map_or(true, |value| value.len() > MAX_COMPARISON_BYTES) {
                     comparison.current_main = None;
@@ -579,119 +579,6 @@ pub async fn load_remediation_diff(
     repaired: &str,
 ) -> Result<RemediationDiff, SourceError> {
     load_remediation_diff_with(&source::GithubFetcher, pr_url, approved, repaired).await
-}
-
-/// Extract explicit 1-based `(start, end)` line ranges from a finding's
-/// `location` string (for example `"fn foo, ~L42"`, `"L10-L20"`, `"lines 10-20"`,
-/// or `"src/lib.rs:42"`), ignoring embedded digits in identifiers such as
-/// `parse_v2` or `Sha256`.
-pub fn parse_location_line_ranges(location: &str) -> Vec<(u64, u64)> {
-    let mut ranges = Vec::new();
-    let bytes = location.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        if (bytes[i] == b'L' || bytes[i] == b'l') && !prev_is_ident {
-            if let Some((start, end, next_i)) = try_parse_prefixed_range(location, i + 1) {
-                ranges.push((start, end));
-                i = next_i;
-                continue;
-            }
-            if let Some(after_word) = strip_line_keyword(&location[i..])
-                && let Some((start, end, consumed)) = try_parse_prefixed_range(after_word, 0)
-            {
-                ranges.push((start, end));
-                i += (location[i..].len() - after_word.len()) + consumed;
-                continue;
-            }
-        } else if bytes[i] == b':' {
-            // Match `:42` or `:42-58`, but not `::` (Rust path separator).
-            let prev_colon = i > 0 && bytes[i - 1] == b':';
-            let next_colon = i + 1 < bytes.len() && bytes[i + 1] == b':';
-            if !prev_colon
-                && !next_colon
-                && let Some((start, end, next_i)) = try_parse_prefixed_range(location, i + 1)
-            {
-                ranges.push((start, end));
-                i = next_i;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    ranges
-}
-
-fn strip_line_keyword(s: &str) -> Option<&str> {
-    let lower_prefix = s.get(..5).map(str::to_ascii_lowercase);
-    if lower_prefix.as_deref() == Some("lines") {
-        let rest = &s[5..];
-        if rest.starts_with(char::is_whitespace) {
-            return Some(rest.trim_start());
-        }
-    }
-    let lower_prefix4 = s.get(..4).map(str::to_ascii_lowercase);
-    if lower_prefix4.as_deref() == Some("line") {
-        let rest = &s[4..];
-        if rest.starts_with(char::is_whitespace) {
-            return Some(rest.trim_start());
-        }
-    }
-    None
-}
-
-fn try_parse_prefixed_range(s: &str, start_idx: usize) -> Option<(u64, u64, usize)> {
-    let bytes = s.as_bytes();
-    let mut idx = start_idx;
-    let start_digits = idx;
-    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-        idx += 1;
-    }
-    if idx == start_digits {
-        return None;
-    }
-    // Reject identifier suffixes like `L42abc`.
-    if idx < bytes.len() && (bytes[idx].is_ascii_alphabetic() || bytes[idx] == b'_') {
-        return None;
-    }
-    let first: u64 = s[start_digits..idx].parse().ok()?;
-    if first == 0 {
-        return None;
-    }
-
-    let rest = &s[idx..];
-    let sep_len = if rest.starts_with("..") {
-        Some(2)
-    } else if rest.starts_with('-') {
-        Some(1)
-    } else if rest.starts_with('–') {
-        Some('–'.len_utf8())
-    } else {
-        None
-    };
-
-    if let Some(sep) = sep_len {
-        let mut end_idx = idx + sep;
-        if end_idx < bytes.len() && bytes[end_idx] == b'~' {
-            end_idx += 1;
-        }
-        if end_idx < bytes.len() && (bytes[end_idx] == b'L' || bytes[end_idx] == b'l') {
-            end_idx += 1;
-        }
-        let end_digits = end_idx;
-        while end_idx < bytes.len() && bytes[end_idx].is_ascii_digit() {
-            end_idx += 1;
-        }
-        if end_idx > end_digits
-            && !(end_idx < bytes.len() && (bytes[end_idx].is_ascii_alphabetic() || bytes[end_idx] == b'_'))
-            && let Ok(second) = s[end_digits..end_idx].parse::<u64>()
-            && second > 0
-        {
-            return Some((first.min(second), first.max(second), end_idx));
-        }
-    }
-
-    Some((first, first, idx))
 }
 
 #[cfg(test)]
@@ -1322,14 +1209,5 @@ mod tests {
             diff.contains_finding("src/lib.rs", Some("L30")),
             "finding at real dropped location must be inside remediation scope: {diff:?}"
         );
-    }
-
-    #[test]
-    fn parses_reviewer_location_formats_without_matching_identifier_digits() {
-        assert_eq!(parse_location_line_ranges("fn foo, ~L42"), vec![(42, 42)]);
-        assert_eq!(parse_location_line_ranges("L10-L25"), vec![(10, 25)]);
-        assert_eq!(parse_location_line_ranges("lines 80–95"), vec![(80, 95)]);
-        assert_eq!(parse_location_line_ranges("src/foo.rs:12-18"), vec![(12, 18)]);
-        assert!(parse_location_line_ranges("fn handle_v2::Sha256").is_empty());
     }
 }
