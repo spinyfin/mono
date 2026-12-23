@@ -621,6 +621,7 @@ fn merge_card_completion(forward: bool) {
                 boss_protocol::GatekeeperResolution::Forward {
                     text: question.question.text,
                     explanation: question.question.explanation,
+                    retry_ci_on_yes: None,
                 },
             )
             .unwrap();
