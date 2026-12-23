@@ -291,3 +291,38 @@ fn refreshing_attention_for_execution_persists_execution_id_in_history_snapshot(
     assert_eq!(item.execution_id.as_deref(), Some(execution.id.as_str()));
     assert_eq!(item.status, "resolved");
 }
+
+#[test]
+fn refreshing_attention_for_second_execution_preserves_first_source_execution_id() {
+    let (db, first_exec, _run) = spawned_run();
+    let second_exec = create_ready_chore_execution(&db, first_exec.work_item_id.clone());
+
+    db.upsert_refreshing_work_item_attention_for_execution(
+        &first_exec.work_item_id,
+        &first_exec.id,
+        "hung_worker",
+        "Worker hung; inspect or restart",
+        "first body",
+    )
+    .unwrap();
+    db.upsert_refreshing_work_item_attention_for_execution(
+        &first_exec.work_item_id,
+        &second_exec.id,
+        "hung_worker",
+        "Worker hung again; inspect or restart",
+        "second body",
+    )
+    .unwrap();
+
+    let snapshot = db.work_item_history_snapshot(&first_exec.work_item_id).unwrap();
+    let item = snapshot
+        .attention_items
+        .iter()
+        .find(|i| i.kind == "hung_worker")
+        .expect("hung_worker attention must appear in snapshot");
+    assert_eq!(
+        item.execution_id.as_deref(),
+        Some(first_exec.id.as_str()),
+        "re-raising an open attention item must not reassign its original raised event to a later attempt"
+    );
+}

@@ -75,7 +75,10 @@ struct WorkHistoryRowPresentation: Identifiable {
               endEpoch - lastEpoch >= 60,
               let lastDate = FriendlyDate.parse(epochSeconds: lastEpoch),
               let endDate = FriendlyDate.parse(epochSeconds: endEpoch) else { return nil }
-        let last = FriendlyDate.timeOnly(lastDate, calendar: calendar)
+        let lastTime = FriendlyDate.timeOnly(lastDate, calendar: calendar)
+        let last = calendar.isDate(lastDate, inSameDayAs: endDate)
+            ? lastTime
+            : "\(FriendlyDate.dateOnly(lastDate, now: endDate, calendar: calendar)), \(lastTime)"
         let ended = FriendlyDate.timeOnly(endDate, calendar: calendar)
         let orphaned = event.outcome == "orphaned"
             || (event.metadata["outcome_cause"]?.string?.contains("orphaned") ?? false)

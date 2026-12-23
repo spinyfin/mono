@@ -24,6 +24,77 @@ final class WorkItemHistoryTests: XCTestCase {
             nil
         ])
         XCTAssertEqual(groups.map { $0.rows.map(\.id) }, [[second.id], [first.id], [created.id]])
+        XCTAssertEqual(
+            groups.indices.map { WorkItemHistoryPresentation.groupHeader(at: $0, in: groups) },
+            [
+                "Attempt 2 — retry after attempt 1 was reaped",
+                "Attempt 1",
+                "Other activity"
+            ]
+        )
+    }
+
+    func testUnlabelledGroupsBeforeAttemptStayHeaderlessAndConsecutiveUnlabelledShareBoundary() {
+        let topUnlabelled = event("top", at: 300)
+        var attempt1 = runEvent("a1", kind: "run_finished", runID: "run-1", at: 200)
+        attempt1.metadata["execution_id"] = .string("exec-1")
+        attempt1.metadata["attempt_label"] = .string("Attempt 1")
+        let ci = event("ci", at: 150)
+        var singleReview = runEvent("rev", kind: "run_finished", runID: "run-rev", at: 100)
+        singleReview.metadata["execution_id"] = .string("exec-rev")
+        let rows = WorkHistoryRowPresentation.rows([topUnlabelled, attempt1, ci, singleReview])
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        let groups = WorkItemHistoryPresentation.attemptGroups(rows.map(\.event), rowsByID: byID)
+        XCTAssertEqual(
+            groups.indices.map { WorkItemHistoryPresentation.groupHeader(at: $0, in: groups) },
+            [nil, "Attempt 1", "Other activity", nil]
+        )
+    }
+
+    func testLastActivitySuffixIncludesDateWhenDifferentCalendarDay() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let last = try XCTUnwrap(calendar.date(from: DateComponents(
+            calendar: calendar, timeZone: calendar.timeZone,
+            year: 2026, month: 12, day: 13, hour: 23, minute: 50
+        )))
+        let end = try XCTUnwrap(calendar.date(from: DateComponents(
+            calendar: calendar, timeZone: calendar.timeZone,
+            year: 2026, month: 12, day: 14, hour: 2, minute: 4
+        )))
+        let finished = WorkItemHistoryEvent(
+            id: "end-cross-day", workItemId: "root", kind: "run_finished",
+            title: "codex implementation run finished",
+            metadata: [
+                "run_id": .string("run-1"),
+                "execution_id": .string("exec-1"),
+                "outcome_cause": .string("orphaned (idle >2h, reaped as stale)"),
+                "last_activity_epoch_s": .number(Double(last.timeIntervalSince1970))
+            ],
+            actor: "codex", durationSecs: 8040,
+            occurredAtEpochS: Int64(end.timeIntervalSince1970), outcome: "orphaned"
+        )
+        let row = WorkHistoryRowPresentation(event: finished, started: nil)
+        XCTAssertEqual(
+            row.lastActivitySuffix(calendar: calendar),
+            "; last activity Dec 13, 11:50 PM, reaped 2:04 AM"
+        )
+
+        let priorYearLast = try XCTUnwrap(calendar.date(from: DateComponents(
+            calendar: calendar, timeZone: calendar.timeZone,
+            year: 2025, month: 12, day: 31, hour: 23, minute: 50
+        )))
+        let newYearEnd = try XCTUnwrap(calendar.date(from: DateComponents(
+            calendar: calendar, timeZone: calendar.timeZone,
+            year: 2026, month: 1, day: 1, hour: 2, minute: 4
+        )))
+        var crossYear = finished
+        crossYear.metadata["last_activity_epoch_s"] = .number(Double(priorYearLast.timeIntervalSince1970))
+        crossYear.occurredAtEpochS = Int64(newYearEnd.timeIntervalSince1970)
+        XCTAssertEqual(
+            WorkHistoryRowPresentation(event: crossYear, started: nil).lastActivitySuffix(calendar: calendar),
+            "; last activity Dec 31, 2025, 11:50 PM, reaped 2:04 AM"
+        )
     }
 
     func testFinishTitleUsesRecordedCauseAndLocalLastActivity() throws {

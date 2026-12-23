@@ -34,6 +34,20 @@ enum WorkItemHistoryPresentation {
         return groups
     }
 
+    /// Display header for an attempt group within a day. An unlabelled group
+    /// immediately following a labelled one gets an explicit `"Other activity"`
+    /// boundary so its rows do not read as part of the preceding attempt.
+    static func groupHeader(at index: Int, in groups: [AttemptGroup]) -> String? {
+        guard groups.indices.contains(index) else { return nil }
+        if let label = groups[index].label, !label.isEmpty {
+            return label
+        }
+        if index > 0, let previous = groups[index - 1].label, !previous.isEmpty {
+            return "Other activity"
+        }
+        return nil
+    }
+
     /// Reverse the server's stable chronological order, preserving ties.
     /// Unknown dates stay last rather than appearing newer than known events.
     static func days(_ events: [WorkItemHistoryEvent], calendar: Calendar = .current) -> [Day] {
