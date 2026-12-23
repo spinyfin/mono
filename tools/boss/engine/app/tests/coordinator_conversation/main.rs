@@ -12,7 +12,7 @@ pub(crate) use helpers::*;
 /// Re-export the compiled test API under `crate::app` so moved files keep
 /// existing `crate::app::…` paths.
 pub mod app {
-    pub use boss_engine_app_test_support::*;
+    pub use boss_engine_app::app::test_api::*;
 }
 
 mod background_confinement;
