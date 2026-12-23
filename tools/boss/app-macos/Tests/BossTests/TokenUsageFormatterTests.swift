@@ -114,7 +114,11 @@ final class TokenUsageFormatterTests: XCTestCase {
         XCTAssertEqual(priced?.text, "est. $1.23")
 
         let partial = TokenUsageFormatter.usd(estimated: 4.0, partial: true, subscriptionEstimated: nil)
-        XCTAssertEqual(partial?.text, "est. $4.00 (partial)")
+        XCTAssertEqual(partial?.text, "≥ est. $4.00 (some usage not priced)")
+        XCTAssertEqual(
+            TokenUsageFormatter.usd(estimated: 4.0, partial: true, unpricedShare: 0.0399)?.text,
+            "≥ est. $4.00 (excl. 3.9% of tokens)"
+        )
 
         let tiny = TokenUsageFormatter.usd(estimated: 0.001, partial: false, subscriptionEstimated: nil)
         XCTAssertEqual(tiny?.text, "est. <$0.01")
@@ -146,7 +150,7 @@ final class TokenUsageFormatterTests: XCTestCase {
             partial: true,
             subscriptionEstimated: nil
         )
-        XCTAssertNil(hidden)
+        XCTAssertEqual(hidden?.display, "— not priced")
 
         let kiro = TokenUsageFormatter.usd(
             estimated: nil,
@@ -154,7 +158,7 @@ final class TokenUsageFormatterTests: XCTestCase {
             unpriceableCause: "credit_billed_unpriced"
         )
         XCTAssertEqual(kiro?.text, "—")
-        XCTAssertEqual(kiro?.annotation, "unpriced (credit_billed_unpriced)")
+        XCTAssertEqual(kiro?.annotation, "unpriced (billed in credits)")
         XCTAssertFalse(kiro!.display.contains("$"))
         XCTAssertFalse(kiro!.display.contains("0"))
 
@@ -177,7 +181,7 @@ final class TokenUsageFormatterTests: XCTestCase {
         )
         XCTAssertEqual(
             mixedCauses?.annotation,
-            "unpriced (subscription ×2, credit_billed_unpriced ×1)"
+            "unpriced (subscription ×2, billed in credits ×1)"
         )
 
         let pricedWithCreditExcluded = TokenUsageFormatter.usd(
@@ -188,7 +192,7 @@ final class TokenUsageFormatterTests: XCTestCase {
         )
         XCTAssertEqual(
             pricedWithCreditExcluded?.display,
-            "est. $1.23 (excl. credit_billed_unpriced ×1)"
+            "est. $1.23 (excl. 1 credit-billed run)"
         )
 
         let pricedClaudePlusGrok = TokenUsageFormatter.usd(
@@ -210,7 +214,7 @@ final class TokenUsageFormatterTests: XCTestCase {
         )
         XCTAssertEqual(
             pricedWithSubscriptionAndCredit?.display,
-            "est. $1.23 (excl. credit_billed_unpriced ×1)"
+            "est. $1.23 (excl. 1 credit-billed run)"
         )
 
         let partialWithCreditExcluded = TokenUsageFormatter.usd(
@@ -221,7 +225,7 @@ final class TokenUsageFormatterTests: XCTestCase {
         )
         XCTAssertEqual(
             partialWithCreditExcluded?.display,
-            "est. $4.00 (partial, excl. credit_billed_unpriced ×2)"
+            "≥ est. $4.00 (some usage not priced, excl. 2 credit-billed runs)"
         )
     }
 

@@ -871,6 +871,7 @@ struct UsageSeriesMapper {
                 partial: measurement.estimatedUsdPartial,
                 unpriceableCause: fallbackCause,
                 unpricedCauses: measurement.unpricedCauses,
+                unpricedShare: measurement.unpricedTokenShare,
                 subscriptionEstimated: measurement.subscriptionEstimatedUsd,
                 unit: normalizer.unitLabel
             ) {

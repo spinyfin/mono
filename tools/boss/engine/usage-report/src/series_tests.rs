@@ -1518,3 +1518,40 @@ fn local_days_bucket_every_fact_across_midnight_and_dst() {
         assert_eq!(cell.tasks_completed, 1);
     }
 }
+
+#[test]
+fn coverage_names_the_models_a_usd_estimate_leaves_out() {
+    let on_model = |id: &str, model: &str, input: i64| {
+        let mut rec = with_tokens(
+            run(id, id, "t1", DAY0 + 10),
+            Some(input),
+            Some(0),
+            Some(0),
+            Some(0),
+            None,
+        );
+        rec.run_model = Some(model.into());
+        rec
+    };
+    let records = UsageSeriesRecords {
+        runs: vec![on_model("r1", "claude-priced", 900), on_model("r2", "claude-next", 100)],
+        finished_executions: vec![],
+        tasks: vec![task("t1", "t1", None)],
+    };
+    let pricer = |model: &str, _: PricedTokens| (model == "claude-priced").then_some(1.0);
+    let report = build_usage_series_report(&series_query(DAY0, DAY0 + DAY), &records, Some(&pricer));
+
+    let unpriced = &report.coverage.by_driver[0].unpriced_models;
+    assert_eq!(unpriced.len(), 1);
+    assert_eq!(unpriced[0].model.as_deref(), Some("claude-next"));
+    assert_eq!((unpriced[0].runs, unpriced[0].tokens), (1, 100));
+    approx(unpriced[0].token_share, 0.1);
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(
+        json["coverage"]["by_driver"][0]["unpriced_models"][0]["model"],
+        "claude-next"
+    );
+
+    let without_usd = build_usage_series_report(&series_query(DAY0, DAY0 + DAY), &records, None);
+    assert!(without_usd.coverage.by_driver.is_empty());
+}

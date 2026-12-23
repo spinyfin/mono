@@ -9,6 +9,35 @@ struct TokenClassCoverage: Codable, Equatable, Hashable, Sendable {
     var missing: UInt32
 }
 
+/// Usage of one recorded model that the USD estimate leaves out for one
+/// reason, computed by the engine.
+struct UnpricedModelUsage: Codable, Equatable, Hashable, Sendable {
+    var cause: String
+    /// Nil when no model was recorded; `<mixed>` for several in one run.
+    var model: String?
+    var runs: UInt32
+    var tokens: Int64
+    /// Share of all the driver's recorded tokens, 0...1.
+    var tokenShare: Double?
+
+    /// What could not be priced, without reason codes.
+    var summary: String {
+        if cause == "model_mixed" || model == "<mixed>" {
+            return TokenUsageFormatter.unpricedCauseLabel("model_mixed")
+        }
+        let reason = TokenUsageFormatter.unpricedCauseLabel(cause)
+        guard let model else { return reason }
+        return cause == "unknown_model" ? "\(model) has no list price" : "\(model): \(reason)"
+    }
+
+    func line(driver: String) -> String {
+        let count = runs == 1 ? "1 run" : "\(runs) runs"
+        guard let tokenShare else { return "\(driver): \(summary) (\(count))" }
+        let share = TokenUsageFormatter.tokenShareText(tokenShare)
+        return "\(driver): \(summary) — \(share) of \(driver) tokens (\(count))"
+    }
+}
+
 /// Coverage of one driver's runs, computed by the engine.
 struct DriverUsageCoverage: Codable, Equatable, Hashable, Sendable {
     var driver: String
@@ -21,6 +50,9 @@ struct DriverUsageCoverage: Codable, Equatable, Hashable, Sendable {
     var runsNeverLaunched: UInt32
     var classes: [TokenClassCoverage]
     var unpricedCauses: [UnpricedCauseCount]
+    /// Unpriced usage by reason and model, most tokens first. Nil from an
+    /// engine that does not compute it.
+    var unpricedModels: [UnpricedModelUsage]? = nil
 
     /// Share of measured runs with a list price, or why there is none.
     var pricedText: String {
@@ -112,5 +144,39 @@ struct TokenUsageDriverCoverageView: View {
         }
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Names what the dollar figures leave out, beside them. Draws nothing when
+/// everything is priced.
+struct TokenUsageUnpricedNotice: View {
+    let drivers: [DriverUsageCoverage]
+
+    static func lines(_ drivers: [DriverUsageCoverage]) -> [String] {
+        drivers.flatMap { driver in
+            (driver.unpricedModels ?? []).map { $0.line(driver: driver.driver) }
+        }
+    }
+
+    var body: some View {
+        let lines = Self.lines(drivers)
+        if !lines.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                Label("Not priced, so dollar figures are minimums", systemImage: "exclamationmark.triangle.fill")
+                    .fontWeight(.semibold)
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(lines, id: \.self) { Text($0) }
+                    }
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 96)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.orange)
+            .accessibilityIdentifier("token-usage-unpriced")
+        }
     }
 }

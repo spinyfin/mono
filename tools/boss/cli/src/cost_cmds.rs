@@ -2070,13 +2070,10 @@ fn series_table_rows(report: &boss_protocol::TokenUsageSeriesReport, usd: bool, 
                 row.push(format_optional_share(cell.share_of_bucket_total_tokens));
             }
             if usd {
-                let cell_usd = match cell.measurement.estimated_usd {
-                    Some(v) if cell.measurement.estimated_usd_partial => {
-                        format!("{} (partial)", format_usd_estimate(v))
-                    }
-                    Some(v) => format_usd_estimate(v),
-                    None => "—".to_owned(),
-                };
+                let cell_usd = cell.measurement.estimated_usd.map_or_else(
+                    || "—".to_owned(),
+                    |v| driver_coverage::mark_minimum_usd(format_usd_estimate(v), &cell.measurement),
+                );
                 row.push(cell_usd);
             }
             rows.push(row);
@@ -2177,6 +2174,9 @@ fn print_usage_series_report(report: &boss_protocol::TokenUsageSeriesReport, usd
         let total = measurements.iter().map(|m| m.total_tokens).sum();
         let unpriced = measurements.iter().filter_map(|m| m.unpriced_tokens).sum();
         println!("  {}", format_unpriced_share(unpriced, total));
+        for line in driver_coverage::unpriced_lines(&report.coverage.by_driver) {
+            println!("{line}");
+        }
         let notes: std::collections::BTreeSet<_> = measurements.iter().flat_map(|m| &m.pricing_notes).collect();
         for note in notes {
             println!("  USD: {note}");

@@ -17,7 +17,7 @@ use boss_protocol::{
 
 use crate::classify::{ClassifyContext, RunFacts, UsdEstimator, dimension_value, finalize_kept};
 use crate::record::{UsageTaskRecord, UsageWindowRecords};
-use crate::rows::{UsageRowsQuery, classify_in_window, coverage, measure, pricing_gaps};
+use crate::rows::{UsageRowsQuery, classify_in_window, coverage, driver_coverage, measure, pricing_gaps};
 use crate::waste::build_waste_breakdown;
 
 /// Bucket ids in lifecycle order.
@@ -154,7 +154,10 @@ pub fn build_usage_stage_breakdown_report(
 
     let waste = build_waste_breakdown(&kept, &tasks, &records.chain_executions, &overall);
     let gaps = pricing_gaps(&kept);
-    let coverage = coverage(query, &kept, &gaps, want_usd);
+    let mut coverage = coverage(query, &kept, &gaps, want_usd);
+    if let Some(pricer) = pricer {
+        coverage.by_driver = driver_coverage(query.capture_start_epoch_s, &kept, pricer);
+    }
     TokenUsageStageBreakdownReport::builder()
         .capture_start_epoch_s(query.capture_start_epoch_s)
         .coverage(coverage)

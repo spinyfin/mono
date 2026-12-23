@@ -3,6 +3,7 @@
 
 use boss_protocol::{TokenUsageStageBreakdownReport, UsageWasteBreakdown, short_id_label};
 
+use super::driver_coverage::{mark_minimum_usd, unpriced_lines};
 use super::{
     DisplayTz, format_epoch, format_measurement_tokens, format_usd_estimate, new_dynamic_table, print_table,
     resolve_window,
@@ -36,12 +37,11 @@ fn percent(share: Option<f64>) -> String {
     share.map_or_else(|| "—".to_owned(), |share| format!("{:.1}%", share * 100.0))
 }
 
-fn usd(value: Option<f64>, partial: bool) -> String {
-    match value {
-        Some(value) if partial => format!("{} (partial)", format_usd_estimate(value)),
-        Some(value) => format_usd_estimate(value),
-        None => "—".to_owned(),
-    }
+fn usd(measurement: &boss_protocol::CostMeasurement) -> String {
+    measurement.estimated_usd.map_or_else(
+        || "—".to_owned(),
+        |value| mark_minimum_usd(format_usd_estimate(value), measurement),
+    )
 }
 
 /// The category table, including the all-waste row.
@@ -52,7 +52,7 @@ fn category_rows(waste: &UsageWasteBreakdown) -> Vec<Vec<String>> {
             format_measurement_tokens(measurement),
             percent(share),
             measurement.runs_total.to_string(),
-            usd(measurement.estimated_usd, measurement.estimated_usd_partial),
+            usd(measurement),
         ]
     };
     waste
@@ -126,6 +126,7 @@ fn coverage_lines(report: &TokenUsageStageBreakdownReport, waste: &UsageWasteBre
             report.pricing_gaps.join(", ")
         ));
     }
+    lines.extend(unpriced_lines(&coverage.by_driver));
     lines
 }
 

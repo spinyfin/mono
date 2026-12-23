@@ -593,7 +593,7 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         XCTAssertFalse(flags[0].detail.contains("subscription"), "subscription billing never sets estimated_usd_partial")
         XCTAssertEqual(mapper.hoverUsd(1).rows.first?.value, "not priced")
         XCTAssertEqual(mapper.hoverUsd(2).rows.first?.value, "not priced")
-        XCTAssertTrue(mapper.hoverUsd(0).rows.first?.value.hasPrefix("est. $1.50") == true)
+        XCTAssertEqual(mapper.hoverUsd(0).rows.first?.value, "≥ est. $1.50 (some usage not priced)")
     }
 
     func testPerPrUsdUsesEngineRatioAndKeepsFloorAndGaps() {
@@ -611,7 +611,7 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         XCTAssertEqual(flags.map(\.bucketIndex), [1])
         XCTAssertEqual(flags.map(\.kind), [.floor])
         XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perPr).rows.first?.value, "est. $2.00 / PR")
-        XCTAssertEqual(mapper.hoverUsd(1, normalizer: .perPr).rows.first?.value, "est. $4.00 / PR (partial)")
+        XCTAssertEqual(mapper.hoverUsd(1, normalizer: .perPr).rows.first?.value, "≥ est. $4.00 / PR (some usage not priced)")
         XCTAssertEqual(mapper.hoverUsd(2, normalizer: .perPr).rows.first?.value, "no value (zero denominator or not priced)")
     }
 
@@ -655,7 +655,7 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         let hover = mapper.hoverUsd(0, normalizer: .perPr).rows.first?.value ?? ""
         XCTAssertTrue(hover.contains("est. $5.00 / PR"))
         XCTAssertTrue(hover.contains("API-equivalent estimates for subscription drivers"))
-        XCTAssertTrue(hover.contains("excl. credit_billed_unpriced ×1"))
+        XCTAssertTrue(hover.contains("excl. 1 credit-billed run"))
         XCTAssertTrue(UsageUsdNormalizer.perPr.caption.contains("coordinator spend is included"))
     }
 
@@ -715,7 +715,7 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         let mixedMapper = makeMapper(report(buckets: [(day0, [cell(measurement: mixedPricedAndKiro)])]))
         XCTAssertEqual(
             mixedMapper.hoverUsd(0).rows.first?.value,
-            "est. $1.50 (excl. credit_billed_unpriced ×1)"
+            "est. $1.50 (excl. 1 credit-billed run)"
         )
 
         var mixedPricedAndGrok = claudePriced

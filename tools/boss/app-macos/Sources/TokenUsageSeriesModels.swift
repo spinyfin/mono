@@ -67,6 +67,8 @@ struct UsageSeriesCoverage: Codable, Equatable, Hashable, Sendable {
     var executionsExcludedCreditBilled: UInt32
     var tasksExcludedCreditBilled: UInt32
     var excludedCreditTotals: [ProviderCreditTotals]
+    /// Priced share and unpriced models per driver, when USD was requested.
+    var byDriver: [DriverUsageCoverage]
 
     init(
         byCaveat: [UsageCaveatCount],
@@ -77,7 +79,8 @@ struct UsageSeriesCoverage: Codable, Equatable, Hashable, Sendable {
         runsExcludedCreditBilled: UInt32 = 0,
         executionsExcludedCreditBilled: UInt32 = 0,
         tasksExcludedCreditBilled: UInt32 = 0,
-        excludedCreditTotals: [ProviderCreditTotals] = []
+        excludedCreditTotals: [ProviderCreditTotals] = [],
+        byDriver: [DriverUsageCoverage] = []
     ) {
         self.byCaveat = byCaveat
         self.notes = notes
@@ -88,6 +91,7 @@ struct UsageSeriesCoverage: Codable, Equatable, Hashable, Sendable {
         self.executionsExcludedCreditBilled = executionsExcludedCreditBilled
         self.tasksExcludedCreditBilled = tasksExcludedCreditBilled
         self.excludedCreditTotals = excludedCreditTotals
+        self.byDriver = byDriver
     }
 
     init(from decoder: Decoder) throws {
@@ -101,6 +105,7 @@ struct UsageSeriesCoverage: Codable, Equatable, Hashable, Sendable {
         executionsExcludedCreditBilled = try c.decodeIfPresent(UInt32.self, forKey: .executionsExcludedCreditBilled) ?? 0
         tasksExcludedCreditBilled = try c.decodeIfPresent(UInt32.self, forKey: .tasksExcludedCreditBilled) ?? 0
         excludedCreditTotals = try c.decodeIfPresent([ProviderCreditTotals].self, forKey: .excludedCreditTotals) ?? []
+        byDriver = try c.decodeIfPresent([DriverUsageCoverage].self, forKey: .byDriver) ?? []
     }
 }
 

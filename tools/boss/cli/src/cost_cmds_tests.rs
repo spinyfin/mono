@@ -608,10 +608,11 @@ fn usd_summaries_label_unsplit_cache_writes_for_task_window_and_top() {
 
     let mut partial_and_unsplit = unsplit.clone();
     partial_and_unsplit.estimated_usd_partial = true;
+    partial_and_unsplit.unpriced_tokens = Some(80_000);
     assert_eq!(
         format_measurement_usd_summary(&partial_and_unsplit).as_deref(),
         Some(
-            "$23.60, PARTIAL — see pricing gaps; unsplit_cache_write ×1 — priced at short-retention cache-write rate (Claude 5m / OpenAI 30m) (ESTIMATE, not billing truth)"
+            "≥ $23.60 (excl. 4.0% of tokens), unsplit_cache_write ×1 — priced at short-retention cache-write rate (Claude 5m / OpenAI 30m) (ESTIMATE, not billing truth)"
         )
     );
 

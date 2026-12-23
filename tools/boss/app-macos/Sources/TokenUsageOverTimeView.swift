@@ -141,8 +141,12 @@ struct TokenUsageOverTimeView: View {
                                     if estimateUsd {
                                         GridRow {
                                             usdCard(mapper)
-                                            Color.clear
-                                                .gridCellUnsizedAxes([.horizontal, .vertical])
+                                            if TokenUsageUnpricedNotice.lines(report.coverage.byDriver).isEmpty {
+                                                Color.clear
+                                                    .gridCellUnsizedAxes([.horizontal, .vertical])
+                                            } else {
+                                                TokenUsageUnpricedNotice(drivers: report.coverage.byDriver)
+                                            }
                                         }
                                     }
                                 }
