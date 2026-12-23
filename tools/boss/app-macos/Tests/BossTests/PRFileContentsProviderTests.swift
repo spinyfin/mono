@@ -454,7 +454,13 @@ final class PRFileContentsProviderTests: XCTestCase {
         }
         let snapshot = snapshot(files)
         var tasks: [Task<DiffFileContents, Error>] = []
-        for file in files {
+        // Fill the active slots before enqueueing viewport neighbours: Task
+        // scheduling does not guarantee that files start in creation order.
+        for file in files.prefix(limits.inFlight) {
+            tasks.append(Task { try await provider.contents(for: PRDiffDocumentAdapter.fileID(file), in: snapshot) })
+        }
+        try await waitUntil { pending.value.count == limits.inFlight }
+        for file in files.dropFirst(limits.inFlight) {
             tasks.append(Task { try await provider.contents(for: PRDiffDocumentAdapter.fileID(file), in: snapshot) })
         }
         try await waitUntil { provider.inFlightCount == 2 && provider.queuedCount == 8 }

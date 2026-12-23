@@ -184,47 +184,14 @@ pub(super) fn approve_in_tx(
                 .source_kind(split_kind)
                 .source_work_item_id(&task.id)
                 .build();
-            let prerequisite = if let Some(project_id) = &task.project_id {
-                insert_task_in_tx_with_creation_provenance(
-                    conn,
-                    CreateTaskInput::builder()
-                        .product_id(&task.product_id)
-                        .project_id(project_id)
-                        .name(name)
-                        .description(brief)
-                        .human_driven(human_driven)
-                        .autostart(!human_driven)
-                        .maybe_repo_remote_url(task.repo_remote_url.clone())
-                        .created_via(CREATED_VIA_ENGINE_AUTO)
-                        .force_duplicate(true)
-                        .build(),
-                    attribution.actor,
-                    attribution.provenance,
-                    Some(&creation_provenance),
-                )?
-            } else {
-                insert_chore_in_tx_with_creation_provenance(
-                    conn,
-                    CreateChoreInput::builder()
-                        .product_id(task.product_id.clone())
-                        .name(name)
-                        .description(brief)
-                        .human_driven(human_driven)
-                        .autostart(!human_driven)
-                        // Same repo as the task it unblocks, when the product
-                        // leaves the repo to the task.
-                        .maybe_repo_remote_url(task.repo_remote_url.clone())
-                        .created_via(CREATED_VIA_ENGINE_AUTO)
-                        // The equivalence check above is the duplicate guard here;
-                        // the recent-name guard would only reject a re-proposal of
-                        // a task that has just been completed.
-                        .force_duplicate(true)
-                        .build(),
-                    attribution.actor,
-                    attribution.provenance,
-                    Some(&creation_provenance),
-                )?
-            };
+            let prerequisite = insert_prerequisite_in_tx(
+                conn,
+                task,
+                (name, brief),
+                human_driven,
+                &creation_provenance,
+                attribution,
+            )?;
             (prerequisite, true)
         }
     };
@@ -343,6 +310,60 @@ struct ParkBehind<'a> {
     #[builder(default)]
     chain_labels: &'a [String],
     remaining_description: Option<&'a str>,
+}
+
+/// Create a proposed prerequisite of `task`: a task in its project, or a
+/// standalone chore when it has none, in the same repo. A human-driven one is
+/// a gate that only a person completes, so it never autostarts.
+pub(crate) fn insert_prerequisite_in_tx(
+    conn: &Connection,
+    task: &Task,
+    (name, brief): (&str, &str),
+    human_driven: bool,
+    creation_provenance: &crate::work_provenance::CreationProvenance,
+    attribution: crate::task_status_audit::WriteAttribution<'_>,
+) -> Result<Task> {
+    if let Some(project_id) = &task.project_id {
+        insert_task_in_tx_with_creation_provenance(
+            conn,
+            CreateTaskInput::builder()
+                .product_id(&task.product_id)
+                .project_id(project_id)
+                .name(name)
+                .description(brief)
+                .human_driven(human_driven)
+                .autostart(!human_driven)
+                .maybe_repo_remote_url(task.repo_remote_url.clone())
+                .created_via(CREATED_VIA_ENGINE_AUTO)
+                .force_duplicate(true)
+                .build(),
+            attribution.actor,
+            attribution.provenance,
+            Some(creation_provenance),
+        )
+    } else {
+        insert_chore_in_tx_with_creation_provenance(
+            conn,
+            CreateChoreInput::builder()
+                .product_id(task.product_id.clone())
+                .name(name)
+                .description(brief)
+                .human_driven(human_driven)
+                .autostart(!human_driven)
+                // Same repo as the task it unblocks, when the product
+                // leaves the repo to the task.
+                .maybe_repo_remote_url(task.repo_remote_url.clone())
+                .created_via(CREATED_VIA_ENGINE_AUTO)
+                // The caller's equivalence check is the duplicate guard here;
+                // the recent-name guard would only reject a re-proposal of
+                // a task that has just been completed.
+                .force_duplicate(true)
+                .build(),
+            attribution.actor,
+            attribution.provenance,
+            Some(creation_provenance),
+        )
+    }
 }
 
 fn park_behind(
@@ -499,7 +520,12 @@ fn park_behind(
 
 /// Move the unfinished same-project dependency closure with the prerequisite.
 /// Revisions share their chain root's place in the project sequence.
-fn order_project_prerequisites(conn: &Connection, task: &Task, prerequisite: &Task, now: &str) -> Result<()> {
+pub(crate) fn order_project_prerequisites(
+    conn: &Connection,
+    task: &Task,
+    prerequisite: &Task,
+    now: &str,
+) -> Result<()> {
     let Some(project_id) = &task.project_id else {
         return Ok(());
     };

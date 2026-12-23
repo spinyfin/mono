@@ -120,6 +120,7 @@ enum ComponentCaptureRegistry {
         TokenUsageComponentScene.scene,
         TokenUsageBreakdownComponentScene.scene,
         OperatorQuestionKindsComponentScene.scene,
+        HumanGateQuestionComponentScene.scene,
         CoordinatorChatGrowingRowsComponentScene.scene,
         CoordinatorChatHistoricalTailComponentScene.scene,
         CoordinatorChatBottomVisibilityComponentScene.scene,
