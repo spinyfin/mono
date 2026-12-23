@@ -10,6 +10,7 @@ bon = { workspace = true }
 boss-engine-utils = { path = "../utils" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

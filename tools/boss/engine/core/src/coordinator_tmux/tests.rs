@@ -1262,3 +1262,31 @@ async fn operator_reset_brief_names_the_reset_and_an_unreadable_handoff() {
     assert!(brief.contains("not valid JSON"), "{brief}");
     assert!(!brief.contains("NO HANDOFF AVAILABLE"), "{brief}");
 }
+
+#[tokio::test]
+async fn adopting_a_healthy_session_refreshes_stale_instructions_and_nudges() {
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let prompt = dir.path().join(RENDERED_PROMPT_FILENAME);
+    std::fs::write(&prompt, "prompt from the previous build").unwrap();
+    db.record_coordinator_tmux_spawn_intent(COORDINATOR_SESSION_NAME, "token", "opus", None)
+        .unwrap();
+    db.record_coordinator_tmux_session_created("token").unwrap();
+    let stale_hash = prompt_nudge::hash_rendered_prompt(dir.path()).unwrap();
+    db.set_metadata(PROMPT_NUDGE_HASH_KEY, &stale_hash).unwrap();
+
+    let (tmux, server) = tmux_for(FakeTmux::new(vec![COORDINATOR_SESSION_NAME], Some("token"), "0"));
+    let mut spawn = spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe);
+    spawn.engine_prompt_render = true;
+    ensure_for_attach(&spawn).await.unwrap();
+
+    assert!(std::fs::read_to_string(&prompt).unwrap().starts_with("# The Boss\n"));
+    assert!(dir.path().join(".claude/settings.local.json").is_file());
+    let calls = server.calls();
+    assert!(!send_keys_calls(&calls).is_empty(), "{calls:?}");
+    assert!(new_session_command(&calls).is_none(), "{calls:?}");
+    assert!(
+        !calls.iter().any(|call| call.iter().any(|arg| arg == "kill-session")),
+        "{calls:?}"
+    );
+}

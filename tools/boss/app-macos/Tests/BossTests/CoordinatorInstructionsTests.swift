@@ -258,6 +258,74 @@ final class CoordinatorInstructionsTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testTurningRenderFlagOffMakesLiveModelWriteInstructions() async throws {
+        let dir = try scratchDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let flags = dir.appendingPathComponent("feature-flags.toml")
+        let session = dir.appendingPathComponent("engine.boss-session")
+        let claudeMd = session.appendingPathComponent("CLAUDE.md")
+        let model = BossPaneModel(
+            environment: [
+                "BOSS_SOCKET_PATH": dir.appendingPathComponent("engine.sock").path,
+                "BOSS_FEATURE_FLAGS_PATH": flags.path,
+            ],
+            renderFlagPollInterval: .milliseconds(10)
+        )
+        // Flag on: a directory with no instructions must not exist, so a
+        // flag-off launch cannot accept it.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: session.path))
+
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        try "stale engine prompt".write(to: claudeMd, atomically: true, encoding: .utf8)
+        try "engine_coordinator_prompt_render = false\n".write(to: flags, atomically: true, encoding: .utf8)
+
+        let expected = bossSystemPrompt(directDeveloperMode: false)
+        let deadline = ContinuousClock.now + .seconds(10)
+        while (try? String(contentsOf: claudeMd, encoding: .utf8)) != expected, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(try String(contentsOf: claudeMd, encoding: .utf8), expected)
+        for name in ["AGENTS.md", ".claude/settings.local.json"] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: session.appendingPathComponent(name).path), name)
+        }
+
+        // Preparation before a registration or reset is synchronous.
+        try FileManager.default.removeItem(at: claudeMd)
+        model.prepareSessionDirectory()
+        XCTAssertEqual(try String(contentsOf: claudeMd, encoding: .utf8), expected)
+    }
+
+    func testIsolatedSocketIgnoresInheritedProductionFlagOverrides() throws {
+        try withScratchSession { dir in
+            let production = dir.appendingPathComponent("Library/Application Support/Boss")
+            try FileManager.default.createDirectory(at: production, withIntermediateDirectories: true)
+            let productionFlags = production.appendingPathComponent("feature-flags.toml")
+            try "engine_coordinator_prompt_render = true\n"
+                .write(to: productionFlags, atomically: true, encoding: .utf8)
+            try "engine_coordinator_prompt_render = false\n"
+                .write(to: dir.appendingPathComponent("feature-flags.toml"), atomically: true, encoding: .utf8)
+
+            XCTAssertFalse(
+                engineCoordinatorPromptRenderEnabled(environment: [
+                    "BOSS_SOCKET_PATH": dir.appendingPathComponent("engine.sock").path,
+                    "BOSS_FEATURE_FLAGS_PATH": productionFlags.path,
+                    "BOSS_DB_PATH": production.appendingPathComponent("state.db").path,
+                ])
+            )
+        }
+    }
+
+    private func scratchDirectory() throws -> URL {
+        let dir = URL(
+            fileURLWithPath: ProcessInfo.processInfo.environment["TEST_TMPDIR"] ?? NSTemporaryDirectory(),
+            isDirectory: true
+        )
+        .appendingPathComponent("CoordinatorInstructionsTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
     private func coordinatorPromptGolden(named name: String) throws -> String {
         let env = ProcessInfo.processInfo.environment
         let root = try XCTUnwrap(env["TEST_SRCDIR"], "TEST_SRCDIR")

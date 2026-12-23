@@ -20,6 +20,8 @@ extension ChatViewModel {
         // answered, so clear the pending flag rather than leaving the
         // pane's Refresh button disabled for the rest of the session.
         isRefreshingDriverQuota = false
+        // Registration makes the engine create or adopt the coordinator.
+        coordinatorSessionPreparationHandler?()
         engine.sendRegisterAppSession()
         engine.sendRegisterCapabilities(capabilityIds: CapabilityRegistry.shared.all)
         CoordinatorStartupTrace.mark("registration_sent")

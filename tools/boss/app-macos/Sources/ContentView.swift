@@ -270,6 +270,9 @@ private struct WindowContentView: View, @MainActor Equatable {
             model.coordinatorPaneAttachHandler = { [boss = bossPane] request in
                 boss.attach(request)
             }
+            model.coordinatorSessionPreparationHandler = { [boss = bossPane] in
+                boss.prepareSessionDirectory()
+            }
             // Ideas "Send to Coordinator": paste + submit into the same
             // libghostty surface the coordinator pane above attaches to.
             // Three lines because the mechanism already exists

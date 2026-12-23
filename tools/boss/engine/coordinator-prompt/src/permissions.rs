@@ -1,6 +1,7 @@
 //! Non-clobbering merge of `.claude/settings.local.json`.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -13,32 +14,18 @@ const PERMISSIONS_JSON: &str = include_str!(env!("COORDINATOR_PERMISSIONS_JSON")
 struct CoordinatorPermissionsPolicy {
     shell_allow: Vec<ShellAllowRule>,
     claude_tools_allow: Vec<String>,
+    /// Extra `autoMode.allow` rules, layered on top of `$defaults`. The
+    /// coordinator launches with `--permission-mode auto`, so
+    /// `permissions.allow` only clears the ordinary tool-permission gate; the
+    /// harness's auto-mode classifier still judges each Bash command. These
+    /// verbs are reversible and the coordinator uses them constantly.
+    claude_auto_mode_allow: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ShellAllowRule {
     claude_rule: String,
 }
-
-/// Extra `autoMode.allow` rules, layered on top of `$defaults`. The
-/// coordinator launches with `--permission-mode auto`, so `permissions.allow`
-/// only clears the ordinary tool-permission gate — the harness's auto-mode
-/// classifier still judges each Bash command. These verbs are reversible
-/// taxonomy CRUD and handoff writes the coordinator uses constantly.
-const AUTO_MODE_ALLOW: &[&str] = &[
-    "Bash(boss task delete *)",
-    "Bash(boss task restore *)",
-    "Bash(boss task update *)",
-    "Bash(boss chore update *)",
-    "Bash(boss handoff write *)",
-    "Bash(boss handoff show)",
-    "Bash(boss handoff show *)",
-    "Bash(boss handoff verify *)",
-    "Bash(gh pr close *)",
-    "Bash(gh pr comment *)",
-    "Bash(gh pr ready *)",
-    "Bash(gh pr edit *)",
-];
 
 fn policy() -> CoordinatorPermissionsPolicy {
     serde_json::from_str(PERMISSIONS_JSON).expect("embedded coordinator_permissions.json must be valid JSON")
@@ -54,7 +41,7 @@ pub fn baseline_permissions_allow() -> Vec<String> {
 
 fn auto_mode_allow() -> Vec<String> {
     std::iter::once("$defaults".to_string())
-        .chain(AUTO_MODE_ALLOW.iter().map(|rule| (*rule).to_string()))
+        .chain(policy().claude_auto_mode_allow)
         .collect()
 }
 
@@ -68,6 +55,19 @@ pub fn merged_rules(existing: Option<&[String]>, required: &[String]) -> Vec<Str
         }
     }
     merged
+}
+
+/// [`string_array`] for a field of the on-disk settings, warning when the
+/// field is present but its entries cannot be kept.
+fn existing_string_array(value: Option<&Value>, field: &str) -> Option<Vec<String>> {
+    let strings = string_array(value);
+    if value.is_some() && strings.is_none() {
+        tracing::warn!(
+            field,
+            "coordinator settings.local.json: field is not an array of strings; replacing it with the required rules"
+        );
+    }
+    strings
 }
 
 fn string_array(value: Option<&Value>) -> Option<Vec<String>> {
@@ -88,19 +88,23 @@ enum ExistingSettings {
     Parsed(Map<String, Value>),
 }
 
-fn existing_object(path: &Path) -> ExistingSettings {
-    let Ok(bytes) = fs::read(path) else {
-        return ExistingSettings::Absent;
+/// Only a missing file is absent. Any other read error is returned so an
+/// existing file we could not read is never overwritten.
+fn existing_object(path: &Path) -> Result<ExistingSettings> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(ExistingSettings::Absent),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
-    match serde_json::from_slice::<Value>(&bytes) {
+    Ok(match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(map)) => ExistingSettings::Parsed(map),
         _ => ExistingSettings::Malformed,
-    }
+    })
 }
 
 /// Merges the required allow-rules into whatever is already on disk.
 pub fn write_settings_local_json(path: &Path) -> Result<()> {
-    let mut root = match existing_object(path) {
+    let mut root = match existing_object(path)? {
         ExistingSettings::Absent => Map::new(),
         ExistingSettings::Parsed(object) => object,
         ExistingSettings::Malformed => {
@@ -116,7 +120,7 @@ pub fn write_settings_local_json(path: &Path) -> Result<()> {
         Some(Value::Object(map)) => map,
         _ => Map::new(),
     };
-    let existing_allow = string_array(permissions.get("allow"));
+    let existing_allow = existing_string_array(permissions.get("allow"), "permissions.allow");
     let required = baseline_permissions_allow();
     permissions.insert(
         "allow".to_string(),
@@ -133,7 +137,7 @@ pub fn write_settings_local_json(path: &Path) -> Result<()> {
         Some(Value::Object(map)) => map,
         _ => Map::new(),
     };
-    let existing_auto = string_array(auto_mode.get("allow"));
+    let existing_auto = existing_string_array(auto_mode.get("allow"), "autoMode.allow");
     let required_auto = auto_mode_allow();
     auto_mode.insert(
         "allow".to_string(),
@@ -210,6 +214,35 @@ mod tests {
         let auto = string_array(second.pointer("/autoMode/allow")).unwrap();
         let unique: std::collections::BTreeSet<_> = auto.iter().collect();
         assert_eq!(unique.len(), auto.len());
+    }
+
+    #[test]
+    fn unreadable_settings_are_an_error_and_left_in_place() {
+        let tmp = TempDir::new().unwrap();
+        // A directory at the settings path fails to read with something other
+        // than NotFound.
+        let path = tmp.path().join("settings.local.json");
+        fs::create_dir(&path).unwrap();
+        let error = write_settings_local_json(&path).unwrap_err();
+        assert!(format!("{error:#}").starts_with("read "), "{error:#}");
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn wrong_shaped_allow_is_replaced_with_the_required_rules() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("settings.local.json");
+        fs::write(&path, r#"{"permissions":{"allow":"Bash(x)"},"autoMode":{"allow":[1]}}"#).unwrap();
+        write_settings_local_json(&path).unwrap();
+        let root: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            string_array(root.pointer("/permissions/allow")).unwrap(),
+            baseline_permissions_allow()
+        );
+        assert_eq!(
+            string_array(root.pointer("/autoMode/allow")).unwrap(),
+            auto_mode_allow()
+        );
     }
 
     #[test]

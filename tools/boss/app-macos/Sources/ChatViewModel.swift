@@ -1446,6 +1446,8 @@ final class ChatViewModel: ObservableObject {
     /// leaves them `nil` and those arms answer with a failure.
     var paneAttachHandler: ((EngineAttachRequest) -> EngineAttachResult)?
     var coordinatorPaneAttachHandler: ((EngineCoordinatorAttachRequest) -> EngineCoordinatorAttachResult)?
+    /// Runs before any request that can make the engine launch the coordinator.
+    var coordinatorSessionPreparationHandler: (() -> Void)?
     var paneDetachHandler: ((String) -> EngineReleaseResult)?
     var paneFocusHandler: ((String) -> EngineFocusResult)?
     /// Enumerates every slot the app currently hosts a session in,

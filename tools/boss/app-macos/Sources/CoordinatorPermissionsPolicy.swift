@@ -24,4 +24,19 @@ enum CoordinatorPermissionsPolicy {
         "Grep",
         "TodoWrite",
     ]
+
+    static let claudeAutoModeAllow: [String] = [
+        "Bash(boss task delete *)",
+        "Bash(boss task restore *)",
+        "Bash(boss task update *)",
+        "Bash(boss chore update *)",
+        "Bash(boss handoff write *)",
+        "Bash(boss handoff show)",
+        "Bash(boss handoff show *)",
+        "Bash(boss handoff verify *)",
+        "Bash(gh pr close *)",
+        "Bash(gh pr comment *)",
+        "Bash(gh pr ready *)",
+        "Bash(gh pr edit *)",
+    ]
 }

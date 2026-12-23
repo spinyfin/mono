@@ -111,8 +111,10 @@ func bossSystemPrompt(directDeveloperMode: Bool) -> String {
 
 /// Default-on `engine_coordinator_prompt_render` kill switch. Missing file
 /// or key means the engine owns session-directory preparation.
-func engineCoordinatorPromptRenderEnabled() -> Bool {
-    engineCoordinatorPromptRenderEnabled(fromContents: featureFlagsTomlContents())
+func engineCoordinatorPromptRenderEnabled(
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> Bool {
+    engineCoordinatorPromptRenderEnabled(fromContents: featureFlagsTomlContents(environment: environment))
 }
 
 func engineCoordinatorPromptRenderEnabled(fromContents contents: String?) -> Bool {
@@ -123,35 +125,14 @@ func engineCoordinatorPromptRenderEnabled(fromContents contents: String?) -> Boo
     ) ?? true
 }
 
-private func featureFlagsTomlContents() -> String? {
-    let env = ProcessInfo.processInfo.environment
-    let path: String
-    if let raw = env["BOSS_FEATURE_FLAGS_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-       !raw.isEmpty
-    {
-        path = raw
-    } else if let rawDB = env["BOSS_DB_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawDB.isEmpty
-    {
-        path = URL(fileURLWithPath: rawDB)
-            .deletingLastPathComponent()
-            .appendingPathComponent("feature-flags.toml")
-            .path
-    } else if let socket = env["BOSS_SOCKET_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !socket.isEmpty
-    {
-        path = URL(fileURLWithPath: socket)
-            .deletingLastPathComponent()
-            .appendingPathComponent("feature-flags.toml")
-            .path
-    } else {
-        let appSupport = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
-            .first
-            ?? URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent("Library/Application Support")
-        path = appSupport.appendingPathComponent("Boss/feature-flags.toml").path
-    }
+private func featureFlagsTomlContents(environment: [String: String]) -> String? {
+    let socket = environment["BOSS_SOCKET_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Not `BossEnginePaths.production()`: that traps in test bundles.
+    let path = BossEnginePaths.resolveFeatureFlagsPath(
+        socketPath: socket.flatMap { $0.isEmpty ? nil : $0 }
+            ?? BossEnginePaths.defaultProductionFrontendSocketPath(),
+        environment: environment
+    )
     return try? String(contentsOfFile: path, encoding: .utf8)
 }
 
@@ -193,20 +174,7 @@ private let bossBaselinePermissionsAllow: [String] =
 /// stall on a classifier prompt nobody is watching, because the whole point is
 /// that it runs unattended, at the moment a fact is stated — before a restart
 /// that gives no warning.
-private let bossAutoModeAllow: [String] = [
-    "Bash(boss task delete *)",
-    "Bash(boss task restore *)",
-    "Bash(boss task update *)",
-    "Bash(boss chore update *)",
-    "Bash(boss handoff write *)",
-    "Bash(boss handoff show)",
-    "Bash(boss handoff show *)",
-    "Bash(boss handoff verify *)",
-    "Bash(gh pr close *)",
-    "Bash(gh pr comment *)",
-    "Bash(gh pr ready *)",
-    "Bash(gh pr edit *)",
-]
+private let bossAutoModeAllow: [String] = CoordinatorPermissionsPolicy.claudeAutoModeAllow
 
 /// Writes the Boss coordinator session's `.claude/settings.local.json`. Merges the
 /// required allow-rules into whatever is already on disk — preserving any other keys

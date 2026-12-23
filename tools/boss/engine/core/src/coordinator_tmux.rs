@@ -136,6 +136,21 @@ impl CoordinatorSpawn<'_> {
         }
         Ok(())
     }
+
+    /// Re-render the instruction files for a session being adopted rather than
+    /// created, so it does not keep the previous build's prompt and permission
+    /// rules. A failure is logged, never fatal: the running session is healthy.
+    fn refresh_session_directory_for_adoption(&self) {
+        if !self.engine_prompt_render {
+            return;
+        }
+        if let Err(error) = self.ensure_session_directory() {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "coordinator adoption: failed to refresh session directory"
+            );
+        }
+    }
 }
 
 /// A completed spawn carries the exact command line that tmux received. It
@@ -413,6 +428,7 @@ pub async fn restart_if_dead_with_chat(
                         confirm_existing_intent(spawn.work_db, spawn.tmux, &record).await?;
                         record.spawn_state = "created".to_owned();
                     }
+                    spawn.refresh_session_directory_for_adoption();
                     maybe_nudge_prompt_change_with_chat(
                         spawn.work_db,
                         spawn.tmux,
@@ -835,6 +851,8 @@ async fn reconcile_existing(
     timing.mark("adopt_backend_and_identity");
     seed_claude_version_baseline_if_missing(spawn.work_db, &mut record, spawn.version_probe).await;
     timing.mark("version_baseline");
+    spawn.refresh_session_directory_for_adoption();
+    timing.mark("session_directory_refresh");
     maybe_nudge_prompt_change_with_chat(
         spawn.work_db,
         spawn.tmux,
