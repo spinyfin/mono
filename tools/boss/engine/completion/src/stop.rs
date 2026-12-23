@@ -814,8 +814,8 @@ impl WorkerCompletionHandler {
             && self.worker_signalled_no_op(execution_id)
         {
             on_heap(|| self.detect_and_file_unobserved_command_signal(&execution)).await;
-            if self.refuse_no_op_declaration(&execution) {
-                return on_heap(|| self.nudge_refused_no_op(&execution)).await;
+            if let Some(reason) = self.refuse_no_op_declaration(&execution) {
+                return on_heap(|| self.nudge_refused_no_op(&execution, reason)).await;
             }
             let (contribution, attention) = self.declared_run_done_no_op_inputs(&execution);
             return on_heap(|| self.finalize_no_op_completion_retaining(&execution, contribution, attention)).await;
@@ -1952,8 +1952,8 @@ must not be asked to open one",
                     // `codex_unobserved_command::UnobservedCommandTracker`.
                     // Antigravity refused tools use the same read-and-clear
                     // policy; its permanent audit trail stays visible.
-                    if self.refuse_no_op_declaration(&execution) {
-                        return on_heap(|| self.nudge_refused_no_op(&execution)).await;
+                    if let Some(reason) = self.refuse_no_op_declaration(&execution) {
+                        return on_heap(|| self.nudge_refused_no_op(&execution, reason)).await;
                     }
                     return on_heap(|| self.finalize_no_op_completion(&execution, None, None)).await;
                 }

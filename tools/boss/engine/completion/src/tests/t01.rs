@@ -2742,7 +2742,10 @@ async fn no_op_declaration_is_refused_when_a_command_was_left_unobserved() {
     );
     assert_eq!(
         probes.snapshot(),
-        [(execution_id.clone(), NO_OP_DECLARATION_REFUSED_PROBE.to_owned())],
+        [(
+            execution_id.clone(),
+            refused_no_op_probe("a command in this run has no confirmed result")
+        )],
         "the refusal must tell the worker to verify and declare again",
     );
     match db.get_work_item(&chore_id).unwrap() {

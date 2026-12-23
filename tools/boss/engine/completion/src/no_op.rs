@@ -31,14 +31,22 @@ impl WorkerCompletionHandler {
         if !self.worker_signalled_no_op(&execution.id) {
             return None;
         }
-        if self.refuse_no_op_declaration(execution) {
-            return Some(on_heap(|| self.nudge_refused_no_op(execution)).await);
+        if let Some(reason) = self.refuse_no_op_declaration(execution) {
+            return Some(on_heap(|| self.nudge_refused_no_op(execution, reason)).await);
         }
         let attention = Self::revision_no_op_attention_input(bound_pr_url, contribution);
         Some(on_heap(|| self.finalize_no_op_completion_retaining(execution, Some(contribution), Some(attention))).await)
     }
 
-    pub(super) async fn nudge_refused_no_op(&self, execution: &crate::work::WorkExecution) -> StopOutcome {
+    pub(super) async fn nudge_refused_no_op(
+        &self,
+        execution: &crate::work::WorkExecution,
+        reason: &str,
+    ) -> StopOutcome {
+        if self.stranded_nudge_recovery() {
+            let probe = refused_no_op_probe(reason);
+            return on_heap(|| self.nudge_refused_declaration(execution, &probe, "no_op_declaration_refused")).await;
+        }
         on_heap(|| {
             self.nudge_or_park(
                 execution,
@@ -54,8 +62,8 @@ impl WorkerCompletionHandler {
     /// The one guard every `no-changes-needed` acceptance path runs before
     /// closing a run as a no-op — the Stop-boundary paths (`on_stop_inner`'s
     /// primary arm, [`Self::try_revision_no_op`], and the declaration seam).
-    /// Returns `true` when
-    /// the declaration is refused.
+    /// Returns why the declaration is refused, in words for the worker, or
+    /// `None` to accept it.
     ///
     /// Refuses when (a) an unobserved tool is staged
     /// ([`crate::codex_unobserved_command::UnobservedCommandTracker::consume_unresolved`]:
@@ -68,22 +76,30 @@ impl WorkerCompletionHandler {
     /// A refusal **consumes the declaration**: the durable `run_done` stamp
     /// is cleared, so a later Stop boundary cannot re-accept the same claim
     /// without the worker declaring again.
-    pub(super) fn refuse_no_op_declaration(&self, execution: &crate::work::WorkExecution) -> bool {
-        let reason = if self.staged_unobserved_commands.consume_unresolved(&execution.id) {
-            "this run has unconfirmed tool execution evidence"
+    pub(super) fn refuse_no_op_declaration(&self, execution: &crate::work::WorkExecution) -> Option<&'static str> {
+        let (reason, told) = if self.staged_unobserved_commands.consume_unresolved(&execution.id) {
+            (
+                "this run has unconfirmed tool execution evidence",
+                "a command in this run has no confirmed result",
+            )
         } else if execution.kind != ExecutionKind::RevisionImplementation {
-            return false;
+            return None;
         } else {
             match self.work_db.get_revision_stop_contributed_head(&execution.id) {
-                Ok(Some(head)) if execution.pr_head_before.as_deref() != Some(head.as_str()) => {
-                    "the claim is contradicted by an observed contribution"
-                }
+                Ok(Some(head)) if execution.pr_head_before.as_deref() != Some(head.as_str()) => (
+                    "the claim is contradicted by an observed contribution",
+                    "this run was seen to add commits to the pull request, which contradicts having \
+                     nothing to change",
+                ),
                 Err(err) => {
                     tracing::warn!(execution_id = %execution.id, ?err,
                         "no-op claim: contribution lookup failed; refusing unverified claim");
-                    "the contribution lookup failed, so the claim is unverified"
+                    (
+                        "the contribution lookup failed, so the claim is unverified",
+                        "the engine could not check whether this run added commits to the pull request",
+                    )
                 }
-                _ => return false,
+                _ => return None,
             }
         };
         tracing::warn!(execution_id = %execution.id, kind = %execution.kind, reason,
@@ -92,7 +108,7 @@ impl WorkerCompletionHandler {
             tracing::error!(execution_id = %execution.id, ?err,
                 "no-op claim refused, but clearing the declaration failed");
         }
-        true
+        Some(told)
     }
 
     /// Finalize a sanctioned no-op by ending the execution and releasing its

@@ -115,6 +115,7 @@ pub mod hold_registry;
 pub mod merge_parent_deletion;
 pub mod nudge_breaker;
 mod observed_head_review;
+mod owed_nudge;
 pub mod postmortem_followups;
 pub mod pr_url_capture;
 pub mod proposal_channel_error;
@@ -188,6 +189,7 @@ pub use boss_observation_contracts::{
 };
 use conflict_delivery_gate::ConflictDeliveryDecision;
 use contribution_gate::{RevisionContributionReason, RevisionReviewGate};
+use owed_nudge::{OwedNudgeDeliveries, refused_no_op_probe};
 use pr_binding_guard::PrUrlDeliverable;
 pub(crate) use pr_transition::GhReviewBatchEnqueuer;
 pub use pr_transition::{delta_rereview_decision, review_batch_input_from_metadata, should_use_delta_rereview};
@@ -1548,6 +1550,10 @@ enum NudgeHold {
     /// at all, and the recurring recheck is then the only thing that can
     /// re-deliver it, re-issue it, or end the attempt as a delivery failure.
     AwaitingDelivery,
+    /// The nudge was suppressed because the worker said it is waiting for a
+    /// build. No Stop may follow, so the recurring recheck enforces the
+    /// wait's time limit; hook activity only defers it.
+    BuildWait,
 }
 
 // Six fields, so the project's builder convention applies. The three
@@ -1837,6 +1843,9 @@ pub struct WorkerCompletionHandler {
     /// no-PR executions, while a future driver-owned delegation signal must
     /// make bound-PR recovery durable too.
     background_children_tracker: Arc<BackgroundNudgeTracker>,
+    /// Refusal and build-wait nudges handed to the probe queue, unconfirmed.
+    #[builder(skip)]
+    owed_nudge_deliveries: OwedNudgeDeliveries,
     /// How long a continuously-reported delegated-descendant sighting is
     /// trusted before [`Self::nudge_or_park`] stops suppressing and falls
     /// back to the normal nudge/park flow. Defaults to

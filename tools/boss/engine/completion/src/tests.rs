@@ -2442,6 +2442,8 @@ mod nudge_staged_pr;
 #[cfg(test)]
 mod observed_head_review;
 #[cfg(test)]
+mod owed_nudge;
+#[cfg(test)]
 mod pr_created_seam;
 #[cfg(test)]
 mod pr_metadata_followup;

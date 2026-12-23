@@ -901,6 +901,7 @@ mod operator_answer_outcome;
 mod operator_disposition;
 pub mod origin_gaps;
 mod output_types;
+mod owed_nudges;
 mod owner_question_placement;
 mod paired_clients;
 mod parent_revision_reconcile;
@@ -1113,6 +1114,7 @@ pub use output_types::TmuxRunHandle;
 pub use output_types::WorkerPrCompletion;
 pub use output_types::WorkerPrCompletionTarget;
 pub use output_types::{ProgressionCompletion, WorkerFailureCompletion};
+pub use owed_nudges::OwedNudge;
 pub use paired_clients::{
     CreatePairedClientInviteInput, PairedClient, PairedClientInvite, RedeemPairedClientInviteInput,
     RedeemPairedClientInviteOutcome, RevokePairedClientOutcome,
