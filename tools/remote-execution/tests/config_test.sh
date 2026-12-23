@@ -134,17 +134,29 @@ fi
 evict="$(setting "$hub" worker_timeout_s)"
 for worker_cfg in "$worker" "$linux_worker"; do
   worker_name="${worker_cfg#"${dir}/nativelink/"}"
-  interval="$(setting "$worker_cfg" http2_keepalive_interval_s)"
-  ka_timeout="$(setting "$worker_cfg" http2_keepalive_timeout_s)"
-  notice=$((interval + ka_timeout))
-  if ((notice > evict)); then
-    fail "${worker_name} notices a dead connection after ${notice}s, later than the hub's worker_timeout_s (${evict}s)"
+  interval="$(settings "$worker_cfg" | sed -n -E 's/^http2_keepalive_interval_s: ([0-9]+),$/\1/p')"
+  if [[ ! "$interval" =~ ^[0-9]+$ ]]; then
+    fail "${worker_name} must set http2_keepalive_interval_s exactly once, to a number (found: '${interval}')"
+    interval=""
+  fi
+  ka_timeout="$(settings "$worker_cfg" | sed -n -E 's/^http2_keepalive_timeout_s: ([0-9]+),$/\1/p')"
+  if [[ ! "$ka_timeout" =~ ^[0-9]+$ ]]; then
+    fail "${worker_name} must set http2_keepalive_timeout_s exactly once, to a number (found: '${ka_timeout}')"
+    ka_timeout=""
+  fi
+  if [[ -n "$interval" && -n "$ka_timeout" ]]; then
+    notice=$((interval + ka_timeout))
+    if ((notice > evict)); then
+      fail "${worker_name} notices a dead connection after ${notice}s, later than the hub's worker_timeout_s (${evict}s)"
+    fi
   fi
 
   # The scheduler waits for several keepalives before it calls a worker silent.
   # The worker sends one every half of worker_api_endpoint.timeout.
-  keepalive_timeout="$(setting "$worker_cfg" timeout)"
-  if ((keepalive_timeout > 0 && evict < 4 * keepalive_timeout)); then
+  keepalive_timeout="$(settings "$worker_cfg" | sed -n -E 's/^timeout: ([0-9]+),$/\1/p')"
+  if [[ ! "$keepalive_timeout" =~ ^[0-9]+$ ]]; then
+    fail "${worker_name} must set worker_api_endpoint.timeout exactly once, to a number (found: '${keepalive_timeout}')"
+  elif ((evict < 4 * keepalive_timeout)); then
     fail "worker_timeout_s (${evict}s) is under eight keepalive intervals for ${worker_name} (timeout ${keepalive_timeout}s, a keepalive every half of it)"
   fi
 done
