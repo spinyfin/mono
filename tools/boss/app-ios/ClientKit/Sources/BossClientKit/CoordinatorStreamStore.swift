@@ -29,6 +29,8 @@ public struct ConversationProjection: StreamProjection {
     private var durableSeq: UInt64 = 0
     private var needsHeal = false
     private var isReplaying = false
+    /// The partial text predates this resume and has not been sent again yet.
+    private var isInProgressStale = false
 
     public init() {}
 
@@ -42,6 +44,7 @@ public struct ConversationProjection: StreamProjection {
 
     public mutating func prepareForSubscription() {
         isReplaying = epochID != nil
+        isInProgressStale = inProgress != nil
     }
 
     public mutating func apply(_ frame: Boss_Client_V1_ConversationFrame) -> StreamFrameOutcome {
@@ -68,9 +71,17 @@ public struct ConversationProjection: StreamProjection {
                 needsHeal = true
                 return .reopen
             }
+        case .inProgress(let message):
+            // Replaces the local partial text, unless the item is already final.
+            if !items.contains(where: { $0.id == message.itemID }) {
+                inProgress = StreamingMessage(itemID: message.itemID, role: message.role, text: message.text)
+                isInProgressStale = false
+            }
         case .state(let newState):
             state = newState
         case .caughtUp:
+            if isInProgressStale { inProgress = nil }
+            isInProgressStale = false
             isReplaying = false
             needsHeal = false
             seenSeq = cursor.seq
@@ -96,6 +107,7 @@ public struct ConversationProjection: StreamProjection {
         durableSeq = cursor.seq
         needsHeal = false
         isReplaying = false
+        isInProgressStale = false
     }
 
     private mutating func upsert(_ item: Boss_Client_V1_ChatItem) {
@@ -121,9 +133,11 @@ public struct ConversationProjection: StreamProjection {
                 return false
             }
             inProgress = message
+            isInProgressStale = false
         } else {
             guard delta.offset == 0 else { return false }
             inProgress = StreamingMessage(itemID: delta.itemID, role: .coordinator, text: delta.text)
+            isInProgressStale = false
         }
         return true
     }
