@@ -22,7 +22,6 @@ mod pr_redirect_guard;
 mod pre_tool_use_composition;
 mod progress_ingress;
 mod progression;
-mod read_range_guard;
 mod remote;
 mod revision_guard;
 mod settings_hooks;

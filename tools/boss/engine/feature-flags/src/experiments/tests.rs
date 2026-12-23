@@ -906,7 +906,7 @@ fn review_guide_when_ready_and_post_merge_review_slim_are_retired_as_adopted() {
 
 #[test]
 fn the_routing_experiments_hold_no_lane_and_split() {
-    for key in [CI_FIX_STANDARD_TIER_V2_EXPERIMENT, INVESTIGATION_ROUTING_EXPERIMENT] {
+    for key in [CI_FIX_STANDARD_TIER_V2_EXPERIMENT, CODEX_REASONING_EFFORT_EXPERIMENT] {
         let spec = EXPERIMENT_REGISTRY.iter().find(|spec| spec.key == key).expect(key);
         assert_eq!(spec.lane, None, "{key}");
         assert!(spec.splits, "{key}");
@@ -921,15 +921,15 @@ fn the_routing_experiments_hold_no_lane_and_split() {
         CI_FIX_DETAILED_BRIEF_AB_SPLIT_FLAG
     );
     assert_eq!(
-        ab_split_flag_name(INVESTIGATION_ROUTING_EXPERIMENT),
-        INVESTIGATION_ROUTING_AB_SPLIT_FLAG
+        ab_split_flag_name(CODEX_REASONING_EFFORT_EXPERIMENT),
+        CODEX_REASONING_EFFORT_AB_SPLIT_FLAG
     );
 }
 
 #[test]
 fn the_routing_experiments_run_together_and_stop_independently() {
     let (_tmp, store) = store();
-    let keys = [CI_FIX_STANDARD_TIER_V2_EXPERIMENT, INVESTIGATION_ROUTING_EXPERIMENT];
+    let keys = [CI_FIX_STANDARD_TIER_V2_EXPERIMENT, CODEX_REASONING_EFFORT_EXPERIMENT];
     for key in keys {
         assert!(!store.is_experiment_treated(key, 0), "{key} ships inert");
         store.set(key, true).unwrap();
@@ -941,10 +941,10 @@ fn the_routing_experiments_run_together_and_stop_independently() {
     }
     store.set(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, false).unwrap();
     assert!(!store.is_experiment_treated(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, 0));
-    assert!(store.is_experiment_treated(INVESTIGATION_ROUTING_EXPERIMENT, 0));
+    assert!(store.is_experiment_treated(CODEX_REASONING_EFFORT_EXPERIMENT, 0));
 
-    store.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
-    assert!(store.is_experiment_treated(INVESTIGATION_ROUTING_EXPERIMENT, 99));
+    store.set(CODEX_REASONING_EFFORT_AB_SPLIT_FLAG, false).unwrap();
+    assert!(store.is_experiment_treated(CODEX_REASONING_EFFORT_EXPERIMENT, 99));
     store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
     for key in keys {
         assert!(
@@ -958,7 +958,7 @@ fn the_routing_experiments_run_together_and_stop_independently() {
 fn the_store_ships_every_experiment_inert() {
     let (_tmp, store) = store();
     assert_eq!(
-        store.experiment_state(INVESTIGATION_ROUTING_EXPERIMENT),
+        store.experiment_state(CODEX_REASONING_EFFORT_EXPERIMENT),
         ExperimentState::Off
     );
     assert_eq!(
@@ -978,8 +978,8 @@ fn the_store_resolves_coordinator_arms_from_the_live_flags() {
         store.resolve_coordinator_experiment_arms().is_empty(),
         "coordinator-lane experiments ship inert"
     );
-    store.set(INVESTIGATION_ROUTING_EXPERIMENT, true).unwrap();
-    store.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
+    store.set(CODEX_REASONING_EFFORT_EXPERIMENT, true).unwrap();
+    store.set(CODEX_REASONING_EFFORT_AB_SPLIT_FLAG, false).unwrap();
     assert!(
         store.resolve_coordinator_experiment_arms().is_empty(),
         "laneless experiments do not appear on the coordinator arm set"

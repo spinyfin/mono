@@ -20,7 +20,6 @@ pub(crate) fn initial(arms: &ExperimentArmSet) -> TreatmentApplications {
                     | crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT
                     | crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT
                     | crate::feature_flags::REVIEW_FIX_EVIDENCE_V1_EXPERIMENT
-                    | crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT
                     | crate::feature_flags::CODEX_REASONING_EFFORT_EXPERIMENT => "worker_kind",
                     _ => "no_launch_treatment",
                 },
@@ -120,14 +119,6 @@ pub fn remote_launch_options(applications: &mut TreatmentApplications) {
             "remote_launch_options_unsupported",
         );
     }
-    // The tool-guard scripts are never shipped to a remote host.
-    decision(
-        applications,
-        crate::feature_flags::RANGED_READS_EXPERIMENT,
-        false,
-        None,
-        "remote_launch_options_unsupported",
-    );
 }
 
 #[cfg(test)]
@@ -217,7 +208,7 @@ mod tests {
         );
         assert_eq!(
             outcomes[RANGED_READS_EXPERIMENT],
-            TreatmentApplication::not_applied("remote_launch_options_unsupported")
+            TreatmentApplication::not_applied("retired_dropped")
         );
         decision(&mut outcomes, BLOCKING_WAITS_EXPERIMENT, true, Some("prompt"), "");
         remote_launch_options(&mut outcomes);

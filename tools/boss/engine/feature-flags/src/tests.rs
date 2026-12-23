@@ -51,8 +51,6 @@ fn registry_baseline_order_is_pinned() {
             TOKEN_EXPERIMENTS_FLAG,
             CI_FIX_STANDARD_TIER_V2_EXPERIMENT,
             CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG,
-            INVESTIGATION_ROUTING_EXPERIMENT,
-            INVESTIGATION_ROUTING_AB_SPLIT_FLAG,
             COORDINATOR_NATIVE_CHAT_FLAG,
             BLOCKING_WAITS_EXPERIMENT,
             BLOCKING_WAITS_AB_SPLIT_FLAG,
@@ -105,7 +103,7 @@ fn experiment_priority_decides_lane_precedence() {
 
 #[test]
 fn experiment_baseline_order_is_pinned() {
-    let baseline = ["ci_fix_standard_tier_v2", "investigation_routing", "blocking_waits"];
+    let baseline = ["ci_fix_standard_tier_v2", "blocking_waits"];
     let keys: Vec<_> = EXPERIMENT_REGISTRY
         .iter()
         .map(|spec| spec.key)

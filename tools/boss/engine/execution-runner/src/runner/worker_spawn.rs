@@ -841,7 +841,6 @@ fn resolve_main_pool_spawn_config(
     registry: &crate::driver::DriverRegistry,
     params: &MainPoolSpawnParams<'_>,
     ci_fix_standard_tier_v2: bool,
-    investigation_routing: bool,
     codex_reasoning_effort: bool,
     applications: &mut crate::work::TreatmentApplications,
 ) -> anyhow::Result<SpawnConfig> {
@@ -933,20 +932,12 @@ fn resolve_main_pool_spawn_config(
         .maybe_kind(model_inputs.kind)
         .maybe_reasoning(model_inputs.reasoning)
         .design_reasoning_effort_xhigh(params.row_design_reasoning_effort_xhigh)
-        .investigation_routing(investigation_routing)
         .codex_reasoning_effort(codex_reasoning_effort)
         .build();
     let mut evidence = boss_engine_effort::SpawnExperimentEvidence::default();
     let config =
         boss_engine_effort::resolve_spawn_config_in_with_experiment_evidence(registry, &spawn_input, &mut evidence)
             .map_err(|error| anyhow::anyhow!("effort/model resolution: {error}"))?;
-    application::decision(
-        applications,
-        crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT,
-        evidence.investigation_routing_reason.is_none(),
-        Some("model"),
-        evidence.investigation_routing_reason.unwrap_or(""),
-    );
     application::decision(
         applications,
         crate::feature_flags::CODEX_REASONING_EFFORT_EXPERIMENT,
@@ -1337,7 +1328,6 @@ pub async fn compose_worker_spawn(
                     &main_pool_params,
                     false,
                     false,
-                    false,
                     &mut Default::default(),
                 )?;
                 config.driver
@@ -1368,7 +1358,6 @@ pub async fn compose_worker_spawn(
     let ci_fix_detailed_brief = experiment_arms.is_treated(crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT);
     let review_fix_evidence_v1 = experiment_arms.is_treated(crate::feature_flags::REVIEW_FIX_EVIDENCE_V1_EXPERIMENT);
     let codex_reasoning_effort = experiment_arms.is_treated(crate::feature_flags::CODEX_REASONING_EFFORT_EXPERIMENT);
-    let investigation_routing = experiment_arms.is_treated(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT);
     // Load the PR template for editorial-rules prompt injection. Uses
     // `WorkItem::product_id()` (total over every variant) rather than a
     // Task/Chore-only match, so a Product-/Project-scoped execution (e.g.
@@ -2283,7 +2272,6 @@ pub async fn compose_worker_spawn(
                 &registry,
                 &main_pool_params,
                 ci_fix_standard_tier_v2,
-                investigation_routing,
                 codex_reasoning_effort,
                 &mut applications,
             )?,

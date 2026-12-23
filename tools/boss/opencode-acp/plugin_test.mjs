@@ -12,7 +12,7 @@ import {
 import { join, resolve } from "node:path";
 import plugin from "./boss-bedrock-plugin.mjs";
 
-const readRangeGuard = resolve(process.argv[2]);
+const checkleftGuard = resolve(process.argv[2]);
 const python3 = Bun.which("python3");
 assert.ok(python3, "python3 must be available in test environment");
 
@@ -309,19 +309,23 @@ await before("read", { filePath: join(home, "short.txt") });
 guard('console.log(JSON.stringify({decision:"block",reason:"all tools"}))', { matcher: ".*" });
 await assert.rejects(() => before("read", { filePath: join(home, "short.txt") }), /all tools/);
 
-// Real materialized Boss guard: read_range_guard.py (approve + block with reason + matcher).
+// Real materialized Boss guard: checkleft_push_guard.py (approve + block with reason + matcher).
 const shortFile = join(home, "short.txt");
-const longFile = join(home, "long.txt");
 writeFileSync(shortFile, "line\n".repeat(10));
-writeFileSync(longFile, "line\n".repeat(400));
+const checkleft = join(home, "checkleft");
+writeFileSync(checkleft, "#!/bin/sh\necho 'lint/example: broken'\nexit 1\n", { mode: 0o755 });
+process.env.BOSS_CHECKLEFT_BIN = checkleft;
 writeFileSync(
   guards,
-  JSON.stringify([{ argv: [python3, readRangeGuard], matcher: "Read", timeout_sec: 30 }]),
+  JSON.stringify([{ argv: [python3, checkleftGuard], matcher: "Bash", timeout_sec: 30 }]),
+);
+await before("bash", { command: "true" });
+await assert.rejects(
+  () => before("bash", { command: "jj git push" }),
+  /Push blocked:[\s\S]*lint\/example: broken/,
 );
 await before("read", { filePath: shortFile });
-await assert.rejects(() => before("read", { filePath: longFile }), /Read refused:.*400 lines/);
-await before("read", { filePath: longFile, offset: 1, limit: 50 });
-await before("bash", { command: "true" });
+delete process.env.BOSS_CHECKLEFT_BIN;
 
 // Per-guard timeout enforcement and non-blocking async execution.
 guard("await new Promise(resolve => setTimeout(resolve, 60000))", { timeout_sec: 0.2 });

@@ -6,9 +6,9 @@ A living register of every token-reduction experiment: what it is, where it stan
 - **How they are built, assigned and read:** [the experiments design](designs/token-consumption-reduction-experiments.md), section 9 for the list and section 10 for the enable order.
 - **How to start, split, stop and read one:** [the experiments reference](token-experiments.md), which has a full table per experiment.
 
-**As of:** 2026-12-23, adding the registered-but-not-started entry for `review_fix_evidence_v1` (ships inert, default off). Decisions and readouts for other experiments are unchanged.
+**As of:** 2026-12-23, recording two decisions by the repo owner from `boss cost rows` and `boss cost experiment` readouts taken that day (`investigation_routing` is adopted for every eligible run, and `ranged_reads` is dropped), and adding the registered-but-not-started entry for `review_fix_evidence_v1` (ships inert, default off). Other decisions are unchanged.
 
-**Previous update:** 2026-12-22 15:50 CET, recording retirement to control for `min_review_changed_lines_v2` and `claude_lean_environment_v2`, with both primary switches verified off at the decision. Code removal is pending. Their all-time `boss cost experiment <key>` readouts were taken shortly before switch-off on December 22. Other decisions are unchanged.
+**Previous update:** 2026-12-22 15:50 CET, recording retirement to control for `min_review_changed_lines_v2` and `claude_lean_environment_v2`, with both primary switches verified off at the decision. Code removal is pending. Their all-time `boss cost experiment <key>` readouts were taken shortly before switch-off on December 22.
 
 **Previous update:** 2026-12-15 (~00:15 CST), recording the repo owner's decisions on the 2026-12-14 ~23:57 CST readout (`boss cost experiment <key>` and `boss cost review-yield --experiment <key>`). Other sections retain their dated decisions and readouts; figures without a newer date remain the 2026-12-01 20:25 CT all-time readout.
 
@@ -44,7 +44,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `ci_fix_standard_tier`             | Retired (restarted)                         | Closed 2026-12-08; replaced by `ci_fix_standard_tier_v2`   | Zero qualifying no-evidence runs recorded after match tracking landed; replaced by a v2 targeting Standard CI-fix revisions.                                                                                        |
 | `ci_fix_standard_tier_v2`          | `off`                                       | None                                                       | Never enrolled any family (no data).                                                                                                                                                                                |
 | `ci_fix_detailed_brief`            | `off`                                       | None                                                       | Never enrolled any family (no data).                                                                                                                                                                                |
-| `investigation_routing`            | Running (split)                             | None (2026-12-15)                                          | Only 1 T vs 3 C qualifying large design/investigation runs; a verdict is months away at current rate.                                                                                                               |
+| `investigation_routing`            | Retired (permanent)                         | Adopted and made permanent, 2026-12-23                     | Runs it changes: about −67% tokens per run (13.4M vs 40.7M; 10 vs 9 runs). Findings per PR 7.7 vs 5.3 (worse); quality sample 6/40.                                                                                 |
 | `post_merge_review_slim`           | Retired (permanent)                         | Adopted and made permanent, 2026-12-03                     | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                                                                                                                  |
 | `post_merge_review_sonnet`         | Adopted (all)                               | Adopted (all), 2026-12-15                                  | Post-merge review per run −$0.83 (−47%), median −1.37M tokens; findings 3.57 vs 3.58; agy SRM p=0.0046 caveat.                                                                                                      |
 | `slim_worker_brief`                | Adopted (all)                               | Adopted (all), 2026-12-15                                  | `filed_work` per run −$1.48 mean / −$1.85 median (−4.49M / −5.25M tokens); merge rate +8.5 pp; findings/PR −0.43.                                                                                                   |
@@ -57,9 +57,10 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `terse_worker_output_instructions` | Retired                                     | Failure, 2026-12-05                                        | Narration is ~3-5% of output; output ~0.5% of tokens / ~20% of cost; ceiling ~1% of cost                                                                                                                            |
 | `ci_as_build`                      | Adopted (all eligible families)             | Success, approved 2026-12-09                               | Estimated cost/merged family −$1.87; median time to ready −11m 49s; driver mix and arm balance caveats below.                                                                                                       |
 | `ci_watch_guard`                   | Retired (dropped)                           | Dropped (`off`), 2026-12-15                                | Claude-only, 39/34 families: `filed_work` +$4.44 mean / +$0.25 median; next-CI −10 pp; expired waits 16.2% vs 2.7%.                                                                                                 |
+| `ranged_reads`                     | Retired (dropped)                           | Dropped (`off`), 2026-12-23                                | Claude implementation and fix runs, 53 vs 46: rounds per run +19%, tokens per run +17%. Early-stop rule met; no sign of a saving.                                                                                   |
 | `codex_reasoning_effort`           | Registered, not started (`off`)             | None                                                       | Codex-only, standard-reasoning effort step-down (−1 notch); ships inert, never enrolled any family.                                                                                                                 |
 | `review_fix_evidence_v1`           | Registered, not started (`off`)             | None                                                       | SHA-pinned review-fix evidence packet for pre-merge review-finding revisions; ships inert, never enrolled any family.                                                                                               |
-| Never enrolled / not started       | `off` or open PR / proposed                 | None                                                       | 11 experiments never enrolled any family (no data); see [Never enrolled any family](#never-enrolled-any-family).                                                                                                    |
+| Never enrolled / not started       | `off` or open PR / proposed                 | None                                                       | 10 experiments never enrolled any family (no data); see [Never enrolled any family](#never-enrolled-any-family).                                                                                                    |
 
 ## Registered experiments
 
@@ -308,13 +309,31 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 - **Outcome so far:** no rollout measurement yet.
 - **Decision:** none.
 
-### `investigation_routing`
+<a id="investigation_routing"></a>
+
+### `investigation_routing` (retired: adopted 2026-12-23)
 
 - **Lane:** none.
-- **What it is:** on Claude, a `large` design or investigation run launches at `high` instead of `xhigh` on the same model, and a `small` or `medium` one launches on Opus instead of Fable. From R9; see design section 9 and [`token-experiments.md`](token-experiments.md#investigation_routing).
-- **Status:** running (split) as of 2026-12-15. CLI health shows measured activity from about 2026-12-08 CST; the exact flag-switch time is not recorded here. The separate experimental `large` effort reduction is still splitting; no verdict on that experiment.
-- **Outcome so far** (2026-12-14 ~23:57 CST): only 1 treatment vs 3 control qualifying `large` design/investigation runs; a verdict is months away at current rate.
-- **Decision (2026-12-09):** adopt Opus unconditionally for `trivial`, `small` and `medium` Claude runs with investigation reasoning, across every arm. Keep historical arm records and the separate experimental `large` effort reduction (still running in split, no decision as of 2026-12-15). `large`, `max` and unset effort keep Fable by default.
+- **What it is:** on Claude, a `large` design or investigation run launches at `high` instead of `xhigh` on the same model, and a `small` or `medium` design run launches on the investigation model (Opus) instead of the design model (Fable). From R9; see design section 9 and [`token-experiments.md`](token-experiments.md#investigation_routing).
+- **Status:** retired. The behaviour is unconditional for every eligible run; the control path and the flags are gone. `boss cost experiment investigation_routing` still reads the arms recorded while it ran.
+- **Earlier partial adoption (2026-12-09):** Opus became unconditional for `trivial`, `small` and `medium` Claude runs with investigation reasoning, in every arm.
+- **Outcome at the decision** (read 2026-12-23 from `boss cost rows` and `boss cost experiment`). Run figures cover only the runs the experiment changes: Claude, `large` effort, investigation reasoning, implementation and design stages, since 2026-12-04.
+
+| Measure                | Treatment | Control | Delta      |
+| ---------------------- | --------- | ------- | ---------- |
+| Runs                   | 10        | 9       |            |
+| Tokens                 | 133.8M    | 366.1M  |            |
+| Tokens per run         | 13.4M     | 40.7M   | about −67% |
+| Model rounds per run   | 114       | 350     |            |
+| Qualifying PR families | 6         | 7       |            |
+| Families merged        | 6/6       | 6/7     |            |
+| Revisions per family   | 2.17      | 2.71    |            |
+| Findings per PR        | 7.7       | 5.3     | worse      |
+
+- **Robustness:** by task, and without the largest one on each side, the saving is about −64%.
+- **Quality sample:** 6 of 40. Reaching 40 would have taken about 12 weeks.
+- **Do not quote the headline figure as the effect.** The `boss cost experiment investigation_routing` headline (5.63M versus 9.90M tokens per family, −43%, 100 versus 106 families) covers every implementation run in the enrolled families. The experiment does not change most of those runs.
+- **Decision:** **Adopted, on for all**, 2026-12-23, by the repo owner, without waiting for the quality sample: the saving on affected runs is large and not driven by one outlier. Revert if designs or diagnoses get noticeably worse.
 
 <a id="review_guide_when_ready"></a>
 
@@ -570,6 +589,23 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 
 - **Decision:** **Dropped (`off`)**, 2026-12-15 (~00:15 CST), by the repo owner. Small sample, but worse on every axis.
 
+<a id="ranged_reads"></a>
+
+### `ranged_reads` (retired: dropped 2026-12-23)
+
+- **Lane:** none; Claude-only.
+- **What it was:** a PreToolUse hook refused a `Read` of a text file over 350 lines unless it named a range, and treated launches lowered Claude's read-output cap to 10,000 tokens. From R7 step 1 (mono#4018); see [`token-experiments.md`](token-experiments.md#ranged_reads).
+- **Status:** retired. The flag, split companion, hook, guard script and environment export are removed; every launch now matches what control launched with. `boss cost experiment ranged_reads` still reads the arms recorded while it ran.
+- **Outcome at the decision** (read 2026-12-23; all affected Claude implementation and fix runs since 2026-12-17):
+
+| Measure              | Treatment | Control | Delta |
+| -------------------- | --------- | ------- | ----- |
+| Runs                 | 53        | 46      |       |
+| Tokens per run       | 7.62M     | 6.53M   | +17%  |
+| Model rounds per run | 63.1      | 53.1    | +19%  |
+
+- **Decision:** **Dropped (`off`)**, 2026-12-23, by the repo owner. This meets the documented early-stop rule (rounds up 15% with tokens no lower). The family-level token interval includes zero, so harm is not proven; there is no sign of a saving.
+
 <a id="codex_reasoning_effort"></a>
 
 ### `codex_reasoning_effort`
@@ -609,7 +645,7 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 
 ## Never enrolled any family (no data)
 
-These eleven experiments have never enrolled any family (no data):
+These ten experiments have never enrolled any family (no data):
 
 - `codex_reasoning_effort` (registered, not started; see [above](#codex_reasoning_effort))
 - `review_fix_evidence_v1` (registered, not started; see [above](#review_fix_evidence_v1))
@@ -619,17 +655,10 @@ These eleven experiments have never enrolled any family (no data):
 - `ci_fix_detailed_brief` (registered, `off`; see [above](#ci_fix_detailed_brief))
 - `ci_as_checkleft` (registered, `off`; see [above](#ci_as_checkleft))
 - `containing_project_slim` (registered, `off`; see [`token-experiments.md`](token-experiments.md#containing_project_slim))
-- `ranged_reads` (open PR mono#4018)
 - `coordinator_autocompact` (designed, not started)
 - `coordinator_size_rotation` (designed, not started)
 
 ## Not yet registered
-
-### Open pull requests
-
-| Experiment     | Source    | What it is                                                       | Pull request |
-| -------------- | --------- | ---------------------------------------------------------------- | ------------ |
-| `ranged_reads` | R7 step 1 | The tool guard refuses whole-file reads of files over 350 lines. | mono#4018    |
 
 ### Designed, not started
 

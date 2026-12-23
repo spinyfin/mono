@@ -73,15 +73,13 @@ fn claude_model_for_reasoning(reasoning: ReasoningMode) -> &'static str {
     }
 }
 
-/// The routing the `investigation_routing` treatment applies at `level` on
-/// Claude: `large` effort at the `medium` level's value (`high`), and `small` or
+/// The routing applied to Claude design and investigation runs at `level`:
+/// `large` effort at the `medium` level's value (`high`), and `small` or
 /// `medium` effort on the investigation reasoning model (Opus). `trivial`,
-/// `max` and a row with no level are not routed: the first two are the
-/// extremes the experiment does not test, and a row with no level launches
-/// without an effort flag.
+/// `max` and a row with no level keep the tier's own model and effort.
 ///
-/// Both values come from this driver's own tables, so the experiment cannot
-/// name a model or an effort the Claude CLI does not accept.
+/// Both values come from this driver's own tables, so the routing cannot name a
+/// model or an effort the Claude CLI does not accept.
 pub fn investigation_routing_for_level(level: Option<EffortLevel>) -> InvestigationRouting {
     match level {
         Some(EffortLevel::Large) => InvestigationRouting {
@@ -827,18 +825,11 @@ const CLAUDE_AGENT_RULES_PREAMBLE_TEMPLATE: &str = agent_rules_preamble!("via cl
 /// unsets `ANTHROPIC_API_KEY` (so the worker authenticates via OAuth
 /// credentials, never a stray key from the user's shell profile; the engine
 /// keeps the var in its own process for pane-summary LLM calls, so the unset
-/// is scoped to the worker pane shell). A treated `ranged_reads` launch also
-/// lowers the per-read output cap as a backstop to the ranged-read gate.
+/// is scoped to the worker pane shell).
 fn spawn_env(options: &LaunchOptions) -> Vec<EnvDirective> {
     let mut env = vec![EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned())];
     if !options.disable_claude_noninteractive {
         env.extend(noninteractive::spawn_env());
-    }
-    if options.ranged_reads {
-        env.push(EnvDirective::Set(
-            crate::experiment_guards::READ_OUTPUT_CAP_ENV.to_owned(),
-            crate::experiment_guards::RANGED_READS_OUTPUT_TOKEN_CAP.to_string(),
-        ));
     }
     env
 }

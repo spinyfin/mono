@@ -2696,7 +2696,7 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
             .maybe_row_reasoning(reasoning)
             .row_design_reasoning_effort_xhigh(design_xhigh)
             .build();
-        resolve_main_pool_spawn_config(&registry, &params, false, false, false, &mut Default::default()).unwrap()
+        resolve_main_pool_spawn_config(&registry, &params, false, false, &mut Default::default()).unwrap()
     };
 
     for kind in ExecutionKind::ALL {
@@ -2854,8 +2854,7 @@ fn automation_triage_spawn_resolves_the_cheap_tier_on_each_allocated_driver() {
             .maybe_product_default_driver(Some("claude"))
             .maybe_allocated_driver(Some(slug))
             .build();
-        let cfg =
-            resolve_main_pool_spawn_config(&registry, &params, false, false, false, &mut Default::default()).unwrap();
+        let cfg = resolve_main_pool_spawn_config(&registry, &params, false, false, &mut Default::default()).unwrap();
         assert_eq!(
             cfg.driver, slug,
             "{slug}: a product/task Claude pin must not override triage's allocated driver"
@@ -2908,7 +2907,7 @@ fn automation_triage_spawn_restores_pinned_pool_and_omits_effort_when_kill_switc
         .maybe_allocated_driver(Some("codex"))
         .unpin_automation_triage(false)
         .build();
-    let cfg = resolve_main_pool_spawn_config(&registry, &params, false, false, false, &mut Default::default()).unwrap();
+    let cfg = resolve_main_pool_spawn_config(&registry, &params, false, false, &mut Default::default()).unwrap();
     assert_eq!(cfg.driver, boss_protocol::DRIVER_SLUG_CLAUDE);
     let claude_strong = (registry
         .get(boss_protocol::DRIVER_SLUG_CLAUDE)
