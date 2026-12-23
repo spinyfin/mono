@@ -637,20 +637,20 @@ impl ConflictHandling for CoreSweepHost {
             Some(self.merge.delta_review.as_ref()),
             crate::merge_intent::RemediationSettleOptions {
                 settle: crate::merge_intent::SettleOptions {
-                auto_review_bounce: self
-                    .feature_flags
-                    .as_deref()
-                    .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_BOUNCE_AUTO_REVIEW_FLAG)),
-                repair_return_to_ready: self
-                    .feature_flags
-                    .as_deref()
-                    .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG)),
-                keep_minor_review_fix,
-                delta_ai_review,
-                review_wakeup: self
-                    .feature_flags
-                    .as_deref()
-                    .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_FLOW_REVIEW_WAKEUP_FLAG)),
+                    auto_review_bounce: self
+                        .feature_flags
+                        .as_deref()
+                        .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_BOUNCE_AUTO_REVIEW_FLAG)),
+                    repair_return_to_ready: self
+                        .feature_flags
+                        .as_deref()
+                        .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG)),
+                    keep_minor_review_fix,
+                    delta_ai_review,
+                    review_wakeup: self
+                        .feature_flags
+                        .as_deref()
+                        .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_FLOW_REVIEW_WAKEUP_FLAG)),
                 },
                 remediation_diff_review,
             },

@@ -228,7 +228,10 @@ pub fn apply_review_verdict_proposal_with(
                 match experiments.observe_remediation_diff(&inputs.pr_url, &scope.approved_head_sha, &scope.target_sha)
                 {
                     Ok(diff) => Some((scope.approved_head_sha, diff)),
-                    Err(boss_engine_merge_intent_review::SourceError::Fetch(detail)) => {
+                    Err(
+                        boss_engine_merge_intent_review::SourceError::Fetch(detail)
+                        | boss_engine_merge_intent_review::SourceError::MainSnapshotUnavailable(detail),
+                    ) => {
                         tracing::warn!(
                             proposal_id,
                             pr_url = %inputs.pr_url,
@@ -239,7 +242,10 @@ pub fn apply_review_verdict_proposal_with(
                         );
                         return Ok(crate::work::ReviewVerdictApplication::default());
                     }
-                    Err(boss_engine_merge_intent_review::SourceError::Incomplete(detail)) => {
+                    Err(
+                        boss_engine_merge_intent_review::SourceError::Incomplete(detail)
+                        | boss_engine_merge_intent_review::SourceError::MainSnapshotInvalid(detail),
+                    ) => {
                         tracing::warn!(
                             proposal_id,
                             pr_url = %inputs.pr_url,

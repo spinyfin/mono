@@ -16,7 +16,7 @@ use boss_protocol::{
 use boss_work_db::{
     ConflictResolutionInsertInput, FakePrStateChecker, GithubMergeIntentInsertInput, PrOpenState, PrPollStateInput,
     REVIEW_GATE_OUTCOME_COMPLETED_CLEAN, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS, ReviewBatchCreateInput,
-    ReviewBatchDispatch, SubmitWorkerProposalInput,
+    ReviewBatchDispatch, SubmitWorkerProposalInput, WorkDbTestCreators,
 };
 
 use super::*;

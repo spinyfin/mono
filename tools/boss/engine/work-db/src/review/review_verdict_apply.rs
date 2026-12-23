@@ -252,7 +252,13 @@ impl WorkDb {
         observation: ReviewVerdictObservation,
         policy: ReviewVerdictApplyPolicy<'_>,
     ) -> Result<ReviewVerdictApplication> {
-        self.apply_observed_review_verdict_proposal_reporting_with_policy_and_max_cycles(proposal_id, pr_checker, observation, policy, boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES)
+        self.apply_observed_review_verdict_proposal_reporting_with_policy_and_max_cycles(
+            proposal_id,
+            pr_checker,
+            observation,
+            policy,
+            boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES,
+        )
     }
 
     /// Return the active standing merge request's remediation review scope for
@@ -296,7 +302,14 @@ impl WorkDb {
         policy: ReviewVerdictApplyPolicy<'_>,
         max_review_cycles: usize,
     ) -> Result<ReviewVerdictApplication> {
-        self.apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, policy, max_review_cycles, || {})
+        self.apply_observed_review_verdict_proposal_inner(
+            proposal_id,
+            pr_checker,
+            observation,
+            policy,
+            max_review_cycles,
+            || {},
+        )
     }
 
     fn apply_observed_review_verdict_proposal_inner(
@@ -840,7 +853,7 @@ impl WorkDb {
                 &verdict.target_sha,
                 out_of_diff_followup_needed && remediating_task.is_some(),
             );
-            if bar_changed_outcome {
+            if comment_due {
                 let in_diff_below_bar: Vec<&boss_pr_review::ReviewFinding> =
                     boss_pr_review::findings_below_bar(&review_result, bar)
                         .into_iter()
@@ -851,6 +864,7 @@ impl WorkDb {
                     body.push_str(&boss_pr_review::render_below_bar_comment(
                         &in_diff_below_bar,
                         &verdict.target_sha,
+                        bar,
                     ));
                 }
             }
@@ -1743,7 +1757,7 @@ mod test_support {
                     proposal_id,
                     pr_checker,
                     observation,
-                    false,
+                    ReviewVerdictApplyPolicy::default(),
                     boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES,
                     before_commit,
                 )?

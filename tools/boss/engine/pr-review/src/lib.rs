@@ -83,10 +83,9 @@ pub use pr_metadata_finding::{
 };
 pub use render::{
     REVISION_CLOSE_SENTENCE, REVISION_HARD_RULE_HEADING, ReviewOrigin, ReviewerReportDestination,
-    render_batch_reviewer_initial_prompt, render_below_bar_comment, render_post_merge_followup_provenance,
-    render_post_merge_followup_title, render_reviewer_claude_md, render_reviewer_initial_prompt,
-    render_revision_instructions, render_revision_title,
-    render_out_of_remediation_followup_provenance, render_out_of_remediation_followup_title,
+    render_batch_reviewer_initial_prompt, render_below_bar_comment, render_out_of_remediation_followup_provenance,
+    render_out_of_remediation_followup_title, render_post_merge_followup_provenance, render_post_merge_followup_title,
+    render_reviewer_claude_md, render_reviewer_initial_prompt, render_revision_instructions, render_revision_title,
 };
 pub use review_yield::{
     RemediationKind, YieldBatch, YieldFinding, YieldMember, YieldRemediation, YieldVerdict, build_review_yield_report,

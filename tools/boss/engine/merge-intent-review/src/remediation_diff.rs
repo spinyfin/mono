@@ -559,14 +559,14 @@ pub async fn load_remediation_diff_with(
 ) -> Result<RemediationDiff, SourceError> {
     let mut comparison = source::load_remediation_using(fetcher, pr_url, approved, repaired).await?;
     if comparison.before.merge_base != comparison.after.merge_base {
-        match source::load_current_main(fetcher, pr_url, &mut comparison).await {
+        match source::load_main_snapshot(fetcher, pr_url, &mut comparison, false).await {
             Ok(()) => {
                 if upstream::serialize(&comparison).map_or(true, |value| value.len() > MAX_COMPARISON_BYTES) {
                     comparison.current_main = None;
                 }
             }
-            Err(SourceError::Incomplete(_)) => comparison.current_main = None,
-            Err(error @ SourceError::Fetch(_)) => return Err(error),
+            Err(SourceError::Incomplete(_) | SourceError::MainSnapshotInvalid(_)) => comparison.current_main = None,
+            Err(error @ (SourceError::Fetch(_) | SourceError::MainSnapshotUnavailable(_))) => return Err(error),
         }
     }
     Ok(extract_remediation_diff(&comparison))
