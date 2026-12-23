@@ -11,7 +11,7 @@ use std::sync::Arc;
 use super::tmux_stub::{RecordingPaneRunner, tmux_with_runner};
 use boss_engine_runtime::test_support::*;
 use boss_protocol::WorkerEvent;
-use boss_work_db::{ExecutionStatus, TmuxPaneObservationKind, TmuxPaneObservationRecord};
+use boss_work_db::{ExecutionStatus, TmuxPaneObservationKind, TmuxPaneObservationRecord, WorkDbTestCreators};
 
 /// A pid guaranteed not to exist, so `kill(pid, 0)` returns `ESRCH`.
 fn dead_pid() -> i64 {

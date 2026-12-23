@@ -233,6 +233,7 @@ mod tests {
     use crate::test_support::*;
     use crate::work::DISPATCH_STAGE_STALLED_ATTENTION_KIND;
     use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus};
+    use boss_work_db::WorkDbTestCreators;
 
     /// Emit a single stalled (non-terminal, timestamp-0) dispatch event for
     /// `execution_id` into a fresh state root, so `persistently_stalled`
