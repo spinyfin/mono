@@ -693,7 +693,47 @@ async fn flag_reload_accepts_new_connections_with_stalled_watch_stream() {
     let (server, flags, runtime) = start_server(&dir, true).await;
     let host = runtime.host("main").await;
 
-    // Open a WatchConversation stream and hold it open without reading from it.
+    // HTTP/2's default per-stream window is 65,535 bytes. A non-reading
+    // WatchConversation only stalls the retiring generation if catch-up
+    // exceeds that window; a tiny frame lets the old generation drain and
+    // would pass even if the replacement still waited on `incoming.lock()`.
+    const HTTP2_INITIAL_STREAM_WINDOW: usize = 65_535;
+    const STALL_TEXT_BYTES: usize = HTTP2_INITIAL_STREAM_WINDOW * 32;
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "S".repeat(STALL_TEXT_BYTES) }
+            }
+        }
+    }));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut reader = CoordinatorServiceClient::new(connect_unix(&server.local_path).await);
+            let mut stream = reader
+                .watch_conversation(with_epoch(WatchConversationRequest {
+                    instance_id: "main".into(),
+                    resume_cursor: None,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            if let Some(Ok(frame)) = stream.next().await
+                && frame.encoded_len() > HTTP2_INITIAL_STREAM_WINDOW
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("stalled-reload fixture must ingest a snapshot larger than the HTTP/2 stream window");
+
+    // Open a WatchConversation stream and hold it open without reading so the
+    // retiring generation blocks on HTTP/2 flow control while writing catch-up.
     let mut stalled_client = CoordinatorServiceClient::new(connect_unix(&server.local_path).await);
     let _stalled_stream = stalled_client
         .watch_conversation(with_epoch(WatchConversationRequest {
@@ -703,17 +743,7 @@ async fn flag_reload_accepts_new_connections_with_stalled_watch_stream() {
         .await
         .unwrap()
         .into_inner();
-    host.emit_from_agent(json!({
-        "jsonrpc": "2.0",
-        "method": "session/update",
-        "params": {
-            "sessionId": "sess-1",
-            "update": {
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "stalled-subscriber-frame " }
-            }
-        }
-    }));
+    tokio::time::sleep(Duration::from_millis(250)).await;
 
     // Toggle OFF while the stalled stream is still held open. A brand-new
     // connection must succeed promptly instead of hanging behind old connections.

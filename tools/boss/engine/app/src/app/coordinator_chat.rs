@@ -743,13 +743,6 @@ impl ServerState {
         instance_id: &str,
         service: Option<ChatService>,
     ) {
-        if service.is_some() {
-            self.coordinator
-                .pending_secondary_teardown
-                .lock()
-                .expect("pending_secondary_teardown lock")
-                .remove(instance_id);
-        }
         let mut registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
         let slot = registry.slot_mut(instance_id);
         slot.backend = service
@@ -957,6 +950,11 @@ impl ServerState {
         service: ChatService,
         _lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
     ) {
+        self.coordinator
+            .pending_secondary_teardown
+            .lock()
+            .expect("pending_secondary_teardown lock")
+            .remove(instance_id);
         let generation_id = service.generation_id().to_owned();
         let (previous_service, previous_forwarder) = {
             let mut registry = self.coordinator.chat.lock().expect("coordinator_chat lock");

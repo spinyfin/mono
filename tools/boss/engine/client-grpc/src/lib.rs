@@ -348,17 +348,19 @@ fn spawn_server_generation(
     } else {
         tracing::info!("client_api_limits disabled; using tonic transport defaults");
     }
-    let gen_incoming = shared_incoming(incoming, gen_shutdown_rx.clone(), force_close_rx);
-    let mut stop_signal = gen_shutdown_rx;
+    // tonic 0.12.3's `serve_with_incoming_shutdown` uses an unbiased `select!`
+    // over the shutdown future and `incoming.next()`. If the signal wins, tonic
+    // stops polling the incoming stream while it awaits `signal_tx.closed()`,
+    // which leaves `shared_incoming` holding the shared accept mutex until old
+    // connections drain. Drive shutdown by ending `gen_incoming` instead: a
+    // never-ready signal keeps tonic polling until the stream ends and drops
+    // the mutex, so the replacement generation can accept immediately.
+    let gen_incoming = shared_incoming(incoming, gen_shutdown_rx, force_close_rx);
     let task = tokio::spawn(async move {
         if let Err(error) = server
             .add_service(session_service)
             .add_service(coordinator_service)
-            .serve_with_incoming_shutdown(gen_incoming, async move {
-                if !*stop_signal.borrow() {
-                    let _ = stop_signal.changed().await;
-                }
-            })
+            .serve_with_incoming_shutdown(gen_incoming, std::future::pending::<()>())
             .await
         {
             tracing::error!(%error, "client gRPC router stopped");

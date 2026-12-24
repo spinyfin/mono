@@ -660,4 +660,143 @@ exit 1\n",
         );
         assert!(state.live_coordinator_chat_service_for_instance(secondary_id).is_some());
     }
+
+    async fn wait_until_sweep_blocks_on_lock() {
+        // `observe()` plus `activity_snapshot()` run before the instance lock.
+        // Yield long enough for the spawned sweep to reach `lock.lock()`.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    async fn due_sweep_while_holding_lock<F, Fut>(
+        state: Arc<ServerState>,
+        instance_id: &str,
+        now: Instant,
+        timeout: Duration,
+        mutate: F,
+    ) -> usize
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        assert_eq!(state.sweep_secondary_coordinator_idle(now).await, 0);
+        let lock = state.coordinator_instance_lock(instance_id);
+        let guard = lock.lock().await;
+        let sweep = {
+            let state = state.clone();
+            tokio::spawn(async move { state.sweep_secondary_coordinator_idle(now + timeout * 2).await })
+        };
+        wait_until_sweep_blocks_on_lock().await;
+        mutate().await;
+        drop(guard);
+        sweep.await.expect("due sweep blocked on the instance lock must finish")
+    }
+
+    #[tokio::test]
+    async fn under_lock_flag_off_does_not_reap() {
+        let (state, dir) = test_server_state();
+        install_fake_tmux(&state, &dir.path().join("fake-tmux"), "#!/bin/sh\nexit 0\n");
+        let secondary_id = "device:under-lock-flag";
+        let (service, _host) = start_live_service(dir.path(), "under-lock-flag").await;
+        state.set_live_coordinator_chat_service_for_instance(secondary_id, Some(service));
+
+        let now = Instant::now();
+        let timeout = boss_client_grpc::limits::ClientApiLimits::CALIBRATED.secondary_coordinator_idle_timeout;
+        let flags = state.feature_flags.clone();
+        let reaped = due_sweep_while_holding_lock(state.clone(), secondary_id, now, timeout, || async {
+            flags.set(boss_feature_flags::CLIENT_API_LIMITS_FLAG, false).unwrap();
+        })
+        .await;
+        assert_eq!(reaped, 0);
+        assert!(state.live_coordinator_chat_service_for_instance(secondary_id).is_some());
+    }
+
+    #[tokio::test]
+    async fn under_lock_generation_replace_does_not_reap() {
+        let (state, dir) = test_server_state();
+        install_fake_tmux(&state, &dir.path().join("fake-tmux"), "#!/bin/sh\nexit 0\n");
+        let secondary_id = "device:under-lock-gen";
+        let (old_service, _old_host) = start_live_service(dir.path(), "under-lock-old").await;
+        state.set_live_coordinator_chat_service_for_instance(secondary_id, Some(old_service.clone()));
+
+        let now = Instant::now();
+        let timeout = boss_client_grpc::limits::ClientApiLimits::CALIBRATED.secondary_coordinator_idle_timeout;
+        let (new_service, _new_host) = start_live_service(dir.path(), "under-lock-new").await;
+        assert_ne!(old_service.generation_id(), new_service.generation_id());
+        let reaped = due_sweep_while_holding_lock(state.clone(), secondary_id, now, timeout, || {
+            let state = state.clone();
+            let new_service = new_service.clone();
+            async move {
+                state.set_live_coordinator_chat_service_for_instance(secondary_id, Some(new_service));
+            }
+        })
+        .await;
+        assert_eq!(reaped, 0);
+        let live = state
+            .live_coordinator_chat_service_for_instance(secondary_id)
+            .expect("replacement generation must remain live");
+        assert_eq!(live.generation_id(), new_service.generation_id());
+    }
+
+    #[tokio::test]
+    async fn under_lock_prompt_does_not_reap() {
+        let (state, dir) = test_server_state();
+        install_fake_tmux(&state, &dir.path().join("fake-tmux"), "#!/bin/sh\nexit 0\n");
+        let secondary_id = "device:under-lock-prompt";
+        let (service, host) = start_live_service(dir.path(), "under-lock-prompt").await;
+        host.set_auto_reply(false);
+        state.set_live_coordinator_chat_service_for_instance(secondary_id, Some(service.clone()));
+
+        let now = Instant::now();
+        let timeout = boss_client_grpc::limits::ClientApiLimits::CALIBRATED.secondary_coordinator_idle_timeout;
+        let reaped = due_sweep_while_holding_lock(state.clone(), secondary_id, now, timeout, || {
+            let service = service.clone();
+            async move {
+                service
+                    .send_operator_accepted("under lock".into(), "cm-under-lock".into(), vec![], "prompt".into())
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+        assert_eq!(reaped, 0);
+        assert!(state.live_coordinator_chat_service_for_instance(secondary_id).is_some());
+    }
+
+    #[tokio::test]
+    async fn under_lock_busy_freeze_does_not_reap() {
+        let (state, dir) = test_server_state();
+        install_fake_tmux(&state, &dir.path().join("fake-tmux"), "#!/bin/sh\nexit 0\n");
+        let secondary_id = "device:under-lock-busy";
+        let (service, host) = start_live_service(dir.path(), "under-lock-busy").await;
+        let observed = service.activity_snapshot().await.unwrap();
+        let observed_wire = observed.last_wire_seq;
+        let observed_intent = observed.last_intent_seq;
+        state.set_live_coordinator_chat_service_for_instance(secondary_id, Some(service.clone()));
+
+        let now = Instant::now();
+        let timeout = boss_client_grpc::limits::ClientApiLimits::CALIBRATED.secondary_coordinator_idle_timeout;
+        let reaped = due_sweep_while_holding_lock(state.clone(), secondary_id, now, timeout, || {
+            let service = service.clone();
+            async move {
+                drop(host);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let snap = service.activity_snapshot().await.unwrap();
+                        if !snap.is_quiescent()
+                            && snap.last_wire_seq == observed_wire
+                            && snap.last_intent_seq == observed_intent
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("host drop must make freeze_if_quiescent busy without advancing the activity marker");
+            }
+        })
+        .await;
+        assert_eq!(reaped, 0);
+        assert!(state.live_coordinator_chat_service_for_instance(secondary_id).is_some());
+    }
 }
