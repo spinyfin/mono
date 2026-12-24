@@ -71,8 +71,9 @@ use crate::conflict_stop_gate::{self, ConflictClearance};
 use crate::host::ConflictHandling;
 use crate::metrics::Registry;
 use crate::trunk_merge::{
-    TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_SUBMIT_FAILED, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
-    TRUNK_INTENT_WITHDRAW, is_terminal_trunk_state, trunk_repo_ref,
+    TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_HELD_CANCELLED, TRUNK_INTENT_HELD_FOR_REVIEW,
+    TRUNK_INTENT_SUBMIT_FAILED, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT, TRUNK_INTENT_WITHDRAW, is_terminal_trunk_state,
+    is_trunk_intent_held_for_review, trunk_repo_ref,
 };
 use crate::work::{ActiveTrunkMergeIntent, PendingMergeCheck, WorkDb};
 use crate::{CommandMergeProbe, MergeProbe, PrLifecycleProbe, PrLifecycleState, RequiredCheckFailure};
@@ -346,6 +347,12 @@ fn is_withdrawing(member: &ActiveTrunkMergeIntent) -> bool {
     member.intent.last_trunk_state.as_deref() == Some(TRUNK_INTENT_WITHDRAW)
 }
 
+/// Whether a review fix holds the merge request this submission belongs to,
+/// so it is out of the queue (or on its way out) until the hold is released.
+fn is_held_for_review(member: &ActiveTrunkMergeIntent) -> bool {
+    is_trunk_intent_held_for_review(member.intent.last_trunk_state.as_deref())
+}
+
 /// Whether a failed `submitPullRequest` left this intent in place because
 /// the rollback delete also failed. Trunk never accepted the PR, so a
 /// missing-entry probe would only 404.
@@ -371,18 +378,23 @@ fn is_terminal_task_status(status: &str) -> bool {
 /// A finished or archived card's request was ended, but its Trunk submission
 /// is still live: it has to be cancelled remotely, not just forgotten locally.
 fn still_owes_withdrawal(ctx: &TrunkSweepContext<'_>, member: &ActiveTrunkMergeIntent) -> bool {
-    is_terminal_task_status(&member.task_status)
-        && is_withdrawing(member)
-        && ctx.work_db.merge_request_end_withdraws_submission().unwrap_or(true)
+    if !is_terminal_task_status(&member.task_status) {
+        return false;
+    }
+    member.intent.last_trunk_state.as_deref() == Some(TRUNK_INTENT_HELD_FOR_REVIEW)
+        || (is_withdrawing(member) && ctx.work_db.merge_request_end_withdraws_submission().unwrap_or(true))
 }
 
 /// Re-read `member`'s intent: the pass's snapshot is stale after any await,
-/// and the request may have ended or the intent been retired meanwhile. An
-/// unreadable row counts as ended, so the next pass decides instead.
+/// and the request may have ended, a review fix may have held it, or the
+/// intent been retired meanwhile. An unreadable row counts as ended, so the
+/// next pass decides instead.
 fn ended_since_snapshot(ctx: &TrunkSweepContext<'_>, member: &ActiveTrunkMergeIntent) -> bool {
     match ctx.work_db.get_active_trunk_merge_intent(&member.intent.work_item_id) {
         Ok(Some(current)) => {
-            current.id != member.intent.id || current.last_trunk_state.as_deref() == Some(TRUNK_INTENT_WITHDRAW)
+            current.id != member.intent.id
+                || current.last_trunk_state.as_deref() == Some(TRUNK_INTENT_WITHDRAW)
+                || is_trunk_intent_held_for_review(current.last_trunk_state.as_deref())
         }
         Ok(None) => true,
         Err(err) => {
@@ -405,7 +417,10 @@ fn is_visible_card(member: &ActiveTrunkMergeIntent) -> bool {
 /// Whether `member` is a merge actually waiting on its queue, as opposed to an
 /// ended request that only still has to be cancelled.
 fn is_waiting_member(member: &ActiveTrunkMergeIntent) -> bool {
-    is_visible_card(member) && !is_terminal_task_status(&member.task_status) && !is_withdrawing(member)
+    is_visible_card(member)
+        && !is_terminal_task_status(&member.task_status)
+        && !is_withdrawing(member)
+        && !is_held_for_review(member)
 }
 
 /// The sentence a queue-level attention adds when cancels are stuck behind the
@@ -778,6 +793,12 @@ impl TrunkQueueProbe {
                 {
                     retire_withdrawn_intent(ctx, evidence.as_ref(), member, outcome).await;
                 }
+                continue;
+            }
+            // Same ordering reason: a held entry may still be live in the
+            // queue, and observing it must not replace the hold.
+            if is_held_for_review(member) {
+                withdraw_held_intent(ctx, evidence.as_ref(), member, &repo_ref, &key.target_branch, outcome).await;
                 continue;
             }
             let observed = match by_pr_number.get(&(member.intent.pr_number as u64)) {
@@ -1697,6 +1718,59 @@ async fn cancel_intent(
     }
 }
 
+/// Take a submission held for a review fix out of the queue, keeping the
+/// intent so the settle step can have it submitted again. A failed cancel
+/// leaves the hold stamped, so the next cycle retries.
+///
+/// If the request ended or the card finished during the hold, nothing will
+/// release it, so the intent is retired once it is out of the queue. That
+/// records a merge which beat the cancel on a finished card; a card still in
+/// review is watched by the merge poller.
+async fn withdraw_held_intent(
+    ctx: &TrunkSweepContext<'_>,
+    evidence: &dyn TrunkEvictionEvidence,
+    member: &ActiveTrunkMergeIntent,
+    repo: &TrunkRepoRef,
+    target_branch: &str,
+    outcome: &mut TrunkSweepOutcome,
+) {
+    let over = is_terminal_task_status(&member.task_status)
+        || match ctx
+            .work_db
+            .active_merge_intent(&member.intent.work_item_id, &member.intent.pr_url)
+        {
+            Ok(request) => request.is_none(),
+            Err(err) => {
+                tracing::warn!(
+                    work_item_id = %member.intent.work_item_id,
+                    ?err,
+                    "trunk queue poller: failed to read the held merge request; keeping it",
+                );
+                false
+            }
+        };
+    if member.intent.last_trunk_state.as_deref() == Some(TRUNK_INTENT_HELD_FOR_REVIEW) {
+        // The kill switch went off before the cancel landed: go back to
+        // tracking the entry, which the next pass does.
+        if !over && !ctx.work_db.review_fix_hold_withdraws_trunk_submission().unwrap_or(true) {
+            if let Err(err) = ctx.work_db.forget_trunk_merge_intent_hold(&member.intent.id) {
+                tracing::warn!(intent_id = %member.intent.id, ?err, "trunk queue poller: failed to drop review hold");
+            }
+            return;
+        }
+        if !cancel_intent(ctx, member, repo, target_branch, "review fix hold", outcome)
+            .await
+            .is_gone()
+        {
+            return;
+        }
+        record_observed_state(ctx, member, TRUNK_INTENT_HELD_CANCELLED);
+    }
+    if over {
+        retire_withdrawn_intent(ctx, evidence, member, outcome).await;
+    }
+}
+
 /// Retire an intent whose entry has left the queue.
 ///
 /// Nothing else watches the PR of a finished or archived card, so it is read
@@ -1761,7 +1835,11 @@ async fn apply_resolved_state(
     // `probe_queue` loop guards its own live-entry arm the same way; this
     // covers the two routes that reach here without that check — the
     // `listPullRequests` reconciliation backstop and `resolve_missing_entry`.
-    if is_superseded_by_conflict(member) || is_awaiting_resubmit(member) || is_withdrawing(member) {
+    if is_superseded_by_conflict(member)
+        || is_awaiting_resubmit(member)
+        || is_withdrawing(member)
+        || is_held_for_review(member)
+    {
         return;
     }
     if ended_since_snapshot(ctx, member) {

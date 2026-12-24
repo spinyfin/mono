@@ -30,15 +30,22 @@ pub const TRUNK_REPO_HOST: &str = "github.com";
 //   `failed` / `pending_failure`  (eviction, ci_watch owns the fix)  ─┐
 //   `TRUNK_INTENT_SUPERSEDED_BY_CONFLICT` (conflict mid-queue,       ─┼─▶ TRUNK_INTENT_AWAITING_RESUBMIT ─▶ submitPullRequest ─▶ (cleared; live tracking resumes)
 //    conflict_watch owns the fix, poller cancels the entry)          ─┘
+//
+// A review fix holding the merge request takes a second route:
+//
+//   `TRUNK_INTENT_HELD_FOR_REVIEW` (poller cancels the entry) ─▶ `TRUNK_INTENT_HELD_CANCELLED`
+//   ─▶ `TRUNK_INTENT_AWAITING_RESUBMIT` once settling releases the hold.
 pub use crate::work::{
-    TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_SUBMIT_FAILED, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
-    TRUNK_INTENT_WITHDRAW,
+    TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_HELD_CANCELLED, TRUNK_INTENT_HELD_FOR_REVIEW,
+    TRUNK_INTENT_SUBMIT_FAILED, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT, TRUNK_INTENT_WITHDRAW,
+    is_trunk_intent_held_for_review,
 };
 
 /// Whether an active intent's `last_trunk_state` marks it as needing a
 /// Boss-driven transition before it can be considered live or resubmitted:
 /// evicted (an active `ci_watch::on_trunk_queue_eviction_detected` episode
 /// owns it), superseded by a mid-queue conflict (`conflict_watch` owns it),
+/// held for a review fix (settling the merge request owns it),
 /// or withdrawn after a red rebased head ([`TRUNK_INTENT_WITHDRAW`], waiting
 /// for the poller to cancel and retire it).
 fn needs_remediation(last_trunk_state: Option<&str>) -> bool {
@@ -48,7 +55,7 @@ fn needs_remediation(last_trunk_state: Option<&str>) -> bool {
             | Some("pending_failure")
             | Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
             | Some(TRUNK_INTENT_WITHDRAW)
-    )
+    ) || is_trunk_intent_held_for_review(last_trunk_state)
 }
 
 /// Whether an observed Trunk PR state is one the entry never leaves — the

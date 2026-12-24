@@ -378,7 +378,13 @@ async fn reconcile_item_unlocked(
         .as_ref()
         .is_none_or(|intent| work_db.merge_retry_due(&intent.id, now).unwrap_or(true));
     let trunk_live_in_queue = active_trunk_intent.as_ref().is_some_and(|trunk| {
-        trunk.last_trunk_state.as_deref() != Some(crate::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+        !matches!(
+            trunk.last_trunk_state.as_deref(),
+            Some(
+                crate::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT
+                    | crate::trunk_merge::TRUNK_INTENT_HELD_CANCELLED
+            )
+        )
     });
 
     let should_probe_and_reconcile = match trigger {

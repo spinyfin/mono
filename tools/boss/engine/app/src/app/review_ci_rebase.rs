@@ -867,6 +867,13 @@ pub(super) fn ensure_trunk_intent_superseded_by_conflict(
                     active.pr_url
                 ));
             }
+            // A review hold already owns the cancel and the resubmit, and
+            // settling it waits for the conflict to be resolved too.
+            if boss_engine_merge_poller::trunk_merge::is_trunk_intent_held_for_review(
+                active.last_trunk_state.as_deref(),
+            ) {
+                return Ok(());
+            }
             if boss_engine_merge_poller::trunk_merge::intent_is_live_in_queue(active.last_trunk_state.as_deref()) {
                 boss_engine_merge_poller::trunk_merge::mark_trunk_intent_superseded_by_conflict(work_db, work_item_id);
             } else {

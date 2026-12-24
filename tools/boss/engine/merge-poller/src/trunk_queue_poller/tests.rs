@@ -479,6 +479,7 @@ fn attention_kinds(db: &WorkDb, task_id: &str) -> Vec<String> {
 }
 
 mod conflict_handoff;
+mod review_hold;
 mod withdrawal;
 
 // ── Cadence / scheduling ──────────────────────────────────────────────────

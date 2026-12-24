@@ -1379,10 +1379,46 @@ pub(super) async fn handle_trunk_queue_merge(
                 }
                 Some(active)
                     if retire_stale_and_retry
+                        && active.pr_url == pr_url
+                        && boss_engine_merge_poller::trunk_merge::is_trunk_intent_held_for_review(
+                            active.last_trunk_state.as_deref(),
+                        ) =>
+                {
+                    // A review fix holds the request. Submitting now would
+                    // queue the head under review; releasing the hold submits.
+                    record_after_rebase(&work_db, &work_item_id, &pr_url, after_rebase.as_ref());
+                    if reply_already_sent {
+                        if let Some(after) = after_rebase.as_ref() {
+                            let held_detail = format!(
+                                "Rebased onto {}; will be queued once the review fix is done",
+                                after.base_branch
+                            );
+                            let _ = work_db.set_ci_failure_blocked_detail(&work_item_id, &pr_url, &held_detail);
+                            publisher
+                                .publish_work_item_changed(&product_id, &work_item_id, "ci_merge_rebase_held")
+                                .await;
+                        }
+                    } else {
+                        merge_status(
+                            &sink,
+                            &request_id,
+                            work_item_id,
+                            pr_url.clone(),
+                            merge_when_ready::MergeAction::RequestRecorded.as_str(),
+                        );
+                    }
+                    if kick_pr_reconciler {
+                        server_state.event_bus.publish(Event::PrReconcileRequested { pr_url });
+                    }
+                    return;
+                }
+                Some(active)
+                    if retire_stale_and_retry
                         && matches!(
                             active.last_trunk_state.as_deref(),
                             Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_WITHDRAW)
                                 | Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+                                | Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_HELD_FOR_REVIEW)
                         ) =>
                 {
                     // Do not retire an intent whose `cancelPullRequest` is
@@ -1673,13 +1709,26 @@ pub(super) async fn handle_trunk_queue_merge(
                 // optimistic write needs its own `work_item_changed` publish
                 // to reach the Merging UI — nothing else emits one for this
                 // write.
+                // A review fix may have held the request while the submit was
+                // in flight. The poller cancels the entry; the card must not
+                // show it as queued.
+                let held = work_db
+                    .reowe_trunk_merge_intent_hold_cancel(&intent.id)
+                    .unwrap_or_else(|err| {
+                        tracing::warn!(%work_item_id, ?err, "merge_when_ready: could not check for a review hold");
+                        false
+                    });
                 let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json_for_task(
                     &work_db,
                     &work_item_id,
                     Some(&repo_slug),
                     Some(&target_branch),
                 );
-                let recorded = work_db.set_task_merge_queue_state(&work_item_id, Some("queued"), Some(&detail));
+                let recorded = if held {
+                    Ok(false)
+                } else {
+                    work_db.set_task_merge_queue_state(&work_item_id, Some("queued"), Some(&detail))
+                };
                 if let Err(err) = &recorded {
                     tracing::error!(
                         %work_item_id,
@@ -2019,6 +2068,8 @@ pub(super) fn reply_duplicate_trunk_merge_click(
             | boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT
             | boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_AWAITING_RESUBMIT
             | boss_work_db::TRUNK_INTENT_AWAITING_PUBLICATION
+            | boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_HELD_FOR_REVIEW
+            | boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_HELD_CANCELLED
     ) {
         // A standing request is status, not a fresh queue submission.
         merge_status(

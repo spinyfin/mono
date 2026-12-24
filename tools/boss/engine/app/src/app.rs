@@ -1809,6 +1809,9 @@ impl ServerState {
         work_db.set_merge_request_end_withdraws_submission(
             feature_flags.is_enabled(boss_feature_flags::MERGE_REQUEST_END_WITHDRAWS_SUBMISSION_FLAG),
         )?;
+        work_db.set_review_fix_hold_withdraws_trunk_submission(
+            feature_flags.is_enabled(boss_feature_flags::REVIEW_FIX_HOLD_WITHDRAWS_TRUNK_SUBMISSION_FLAG),
+        )?;
         work_db.set_merge_intent_end_reconciliation(
             feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_END_RECONCILIATION_FLAG),
         )?;

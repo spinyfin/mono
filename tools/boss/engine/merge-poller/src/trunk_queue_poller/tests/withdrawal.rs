@@ -13,7 +13,7 @@ use crate::{OpenPrStatus, PrReviewState};
 const PR_NUMBER: i64 = 978;
 
 /// A submitted card with a standing merge request behind the submission.
-fn seed_request(db: &WorkDb, name: &str) -> String {
+pub(super) fn seed_request(db: &WorkDb, name: &str) -> String {
     let (_, task_id) = seed_intent(db, name, PR_NUMBER);
     db.record_merge_intent(&task_id, &pr_url(PR_NUMBER), Some("head-1"))
         .unwrap();
@@ -54,7 +54,7 @@ fn soft_delete(db: &WorkDb, task_id: &str) {
         .unwrap();
 }
 
-fn intent_row(db: &WorkDb, task_id: &str) -> (String, Option<String>) {
+pub(super) fn intent_row(db: &WorkDb, task_id: &str) -> (String, Option<String>) {
     db.connect()
         .unwrap()
         .query_row(
@@ -65,7 +65,7 @@ fn intent_row(db: &WorkDb, task_id: &str) -> (String, Option<String>) {
         .unwrap()
 }
 
-fn queue_with_entry() -> StubTrunkApi {
+pub(super) fn queue_with_entry() -> StubTrunkApi {
     StubTrunkApi::with_queue(vec![Ok(queue_of(
         TrunkQueueState::Running,
         vec![entry_of(PR_NUMBER as u64, TrunkPrState::Pending)],
@@ -92,7 +92,12 @@ pub(super) fn github_reads(state: PrLifecycleState) -> Arc<StubEvictionEvidence>
     })
 }
 
-async fn pass(probe: &mut TrunkQueueProbe, db: &WorkDb, api: &StubTrunkApi, at: Instant) -> TrunkSweepOutcome {
+pub(super) async fn pass(
+    probe: &mut TrunkQueueProbe,
+    db: &WorkDb,
+    api: &StubTrunkApi,
+    at: Instant,
+) -> TrunkSweepOutcome {
     probe
         .run_pass(
             &TrunkSweepContext {
@@ -106,7 +111,7 @@ async fn pass(probe: &mut TrunkQueueProbe, db: &WorkDb, api: &StubTrunkApi, at: 
         .await
 }
 
-fn later(now: Instant) -> Instant {
+pub(super) fn later(now: Instant) -> Instant {
     now + BACKOFF_CAP
 }
 

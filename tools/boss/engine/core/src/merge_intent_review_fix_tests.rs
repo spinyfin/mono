@@ -1330,3 +1330,68 @@ async fn review_fix_settlement_flag_off_disables_trivial_skip_auto_approval() {
 
 #[path = "merge_intent_review_fix_guard_tests.rs"]
 mod guard_tests;
+
+/// A held Trunk submission, cancelled by the poller, is handed back to it for
+/// resubmission once the fixed head clears the gates, and only once.
+#[tokio::test]
+async fn released_review_fix_hold_owes_trunk_one_resubmission() {
+    let scene = ReviewFixScene::new();
+    let id = &scene.candidate.work_item_id;
+    scene
+        .db
+        .set_product_merge_mechanism(&scene.candidate.product_id, Some("trunk_queue"))
+        .unwrap();
+    scene
+        .db
+        .insert_trunk_merge_intent(
+            boss_work_db::TrunkMergeIntentInsertInput::builder()
+                .work_item_id(id)
+                .pr_url(PR)
+                .pr_number(4330)
+                .repo("spinyfin/mono")
+                .target_branch("main")
+                .build(),
+        )
+        .unwrap()
+        .expect("submission");
+    let rev = scene.create_review_revision("prop_trunk", "Review findings", "src/a.rs", true);
+    let submission_state = || {
+        scene
+            .db
+            .get_active_trunk_merge_intent(id)
+            .unwrap()
+            .expect("submission kept")
+            .last_trunk_state
+    };
+    assert_eq!(
+        submission_state().as_deref(),
+        Some(boss_work_db::TRUNK_INTENT_HELD_FOR_REVIEW)
+    );
+    // The poller confirms the cancel at Trunk.
+    let intent = scene.db.get_active_trunk_merge_intent(id).unwrap().unwrap();
+    scene
+        .db
+        .record_trunk_merge_intent_state(&intent.id, boss_work_db::TRUNK_INTENT_HELD_CANCELLED)
+        .unwrap();
+
+    let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::Equivalent("minor".into())));
+    let settle = || settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true);
+    settle().await.unwrap();
+    assert_eq!(
+        submission_state().as_deref(),
+        Some(boss_work_db::TRUNK_INTENT_HELD_CANCELLED),
+        "the fix has not landed yet"
+    );
+
+    scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
+    assert!(settle().await.unwrap().is_some());
+    assert_eq!(
+        submission_state().as_deref(),
+        Some(boss_work_db::TRUNK_INTENT_AWAITING_RESUBMIT)
+    );
+    assert!(settle().await.unwrap().is_none());
+    assert!(
+        scene.executor.merges().is_empty(),
+        "Trunk products never merge directly"
+    );
+}

@@ -26,6 +26,17 @@ pub const TRUNK_INTENT_SUBMIT_FAILED: &str = "boss:submit_failed";
 /// `cancelPullRequest` and only then retire the intent, so Trunk does not
 /// keep a PR Boss has already stopped tracking.
 pub const TRUNK_INTENT_WITHDRAW: &str = "boss:withdraw";
+/// A review fix holds the merge request: the poller owes `cancelPullRequest`,
+/// and keeps the intent so the PR can be submitted again.
+pub const TRUNK_INTENT_HELD_FOR_REVIEW: &str = "boss:held_for_review";
+/// The held submission is confirmed out of Trunk's queue and waits for the
+/// hold to be released.
+pub const TRUNK_INTENT_HELD_CANCELLED: &str = "boss:held_for_review_cancelled";
+
+/// Whether a review-fix hold owns this submission, cancelled yet or not.
+pub fn is_trunk_intent_held_for_review(state: Option<&str>) -> bool {
+    matches!(state, Some(TRUNK_INTENT_HELD_FOR_REVIEW | TRUNK_INTENT_HELD_CANCELLED))
+}
 
 /// One `trunk_merge_intents` row.
 ///
@@ -213,7 +224,7 @@ impl WorkDb {
     /// across sweeps rather than hash-order dependent.
     ///
     /// Tombstoned tasks are excluded (nothing to render or remediate) unless
-    /// their submission still has to be withdrawn. Tasks that reached a terminal status are deliberately
+    /// their submission still has to be withdrawn or cancelled for a hold. Tasks that reached a terminal status are deliberately
     /// *included* so the poller can retire their now-moot intents; it
     /// filters them out before deciding which queues to probe.
     ///
@@ -238,7 +249,8 @@ impl WorkDb {
              JOIN tasks t ON t.id = i.work_item_id
              WHERE i.status = 'active'
                AND (t.deleted_at IS NULL
-                 OR (i.last_trunk_state = '{TRUNK_INTENT_WITHDRAW}' AND {ended_cards}))
+                 OR (i.last_trunk_state = '{TRUNK_INTENT_WITHDRAW}' AND {ended_cards})
+                 OR i.last_trunk_state = '{TRUNK_INTENT_HELD_FOR_REVIEW}')
              ORDER BY i.created_at ASC, i.id ASC"
         ))?;
         let rows = stmt.query_map([], |row| {
@@ -311,7 +323,10 @@ impl WorkDb {
     /// and it stays on the same clock as every other engine timestamp.
     /// Only ever touches an `active` row, and never replaces
     /// [`TRUNK_INTENT_WITHDRAW`]: a poll that was in flight when the request
-    /// ended must not lose the owed cancel.
+    /// ended must not lose the owed cancel. A review-fix hold is protected the
+    /// same way: [`TRUNK_INTENT_HELD_FOR_REVIEW`] only advances to
+    /// [`TRUNK_INTENT_HELD_CANCELLED`] or `withdraw`, and that in turn only to
+    /// `withdraw`.
     pub fn record_trunk_merge_intent_state(&self, id: &str, state: &str) -> Result<bool> {
         let conn = self.connect()?;
         record_trunk_merge_intent_state_in_tx(&conn, id, state)
@@ -354,8 +369,14 @@ impl WorkDb {
         let rows = conn.execute(
             "UPDATE trunk_merge_intents
              SET submit_count = submit_count + 1, last_trunk_state = NULL, last_trunk_state_at = NULL
-             WHERE id = ?1 AND status = 'active' AND last_trunk_state IS NOT ?2",
-            params![id, TRUNK_INTENT_WITHDRAW],
+             WHERE id = ?1 AND status = 'active'
+               AND (last_trunk_state IS NULL OR last_trunk_state NOT IN (?2, ?3, ?4))",
+            params![
+                id,
+                TRUNK_INTENT_WITHDRAW,
+                TRUNK_INTENT_HELD_FOR_REVIEW,
+                TRUNK_INTENT_HELD_CANCELLED
+            ],
         )?;
         if rows == 0 {
             return Ok(None);
@@ -463,8 +484,17 @@ pub(crate) fn record_trunk_merge_intent_state_in_tx(conn: &Connection, id: &str,
          SET last_trunk_state = ?2, last_trunk_state_at = ?3
          WHERE id = ?1
            AND status = 'active'
-           AND (last_trunk_state IS NULL OR (last_trunk_state <> ?2 AND last_trunk_state <> ?4))",
-        params![id, state, now_string(), TRUNK_INTENT_WITHDRAW],
+           AND (last_trunk_state IS NULL OR (last_trunk_state <> ?2 AND last_trunk_state <> ?4))
+           AND (last_trunk_state IS NOT ?5 OR ?2 IN (?4, ?6))
+           AND (last_trunk_state IS NOT ?6 OR ?2 = ?4)",
+        params![
+            id,
+            state,
+            now_string(),
+            TRUNK_INTENT_WITHDRAW,
+            TRUNK_INTENT_HELD_FOR_REVIEW,
+            TRUNK_INTENT_HELD_CANCELLED
+        ],
     )?;
     Ok(changed > 0)
 }
@@ -487,12 +517,23 @@ pub(crate) fn mark_active_trunk_intent_awaiting_resubmit_in_tx(
     let Some(intent) = query_active_trunk_merge_intent(conn, work_item_id)? else {
         return Ok(false);
     };
-    if !intent
+    let Some(from) = intent
         .last_trunk_state
         .as_deref()
-        .is_some_and(|state| allowed_from.contains(&state))
-    {
+        .filter(|state| allowed_from.contains(state))
+    else {
         return Ok(false);
+    };
+    // Releasing a hold is the one way out of a confirmed-cancelled submission,
+    // which `record_trunk_merge_intent_state_in_tx` refuses to overwrite.
+    if from == TRUNK_INTENT_HELD_CANCELLED {
+        let changed = conn.execute(
+            "UPDATE trunk_merge_intents
+             SET last_trunk_state = ?2, last_trunk_state_at = ?3
+             WHERE id = ?1 AND status = 'active' AND last_trunk_state = ?4",
+            params![intent.id, TRUNK_INTENT_AWAITING_RESUBMIT, now_string(), from],
+        )?;
+        return Ok(changed > 0);
     }
     record_trunk_merge_intent_state_in_tx(conn, &intent.id, TRUNK_INTENT_AWAITING_RESUBMIT)
 }
