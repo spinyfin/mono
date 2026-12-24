@@ -583,14 +583,28 @@ mod tests {
         );
     }
 
+    /// Writes an executable test script through a child shell so this test
+    /// process never opens the file for writing. Otherwise a sibling thread's
+    /// `fork()` can briefly inherit that write fd before `execve()`, causing
+    /// Linux to reject executing the script with `ETXTBSY` ("Text file busy").
+    fn write_executable_script(path: &std::path::Path, contents: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$2" > "$1""#, "sh"])
+            .arg(path)
+            .arg(contents)
+            .status()
+            .expect("failed to write executable test script via /bin/sh");
+        assert!(status.success(), "writing executable test script failed: {status}");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     #[test]
     fn local_driver_probe_uses_the_pane_login_shell_for_profile_only_binaries() {
         let temp = tempfile::tempdir().unwrap();
         let profile_bin = temp.path().join("profile-bin");
         fs::create_dir(&profile_bin).unwrap();
         let driver = profile_bin.join("profile-only-driver");
-        fs::write(&driver, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_script(&driver, "#!/bin/sh\nexit 0\n");
 
         // This test shell models the worker pane's login-shell phase: it
         // receives only the launcher seed, then a profile prepends the driver
@@ -616,9 +630,9 @@ mod tests {
         // regressed, never that some agent happened to have a different
         // shell setup that run.
         let login_shell = temp.path().join("profile-login-shell");
-        fs::write(
+        write_executable_script(
             &login_shell,
-            format!(
+            &format!(
                 "#!/bin/sh\n\
                  unset -f test command\n\
                  test \"$1\" = -l || exit 41\n\
@@ -629,9 +643,7 @@ mod tests {
                 crate::spawn_flow::WORKER_SANITIZED_PATH,
                 profile_bin.display(),
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&login_shell, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let pane_launch = crate::spawn_flow::WorkerPaneLaunch::with_login_shell(login_shell);
         assert_eq!(pane_launch.path_env().value, crate::spawn_flow::WORKER_SANITIZED_PATH);
