@@ -478,6 +478,11 @@ pub const KIRO_BILLING_PERIOD_DAYS_SETTING: &str = "kiro.billing_period_days";
 /// Age, in hours, past which a PR's CI base is brought up to date before the
 /// PR is submitted to GitHub's merge queue.
 pub const MERGE_FRESHNESS_MAX_BASE_AGE_HOURS_SETTING: &str = "merge.freshness_max_base_age_hours";
+/// Coordinator thread lifecycle: hours without conversation or background
+/// agent activity before a thread expires, and days of chat history kept
+/// (`0` keeps it forever). The lifecycle sweep reads both on every pass.
+pub const COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING: &str = "coordinator.thread_inactivity_hours";
+pub const COORDINATOR_HISTORY_RETENTION_DAYS_SETTING: &str = "coordinator.history_retention_days";
 
 /// Integer settings. Read with [`SettingsStore::get_int`]; applied at
 /// engine start (a restart picks up an edited file).
@@ -520,6 +525,20 @@ pub const INT_REGISTRY: &[IntSettingSpec] = &[
         default: 6,
         min: 1,
         max: 720,
+    },
+    IntSettingSpec {
+        key: COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING,
+        description: "Hours without conversation or background agent activity before a coordinator thread expires. Expired threads stay searchable under Closed with their full history.",
+        default: 72,
+        min: 1,
+        max: 720,
+    },
+    IntSettingSpec {
+        key: COORDINATOR_HISTORY_RETENTION_DAYS_SETTING,
+        description: "Days of coordinator chat history kept. 0 keeps it forever. Any other value permanently deletes older turns and their images.",
+        default: 0,
+        min: 0,
+        max: 3650,
     },
 ];
 

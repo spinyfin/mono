@@ -314,8 +314,13 @@ impl WorkDb {
 
         let mut turns_upserted = 0usize;
         let mut items_written = 0usize;
+        let purged_before = super::coordinator_history_retention::purged_before(&tx)?;
 
         for turn in turns {
+            // Retention deleted it; a replayed transcript must not restore it.
+            if turn.started_at_ms.max(turn.ended_at_ms) < purged_before {
+                continue;
+            }
             let turn_uid = rewrite_session_prefix(&turn.turn_uid, &session.session_id, &canonical_session_id);
 
             let mut valid_turn_products: BTreeSet<String> = turn

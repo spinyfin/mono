@@ -780,6 +780,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-coordinator-thread-lifecycle"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "boss-protocol",
+ "boss-work-db",
+ "boss-work-db-fixtures",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "boss-coordinator-thread-reconciler"
 version = "0.1.0"
 dependencies = [
@@ -1917,6 +1930,7 @@ dependencies = [
  "boss-comment-anchor",
  "boss-conflict-diagnosis",
  "boss-coordinator-fixtures",
+ "boss-coordinator-thread-lifecycle",
  "boss-coordinator-usage",
  "boss-cost-pricing",
  "boss-cost-report",

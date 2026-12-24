@@ -1,0 +1,15 @@
+[package]
+name = "boss-coordinator-thread-lifecycle"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = { workspace = true }
+boss-protocol = { path = "../../protocol" }
+boss-work-db = { path = "../work-db" }
+tracing = { workspace = true }
+
+[dev-dependencies]
+boss-work-db-fixtures = { path = "../work-db-fixtures" }
+serde_json = { workspace = true }
+tempfile = { workspace = true }

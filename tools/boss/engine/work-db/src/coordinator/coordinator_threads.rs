@@ -14,6 +14,10 @@ mod status;
 mod followup;
 pub use followup::CoordinatorTurnExcerpt;
 
+#[path = "coordinator_thread_lifecycle.rs"]
+pub(crate) mod lifecycle;
+pub use lifecycle::{CoordinatorThreadFinish, CoordinatorThreadLifecycleFacts};
+
 #[path = "coordinator_thread_merge.rs"]
 pub(crate) mod merge;
 use merge::canonical_id;
@@ -65,6 +69,7 @@ impl WorkDb {
              updated_at=?3, closed_at=CASE WHEN ?2 THEN ?3 ELSE NULL END,
              close_reason=CASE WHEN ?2 THEN 'manual' ELSE NULL END,
              reported_at=NULL, unrelated_turns_since_report=0,
+             reopened_at=CASE WHEN ?2 THEN reopened_at ELSE ?3 END,
              last_activity_at=CASE WHEN ?2 THEN last_activity_at ELSE MAX(last_activity_at,?3) END
              WHERE id=?1",
             params![id, closed, now_ms],

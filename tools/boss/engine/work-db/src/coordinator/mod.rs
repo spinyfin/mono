@@ -3,6 +3,7 @@
 pub(crate) mod coordinator_guidance_cache;
 pub(crate) mod coordinator_handoff_store;
 pub(crate) mod coordinator_history;
+pub(crate) mod coordinator_history_retention;
 pub(crate) mod coordinator_threads;
 pub(crate) mod coordinator_tmux;
 pub mod coordinator_usage;
@@ -18,12 +19,14 @@ pub use coordinator_history::{
     DEFAULT_COORDINATOR_HISTORY_LIMIT, MAX_COORDINATOR_HISTORY_LIMIT, PRODUCT_SOURCE_EXPLICIT,
     PRODUCT_SOURCE_SELECTED_PRODUCT, PRODUCT_SOURCE_UNSCOPED, PRODUCT_SOURCE_WORK_ITEM,
 };
+pub use coordinator_history_retention::CoordinatorHistoryPurge;
 pub use coordinator_threads::reconciliation::{
     CoordinatorThreadAgentEvidence, CoordinatorThreadNotice, CoordinatorThreadRpc,
 };
 pub use coordinator_threads::requests::{coordinator_owner_discussing, coordinator_reply_asks};
 pub use coordinator_threads::{
-    CoordinatorThreadEvidence, CoordinatorThreadMerge, CoordinatorThreadTurn, CoordinatorTurnExcerpt,
+    CoordinatorThreadEvidence, CoordinatorThreadFinish, CoordinatorThreadLifecycleFacts, CoordinatorThreadMerge,
+    CoordinatorThreadTurn, CoordinatorTurnExcerpt,
 };
 pub use coordinator_tmux::{
     CoordinatorDriver, CoordinatorSpawnTarget, CoordinatorTmuxRecord, MAIN_COORDINATOR_INSTANCE_ID,

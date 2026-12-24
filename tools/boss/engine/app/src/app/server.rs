@@ -2197,6 +2197,8 @@ async fn serve_scoped(
         boss_engine_runtime::proposal_expiry_sweep::DEFAULT_INTERVAL,
     );
 
+    let _thread_lifecycle_sweep_handle = super::coordinator_threads::spawn_lifecycle_sweep(&server_state);
+
     // Durable recovery for accepted `run_done` declarations whose finalize
     // never reached a terminal write (DB failure, inconclusive GitHub answer,
     // engine restart mid-retry), plus retained `no-changes-needed` writes.
