@@ -612,3 +612,50 @@ fn planner_trigger_uses_recorded_input_after_project_pointer_changes() {
         );
     }
 }
+
+#[test]
+fn routed_and_out_of_diff_review_work_resolves_the_review_that_filed_it() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Review routing");
+    let root = insert_chore(&db, &product.id, None);
+    let conn = db.connect().unwrap();
+    conn.execute_batch(&format!(
+        "UPDATE tasks SET pr_url = 'https://github.com/acme/widget/pull/7' WHERE id = '{root}';
+         INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, priority, created_at)
+             VALUES ('exec_r', '{root}', 'pr_review', 'completed', 'git@github.com:acme/widget.git', 0, '1');
+         INSERT INTO worker_proposals
+             (id, execution_id, work_item_id, kind, idempotency_key, payload_json, state, created_at)
+             VALUES ('prp_r', 'exec_r', '{root}', 'review_verdict', 'key', '{{}}', 'applied', '1');
+         INSERT INTO pr_review_batches (id, cycle_root_id, base_sha, classification_json, created_at, phase,
+                 pr_number, pr_url, status, target_sha, updated_at)
+             VALUES ('prb_r', '{root}', 'base', '{{}}', '1', 'post_merge', 7,
+                 'https://github.com/acme/widget/pull/7', 'completed', 'head', '1');
+         INSERT INTO pr_review_verdicts (id, execution_id, work_item_id, findings_count, gate_outcome,
+                 created_at, batch_id, proposal_id)
+             VALUES ('prv_r', 'exec_r', '{root}', 1, 'completed_with_findings', '1', 'prb_r', 'prp_r');"
+    ))
+    .unwrap();
+    let resolve = |created_via: &str| {
+        crate::review_findings_followup::review_findings_trigger(&conn, created_via, &root).unwrap()
+    };
+
+    assert!(matches!(
+        resolve("pr_review:non_blocking:prv_r:follow_up_after_merge:00000000000000aa"),
+        CreationTrigger::ReviewFindings {
+            pr,
+            review_batch_id: Some(batch),
+            proposal_id: Some(proposal),
+            review_run_id: Some(run),
+            post_merge: true,
+        } if pr.number == Some(7) && batch == "prb_r" && proposal == "prp_r" && run == "exec_r"
+    ));
+    assert!(matches!(
+        resolve("pr_review:out-of-diff:prp_r"),
+        CreationTrigger::ReviewFindings {
+            proposal_id: Some(proposal),
+            review_run_id: Some(run),
+            post_merge: false,
+            ..
+        } if proposal == "prp_r" && run == "exec_r"
+    ));
+}

@@ -39,6 +39,17 @@ pub(super) fn apply(provenance: &mut WorkProvenance, trigger: &CreationTrigger, 
         {
             return;
         }
+        // The assembled line for review work already names the PR, the kind of
+        // review and its finding count, and links the review batch and the
+        // origin item, so it is kept.
+        CreationTrigger::ReviewFindings { .. } | CreationTrigger::ReviewScopeGate { .. }
+            if provenance
+                .sources
+                .iter()
+                .any(|source| matches!(source, WorkProvenanceSource::ReviewBatch { .. })) =>
+        {
+            return;
+        }
         // The gatekeeper line is assembled from this trigger's event.
         CreationTrigger::GatekeeperAction { .. } => return,
         _ => {}

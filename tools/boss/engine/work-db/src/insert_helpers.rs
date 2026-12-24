@@ -159,16 +159,17 @@ fn seed_reasoning(explicit: Option<ReasoningMode>, kind: &TaskKind, effort_level
 
 /// The root trigger recorded with a new row.
 ///
-/// Production code can only build one from a [`CreationTrigger`], so every
-/// creation path has to name what caused its row.
+/// The insert paths require one, so a creation path has to name what caused
+/// its row. The exception is [`super::WorkDbTestCreators`], which records
+/// none.
 #[derive(Debug, Clone)]
 pub struct RowTrigger(Option<boss_protocol::CreationTrigger>);
 
 impl RowTrigger {
     /// A row made by a test fixture, which records no trigger.
     ///
-    /// Crate-private so production callers outside this crate cannot omit a
-    /// trigger; [`super::WorkDbTestCreators`] is the test-facing wrapper.
+    /// Crate-private: callers outside this crate get it only through
+    /// [`super::WorkDbTestCreators`].
     pub(crate) fn fixture() -> Self {
         Self(None)
     }

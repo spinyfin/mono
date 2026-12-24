@@ -275,11 +275,16 @@ pub(crate) fn review_findings_trigger(
         .and_then(|root| root.pr_url)
         .map(|url| crate::creation_triggers::trigger_pull_request(&url))
         .unwrap_or_default();
+    // Routed non-blocking findings name the stored verdict, not a proposal.
+    if let Some(routed) = crate::review::non_blocking_finding_routing::parse_non_blocking_created_via(created_via) {
+        return routed_verdict_trigger(conn, pr, routed.verdict_id);
+    }
     let scope_gate_proposal = created_via
         .strip_prefix(crate::review_scope_gate::CREATED_VIA_FOLLOWUP_PREFIX)
         .or_else(|| created_via.strip_prefix(crate::review_scope_gate::CREATED_VIA_ACCEPTED_PREFIX));
     let source = scope_gate_proposal
         .or_else(|| created_via.strip_prefix(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX))
+        .or_else(|| created_via.strip_prefix(CREATED_VIA_OUT_OF_DIFF_PREFIX))
         .or_else(|| created_via.strip_prefix(CREATED_VIA_PR_REVIEW_PREFIX))
         .filter(|id| !id.is_empty());
     // The id after the prefix is a worker proposal, or on legacy rows the
@@ -302,6 +307,32 @@ pub(crate) fn review_findings_trigger(
     let post_merge = created_via.starts_with(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX)
         || post_merge_review_proposal_id_for_key(conn, created_via)?.is_some();
     Ok(CreationTrigger::ReviewFindings {
+        pr,
+        review_batch_id,
+        proposal_id,
+        review_run_id,
+        post_merge,
+    })
+}
+
+/// [`review_findings_trigger`] for findings routed from a stored verdict.
+fn routed_verdict_trigger(
+    conn: &Connection,
+    pr: boss_protocol::TriggerPullRequest,
+    verdict_id: &str,
+) -> Result<boss_protocol::CreationTrigger> {
+    let (review_run_id, proposal_id, review_batch_id, post_merge) = conn
+        .query_row(
+            "SELECT v.execution_id, v.proposal_id, v.batch_id, COALESCE(b.phase = 'post_merge', 0)
+             FROM pr_review_verdicts v
+             LEFT JOIN pr_review_batches b ON b.id = v.batch_id
+             WHERE v.id = ?1",
+            [verdict_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+    Ok(boss_protocol::CreationTrigger::ReviewFindings {
         pr,
         review_batch_id,
         proposal_id,
