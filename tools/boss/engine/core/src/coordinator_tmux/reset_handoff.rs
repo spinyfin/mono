@@ -47,6 +47,10 @@ pub async fn acquire_lifecycle_lock<'a>(
 /// matches this text to keep the reset UI alive and offer a forced reset.
 pub const DELIVERY_FAILED_PREFIX: &str = "coordinator did not receive the handoff request";
 
+/// How long after an idle-reap wait gives up on a still-running handoff turn a
+/// write from that session still lands on the instance's own record.
+pub const LATE_IDLE_REAP_WRITE_WINDOW: Duration = Duration::from_secs(15 * 60);
+
 /// Request ids of resets that are still waiting on the coordinator. The id in a
 /// delivered message is the only thing that makes it authentic: Claude Code
 /// attributes it to "another session", so the coordinator confirms the id with
@@ -57,6 +61,10 @@ struct PendingHandoffRequest {
     id: String,
     spawn_token: String,
     idle_reap: bool,
+    /// Set when an idle-reap wait ended with its turn still running. The id no
+    /// longer verifies, but a write that turn was already composing must not be
+    /// mistaken for `main`'s handoff.
+    late_write_until: Option<tokio::time::Instant>,
 }
 
 static PENDING_REQUESTS: std::sync::Mutex<Vec<PendingHandoffRequest>> = std::sync::Mutex::new(Vec::new());
@@ -67,19 +75,21 @@ pub fn is_request_pending_for(request_id: &str, spawn_token: &str) -> bool {
         && PENDING_REQUESTS.lock().is_ok_and(|pending| {
             pending
                 .iter()
-                .any(|req| req.id == request_id && req.spawn_token == spawn_token)
+                .any(|req| req.late_write_until.is_none() && req.id == request_id && req.spawn_token == spawn_token)
         })
 }
 
-/// True while this spawn has an in-flight idle-reap handoff request. The write
-/// handler uses this to skip sibling broadcasts and to store a secondary's
-/// body on its own metadata key instead of overwriting main.
+/// True while this spawn has an idle-reap handoff request in flight, or one
+/// that expired within [`LATE_IDLE_REAP_WRITE_WINDOW`] while its turn was still
+/// running. The write handler uses this to skip sibling broadcasts and to store
+/// a secondary's body on its own metadata key instead of overwriting main.
 pub fn is_idle_reap_pending_for(spawn_token: &str) -> bool {
+    let now = tokio::time::Instant::now();
     !spawn_token.is_empty()
         && PENDING_REQUESTS.lock().is_ok_and(|pending| {
-            pending
-                .iter()
-                .any(|req| req.spawn_token == spawn_token && req.idle_reap)
+            pending.iter().any(|req| {
+                req.spawn_token == spawn_token && req.idle_reap && req.late_write_until.is_none_or(|until| now < until)
+            })
         })
 }
 
@@ -89,15 +99,30 @@ struct PendingRequest(String);
 impl PendingRequest {
     fn register(spawn_token: &str, idle_reap: bool) -> Result<Self> {
         let id = boss_engine_utils::token::generate_secure_token()?;
-        PENDING_REQUESTS
+        let mut pending = PENDING_REQUESTS
             .lock()
-            .map_err(|_| anyhow!("handoff request id table poisoned"))?
-            .push(PendingHandoffRequest {
-                id: id.clone(),
-                spawn_token: spawn_token.to_owned(),
-                idle_reap,
-            });
+            .map_err(|_| anyhow!("handoff request id table poisoned"))?;
+        let now = tokio::time::Instant::now();
+        pending.retain(|req| req.late_write_until.is_none_or(|until| now < until));
+        pending.push(PendingHandoffRequest {
+            id: id.clone(),
+            spawn_token: spawn_token.to_owned(),
+            idle_reap,
+            late_write_until: None,
+        });
         Ok(Self(id))
+    }
+
+    /// Withdraws the id from verification. An idle-reap request keeps routing
+    /// its session's writes for [`LATE_IDLE_REAP_WRITE_WINDOW`]; any other
+    /// request is dropped as usual.
+    fn abandon_running_turn(mut self) {
+        if let Ok(mut pending) = PENDING_REQUESTS.lock()
+            && let Some(req) = pending.iter_mut().find(|req| req.id == self.0 && req.idle_reap)
+        {
+            req.late_write_until = Some(tokio::time::Instant::now() + LATE_IDLE_REAP_WRITE_WINDOW);
+            self.0.clear();
+        }
     }
 }
 
@@ -441,6 +466,9 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<HandoffWait
             }
         }
     };
+    if matches!(outcome, GraceOutcome::Expired | GraceOutcome::WrittenTurnStillActive) {
+        pending.abandon_running_turn();
+    }
     if outcome == GraceOutcome::WrittenTurnStillActive {
         audit::record_event(
             "coordinator_handoff_turn_still_active",

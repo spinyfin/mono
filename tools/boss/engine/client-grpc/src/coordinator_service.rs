@@ -211,14 +211,14 @@ impl Coordinators {
                 Box::pin(live_stream)
             };
         // The watcher guard lives as long as the stream handed to the caller.
-        let boxed: BoxStream<'static, Result<ConversationFrame, Status>> = catch_up_stream
-            .chain(buffered_live)
-            .map(move |item| {
-                let _watcher = &watcher;
-                item
-            })
-            .boxed();
-        Ok(boxed)
+        let replay_then_live = catch_up_stream.chain(buffered_live);
+        Ok(async_stream::stream! {
+            let _watcher = watcher;
+            for await item in replay_then_live {
+                yield item;
+            }
+        }
+        .boxed())
     }
 }
 
