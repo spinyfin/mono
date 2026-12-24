@@ -604,21 +604,29 @@ try:
     assert f"nativelink_hub_connected_workers {static_count - 1}\n" in r_mis, r_mis
     assert "nativelink_hub_unexpected_workers 1\n" in r_mis, r_mis
 
-    # 5b. The real hosts.json approves horza (16 slots), not balveda. With all
-    #     13 static workers connected, horza is optional capacity and the
-    #     unexpected-worker alert stays at zero. A missing static worker still
-    #     drops the required count, and an unlisted Spot VM is unexpected.
+    # 5b. Exercise the real hosts.json ephemeral_hosts entry: horza is optional
+    #     capacity and the unexpected-worker alert stays at zero. A missing
+    #     static worker still drops the required count, and an unlisted Spot VM
+    #     is unexpected.
+    ephemeral_hosts = sorted(fleet_doc.get("ephemeral_hosts", []), key=lambda h: h["name"])
+    horza_spec = next(h for h in ephemeral_hosts if h["name"] == "horza")
+    horza_slots = horza_spec["slots"]
+    ephemeral_names = [h["name"] for h in ephemeral_hosts]
+    ephemeral_specs = [
+        ":".join(str(x) for x in ([h["name"], h["platform"], h["slots"]] if "slots" in h else [h["name"], h["platform"]]))
+        for h in ephemeral_hosts
+    ]
     os.environ["NL_HEALTH_EXPECTED_WORKERS"] = str(static_count)
     os.environ["NL_HEALTH_STATIC_WORKERS"] = ",".join(static_names)
-    os.environ["NL_HEALTH_EPHEMERAL_WORKERS"] = "horza"
-    os.environ["NL_HEALTH_EPHEMERAL_SPECS"] = "horza:linux-x86_64:16"
-    horza = make_spot_worker("horza", idx=405, slots=16, running=2)
+    os.environ["NL_HEALTH_EPHEMERAL_WORKERS"] = ",".join(ephemeral_names)
+    os.environ["NL_HEALTH_EPHEMERAL_SPECS"] = ",".join(ephemeral_specs)
+    horza = make_spot_worker("horza", idx=405, slots=horza_slots, running=2)
     r_horza = mod.render_workers(static_payload + [horza])
     assert f"nativelink_hub_connected_workers {static_count}\n" in r_horza, r_horza
     assert f"nativelink_hub_total_connected_workers {static_count + 1}\n" in r_horza, r_horza
     assert "nativelink_hub_ephemeral_connected_workers 1\n" in r_horza, r_horza
     assert "nativelink_hub_unexpected_workers 0\n" in r_horza, r_horza
-    assert "nativelink_pool_worker_slots{host=\"horza\",os=\"linux\"} 16\n" in r_horza, r_horza
+    assert f"nativelink_pool_worker_slots{{host=\"horza\",os=\"linux\"}} {horza_slots}\n" in r_horza, r_horza
     r_horza_absent = mod.render_workers(static_payload)
     assert "nativelink_hub_ephemeral_connected_workers 0\n" in r_horza_absent, r_horza_absent
     assert "nativelink_hub_unexpected_workers 0\n" in r_horza_absent, r_horza_absent

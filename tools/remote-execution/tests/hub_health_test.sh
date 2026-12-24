@@ -477,13 +477,18 @@ hosts_json="${workspace}/tools/remote-execution/nativelink/release/hosts.json"
 static_csv="$(python3 -c 'import json,sys; print(",".join(sorted(h["name"] for h in json.load(open(sys.argv[1]))["hosts"])))' "$hosts_json")"
 static_count="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["hosts"]))' "$hosts_json")"
 static_total_slots="$(python3 -c 'import json,sys; print(sum(h["slots"] for h in json.load(open(sys.argv[1]))["hosts"]))' "$hosts_json")"
+ephemeral_csv="$(python3 -c 'import json,sys; print(",".join(sorted(h["name"] for h in json.load(open(sys.argv[1])).get("ephemeral_hosts", []))))' "$hosts_json")"
+ephemeral_specs_csv="$(python3 -c 'import json,sys; hs=sorted(json.load(open(sys.argv[1])).get("ephemeral_hosts", []), key=lambda h: h["name"]); print(",".join(":".join(str(x) for x in ([h["name"], h["platform"], h["slots"]] if "slots" in h else [h["name"], h["platform"]])) for h in hs))' "$hosts_json")"
+horza_slots="$(python3 -c 'import json,sys; print(next(h["slots"] for h in json.load(open(sys.argv[1])).get("ephemeral_hosts", []) if h["name"] == "horza"))' "$hosts_json")"
 
 write_fleet_fixture() {
   python3 -c '
 import json, sys
 
 hosts_path, out_path, mode = sys.argv[1], sys.argv[2], sys.argv[3]
-fleet = json.load(open(hosts_path))["hosts"]
+hosts_doc = json.load(open(hosts_path))
+fleet = hosts_doc["hosts"]
+ephemeral_by_name = {h["name"]: h for h in hosts_doc.get("ephemeral_hosts", [])}
 
 def row(name, osf, slots, running=0, tier=None, wid=None, include_host=True, paused=False, draining=False):
     props = {"cpu_count": str(slots), "OSFamily": osf}
@@ -517,7 +522,7 @@ for idx, h in enumerate(fleet):
     rows.append(row(h["name"], osf, h["slots"], running=busy, tier=tier))
 
 if mode in ("approved-horza", "missing-approved-horza"):
-    rows.append(row("horza", "linux", 16, running=3, tier="spot"))
+    rows.append(row("horza", "linux", ephemeral_by_name["horza"]["slots"], running=3, tier="spot"))
 elif mode == "approved-balveda":
     rows.append(row("balveda", "linux", 16, running=3, tier="spot"))
 elif mode in ("plus-two-spot", "missing-empiricist-two-spot"):
@@ -651,18 +656,18 @@ expect "missing static worker not masked by two spot workers" 1 \
 reset_hub
 write_fleet_fixture approved-horza
 check_ephemeral \
-  NL_HEALTH_EPHEMERAL_WORKERS=horza \
-  NL_HEALTH_EPHEMERAL_SPECS=horza:linux-x86_64:16
-expect "real hosts.json: 13 local workers plus horza are healthy" 0 \
-  "healthy: ${static_count}/${static_count} workers, 0 of ${static_total_slots} slots busy (+1 spot: 3 of 16 slots busy), 0 queued"
+  NL_HEALTH_EPHEMERAL_WORKERS="$ephemeral_csv" \
+  NL_HEALTH_EPHEMERAL_SPECS="$ephemeral_specs_csv"
+expect "real hosts.json: static workers plus horza are healthy" 0 \
+  "healthy: ${static_count}/${static_count} workers, 0 of ${static_total_slots} slots busy (+1 spot: 3 of ${horza_slots} slots busy), 0 queued"
 
 reset_hub
 write_fleet_fixture approved-none
 : > "${tmp}/alerts"
 alert="printf '%s|%s\\n' \"\$NL_HEALTH_STATE\" \"\$NL_HEALTH_LINE\" >> '${tmp}/alerts'"
 check_ephemeral \
-  NL_HEALTH_EPHEMERAL_WORKERS=horza \
-  NL_HEALTH_EPHEMERAL_SPECS=horza:linux-x86_64:16 \
+  NL_HEALTH_EPHEMERAL_WORKERS="$ephemeral_csv" \
+  NL_HEALTH_EPHEMERAL_SPECS="$ephemeral_specs_csv" \
   NL_HEALTH_ALERT_CMD="$alert"
 expect "real hosts.json: horza absent stays healthy" 0 \
   "healthy: ${static_count}/${static_count} workers, 0 of ${static_total_slots} slots busy, 0 queued"
@@ -673,17 +678,17 @@ fi
 reset_hub
 write_fleet_fixture missing-approved-horza
 check_ephemeral \
-  NL_HEALTH_EPHEMERAL_WORKERS=horza \
-  NL_HEALTH_EPHEMERAL_SPECS=horza:linux-x86_64:16
-expect "real hosts.json: 12 local workers plus horza is unhealthy" 1 \
+  NL_HEALTH_EPHEMERAL_WORKERS="$ephemeral_csv" \
+  NL_HEALTH_EPHEMERAL_SPECS="$ephemeral_specs_csv"
+expect "real hosts.json: missing static worker plus horza is unhealthy" 1 \
   "UNHEALTHY: ${missing_static_count} of ${static_count} workers are connected (missing: empiricist)" \
   "${missing_static_count}/${static_count} workers" "(+1 spot:"
 
 reset_hub
 write_fleet_fixture approved-balveda
 check_ephemeral \
-  NL_HEALTH_EPHEMERAL_WORKERS=horza \
-  NL_HEALTH_EPHEMERAL_SPECS=horza:linux-x86_64:16
+  NL_HEALTH_EPHEMERAL_WORKERS="$ephemeral_csv" \
+  NL_HEALTH_EPHEMERAL_SPECS="$ephemeral_specs_csv"
 expect "real hosts.json: unlisted Spot worker stays unexpected" 1 \
   "UNHEALTHY:" "unapproved spot worker connected: balveda"
 
