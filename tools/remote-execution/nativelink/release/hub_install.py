@@ -31,6 +31,8 @@ from config import (
     inventory,
     parse_hub_env,
     render_hub_env,
+    spot_spillover,
+    spot_spillover_refusal,
     validate_retirement_path,
 )
 from health import Scheduler
@@ -1009,6 +1011,7 @@ class HubInstallation:
                 f"({budget['projected_percent']:.2f}%) > {budget['disk_max_percent']}% ceiling "
                 f"{budget['limit']:,} B on {budget['data_dir']}"
             )
+        self._check_spot_spillover_workers(hub_json5_text)
         expected_hosts = self._capture_expected_hosts()
         return manifest, cand_ver, retirements, expected_hosts
 
@@ -1143,6 +1146,50 @@ class HubInstallation:
             if host:
                 names.add(host)
         return names
+
+    def _check_spot_spillover_workers(self, hub_json5_text):
+        """Refuse, with the old hub still up, a config that would turn workers away.
+
+        A hub with a spot_spillover block rejects a worker that does not
+        declare its tier, so the workers must run the new labels first. Worker
+        rollout is automatic and hub rollout separate, so neither implies the
+        other.
+        """
+        spec = spot_spillover(hub_json5_text)
+        if spec is None:
+            return
+        try:
+            workers = self.scheduler.workers()
+        except (RuntimeError, OSError):
+            if self.allow_zero_workers:
+                return
+            raise
+        connected = set()
+        refused = []
+        for worker in workers:
+            properties = worker.get("platform_properties") or {}
+            connected.add(properties.get("worker-host"))
+            reason = spot_spillover_refusal(spec, properties)
+            if reason:
+                name = properties.get("worker-host") or worker.get("id")
+                refused.append(f"{name}: {reason}")
+        # A hub that already has the block refused any old worker when it
+        # connected. Before that, an offline host may still run old labels.
+        installed = self.root / "hub.json5"
+        if not self.allow_zero_workers and (
+            not installed.is_file() or spot_spillover(installed.read_text()) is None
+        ):
+            fleet_hosts = {h["name"] for h in (self.fleet or {}).get("hosts", [])}
+            refused.extend(
+                f"{name}: not connected, so its labels cannot be checked"
+                for name in sorted(fleet_hosts - connected)
+            )
+        if refused:
+            raise RuntimeError(
+                "Candidate hub.json5 configures spot_spillover, which would refuse these "
+                f"workers ({'; '.join(refused)}). Roll out the workers from this release "
+                "first, then deploy the hub; the running hub was not touched"
+            )
 
     def _capture_expected_hosts(self):
         if self.allow_zero_workers:

@@ -802,7 +802,7 @@ print("horza-1")
             check=False,
         )
         self.assertEqual(blocked.returncode, 78)
-        self.assertIn("worker_tier property None", blocked.stderr)
+        self.assertIn("worker_tier property ['local'] must equal ['spot']", blocked.stderr)
 
         # Ephemeral prestart guard MUST refuse (exit 78) when /mnt/ephemeral shares st_dev with /.
         fake_root = self.tmp / "root_fs"
@@ -861,7 +861,10 @@ print("horza-1")
         admit_mod = _load_module_from_source("admission", admit_source, self.tmp)
         worker_path = home1 / "nativelink/worker.json5"
         att_path = home1 / "nativelink/test-only-routing.json"
-        spot_cfg = worker_json5.replace("cpu_count:", 'worker_tier: { values: ["spot"] }, cpu_count:')
+        # The renderer emits the static workers' labels; stand in for a Spot renderer.
+        spot_cfg = worker_json5.replace(
+            'worker_tier: { values: ["local"] }', 'worker_tier: { values: ["spot"] }'
+        ).replace('local_only: { values: ["1"] },', "")
         worker_path.write_text(spot_cfg)
         (home1 / "nativelink/release-state.json").write_text(json.dumps({"nativelink_version": "nativelink fixture"}))
         with self.assertRaises(FileNotFoundError):

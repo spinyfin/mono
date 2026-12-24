@@ -34,7 +34,7 @@ set -euo pipefail
 # with the version the runbook names; ../tests/config_test.sh keeps it in step.
 NATIVELINK_REPOSITORY="https://github.com/spinyfin/nativelink"
 NATIVELINK_VERSION="1.8.6"
-NATIVELINK_COMMIT="c64e4bb75ff38473caa4fcf2467885e123a1d6a7"
+NATIVELINK_COMMIT="8f78cbfd566016bc3e16cfa1a9994977067f4d9d"
 # Stable Developer ID identifier. Grants carry across later signed UUIDs by
 # this identifier; do not change it per release.
 MACOS_SIGNING_IDENTIFIER="com.brianduff.nativelink"
@@ -111,6 +111,8 @@ hub_linux_tests=(
   //nativelink-store:integration_tests/completeness_checking_store_test_test
   //nativelink-service:integration_tests/hub_cpu_default_test_test
   //nativelink-service:integration_tests/hub_store_lookups_test_test
+  //nativelink-scheduler:integration_tests/spot_spillover_test_test
+  //nativelink-service:integration_tests/spot_spillover_execution_test_test
   //nativelink-store:integration_tests/filesystem_store_startup_test_test
   //:nativelink_test
   //:nativelink_signal_test

@@ -69,6 +69,10 @@
           cpu_count: { values: ["16"] },
           OSFamily: { values: ["linux"] },
           "worker-host": { values: ["headcrash"] },
+          // A static machine, not an Azure Spot VM. The hub refuses to
+          // register a worker without these two; see ../worker-macos.json5.
+          worker_tier: { values: ["local"] },
+          local_only: { values: ["1"] },
         },
       },
     },

@@ -118,10 +118,17 @@
           // Names this worker. Nothing asks for it in normal use. A build
           // that adds --remote_default_exec_properties=worker-host=<name>
           // runs only on that worker, which is how one worker is checked by
-          // itself. The hub does not list the key, so it is compared only
-          // against workers that declare it: every worker, on either
-          // operating system, must declare it.
+          // itself. The hub matches it exactly, and refuses to register a
+          // worker without it: every worker, on either operating system,
+          // must declare it.
           "worker-host": { values: ["${NL_WORKER_NAME}"] },
+          // A static machine, not an Azure Spot VM. The hub's spot_spillover
+          // block (hub.json5) refuses to register a worker that declares no
+          // worker_tier, or a "local" one without local_only=1. local_only=1
+          // is also what the hub stamps on every action that may not run on a
+          // Spot worker.
+          worker_tier: { values: ["local"] },
+          local_only: { values: ["1"] },
         },
       },
     },
