@@ -1045,5 +1045,141 @@ async fn confirm_existing_intent(
 
 pub use chat_backend::{coordinator_adapter_update_available, probe_installed_adapter_version};
 
+/// Tracks continuous idleness of secondary `device:<id>` coordinator instances
+/// so the engine can reap quiet instances after `T_idle` when `client_api_limits`
+/// is enabled. `main` is never tracked or returned as due.
+#[derive(Debug, Default)]
+pub struct SecondaryIdleTracker {
+    entries: std::collections::BTreeMap<String, SecondaryIdleEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SecondaryIdleEntry {
+    generation_id: String,
+    idle_since: std::time::Instant,
+    activity_marker: (u64, u64),
+}
+
+impl SecondaryIdleTracker {
+    /// Clears all tracked idle windows (e.g. when `client_api_limits` is turned
+    /// off so re-enabling starts a fresh window rather than reaping immediately).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Drops tracking for instances that are no longer live.
+    pub fn retain_live(&mut self, live_ids: &std::collections::BTreeSet<String>) {
+        self.entries.retain(|id, _| live_ids.contains(id));
+    }
+
+    /// Records one observation of `instance_id` and returns `true` when the
+    /// same `generation_id` has remained continuously quiescent with an
+    /// unchanged `(last_wire_seq, last_intent_seq)` marker for at least
+    /// `idle_timeout`. Never returns `true` for `main`.
+    pub fn observe(
+        &mut self,
+        instance_id: &str,
+        generation_id: &str,
+        quiescent: bool,
+        activity_marker: (u64, u64),
+        now: std::time::Instant,
+        idle_timeout: Duration,
+    ) -> bool {
+        if instance_id == crate::work::MAIN_COORDINATOR_INSTANCE_ID || !quiescent {
+            self.entries.remove(instance_id);
+            return false;
+        }
+        match self.entries.get_mut(instance_id) {
+            Some(entry) if entry.generation_id == generation_id && entry.activity_marker == activity_marker => {
+                now.saturating_duration_since(entry.idle_since) >= idle_timeout
+            }
+            Some(entry) => {
+                entry.generation_id.clear();
+                entry.generation_id.push_str(generation_id);
+                entry.idle_since = now;
+                entry.activity_marker = activity_marker;
+                false
+            }
+            None => {
+                self.entries.insert(
+                    instance_id.to_owned(),
+                    SecondaryIdleEntry {
+                        generation_id: generation_id.to_owned(),
+                        idle_since: now,
+                        activity_marker,
+                    },
+                );
+                false
+            }
+        }
+    }
+
+    /// Removes a reaped instance so a later respawn starts a fresh idle window.
+    pub fn remove(&mut self, instance_id: &str) {
+        self.entries.remove(instance_id);
+    }
+
+    pub fn tracked_count(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[cfg(test)]
+mod secondary_idle_tracker_tests {
+    use super::SecondaryIdleTracker;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn never_reaps_main_and_resets_on_activity_generation_or_clear() {
+        let start = Instant::now();
+        let timeout = Duration::from_secs(60 * 60);
+        let mut tracker = SecondaryIdleTracker::default();
+
+        assert!(!tracker.observe("main", "gen-1", true, (1, 1), start, timeout));
+        assert!(!tracker.observe("main", "gen-1", true, (1, 1), start + timeout * 2, timeout));
+
+        assert!(!tracker.observe("device:a", "gen-1", true, (10, 2), start, timeout));
+        assert!(!tracker.observe(
+            "device:a",
+            "gen-1",
+            true,
+            (10, 2),
+            start + Duration::from_secs(59 * 60),
+            timeout
+        ));
+        assert!(tracker.observe("device:a", "gen-1", true, (10, 2), start + timeout, timeout));
+
+        // Replacing the generation with identical initial counters starts a fresh idle window.
+        assert!(!tracker.observe("device:a", "gen-2", true, (10, 2), start + timeout * 2, timeout));
+        assert!(!tracker.observe(
+            "device:a",
+            "gen-2",
+            true,
+            (10, 2),
+            start + timeout * 2 + Duration::from_secs(10),
+            timeout
+        ));
+        assert!(tracker.observe("device:a", "gen-2", true, (10, 2), start + timeout * 3, timeout));
+
+        // Activity marker advancing between samples starts a fresh idle window.
+        assert!(!tracker.observe("device:a", "gen-2", true, (11, 2), start + timeout * 4, timeout));
+        assert!(!tracker.observe(
+            "device:a",
+            "gen-2",
+            true,
+            (11, 2),
+            start + timeout * 4 + Duration::from_secs(10),
+            timeout
+        ));
+        assert!(tracker.observe("device:a", "gen-2", true, (11, 2), start + timeout * 5, timeout));
+
+        // Becoming busy or clearing resets the tracked window.
+        assert!(!tracker.observe("device:a", "gen-2", false, (11, 2), start + timeout * 6, timeout));
+        assert!(!tracker.observe("device:a", "gen-2", true, (11, 2), start + timeout * 6, timeout));
+        tracker.clear();
+        assert!(!tracker.observe("device:a", "gen-2", true, (11, 2), start + timeout * 7, timeout));
+    }
+}
+
 #[cfg(test)]
 mod tests;

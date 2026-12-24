@@ -11,12 +11,14 @@ use boss_engine_coordinator_instances::{CoordinatorInstanceId, DEVICE_INSTANCE_P
 use boss_protocol::{CoordinatorChatConnectionState, CoordinatorChatHistoryPage, CoordinatorChatTopicUpdate};
 use boss_protocol_client::{Validate, v1::*};
 use boss_work_db::{CoordinatorHistoryCursor, MAIN_COORDINATOR_INSTANCE_ID};
+use futures::StreamExt;
 use futures::stream::BoxStream;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tonic::{Request, Response, Status};
 
 use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerClass};
 use crate::coordinator_mapping::{self as map, prompt_chat_image};
+use crate::limits::ClientApiLimits;
 
 /// One live or listed coordinator instance, as the gRPC layer projects it.
 #[derive(Debug, Clone)]
@@ -206,12 +208,26 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
             .await
             .map_err(|error| *error)?;
         let mut shutdown = self.shutdown.clone();
-        let stream = async_stream::try_stream! {
-            let mut dedupe = LiveDedupe::default();
-            for frame in catch_up {
-                dedupe.observe_frame(&frame);
-                yield frame;
+        let flags = self.auth.flags.clone();
+        let mut dedupe = LiveDedupe::default();
+        for frame in &catch_up {
+            dedupe.observe_frame(frame);
+        }
+        let catch_up_shutdown = shutdown.clone();
+        let buffer_shutdown = shutdown.clone();
+        let catch_up_stream = async_stream::try_stream! {
+            for item in catch_up {
+                if *catch_up_shutdown.borrow() {
+                    break;
+                }
+                yield item;
+                if *catch_up_shutdown.borrow() {
+                    break;
+                }
             }
+        }
+        .boxed();
+        let live_stream = async_stream::try_stream! {
             loop {
                 if *shutdown.borrow() {
                     break;
@@ -279,7 +295,22 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
                 }
             }
         };
-        Ok(Response::new(Box::pin(stream)))
+        // Deliver finite catch-up replay with backpressure so a replay larger
+        // than `B_stream` never puts a healthy reader into a reconnect loop.
+        // Only live pushes go through the bounded shedding buffer.
+        let buffered_live: BoxStream<'static, Result<ConversationFrame, Status>> =
+            if let Some(limits) = ClientApiLimits::for_flags(&flags) {
+                buffered_stream_with_shutdown(
+                    Box::pin(live_stream),
+                    limits.stream_buffer_capacity,
+                    flags,
+                    buffer_shutdown,
+                )
+            } else {
+                Box::pin(live_stream)
+            };
+        let boxed: BoxStream<'static, Result<ConversationFrame, Status>> = catch_up_stream.chain(buffered_live).boxed();
+        Ok(Response::new(boxed))
     }
 
     async fn send_message(
@@ -841,6 +872,148 @@ pub(crate) async fn reconcile_revoked_device_instances(
             stop_revoked_device(runtime, &device.device_id).await;
         }
     }
+}
+
+/// Bounds a server stream's outbound buffer to `capacity` frames (`B_stream`).
+/// When a slow subscriber lets the buffer fill while `client_api_limits` is
+/// still enabled, the producer terminates the stream with
+/// `Status::resource_exhausted` so the caller silently reconnects from cursor.
+/// If the dropped item was a terminal `Err(status)` (for example device
+/// revocation or service shutdown), that status is preserved instead of being
+/// replaced with `ResourceExhausted`.
+/// If `client_api_limits` is flipped off while the stream is open, sends fall
+/// back to awaiting backpressure instead of shedding.
+pub fn buffered_stream<T: Send + 'static>(
+    source: BoxStream<'static, Result<T, Status>>,
+    capacity: usize,
+    flags: Arc<boss_feature_flags::FeatureFlagsStore>,
+) -> BoxStream<'static, Result<T, Status>> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    buffered_stream_with_shutdown(source, capacity, flags, rx)
+}
+
+/// Like [`buffered_stream`], but exits promptly if `shutdown` turns `true`
+/// while waiting to send backpressured items with `client_api_limits` off.
+pub fn buffered_stream_with_shutdown<T: Send + 'static>(
+    mut source: BoxStream<'static, Result<T, Status>>,
+    capacity: usize,
+    flags: Arc<boss_feature_flags::FeatureFlagsStore>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> BoxStream<'static, Result<T, Status>> {
+    let (tx, mut rx) = mpsc::channel::<Result<T, Status>>(capacity.max(1));
+    let overflowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let terminal_error: Arc<std::sync::Mutex<Option<Status>>> = Arc::new(std::sync::Mutex::new(None));
+    let overflowed_writer = overflowed.clone();
+    let terminal_writer = terminal_error.clone();
+    let mut producer_shutdown = shutdown.clone();
+    let producer = tokio::spawn(async move {
+        loop {
+            if *producer_shutdown.borrow() {
+                break;
+            }
+            let next = tokio::select! {
+                biased;
+                _ = async {
+                    loop {
+                        if *producer_shutdown.borrow() {
+                            return;
+                        }
+                        if producer_shutdown.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => break,
+                _ = tx.closed() => break,
+                next = source.next() => next,
+            };
+            let Some(item) = next else {
+                break;
+            };
+            if flags.is_enabled(boss_feature_flags::CLIENT_API_LIMITS_FLAG) {
+                match tx.try_send(item) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(dropped)) => {
+                        if let Err(status) = dropped {
+                            *terminal_writer.lock().expect("terminal_error lock") = Some(status);
+                        }
+                        overflowed_writer.store(true, std::sync::atomic::Ordering::Release);
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        loop {
+                            if *producer_shutdown.borrow() {
+                                return;
+                            }
+                            if producer_shutdown.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => break,
+                    sent = tx.send(item) => {
+                        if sent.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let stream = async_stream::stream! {
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            if overflowed.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = producer.await;
+                let status = terminal_error
+                    .lock()
+                    .expect("terminal_error lock")
+                    .take()
+                    .unwrap_or_else(|| {
+                        Status::resource_exhausted("stream outbound buffer exceeded; reconnect from cursor")
+                    });
+                yield Err(status);
+                break;
+            }
+            let received = tokio::select! {
+                biased;
+                _ = async {
+                    loop {
+                        if *shutdown.borrow() {
+                            return;
+                        }
+                        if shutdown.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => break,
+                item = rx.recv() => item,
+            };
+            match received {
+                Some(item) => yield item,
+                None => {
+                    let _ = producer.await;
+                    if overflowed.load(std::sync::atomic::Ordering::Acquire) {
+                        let status = terminal_error
+                            .lock()
+                            .expect("terminal_error lock")
+                            .take()
+                            .unwrap_or_else(|| {
+                                Status::resource_exhausted("stream outbound buffer exceeded; reconnect from cursor")
+                            });
+                        yield Err(status);
+                    }
+                    break;
+                }
+            }
+        }
+    };
+    Box::pin(stream)
 }
 
 #[cfg(test)]

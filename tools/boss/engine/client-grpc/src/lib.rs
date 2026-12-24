@@ -3,6 +3,7 @@
 pub mod auth_interceptor;
 mod coordinator_mapping;
 pub mod coordinator_service;
+pub mod limits;
 mod pairing_invite;
 pub mod session_service;
 pub mod tailscale;
@@ -14,7 +15,7 @@ use boss_client_auth::{
     ClientApiConfig, ClientAuthStore, ClientListenerPlan, ClientTlsSource, TlsIdentitySpec,
     load_or_create_tls_identity, load_override_tls_identity,
 };
-use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, FeatureFlagsStore};
+use boss_feature_flags::{CLIENT_API_LIMITS_FLAG, CLIENT_NETWORK_API_FLAG, FeatureFlagsStore};
 use boss_protocol_client::v1::coordinator_service_server::CoordinatorServiceServer;
 use boss_protocol_client::v1::session_service_server::SessionServiceServer;
 use coordinator_service::Coordinators;
@@ -186,33 +187,121 @@ impl ClientServer {
                 }
             });
         }
-        let auth_interceptor = ClientAuthInterceptor { store: auth, flags };
-        let sessions = Sessions::builder()
-            .auth(auth_interceptor.clone())
-            .status(status)
-            .status_watchers(status_watchers_tx)
-            .shutdown(shutdown_rx.clone())
-            .endpoint(endpoint_rx)
-            .maybe_coordinator(coordinator.clone())
-            .build();
-        let coordinators = Coordinators {
-            auth: auth_interceptor,
-            runtime: coordinator,
-            shutdown: shutdown_rx.clone(),
+        let auth_interceptor = ClientAuthInterceptor {
+            store: auth,
+            flags: flags.clone(),
         };
+        let mut limits_changes = flags.subscribe(CLIENT_API_LIMITS_FLAG);
+        // One accept task owns the listener for the process lifetime. Each
+        // tonic generation receives already-accepted connections over a channel
+        // so a reload never contends on `incoming.next()` and can take new
+        // connections while the previous generation drains.
+        let mut listener_incoming = Some(stream::select(local_incoming, remote_incoming).boxed());
+        let accept_target: Arc<std::sync::Mutex<Option<AcceptTarget>>> = Arc::new(std::sync::Mutex::new(None));
         let cleanup = path.clone();
         let task = tokio::spawn(async move {
-            let result = Server::builder()
-                .add_service(SessionServiceServer::new(sessions))
-                .add_service(CoordinatorServiceServer::new(coordinators))
-                .serve_with_incoming_shutdown(stream::select(local_incoming, remote_incoming), async move {
-                    if !*shutdown_rx.borrow() {
-                        let _ = shutdown_rx.changed().await;
+            let mut accept_task: Option<tokio::task::JoinHandle<()>> = None;
+            let mut active: Option<ActiveGeneration> = None;
+            let mut retiring: Option<ActiveGeneration> = None;
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                if let Some(rx) = &mut limits_changes {
+                    let _ = rx.borrow_and_update();
+                }
+                let active_limits = limits::ClientApiLimits::for_flags(&flags);
+                let generation = spawn_server_generation(
+                    active_limits,
+                    auth_interceptor.clone(),
+                    status.clone(),
+                    status_watchers_tx.clone(),
+                    endpoint_rx.clone(),
+                    coordinator.clone(),
+                );
+                {
+                    let mut target = accept_target.lock().expect("client gRPC accept target lock");
+                    *target = Some(AcceptTarget {
+                        tx: generation.inbox,
+                        force_close: generation.force_close.subscribe(),
+                    });
+                }
+                if let Some(incoming) = listener_incoming.take() {
+                    accept_task = Some(spawn_accept_loop(incoming, accept_target.clone(), shutdown_rx.clone()));
+                }
+                if let Some(previous) = retiring.take() {
+                    tokio::spawn(drain_generation(previous));
+                }
+                let mut gen_task = generation.task;
+                active = Some(ActiveGeneration {
+                    shutdown: generation.shutdown,
+                    force_close: generation.force_close,
+                    task: None,
+                });
+                let mut reload = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut gen_task => {
+                            if let Err(error) = result {
+                                tracing::error!(%error, "client gRPC router task panicked");
+                            }
+                            active = None;
+                            break;
+                        }
+                        _ = async {
+                            if !*shutdown_rx.borrow() {
+                                let _ = shutdown_rx.changed().await;
+                            }
+                        } => {
+                            if let Some(current) = active.as_mut() {
+                                current.task = Some(gen_task);
+                            }
+                            break;
+                        }
+                        changed = async {
+                            match &mut limits_changes {
+                                Some(rx) => rx.changed().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            match changed {
+                                Err(_) => limits_changes = None,
+                                Ok(()) => {
+                                    let next_limits = limits::ClientApiLimits::for_flags(&flags);
+                                    if next_limits != active_limits {
+                                        tracing::info!(
+                                            enabled = next_limits.is_some(),
+                                            "client_api_limits changed; reloading client gRPC server"
+                                        );
+                                        reload = true;
+                                        if let Some(mut current) = active.take() {
+                                            current.task = Some(gen_task);
+                                            retiring = Some(current);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
-                })
-                .await;
-            if let Err(error) = result {
-                tracing::error!(%error, "client gRPC router stopped");
+                }
+                if !reload || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            {
+                let mut target = accept_target.lock().expect("client gRPC accept target lock");
+                *target = None;
+            }
+            if let Some(previous) = retiring.take() {
+                drain_generation(previous).await;
+            }
+            if let Some(current) = active.take() {
+                drain_generation(current).await;
+            }
+            if let Some(accept) = accept_task.take() {
+                accept.abort();
             }
             if let Err(error) = tokio::fs::remove_file(cleanup).await {
                 tracing::warn!(%error, "remove client gRPC socket");
@@ -226,6 +315,240 @@ impl ClientServer {
             task: Some(task),
         })
     }
+}
+
+const RELOAD_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct ActiveGeneration {
+    shutdown: watch::Sender<bool>,
+    force_close: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct SpawnedGeneration {
+    shutdown: watch::Sender<bool>,
+    force_close: watch::Sender<bool>,
+    inbox: tokio::sync::mpsc::UnboundedSender<std::io::Result<CancelableConnection>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Clone)]
+struct AcceptTarget {
+    tx: tokio::sync::mpsc::UnboundedSender<std::io::Result<CancelableConnection>>,
+    force_close: watch::Receiver<bool>,
+}
+
+fn spawn_server_generation(
+    active_limits: Option<limits::ClientApiLimits>,
+    auth_interceptor: ClientAuthInterceptor,
+    status: watch::Receiver<EngineStatus>,
+    status_watchers_tx: watch::Sender<usize>,
+    endpoint_rx: watch::Receiver<Option<RemoteEndpoint>>,
+    coordinator: Option<Arc<dyn CoordinatorRuntime>>,
+) -> SpawnedGeneration {
+    let (gen_shutdown_tx, gen_shutdown_rx) = watch::channel(false);
+    let (force_close_tx, _) = watch::channel(false);
+    let (inbox_tx, mut inbox_rx) = tokio::sync::mpsc::unbounded_channel();
+    let sessions = Sessions::builder()
+        .auth(auth_interceptor.clone())
+        .status(status)
+        .status_watchers(status_watchers_tx)
+        .shutdown(gen_shutdown_rx.clone())
+        .endpoint(endpoint_rx)
+        .maybe_coordinator(coordinator.clone())
+        .build();
+    let coordinators = Coordinators {
+        auth: auth_interceptor,
+        runtime: coordinator,
+        shutdown: gen_shutdown_rx,
+    };
+    let mut session_service = SessionServiceServer::new(sessions);
+    let mut coordinator_service = CoordinatorServiceServer::new(coordinators);
+    let mut server = Server::builder();
+    if let Some(limits) = active_limits {
+        session_service = session_service
+            .max_decoding_message_size(limits.max_frame_bytes)
+            .max_encoding_message_size(limits.max_frame_bytes);
+        coordinator_service = coordinator_service
+            .max_decoding_message_size(limits.max_frame_bytes)
+            .max_encoding_message_size(limits.max_frame_bytes);
+        server = server
+            .http2_keepalive_interval(Some(limits.http2_keepalive_interval))
+            .http2_keepalive_timeout(Some(limits.http2_keepalive_timeout));
+    } else {
+        tracing::info!("client_api_limits disabled; using tonic transport defaults");
+    }
+    // tonic 0.12.3's `serve_with_incoming_shutdown` uses an unbiased `select!`
+    // over the shutdown future and `incoming.next()`. A never-ready signal
+    // keeps the generation alive until its inbox sender is dropped, which
+    // ends `gen_incoming` and is how a reload hands accepts to the replacement
+    // without waiting for old connections.
+    let gen_incoming = async_stream::stream! {
+        while let Some(item) = inbox_rx.recv().await {
+            yield item;
+        }
+    };
+    let task = tokio::spawn(async move {
+        if let Err(error) = server
+            .add_service(session_service)
+            .add_service(coordinator_service)
+            .serve_with_incoming_shutdown(gen_incoming, std::future::pending::<()>())
+            .await
+        {
+            tracing::error!(%error, "client gRPC router stopped");
+        }
+    });
+    SpawnedGeneration {
+        shutdown: gen_shutdown_tx,
+        force_close: force_close_tx,
+        inbox: inbox_tx,
+        task,
+    }
+}
+
+async fn drain_generation(mut generation: ActiveGeneration) {
+    generation.shutdown.send_replace(true);
+    let Some(mut task) = generation.task.take() else {
+        return;
+    };
+    tokio::select! {
+        _ = &mut task => {}
+        _ = tokio::time::sleep(RELOAD_DRAIN_GRACE) => {
+            tracing::warn!(
+                grace_secs = RELOAD_DRAIN_GRACE.as_secs(),
+                "client gRPC generation did not drain before deadline; force-closing remaining connections"
+            );
+            generation.force_close.send_replace(true);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut task).await;
+            task.abort();
+        }
+    }
+}
+
+struct CancelableConnection {
+    inner: transport::Connection,
+    force_close: watch::Receiver<bool>,
+    force_fut: std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
+}
+
+impl CancelableConnection {
+    fn new(inner: transport::Connection, force_close: watch::Receiver<bool>) -> Self {
+        let mut wait_rx = force_close.clone();
+        let force_fut = Box::pin(async move {
+            loop {
+                if *wait_rx.borrow() {
+                    return true;
+                }
+                if wait_rx.changed().await.is_err() {
+                    return false;
+                }
+            }
+        });
+        Self {
+            inner,
+            force_close,
+            force_fut,
+        }
+    }
+
+    fn is_force_closed(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        if *self.force_close.borrow() {
+            return true;
+        }
+        matches!(self.force_fut.as_mut().poll(cx), std::task::Poll::Ready(true))
+    }
+
+    fn closed_error() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "client gRPC server generation force-closed",
+        )
+    }
+}
+
+impl tonic::transport::server::Connected for CancelableConnection {
+    type ConnectInfo = <transport::Connection as tonic::transport::server::Connected>::ConnectInfo;
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.inner.connect_info()
+    }
+}
+
+impl tokio::io::AsyncRead for CancelableConnection {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.is_force_closed(cx) {
+            return std::task::Poll::Ready(Err(Self::closed_error()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for CancelableConnection {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.is_force_closed(cx) {
+            return std::task::Poll::Ready(Err(Self::closed_error()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.is_force_closed(cx) {
+            return std::task::Poll::Ready(Err(Self::closed_error()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.is_force_closed(cx) {
+            return std::task::Poll::Ready(Err(Self::closed_error()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+fn spawn_accept_loop(
+    mut incoming: futures::stream::BoxStream<'static, std::io::Result<transport::Connection>>,
+    target: Arc<std::sync::Mutex<Option<AcceptTarget>>>,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                item = incoming.next() => {
+                    let Some(item) = item else {
+                        break;
+                    };
+                    let Some(current) = target
+                        .lock()
+                        .expect("client gRPC accept target lock")
+                        .clone()
+                    else {
+                        continue;
+                    };
+                    let wrapped = item.map(|conn| CancelableConnection::new(conn, current.force_close.clone()));
+                    let _ = current.tx.send(wrapped);
+                }
+            }
+        }
+    })
 }
 
 pub(crate) async fn bind_remote(

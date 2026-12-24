@@ -682,6 +682,7 @@ dependencies = [
  "futures",
  "hyper-util",
  "libc",
+ "prost",
  "serde_json",
  "tempfile",
  "tokio",

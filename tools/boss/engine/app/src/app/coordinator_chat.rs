@@ -484,11 +484,16 @@ impl ServerState {
         self.stop_coordinator_instance_locked(instance_id, &id_str).await
     }
 
-    async fn stop_coordinator_instance_locked(
+    pub(super) async fn stop_coordinator_instance_locked(
         &self,
         instance_id: &CoordinatorInstanceId,
         id_str: &str,
     ) -> anyhow::Result<()> {
+        // Detach the live ChatService and clear the secondary pane PID before
+        // fallible tmux teardown so explicit stop / revocation revokes
+        // coordinator authority immediately even when tmux is unavailable.
+        // Callers that want to abort before detaching (such as the idle reaper)
+        // must preflight the DB record and tmux first.
         self.clear_coordinator_chat_service_for_instance(id_str).await;
         self.set_secondary_coordinator_pid(id_str, None);
         let Some(record) = self.work_db.coordinator_tmux_record_for_instance(id_str)? else {
@@ -945,6 +950,11 @@ impl ServerState {
         service: ChatService,
         _lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
     ) {
+        self.coordinator
+            .pending_secondary_teardown
+            .lock()
+            .expect("pending_secondary_teardown lock")
+            .remove(instance_id);
         let generation_id = service.generation_id().to_owned();
         let (previous_service, previous_forwarder) = {
             let mut registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
