@@ -4,7 +4,7 @@ pub const COORDINATOR_THREAD_FOLLOWUP_CLASSIFIER_FLAG: &str = "coordinator_threa
 pub const RANK: u32 = 464;
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: COORDINATOR_THREAD_FOLLOWUP_CLASSIFIER_FLAG,
-    description: "Run the detached utility-model pass that attaches unlinked owner follow-ups to existing coordinator threads, promotes earlier one-shot turns into follow-up threads, and polishes generic subagent thread titles. DEFAULT ON. Turning off stops only these model calls; deterministic thread attribution, history, filtering, and CLI verbs keep working.",
+    description: "Run the detached utility-model pass that attaches unlinked owner follow-ups to existing coordinator threads, promotes earlier one-shot turns into follow-up threads, and names new coordinator threads carrying a `seed` title. DEFAULT ON. Turning off stops only these model calls; deterministic thread attribution, history, filtering, and CLI verbs keep working.",
     category: "coordinator",
     default_enabled: true,
     capability_id: None,

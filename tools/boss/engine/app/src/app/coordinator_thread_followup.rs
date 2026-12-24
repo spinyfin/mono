@@ -75,7 +75,7 @@ pub(super) struct Work {
     pub(super) turns: Vec<PendingTurn>,
     /// Subagent threads that still carry a generic seed title.
     pub(super) titles: Vec<String>,
-    titles_memory: Option<Arc<TitleMutex<TitleMemory>>>,
+    titles_memory: Option<Arc<TitleMutex<SeedTitleMemory>>>,
 }
 
 impl Work {
@@ -110,7 +110,7 @@ impl Work {
 
     fn settle_title(&self, id: &str) {
         if let Some(memory) = &self.titles_memory {
-            let mut titles = memory.lock().unwrap();
+            let mut titles = memory.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             titles.inflight.remove(id);
             titles.done.insert(id.to_owned());
         }
@@ -118,7 +118,11 @@ impl Work {
 
     fn defer_title(&self, id: &str) {
         if let Some(memory) = &self.titles_memory {
-            memory.lock().unwrap().inflight.remove(id);
+            memory
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .inflight
+                .remove(id);
         }
     }
 }
@@ -126,7 +130,7 @@ impl Work {
 /// One-time seed-title polish: `done` is applied or settled, `inflight` is
 /// queued or currently calling the model.
 #[derive(Debug, Default)]
-struct TitleMemory {
+pub(super) struct SeedTitleMemory {
     done: BTreeSet<String>,
     inflight: BTreeSet<String>,
 }
@@ -136,7 +140,7 @@ struct TitleMemory {
 #[derive(Debug, Default)]
 pub(super) struct Tracker {
     classified: BTreeSet<String>,
-    titles: Arc<TitleMutex<TitleMemory>>,
+    titles: Arc<TitleMutex<SeedTitleMemory>>,
 }
 
 /// Whether a seed-title polish consumed the one-time attempt.
@@ -263,6 +267,38 @@ pub(super) fn spawn(state: &Arc<ServerState>, work: Work) {
     }
     let state = state.clone();
     boss_task_scope::spawn(async move { run(&state, work).await });
+}
+
+/// Queue detached naming for any `seed` threads reaching the publish chokepoint.
+/// Sharing `state.coordinator.seed_titles` ensures each thread is named once
+/// per in-flight attempt across history archival, work reconciliation, notices,
+/// and startup import.
+pub(super) fn queue_seed_titles(state: &ServerState, thread_ids: Vec<String>) {
+    if thread_ids.is_empty() || !coordinator_threads::enabled(state) {
+        return;
+    }
+    let Some(arc_state) = state._self_weak.upgrade() else {
+        return;
+    };
+    let memory = state.coordinator.seed_titles.clone();
+    let queued = {
+        let mut titles = memory.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        thread_ids
+            .into_iter()
+            .filter(|id| !titles.done.contains(id) && titles.inflight.insert(id.clone()))
+            .collect::<Vec<_>>()
+    };
+    if queued.is_empty() {
+        return;
+    }
+    spawn(
+        &arc_state,
+        Work {
+            turns: Vec::new(),
+            titles: queued,
+            titles_memory: Some(memory),
+        },
+    );
 }
 
 /// Run every classification and title polish in `work`, one after another.
@@ -634,10 +670,10 @@ fn finish(
     })
 }
 
-async fn seed_title_inputs(state: &ServerState, thread_id: &str) -> Option<(String, Vec<TurnExcerpt>)> {
+async fn seed_title_inputs(state: &ServerState, thread_id: &str) -> Result<Option<(String, Vec<TurnExcerpt>)>> {
     let db = state.work_db.clone();
     let id = thread_id.to_owned();
-    match tokio::task::spawn_blocking(move || -> Result<Option<(String, Vec<TurnExcerpt>)>> {
+    tokio::task::spawn_blocking(move || -> Result<Option<(String, Vec<TurnExcerpt>)>> {
         let Some(thread) = db.get_coordinator_thread(&id)? else {
             return Ok(None);
         };
@@ -652,17 +688,7 @@ async fn seed_title_inputs(state: &ServerState, thread_id: &str) -> Option<(Stri
         Ok(Some((thread.title, excerpts)))
     })
     .await
-    {
-        Ok(Ok(value)) => value,
-        Ok(Err(err)) => {
-            tracing::warn!(?err, thread = %thread_id, "could not read seed thread title");
-            None
-        }
-        Err(err) => {
-            tracing::warn!(?err, thread = %thread_id, "seed thread title read task failed");
-            None
-        }
-    }
+    .map_err(anyhow::Error::new)?
 }
 
 async fn store_seed_title(
@@ -689,8 +715,13 @@ async fn store_seed_title(
 /// credential, with the classifier flag off, or on a failed model call, the
 /// fallback title is settled as `work_item` so the thread does not stay hidden.
 async fn refine_title(state: &Arc<ServerState>, thread_id: &str) -> TitlePolish {
-    let Some((current, excerpts)) = seed_title_inputs(state, thread_id).await else {
-        return TitlePolish::Consumed;
+    let (current, excerpts) = match seed_title_inputs(state, thread_id).await {
+        Ok(Some(inputs)) => inputs,
+        Ok(None) => return TitlePolish::Consumed,
+        Err(err) => {
+            tracing::warn!(?err, thread = %thread_id, "could not read seed thread title");
+            return TitlePolish::Deferred;
+        }
     };
     if excerpts.is_empty() {
         return TitlePolish::Deferred;

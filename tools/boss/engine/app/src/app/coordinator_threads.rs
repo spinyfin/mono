@@ -31,6 +31,15 @@ pub(super) fn filing_resolution_enabled(state: &ServerState) -> bool {
             .is_enabled(boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG)
 }
 
+/// Whether unsettled `seed` threads are withheld from clients until naming
+/// settles them as `utility_refined` or `work_item`.
+pub(super) fn hide_until_named_enabled(state: &ServerState) -> bool {
+    enabled(state)
+        && state
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_THREAD_HIDE_UNTIL_NAMED_FLAG)
+}
+
 /// Clear finished and inactive threads, and trim history, once a minute.
 pub(super) fn spawn_lifecycle_sweep(state: &Arc<ServerState>) -> tokio::task::JoinHandle<()> {
     use boss_engine_runtime::thread_lifecycle_sweep::{DEFAULT_INTERVAL, ThreadLifecycleSweep, spawn_loop};
@@ -68,14 +77,26 @@ pub(super) async fn publish_changes(state: &ServerState, changes: Changes) {
     }
 }
 
-/// An empty push still tells clients whether threads are enabled. Unsettled
-/// `seed` threads are withheld until the detached naming pass settles them, so
-/// clients never display a placeholder name and archival never waits on a model
-/// call.
+/// An empty push still tells clients whether threads are enabled. Any `seed`
+/// thread reaching this chokepoint is queued for detached naming; while
+/// `coordinator_thread_hide_until_named` is enabled, `seed` threads are withheld
+/// from the pushed list until naming settles them so clients never display a
+/// placeholder name and archival never waits on a model call.
 async fn push(state: &ServerState, mut changes: Changes) {
     let threads_enabled = enabled(state);
     if threads_enabled {
-        changes.threads.retain(|thread| thread.title_source != "seed");
+        let seed_ids = changes
+            .threads
+            .iter()
+            .filter(|thread| thread.title_source == "seed")
+            .map(|thread| thread.id.clone())
+            .collect::<Vec<_>>();
+        if !seed_ids.is_empty() {
+            super::coordinator_thread_followup::queue_seed_titles(state, seed_ids);
+        }
+        if hide_until_named_enabled(state) {
+            changes.threads.retain(|thread| thread.title_source != "seed");
+        }
     }
     let generation = state
         .coordinator
@@ -118,6 +139,7 @@ pub(super) fn list(
     product: Option<&str>,
     include_closed: bool,
     search: Option<&str>,
+    hide_until_named: bool,
 ) -> Result<Vec<CoordinatorThreadSummary>> {
     let Some(product) = product else {
         return Ok(Vec::new());
@@ -125,7 +147,7 @@ pub(super) fn list(
     Ok(db
         .list_coordinator_threads(Some(product), include_closed, search, 500)?
         .into_iter()
-        .filter(|thread| thread.title_source != "seed")
+        .filter(|thread| !hide_until_named || thread.title_source != "seed")
         .collect())
 }
 
@@ -166,6 +188,7 @@ pub(super) async fn handle(state: &Arc<ServerState>, operation: &CoordinatorChat
                 product_id.as_deref().or(selected.as_deref()),
                 include_closed,
                 search.as_deref(),
+                hide_until_named_enabled(&state_for_db),
             ),
             Op::CloseThread { thread_id } => Ok(vec![db.set_coordinator_thread_closed(&thread_id, true, now_ms())?]),
             Op::ReopenThread { thread_id } => {
@@ -218,7 +241,13 @@ pub(super) async fn hydrate(
             return Ok((Vec::new(), Vec::new()));
         }
         Ok::<_, anyhow::Error>((
-            list(&state.work_db, product.as_deref(), true, None)?,
+            list(
+                &state.work_db,
+                product.as_deref(),
+                true,
+                None,
+                hide_until_named_enabled(&state),
+            )?,
             state.work_db.coordinator_chat_item_thread_tags(&ids)?,
         ))
     })

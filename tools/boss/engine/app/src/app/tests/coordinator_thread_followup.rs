@@ -566,16 +566,22 @@ async fn seed_titles_are_hidden_from_list_while_naming_is_in_flight() {
     });
     entered.notified().await;
 
-    let during = coordinator_threads::list(&state.work_db, Some(&product), true, None).unwrap();
+    let during = coordinator_threads::list(&state.work_db, Some(&product), true, None, true).unwrap();
     assert!(
         during.is_empty(),
         "unsettled seed thread must not be listed while naming is in flight: {during:?}"
+    );
+    let shown_when_disabled = coordinator_threads::list(&state.work_db, Some(&product), true, None, false).unwrap();
+    assert_eq!(
+        shown_when_disabled.len(),
+        1,
+        "seed thread must be listed immediately when hide_until_named is disabled"
     );
 
     release.notify_one();
     naming.await.unwrap();
 
-    let after = coordinator_threads::list(&state.work_db, Some(&product), true, None).unwrap();
+    let after = coordinator_threads::list(&state.work_db, Some(&product), true, None, true).unwrap();
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].title, "Option B retry policy");
     assert_eq!(after[0].title_source, "utility_refined");
@@ -598,7 +604,7 @@ async fn new_seed_titles_fall_back_to_the_work_item_name_without_a_model_credent
     let stored = state.work_db.get_coordinator_thread("thr_seed").unwrap().unwrap();
     assert_eq!(stored.title, "Retry uploads");
     assert_eq!(stored.title_source, "work_item");
-    let listed = coordinator_threads::list(&state.work_db, Some(&product), true, None).unwrap();
+    let listed = coordinator_threads::list(&state.work_db, Some(&product), true, None, true).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].title, "Retry uploads");
 }
@@ -847,4 +853,136 @@ async fn tracker_stops_at_stale_spans_and_prunes_classified_ids() {
         vec![turn_uid(2)],
         "dropping a turn from the snapshot prunes its classified id"
     );
+}
+
+#[tokio::test]
+async fn startup_import_sweeps_preexisting_seed_rows() {
+    let (state, _dir) = state_with(Arc::new(KeylessModel));
+    let product = product(&state);
+    let turn = SeedTurn::new(1, "Investigate flaky cache test", "Looking into it.");
+    seed_history(&state, &product, std::slice::from_ref(&turn));
+    // Pre-existing seed row with no exchanges settles immediately.
+    save_thread(&state, &product, "thr_seed_empty", "Empty seed", Trigger::Subagent);
+    // Pre-existing seed row with an exchange is published and queued through the
+    // chokepoint, settling to its fallback name without a credential.
+    save_thread(
+        &state,
+        &product,
+        "thr_seed_with_turn",
+        "Cache flakiness",
+        Trigger::WorkItem,
+    );
+    state
+        .work_db
+        .tag_coordinator_thread_turn("thr_seed_with_turn", &turn_uid(1), "engine_work_item", BASE_MS)
+        .unwrap();
+
+    assert!(
+        coordinator_threads::list(&state.work_db, Some(&product), true, None, true)
+            .unwrap()
+            .is_empty(),
+        "seed rows are hidden while hide_until_named is enabled"
+    );
+
+    super::super::coordinator_history::run_startup_history_import(&state, true)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let listed = coordinator_threads::list(&state.work_db, Some(&product), true, None, true).unwrap();
+            if listed.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("startup import must settle all pre-existing seed rows");
+
+    let empty = state.work_db.get_coordinator_thread("thr_seed_empty").unwrap().unwrap();
+    assert_eq!(
+        (empty.title.as_str(), empty.title_source.as_str()),
+        ("Empty seed", "work_item")
+    );
+    let with_turn = state
+        .work_db
+        .get_coordinator_thread("thr_seed_with_turn")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (with_turn.title.as_str(), with_turn.title_source.as_str()),
+        ("Cache flakiness", "work_item")
+    );
+}
+
+#[tokio::test]
+async fn publish_chokepoint_queues_and_settles_seed_thread_from_work_reconciliation() {
+    let server = replying(r#"{"title":"Queued investigation topic"}"#).await;
+    let (state, _dir) = state_for(&server);
+    let product = product(&state);
+    let turn = SeedTurn::new(1, "Investigate the cache timeout", "Filed it.");
+    seed_history(&state, &product, std::slice::from_ref(&turn));
+    let chore = state
+        .work_db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product)
+                .name("Queued investigation")
+                .build(),
+        )
+        .unwrap();
+    state
+        .work_db
+        .record_coordinator_latent_work(&turn_uid(1), std::slice::from_ref(&chore.id))
+        .unwrap();
+    let question = serde_json::to_string(&boss_protocol::OperatorQuestion {
+        text: "Should this retry?".into(),
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+        explanation: "Choose whether to retry.".into(),
+    })
+    .unwrap();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions (id,work_item_id,question_json,status,created_at)
+             VALUES ('question-followup',?1,?2,'open','2026-12-24')",
+            [chore.id.as_str(), question.as_str()],
+        )
+        .unwrap();
+
+    let changes = boss_coordinator_thread_reconciler::reconcile_work_with_notice_policy(
+        &state.work_db,
+        std::slice::from_ref(&chore.id),
+        BASE_MS + 1000,
+        true,
+        false,
+    )
+    .unwrap();
+    let created_id = format!("thr_followup_{}", chore.id);
+    assert!(
+        changes
+            .threads
+            .iter()
+            .any(|t| t.id == created_id && t.title_source == "seed")
+    );
+
+    coordinator_threads::publish_changes(&state, changes).await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let thread = state.work_db.get_coordinator_thread(&created_id).unwrap().unwrap();
+            if thread.title_source != "seed" {
+                assert_eq!(thread.title, "Queued investigation topic");
+                assert_eq!(thread.title_source, "utility_refined");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("publish chokepoint must queue and settle work-reconciled seed threads");
+    assert_eq!(server.calls(), 1);
 }

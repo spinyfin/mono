@@ -160,6 +160,10 @@ pub(super) struct CoordinatorState {
     /// True while a coalesced work-change task is scheduled or running.
     #[builder(default)]
     pub(super) work_change_scheduled: Arc<AtomicBool>,
+    /// Shared tracker for one-time detached naming of `seed` coordinator threads
+    /// queued from the publish chokepoint.
+    #[builder(default)]
+    pub(super) seed_titles: Arc<StdMutex<super::coordinator_thread_followup::SeedTitleMemory>>,
 }
 
 impl Default for CoordinatorState {

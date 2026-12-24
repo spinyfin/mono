@@ -4,8 +4,6 @@
 //! They hold no policy: the engine decides which turns to classify and what to
 //! do with the answer.
 use super::*;
-use anyhow::Context;
-use boss_protocol::{CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageRole};
 
 /// A redacted owner/coordinator exchange from `coordinator_history_turns`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,40 +65,15 @@ impl WorkDb {
         .map_err(Into::into)
     }
 
-    /// One stored turn, for naming a thread from the conversation that opened
-    /// it. `None` when the turn is not archived.
-    pub fn coordinator_turn_excerpt(&self, turn_uid: &str) -> Result<Option<CoordinatorTurnExcerpt>> {
-        self.connect()?
-            .prepare(&format!(
-                "SELECT {TURN_COLUMNS} FROM coordinator_history_turns t WHERE t.turn_uid = ?1"
-            ))?
-            .query_row([turn_uid], map_turn)
-            .optional()
-            .map_err(Into::into)
-    }
-
-    /// The owner's full stored message text for a turn, with line breaks
-    /// intact. `owner_excerpt` is whitespace-collapsed and capped for history
-    /// display, so naming must read the operator message items instead.
-    pub fn coordinator_turn_owner_text(&self, turn_uid: &str) -> Result<String> {
+    /// Ids of every coordinator thread still carrying a `seed` placeholder title.
+    pub fn coordinator_seed_thread_ids(&self) -> Result<Vec<String>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT item_json FROM coordinator_history_items
-             WHERE turn_uid = ?1 ORDER BY item_seq ASC, item_uid ASC",
-        )?;
-        let rows = stmt.query_map([turn_uid], |row| row.get::<_, String>(0))?;
-        let mut messages = Vec::new();
-        for row in rows {
-            let json = row?;
-            let item: CoordinatorChatItem = serde_json::from_str(&json)
-                .with_context(|| format!("decoding coordinator_history_items.item_json for turn {turn_uid}"))?;
-            if let CoordinatorChatItemKind::Message(message) = item.kind
-                && message.role == CoordinatorChatMessageRole::Operator
-            {
-                messages.push(message.text);
-            }
-        }
-        Ok(messages.join("\n"))
+        conn.prepare(
+            "SELECT id FROM coordinator_threads WHERE title_source='seed' ORDER BY last_activity_at DESC, id DESC",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(Into::into)
     }
 
     /// Exchanges already tagged to a thread, ignoring notices. Newest first
