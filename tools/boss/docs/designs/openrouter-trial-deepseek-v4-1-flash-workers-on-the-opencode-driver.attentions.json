@@ -1,21 +1,6 @@
 [
   {
     "question_type": "yes_no",
-    "prompt": "Approve giving OpenRouter its traffic share as a trial flag (off by default, 5% of new implementation and revision work when on, plus hand-pinned tasks) rather than as an eighth slider in the traffic split and Settings? No means the eighth share has to be designed and built before the trial can start: about 30 more files across the engine, bossctl and the app, in a plan of its own.",
-    "anchor": "scope-vs-the-ask"
-  },
-  {
-    "question_type": "yes_no",
-    "prompt": "Approve a worker limit for OpenRouter that is 1 from the first launch and is raised only by you (1 to 8) by editing one line in the engine's settings file and restarting the engine, with no automatic step-up and no command or Settings control during the trial? No means an automatic step-up like Bedrock's, with its own separate state, is built for the trial.",
-    "anchor": "scope-vs-the-ask"
-  },
-  {
-    "question_type": "yes_no",
-    "prompt": "Approve building the trial as seven PRs rather than the 2 to 4 first expected? The work is about 8,300 changed lines and a PR here is limited to 1,500, so six is the least possible. No means the plan is cut to four PRs by dropping the trial traffic share (hand-pinned tasks only, so no comparison group), the cost and 429 figures in the Token Usage window, Bedrock's request counts for the comparison, and the live-check script.",
-    "anchor": "scope-vs-the-ask"
-  },
-  {
-    "question_type": "yes_no",
     "prompt": "Approve the initial provider list for DeepSeek V4.1 Flash: Morph, Doubleword, Parasail, DeepInfra and Cohere, each on its fp8 endpoint, all listed by OpenRouter as zero data retention? No means the list is revised before the driver is built; the design's table shows the candidates that were left out and why.",
     "anchor": "provider-preferences-and-the-approved-list"
   }
