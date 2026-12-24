@@ -375,7 +375,9 @@ Two numbers govern how many Bedrock workers run at once:
   Set it in Settings → Engine → Driver Traffic, beside the Bedrock share, or
   with `bossctl dispatch bedrock-concurrency --set <n>`. Without `--set` the
   command prints the maximum, active workers, current limit and last throttle
-  signal; add `--json` for structured output.
+  signal; add `--json` for structured output, which also has the current
+  window's `probe_active_secs`, `probe_admitted_requests` and
+  `probe_throttled_attempts`.
 - **Current limit** is what dispatch enforces. It starts at **1** and the
   default-on `bedrock_adaptive_concurrency` controller steps it up toward the
   maximum only after at least 30 active minutes at the limit covering at least
@@ -388,6 +390,11 @@ because the worker holds its slot throughout. Time between prompts, and time
 with no Bedrock worker, does not count, and neither does time with fewer
 workers running than the limit.
 
+Active time and requests are credited together: time since the last response is
+added when the next one arrives, and is dropped if the run ends first. A run
+that has ended earns nothing more, even if its process or session is still
+there. A stored window that has active time but no requests is discarded.
+
 Progress is stored, so it survives an engine restart. Requests a worker makes
 while the engine is down are counted once the worker is re-adopted, with at
 most 30 seconds of active time after each response. A run that ends while the
@@ -398,7 +405,10 @@ completed window ever raises the limit.
 A window that completes without raising the limit starts again from zero. The
 engine log then has a "Bedrock step-up window completed without raising the
 limit" line with the admitted and throttled requests, the throttled share and
-the reason.
+the reason. When progress is discarded or used up for any other cause, such as
+a throttling storm or a raised limit, the line is "Bedrock step-up window
+reset", with the window's counters and the reason. Both are logged at info,
+which the engine records by default.
 
 So the current limit can stay below the maximum when throttling is heavy.
 When the limiter was designed, 9.4–14.5% of a single worker's requests were

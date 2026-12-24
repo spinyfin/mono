@@ -21,7 +21,11 @@ pub(crate) struct Activity {
 
 impl Activity {
     pub(crate) fn has_data(&self) -> bool {
-        self.occupancy > 0 && (self.active_ms > 0 || self.admitted > 0 || self.throttled > 0)
+        self.occupancy > 0 && (self.active_ms > 0 || self.has_requests())
+    }
+
+    pub(crate) fn has_requests(&self) -> bool {
+        self.admitted > 0 || self.throttled > 0
     }
 
     /// Activity of a poll whose active time was measured by the clock.

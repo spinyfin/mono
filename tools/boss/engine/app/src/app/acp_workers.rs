@@ -264,13 +264,18 @@ impl AcpWorkerRegistry {
             .collect()
     }
 
-    /// Run ids of throttle-telemetry workers with a prompt turn in flight.
+    /// Run ids of throttle-telemetry workers with a prompt turn in flight. A
+    /// controller that lost its host keeps its unanswered prompt, so only a
+    /// connected one counts.
     pub(crate) fn throttle_executing(&self) -> Vec<String> {
         self.entries
             .lock()
             .expect("acp worker registry mutex poisoned")
             .iter()
-            .filter(|(_, entry)| entry.launch.throttle_events_path().is_some() && entry.controller.is_busy())
+            .filter(|(_, entry)| {
+                let status = entry.controller.status();
+                entry.launch.throttle_events_path().is_some() && status.connected && status.busy
+            })
             .map(|(id, _)| id.clone())
             .collect()
     }

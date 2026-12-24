@@ -92,3 +92,107 @@ fn routing_hides_progress_at_the_maximum() {
     assert_eq!(status.limit, status.max_limit);
     assert!(status.progress_line().is_none());
 }
+
+fn stored_window(db: &WorkDb, active_ms: u64, admitted: u64, throttled: u64) {
+    let state = StoredBedrockLimit {
+        limit: 1,
+        probe: BedrockProbeWindow {
+            probe_active_ms: active_ms,
+            probe_admitted_requests: admitted,
+            probe_throttled_attempts: throttled,
+        },
+        ..StoredBedrockLimit::default()
+    };
+    store_bedrock_state(&db.connect().unwrap(), &state).unwrap();
+}
+
+fn observe(db: &WorkDb, active_ms: u64, admitted: u64) -> BedrockThrottleUpdate {
+    db.observe_bedrock_throttle(
+        &BedrockActivitySample::builder()
+            .active_occupancy(1)
+            .active_ms(active_ms)
+            .admitted_requests(admitted)
+            .build(),
+        1000,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_stored_window_with_time_but_no_requests_is_not_credited() {
+    let log = crate::test_support::log_capture::install();
+    let (_dir, db) = open_db();
+    // An odd number of seconds, because the captured log is shared.
+    stored_window(&db, 1_913_000, 0, 0);
+    let read = || bedrock_limit_status(&db.connect().unwrap()).unwrap().unwrap();
+    assert_eq!(read().probe_active_secs, Some(0));
+
+    // The requests alone no longer raise the limit; the time must be earned too.
+    let requests_only = observe(&db, 60_000, 100);
+    assert!(!requests_only.limit_changed);
+    assert_eq!(requests_only.status.probe_active_secs, 60);
+    assert_eq!(requests_only.status.probe_admitted_requests, 100);
+    assert!(observe(&db, 1_740_000, 1).limit_changed);
+
+    let log = String::from_utf8_lossy(&log.lock()).into_owned();
+    let resets: Vec<_> = log.lines().filter(|line| line.contains("active_secs=1913")).collect();
+    assert_eq!(resets.len(), 1, "{resets:?}");
+    assert!(resets[0].contains("INFO"), "{resets:?}");
+    assert!(resets[0].contains("Bedrock step-up window reset"), "{resets:?}");
+    assert!(resets[0].contains("active time but no requests"), "{resets:?}");
+}
+
+#[test]
+fn a_stored_window_with_requests_carries_over() {
+    let (_dir, db) = open_db();
+    stored_window(&db, 1_200_000, 60, 1);
+    let status = observe(&db, 60_000, 5).status;
+    assert_eq!((status.probe_active_secs, status.probe_admitted_requests), (1_260, 65));
+}
+
+#[test]
+fn time_without_requests_never_starts_a_window() {
+    let (_dir, db) = open_db();
+    assert_eq!(observe(&db, 1_800_000, 0).status.probe_active_secs, 0);
+    assert!(!observe(&db, 0, 100).limit_changed);
+}
+
+#[test]
+fn every_reset_is_logged_with_its_reason() {
+    let log = crate::test_support::log_capture::install();
+    let (_dir, db) = open_db();
+    stored_window(&db, 611_000, 7, 0);
+    db.observe_bedrock_throttle(
+        &BedrockActivitySample::builder()
+            .active_occupancy(1)
+            .storm_active(true)
+            .storm_evidence("a request hit 5 consecutive HTTP 429s")
+            .build(),
+        1000,
+    )
+    .unwrap();
+    stored_window(&db, 1_799_000, 211, 0);
+    assert!(observe(&db, 18_000, 1).limit_changed);
+    let log = String::from_utf8_lossy(&log.lock()).into_owned();
+    for (counts, reason) in [
+        ("active_secs=611 admitted_requests=7", "a throttling signal arrived"),
+        ("active_secs=1817 admitted_requests=212", "raised the limit"),
+    ] {
+        let line = log.lines().find(|line| line.contains(counts)).expect(counts);
+        assert!(line.contains("INFO") && line.contains(reason), "{line}");
+    }
+}
+
+#[test]
+fn disabling_request_confirmation_preserves_and_accumulates_time_only_windows() {
+    let (_dir, db) = open_db();
+    db.set_metadata(boss_feature_flags::BEDROCK_REQUEST_CONFIRMED_CREDITING_FLAG, "false")
+        .unwrap();
+    stored_window(&db, 1_200_000, 0, 0);
+    assert_eq!(db.bedrock_concurrency_status().unwrap().probe_active_secs, 1200);
+    assert_eq!(observe(&db, 600_000, 0).status.probe_active_secs, 1800);
+    assert!(observe(&db, 0, 100).limit_changed);
+    db.set_metadata(boss_feature_flags::BEDROCK_REQUEST_CONFIRMED_CREDITING_FLAG, "true")
+        .unwrap();
+    assert_eq!(observe(&db, 600_000, 0).status.probe_active_secs, 0);
+}

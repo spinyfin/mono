@@ -8,6 +8,8 @@ use boss_engine_utils::epoch_time::NowGuard;
 use super::*;
 use crate::app::test_api::TestServer;
 
+mod run_end;
+
 /// 2026-12-23 00:00 CET, the day the traffic was recorded.
 const DAY_START_S: i64 = 1_797_980_400;
 /// Coarser than the production two seconds, to keep a day's replay short.
