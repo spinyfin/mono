@@ -346,6 +346,7 @@ def authorized(policy, canonical, overwrite=None):
 # and post-check background actions are outside scope; untrusted agents would
 # need runtime enforcement. See tools/boss/docs/designs/
 # antigravity-driver-fourth-driver-google-gemini-cli.md#hook-adapter-fail-closed-on-anything-unrecognised.
+# FEATURE_FLAG_READER_FRAGMENT
 # REVIEWER_BLOCKED_FRAGMENT
 # COMMAND_TOKENIZER_FRAGMENT
 # NESTED_SHELL_BODIES_FRAGMENT

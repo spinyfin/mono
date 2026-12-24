@@ -373,12 +373,14 @@ def has_substitution(command):
     return False
 
 
+SHELL_NOEXEC_AND_LITERAL_FOR_FLAG = "shell_noexec_and_literal_for"
 MAX_FOR_ITEMS = 32
 MAX_TOTAL_FOR_EXPANSIONS = 32
 MAX_FOR_DEPTH = 1
 _SAFE_BARE_CHAR_RE = re.compile(r"^[A-Za-z0-9_./:@=,+%-]$")
 _SAFE_UNQUOTED_CHAR_RE = re.compile(r"^[A-Za-z0-9_./:@=,+%${}*?\[\]~-]$")
-_REDIR_TOKEN_RE = re.compile(r"^((?:[0-9]+|&)?(?:>\||>>?|<>|<<-?|<))(.*)$")
+_REDIR_TOKEN_RE = re.compile(r"^((?:[0-9]+|&)?(?:>\||>>?|<>|<<<|<<-?|<))(.*)$")
+_UNQUOTED_REDIR_OP_RE = re.compile(r">(?:\||>|&(?:[0-9]+|-)?)?|<(?:<<|<-|<|>|&(?:[0-9]+|-)?)?")
 
 
 def _is_unquoted_keyword(group, word, index=0):
@@ -399,9 +401,9 @@ def _check_for_var_name(name, lit):
             "for loop variable name %r must be a plain identifier; "
             "use for NAME in word1 word2; do ...; done or run the commands separately" % (name,)
         )
-    if DYNAMIC_NAME_RE.fullmatch(name) or name in EXPORTED_PATH_VARS:
+    if DYNAMIC_NAME_RE.fullmatch(name) or name in EXPORTED_PATH_VARS or name == "IFS":
         fail_closed(
-            "for loop variable %r cannot shadow a dynamic or engine-provided path variable; "
+            "for loop variable %r cannot shadow IFS or a dynamic or engine-provided path variable; "
             "pick a different name or run the commands separately" % (name,)
         )
 
@@ -450,20 +452,32 @@ def _emit_token_parts(parts):
             out.append('"' + segment.replace("\\", "\\\\").replace('"', '\\"') + '"')
         else:
             buf = []
-            for ch in segment:
+            seg_index = 0
+            while seg_index < len(segment):
+                ch = segment[seg_index]
                 if _SAFE_UNQUOTED_CHAR_RE.match(ch):
                     buf.append(ch)
-                else:
+                    seg_index += 1
+                    continue
+                redir_match = _UNQUOTED_REDIR_OP_RE.match(segment, seg_index)
+                if redir_match:
                     if buf:
                         out.append("".join(buf))
                         buf = []
-                    out.append("'" + ch.replace("'", "'\\''") + "'")
+                    out.append(redir_match.group(0))
+                    seg_index = redir_match.end()
+                    continue
+                if buf:
+                    out.append("".join(buf))
+                    buf = []
+                out.append("'" + ch.replace("'", "'\\''") + "'")
+                seg_index += 1
             if buf:
                 out.append("".join(buf))
     return "".join(out) if out else "''"
 
 
-def _expand_for_token_parts(token, lit, var_name, value):
+def _expand_for_token_parts(token, lit, var_name, value, ifs_modified=False):
     if var_name is None:
         return [(ch, flag) for ch, flag in zip(token, lit)]
     parts = []
@@ -477,12 +491,25 @@ def _expand_for_token_parts(token, lit, var_name, value):
                 if close != -1:
                     inner = token[index + 2 : close]
                     if inner == var_name:
-                        if flag is False and any(c.isspace() or c in "*?[" for c in value):
-                            fail_closed(
-                                "unquoted $%s in for loop would word-split or glob-expand value %r; "
-                                'quote it as "$%s" or avoid whitespace/glob characters'
-                                % (var_name, value, var_name)
-                            )
+                        if flag is False:
+                            if value == "":
+                                fail_closed(
+                                    "unquoted $%s in for loop expands to an empty value and would be dropped by bash; "
+                                    'quote it as "$%s" or remove the empty word'
+                                    % (var_name, var_name)
+                                )
+                            if ifs_modified:
+                                fail_closed(
+                                    "unquoted $%s in for loop cannot be inspected when IFS is modified; "
+                                    'quote it as "$%s" or avoid changing IFS'
+                                    % (var_name, var_name)
+                                )
+                            if any(c.isspace() or c in "*?[" for c in value):
+                                fail_closed(
+                                    "unquoted $%s in for loop would word-split or glob-expand value %r; "
+                                    'quote it as "$%s" or avoid whitespace/glob characters'
+                                    % (var_name, value, var_name)
+                                )
                         parts.append((value, True))
                         index = close + 1
                         continue
@@ -495,12 +522,25 @@ def _expand_for_token_parts(token, lit, var_name, value):
             else:
                 match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", token[index + 1 :])
                 if match and match.group(0) == var_name:
-                    if flag is False and any(c.isspace() or c in "*?[" for c in value):
-                        fail_closed(
-                            "unquoted $%s in for loop would word-split or glob-expand value %r; "
-                            'quote it as "$%s" or avoid whitespace/glob characters'
-                            % (var_name, value, var_name)
-                        )
+                    if flag is False:
+                        if value == "":
+                            fail_closed(
+                                "unquoted $%s in for loop expands to an empty value and would be dropped by bash; "
+                                'quote it as "$%s" or remove the empty word'
+                                % (var_name, var_name)
+                            )
+                        if ifs_modified:
+                            fail_closed(
+                                "unquoted $%s in for loop cannot be inspected when IFS is modified; "
+                                'quote it as "$%s" or avoid changing IFS'
+                                % (var_name, var_name)
+                            )
+                        if any(c.isspace() or c in "*?[" for c in value):
+                            fail_closed(
+                                "unquoted $%s in for loop would word-split or glob-expand value %r; "
+                                'quote it as "$%s" or avoid whitespace/glob characters'
+                                % (var_name, value, var_name)
+                            )
                     parts.append((value, True))
                     index += 1 + len(var_name)
                     continue
@@ -509,7 +549,7 @@ def _expand_for_token_parts(token, lit, var_name, value):
     return parts
 
 
-def _emit_expanded_group(group, var_name=None, value=None):
+def _emit_expanded_group(group, var_name=None, value=None, ifs_modified=False):
     tokens = list(group)
     rendered = []
     index = 0
@@ -536,7 +576,7 @@ def _emit_expanded_group(group, var_name=None, value=None):
                                 "for loop redirection syntax could not be verified cleanly; "
                                 "run the commands separately"
                             )
-                        rendered.append(_emit_token_parts(_expand_for_token_parts(next_tok, next_lit, var_name, value)))
+                        rendered.append(_emit_token_parts(_expand_for_token_parts(next_tok, next_lit, var_name, value, ifs_modified)))
                         index += 2
                         continue
                     index += 1
@@ -549,7 +589,7 @@ def _emit_expanded_group(group, var_name=None, value=None):
                             "for loop redirection syntax could not be verified cleanly; "
                             "run the commands separately"
                         )
-                    rendered.append(op + "&" + _emit_token_parts(_expand_for_token_parts(next_tok, next_lit, var_name, value)))
+                    rendered.append(op + "&" + _emit_token_parts(_expand_for_token_parts(next_tok, next_lit, var_name, value, ifs_modified)))
                     index += 2
                     continue
                 if re.fullmatch(r"&(?:[0-9]+|-)", attached):
@@ -557,11 +597,11 @@ def _emit_expanded_group(group, var_name=None, value=None):
                     index += 1
                     continue
                 op_len = len(op)
-                parts = [(op, "raw")] + _expand_for_token_parts(attached, lit[op_len:], var_name, value)
+                parts = [(op, "raw")] + _expand_for_token_parts(attached, lit[op_len:], var_name, value, ifs_modified)
                 rendered.append(_emit_token_parts(parts))
                 index += 1
                 continue
-        rendered.append(_emit_token_parts(_expand_for_token_parts(token, lit, var_name, value)))
+        rendered.append(_emit_token_parts(_expand_for_token_parts(token, lit, var_name, value, ifs_modified)))
         index += 1
     return " ".join(rendered)
 
@@ -597,10 +637,17 @@ def _body_reassigns_var(body_groups, var_name):
                     return True
         elif program == "wait":
             for idx, arg in enumerate(args):
+                if arg == "--":
+                    break
                 if arg in ("-p", "--pid") and idx + 1 < len(args) and args[idx + 1] == var_name:
                     return True
-                if arg == "--pid=" + var_name or (arg.startswith("-p") and arg[2:] == var_name):
+                if arg == "--pid=" + var_name:
                     return True
+                if arg.startswith("-") and not arg.startswith("--") and "p" in arg[1:]:
+                    p_pos = arg.index("p", 1)
+                    attached = arg[p_pos + 1 :]
+                    if attached == var_name or (not attached and idx + 1 < len(args) and args[idx + 1] == var_name):
+                        return True
         elif program in ("let", "((") and any(var_word_re.search(arg) for arg in args):
             return True
     return False
@@ -635,7 +682,7 @@ def _parse_for_block(records, start, for_depth):
     if getattr(header, "body", ""):
         fail_closed(
             "heredocs on a for loop header cannot be inspected; "
-            "move the heredoc outside the loop or run the commands separately"
+            "run the heredoc and the for loop as separate commands"
         )
     if len(header) < 2:
         fail_closed(
@@ -697,7 +744,7 @@ def _parse_for_block(records, start, for_depth):
         if getattr(first_do, "body", ""):
             fail_closed(
                 "heredocs inside a for loop cannot be inspected; "
-                "move the heredoc outside the loop or run the commands separately"
+                "run the heredoc and the for loop as separate commands"
             )
         if getattr(first_do, "quote_segments", None) is None:
             fail_closed(
@@ -726,7 +773,7 @@ def _parse_for_block(records, start, for_depth):
         if rec and getattr(rec, "body", ""):
             fail_closed(
                 "heredocs inside a for loop cannot be inspected; "
-                "move the heredoc outside the loop or run the commands separately"
+                "run the heredoc and the for loop as separate commands"
             )
         if rec and getattr(rec, "quote_segments", None) is None:
             fail_closed(
@@ -746,6 +793,17 @@ def _parse_for_block(records, start, for_depth):
             "for loop body is empty; "
             "use for NAME in word1 word2; do ...; done or omit the loop"
         )
+    for rec_idx in range(len(body_records) - 1):
+        if (
+            not body_records[rec_idx]
+            and body_records[rec_idx].boundary == "("
+            and not body_records[rec_idx + 1]
+            and body_records[rec_idx + 1].boundary == "("
+        ):
+            fail_closed(
+                "arithmetic evaluation (( )) inside a for loop body cannot be inspected; "
+                "run the commands separately instead"
+            )
     if _body_reassigns_var(body_groups, var_name):
         fail_closed(
             "for loop body reassigns loop variable %s and cannot be inspected; "
@@ -760,11 +818,19 @@ def _parse_for_block(records, start, for_depth):
 
 
 def expand_for_loops(command, for_depth=0):
+    if feature_flag_disabled(SHELL_NOEXEC_AND_LITERAL_FOR_FLAG):
+        return command, False
     records = command_records(command)
     if any(rec.error for rec in records):
         return command, False
     if not any(rec and _is_unquoted_keyword(rec, "for", 0) for rec in records):
         return command, False
+    if any(getattr(rec, "body", "") or getattr(rec, "body_span", None) for rec in records):
+        fail_closed(
+            "heredocs cannot be combined with a for loop; "
+            "run the heredoc and the for loop as separate commands"
+        )
+    ifs_modified = _body_reassigns_var([rec for rec in records if rec], "IFS")
     # Check pipes immediately before/after a for loop and expand each loop
     # block into a flat `;`-separated sequence so every guard inspects every
     # iteration with the same rules as if written out.
@@ -781,6 +847,8 @@ def expand_for_loops(command, for_depth=0):
                     "move the pipe inside the loop body or run the commands separately"
                 )
             var_name, words, body_records, next_index = _parse_for_block(records, index, for_depth)
+            if not ifs_modified and _body_reassigns_var([r for r in body_records if r], "IFS"):
+                ifs_modified = True
             total_expansions += len(words)
             if total_expansions > MAX_TOTAL_FOR_EXPANSIONS:
                 fail_closed(
@@ -794,10 +862,10 @@ def expand_for_loops(command, for_depth=0):
                 )
             expanded_iterations = []
             for value in words:
-                iter_pieces = []
+                iter_pieces = ["%s=%s ;" % (var_name, shlex.quote(value))]
                 for body_rec in body_records:
                     if body_rec:
-                        iter_pieces.append(_emit_expanded_group(body_rec, var_name, value))
+                        iter_pieces.append(_emit_expanded_group(body_rec, var_name, value, ifs_modified))
                     elif body_rec.boundary:
                         iter_pieces.append(body_rec.boundary)
                 expanded_iterations.append(" ".join(iter_pieces))
@@ -805,7 +873,7 @@ def expand_for_loops(command, for_depth=0):
             index = next_index
             last_boundary = None
         elif rec:
-            pieces.append(_emit_expanded_group(rec))
+            pieces.append(_emit_expanded_group(rec, ifs_modified=ifs_modified))
             index += 1
             last_boundary = None
         else:

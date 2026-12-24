@@ -351,7 +351,8 @@ def stdin_channel_detail(group, cwd, files_proven):
 
     # A strict shell syntax check may pass `--` before a filename starting with
     # `-` (for example `bash -n -- -c`).
-    if program in ("sh", "bash", "zsh") and "--" in arguments:
+    if (program in ("sh", "bash", "zsh") and "--" in arguments
+            and not feature_flag_disabled("shell_noexec_and_literal_for")):
         sep = arguments.index("--")
         before = arguments[:sep]
         i, noexec_only = 0, False

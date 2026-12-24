@@ -1018,7 +1018,7 @@ def _shell_nested_bodies_base(group):
             "or as a && / ; sequence instead of shell control flow or dynamic builtins"
         )
     if base in SHELL_PROGRAMS:
-        if base in NOEXEC_SHELL_PROGRAMS:
+        if base in NOEXEC_SHELL_PROGRAMS and not feature_flag_disabled("shell_noexec_and_literal_for"):
             noexec = _check_noexec_shell(group, rest, base)
             if noexec is not None:
                 allowed, reason = noexec
@@ -2324,6 +2324,7 @@ assert records[2][:1] == ["rg"], records
         let script = super::with_command_tokenizer(
             r#"
 import os, re, shlex
+# FEATURE_FLAG_READER_FRAGMENT
 # COMMAND_TOKENIZER_FRAGMENT
 # NESTED_SHELL_BODIES_FRAGMENT
 # SCRATCH_SAFE_PROGRAMS_FRAGMENT
@@ -2455,6 +2456,7 @@ class FailClosed(Exception):
 def fail_closed(reason):
     raise FailClosed(reason)
 
+# FEATURE_FLAG_READER_FRAGMENT
 # COMMAND_TOKENIZER_FRAGMENT
 # NESTED_SHELL_BODIES_FRAGMENT
 # ADAPTER_SHELL_HELPERS_FRAGMENT
@@ -2533,6 +2535,7 @@ class FailClosed(Exception):
 def fail_closed(reason):
     raise FailClosed(reason)
 
+# FEATURE_FLAG_READER_FRAGMENT
 # COMMAND_TOKENIZER_FRAGMENT
 # NESTED_SHELL_BODIES_FRAGMENT
 # ADAPTER_SHELL_HELPERS_FRAGMENT
@@ -2615,12 +2618,17 @@ for val in ("none", "false", "exact", "all", "true"):
 
 # Single-quoted loop variable remains literal; unrelated double-quoted variable remains expandable.
 b_sq = check_allowed("for v in a b; do echo '$v'; done")
-assert "$v" in b_sq[0] and "a" not in command_groups(b_sq[0])[0], b_sq
+echo_grp = next(g for g in command_groups(b_sq[0]) if g and g[0] == "echo")
+assert "$v" in b_sq[0] and "a" not in echo_grp, b_sq
 b_other = check_allowed("for v in a b; do cat \"$v/$OTHER\"; done")
-grp0 = command_groups(b_other[0])[0]
-assert "$OTHER" in grp0[1], grp0
-other_pos = grp0[1].index("$OTHER")
-assert grp0.literal_chars[1][other_pos] == "d", grp0.literal_chars[1]
+cat_grp = next(g for g in command_groups(b_other[0]) if g and g[0] == "cat")
+assert "$OTHER" in cat_grp[1], cat_grp
+other_pos = cat_grp[1].index("$OTHER")
+assert cat_grp.literal_chars[1][other_pos] == "d", cat_grp.literal_chars[1]
+
+# Loop variable binding is emitted as a shell-quoted NAME=value prefix per iteration (C5).
+assert command_groups(b_sq[0])[0] == ["v=a"], b_sq
+assert command_groups(b_sq[0])[2] == ["v=b"], b_sq
 
 # Space in value allowed when loop variable is double-quoted; refused when unquoted.
 check_allowed("for v in \"a b\" c; do echo \"$v\"; done")
@@ -2628,11 +2636,64 @@ check_denied("for v in \"a b\" c; do echo $v; done", "word-split")
 
 # Quoted value containing shell separator stays a single literal argument.
 b_sep = check_allowed("for v in 'a; sudo id' ok; do echo \"$v\"; done")
-assert all(os.path.basename(g[0]) == "echo" for g in command_groups(b_sep[0])), b_sep
+assert all(
+    os.path.basename(g[0]) == "echo"
+    for g in command_groups(b_sep[0])
+    if not (len(g) == 1 and g[0].startswith("v="))
+), b_sep
+assert "v='a; sudo id'" in b_sep[0], b_sep
 
 # Redirect inside loop body stays a real redirect for has_redirect.
 b_redir = check_allowed("for v in a b; do echo \"$v\" > /outside/$v; done")
 assert has_redirect(b_redir[0]), b_redir
+
+# Attached redirects inside and outside a loop remain raw unquoted operators (C4).
+b_attached_in = check_allowed("for v in a b; do echo hi>/outside/$v; done")
+assert "hi>/outside/a" in b_attached_in[0] and "hi'>'" not in b_attached_in[0], b_attached_in
+b_attached_out = check_allowed("echo x>/dev/null; for v in a; do echo x>&2; done")
+assert "x>/dev/null" in b_attached_out[0] and "x>&2" in b_attached_out[0], b_attached_out
+assert not has_redirect(b_attached_out[0]), b_attached_out
+b_quoted_gt = check_allowed("for v in a; do echo 'x>y'; done")
+assert "x>y" in command_groups(b_quoted_gt[0])[1][1] and "'x>y'" in b_quoted_gt[0] and not has_redirect(b_quoted_gt[0]), b_quoted_gt
+
+# Here-strings round-trip cleanly inside and outside loops (C3).
+b_herestr_in = check_allowed("for v in a b; do cat <<< \"$v\"; done")
+assert "<<<" in b_herestr_in[0] and "<<'<'" not in b_herestr_in[0], b_herestr_in
+b_herestr_out = check_allowed("cat <<< 'hi'; for v in a; do echo \"$v\"; done")
+assert "<<<" in b_herestr_out[0] and "<<'<'" not in b_herestr_out[0], b_herestr_out
+
+# Empty unquoted loop-variable expansion and custom IFS fail closed (C1).
+check_denied("for v in \"\"; do $v bash -c 'sudo id'; done", "empty value")
+check_denied("for v in \"\"; do ${v} bash -c 'sudo id'; done", "empty value")
+check_allowed("for v in \"\" a; do echo \"$v\"; done")
+check_denied("IFS=,; for c in 'git,push'; do $c; done", "IFS is modified")
+check_denied("for c in 'git,push'; do IFS=, $c; done", "IFS is modified")
+check_denied("for IFS in ,; do echo ok; done", "cannot shadow IFS")
+
+# Arithmetic (( )) and clustered wait -fp inside loop body are denied (C6).
+check_denied("for x in 1 2; do (( x++ )); done", "arithmetic evaluation")
+check_denied("for x in 1 2; do (( x += 1 )); done", "arithmetic evaluation")
+check_denied("for x in 1 2; do wait -fp x; done", "reassigns loop variable")
+check_denied("for x in 1 2; do wait -fpx; done", "reassigns loop variable")
+check_allowed("for x in 1 2; do (echo $x); done")
+
+# Heredocs combined with a for loop refuse with actionable guidance (C3).
+check_denied("cat <<EOF\nhi\nEOF\nfor x in a b; do echo $x; done", "separate commands")
+
+# Disabled feature flag skips both _check_noexec_shell and expand_for_loops (C2).
+os.environ["BOSS_FEATURE_FLAGS_PATH"] = "/tmp/nonexistent-test-flags-$$"
+import tempfile
+with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+    tf.write("shell_noexec_and_literal_for = false\n")
+    flags_file = tf.name
+try:
+    os.environ["BOSS_FEATURE_FLAGS_PATH"] = flags_file
+    check_denied("bash -n tools/check.sh", "shell stdin or script execution cannot be inspected")
+    assert expand_for_loops("for x in a b; do echo $x; done") == ("for x in a b; do echo $x; done", False)
+    check_denied("for x in a b; do echo $x; done", "unsupported shell control")
+finally:
+    os.environ.pop("BOSS_FEATURE_FLAGS_PATH", None)
+    os.unlink(flags_file)
 
 # Loop over literal script files for bash -n works; sneaking -c fails.
 check_allowed("for f in tools/a.sh tools/b.sh; do bash -n \"$f\"; done")
@@ -2663,7 +2724,7 @@ for bad, needle in (
     ("for x in a b; do echo $x; done | rg a", "piping directly"),
     ("for x in a b; do echo ${x:-fallback}; done", "unsupported parameter expansion"),
     ("for x in a b; do echo ${!x}; done", "unsupported parameter expansion"),
-    ("for x in a b; do cat <<EOF\n$x\nEOF\ndone", "heredocs inside a for loop"),
+    ("for x in a b; do cat <<EOF\n$x\nEOF\ndone", "separate commands"),
     ("if true; then echo ok; fi", "&& / ; sequence"),
     ("eval 'echo hi'", "&& / ; sequence"),
 ):

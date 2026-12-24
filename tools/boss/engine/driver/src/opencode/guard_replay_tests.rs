@@ -225,7 +225,7 @@ fn syntax_checks_and_literal_for_loops_through_full_opencode_guards() {
         .path_guard_script(path_guard)
         .git_store_guard_script(git_guard)
         .checkleft_guard_script(push_guard)
-        .feature_flags_path(flags)
+        .feature_flags_path(flags.clone())
         .build();
     config::permissions_in(&home, &input).unwrap();
     let guards: Vec<Value> = serde_json::from_slice(&std::fs::read(home.join("guards.json")).unwrap()).unwrap();
@@ -298,6 +298,9 @@ fn syntax_checks_and_literal_for_loops_through_full_opencode_guards() {
         ("for x in $(echo a b); do echo $x; done", "command substitution"),
         ("for x in $ITEMS; do echo $x; done", "literal words"),
         ("for x in *.sh; do echo $x; done", "literal words"),
+        ("for v in \"\"; do $v bash -c 'sudo id'; done", "empty value"),
+        ("IFS=,; for c in 'git,push'; do $c; done", "IFS is modified"),
+        ("for IFS in ,; do echo ok; done", "cannot shadow IFS"),
     ] {
         let (ok, stdout, stderr) = run(denied);
         assert!(
@@ -307,6 +310,34 @@ fn syntax_checks_and_literal_for_loops_through_full_opencode_guards() {
         assert!(
             stdout.contains(expected_reason) || stderr.contains(expected_reason),
             "for {denied:?}: expected {expected_reason:?} in stdout={stdout} stderr={stderr}"
+        );
+    }
+
+    // Disabling the kill switch restores the prior refusal behavior on the next call.
+    std::fs::write(&flags, "shell_noexec_and_literal_for = false\n").unwrap();
+    for (denied, expected_reason) in [
+        (
+            "bash -n tools/check.sh",
+            "shell stdin or script execution cannot be inspected",
+        ),
+        ("for x in a b; do echo $x; done", "unsupported shell control"),
+    ] {
+        let (ok, stdout, stderr) = run(denied);
+        assert!(
+            !ok,
+            "expected deny with flag off for {denied:?}, got allow stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stdout.contains(expected_reason) || stderr.contains(expected_reason),
+            "with flag off for {denied:?}: expected {expected_reason:?} in stdout={stdout} stderr={stderr}"
+        );
+    }
+    std::fs::write(&flags, "shell_noexec_and_literal_for = true\n").unwrap();
+    for allowed in ["bash -n tools/check.sh", "for x in a b; do echo $x; done"] {
+        let (ok, stdout, stderr) = run(allowed);
+        assert!(
+            ok,
+            "expected allow with flag on for {allowed:?}, got stdout={stdout} stderr={stderr}"
         );
     }
 }
