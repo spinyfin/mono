@@ -482,6 +482,7 @@ pub const MERGE_FRESHNESS_MAX_BASE_AGE_HOURS_SETTING: &str = "merge.freshness_ma
 /// agent activity before a thread expires, and days of chat history kept
 /// (`0` keeps it forever). The lifecycle sweep reads both on every pass.
 pub const COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING: &str = "coordinator.thread_inactivity_hours";
+pub const COORDINATOR_ONGOING_EFFORT_INACTIVITY_DAYS_SETTING: &str = "coordinator.ongoing_effort_inactivity_days";
 pub const COORDINATOR_HISTORY_RETENTION_DAYS_SETTING: &str = "coordinator.history_retention_days";
 
 /// Integer settings. Read with [`SettingsStore::get_int`]; applied at
@@ -532,6 +533,13 @@ pub const INT_REGISTRY: &[IntSettingSpec] = &[
         default: 72,
         min: 1,
         max: 720,
+    },
+    IntSettingSpec {
+        key: COORDINATOR_ONGOING_EFFORT_INACTIVITY_DAYS_SETTING,
+        description: "Days without activity before an ongoing-effort coordinator thread with no open linked project or task expires. Threads with open work stay active.",
+        default: 14,
+        min: 1,
+        max: 90,
     },
     IntSettingSpec {
         key: COORDINATOR_HISTORY_RETENTION_DAYS_SETTING,

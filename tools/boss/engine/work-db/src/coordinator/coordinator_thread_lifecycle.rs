@@ -41,6 +41,15 @@ pub struct CoordinatorThreadLifecycleFacts {
     /// `seen_at`.
     #[builder(default)]
     pub unrelated_owner_turns: u32,
+    /// Trigger-3 effort thread; its linked work keeps it open.
+    #[builder(default)]
+    pub ongoing_effort: bool,
+    /// The thread links at least one project or work item.
+    #[builder(default)]
+    pub effort_linked: bool,
+    /// A linked project, child task, or chore is still open.
+    #[builder(default)]
+    pub effort_open: bool,
 }
 
 /// How the sweep takes a thread off the list.
@@ -50,10 +59,14 @@ pub enum CoordinatorThreadFinish {
     Resolved,
     /// Nothing happened in it for the whole inactivity period.
     Expired,
+    /// An ongoing effort's linked work has all finished.
+    Reported,
+    /// A previously reported ongoing effort has open work again.
+    Reopened,
 }
 
 /// Open threads the sweep may finish. Hand-made threads stay until closed by
-/// hand, and ongoing-effort threads have their own rules.
+/// hand. Ongoing-effort threads are judged with their linked work in view.
 ///
 /// Owner messages include image-only prompts. A turn is finished once its
 /// exchange or boundary was recorded, or a later turn started. A notice's
@@ -67,10 +80,26 @@ WITH open AS (
             COALESCE(r.agent_at,0), COALESCE(r.agent_reported_at,0),
             COALESCE((SELECT MAX(h.ended_at) FROM coordinator_thread_items i
                       JOIN coordinator_history_turns h ON h.turn_uid=i.turn_uid
-                      WHERE i.thread_id=t.id AND i.tag_source!='engine_notice'),0)) AS active_at
+                      WHERE i.thread_id=t.id AND i.tag_source!='engine_notice'),0)) AS active_at,
+        t.creation_trigger='ongoing_effort' AS ongoing_effort,
+        EXISTS(SELECT 1 FROM coordinator_thread_links l WHERE l.thread_id=t.id
+               AND l.target_kind IN ('project','work_item')) AS effort_linked,
+        EXISTS(
+            SELECT 1 FROM coordinator_thread_links l JOIN projects p ON p.id=l.target_id
+            WHERE l.thread_id=t.id AND l.target_kind='project'
+              AND p.status NOT IN ('done','archived')
+            UNION ALL
+            SELECT 1 FROM coordinator_thread_links l JOIN tasks c ON c.id=l.target_id
+            WHERE l.thread_id=t.id AND l.target_kind='work_item'
+              AND c.deleted_at IS NULL AND c.status NOT IN ('done','archived')
+            UNION ALL
+            SELECT 1 FROM coordinator_thread_links l JOIN tasks c ON c.project_id=l.target_id
+            WHERE l.thread_id=t.id AND l.target_kind='project'
+              AND c.deleted_at IS NULL AND c.status NOT IN ('done','archived')
+        ) AS effort_open
     FROM coordinator_threads t
     LEFT JOIN coordinator_thread_requests r ON r.thread_id=t.id
-    WHERE t.status IN ('active','reported') AND t.creation_trigger NOT IN ('manual','ongoing_effort')
+    WHERE t.status IN ('active','reported') AND t.creation_trigger != 'manual'
 )
 SELECT o.id, o.status='reported', o.running, o.active_at, o.reported_at, o.last_seen_at,
     EXISTS(SELECT 1 FROM coordinator_thread_items i
@@ -88,7 +117,8 @@ SELECT o.id, o.status='reported', o.running, o.active_at, o.reported_at, o.last_
        AND (EXISTS(SELECT 1 FROM coordinator_turn_exchanges e WHERE e.turn_uid=h.turn_uid AND e.operator)
             OR EXISTS(SELECT 1 FROM coordinator_history_items b WHERE b.turn_uid=h.turn_uid AND b.item_kind='turn_boundary')
             OR EXISTS(SELECT 1 FROM coordinator_history_turns n WHERE n.started_at > h.started_at))),
-    {awaiting_owner}
+    {awaiting_owner},
+    o.ongoing_effort, o.effort_linked, o.effort_open
 FROM open o ORDER BY o.id";
 
 fn facts(conn: &Connection) -> Result<Vec<CoordinatorThreadLifecycleFacts>> {
@@ -105,6 +135,9 @@ fn facts(conn: &Connection) -> Result<Vec<CoordinatorThreadLifecycleFacts>> {
                 owner_followed_up: r.get(6)?,
                 unrelated_owner_turns: r.get(7)?,
                 awaiting_owner: r.get(8)?,
+                ongoing_effort: r.get(9)?,
+                effort_linked: r.get(10)?,
+                effort_open: r.get(11)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()
@@ -119,17 +152,38 @@ fn finish(
     how: CoordinatorThreadFinish,
     now_ms: i64,
 ) -> Result<()> {
-    let (status, reason) = match how {
-        CoordinatorThreadFinish::Resolved => ("resolved", "question_answered"),
-        CoordinatorThreadFinish::Expired => ("expired", "inactivity_expired"),
-    };
-    conn.execute(
-        "UPDATE coordinator_threads SET status=?2, close_reason=?3, reported_at=?4,
-             updated_at=MAX(updated_at,?5), unrelated_turns_since_report=0
-         WHERE id=?1",
-        params![facts.id, status, reason, facts.active_at, now_ms],
-    )?;
-    requests::acknowledge(conn, &facts.id)
+    match how {
+        CoordinatorThreadFinish::Reported => {
+            conn.execute(
+                "UPDATE coordinator_threads SET status='reported', close_reason=NULL,
+                     reported_at=?2, updated_at=MAX(updated_at,?3), unrelated_turns_since_report=0
+                 WHERE id=?1",
+                params![facts.id, now_ms, now_ms],
+            )?;
+        }
+        CoordinatorThreadFinish::Reopened => {
+            conn.execute(
+                "UPDATE coordinator_threads SET status='active', close_reason=NULL,
+                     reported_at=NULL, updated_at=MAX(updated_at,?2), unrelated_turns_since_report=0
+                 WHERE id=?1",
+                params![facts.id, now_ms],
+            )?;
+        }
+        CoordinatorThreadFinish::Resolved | CoordinatorThreadFinish::Expired => {
+            let (status, reason) = match how {
+                CoordinatorThreadFinish::Resolved => ("resolved", "question_answered"),
+                _ => ("expired", "inactivity_expired"),
+            };
+            conn.execute(
+                "UPDATE coordinator_threads SET status=?2, close_reason=?3, reported_at=?4,
+                     updated_at=MAX(updated_at,?5), unrelated_turns_since_report=0
+                 WHERE id=?1",
+                params![facts.id, status, reason, facts.active_at, now_ms],
+            )?;
+            requests::acknowledge(conn, &facts.id)?;
+        }
+    }
+    Ok(())
 }
 
 #[work_db_boundary::instrument]

@@ -8,9 +8,11 @@ use anyhow::Context;
 use boss_protocol::{CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageRole};
 
 /// A redacted owner/coordinator exchange from `coordinator_history_turns`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct CoordinatorTurnExcerpt {
     pub turn_uid: String,
+    pub session_id: String,
     pub owner_excerpt: String,
     pub reply_excerpt: String,
     /// Unix epoch milliseconds.
@@ -19,15 +21,17 @@ pub struct CoordinatorTurnExcerpt {
     pub latent_work_item_ids: Vec<String>,
 }
 
-const TURN_COLUMNS: &str = "t.turn_uid, t.owner_excerpt, t.reply_excerpt, t.started_at, t.latent_work_items_json";
+const TURN_COLUMNS: &str =
+    "t.turn_uid, t.session_id, t.owner_excerpt, t.reply_excerpt, t.started_at, t.latent_work_items_json";
 
 fn map_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<CoordinatorTurnExcerpt> {
-    let latent: String = row.get(4)?;
+    let latent: String = row.get(5)?;
     Ok(CoordinatorTurnExcerpt {
         turn_uid: row.get(0)?,
-        owner_excerpt: row.get(1)?,
-        reply_excerpt: row.get(2)?,
-        started_at: row.get(3)?,
+        session_id: row.get(1)?,
+        owner_excerpt: row.get(2)?,
+        reply_excerpt: row.get(3)?,
+        started_at: row.get(4)?,
         latent_work_item_ids: serde_json::from_str(&latent).unwrap_or_default(),
     })
 }
