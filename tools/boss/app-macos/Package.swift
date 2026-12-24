@@ -9,7 +9,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/gonzalezreal/textual", from: "0.3.1"),
-        .package(path: "../friendly-date"),
+        .package(path: "../../../lib/swift/friendly-date"),
     ],
     targets: [
         .binaryTarget(

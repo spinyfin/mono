@@ -37,8 +37,8 @@ swift_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
+        "//lib/swift/friendly-date",
         "//tools/boss/app-ios/ClientKit:boss_client_kit",
-        "//tools/boss/friendly-date",
         "//tools/boss/protocol-client:client_v1_swift_proto",
         "@swiftpkg_grpc_swift_2//:GRPCCore",
         "@swiftpkg_textual//:Textual",

@@ -87,7 +87,7 @@ Format rules:
 - **Recency and countdowns** — relative phrasing (`"just now"`, `"4 min ago"`, `"2h ago"`, `"in 3 hours"`).
 - **Hover detail** — attach `.help(...)` with the exact local timestamp including seconds and UTC offset (`"Dec 17, 2026 at 2:05:37 PM GMT-06:00"`) so precision is always one hover away without cluttering the UI.
 
-**`FriendlyDate` (`tools/boss/friendly-date/Sources/FriendlyDate.swift`, shared with the iOS app) is the sole UI date/time formatter.** Do not write ad-hoc `DateFormatter` / `ISO8601DateFormatter` instances or slice ISO-8601 strings in views; route every user-visible timestamp through `FriendlyDate` and extend it if a new display shape is needed.
+**`FriendlyDate` (`lib/swift/friendly-date/Sources/FriendlyDate.swift`, shared with the iOS app) is the sole UI date/time formatter.** Do not write ad-hoc `DateFormatter` / `ISO8601DateFormatter` instances or slice ISO-8601 strings in views; route every user-visible timestamp through `FriendlyDate` and extend it if a new display shape is needed.
 
 **The engine never formats a time for a person** — it does not know the viewer's locale or zone. **New engine display text must carry structured timestamps** (epoch seconds or RFC 3339 fields), and the app composes the line and formats the instant; `AiReviewBadge.last_review` is an example. Writing an instant inside prose is only for free-form text (errors, provider messages, condition evidence) and persisted text (attention bodies, recorded-answer blocks): write it as RFC 3339 with a zone (`boss_engine_utils::iso8601::format_epoch_iso8601`) and render the prose with `EngineText` or `FriendlyDateProse.engine`, which localize the instants and supply the hover text. Instants inside backticks or code fences are left verbatim.
 
