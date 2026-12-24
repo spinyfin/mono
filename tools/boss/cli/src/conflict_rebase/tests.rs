@@ -685,28 +685,32 @@ async fn cancelling_bookmark_creation_kills_the_child_before_it_can_mutate() {
     let started = dir.path().join("started");
     let release = dir.path().join("release");
     let real = std::fs::canonicalize(&jj.binary).unwrap();
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\necho $$ > '{}.tmp'\nmv '{}.tmp' '{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nexec '{}' \"$@\"\n",
-            started.display(),
-            started.display(),
-            started.display(),
-            release.display(),
-            real.display()
-        ),
-    )
-    .unwrap();
+    let script_contents = format!(
+        "#!/bin/sh\necho $$ > '{}.tmp'\nmv '{}.tmp' '{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nexec '{}' \"$@\"\n",
+        started.display(),
+        started.display(),
+        started.display(),
+        release.display(),
+        real.display()
+    );
+    // Write through a child shell so this test process never holds a write fd
+    // on the script; otherwise a sibling thread's fork can briefly inherit it
+    // before execve and make Linux fail exec with ETXTBSY ("Text file busy").
+    let written = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"printf '%s' "$2" > "$1""#, "sh"])
+        .arg(&script)
+        .arg(&script_contents)
+        .status()
+        .expect("failed to write delayed-jj test script via /bin/sh");
+    assert!(written.success(), "writing delayed-jj test script failed: {written}");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     jj.binary = script.into_os_string();
     let args = ["bookmark", "set", &jj.tip, "-r", "@"];
     let mut creation = Box::pin(jj.run(&args));
     while !started.exists() {
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), &mut creation)
-                .await
-                .is_err()
-        );
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(10), &mut creation).await {
+            panic!("delayed-jj exited before creating started marker: {result:?}");
+        }
     }
     let pid = std::fs::read_to_string(&started).unwrap();
     drop(creation);
