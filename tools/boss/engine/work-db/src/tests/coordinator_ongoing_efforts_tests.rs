@@ -1,4 +1,4 @@
-use super::coordinator_threads_tests::{link, project as make_project, thread};
+use super::coordinator_threads_tests::{link, project as make_project, thread as request_thread};
 use super::*;
 
 mod regressions;
@@ -9,6 +9,12 @@ use boss_protocol::{
 
 const BASE: i64 = 1_800_000_000_000;
 const MINUTE: i64 = 60_000;
+
+fn thread(id: &str, product: &str) -> boss_protocol::CoordinatorThreadSummary {
+    let mut thread = request_thread(id, product);
+    thread.creation_trigger = Trigger::OngoingEffort;
+    thread
+}
 
 fn persist_turn(db: &WorkDb, session: &str, seq: i64, product: &str, started_at: i64, owner: &str, refs: &[String]) {
     let turn_uid = format!("{session}:turn:{seq}");

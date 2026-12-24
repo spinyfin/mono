@@ -688,6 +688,10 @@ fn unlink_target(
         "DELETE FROM coordinator_thread_links WHERE thread_id=?1 AND target_kind=?2 AND target_id=?3",
         params![id, link.target_kind.as_str(), target_id],
     )?;
+    tx.execute(
+        "DELETE FROM coordinator_effort_backfilled_links WHERE thread_id=?1 AND target_kind=?2 AND target_id=?3",
+        params![id, link.target_kind.as_str(), target_id],
+    )?;
     if link.target_kind == CoordinatorThreadLinkKind::Project {
         tx.execute(
             "UPDATE coordinator_threads SET primary_project_id=NULL

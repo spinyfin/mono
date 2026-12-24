@@ -406,3 +406,54 @@ fn a_closed_topic_with_a_project_link_is_also_a_promotion_decision() {
         Status::Closed
     );
 }
+
+#[test]
+fn effort_migration_replay_preserves_manual_removals_and_link_backfill_state() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let project = make_project(&db, &product.id);
+    let id = sustained(&db, &product.id, &project.id);
+    db.untag_coordinator_thread_cli(&id, None, Some("a:turn:1"), BASE + 5 * MINUTE)
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        crate::coordinator::coordinator_threads::ongoing::migrate(&conn).unwrap();
+    }
+    db.backfill_coordinator_thread_effort(&id, &[], BASE + 6 * MINUTE)
+        .unwrap();
+    assert!(db.coordinator_turn_threads("a:turn:1").unwrap().is_empty());
+    assert!(
+        db.backfill_new_coordinator_effort_links(&id, BASE + 7 * MINUTE)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_explicit_relink_backfills_new_history_without_undoing_untags() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let project = make_project(&db, &product.id);
+    let id = sustained(&db, &product.id, &project.id);
+    let project_link = link(LinkKind::Project, &project.id);
+    db.untag_coordinator_thread_cli(&id, Some(&project_link), Some("a:turn:1"), BASE + 5 * MINUTE)
+        .unwrap();
+    persist_turn(
+        &db,
+        "later",
+        4,
+        &product.id,
+        BASE + 6 * MINUTE,
+        "Cache rollout",
+        &[format!("project:{}", project.id)],
+    );
+    let (linked, _, tags) = db
+        .tag_coordinator_thread_cli(None, &id, Some(&project_link), None, "cli_manual", BASE + 7 * MINUTE)
+        .unwrap();
+    assert_eq!(linked.primary_project_id.as_deref(), Some(project.id.as_str()));
+    assert!(
+        tags.iter()
+            .any(|tag| tag.item_uid == "later:turn:4:owner" && tag.thread_ids.contains(&id))
+    );
+    assert!(db.coordinator_turn_threads("a:turn:1").unwrap().is_empty());
+}
