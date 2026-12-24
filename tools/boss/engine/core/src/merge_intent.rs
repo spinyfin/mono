@@ -834,6 +834,7 @@ async fn settle_with_delta_options(
             settle: options,
             remediation_diff_review: true,
         },
+        false,
     )
     .await
 }
@@ -1377,12 +1378,11 @@ async fn settle_with_remediation_options(
                             &head,
                             review,
                             delta_ai_review.then_some(delta_review).flatten(),
-        RemediationSettleOptions {
-            settle: options,
-            remediation_diff_review: true,
-        },
-        false,
-    )
+                            RemediationSettleOptions {
+                                settle: options,
+                                remediation_diff_review,
+                            },
+                        )
                         .await?
                     }
                 };

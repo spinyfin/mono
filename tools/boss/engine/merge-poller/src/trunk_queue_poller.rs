@@ -1538,8 +1538,6 @@ async fn resubmit_intent(
     if !design_plan_allows_resubmit(ctx, evidence, member).await {
         return;
     }
-        return;
-    }
     let request = SubmitPullRequestRequest::builder()
         .repo(repo.clone())
         .pr(TrunkPrRef::new(member.intent.pr_number as u64))

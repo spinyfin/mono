@@ -356,15 +356,9 @@ final class WorkCardSnapshotTests: XCTestCase {
             ("parkedReason", { t in
                 var t = t; t.parkedReason = "not now"; return t
             }),
-            ("parkedVia", { t in
-                var t = t; t.parkedVia = "project:proj_a"; return t
-            }),
-            ("parkedUntil", { t in
-                var t = t; t.parkedUntil = "1800590000"; return t
-            }),
-            ("designPlanSignoff", { t in
-                var t = t; t.designPlanSignoff = WorkDesignPlanSignoff(state: .pendingMerge, reviewedPrHeadSha: "0720827", currentPrHeadSha: "0720827", inScopeEntryCount: 4, deferredEntryCount: 0, estimatedChangedFiles: 48, estimatedChangedLines: 820, sizeSignoffRequired: false, sizeNote: nil, sizeSummary: "4 tasks", scopeDecisions: ["Decision S1"], approvalStatement: "Merge approves.", blocksMerge: false, mergeBlockedReason: nil); return t
-            }),
+            ("parkedVia", { t in var t = t; t.parkedVia = "project:proj_a"; return t }),
+            ("parkedUntil", { t in var t = t; t.parkedUntil = "1800590000"; return t }),
+            ("designPlanSignoff", { t in var t = t; t.designPlanSignoff = WorkDesignPlanSignoff(state: .pendingMerge, reviewedPrHeadSha: "0720827", currentPrHeadSha: "0720827", inScopeEntryCount: 4, deferredEntryCount: 0, estimatedChangedFiles: 48, estimatedChangedLines: 820, sizeSignoffRequired: false, sizeNote: nil, sizeSummary: "4 tasks", scopeDecisions: ["Decision S1"], approvalStatement: "Merge approves.", blocksMerge: false, mergeBlockedReason: nil); return t }),
         ]
 
         XCTAssertEqual(
