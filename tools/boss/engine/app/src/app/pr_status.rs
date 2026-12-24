@@ -762,12 +762,105 @@ pub fn announce_from_publication_output(
 /// A push can move the PR head without printing a head that can be read, so
 /// what this run published earlier no longer stands.
 /// [`record_draft_creation`] records it again from output that names one.
-pub fn forget_superseded_publication(work_db: &WorkDb, execution_id: &str, command: &str) {
-    if boss_engine_completion::pr_url_capture::is_revision_push_command_str(command)
+/// Mentions of a push inside a search or commit message, and a Cube
+/// invocation that reported it pushed nothing, leave the published head.
+pub fn forget_superseded_publication(work_db: &WorkDb, execution_id: &str, command: &str, output: &str) {
+    if is_superseding_push_command(command)
+        && !publication_pushed_nothing(output)
         && let Err(err) = work_db.forget_draft_pr_published_heads(execution_id)
     {
         tracing::warn!(execution_id, ?err, "failed to forget the superseded PR head");
     }
+}
+
+/// A command that actually invokes a push, not text that merely names one.
+pub(super) fn is_superseding_push_command(command: &str) -> bool {
+    if !boss_engine_completion::pr_url_capture::is_revision_push_command_str(command) {
+        return false;
+    }
+    let normalized = boss_engine_gh_invocation::with_named_binaries_as_bare_names(command);
+    boss_engine_gh_invocation::is_git_push(&normalized)
+        || cube_pr_push_unquoted(&normalized)
+        || cube_pr_push_in_shell_c(&normalized)
+}
+
+fn cube_pr_push_unquoted(command: &str) -> bool {
+    ["update", "ensure", "push"]
+        .iter()
+        .any(|verb| unquoted_contains(command, &format!("cube pr {verb}")))
+}
+
+/// Whole-command `bash`/`zsh`/`sh -c` wrapper whose quoted payload is a Cube push.
+fn cube_pr_push_in_shell_c(command: &str) -> bool {
+    let s = command.trim();
+    let after_path = s
+        .strip_prefix("/usr/bin/")
+        .or_else(|| s.strip_prefix("/bin/"))
+        .unwrap_or(s);
+    let mut rest = None;
+    for name in ["zsh", "bash", "sh"] {
+        if let Some(tail) = after_path.strip_prefix(name)
+            && (tail.is_empty() || tail.starts_with(char::is_whitespace))
+        {
+            rest = Some(tail.trim_start());
+            break;
+        }
+    }
+    let Some(rest) = rest else {
+        return false;
+    };
+    if !rest.starts_with('-') {
+        return false;
+    }
+    let Some((flags, after)) = rest.split_once(char::is_whitespace) else {
+        return false;
+    };
+    if !flags.contains('c') {
+        return false;
+    }
+    let after = after.trim();
+    let payload = after
+        .strip_prefix('\'')
+        .and_then(|inner| inner.strip_suffix('\''))
+        .or_else(|| after.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')));
+    payload.is_some_and(cube_pr_push_unquoted)
+}
+
+fn unquoted_contains(haystack: &str, needle: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = haystack.as_bytes();
+    let needle_b = needle.as_bytes();
+    let mut i = 0;
+    while i + needle_b.len() <= bytes.len() {
+        let c = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if c == b'\\' && in_double {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if c == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if c == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && bytes[i..].starts_with(needle_b) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 pub fn invalidate_unverified_push(

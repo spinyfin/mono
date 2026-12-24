@@ -513,8 +513,9 @@ impl WorkerCompletionHandler {
     /// Mirrors [`Self::finalize_pr_transition`]'s termination write and
     /// teardown exactly. The only inline network calls are the bounded
     /// branch check, branch-keyed detection, conflict-resolution mergeability
-    /// verification, and, for a revision, the bounded read of the head it
-    /// delivered ([`Self::delivered_revision_head`]) — see
+    /// verification, and the bounded read of the head it delivered
+    /// ([`Self::delivered_revision_head`] for a revision,
+    /// [`Self::fetch_pr_head_after`] for a primary run) — see
     /// the module doc. Every other network-touching step that function
     /// layers on top (reviewer-batch enqueue, doc-link detection) runs in
     /// [`Self::spawn_declared_delivery_post_effects`], the same best-effort,
@@ -692,14 +693,20 @@ impl WorkerCompletionHandler {
                 &execution.work_item_id,
                 self.max_review_cycles,
             );
-        let delivered_head = if matches!(
+        // Revisions and CI remediations read the commit the run is held for.
+        // Primary kinds snapshot the current PR head the same way the Stop
+        // path does: draft publication uses that head when a push did not
+        // print one, so forgetting the create-time published head cannot
+        // leave a delivered chore with nothing to publish.
+        let delivered_head = if closed_unmerged {
+            None
+        } else if matches!(
             execution.kind,
             ExecutionKind::RevisionImplementation | ExecutionKind::CiRemediation
-        ) && !closed_unmerged
-        {
+        ) {
             self.delivered_revision_head(execution, &pr_url, verified_head).await
         } else {
-            None
+            self.fetch_pr_head_after(execution, &pr_url).await
         };
         // A revision hold is keyed on the delivered head, so a hold with no
         // head is one nothing can release: a delivery whose head cannot be
@@ -815,7 +822,7 @@ impl WorkerCompletionHandler {
             pr_url = %pr_url,
             target = ?target,
             pr_head_before = execution.pr_head_before.as_deref().unwrap_or("(none recorded)"),
-            pr_head_after = delivered_head.as_deref().unwrap_or("(not read for this kind)"),
+            pr_head_after = delivered_head.as_deref().unwrap_or("(unread)"),
             "run_done finalize: declared `delivered`, bound to a resolvable PR — terminalized at submit",
         );
 

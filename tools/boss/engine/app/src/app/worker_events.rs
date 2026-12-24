@@ -1054,10 +1054,10 @@ async fn dispatch_live_worker_state_outcome(
         if let Some(feed) =
             pr_url_capture_feed_for_execution(server_state, run_id, tool_name, tool_input, tool_response)
         {
-            pr_status::forget_superseded_publication(&server_state.work_db, run_id, &feed.command);
+            pr_status::forget_superseded_publication(&server_state.work_db, run_id, &feed.command, &feed.output_text);
             // Direct pushes need not print a URL or a verified SHA. Invalidate
             // the bound PR rather than leaving its old announcement live.
-            if boss_engine_completion::pr_url_capture::is_revision_push_command_str(&feed.command)
+            if pr_status::is_superseding_push_command(&feed.command)
                 && pr_status::parse_published_announcement(&feed.output_text).is_none()
                 && let Ok(execution) = server_state.work_db.get_execution(run_id)
                 && let Ok(task) = super::context::own_task(&server_state.work_db, &execution.work_item_id)
