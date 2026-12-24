@@ -63,6 +63,8 @@ TEST_DEPS = [
 # app reaches them through runtime_test_support's re-exports, so it needs no
 # direct dep.
 CORE_TEST_ALIASES = TEST_ALIASES | {
+    "//tools/boss/engine/coordinator-thread-lifecycle": "boss_coordinator_thread_lifecycle_production",
+    "//tools/boss/engine/coordinator-thread-lifecycle:lifecycle_test_support": "boss_coordinator_thread_lifecycle",
     "//tools/boss/engine/coordinator-usage": "boss_coordinator_usage_production",
     "//tools/boss/engine/coordinator-usage:coordinator_usage_test_support": "boss_coordinator_usage",
     "//tools/boss/engine/worker-settings": "boss_worker_settings_production",
@@ -72,12 +74,14 @@ CORE_TEST_ALIASES = TEST_ALIASES | {
 }
 
 CORE_TEST_SWAPS = TEST_SWAPS + [
+    "//tools/boss/engine/coordinator-thread-lifecycle",
     "//tools/boss/engine/coordinator-usage",
     "//tools/boss/engine/worker-settings",
     "//tools/boss/engine/progression-network-gate",
 ]
 
 CORE_TEST_DEPS = TEST_DEPS + [
+    "//tools/boss/engine/coordinator-thread-lifecycle:lifecycle_test_support",
     "//tools/boss/engine/coordinator-usage:coordinator_usage_test_support",
     "//tools/boss/engine/worker-settings:worker_settings_test_support",
     "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support",
@@ -352,6 +356,7 @@ def runtime_libraries():
             "//tools/boss/engine/coordinator-chat",
             "//tools/boss/engine/coordinator-instances",
             "//tools/boss/engine/coordinator-prompt",
+            "//tools/boss/engine/coordinator-thread-lifecycle",
             "//tools/boss/engine/coordinator-usage",
             "//tools/boss/engine/day-rotated-log",
             "//tools/boss/engine/design-docs",

@@ -62,6 +62,7 @@ members = [
   "tools/boss/engine/worker-conversation",
   "tools/boss/engine/coordinator-prompt",
   "tools/boss/engine/coordinator-thread-classifier",
+  "tools/boss/engine/coordinator-thread-lifecycle",
   "tools/boss/engine/coordinator-thread-reconciler",
   "tools/boss/engine/coordinator-threads-cli",
   "tools/boss/engine/coordinator-usage",

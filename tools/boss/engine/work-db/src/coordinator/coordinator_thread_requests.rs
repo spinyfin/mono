@@ -62,6 +62,20 @@ fn unfinished_sql() -> String {
     )
 }
 
+/// Settle the filings already in `id`, so they do not resolve it again.
+pub(super) fn acknowledge(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO coordinator_thread_requests (thread_id,settled_filed_at)
+             SELECT t.id,COALESCE(({FILED_AT}),-1) FROM coordinator_threads t WHERE t.id=?1
+             ON CONFLICT(thread_id) DO UPDATE SET
+                 settled_filed_at=MAX(settled_filed_at,excluded.settled_filed_at)"
+        ),
+        [id],
+    )?;
+    Ok(())
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Record what one finished turn did to the conversation: whether the owner
@@ -125,16 +139,7 @@ impl WorkDb {
     pub fn acknowledge_coordinator_thread_filings(&self, id: &str) -> Result<()> {
         let conn = self.connect()?;
         let id = canonical_id(&conn, id)?;
-        conn.execute(
-            &format!(
-                "INSERT INTO coordinator_thread_requests (thread_id,settled_filed_at)
-                 SELECT t.id,COALESCE(({FILED_AT}),-1) FROM coordinator_threads t WHERE t.id=?1
-                 ON CONFLICT(thread_id) DO UPDATE SET
-                     settled_filed_at=MAX(settled_filed_at,excluded.settled_filed_at)"
-            ),
-            [id],
-        )?;
-        Ok(())
+        acknowledge(&conn, &id)
     }
 
     /// Resolve every open thread that has a filing waiting and nothing

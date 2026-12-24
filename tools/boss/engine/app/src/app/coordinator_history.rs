@@ -98,6 +98,13 @@ pub struct HistoryImportReport {
     pub skipped_errors: usize,
 }
 
+/// Drop turns retention already deleted, before their images are written again.
+fn drop_purged_turns(work_db: &WorkDb, turns: &mut Vec<ImportedHistoryTurn>) -> Result<()> {
+    let cutoff = u64::try_from(work_db.coordinator_history_purged_before()?).unwrap_or(0);
+    turns.retain(|turn| turn.started_at_ms.max(turn.ended_at_ms) >= cutoff);
+    Ok(())
+}
+
 /// Derive `<state_root>/coordinator-chat-media` beside `coordinator-chat`
 /// (with isolated sibling naming for non-production fixture engines).
 pub(super) fn coordinator_chat_media_root(server_state: &ServerState) -> Option<PathBuf> {
@@ -564,7 +571,7 @@ impl ArchiveSnapshot {
             .unwrap_or_else(CredentialRedactor::none);
         let cache = &mut progress.redaction.items;
         let previous = &progress.turns;
-        let turns = boss_engine_coordinator_chat::history_import::build_archived_turns_with_redaction(
+        let mut turns = boss_engine_coordinator_chat::history_import::build_archived_turns_with_redaction(
             &self.session.session_id,
             &self.items,
             |raw| {
@@ -579,6 +586,7 @@ impl ArchiveSnapshot {
                 Ok(value)
             },
         )?;
+        drop_purged_turns(work_db, &mut turns)?;
         let old_turns: HashMap<_, _> = previous.iter().map(|turn| (&turn.turn_uid, turn)).collect();
         let old_items: HashMap<_, _> = previous
             .iter()
@@ -967,10 +975,11 @@ pub fn import_sources_blocking(
     let known_secrets = load_known_secrets_fail_closed(work_db)?;
     let mut report = HistoryImportReport::default();
     let index = ProductLookupIndex::load(work_db);
-    let persist = |session: ImportedHistorySession, report: &mut HistoryImportReport| -> Result<()> {
+    let persist = |mut session: ImportedHistorySession, report: &mut HistoryImportReport| -> Result<()> {
         if !enabled() {
             return Ok(());
         }
+        drop_purged_turns(work_db, &mut session.turns)?;
         let session_input = CoordinatorHistorySessionInput::builder()
             .session_id(session.session_id.clone())
             .source_kind(session.source_kind)

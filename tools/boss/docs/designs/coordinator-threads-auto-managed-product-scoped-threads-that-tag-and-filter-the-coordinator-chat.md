@@ -191,7 +191,7 @@ CREATE VIRTUAL TABLE coordinator_history_fts USING fts5(
 
 - **Fail-closed redaction and media durability:** Before any turn or item is written to `WorkDb` (whether live from `ChatService` or imported from disk), engine control prompts (`[Boss handoff authorization id=...]`, `[Boss reset request id=...]`) are excluded, and message/tool text passes through `CredentialRedactor` and `DefaultConversationRedactor` (`tools/boss/engine/coordinator-chat/src/conversation.rs`) so handoff credentials and secret-shaped tokens never enter perpetual SQLite or FTS5 storage. Prompt attachment images are content-addressed under `<state_root>/coordinator-chat-media/<sha256>.<ext>` (`0700` dir) so images in historical turns survive `GenerationStore` pruning.
 - **Per-product attribution:** At turn creation, `primary_product_id` and `coordinator_history_turn_products` record the active product from `ServerState::selected_product_state()` (`product_source = 'selected_product'`) and add any explicit product(s) resolved from short-id selectors (`slug/T<n>`, `slug/P<n>`), product slugs, or root-turn `PeerClass::Coordinator` RPCs (`'explicit'` / `'work_item'`).
-- **Retention policy:** Default is **perpetual** (`coordinator.history_retention_days = 0`, exposed in Coordinator settings with `0 = Keep forever`). Because streaming deltas and `available_commands_update` wire frames are already collapsed, perpetual SQLite storage costs ~1.2 KB/turn (~440 MB/year at 1,000 turns/day), while `GenerationStore` continues pruning raw `wire.jsonl` directories at 14 days / 256 MiB with zero effect on `WorkDb` chat history or thread tags.
+- **Retention policy:** Default is **perpetual** (`coordinator.history_retention_days = 0`, `0 = Keep forever`). Because streaming deltas and `available_commands_update` wire frames are already collapsed, perpetual SQLite storage costs ~1.2 KB/turn (~440 MB/year at 1,000 turns/day), while `GenerationStore` continues pruning raw `wire.jsonl` directories at 14 days / 256 MiB with zero effect on `WorkDb` chat history or thread tags. A non-zero value makes the [lifecycle sweep](#managed-lifecycle-concrete-resolution-rules-and-inactivity-expiry) permanently delete older turns from `WorkDb`.
 
 #### Importing existing session transcripts
 
@@ -351,27 +351,40 @@ This trigger is not built. If it is, the rules in [One thread per request](#one-
 
 ### Managed lifecycle, concrete resolution rules, and inactivity expiry
 
-Thread `status` follows `active`, `reported`, `resolved`, `closed`, `expired`. Only `active` and `reported` threads appear in the primary Threads pane; `resolved`, `closed`, and `expired` threads remain searchable and filterable in `"Closed"`.
+Thread `status` follows `active`, `reported`, `resolved`, `closed`, `expired`. Only `active` and `reported` threads appear in the primary Threads pane; `resolved`, `closed`, and `expired` threads remain searchable and filterable in `"Closed"` with their full history.
 
 | Thread                        | Stays `active` while…                                                                   | Then                                                                        |
 | ----------------------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
 | Has filed work                | A linked agent has not reported, or a coordinator question in the thread is unanswered. | `resolved`, immediately once neither applies.                               |
-| Discussion with nothing filed | The conversation is open.                                                               | Stays listed until it files something, is closed by hand, or expires.       |
+| Discussion with nothing filed | The owner is still talking about it.                                                    | `resolved` by the follow-up rule below.                                     |
 | Background agent              | Any linked agent is running or its result is not yet reported.                          | `reported` when it reports; `resolved` if the conversation also filed work. |
-| Hand-made                     | Until closed by hand.                                                                   | Never resolved by filings.                                                  |
+| Hand-made                     | Until closed by hand.                                                                   | Never resolved by filings or timers.                                        |
 
-Work-item and project status never appears in this table. The viewed-and-moved-on and inactivity timers below apply to threads that are still open; the lifecycle sweep that runs them is not built yet.
+Work-item and project status never appears in this table or in the automatic clearing rules below. With [one thread per request](#one-thread-per-request) on, a linked item never keeps a thread open, and nothing that happens to it brings a resolved thread back.
 
-Additional lifecycle and expiry rules:
+#### Automatic clearing
+
+`thread_lifecycle_sweep` runs every 60 seconds on `spawn_sweep_loop`. The rules live in `tools/boss/engine/coordinator-thread-lifecycle` and read an explicit clock. They apply to `active` and `reported` threads other than hand-made and ongoing-effort ones. A thread with a running agent is left alone. An unanswered coordinator question holds the thread against both resolution rules; inactivity expiry still applies.
+
+- **Research result** (an agent reported and the owner has not written in the thread since): once the owner has viewed it, `resolved` after 1 unrelated owner message or 15 minutes of quiet. An unread result waits, until it expires.
+- **Follow-up conversation** (anything else with nothing running, including a filed thread the owner reopened with a question): `resolved` after 2 unrelated owner messages or 2 hours of quiet.
+- **Inactivity** (`coordinator.thread_inactivity_hours`, default `72`, `1`–`720`): `expired` after that long without activity, read or not.
+
+Activity is conversation in the thread, a background agent starting or reporting, and reopening it by hand. Engine notices and work-item progress are not activity. Viewing a thread restarts its quiet period but does not postpone expiry. An unrelated message is a completed owner turn (including image-only messages), sent after the last activity or view, that is not tagged to the thread; the count is derived from history, so the `unrelated_turns_since_report` column is unused.
+
+Ongoing-effort threads do not exist yet. Their clearing and expiry rules belong to the change that creates them.
+
+#### Returning, closing and reopening
 
 - **Manual close and reopen:** Clicking `×` (or `boss coordinator thread close <id>`) sets `status = 'closed'`, `close_reason = 'manual'`. Manually closed threads are never reopened by background status churn — only by explicit `"Reopen"` or a new owner turn sent while filtering/referencing the thread.
-- **Queued items (topic grouping on):** A linked `todo` item with `autostart = 0` is filed but not set to start, so it does not count as non-terminal work in the table above: the thread can report and resolve while it is queued. A `reported` thread returns to `active` when an agent or item on it starts running; an already `resolved` thread does not. With `coordinator_thread_topic_grouping` off, every non-terminal item keeps the thread `active` and running work does not reactivate it.
-- **Reply reactivation:** Any new owner turn tagged to a `reported`, `resolved`, or `expired` thread returns it to `active` and resets `unrelated_turns_since_report = 0`. Background status churn never does.
-- **Configurable inactivity expiry (`expired`) and runtime integer-setting transport:**
-  - `coordinator.thread_inactivity_hours` (`IntSettingSpec`, default `72` hours [3 days], `min: 1`, `max: 720`) governs `subagent`, `work_item`, and `followup` threads with no chat or linked-work-item execution progress.
-  - `coordinator.ongoing_effort_inactivity_days` (`IntSettingSpec`, default `14` days, `min: 1`, `max: 90`) governs unlinked or stalled `ongoing_effort` threads (and `ongoing_effort` threads linked to an open `Project` with active worker/PR progress never expire mid-build because execution/PR updates refresh `last_activity_at`).
-  - `thread_lifecycle_sweep` runs every 60 seconds on `spawn_sweep_loop` to apply post-view `resolved` transitions, inactivity `expired` transitions, and optional non-zero `coordinator.history_retention_days` archival, reading all three settings live via `SettingsStore::get_int`.
-  - Because `boss-engine-settings`, `SettingsList`, `SetSetting`, `SettingSet`, and `app-macos` currently support live RPC mutation only for boolean and string settings (`IntSettingSpec` is read at startup via `get_int`), a dedicated entry adds `IntSettingSnapshot`, validated atomic `SettingsStore::set_int`, integer payloads on `SettingsList`/`SetSetting`/`SettingSet`, and Interactive Coordinator controls in `SettingsView.swift` (`WorkerSettingsPane`).
+- **Queued items (`coordinator_thread_per_request` off, topic grouping on):** A linked `todo` item with `autostart = 0` is filed but not set to start, so it does not count as non-terminal work in the table above: the thread can report and resolve while it is queued. A `reported` thread returns to `active` when an agent or item on it starts running; an already `resolved` thread does not. With `coordinator_thread_topic_grouping` off, every non-terminal item keeps the thread `active` and running work does not reactivate it.
+- **Reply reactivation:** A new owner turn about a `resolved` or `expired` thread's topic or items returns it to `active`. The follow-up classifier offers expired threads for 72 hours after expiry with one thread per request on, or 24 hours otherwise; this window starts at expiry rather than at the old conversation. Item questions, review fixes, CI fixes, merging and completion do not; the board and its question cards cover those.
+
+#### Settings and history retention
+
+The sweep reads both settings through `SettingsStore::get_int` on every pass. `boss-engine-settings` loads integer settings from `settings.toml` at engine start, so an edit takes effect on restart until integers gain a runtime transport and Coordinator settings controls.
+
+`coordinator.history_retention_days` (default `0` = keep forever, `0`–`3650`), when non-zero, permanently deletes turns that ended before the cutoff, with their items, search rows and thread tags, and the images no remaining item refers to. Sessions and threads are kept. The engine remembers the cutoff so a replayed transcript cannot restore a deleted turn. Retention still runs when `coordinator_threads` is off, because history is kept either way.
 
 ### Coordinator CLI surface and session awareness
 
@@ -402,20 +415,21 @@ Passive session awareness:
 
 ### Kill switches
 
-Five runtime flags in `tools/boss/engine/feature-flags/src/flags/` (all `default_enabled: true`, toggled live via `bossctl flags` with no restart or DB edit):
+Six runtime flags in `tools/boss/engine/feature-flags/src/flags/` (all `default_enabled: true`, toggled live via `bossctl flags` with no restart or DB edit):
 
 - `coordinator_persistent_history`: gates live `WorkDb` turn archival, startup transcript import, and `FetchHistory` cross-session scroll-back (falling back cleanly to single-generation `Fetch`).
-- `coordinator_threads`: master threads kill switch; turning it off disables thread creation, tagging, backfill, completion notices, `thread_lifecycle_sweep`, and `boss coordinator thread` mutations, and pushes `threads_enabled: false` so `app-macos` hides `CoordinatorThreadsPane`, hides badges, and clears any active filter.
+- `coordinator_threads`: master threads kill switch; turning it off disables thread creation, tagging, backfill, completion notices, thread clearing by `thread_lifecycle_sweep` (history retention still runs), and `boss coordinator thread` mutations, and pushes `threads_enabled: false` so `app-macos` hides `CoordinatorThreadsPane`, hides badges, and clears any active filter.
 - `coordinator_thread_followup_classifier`: isolates Tier 2 `UtilityTask::CoordinatorThread` LLM calls while keeping deterministic Tier 1 threads, project-cluster ongoing-effort promotion, cross-session history, UI filtering, and CLI commands operational.
 - `coordinator_thread_topic_grouping`: gates joining filings to the turn's thread, re-placing turns whose own agent or item opened their thread, joining report turns to their sender's thread, combining duplicates, and the queued-item lifecycle rules. Turning it off stops further grouping; threads already combined stay combined, and their retired ids keep resolving.
 - `coordinator_thread_per_request`: gates [One thread per request](#one-thread-per-request). Turning it off restores threads that stay open until their work finishes, along with latent anchors and their promotion; threads already resolved stay resolved.
+- `coordinator_thread_lifecycle_sweep`: gates the periodic [lifecycle sweep](#managed-lifecycle-concrete-resolution-rules-and-inactivity-expiry), both thread clearing and history retention. Turning it off leaves threads and history as they are; threads already cleared stay under Closed, and deleted turns stay deleted.
 
 ## Risks / open questions
 
 - **Over-eager ongoing-effort or semantic follow-up creation on passing mentions.** Mitigation: deterministic ongoing-effort promotion ignores status-roundup turns referencing $> 2$ unrelated project clusters without targeted mutation and requires $\ge 3$ substantive turns spanning $\ge 30$ minutes or $\ge 2$ sessions; semantic promotion requires `confidence >= 0.75` (`followup`) / `>= 0.80` (`ongoing_effort`) with an explicit `"prefer none when uncertain"` rubric and its own `coordinator_thread_followup_classifier` kill switch.
 - **Legacy Claude/Codex transcript import redaction and product attribution.** Raw `~/.claude/projects/*.jsonl` files may contain historical handoff credentials, pasted secrets, or turns with no explicit product slug. Mitigation: run `DefaultConversationRedactor` fail-closed on every imported record (skipping control blocks and aborting unredactable records), record `product_source = 'unscoped'` when no product selector/path is present so unscoped historical turns still appear in full-timeline scroll-back and FTS search without polluting unrelated product filters, and key imports idempotently by `source_key`.
 - **Root-turn vs. background-subagent CLI attribution race at turn boundaries.** Mitigation: attribute `PeerClass::Coordinator` RPC observations to a root turn only when the target canonical ID or `slug/T<n>` / `slug/P<n>` short ID appears in a completed root `Execute` tool call (`agent_session_id == None`).
-- **Auto-resolve and dormancy defaults (`15m` post-view settle, `72h` conversational inactivity, `14d` ongoing-effort dormancy, perpetual `0d` history retention).** Every closed or expired thread remains searchable and filterable in `"Closed"` with full perpetual history intact, and all three thresholds are runtime-configurable in Coordinator settings.
+- **Auto-resolve and inactivity defaults (`15m` post-view settle, `2h` follow-up quiet, `72h` inactivity, perpetual `0d` history retention).** Every closed or expired thread remains searchable and filterable in `"Closed"` with its history intact unless retention is set, and the inactivity and retention periods are engine settings.
 
 ## Proposed implementation task breakdown
 

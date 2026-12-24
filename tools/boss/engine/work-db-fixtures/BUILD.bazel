@@ -13,6 +13,7 @@ rust_library(
     visibility = [
         "//tools/boss/bossctl:__pkg__",
         "//tools/boss/cli:__pkg__",
+        "//tools/boss/engine/coordinator-thread-lifecycle:__pkg__",
         "//tools/boss/engine/coordinator-thread-reconciler:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/pane-summary:__pkg__",

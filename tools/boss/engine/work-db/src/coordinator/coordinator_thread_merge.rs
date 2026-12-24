@@ -277,6 +277,12 @@ impl WorkDb {
              WHERE id=?1 AND manual_status_line IS NULL",
             ids,
         )?;
+        tx.execute(
+            "UPDATE coordinator_threads SET reopened_at=NULLIF(MAX(COALESCE(reopened_at,0),
+                 COALESCE((SELECT reopened_at FROM coordinator_threads WHERE id=?2),0)),0)
+             WHERE id=?1",
+            ids,
+        )?;
         requests::merge_requests(&tx, &survivor, &retired, open(&gone))?;
         // Before the survivor takes over the project: only one open thread may own it.
         tx.execute("DELETE FROM coordinator_threads WHERE id=?1", [&retired])?;

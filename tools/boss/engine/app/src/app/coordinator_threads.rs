@@ -31,6 +31,27 @@ pub(super) fn filing_resolution_enabled(state: &ServerState) -> bool {
             .is_enabled(boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG)
 }
 
+/// Clear finished and inactive threads, and trim history, once a minute.
+pub(super) fn spawn_lifecycle_sweep(state: &Arc<ServerState>) -> tokio::task::JoinHandle<()> {
+    use boss_engine_runtime::thread_lifecycle_sweep::{DEFAULT_INTERVAL, ThreadLifecycleSweep, spawn_loop};
+
+    let sweep = ThreadLifecycleSweep {
+        work_db: state.work_db.clone(),
+        settings: state.settings.clone(),
+        feature_flags: state.feature_flags.clone(),
+        media_root: super::coordinator_history::coordinator_chat_media_root(state),
+    };
+    let state = Arc::downgrade(state);
+    spawn_loop(sweep, DEFAULT_INTERVAL, move |threads| {
+        let state = state.upgrade();
+        async move {
+            if let Some(state) = state {
+                publish(&state, threads, Vec::new()).await;
+            }
+        }
+    })
+}
+
 pub(super) async fn publish(
     state: &ServerState,
     threads: Vec<CoordinatorThreadSummary>,

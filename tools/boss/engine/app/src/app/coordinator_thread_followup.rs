@@ -319,7 +319,11 @@ fn build_context(db: &WorkDb, turn: &PendingTurn, per_request: bool) -> Result<O
         matches!(
             thread.status,
             CoordinatorThreadStatus::Resolved | CoordinatorThreadStatus::Expired
-        ) && thread.last_activity_at >= turn.started_at_ms - resolved_window
+        ) && match thread.status {
+            // Expiry follows inactivity, so its conversation is already old.
+            CoordinatorThreadStatus::Expired => thread.updated_at,
+            _ => thread.last_activity_at,
+        } >= turn.started_at_ms.saturating_sub(resolved_window)
     }));
     // The turn's own thread is what is being placed, not a place to put it.
     let own = db.coordinator_turn_threads(&turn.turn_uid)?;
