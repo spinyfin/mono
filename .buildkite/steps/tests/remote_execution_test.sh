@@ -13,6 +13,10 @@ workspace="${TEST_SRCDIR:?}/${TEST_WORKSPACE:?}"
 # shellcheck source=../remote-execution.sh
 source "${workspace}/.buildkite/steps/remote-execution.sh"
 
+# Cases not about priority must not depend on the default in
+# remote-execution.sh: turning the switch on changes that default to 1.
+CI_REMOTE_EXECUTION_PRIORITY=0
+
 # Production retries for 180s. Tests that are not about the retry window
 # fail on the first probe; an unexpected sleep is a bug in those cases.
 CI_REMOTE_PROBE_RETRY_WINDOW_SECS=0
@@ -473,16 +477,8 @@ expect_priority() {
     expect_equal "${off_flags} ${priority_flags}" "$CI_REMOTE_BAZEL_FLAGS" "$os $*: the other flags"
     [[ "$CI_REMOTE_EXECUTION_REASON" == *"priority ${value} "* ]] || fail "$os $*: the log line does not name the priority"
   done
-  CI_REMOTE_EXECUTION_PRIORITY="$default_priority_switch"
+  CI_REMOTE_EXECUTION_PRIORITY=0
 }
-
-# The switch as the file leaves it when the environment does not set it.
-default_priority_switch="$(
-  unset CI_REMOTE_EXECUTION_PRIORITY
-  source "${workspace}/.buildkite/steps/remote-execution.sh"
-  echo "$CI_REMOTE_EXECUTION_PRIORITY"
-)"
-expect_equal "0" "$default_priority_switch" "the priority switch is off by default"
 
 # Merge queue builds first.
 expect_priority 20 BUILDKITE_GITHUB_EVENT=merge_group BUILDKITE_BRANCH=gh-readonly-queue/main/pr-7-abc BUILDKITE_PULL_REQUEST=false
@@ -510,7 +506,7 @@ expect_priority 0
 CI_REMOTE_EXECUTION_PRIORITY=1
 decide linux 0 "$endpoint" 0 || fail "priority on, not opted in: decide failed"
 expect_local "priority on, not opted in"
-CI_REMOTE_EXECUTION_PRIORITY="$default_priority_switch"
+CI_REMOTE_EXECUTION_PRIORITY=0
 
 # ---------------------------------------------------------------------------
 # ci_remote_failure_reason: telling an executor that failed from an action

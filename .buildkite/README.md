@@ -329,7 +329,7 @@ Compare the same busy hours of the week before and after the switch, for each bu
 
 1. Download the `bazel-execlogs/*/*.bin.zst` artifacts of the builds in those hours and convert them ("Diffing Bazel execution logs" below has the parser).
 2. Keep the spawns with `runner: "remote"` and `cache_hit: false`. `metrics.queue_time` is the time the action waited in the hub's queue. Count a negative value as 0: the start time is from the worker's clock and the queue time from the hub's.
-3. Group by build type, using the table above on the build's branch and pull request, and by `OSFamily` (none means macOS). Compare the median, p90 and p99.
+3. Group by build type, using the table above on the build's GitHub event (`BUILDKITE_GITHUB_EVENT`), branch (`BUILDKITE_BRANCH`), tag (`BUILDKITE_TAG`) and pull request (`BUILDKITE_PULL_REQUEST`), and by `OSFamily` (none means macOS). Compare the median, p90 and p99.
 
 Merge queue waits should fall and pull request waits should rise by less. If many pull request actions wait close to 240 s, the queue is mostly overdue work and priority no longer decides its order: the pool is too small for the load, and a different limit will not fix that. Before any priorities, in the four busiest hours of 2026-12-21 and 2026-12-22 (execution logs of 51 builds), Linux actions of merge queue builds waited 48 s at the median and 134 s at p99, and those of pull request builds 44 s and 123 s: the merge queue had no advantage.
 

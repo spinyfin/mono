@@ -651,7 +651,7 @@ A hub that needed a restart to schedule again has a bug. With the saved log, ope
 
 The files in `nativelink/` are copied onto the hub by hand. `install` always writes, which changes mtime and can make systemd treat a unit as changed; a re-run whose bytes already match the host must leave the host alone. `copy_if_changed` does that: identical content is a no-op.
 
-**Warning: the repo's `hub.json5` and `worker-slots-exporter.py` are for the size-partitioned zstd binary only.** The block below installs them only when the installed `nativelink --version` matches the fork version format (`+spinyfin.<12-char-sha>`) or, during transition, the legacy `zstd-at-rest.size-partitioning` and `cache-events` markers; under any other binary it skips them, because older builds either cannot parse zstd or cannot forward compressed frames through the partitions. The large cap remains 3.4 TB from the rendered environment; NativeLink already accounts for block rounding. Install the `cache-events` binary, configuration and exporter together through the gated hub rollout. The zstd release installs them together with its binary (`nativelink/release/README.md`).
+**Warning: the repo's `hub.json5` is for this checkout's pinned zstd binary, not merely any zstd-capable binary.** It sets `max_priority_bypass_s`, which older fork builds reject as an unknown field (`#[serde(deny_unknown_fields)]`): the copy looks fine, then the hub cannot start and `Restart=always` retries forever. The block below reads `NATIVELINK_COMMIT` from `$REPO/build-worker.sh` and installs `hub.json5` only when `nativelink --version` reports `+spinyfin.` followed by that commit's first 12 characters; otherwise it skips the file and points to the gated hub rollout. `worker-slots-exporter.py` has a separate zstd compatibility gate: any fork build (`+spinyfin.<12-char-sha>`), or during transition the legacy `zstd-at-rest.size-partitioning` and `cache-events` markers. Those legacy binaries can run the exporter but cannot parse the repo's current `hub.json5`. The large cap remains 3.4 TB from the rendered environment; NativeLink already accounts for block rounding. Install the `cache-events` binary, configuration and exporter together through the gated hub rollout. The zstd release installs them together with its binary (`nativelink/release/README.md`).
 
 Do not restart the hub as part of a copy. A changed `hub.json5` is picked up only at the next hub start, which is a person following "Recovery". Restarting the slots exporter (not the hub) is needed only when that script's bytes changed.
 
@@ -676,25 +676,31 @@ NL=~/nativelink-macos-hub
 USER_UNIT=~/.config/systemd/user
 REPO=<checkout>/tools/remote-execution/nativelink
 
-# hub.json5 and worker-slots-exporter.py in the repo describe the zstd at-rest
-# CAS (cas-zstd-* directories). Only a fork build (+spinyfin.<12-char-sha>)
-# or, during transition, a legacy patched binary whose --version contains
-# zstd-at-rest.size-partitioning and cache-events can serve that hub.json5, and
-# with Restart=always any later restart needs the matching binary and large-cap
-# environment. Install both only with a compatible binary: the release bundle
-# does so in its own procedure (nativelink/release/README.md). Never copy them
-# from a checkout under the raw-store binary.
+# worker-slots-exporter.py in the repo describes the zstd at-rest CAS
+# (cas-zstd-* directories). A fork build (+spinyfin.<12-char-sha>) or, during
+# transition, a legacy patched binary whose --version contains
+# zstd-at-rest.size-partitioning and cache-events can run it. hub.json5 is
+# stricter: it has settings such as max_priority_bypass_s that older fork
+# builds reject, so only this checkout's pinned fork build may receive it.
 hub_version="$("$NL/nativelink" --version 2>&1 || true)"
+hub_commit="$(sed -n 's/^NATIVELINK_COMMIT="\([0-9a-f]\{40\}\)"$/\1/p' "$REPO/build-worker.sh")"
+hub_config_compatible=0
+if [[ "$hub_commit" =~ ^[0-9a-f]{40}$ ]] &&
+  printf '%s\n' "$hub_version" | grep -qE "\+spinyfin\.${hub_commit:0:12}([^0-9a-f]|$)"; then
+  hub_config_compatible=1
+else
+  echo "SKIPPING hub.json5: installed binary is not this checkout's pinned +spinyfin.${hub_commit:0:12} build (NATIVELINK_COMMIT from $REPO/build-worker.sh); use the gated hub rollout" >&2
+fi
+if [[ "$hub_config_compatible" == 1 ]]; then
+  copy_if_changed "$REPO/hub.json5" "$NL/hub.json5" 644
+fi
+
 if printf '%s\n' "$hub_version" | grep -qE '\+spinyfin\.[0-9a-f]{12}' ||
   { printf '%s\n' "$hub_version" | grep -q 'zstd-at-rest.size-partitioning' && printf '%s\n' "$hub_version" | grep -q 'cache-events'; }; then
   hub_has_zstd=1
 else
   hub_has_zstd=0
-  echo "SKIPPING hub.json5 and worker-slots-exporter.py: installed binary lacks +spinyfin.<12-char-sha> or legacy zstd-at-rest.size-partitioning + cache-events" >&2
-fi
-
-if [[ "$hub_has_zstd" == 1 ]]; then
-  copy_if_changed "$REPO/hub.json5" "$NL/hub.json5" 644
+  echo "SKIPPING worker-slots-exporter.py: installed binary lacks +spinyfin.<12-char-sha> or legacy zstd-at-rest.size-partitioning + cache-events" >&2
 fi
 identity_changed=0
 if ! [[ -e "$NL/worker_identity.py" ]] || ! cmp -s "$REPO/worker_identity.py" "$NL/worker_identity.py"; then
@@ -848,19 +854,31 @@ copy_if_changed() {
   fi
   install -m "$mode" "$src" "$dest"
 }
-# The repo's hub.json5 and worker-slots-exporter.py need a fork build
-# (+spinyfin.<12-char-sha>) or, during transition, the legacy patched binary
-# with zstd-at-rest.size-partitioning and cache-events; the upstream tarball
-# above cannot parse that hub.json5. Install them only with a compatible
-# binary (the release bundle's hub/ files, per nativelink/release/README.md).
+# worker-slots-exporter.py needs a fork build (+spinyfin.<12-char-sha>) or,
+# during transition, the legacy patched binary with
+# zstd-at-rest.size-partitioning and cache-events. hub.json5 needs the exact
+# fork build this checkout pins: older fork builds reject its newer scheduler
+# settings, and the upstream tarball above cannot parse it either. Install the
+# config through the gated hub rollout (nativelink/release/README.md).
 hub_version="$(./nativelink --version 2>&1 || true)"
+hub_commit="$(sed -n 's/^NATIVELINK_COMMIT="\([0-9a-f]\{40\}\)"$/\1/p' "$REPO/build-worker.sh")"
+hub_config_compatible=0
+if [[ "$hub_commit" =~ ^[0-9a-f]{40}$ ]] &&
+  printf '%s\n' "$hub_version" | grep -qE "\+spinyfin\.${hub_commit:0:12}([^0-9a-f]|$)"; then
+  hub_config_compatible=1
+else
+  echo "hub.json5 NOT installed: binary is not this checkout's pinned +spinyfin.${hub_commit:0:12} build (NATIVELINK_COMMIT from $REPO/build-worker.sh); use the gated hub rollout" >&2
+fi
+if [[ "$hub_config_compatible" == 1 ]]; then
+  copy_if_changed "$REPO/hub.json5" hub.json5 644
+fi
+
 if printf '%s\n' "$hub_version" | grep -qE '\+spinyfin\.[0-9a-f]{12}' ||
   { printf '%s\n' "$hub_version" | grep -q 'zstd-at-rest.size-partitioning' && printf '%s\n' "$hub_version" | grep -q 'cache-events'; }; then
-  copy_if_changed "$REPO/hub.json5" hub.json5 644
   copy_if_changed "$REPO/worker-slots-exporter.py" worker-slots-exporter.py 755
   copy_if_changed "$REPO/worker_identity.py" worker_identity.py 644
 else
-  echo "hub.json5 and worker-slots-exporter.py NOT installed: binary lacks +spinyfin.<12-char-sha> or legacy zstd-at-rest.size-partitioning + cache-events" >&2
+  echo "worker-slots-exporter.py NOT installed: binary lacks +spinyfin.<12-char-sha> or legacy zstd-at-rest.size-partitioning + cache-events" >&2
 fi
 copy_if_changed "$REPO/worker_identity.py" worker_identity.py 644
 copy_if_changed "$REPO/hub-health.sh" hub-health.sh 755
