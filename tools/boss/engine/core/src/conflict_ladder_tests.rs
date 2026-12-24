@@ -2185,5 +2185,41 @@ fn conflict_rules_view_delivers_configured_recipes_and_keep_both_rules() {
     assert_eq!(conflict_rules_view(&db), ConflictRulesView::default());
 }
 
+#[tokio::test]
+async fn engine_rebase_carries_delivered_draft_forward_to_pushed_head() {
+    let dir = tempdir().unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    let (candidate, attempt, _product_id) = blocked_with_attempt(&db);
+    let head_before = attempt.head_sha_before.clone().unwrap_or_else(|| "aaa".to_owned());
+    let pushed_head = "bbb".to_owned();
+
+    // Mark the PR as an engine-owned draft already delivered at `head_before`.
+    db.record_draft_pr_created(&candidate.pr_url, &candidate.work_item_id, false)
+        .unwrap();
+    db.accept_draft_pr_delivery(&candidate.pr_url, &head_before, Some("exec-1"))
+        .unwrap();
+    db.record_draft_pr_published_head(&candidate.pr_url, "exec-1", &head_before)
+        .unwrap();
+
+    let mut cube = ScriptCube::new(Script::CleanPushed);
+    cube.pushed_head = Some(pushed_head.clone());
+    let publisher = RecordingPublisher::default();
+
+    let outcome = try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt).await;
+    assert_eq!(outcome, LadderOutcome::Retired);
+
+    let draft = db.draft_publication(&candidate.pr_url).unwrap().unwrap();
+    assert_eq!(draft.delivered_head.as_deref(), Some(pushed_head.as_str()));
+    assert_eq!(draft.delivered_execution_id.as_deref(), Some("exec-1"));
+
+    // A rebase whose previous head does not match the delivered head must not adopt it.
+    assert!(
+        !db.advance_draft_pr_delivery_for_engine_rebase(&candidate.pr_url, "different-head", "ccc")
+            .unwrap()
+    );
+    let draft = db.draft_publication(&candidate.pr_url).unwrap().unwrap();
+    assert_eq!(draft.delivered_head.as_deref(), Some(pushed_head.as_str()));
+}
+
 #[path = "conflict_ladder_merge_safety_tests.rs"]
 mod merge_safety;

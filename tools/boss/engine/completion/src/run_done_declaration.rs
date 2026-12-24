@@ -698,6 +698,15 @@ impl WorkerCompletionHandler {
         // path does: draft publication uses that head when a push did not
         // print one, so forgetting the create-time published head cannot
         // leave a delivered chore with nothing to publish.
+        let needs_primary_head = self
+            .feature_flags
+            .is_enabled(boss_feature_flags::WORKER_PR_DRAFT_PUBLICATION_FLAG)
+            || self
+                .work_db
+                .draft_publication(&pr_url)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.published_at.is_none() && !row.manual);
         let delivered_head = if closed_unmerged {
             None
         } else if matches!(
@@ -705,8 +714,10 @@ impl WorkerCompletionHandler {
             ExecutionKind::RevisionImplementation | ExecutionKind::CiRemediation
         ) {
             self.delivered_revision_head(execution, &pr_url, verified_head).await
-        } else {
+        } else if needs_primary_head {
             self.fetch_pr_head_after(execution, &pr_url).await
+        } else {
+            None
         };
         // A revision hold is keyed on the delivered head, so a hold with no
         // head is one nothing can release: a delivery whose head cannot be

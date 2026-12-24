@@ -929,6 +929,26 @@ async fn only_a_draft_the_engine_asked_for_is_adopted() {
 }
 
 #[tokio::test]
+async fn stale_intent_does_not_adopt_a_draft_on_another_branch() {
+    let f = bound_task();
+    let failed_exec = f.ran(ExecutionStatus::Failed, None);
+    f.db.record_draft_pr_intent_for_execution(&f.task_id, false, Some(&failed_exec), Some("boss/exec_expected"))
+        .unwrap();
+
+    // A Merge press after the requesting run failed must not adopt a draft.
+    assert!(!f.db.accept_draft_pr_for_merge(URL, "a", NOW).unwrap());
+    assert_eq!(f.db.draft_publication(URL).unwrap(), None);
+
+    // A probe showing a draft on a different branch must not adopt it either,
+    // and clears the stale intent.
+    let mut human_draft = green("a");
+    human_draft.head_ref_name = Some("alice/my-draft".to_owned());
+    f.pass(&human_draft).await;
+    assert_eq!(f.db.draft_publication(URL).unwrap(), None);
+    assert_eq!(f.db.draft_pr_intent(&f.task_id).unwrap(), None);
+}
+
+#[tokio::test]
 async fn asking_to_merge_a_stranded_draft_publishes_it() {
     let f = fixture();
     f.ran(ExecutionStatus::Failed, None);

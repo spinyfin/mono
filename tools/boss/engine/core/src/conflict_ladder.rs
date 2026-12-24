@@ -1554,6 +1554,32 @@ async fn retire_attempt_at_rung(
         }
     };
 
+    // If this PR is an engine-owned draft whose previous head was already
+    // delivered, carry that delivery forward to the head this engine rebase
+    // just pushed so the draft is not stranded.
+    if let (Some(previous_head), Some(new_head)) = (attempt.head_sha_before.as_deref(), pushed_head) {
+        match work_db.advance_draft_pr_delivery_for_engine_rebase(&candidate.pr_url, previous_head, new_head) {
+            Ok(true) => tracing::info!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                previous_head,
+                new_head,
+                rung,
+                "conflict_ladder: carried draft PR delivery forward to engine-rebased head",
+            ),
+            Ok(false) => {}
+            Err(err) => tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                previous_head,
+                new_head,
+                rung,
+                ?err,
+                "conflict_ladder: failed to carry draft PR delivery forward after engine rebase",
+            ),
+        }
+    }
+
     // Clear the in-flight merge_conflict signal so `maybe_clear_blocked` does
     // not re-fire on the next probe. No-op when no signal row exists.
     if let Err(err) = work_db.clear_merge_conflict_signal_only(&candidate.work_item_id) {

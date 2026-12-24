@@ -255,6 +255,71 @@ impl WorkDb {
         Ok(true)
     }
 
+    /// Carry an unpublished draft's delivery forward when the engine itself
+    /// moved the PR head (for example a mechanical conflict rebase). Only
+    /// advances when `previous_head` matches the delivered head; heads pushed
+    /// by hand are never adopted.
+    pub fn advance_draft_pr_delivery_for_engine_rebase(
+        &self,
+        pr_url: &str,
+        previous_head: &str,
+        new_head: &str,
+    ) -> Result<bool> {
+        if previous_head.is_empty() || new_head.is_empty() || previous_head == new_head {
+            return Ok(false);
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(row) = load(&tx, pr_url)? else {
+            return Ok(false);
+        };
+        if row.published_at.is_some() || row.manual {
+            return Ok(false);
+        }
+        let now = now_string();
+        if row.delivered_head.as_deref() == Some(previous_head) {
+            tx.execute(
+                "UPDATE pr_draft_publications
+                 SET delivered_head = ?2, attempts = 0, claim_token = claim_token + 1,
+                     next_attempt_at = NULL, stopped = 0, reason = NULL, updated_at = ?3
+                 WHERE pr_url = ?1 AND published_at IS NULL AND manual = 0 AND delivered_head = ?4",
+                params![pr_url, new_head, now, previous_head],
+            )?;
+            if let Some(execution_id) = row.delivered_execution_id.as_deref() {
+                tx.execute(
+                    "UPDATE pr_draft_published_heads SET head = ?3
+                     WHERE pr_url = ?1 AND execution_id = ?2 AND head = ?4",
+                    params![pr_url, execution_id, new_head, previous_head],
+                )?;
+            }
+            tx.commit()?;
+            return Ok(true);
+        }
+        if row.delivered_head.is_none() {
+            let producers = super::draft_publication_watch::producer_state_in_tx(&tx, &row.work_item_id, pr_url, true)?;
+            if let Some(execution_id) = producers.delivered_by.as_deref()
+                && producers.delivered_head.as_deref() == Some(previous_head)
+            {
+                tx.execute(
+                    "UPDATE pr_draft_publications
+                     SET delivered_head = ?2, delivered_execution_id = ?3, delivered_at = ?4,
+                         attempts = 0, claim_token = claim_token + 1, next_attempt_at = NULL,
+                         stopped = 0, reason = NULL, updated_at = ?4
+                     WHERE pr_url = ?1 AND published_at IS NULL AND manual = 0 AND delivered_head IS NULL",
+                    params![pr_url, new_head, execution_id, now],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO pr_draft_published_heads (pr_url, execution_id, head)
+                     VALUES (?1, ?2, ?3)",
+                    params![pr_url, execution_id, new_head],
+                )?;
+                tx.commit()?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Why an attempt for `head` could not start now, without claiming one.
     pub fn draft_publication_blocker(
         &self,

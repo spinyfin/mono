@@ -1120,6 +1120,18 @@ fn searches_are_not_superseding_pushes() {
     assert!(super::pr_status::is_superseding_push_command(
         "bash -lc 'cube pr update --branch b'"
     ));
+    assert!(super::pr_status::is_superseding_push_command(
+        "bash -lc 'git push origin branch'"
+    ));
+    assert!(super::pr_status::is_superseding_push_command(
+        r#"OUT="$(cube pr update --branch b)""#
+    ));
+    assert!(super::pr_status::is_superseding_push_command(
+        "cd x && bash -lc 'cube pr update'"
+    ));
+    assert!(super::pr_status::is_superseding_push_command(
+        r#"eval "cube pr update""#
+    ));
 }
 
 /// Follow-up create output cites the origin PR before the new URL. The

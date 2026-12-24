@@ -7,8 +7,10 @@
 //! for is never adopted.
 use super::draft_publication::{DraftBlocker, DraftPublication, load, pushes_commits};
 use super::*;
+use crate::schema_init::table_has_column;
 
 pub(crate) const MIGRATION_ID: &str = "20261223_1827_pr_draft_intents";
+pub(crate) const INTENT_EXECUTION_MIGRATION_ID: &str = "20261224_2335_pr_draft_intent_execution";
 
 /// Trunk intent state: merge requested while the PR was a draft the engine has
 /// yet to publish.
@@ -37,6 +39,16 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn migrate_intent_execution(conn: &Connection) -> Result<()> {
+    if !table_has_column(conn, "pr_draft_intents", "execution_id")? {
+        conn.execute_batch("ALTER TABLE pr_draft_intents ADD COLUMN execution_id TEXT;")?;
+    }
+    if !table_has_column(conn, "pr_draft_intents", "expected_branch")? {
+        conn.execute_batch("ALTER TABLE pr_draft_intents ADD COLUMN expected_branch TEXT;")?;
+    }
+    Ok(())
+}
+
 /// One PR whose draft state the engine still has something to learn about.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
@@ -50,6 +62,9 @@ pub struct DraftWatch {
     pub manual: bool,
     /// Ownership is recorded. Otherwise only an intent exists.
     pub owned: bool,
+    /// When only an intent exists, the branch the requesting run was expected
+    /// to push. A draft on any other branch is not adopted.
+    pub expected_branch: Option<String>,
 }
 
 /// What the PR-writing executions of one PR say about its delivery.
@@ -184,13 +199,25 @@ fn producer_state(
     })
 }
 
-/// The intent of the item bound to `pr_url`, if one was recorded.
+pub(super) fn producer_state_in_tx(
+    conn: &Connection,
+    work_item_id: &str,
+    pr_url: &str,
+    declarations_required: bool,
+) -> Result<DraftProducers> {
+    producer_state(conn, work_item_id, pr_url, declarations_required)
+}
+
+/// The intent of the item bound to `pr_url`, if one was recorded and its
+/// requesting execution did not end in failure, cancellation, or orphanhood.
 fn intent_for_pr(conn: &Connection, pr_url: &str) -> Result<Option<(String, bool)>> {
     Ok(conn
         .query_row(
             "SELECT i.work_item_id, i.manual FROM pr_draft_intents i
              JOIN tasks t ON t.id = i.work_item_id
-             WHERE t.pr_url = ?1 AND t.deleted_at IS NULL",
+             LEFT JOIN work_executions e ON e.id = i.execution_id
+             WHERE t.pr_url = ?1 AND t.deleted_at IS NULL
+               AND (i.execution_id IS NULL OR e.status NOT IN ('failed', 'cancelled', 'orphaned'))",
             params![pr_url],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -201,10 +228,26 @@ fn intent_for_pr(conn: &Connection, pr_url: &str) -> Result<Option<(String, bool
 impl WorkDb {
     /// Remember that `work_item_id`'s run was told to open its PR as a draft.
     pub fn record_draft_pr_intent(&self, work_item_id: &str, manual: bool) -> Result<()> {
+        self.record_draft_pr_intent_for_execution(work_item_id, manual, None, None)
+    }
+
+    /// Remember that `execution_id` on `work_item_id` was told to open its PR
+    /// as a draft on `expected_branch`.
+    pub fn record_draft_pr_intent_for_execution(
+        &self,
+        work_item_id: &str,
+        manual: bool,
+        execution_id: Option<&str>,
+        expected_branch: Option<&str>,
+    ) -> Result<()> {
         self.connect()?.execute(
-            "INSERT INTO pr_draft_intents (work_item_id, manual, created_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(work_item_id) DO UPDATE SET manual = excluded.manual",
-            params![work_item_id, manual, now_string()],
+            "INSERT INTO pr_draft_intents (work_item_id, manual, created_at, execution_id, expected_branch)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(work_item_id) DO UPDATE SET
+                 manual = excluded.manual,
+                 execution_id = excluded.execution_id,
+                 expected_branch = excluded.expected_branch",
+            params![work_item_id, manual, now_string(), execution_id, expected_branch],
         )?;
         Ok(())
     }
@@ -255,12 +298,12 @@ impl WorkDb {
     pub fn draft_publication_watches(&self) -> Result<Vec<DraftWatch>> {
         let conn = self.connect()?;
         let mut statement = conn.prepare(
-            "SELECT p.pr_url, p.work_item_id, t.pr_head_observation_generation, p.manual, 1, t.product_id
+            "SELECT p.pr_url, p.work_item_id, t.pr_head_observation_generation, p.manual, 1, t.product_id, NULL
              FROM pr_draft_publications p JOIN tasks t ON t.id = p.work_item_id
              WHERE p.published_at IS NULL AND t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')
                AND COALESCE(t.pr_url, p.pr_url) IN ('', p.pr_url)
              UNION ALL
-             SELECT t.pr_url, t.id, t.pr_head_observation_generation, i.manual, 0, t.product_id
+             SELECT t.pr_url, t.id, t.pr_head_observation_generation, i.manual, 0, t.product_id, i.expected_branch
              FROM pr_draft_intents i JOIN tasks t ON t.id = i.work_item_id
              WHERE COALESCE(t.pr_url, '') != '' AND t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')
                AND NOT EXISTS (SELECT 1 FROM pr_draft_publications p WHERE p.pr_url = t.pr_url)",
@@ -274,6 +317,7 @@ impl WorkDb {
                     manual: r.get(3)?,
                     owned: r.get(4)?,
                     product_id: r.get(5)?,
+                    expected_branch: r.get(6)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)

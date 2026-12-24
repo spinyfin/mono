@@ -48,15 +48,17 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 /// Strip the CONTENT of single- and double-quoted strings from `cmd`,
-/// preserving the quote characters themselves. This prevents phrases like
-/// `cube pr ensure` that appear inside a quoted commit-message argument
-/// (`-m "...cube pr ensure..."`) from matching the command-detection
-/// regexes — only the actual invoked program and its verb/subcommand tokens
-/// are visible after stripping.
+/// preserving the quote characters themselves. Command substitutions
+/// (`$(...)`) inside double quotes are kept because POSIX shells execute
+/// them. This prevents phrases like `cube pr ensure` that appear inside a
+/// quoted commit-message argument (`-m "...cube pr ensure..."`) from
+/// matching the command-detection regexes — only the actual invoked program
+/// and its verb/subcommand tokens are visible after stripping.
 ///
 /// Examples:
 /// - `jj describe -m "cube pr ensure"` → `jj describe -m ""`
 /// - `gh pr create --title "Foo"` → `gh pr create --title ""`
+/// - `OUT="$(cube pr update --branch b)"` → `OUT="$(cube pr update --branch b)"`
 /// - `cube pr ensure --branch foo` → `cube pr ensure --branch foo` (unchanged)
 fn strip_quoted_string_contents(cmd: &str) -> Cow<'_, str> {
     // Fast path: if the command has no quotes at all, return it as-is.
@@ -69,12 +71,51 @@ fn strip_quoted_string_contents(cmd: &str) -> Cow<'_, str> {
         out.push(c);
         match c {
             '"' => {
-                // Skip content until closing '"', honouring backslash escapes.
-                // Use `while let` (not `for … by_ref()`) so we can call
-                // `chars.next()` again inside the body without a double-borrow.
+                // Skip content until closing '"', honouring backslash escapes,
+                // except keep executable `$(...)` command substitutions.
                 while let Some(ch) = chars.next() {
                     if ch == '\\' {
                         chars.next(); // consume the escaped character
+                    } else if ch == '$' && chars.peek() == Some(&'(') {
+                        out.push(ch);
+                        out.push(chars.next().expect("peeked '('"));
+                        let mut depth = 1usize;
+                        let mut sub_single = false;
+                        let mut sub_double = false;
+                        while let Some(sc) = chars.next() {
+                            out.push(sc);
+                            if sub_single {
+                                if sc == '\'' {
+                                    sub_single = false;
+                                }
+                            } else if sub_double {
+                                if sc == '\\' {
+                                    if let Some(esc) = chars.next() {
+                                        out.push(esc);
+                                    }
+                                } else if sc == '"' {
+                                    sub_double = false;
+                                }
+                            } else {
+                                match sc {
+                                    '\\' => {
+                                        if let Some(esc) = chars.next() {
+                                            out.push(esc);
+                                        }
+                                    }
+                                    '\'' => sub_single = true,
+                                    '"' => sub_double = true,
+                                    '(' => depth += 1,
+                                    ')' => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                     } else if ch == '"' {
                         out.push('"');
                         break;
@@ -96,6 +137,149 @@ fn strip_quoted_string_contents(cmd: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// If `command` is a single shell `-c` / `-lc` wrapper whose remainder is
+/// one quoted script argument, return the script payload. Otherwise `None`.
+///
+/// Codex-shaped normalisers commonly emit `/bin/zsh -lc '…'` (or
+/// `bash -c "…"`). The shared [`classify`] matcher strips quoted string
+/// contents before matching so a `gh pr create` phrase inside a
+/// commit-message argument does not false-positive — but that same strip
+/// empties a payload that lives entirely inside the `-lc` argument. Peeling
+/// the envelope first lets Layer-1 gates classify the inner command.
+///
+/// Matched shapes (whole command, optional leading whitespace):
+/// - `/bin/zsh -lc 'gh pr create …'`
+/// - `/usr/bin/bash -c "cube pr update …"`
+/// - `zsh -lc '…'` / `bash -c '…'` / `sh -c '…'`
+///
+/// Flags must contain `c` (`-c`, `-lc`, `-cl`, …). Anything after the
+/// closing quote (other than trailing whitespace) rejects the peel so we
+/// do not mis-handle compound commands.
+pub fn peel_shell_c_payload(command: &str) -> Option<&str> {
+    let s = command.trim();
+    // Optional absolute path prefix for the shell binary.
+    let after_path = s
+        .strip_prefix("/usr/bin/")
+        .or_else(|| s.strip_prefix("/bin/"))
+        .unwrap_or(s);
+    // Shell name as a whole token (try longer names before `sh` so
+    // `shadow` / `bashful` do not false-match).
+    let mut after_shell = None;
+    for name in ["zsh", "bash", "sh"] {
+        if let Some(rest) = after_path.strip_prefix(name)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            after_shell = Some(rest);
+            break;
+        }
+    }
+    let after_shell = after_shell?.trim_start();
+    // Flag group starting with `-` that includes the `-c` option letter.
+    if !after_shell.starts_with('-') {
+        return None;
+    }
+    let flags_end = after_shell[1..].find(|c: char| c.is_whitespace()).map(|i| i + 1)?;
+    let flags = &after_shell[..flags_end];
+    // `flags` is like `-lc` / `-c` / `-cl`; require a `c` option letter.
+    if !flags.as_bytes().get(1..).is_some_and(|b| b.contains(&b'c')) {
+        return None;
+    }
+    peel_single_quoted_arg(after_shell[flags_end..].trim_start())
+}
+
+/// If `command` is a single `eval '<script>'` or `eval "<script>"`, return
+/// the inner script payload.
+fn peel_eval_payload(command: &str) -> Option<&str> {
+    let s = command.trim();
+    let rest = s.strip_prefix("eval")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    peel_single_quoted_arg(rest.trim_start())
+}
+
+fn peel_single_quoted_arg(after_flags: &str) -> Option<&str> {
+    if after_flags.len() < 2 {
+        return None;
+    }
+    let quote = after_flags.as_bytes()[0];
+    if quote != b'\'' && quote != b'"' {
+        return None;
+    }
+    let inner = &after_flags[1..];
+    let close = if quote == b'\'' {
+        // POSIX single quotes: no escapes; first `'` closes.
+        inner.find('\'')?
+    } else {
+        // Double quotes: honour `\"` so a title with quotes still peels.
+        let mut chars = inner.char_indices();
+        loop {
+            let (i, ch) = chars.next()?;
+            if ch == '\\' {
+                chars.next(); // skip escaped char
+            } else if ch == '"' {
+                break i;
+            }
+        }
+    };
+    let after_close = inner[close + 1..].trim();
+    if !after_close.is_empty() {
+        return None;
+    }
+    Some(&inner[..close])
+}
+
+/// Split `command` on unquoted top-level shell delimiters (`&&`, `||`, `;`,
+/// `|`, `\n`).
+fn split_unquoted_segments(command: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = command.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if c == b'\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if c == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if c == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && matches!(c, b';' | b'&' | b'|' | b'\n') {
+            let seg = command[start..i].trim();
+            if !seg.is_empty() {
+                segments.push(seg);
+            }
+            if matches!(c, b'&' | b'|') && bytes.get(i + 1) == Some(&c) {
+                i += 1;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let tail = command[start..].trim();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+    segments
+}
+
 /// Recognize a Git push in command position, ignoring quoted argument text.
 /// Environment assignments and shell delimiters may precede the executable.
 pub fn is_git_push(command: &str) -> bool {
@@ -112,6 +296,44 @@ pub fn is_git_push(command: &str) -> bool {
             .unwrap_or(tail);
         !invocation.split_whitespace().any(|word| word == "--dry-run")
     })
+}
+
+/// Matches a pushing `cube pr` invocation (`update`, `ensure`, or `push`).
+static CUBE_PR_PUSH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[\s;&|()])(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*cube\s+pr\s+(?:update|ensure|push)\b")
+        .expect("cube pr push regex compiles")
+});
+
+/// Recognize a pushing `cube pr` invocation (`update`, `ensure`, or `push`)
+/// in command position, ignoring quoted argument text.
+pub fn is_cube_pr_push(command: &str) -> bool {
+    let normalized = with_named_binaries_as_bare_names(command);
+    let stripped = strip_quoted_string_contents(&normalized);
+    CUBE_PR_PUSH_RE.is_match(&stripped)
+}
+
+/// Recognize a push command (`git push`, `jj git push`, or `cube pr
+/// update|ensure|push`), including inside `shell -c`, `eval`, compound
+/// commands (`cd x && bash -lc '...'`), and double-quoted `$(...)` command
+/// substitutions.
+pub fn is_push_command(command: &str) -> bool {
+    fn check(cmd: &str, depth: u8) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        if is_git_push(cmd) || is_cube_pr_push(cmd) {
+            return true;
+        }
+        if let Some(inner) = peel_shell_c_payload(cmd).or_else(|| peel_eval_payload(cmd)) {
+            return check(inner, depth + 1);
+        }
+        let segments = split_unquoted_segments(cmd);
+        if segments.len() > 1 {
+            return segments.into_iter().any(|seg| check(seg, depth + 1));
+        }
+        false
+    }
+    check(command, 0)
 }
 
 /// Whether a `gh` invocation targets pull requests or issues.
@@ -594,6 +816,36 @@ mod tests {
         let s = "plain command arg1 arg2";
         let result = strip_quoted_string_contents(s);
         assert!(matches!(result, std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn strip_preserves_command_substitution_in_double_quotes() {
+        assert_eq!(
+            strip_quoted_string_contents(r#"OUT="$(cube pr update --branch b)""#),
+            r#"OUT="$(cube pr update --branch b)""#,
+        );
+    }
+
+    #[test]
+    fn is_push_command_matches_wrappers_and_rejects_quotes() {
+        for command in [
+            "bash -lc 'git push origin branch'",
+            "bash -lc 'cube pr update --branch b'",
+            r#"OUT="$(cube pr update --branch b)""#,
+            "cd x && bash -lc 'cube pr update'",
+            r#"eval "cube pr update""#,
+            r#""$CUBE_BIN" pr update --branch b"#,
+        ] {
+            assert!(is_push_command(command), "expected push: {command}");
+        }
+        for command in [
+            r#"rg "cube pr update" docs/"#,
+            r#"grep -c 'cube pr update' file"#,
+            r#"jj describe -m "cube pr update fix""#,
+            "git push --dry-run origin main",
+        ] {
+            assert!(!is_push_command(command), "expected non-push: {command}");
+        }
     }
 
     #[test]

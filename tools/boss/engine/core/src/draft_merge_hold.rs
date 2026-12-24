@@ -22,7 +22,7 @@ impl std::fmt::Display for DraftObserved {
 
 /// Reports a draft that Boss publishes as [`WaitingForChecks`], so every caller
 /// keeps the request standing and the merge poller carries it out after
-/// publication. Other drafts are refused as before.
+/// publication. Other drafts fail with [`MergeFailure::Draft`].
 pub struct DraftHoldingMergeExecutor {
     inner: Arc<dyn DirectMergeExecutor>,
     work_db: Arc<WorkDb>,

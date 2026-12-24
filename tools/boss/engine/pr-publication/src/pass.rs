@@ -74,8 +74,17 @@ impl DraftPrPublisher<'_> {
         let open = matches!(probe.state, PrLifecycleState::Open(_));
         if !watch.owned {
             match probe.is_draft {
-                // The run that opened it never reported it.
+                // The run that opened it never reported it. Adopt only when
+                // the PR head branch matches the branch the intent asked for.
                 Some(true) if open => {
+                    let branch_matches = match watch.expected_branch.as_deref() {
+                        Some(expected) => probe.head_ref_name.as_deref() == Some(expected),
+                        None => true,
+                    };
+                    if !branch_matches {
+                        self.db.clear_draft_pr_intent(&watch.work_item_id)?;
+                        return Ok(());
+                    }
                     self.db
                         .record_draft_pr_created(url, &watch.work_item_id, watch.manual)?;
                     self.db.clear_draft_pr_intent(&watch.work_item_id)?;
