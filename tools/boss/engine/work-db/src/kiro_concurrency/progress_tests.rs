@@ -46,13 +46,13 @@ fn routing_reports_probe_progress_and_configured_thresholds() {
 
 #[test]
 fn routing_explains_noisy_windows_then_observes_their_reset() {
-    for throttled in [5, 6] {
+    for throttled in [15, 16] {
         let (_dir, db) = open_db();
         db.observe_bedrock_throttle(
             &BedrockActivitySample::builder()
                 .active_occupancy(1)
                 .active_ms(60_000)
-                .admitted_requests(95)
+                .admitted_requests(85)
                 .throttled_attempts(throttled)
                 .build(),
             1000,
@@ -64,8 +64,8 @@ fn routing_explains_noisy_windows_then_observes_their_reset() {
             &BedrockActivitySample::builder()
                 .active_occupancy(1)
                 .active_ms(1_740_000)
-                .admitted_requests(5)
-                .throttled_attempts(1)
+                .admitted_requests(15)
+                .throttled_attempts(3)
                 .build(),
             2800,
         )

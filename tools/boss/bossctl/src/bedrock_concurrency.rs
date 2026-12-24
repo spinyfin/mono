@@ -6,8 +6,27 @@ use boss_protocol::{BedrockConcurrencyLimit, BedrockMaxWorkersSetting, FrontendR
 
 use super::traffic_split;
 
-const STEP_RULE: &str = "The current limit starts at 1 and steps up toward the maximum only after 30 active minutes at the limit \
-     with at least 100 admitted requests and under 5% throttled; a throttling storm or terminal 429 steps it down.";
+fn step_rule(live: &BedrockConcurrencyLimit) -> String {
+    let requirements = match (
+        live.step_up_min_active_secs,
+        live.step_up_min_admitted_requests,
+        live.step_up_max_throttled_bps,
+    ) {
+        (Some(secs), Some(requests), Some(bps)) => {
+            let minutes = secs.div_ceil(60);
+            let minute_label = if minutes == 1 { "minute" } else { "minutes" };
+            let request_label = if requests == 1 { "request" } else { "requests" };
+            let pct = f64::from(bps) / 100.0;
+            format!(
+                "after {minutes} active {minute_label} at the limit with at least {requests} admitted {request_label} and under {pct}% throttled"
+            )
+        }
+        _ => "after sustained active use at the limit with a low throttled share".to_owned(),
+    };
+    format!(
+        "The current limit starts at 1 and steps up toward the maximum only {requirements}; a throttling storm or terminal 429 steps it down."
+    )
+}
 
 /// `live` is absent while the Bedrock cap is off and nothing is enforced.
 fn render(setting: &BedrockMaxWorkersSetting, live: Option<&BedrockConcurrencyLimit>, json: bool) -> Result<String> {
@@ -39,7 +58,7 @@ fn render(setting: &BedrockMaxWorkersSetting, live: Option<&BedrockConcurrencyLi
     if !live.adaptive_enabled {
         lines.push("Adaptive concurrency is off: the current limit is pinned at 1.".to_owned());
     } else if live.limit < setting.max_workers {
-        lines.push(STEP_RULE.to_owned());
+        lines.push(step_rule(live));
     }
     if live.occupancy > live.limit {
         lines.push("Workers above the limit keep running; new Bedrock admissions are held.".to_owned());
@@ -93,13 +112,17 @@ mod tests {
 
     #[test]
     fn explains_a_current_limit_below_the_maximum() {
-        let text = render(&SETTING, Some(&live(1, 2, true)), false).unwrap();
+        let mut cap = live(1, 2, true);
+        cap.step_up_min_active_secs = Some(1800);
+        cap.step_up_min_admitted_requests = Some(100);
+        cap.step_up_max_throttled_bps = Some(1500);
+        let text = render(&SETTING, Some(&cap), false).unwrap();
         assert!(text.contains("maximum workers: 2 (settable 1-8)"), "{text}");
         assert!(text.contains("Active: 2; current limit: 1"), "{text}");
-        assert!(text.contains(STEP_RULE), "{text}");
+        assert!(text.contains(&step_rule(&cap)), "{text}");
+        assert!(text.contains("under 15% throttled"), "{text}");
         assert!(text.contains("keep running"), "{text}");
-        let json: serde_json::Value =
-            serde_json::from_str(&render(&SETTING, Some(&live(1, 2, true)), true).unwrap()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&render(&SETTING, Some(&cap), true).unwrap()).unwrap();
         assert_eq!(json["max_workers"], 2);
         assert_eq!(json["upper_bound"], 8);
         assert_eq!(json["limit"], 1);
@@ -108,10 +131,26 @@ mod tests {
     }
 
     #[test]
+    fn uses_configured_threshold_or_falls_back_for_older_engines() {
+        let mut custom = live(1, 0, true);
+        custom.step_up_min_active_secs = Some(600);
+        custom.step_up_min_admitted_requests = Some(50);
+        custom.step_up_max_throttled_bps = Some(850);
+        let text = render(&SETTING, Some(&custom), false).unwrap();
+        assert!(text.contains("10 active minutes"), "{text}");
+        assert!(text.contains("50 admitted requests"), "{text}");
+        assert!(text.contains("under 8.5% throttled"), "{text}");
+
+        let older = render(&SETTING, Some(&live(1, 0, true)), false).unwrap();
+        assert!(older.contains("sustained active use at the limit"), "{older}");
+        assert!(!older.contains('%'), "{older}");
+    }
+
+    #[test]
     fn names_each_kill_switch_that_overrides_the_maximum() {
         let pinned = render(&SETTING, Some(&live(1, 0, false)), false).unwrap();
         assert!(pinned.contains("pinned at 1"), "{pinned}");
-        assert!(!pinned.contains(STEP_RULE), "{pinned}");
+        assert!(!pinned.contains("steps up toward the maximum"), "{pinned}");
 
         let uncapped = BedrockMaxWorkersSetting {
             cap_enabled: false,

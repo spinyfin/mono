@@ -351,6 +351,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: bg_coordinator::migrate,
         },
         Migration {
+            id: "20261224_1327_bedrock_step_up_max_throttled_15pct".into(),
+            legacy_version: None,
+            apply: kiro_concurrency::migrate_bedrock_step_up_max_throttled_bps,
+        },
+        Migration {
             id: "20261210_0817_board_doc_pointer_index".into(),
             legacy_version: None,
             apply: |conn| {
