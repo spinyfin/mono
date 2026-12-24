@@ -134,22 +134,49 @@ final class BoardResponsivenessTests: XCTestCase {
         let cpuStart = try mainCPUSeconds()
         let wallStart = DispatchTime.now().uptimeNanoseconds
 
+        let stageProbe = BoardApplyStageProbe()
+        model.engine.applyStageProbe = stageProbe
+        stageProbe.start()
+        var diagPrinted = false
+        var stageFailureReason: String?
+        let failuresBefore = testRun?.failureCount ?? 0
+        func emitStageDiag() {
+            guard !diagPrinted else { return }
+            diagPrinted = true
+            let passed = stageFailureReason == nil && (testRun?.failureCount ?? 0) == failuresBefore
+            print(stageProbe.formatSummaryLine(passed: passed, failureReason: stageFailureReason))
+        }
+        defer {
+            model.engine.applyStageProbe = nil
+            emitStageDiag()
+        }
+
         // Producers run off-main so a busy UI cannot slow the offered load or
         // hide queueing delay in the input probe. Every input must be delivered.
         var latencies: [Double] = []
         let producer = BoardLoadProducer(engine: model.engine) { sent in
+            let inputStart = DispatchTime.now().uptimeNanoseconds
+            stageProbe.beginMainStage("input", now: inputStart)
             // Persist unrelated UI state while typing: board-style defaults
             // observation must not introduce a second window invalidation path.
             BossDefaults.store.set(input.string.count, forKey: probeKey)
             input.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
             host.layoutSubtreeIfNeeded()
-            latencies.append(Double(DispatchTime.now().uptimeNanoseconds - sent) / 1_000_000)
+            let inputEnd = DispatchTime.now().uptimeNanoseconds
+            stageProbe.endMainStage(now: inputEnd)
+            stageProbe.recordInputProbe(sentNanos: sent, startNanos: inputStart, endNanos: inputEnd)
+            latencies.append(Double(inputEnd - sent) / 1_000_000)
         }
         producer.start()
         try await Task.sleep(for: .seconds(12))
         let tick = await producer.stop()
-        try await wait("all mutation replies", detail: { ": newest update applied is \(newestAppliedUpdate(model)) of \(tick)" }) {
-            BoardLoadProducer.hasAppliedAllEvents(tick, model: model)
+        do {
+            try await wait("all mutation replies", detail: { ": newest update applied is \(newestAppliedUpdate(model)) of \(tick)" }) {
+                BoardLoadProducer.hasAppliedAllEvents(tick, model: model)
+            }
+        } catch {
+            stageFailureReason = error.localizedDescription
+            throw error
         }
         try await Task.sleep(for: .milliseconds(200))
         let cpuSeconds = try mainCPUSeconds() - cpuStart

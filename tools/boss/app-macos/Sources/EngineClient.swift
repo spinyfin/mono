@@ -4,6 +4,8 @@ import os
 
 final class EngineClient: @unchecked Sendable {
     var onEvent: (@MainActor @Sendable (EngineEvent) -> Void)?
+    /// Optional stage-timing probe installed by diagnostics/tests; nil in production.
+    var applyStageProbe: BoardApplyStageProbe?
 
     private let socketPaths: [String]
     private var socketIndex = 0
@@ -213,19 +215,37 @@ final class EngineClient: @unchecked Sendable {
     /// connection sent it something undecodable. Each instance is accessed
     /// only on its own lane's decode queue.
     private final class DecodeLane: @unchecked Sendable {
+        struct DecodeContext {
+            let type: String
+            let recvNanos: UInt64
+            let decodeStartNanos: UInt64
+            let byteCount: Int
+            var deltaApplyMs: Double = 0
+            var decodePendingBytes: Int = 0
+        }
         let lane: InterleavedFrameReader.Lane
         var generation = 0
         var rejectedGeneration: Int?
+        var activeDecodeContext: DecodeContext?
         init(_ lane: InterleavedFrameReader.Lane) { self.lane = lane }
     }
     private let orderedLane = DecodeLane(.ordered)
     private let overtakingLane = DecodeLane(.overtaking)
+    /// Identifies the active decode lane on its own serial queue so `emit`
+    /// reads only that lane's context without cross-thread access.
+    private static let decodeLaneKey = DispatchSpecificKey<DecodeLane>()
     /// Marks the overtaking decode queue, so `emit` knows which lane the
     /// event it is given was decoded on.
     private static let overtakingQueueKey = DispatchSpecificKey<Void>()
-    private let overtakingDecodeQueue: DispatchQueue = {
+    private lazy var orderedDecodeQueue: DispatchQueue = {
+        let queue = DispatchQueue(label: "Boss.EngineClient.decode")
+        queue.setSpecific(key: EngineClient.decodeLaneKey, value: orderedLane)
+        return queue
+    }()
+    private lazy var overtakingDecodeQueue: DispatchQueue = {
         let queue = DispatchQueue(label: "Boss.EngineClient.decode-overtaking", qos: .userInitiated)
         queue.setSpecific(key: EngineClient.overtakingQueueKey, value: ())
+        queue.setSpecific(key: EngineClient.decodeLaneKey, value: overtakingLane)
         return queue
     }()
     /// Replies that update state confined to the ordered decode queue.
@@ -234,12 +254,13 @@ final class EngineClient: @unchecked Sendable {
         "app_session_registered",
     ]
     // Accessed only on the ordered decode queue.
-    private var workTreeCache = WorkTreeDeltaCache()
+    private var parsedWorkTreeCache = ParsedWorkTreeDeltaCache()
     private var workerLiveCache = WorkerLiveDeltaCache()
     let doneRequests = WorkDoneRequests()
 
     private lazy var handoff = LineDecodeHandoff(
         maxPendingBytes: pendingDecodeByteLimit,
+        decodeQueue: orderedDecodeQueue,
         decode: { [weak self] data, recvNanos in
             guard let self else { return }
             self.decodeHook.withLock { $0 }?(data)
@@ -283,6 +304,9 @@ final class EngineClient: @unchecked Sendable {
         var ordered: [(data: Data, recvNanos: UInt64)] = []
         var overtaking: [(data: Data, recvNanos: UInt64)] = []
         for line in lines {
+            if let probe = applyStageProbe {
+                probe.noteFragmentedFrame(firstByte: line.first, recvNanos: recvNanos, generation: connectionGeneration)
+            }
             guard let frame = frameReader.frame(from: line) else { continue }
             switch frame.lane {
             case .ordered: ordered.append((frame.json, recvNanos))
@@ -439,7 +463,7 @@ final class EngineClient: @unchecked Sendable {
                 // `.connected` before the old connection's teardown.
                 self.afterPendingFrames { [weak self] in
                     guard let self else { return }
-                    self.workTreeCache.startConnection(generation)
+                    self.parsedWorkTreeCache.startConnection(generation)
                     self.workerLiveCache.startConnection(generation)
                     self.orderedLane.generation = generation
                     self.emit(.connected)
@@ -501,6 +525,9 @@ final class EngineClient: @unchecked Sendable {
     @discardableResult
     func sendLine(_ payload: [String: Any], queueIfDisconnected: Bool = false, reportIfDisconnected: Bool = true, envelopeRequestId: String = UUID().uuidString, returnRetainedRequestId: Bool = false) -> String? {
         outboundRecorder?(payload)
+        if let probe = applyStageProbe {
+            probe.recordOutbound(type: payload["type"] as? String ?? "", payload: payload)
+        }
         if payload["type"] as? String == "list_executions" {
             ExecutionHistoryTiming.record("requested", taskID: payload["work_item_id"] as? String ?? "", requestID: envelopeRequestId)
         }
@@ -985,6 +1012,8 @@ final class EngineClient: @unchecked Sendable {
         let generation = lane.generation
         guard lane.rejectedGeneration != generation else { return }
         let lineByteCount = lineData.count
+        let stageDecodeStartNanos = applyStageProbe != nil ? PopulationTiming.now() : 0
+        defer { lane.activeDecodeContext = nil }
 
         let envelope: [String: Any]
         var payload: [String: Any]
@@ -1004,6 +1033,18 @@ final class EngineClient: @unchecked Sendable {
             _ = handoff.enqueue([(lineData, lineRecvNanos)])
             return
         }
+        let originalWireType = type
+        var deltaApplyMs: Double = 0
+        if applyStageProbe != nil {
+            let pending = lane.lane == .overtaking ? overtakingHandoff.pendingBytes : handoff.pendingBytes
+            lane.activeDecodeContext = DecodeLane.DecodeContext(
+                type: originalWireType,
+                recvNanos: lineRecvNanos,
+                decodeStartNanos: stageDecodeStartNanos,
+                byteCount: lineByteCount,
+                decodePendingBytes: pending
+            )
+        }
         // A full board consumes its pending timing entry below; any other
         // reply to a board fetch ends it here.
         defer {
@@ -1012,6 +1053,7 @@ final class EngineClient: @unchecked Sendable {
         var doneCountsOnly = false
         var deltaSequence: UInt64?
         var deltaBaseSequence: UInt64?
+        var predecodedSnapshot: ParsedWorkTreeDeltaCache.Snapshot?
         if type == "work_tree_update" {
             if let update = payload["update"] as? [String: Any] {
                 deltaSequence = update["sequence"] as? UInt64
@@ -1021,8 +1063,29 @@ final class EngineClient: @unchecked Sendable {
                     doneCountsOnly = Set(changes.keys).isSubset(of: ["done_sections", "dependency_refs"])
                 }
             }
-            guard let update = payload["update"] as? [String: Any],
-                  let tree = workTreeCache.apply(update) else {
+            let parsers = ParsedWorkTreeDeltaCache.Parsers(
+                product: { self.parseProduct($0) },
+                project: { self.parseProject($0) },
+                task: { self.parseTask($0) },
+                runtime: { self.parseTaskRuntime($0) },
+                dependency: { self.parseWorkItemDependency($0) },
+                externalPeer: { self.decodeWire(ExternalDependencyPeer.self, from: $0) },
+                idea: { self.decodeWire(WorkIdea.self, from: $0) },
+                attentionItem: { self.parseAttentionItem($0) },
+                attentionGroup: { self.parseAttentionGroup($0) },
+                attentionMember: { self.parseAttention($0) },
+                plannerRun: { self.decodeWire(PlannerRunSummary.self, from: $0) },
+                doneSummary: { WorkDoneSummary($0) }
+            )
+            let deltaStart = applyStageProbe != nil ? PopulationTiming.now() : 0
+            let appliedSnapshot: ParsedWorkTreeDeltaCache.Snapshot? = (payload["update"] as? [String: Any])
+                .flatMap { parsedWorkTreeCache.apply($0, parsers: parsers) }
+            if let probe = applyStageProbe {
+                deltaApplyMs = BoardApplyStageProbe.ms(PopulationTiming.now() &- deltaStart)
+                lane.activeDecodeContext?.deltaApplyMs = deltaApplyMs
+                probe.recordWorkTreeDeltaOutcome(baseNil: deltaBaseSequence == nil, cacheMiss: appliedSnapshot == nil)
+            }
+            guard let snapshot = appliedSnapshot else {
                 emit(.boardReadFailed(requestId: envelope["request_id"] as? String))
                 if let update = payload["update"] as? [String: Any],
                    let productID = update["product_id"] as? String {
@@ -1030,10 +1093,11 @@ final class EngineClient: @unchecked Sendable {
                 }
                 return
             }
-            payload = tree
+            predecodedSnapshot = snapshot
             type = "work_tree"
         } else if type == "work_tree" {
-            workTreeCache.resetBase()
+            parsedWorkTreeCache.resetBase()
+            applyStageProbe?.recordWorkTreeResetBase()
         }
         let envelopeRequestId = envelope["request_id"] as? String
         if type == "executions_list" {
@@ -1066,7 +1130,7 @@ final class EngineClient: @unchecked Sendable {
             if detail["work_item_id"] == nil { detail["work_item_id"] = answeredRequest?["work_item_id"] }
             MergeRequestDiagnostics.record("reply", requestID: envelopeRequestId ?? "", direction: "engine→app", body: detail)
         }
-        if decodeBoardReply(type: type, payload: payload, envelope: envelope, answeredRequest: answeredRequest, lineRecvNanos: lineRecvNanos, lineByteCount: lineByteCount, doneCountsOnly: doneCountsOnly, deltaSequence: deltaSequence, deltaBaseSequence: deltaBaseSequence) { return }
+        if decodeBoardReply(type: type, payload: payload, envelope: envelope, answeredRequest: answeredRequest, lineRecvNanos: lineRecvNanos, lineByteCount: lineByteCount, doneCountsOnly: doneCountsOnly, deltaSequence: deltaSequence, deltaBaseSequence: deltaBaseSequence, predecodedSnapshot: predecodedSnapshot) { return }
         if decodeReviewReply(type: type, payload: payload, requestId: envelopeRequestId, answeredRequest: answeredRequest) { return }
         if decodeSettingsReply(type: type, payload: payload, requestId: envelopeRequestId) { return }
         _ = decodeActionReply(type: type, payload: payload, requestId: envelopeRequestId)
@@ -1078,7 +1142,8 @@ final class EngineClient: @unchecked Sendable {
     private func decodeBoardReply(
         type: String, payload: [String: Any], envelope: [String: Any],
         answeredRequest: [String: Any]?, lineRecvNanos: UInt64, lineByteCount: Int,
-        doneCountsOnly: Bool, deltaSequence: UInt64?, deltaBaseSequence: UInt64?
+        doneCountsOnly: Bool, deltaSequence: UInt64?, deltaBaseSequence: UInt64?,
+        predecodedSnapshot: ParsedWorkTreeDeltaCache.Snapshot? = nil
     ) -> Bool {
         let envelopeRequestId = envelope["request_id"] as? String
         switch type {
@@ -1124,6 +1189,57 @@ final class EngineClient: @unchecked Sendable {
             let projects = (payload["projects"] as? [[String: Any]] ?? []).compactMap(parseProject)
             emit(.projectsList(productId: productId, projects: projects))
         case "work_tree":
+            if let snapshot = predecodedSnapshot {
+                let repositoryHistory = doneRequests.takeRepositoryRequest(envelopeRequestId)
+                let doneMetadata = WorkDoneMetadata(
+                    selection: doneRequests.take(requestID: envelopeRequestId),
+                    summaries: snapshot.doneSummaries,
+                    references: snapshot.doneReferences,
+                    countsOnly: doneCountsOnly,
+                    deltaSequence: deltaSequence,
+                    deltaBaseSequence: deltaBaseSequence,
+                    repositoryURLs: nil
+                )
+                if doneCountsOnly || repositoryHistory {
+                    emit(.workTree(product: snapshot.product, projects: [], tasks: [], chores: [], taskRuntimes: [],
+                                   dependencies: [], ideas: [], requestId: envelopeRequestId,
+                                   revision: envelope["revision"] as? UInt64, doneMetadata: doneMetadata))
+                    return true
+                }
+                let decodeEndNanos = PopulationTiming.now()
+                populationTiming.workTreeDecoded(
+                    productId: snapshot.product.id,
+                    requestId: envelopeRequestId,
+                    lineRecvNanos: lineRecvNanos,
+                    decodeEndNanos: decodeEndNanos,
+                    payloadBytes: lineByteCount,
+                    projects: snapshot.projects.count,
+                    tasks: snapshot.tasks.count,
+                    revisions: snapshot.tasks.filter { $0.kind == "revision" }.count,
+                    chores: snapshot.chores.count,
+                    taskRuntimes: snapshot.taskRuntimes.count,
+                    dependencies: snapshot.dependencies.count
+                )
+                PopulationSignpost.signposter.emitEvent(
+                    PopulationSignpost.Name.decode,
+                    "product=\(snapshot.product.id) items=\(snapshot.tasks.count + snapshot.chores.count) bytes=\(lineByteCount)"
+                )
+                emit(.workTree(
+                    product: snapshot.product,
+                    projects: snapshot.projects,
+                    tasks: snapshot.tasks,
+                    chores: snapshot.chores,
+                    taskRuntimes: snapshot.taskRuntimes,
+                    dependencies: snapshot.dependencies,
+                    ideas: snapshot.ideas,
+                    attentionItems: snapshot.attentionItems,
+                    attentionGroups: snapshot.attentionGroups,
+                    attentionMembers: snapshot.attentionMembers,
+                    plannerRuns: snapshot.plannerRuns,
+                    requestId: envelopeRequestId, revision: envelope["revision"] as? UInt64, doneMetadata: doneMetadata
+                ))
+                return true
+            }
             guard let productPayload = payload["product"] as? [String: Any],
                   let product = parseProduct(productPayload)
             else {
@@ -2378,8 +2494,39 @@ final class EngineClient: @unchecked Sendable {
     /// batches the hop onto the main actor.
     private func emit(_ event: EngineEvent) {
         let overtaking = DispatchQueue.getSpecific(key: Self.overtakingQueueKey) != nil
+        let probe = applyStageProbe
+        let decodeCtx = probe != nil ? DispatchQueue.getSpecific(key: Self.decodeLaneKey)?.activeDecodeContext : nil
+        let emitNanos = decodeCtx != nil ? PopulationTiming.now() : 0
         let shouldSchedule = eventDrain.withLock { state -> Bool in
-            state.pending.append(event, lane: overtaking ? .overtaking : .ordered)
+            let meta: EventStageMeta?
+            if let ctx = decodeCtx {
+                let invalidationClass: String?
+                let invalidatedItemIDs: [String]
+                if case .workInvalidated(_, _, let ids, let cls, _) = event {
+                    invalidationClass = cls == .runtime ? "runtime" : "structural"
+                    invalidatedItemIDs = ids
+                } else {
+                    invalidationClass = nil
+                    invalidatedItemIDs = []
+                }
+                meta = EventStageMeta(
+                    type: ctx.type,
+                    lane: overtaking ? "overtaking" : "ordered",
+                    bytes: ctx.byteCount,
+                    recvNanos: ctx.recvNanos,
+                    decodeStartNanos: ctx.decodeStartNanos,
+                    emitNanos: emitNanos,
+                    deltaApplyMs: ctx.deltaApplyMs,
+                    decodePendingBytes: ctx.decodePendingBytes,
+                    queueDepthAtEmit: state.pending.count + 1,
+                    observations: BoardApplyStageProbe.observations(in: event),
+                    invalidationClass: invalidationClass,
+                    invalidatedItemIDs: invalidatedItemIDs
+                )
+            } else {
+                meta = nil
+            }
+            state.pending.append(event, lane: overtaking ? .overtaking : .ordered, meta: meta)
             if state.drainScheduled {
                 return false
             }
@@ -2400,22 +2547,38 @@ final class EngineClient: @unchecked Sendable {
     @MainActor
     private func drainPendingEvents() {
         let deadline = ContinuousClock.now + .milliseconds(4)
+        let probe = applyStageProbe
         var delivered = 0
         while true {
-            let event: EngineEvent? = eventDrain.withLock { state in
-                let event = state.pending.pop()
-                if event == nil {
+            let popped: (EngineEvent, EventStageMeta?, Int)? = eventDrain.withLock { state in
+                guard let pair = state.pending.popWithMeta() else {
                     state.drainScheduled = false
                     state.completedDrainTurns &+= 1
+                    return nil
                 }
-                return event
+                return (pair.0, pair.1, state.pending.count)
             }
-            guard let event else { return }
+            guard let (event, meta, remaining) = popped else { return }
             UIUpdateCounters.shared.recordEngineEventMainActor()
-            onEvent?(event)
+            if let probe, let meta {
+                let mainStart = PopulationTiming.now()
+                probe.beginMainStage("apply:\(meta.type)", bytes: meta.bytes, now: mainStart)
+                onEvent?(event)
+                let mainEnd = PopulationTiming.now()
+                probe.endMainStage(now: mainEnd)
+                probe.recordMainEventFinished(
+                    meta: meta,
+                    mainStartNanos: mainStart,
+                    mainEndNanos: mainEnd,
+                    queueDepthAtPop: remaining + 1
+                )
+            } else {
+                onEvent?(event)
+            }
             delivered += 1
             if delivered >= 256 || ContinuousClock.now >= deadline {
                 eventDrain.withLock { $0.pending.dropDelivered() }
+                probe?.recordDrainYield()
                 // Keep the scheduled flag set: concurrent arrivals join the
                 // tail of their lane. Let input/render work run.
                 DispatchQueue.main.async { self.drainPendingEvents() }

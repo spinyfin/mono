@@ -98,4 +98,91 @@ final class WorkTreeDeltaCacheTests: XCTestCase {
         cache.startConnection(2)
         XCTAssertNotNil(cache.apply(patch), "Full recovery must retain the connection generation")
     }
+
+    func testParsedCacheReusesUnchangedRowsOnDelta() throws {
+        var cache = ParsedWorkTreeDeltaCache()
+        let product = WorkProduct(
+            id: "product", name: "P", slug: "p", description: "",
+            repoRemoteURL: nil, status: "active", createdAt: "1", updatedAt: "1"
+        )
+        var taskParseCalls = 0
+        let parsers = ParsedWorkTreeDeltaCache.Parsers(
+            product: { ($0["id"] as? String) == "product" ? product : nil },
+            project: { _ in nil },
+            task: { row in
+                taskParseCalls += 1
+                guard let id = row["id"] as? String else { return nil }
+                return WorkTask(
+                    id: id, productID: "product", projectID: nil, kind: "project_task",
+                    name: row["name"] as? String ?? id,
+                    description: row["description"] as? String ?? "",
+                    status: "todo", priority: "medium", ordinal: 0,
+                    prURL: nil, deletedAt: nil, createdAt: "1", updatedAt: "1"
+                )
+            },
+            runtime: { _ in nil },
+            dependency: { _ in nil },
+            externalPeer: { _ in nil },
+            idea: { _ in nil },
+            attentionItem: { _ in nil },
+            attentionGroup: { _ in nil },
+            attentionMember: { _ in nil },
+            plannerRun: { _ in nil },
+            doneSummary: { WorkDoneSummary($0) }
+        )
+
+        let total = 3_173
+        let rawTasks: [[String: Any]] = (0..<total).map { idx in
+            ["id": "t-\(idx)", "name": "Card \(idx)", "description": "Initial \(idx)"]
+        }
+        let initial = try XCTUnwrap(cache.apply([
+            "product_id": "product",
+            "sequence": UInt64(1),
+            "changes": ["product": ["id": "product"], "tasks": rawTasks],
+        ], parsers: parsers))
+        XCTAssertEqual(initial.tasks.count, total)
+        XCTAssertEqual(taskParseCalls, total)
+
+        taskParseCalls = 0
+        let delta = try XCTUnwrap(cache.apply([
+            "product_id": "product",
+            "sequence": UInt64(2),
+            "base_sequence": UInt64(1),
+            "changes": [
+                "tasks": [
+                    "upserts": [["id": "t-42", "name": "Card 42", "description": "Observation 42"]],
+                ],
+            ],
+        ], parsers: parsers))
+        XCTAssertEqual(taskParseCalls, 1, "delta must parse only the upserted task")
+        XCTAssertEqual(delta.parsedTaskCount, 1)
+        XCTAssertEqual(delta.tasks.count, total)
+        XCTAssertEqual(delta.tasks[42].description, "Observation 42")
+        XCTAssertEqual(delta.tasks[41].description, "Initial 41")
+        XCTAssertEqual(delta.tasks[43].description, "Initial 43")
+
+        // Reorder and tombstone.
+        taskParseCalls = 0
+        let reordered = try XCTUnwrap(cache.apply([
+            "product_id": "product",
+            "sequence": UInt64(3),
+            "base_sequence": UInt64(2),
+            "changes": [
+                "tasks": [
+                    "upserts": [],
+                    "order": ["t-42", "t-0"],
+                ],
+            ],
+        ], parsers: parsers))
+        XCTAssertEqual(taskParseCalls, 0)
+        XCTAssertEqual(reordered.tasks.map(\.id), ["t-42", "t-0"])
+
+        // Mismatched base sequence returns nil for full recovery.
+        XCTAssertNil(cache.apply([
+            "product_id": "product",
+            "sequence": UInt64(4),
+            "base_sequence": UInt64(99),
+            "changes": [:],
+        ], parsers: parsers))
+    }
 }

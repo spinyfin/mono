@@ -722,7 +722,10 @@ final class LazyDoneSectionsTests: XCTestCase {
         client.consumeLineForTesting(try XCTUnwrap(String(data: staleData, encoding: .utf8)))
         await fulfillment(of: [firstReply], timeout: 3)
         XCTAssertNil(model.task(withID: "today"))
-        XCTAssertTrue(requests.contains { $0["type"] as? String == "get_work_tree" && ($0["delta"] as? Bool) == false })
+        let settled = await model.waitForRefetchBurstsForTest()
+        XCTAssertTrue(settled)
+        XCTAssertTrue(requests.contains { $0["type"] as? String == "get_work_tree" && ($0["delta"] as? Bool) == true })
+        XCTAssertFalse(requests.contains { $0["type"] as? String == "get_work_tree" && ($0["delta"] as? Bool) == false })
 
         // Now deliver an empty delta based on the rejected sequence 1 with a fresh revision.
         requests.removeAll()
@@ -742,6 +745,56 @@ final class LazyDoneSectionsTests: XCTestCase {
         await fulfillment(of: [secondReply], timeout: 3)
         XCTAssertFalse(model.boardLoad.isLoaded("product"), "Must not mark cold-start loaded on unapplied base")
         XCTAssertTrue(requests.contains { $0["type"] as? String == "get_work_tree" && ($0["delta"] as? Bool) == false })
+    }
+
+    func testStaleRejectedTreesDoNotAmplifyDeltaFalseRefetchStorm() async throws {
+        // Default ON: stale rejected snapshots with another read in flight
+        // must not fire immediate delta=false reloads; when the last read is
+        // rejected, recovery coalesces into a single delta=true request.
+        let model = makeModel()
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        var requests: [[String: Any]] = []
+        model.engine.outboundRecorder = { requests.append($0) }
+        defer { model.applyEventForTest(.disconnected); model.engine.outboundRecorder = nil }
+
+        model.noteWorkTreeRequested(productID: "product", requestID: "req-1")
+        model.noteWorkTreeRequested(productID: "product", requestID: "req-2")
+        model.noteWorkTreeRequested(productID: "product", requestID: "req-3")
+        // Concurrent work_item_updated advances fence.revision past all three reads.
+        model.noteBoardRevision(10, productID: "product")
+        requests.removeAll()
+
+        XCTAssertFalse(model.acceptWorkTree(productID: "product", requestID: "req-1", revision: 7))
+        XCTAssertFalse(model.acceptWorkTree(productID: "product", requestID: "req-2", revision: 8))
+        XCTAssertTrue(requests.isEmpty, "Must not enqueue replacement fetches while reads remain in flight")
+        XCTAssertFalse(model.acceptWorkTree(productID: "product", requestID: "req-3", revision: 9))
+        XCTAssertTrue(requests.isEmpty, "Replacement fetch must be coalesced instead of immediate delta=false")
+
+        let settled = await model.waitForRefetchBurstsForTest()
+        XCTAssertTrue(settled)
+        let treeRequests = requests.filter { $0["type"] as? String == "get_work_tree" }
+        XCTAssertEqual(treeRequests.count, 1)
+        XCTAssertEqual(treeRequests.first?["delta"] as? Bool, true)
+
+        // With the kill switch OFF, the legacy immediate delta=false refetch returns.
+        model.featureFlags = [
+            FeatureFlag(
+                name: ChatViewModel.coalesceRejectedWorkTreeRefetchFlag,
+                description: "test",
+                category: "board",
+                defaultEnabled: true,
+                enabled: false,
+                capabilityPresent: true
+            ),
+        ]
+        requests.removeAll()
+        model.noteWorkTreeRequested(productID: "product", requestID: "req-4")
+        model.noteWorkTreeRequested(productID: "product", requestID: "req-5")
+        XCTAssertFalse(model.acceptWorkTree(productID: "product", requestID: "req-4", revision: 9))
+        let legacyRequests = requests.filter { $0["type"] as? String == "get_work_tree" }
+        XCTAssertEqual(legacyRequests.count, 1)
+        XCTAssertEqual(legacyRequests.first?["delta"] as? Bool, false)
     }
 
     func testCollapsedMergingRuntimeInvalidationRefreshesQueueWarning() async throws {

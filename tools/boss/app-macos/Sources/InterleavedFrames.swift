@@ -60,11 +60,18 @@ enum BulkFlow: String {
 /// are delivered before ordered ones that are still waiting, except that a new
 /// connection's wait until its `.connected` has been delivered.
 struct EngineEventQueue {
+    private struct Entry {
+        let event: EngineEvent
+        let meta: EventStageMeta?
+    }
+
     private struct Fifo {
-        var events: [EngineEvent] = []
+        var events: [Entry] = []
         var next = 0
 
-        mutating func pop() -> EngineEvent? {
+        var remaining: Int { events.count - next }
+
+        mutating func pop() -> Entry? {
             guard next < events.count else {
                 events.removeAll(keepingCapacity: true)
                 next = 0
@@ -84,7 +91,9 @@ struct EngineEventQueue {
     private var overtaking = Fifo()
     /// Overtaking events of connections whose `.connected` is still waiting,
     /// one batch per connection, oldest first.
-    private var held: [[EngineEvent]] = []
+    private var held: [[Entry]] = []
+
+    var count: Int { ordered.remaining + overtaking.remaining }
 
     /// Hold the overtaking events appended from now on until one more
     /// `.connected` has been popped.
@@ -92,25 +101,30 @@ struct EngineEventQueue {
         held.append([])
     }
 
-    mutating func append(_ event: EngineEvent, lane: InterleavedFrameReader.Lane) {
+    mutating func append(_ event: EngineEvent, lane: InterleavedFrameReader.Lane, meta: EventStageMeta? = nil) {
+        let entry = Entry(event: event, meta: meta)
         switch lane {
-        case .ordered: ordered.events.append(event)
+        case .ordered: ordered.events.append(entry)
         case .overtaking:
             if held.isEmpty {
-                overtaking.events.append(event)
+                overtaking.events.append(entry)
             } else {
-                held[held.count - 1].append(event)
+                held[held.count - 1].append(entry)
             }
         }
     }
 
     mutating func pop() -> EngineEvent? {
-        if let event = overtaking.pop() { return event }
-        let event = ordered.pop()
-        if case .connected = event, !held.isEmpty {
+        popWithMeta()?.0
+    }
+
+    mutating func popWithMeta() -> (EngineEvent, EventStageMeta?)? {
+        if let entry = overtaking.pop() { return (entry.event, entry.meta) }
+        guard let entry = ordered.pop() else { return nil }
+        if case .connected = entry.event, !held.isEmpty {
             overtaking.events.append(contentsOf: held.removeFirst())
         }
-        return event
+        return (entry.event, entry.meta)
     }
 
     /// Free delivered events before yielding the main actor part way through.

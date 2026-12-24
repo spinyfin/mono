@@ -42,6 +42,14 @@ extension ChatViewModel {
     /// `boss_protocol::MAX_RUNTIME_PATCH_ITEMS`. Past it the tree is cheaper.
     static let maxRuntimePatchItems = 64
 
+    /// Engine kill switch for coalesced `delta: true` recovery after a stale
+    /// rejected `work_tree` / `work_tree_update`. Default ON.
+    static let coalesceRejectedWorkTreeRefetchFlag = "coalesce_rejected_work_tree_refetch"
+
+    var coalesceRejectedWorkTreeRefetchEnabled: Bool {
+        featureFlags.first { $0.name == Self.coalesceRejectedWorkTreeRefetchFlag }?.enabled ?? true
+    }
+
     /// Hear every `get_work_tree` the client sends, wherever it is sent from.
     func bindBoardReadObserver() {
         engine.onQueuedWorkTreeRetired = { [weak self] productID, requestID in
@@ -77,6 +85,7 @@ extension ChatViewModel {
         let known = requestID == nil || requestedAt != nil
         let fresh = revision.map { $0 >= fence.revision } ?? true
         let accepted = fresh && (known || revision != nil)
+        engine.applyStageProbe?.recordWorkTreeAccept(accepted: accepted)
         if accepted {
             fence.revision = revision ?? fence.revision
             if let since = fence.needsTreeSince, let requestedAt, requestedAt >= since {
@@ -85,7 +94,19 @@ extension ChatViewModel {
         }
         boardReadFences[productID] = fence
         if !accepted && productID == currentSelectedProductID {
-            refetchBoard(productID: productID, delta: false)
+            if known && !fresh && !fence.needsTree && coalesceRejectedWorkTreeRefetchEnabled {
+                // Another board read may already be in flight; when none is,
+                // coalesce a delta replacement instead of firing an immediate
+                // delta=false full reload that clears WorkTreeCache and loops
+                // under steady writes. Count-only base mismatches are still
+                // recovered with delta=false in EventHandling, and expired or
+                // unknown reads with outstanding obligations refetch immediately.
+                if fence.trees.isEmpty {
+                    scheduleWorkTreeRefetch(productID: productID, flow: .invalidationRefetch)
+                }
+            } else {
+                refetchBoard(productID: productID, delta: false)
+            }
         }
         return accepted
     }
