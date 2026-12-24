@@ -349,6 +349,24 @@ def stdin_channel_detail(group, cwd, files_proven):
     if has_inline_program(program, arguments):
         return None
 
+    # A strict shell syntax check may pass `--` before a filename starting with
+    # `-` (for example `bash -n -- -c`).
+    if program in ("sh", "bash", "zsh") and "--" in arguments:
+        sep = arguments.index("--")
+        before = arguments[:sep]
+        i, noexec_only = 0, False
+        while i < len(before):
+            tok = before[i]
+            if tok == "-n" or (program == "zsh" and tok == "--noexec"):
+                noexec_only, i = True, i + 1
+            elif tok == "-o" and i + 1 < len(before) and before[i + 1] == "noexec":
+                noexec_only, i = True, i + 2
+            else:
+                noexec_only = False
+                break
+        if noexec_only and arguments[sep + 1:]:
+            return None
+
     non_flags = [a for a in arguments if not a.startswith("-")]
     required = 2 if program in INTERPRETERS_NEEDING_TWO_ARGS else 1
     if len(non_flags) >= required:

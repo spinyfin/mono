@@ -195,3 +195,118 @@ assert record["duration_ms"] >= 0, record
     let output = Command::new("python3").args(["-c", &script]).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
+
+#[test]
+fn syntax_checks_and_literal_for_loops_through_full_opencode_guards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    let home = tmp.path().join("opencode");
+    let data_dir = tmp.path().join("engine-data");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let path_guard = tmp.path().join("path-guard.py");
+    std::fs::write(&path_guard, crate::path_guard::PATH_GUARD_SCRIPT).unwrap();
+    let git_guard = tmp.path().join("git-store-guard.py");
+    std::fs::write(&git_guard, crate::git_store_guard::GIT_STORE_GUARD_SCRIPT).unwrap();
+    let push_guard = tmp.path().join("checkleft-guard.py");
+    std::fs::write(&push_guard, crate::CHECKLEFT_PUSH_GUARD_SCRIPT).unwrap();
+    let flags = tmp.path().join("flags.toml");
+    std::fs::write(&flags, "").unwrap();
+    let input = PermissionInput::builder()
+        .worker_kind(WorkerKind::Standard)
+        .workspace_path(workspace.clone())
+        .events_socket_path(data_dir.join("events.sock"))
+        .boss_event_path(tmp.path().join("boss-event"))
+        .run_id("guard-replay-noexec-for")
+        .lease_id("lease")
+        .execution_kind("revision_implementation")
+        .is_remote(false)
+        .path_guard_script(path_guard)
+        .git_store_guard_script(git_guard)
+        .checkleft_guard_script(push_guard)
+        .feature_flags_path(flags)
+        .build();
+    config::permissions_in(&home, &input).unwrap();
+    let guards: Vec<Value> = serde_json::from_slice(&std::fs::read(home.join("guards.json")).unwrap()).unwrap();
+    let argv: Vec<String> = guards[0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+
+    let run = |command: &str| {
+        let payload = json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": workspace});
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(&workspace)
+            .env("BOSS_REFUSE_BARE_RUST", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    for allowed in [
+        "bash -n tools/remote-execution/nativelink/hub-health.sh && bash -n tools/remote-execution/tests/hub_health_test.sh && echo OK",
+        "bash -n .buildkite/steps/tests/remote_execution_test.sh && bash -n tools/remote-execution/tests/config_test.sh",
+        "sh -n tools/check.sh",
+        "zsh -n tools/check.sh",
+        "bash -n -- -c",
+        r#"for t in BossTestsShard3 BossTestsShard4; do echo "== $t"; bazel query "labels(srcs, //tools/boss/app-macos:$t)" 2>/dev/null | rg 'CoordinatorThreads'; done"#,
+        r#"for v in none false exact all true; do echo "=== $v"; jj --ignore-working-copy diff --config "diff.renames=\"$v\"" --types; done"#,
+    ] {
+        let (ok, stdout, stderr) = run(allowed);
+        assert!(
+            ok,
+            "expected allow for {allowed:?}, got stdout={stdout} stderr={stderr}"
+        );
+    }
+
+    let data_dir_redirect = format!(
+        "for x in safe.txt {}/secret; do echo hi > \"$x\"; done",
+        data_dir.display()
+    );
+    for (denied, expected_reason) in [
+        ("for cmd in echo sudo; do $cmd id; done", "sudo"),
+        ("for tool in bazel cargo; do $tool test //foo; done", "cargo"),
+        ("for sub in status push; do git $sub; done", "push"),
+        (data_dir_redirect.as_str(), "Boss"),
+        ("bash -n -c 'echo hi'", "-c"),
+        ("bash -n -c", "-c"),
+        ("bash -n <(echo id)", "stdin redirection"),
+        ("bash -n +n tools/check.sh", "extra option"),
+        ("set +n; bash tools/check.sh", "bash -n"),
+        (
+            "for a in x y; do for b in 1 2; do echo $a$b; done; done",
+            "nested for loops",
+        ),
+        ("for x in $(echo a b); do echo $x; done", "command substitution"),
+        ("for x in $ITEMS; do echo $x; done", "literal words"),
+        ("for x in *.sh; do echo $x; done", "literal words"),
+    ] {
+        let (ok, stdout, stderr) = run(denied);
+        assert!(
+            !ok,
+            "expected deny for {denied:?}, got allow stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stdout.contains(expected_reason) || stderr.contains(expected_reason),
+            "for {denied:?}: expected {expected_reason:?} in stdout={stdout} stderr={stderr}"
+        );
+    }
+}
