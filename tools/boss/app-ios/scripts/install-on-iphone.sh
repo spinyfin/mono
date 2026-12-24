@@ -109,31 +109,40 @@ log "app $app"
 cp "$PROFILE" "$app/embedded.mobileprovision"
 security cms -D -i "$PROFILE" > "$work/profile.plist"
 
-profile_team=$(plutil -extract Entitlements.com.apple.developer.team-identifier raw -o - "$work/profile.plist" 2>/dev/null || true)
-if [[ -z $profile_team ]]; then
-  profile_team=$(plutil -extract TeamIdentifier.0 raw -o - "$work/profile.plist" 2>/dev/null || true)
-fi
+profile_team=$(plutil -extract TeamIdentifier.0 raw -o - "$work/profile.plist" 2>/dev/null || true)
 [[ $profile_team == "$TEAM" ]] || die "profile team ${profile_team:-unknown} does not match --team $TEAM"
 
 application_id=$(plutil -extract Entitlements.application-identifier raw -o - "$work/profile.plist" 2>/dev/null || true)
 [[ $application_id == "$TEAM.dev.spinyfin.bossios" ]] \
   || die "profile application-identifier is ${application_id:-missing}; expected $TEAM.dev.spinyfin.bossios"
 
+app_entitlements=$root/tools/boss/app-ios/entitlements/BossIOS.entitlements
+[[ -f $app_entitlements ]] || die "app entitlements not found: $app_entitlements"
+
+# The app claims what BossIOS.entitlements lists, plus the signing identifiers.
 # A profile permits wildcard groups; the app must claim concrete identifiers.
 python3 -c '
 import plistlib, sys
-profile_path, output_path, application_id, team = sys.argv[1:]
+profile_path, app_path, output_path, application_id, team = sys.argv[1:]
 with open(profile_path, "rb") as source:
     permitted = plistlib.load(source)["Entitlements"]
-entitlements = {
+with open(app_path, "rb") as source:
+    entitlements = plistlib.load(source)
+# codesign does not expand Xcode build variables.
+groups = [
+    group.replace("$(AppIdentifierPrefix)", team + ".")
+    for group in entitlements.get("keychain-access-groups", [])
+]
+entitlements.update({
     "application-identifier": application_id,
     "com.apple.developer.team-identifier": team,
     "get-task-allow": permitted.get("get-task-allow", False),
-    "keychain-access-groups": [application_id],
-}
+    # The first group is where the app stores new Keychain items.
+    "keychain-access-groups": list(dict.fromkeys([application_id, *groups])),
+})
 with open(output_path, "wb") as output:
     plistlib.dump(entitlements, output)
-' "$work/profile.plist" "$work/entitlements.plist" "$application_id" "$TEAM"
+' "$work/profile.plist" "$app_entitlements" "$work/entitlements.plist" "$application_id" "$TEAM"
 
 log "signing with $IDENTITY"
 codesign --force --sign "$IDENTITY" --entitlements "$work/entitlements.plist" "$app"
@@ -174,18 +183,20 @@ for device in devices:
     if tunnel == "unavailable":
         continue
     udid = device.get("identifier") or hardware.get("udid") or device.get("coreDeviceIdentifier") or ""
+    # Xcode and the developer portal show the hardware UDID, not the CoreDevice id.
+    hardware_udid = str(hardware.get("udid") or "")
     name = props.get("name") or hardware.get("name") or udid
     transport = str(connection.get("transportType") or tunnel or "")
-    usable.append((udid, name, transport))
+    usable.append((udid, name, transport, hardware_udid))
 
 if wanted:
-    for udid, name, transport in usable:
-        if wanted in (udid, name):
+    for udid, name, transport, hardware_udid in usable:
+        if wanted in (udid, name, hardware_udid):
             print(udid)
             sys.exit(0)
     print(f"no connected device matching {wanted!r}. seen:", file=sys.stderr)
-    for udid, name, transport in usable:
-        print(f"  {name}  {udid}  {transport}", file=sys.stderr)
+    for udid, name, transport, hardware_udid in usable:
+        print(f"  {name}  {udid}  {hardware_udid}  {transport}", file=sys.stderr)
     sys.exit(2)
 
 if len(usable) == 1:
@@ -195,8 +206,8 @@ if not usable:
     print("no iPhone is connected over USB or paired Wi-Fi. Plug one in, trust this Mac, and retry.", file=sys.stderr)
     sys.exit(2)
 print("more than one device is connected; pass --device UDID:", file=sys.stderr)
-for udid, name, transport in usable:
-    print(f"  {name}  {udid}  {transport}", file=sys.stderr)
+for udid, name, transport, hardware_udid in usable:
+    print(f"  {name}  {udid}  {hardware_udid}  {transport}", file=sys.stderr)
 sys.exit(2)
 ' "$json" "$1"
 }

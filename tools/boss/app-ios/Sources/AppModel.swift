@@ -45,7 +45,10 @@ final class AppModel {
     @ObservationIgnored private let runWatch: Bool
     @ObservationIgnored private let watch: StreamStore<EngineStatusProjection>.Subscribe?
     @ObservationIgnored private var channel: BossChannelManager?
-    @ObservationIgnored private var sessionTask: Task<Void, Never>?
+    /// Watches the network path for as long as the session lasts.
+    @ObservationIgnored private var pathMonitorTask: Task<Void, Never>?
+    /// The latest `run()` of `statusStore`, which ends on a terminal status.
+    @ObservationIgnored private var streamTask: Task<Void, Never>?
 
     init(
         store: any CredentialsStore = KeychainCredentialsStore(),
@@ -106,7 +109,6 @@ final class AppModel {
     }
 
     func redeem(linkText: String) async {
-        if screen == .launching { start() }
         guard screen == .pairing, !loadFailed, !pairingInProgress else { return }
         pairingError = nil
         let uri: PairingURI
@@ -140,8 +142,7 @@ final class AppModel {
 
     func unpair(reason: UnpairReason = .user) {
         sessionGeneration += 1
-        sessionTask?.cancel()
-        sessionTask = nil
+        cancelSessionTasks()
         let channel = self.channel
         self.channel = nil
         credentials = nil
@@ -165,14 +166,14 @@ final class AppModel {
     }
 
     /// Drops the TLS connection so the next RPC dials again. Call when the
-    /// scene becomes active; stream stores then resume from their cursors.
+    /// scene becomes active; the status stream then resumes, or starts over if
+    /// an earlier failure ended it.
     func handleScenePhase(_ phase: ScenePhase) {
         guard phase == .active, screen == .session else { return }
         let channel = self.channel
-        let store = statusStore
         Task {
             await channel?.disconnect()
-            store?.restart()
+            resumeStatusStream()
         }
     }
 
@@ -221,7 +222,7 @@ final class AppModel {
     private func beginSession(with credentials: EngineCredentials) {
         sessionGeneration += 1
         let generation = sessionGeneration
-        sessionTask?.cancel()
+        cancelSessionTasks()
         let channel = BossChannelManager(credentials: credentials, identity: identity)
         self.channel = channel
         let subscribe: StreamStore<EngineStatusProjection>.Subscribe = watch ?? { _, deliver in
@@ -237,20 +238,38 @@ final class AppModel {
         let stream = StreamStore(projection: EngineStatusProjection(), subscribe: subscribe)
         statusStore = stream
         guard runWatch else { return }
-        sessionTask = Task { [weak self] in
-            let monitor = Task {
-                await channel.reconnectOnNetworkPathChanges { stream.restart() }
-            }
-            await withTaskCancellationHandler {
-                await stream.run()
-            } onCancel: {
-                monitor.cancel()
-                Task { await channel.disconnect() }
-            }
-            monitor.cancel()
-            await monitor.value
+        pathMonitorTask = Task { [weak self] in
+            await channel.reconnectOnNetworkPathChanges { self?.resumeStatusStream() }
+        }
+        run(stream, generation: generation)
+    }
+
+    private func run(_ stream: StreamStore<EngineStatusProjection>, generation: Int) {
+        // A cancelled task that has not started yet never displaces the new run.
+        streamTask?.cancel()
+        streamTask = Task { [weak self] in
+            await stream.run()
             self?.handleTerminalStreamStatus(stream.status, generation: generation)
         }
+    }
+
+    /// Resubscribes at once. `restart()` does nothing after a terminal failure,
+    /// so that case needs a new run.
+    private func resumeStatusStream() {
+        guard runWatch, screen == .session, let stream = statusStore else { return }
+        switch stream.status {
+        case .failed, .upgradeRequired:
+            run(stream, generation: sessionGeneration)
+        case .idle, .connecting, .live, .unauthorized:
+            stream.restart()
+        }
+    }
+
+    private func cancelSessionTasks() {
+        pathMonitorTask?.cancel()
+        pathMonitorTask = nil
+        streamTask?.cancel()
+        streamTask = nil
     }
 
     func handleTerminalStreamStatus(_ status: StreamStatus, generation: Int) {

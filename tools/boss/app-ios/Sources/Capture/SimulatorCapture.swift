@@ -1,3 +1,5 @@
+// Fixtures never ship to a physical device. macOS is included for unit tests.
+#if targetEnvironment(simulator) || os(macOS)
 import BossClientKit
 import BossClientProtocol
 import Foundation
@@ -10,7 +12,7 @@ import Synchronization
 ///
 /// Injects a `CredentialsStore`, clipboard, redeem handler, and status
 /// `watch` at `AppModel`'s existing initializer. The watch never dials the
-/// engine; captions must say so. Pass:
+/// engine, so screenshots taken this way do not show a live connection. Pass:
 ///
 /// `--capture-scene <name> [--capture-appearance light|dark]`
 @MainActor
@@ -29,6 +31,7 @@ final class SimulatorCapture {
         case bannerUnavailable = "banner-unavailable"
         case sessionSheet = "session-sheet"
         case sessionUnpair = "session-unpair"
+        case sessionUnavailable = "session-unavailable"
     }
 
     let scene: Scene
@@ -44,7 +47,7 @@ final class SimulatorCapture {
         }
         self.flags = SimulatorCaptureFlags(
             presentQRScanner: scene == .qrScanner,
-            presentSessionSheet: scene == .sessionSheet || scene == .sessionUnpair,
+            presentSessionSheet: [.sessionSheet, .sessionUnpair, .sessionUnavailable].contains(scene),
             presentUnpairConfirmation: scene == .sessionUnpair,
             selectedTab: tab,
             colorScheme: appearance
@@ -103,7 +106,8 @@ final class SimulatorCapture {
     private var needsSavedPairing: Bool {
         switch scene {
         case .pairingLoadFailed, .tabsChat, .tabsInProgress, .tabsReady,
-            .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair:
+            .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
+            .sessionUnavailable:
             true
         case .pairingFresh, .pairingExpired, .qrScanner:
             false
@@ -113,7 +117,7 @@ final class SimulatorCapture {
     private var needsWatch: Bool {
         switch scene {
         case .tabsChat, .tabsInProgress, .tabsReady, .bannerConnecting, .bannerLive,
-            .bannerUnavailable, .sessionSheet, .sessionUnpair:
+            .bannerUnavailable, .sessionSheet, .sessionUnpair, .sessionUnavailable:
             true
         case .pairingFresh, .pairingExpired, .pairingLoadFailed, .qrScanner:
             false
@@ -136,7 +140,7 @@ final class SimulatorCapture {
         switch scene {
         case .bannerConnecting:
             return { _, _ in try await Task.sleep(for: .seconds(3600)) }
-        case .bannerUnavailable:
+        case .bannerUnavailable, .sessionUnavailable:
             return { _, _ in
                 throw RPCError(
                     code: .internalError,
@@ -157,7 +161,7 @@ final class SimulatorCapture {
         switch scene {
         case .bannerConnecting:
             model.connectionStatus == .connecting
-        case .bannerUnavailable:
+        case .bannerUnavailable, .sessionUnavailable:
             if case .failed = model.connectionStatus { true } else { false }
         case .tabsChat, .tabsInProgress, .tabsReady, .bannerLive, .sessionSheet, .sessionUnpair:
             model.connectionStatus == .live
@@ -176,25 +180,6 @@ final class SimulatorCapture {
             deviceID: "device-1",
             bearerToken: "fixture-not-a-live-session",
             engineName: "Studio")
-    }
-}
-
-struct SimulatorCaptureFlags: Equatable, Sendable {
-    var presentQRScanner = false
-    var presentSessionSheet = false
-    var presentUnpairConfirmation = false
-    var selectedTab: ShellTab = .chat
-    var colorScheme: ColorScheme?
-}
-
-private struct SimulatorCaptureFlagsKey: EnvironmentKey {
-    static let defaultValue = SimulatorCaptureFlags()
-}
-
-extension EnvironmentValues {
-    var simulatorCaptureFlags: SimulatorCaptureFlags {
-        get { self[SimulatorCaptureFlagsKey.self] }
-        set { self[SimulatorCaptureFlagsKey.self] = newValue }
     }
 }
 
@@ -241,3 +226,4 @@ private final class MemoryCredentialsStore: CredentialsStore, Sendable {
 
     func delete() throws { stored.withLock { $0 = nil } }
 }
+#endif

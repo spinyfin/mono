@@ -1,3 +1,5 @@
+import BossClientKit
+import BossClientProtocol
 import SwiftUI
 
 /// The paired engine and a way to forget this iPhone locally.
@@ -14,7 +16,7 @@ struct DeviceSessionSheet: View {
                     row("Name", model.credentials?.engineName ?? "—")
                     row("Address", model.credentials?.endpoint.description ?? "—")
                     row("Engine version", engineVersion)
-                    row("Health", healthLabel)
+                    row("Health", Self.healthLabel(status: model.connectionStatus, engine: model.engineStatus))
                 }
                 Section("This iPhone") {
                     row("Device name", model.deviceName)
@@ -62,10 +64,15 @@ struct DeviceSessionSheet: View {
         return "—"
     }
 
-    private var healthLabel: String {
-        guard let engine = model.engineStatus else {
-            return model.connectionStatus == .live ? "Connected" : "Connecting"
+    static func healthLabel(status: StreamStatus, engine: Boss_Client_V1_EngineStatus?) -> String {
+        switch status {
+        case .idle, .connecting: return "Connecting"
+        case .unauthorized: return "Unpaired"
+        case .upgradeRequired: return "Update required"
+        case .failed: return "Disconnected"
+        case .live: break
         }
+        guard let engine else { return "Connected" }
         if engine.dispatchPaused { return "Dispatch paused" }
         switch engine.health {
         case .healthy: return "Healthy"
