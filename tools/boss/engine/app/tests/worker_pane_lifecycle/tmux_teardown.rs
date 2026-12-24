@@ -913,13 +913,12 @@ async fn grok_missing_turn_completed_reaps_after_bound_with_specific_reason() {
     let log_start = buffer.lock().len();
 
     let (state, dir) = test_server_state();
-    // The settle deadline also covers driver lookup (spawn_blocking), the first
-    // transcript poll and the interrupt send. Under CPU load the lookup alone
-    // can use a large part of a sub-second window, so a much smaller window can
-    // expire before Escape is sent. Keep this well under the 5s production bound
-    // while leaving room for that lookup.
+    // Separate the `spawn_blocking` driver lookup budget from the short settle
+    // window so CPU load during lookup cannot expire the deadline before Escape
+    // is sent.
     let settle_window = Duration::from_millis(500);
     state.set_grok_teardown_settle_window_for_test(settle_window);
+    state.set_grok_teardown_lookup_budget_for_test(boss_engine_driver::grok::GROK_TEARDOWN_SETTLE_WINDOW);
     let db = state.work_db.as_ref();
     let product_id = create_product(db);
     let work_item_id = create_active_chore(db, &product_id, "grok silent timeout");
@@ -1339,6 +1338,83 @@ async fn claude_and_codex_without_transcript_do_not_interrupt() {
     }
 }
 
+fn format_grok_settle_diag(state: &app::ServerState, runner: &ScriptedTmuxRunner) -> String {
+    let calls = runner.calls();
+    match state.last_grok_teardown_settle_diag_for_test() {
+        Some(diag) => diag.format_diag(&calls),
+        None => format!(
+            "GROK_TEARDOWN_SETTLE_DIAG configured_window=unknown lookup_elapsed=unknown \
+             remaining_at_escape_decision=none settle_outcome=no_diag_recorded calls={calls:?}"
+        ),
+    }
+}
+
+/// Regression check for the shared-deadline ordering: when `spawn_blocking`
+/// driver lookup consumes the entire 200ms settle window, teardown times out
+/// in lookup and never sends Escape, emitting `lookup_timed_out` in the
+/// diagnostic snapshot.
+#[tokio::test]
+async fn grok_lookup_consuming_settle_window_times_out_without_escape() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (state, dir) = test_server_state();
+    state.set_grok_teardown_settle_window_for_test(Duration::from_millis(200));
+    let db = state.work_db.as_ref();
+    let product_id = create_product(db);
+    let work_item_id = create_active_chore(db, &product_id, "grok lookup timeout repro");
+    let execution_id = seed_tmux_run(db, &work_item_id, "boss-1-grok-lookup-tmo", "tok-lookup-tmo", 4_194_303);
+    db.record_execution_launch_config(&execution_id, "grok", "grok-4.6", None)
+        .unwrap();
+    let identity = read_back_identity(db, &execution_id);
+
+    let session_dir = dir.path().join("grok-lookup-tmo");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    std::fs::write(
+        session_dir.join("events.jsonl"),
+        r#"{"type":"turn_started","session_id":"sess-grok-lookup-tmo","turn_number":0}"#.to_owned() + "\n",
+    )
+    .unwrap();
+    let updates_path = session_dir.join("updates.jsonl");
+    std::fs::write(
+        &updates_path,
+        r#"{"method":"session/update","params":{"sessionId":"sess-grok-lookup-tmo","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"run_terminal_command"}}}"#.to_owned() + "\n",
+    )
+    .unwrap();
+    db.set_run_transcript_path_if_unset(&execution_id, updates_path.to_str().unwrap())
+        .unwrap();
+
+    let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+    let (proceed_tx, proceed_rx) = mpsc::sync_channel::<()>(1);
+    state.set_grok_lookup_gate_for_test(started_tx, proceed_rx);
+    let gate_releaser = std::thread::spawn(move || {
+        if started_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+            // Hold lookup past the 200ms settle window.
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = proceed_tx.send(());
+        }
+    });
+
+    let runner = ScriptedTmuxRunner::new("tok-lookup-tmo", None);
+    let tmux =
+        boss_tmux::Tmux::with_runner_and_socket("/opt/homebrew/bin/tmux", runner.clone(), boss_tmux::TEST_SOCKET_PATH)
+            .unwrap();
+    let _outcome = state.reap_tmux_worker_with(&tmux, &execution_id, &identity).await;
+    let _ = gate_releaser.join();
+
+    let diag_line = format_grok_settle_diag(&state, &runner);
+    assert!(
+        runner.recorded_escape_at().is_none(),
+        "lookup stall past the settle window must skip Escape: {diag_line}"
+    );
+    assert!(
+        diag_line.starts_with("GROK_TEARDOWN_SETTLE_DIAG")
+            && diag_line.contains("remaining_at_escape_decision=none")
+            && diag_line.contains("settle_outcome=lookup_timed_out"),
+        "unexpected diagnostic line: {diag_line}"
+    );
+}
+
 /// A stalled DB write lock during Grok teardown must not hold back
 /// `kill_session_verified` beyond the advertised settle bound. Contention is
 /// introduced at the settle/ingest step on a genuine second SQLite connection,
@@ -1349,6 +1425,7 @@ async fn grok_teardown_stalled_db_does_not_hold_back_kill() {
 
     let (state, dir) = test_server_state();
     state.set_grok_teardown_settle_window_for_test(Duration::from_millis(200));
+    state.set_grok_teardown_lookup_budget_for_test(boss_engine_driver::grok::GROK_TEARDOWN_SETTLE_WINDOW);
     let db = state.work_db.as_ref();
     let product_id = create_product(db);
     let work_item_id = create_active_chore(db, &product_id, "grok stalled db");
@@ -1411,11 +1488,11 @@ async fn grok_teardown_stalled_db_does_not_hold_back_kill() {
     let started = Instant::now();
     let _outcome = state.reap_tmux_worker_with(&tmux, &execution_id, &identity).await;
 
-    assert!(
-        runner.recorded_escape_at().is_some(),
-        "Grok settle must send Escape even when ingest later stalls: {:?}",
-        runner.calls()
-    );
+    if runner.recorded_escape_at().is_none() {
+        let diag = format_grok_settle_diag(&state, &runner);
+        eprintln!("{diag}");
+        panic!("Grok settle must send Escape even when ingest later stalls: {diag}");
+    }
     let kill_at = runner.recorded_kill_at().expect("kill-session must still run");
     let kill_elapsed = kill_at.saturating_duration_since(started);
     assert!(
@@ -1528,6 +1605,7 @@ async fn assert_completed_ingest_outlives_settle(
 
     let (state, dir) = test_server_state();
     state.set_grok_teardown_settle_window_for_test(Duration::from_millis(200));
+    state.set_grok_teardown_lookup_budget_for_test(boss_engine_driver::grok::GROK_TEARDOWN_SETTLE_WINDOW);
     let execution_id = seed_completed_grok_run(&state, &dir, session_name, token);
     let stall = arm_grok_ingest_db_stall(&state);
     let tmux =
@@ -1606,6 +1684,7 @@ async fn grok_failed_ingest_usage_unavailable_write_does_not_hold_back_kill() {
 
     let (state, dir) = test_server_state();
     state.set_grok_teardown_settle_window_for_test(Duration::from_millis(200));
+    state.set_grok_teardown_lookup_budget_for_test(boss_engine_driver::grok::GROK_TEARDOWN_SETTLE_WINDOW);
     state.run_cost_capture.set_persist_blocked_for_test(true);
     let execution_id = seed_completed_grok_run(&state, &dir, "boss-1-grok-fail-ingest", "tok-fail-ingest");
     let stall = arm_grok_ingest_db_stall(&state);

@@ -42,6 +42,7 @@ pub mod readoption {
         crate::app::readoption::PROGRESS_INGRESS_UNRECOVERABLE_ATTENTION_KIND;
 }
 pub mod tmux_teardown {
+    pub use crate::app::tmux_teardown::GrokTeardownSettleDiag;
     pub use crate::app::tmux_teardown::TmuxTeardownOutcome;
     pub const GROK_TEARDOWN_USAGE_UNAVAILABLE_REASON: &str =
         crate::app::tmux_teardown::GROK_TEARDOWN_USAGE_UNAVAILABLE_REASON;

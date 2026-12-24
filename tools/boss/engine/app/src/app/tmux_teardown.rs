@@ -27,6 +27,8 @@ mod grok;
 pub(crate) use boss_engine_driver::grok::GROK_TEARDOWN_USAGE_UNAVAILABLE_REASON;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use grok::GROK_TEARDOWN_INGEST_FAILED_REASON;
+#[cfg(any(test, feature = "test-support"))]
+pub use grok::GrokTeardownSettleDiag;
 
 /// `WorkerPaneReleaser` implementation backed by a `Weak<ServerState>`.
 /// Late-bound via `set_server_state` to break the ownership cycle:
