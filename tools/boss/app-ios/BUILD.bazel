@@ -29,7 +29,7 @@ boss_short_version_plist(
 swift_library(
     name = "boss_ios_lib",
     srcs = glob(["Sources/**/*.swift"]),
-    copts = _SWIFT_6,
+    copts = _SWIFT_6 + ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
     module_name = "BossIOS",
     target_compatible_with = select({
         "@platforms//os:ios": [],
@@ -37,9 +37,12 @@ swift_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
+        "//lib/swift/chat-image",
+        "//lib/swift/friendly-date",
         "//tools/boss/app-ios/ClientKit:boss_client_kit",
         "//tools/boss/protocol-client:client_v1_swift_proto",
         "@swiftpkg_grpc_swift_2//:GRPCCore",
+        "@swiftpkg_textual//:Textual",
     ],
 )
 

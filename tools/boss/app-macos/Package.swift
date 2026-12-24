@@ -9,6 +9,8 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/gonzalezreal/textual", from: "0.3.1"),
+        .package(path: "../../../lib/swift/chat-image"),
+        .package(path: "../../../lib/swift/friendly-date"),
     ],
     targets: [
         .binaryTarget(
@@ -33,6 +35,8 @@ let package = Package(
             name: "Boss",
             dependencies: [
                 .product(name: "Textual", package: "textual"),
+                .product(name: "BossChatImage", package: "chat-image"),
+                .product(name: "BossFriendlyDate", package: "friendly-date"),
                 "GhosttyKit",
                 "UpdateCore",
                 "DiagnosticIO",

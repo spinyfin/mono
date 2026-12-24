@@ -5,7 +5,8 @@ import GRPCCore
 import Observation
 import SwiftUI
 
-/// Owns pairing, the Keychain session, and the live engine-status stream.
+/// Owns pairing, the Keychain session, the live engine-status stream and the
+/// coordinator chat.
 @MainActor
 @Observable
 final class AppModel {
@@ -29,6 +30,8 @@ final class AppModel {
     private(set) var pairingInProgress = false
     private(set) var revocationNotice: String?
     private(set) var statusStore: StreamStore<EngineStatusProjection>?
+    /// The chat of the current session. It dials nothing until a view shows it.
+    private(set) var chat: CoordinatorChatViewModel?
     var connectionStatus: StreamStatus { statusStore?.status ?? .idle }
     var engineStatus: Boss_Client_V1_EngineStatus? {
         connectionStatus == .live ? statusStore?.projection.latest : nil
@@ -44,6 +47,7 @@ final class AppModel {
     @ObservationIgnored private let redeemHandler: RedeemHandler
     @ObservationIgnored private let runWatch: Bool
     @ObservationIgnored private let watch: StreamStore<EngineStatusProjection>.Subscribe?
+    @ObservationIgnored private let chatTransport: (any CoordinatorChatTransport)?
     @ObservationIgnored private var channel: BossChannelManager?
     /// Watches the network path for as long as the session lasts.
     @ObservationIgnored private var pathMonitorTask: Task<Void, Never>?
@@ -59,7 +63,8 @@ final class AppModel {
             try await BossChannelManager.redeem(link, deviceName: name, identity: identity)
         },
         runWatch: Bool = true,
-        watch: StreamStore<EngineStatusProjection>.Subscribe? = nil
+        watch: StreamStore<EngineStatusProjection>.Subscribe? = nil,
+        chatTransport: (any CoordinatorChatTransport)? = nil
     ) {
         self.store = store
         self.identity = identity
@@ -68,6 +73,7 @@ final class AppModel {
         self.redeemHandler = redeem
         self.runWatch = runWatch
         self.watch = watch
+        self.chatTransport = chatTransport
     }
 
     /// Bundle version sent in Handshake and RedeemPairingToken.
@@ -147,6 +153,8 @@ final class AppModel {
         self.channel = nil
         credentials = nil
         statusStore = nil
+        chat?.stop()
+        chat = nil
         try? store.delete()
         screen = .pairing
         switch reason {
@@ -166,14 +174,15 @@ final class AppModel {
     }
 
     /// Drops the TLS connection so the next RPC dials again. Call when the
-    /// scene becomes active; the status stream then resumes, or starts over if
-    /// an earlier failure ended it.
+    /// scene becomes active; the status and chat streams then resume from their
+    /// cursors, or start over if an earlier failure ended them.
     func handleScenePhase(_ phase: ScenePhase) {
         guard phase == .active, screen == .session else { return }
         let channel = self.channel
         Task {
             await channel?.disconnect()
             resumeStatusStream()
+            chat?.resume()
         }
     }
 
@@ -237,9 +246,16 @@ final class AppModel {
         }
         let stream = StreamStore(projection: EngineStatusProjection(), subscribe: subscribe)
         statusStore = stream
+        chat?.stop()
+        chat = CoordinatorChatViewModel(
+            deviceID: credentials.deviceID,
+            transport: chatTransport ?? LiveCoordinatorChatTransport(channel: channel))
         guard runWatch else { return }
         pathMonitorTask = Task { [weak self] in
-            await channel.reconnectOnNetworkPathChanges { self?.resumeStatusStream() }
+            await channel.reconnectOnNetworkPathChanges {
+                self?.resumeStatusStream()
+                self?.chat?.resume()
+            }
         }
         run(stream, generation: generation)
     }

@@ -1,0 +1,222 @@
+import BossClientKit
+import BossClientProtocol
+import SwiftUI
+
+/// The chat tab: the instance pill, the conversation and the composer.
+struct IOSCoordinatorChatView: View {
+    let chat: CoordinatorChatViewModel
+    let products: [Boss_Client_V1_ProductSummary]
+    @State private var preview: ChatImagePreview?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                InstancePickerMenu(chat: chat)
+                Spacer(minLength: 8)
+                if !products.isEmpty {
+                    HistoryProductMenu(chat: chat, products: products)
+                }
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 6)
+            Divider()
+            ChatTimelineView(chat: chat) { preview = ChatImagePreview(data: $0) }
+                // A different conversation starts at its own end.
+                .id(chat.selected)
+            Divider()
+            ChatComposerView(chat: chat)
+        }
+        .chatImagePreview($preview)
+        .task { chat.activate() }
+    }
+}
+
+private struct ChatTimelineView: View {
+    let chat: CoordinatorChatViewModel
+    let openImage: (Data) -> Void
+    @State private var isAtBottom = true
+
+    private static let bottomAnchor = "chat-bottom"
+
+    /// Changes whenever something is added or grows at the end.
+    private struct Tail: Equatable {
+        let lastRow: ChatRow?
+        let pending: [CoordinatorChatViewModel.OutboxMessage]
+    }
+
+    var body: some View {
+        let rows = chat.rows
+        let pending = chat.pendingMessages
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    historyHeader
+                    ForEach(rows) { row in
+                        ChatTimelineRowView(row: row, chat: chat, openImage: openImage)
+                            .id(row.id)
+                    }
+                    ForEach(pending) { message in
+                        PendingMessageView(message: message, chat: chat)
+                    }
+                    ConversationStatusView(chat: chat)
+                    Color.clear
+                        .frame(height: 1)
+                        .id(Self.bottomAnchor)
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+            }
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .scrollDismissesKeyboard(.interactively)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 40
+            } action: { _, atBottom in
+                isAtBottom = atBottom
+            }
+            .onChange(of: Tail(lastRow: rows.last, pending: pending)) { old, new in
+                // Follow the reply only for someone already reading its end,
+                // or who has just sent something.
+                if isAtBottom || new.pending.count > old.pending.count {
+                    proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
+                }
+            }
+            // A session's heading stays first while older rows arrive under it.
+            .onChange(of: rows.first { $0.content != .sessionStarted }?.id) { oldFirst, _ in
+                // Keep the reading position when earlier rows arrive above it.
+                if let oldFirst {
+                    proxy.scrollTo(oldFirst, anchor: .top)
+                }
+            }
+            .onChange(of: chat.echoedMessageIDs) { chat.pruneOutbox() }
+        }
+    }
+
+    @ViewBuilder private var historyHeader: some View {
+        VStack(spacing: 4) {
+            if chat.historyLoading {
+                ProgressView()
+            } else if let error = chat.historyError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                Button("Try again") { chat.loadOlder() }
+            } else if chat.history.isExhausted {
+                Text("Start of history")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if chat.store.status == .live {
+                Button("Load earlier messages") { chat.loadOlder() }
+                    .font(.footnote)
+                    // Scrolling up to the top asks for the next page.
+                    .onAppear {
+                        if !isAtBottom { chat.loadOlder() }
+                    }
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+/// A message sent from this phone that the conversation does not show yet.
+private struct PendingMessageView: View {
+    let message: CoordinatorChatViewModel.OutboxMessage
+    let chat: CoordinatorChatViewModel
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            VStack(alignment: .trailing, spacing: 4) {
+                if !message.text.isEmpty {
+                    Text(message.text)
+                }
+                if !message.attachments.isEmpty {
+                    Label("\(message.attachments.count)", systemImage: "photo")
+                        .font(.caption)
+                }
+            }
+            .padding(10)
+            .background(Color.accentColor.opacity(0.08), in: .rect(cornerRadius: 14))
+            switch message.state {
+            case .sending:
+                note("Sending…")
+            case .sent:
+                note("Sent")
+            case .failed(let reason):
+                Text("Not sent: \(reason)")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                HStack {
+                    Button("Retry") { chat.retry(message.id) }
+                    Button("Delete", role: .destructive) { chat.discard(message.id) }
+                }
+                .font(.caption)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.leading, 40)
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+    }
+}
+
+/// How the stream and the coordinator are doing, under the newest row.
+private struct ConversationStatusView: View {
+    let chat: CoordinatorChatViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            stream
+            if chat.store.status == .live {
+                coordinator
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var stream: some View {
+        switch chat.store.status {
+        case .idle, .connecting:
+            progress(chat.store.projection.items.isEmpty ? "Loading conversation…" : "Reconnecting…")
+        case .live:
+            if chat.store.projection.items.isEmpty && chat.pendingMessages.isEmpty {
+                Text("No messages yet. Say something to the coordinator.")
+            }
+        case .unauthorized:
+            Text("This iPhone cannot use this coordinator.")
+        case .upgradeRequired(let message):
+            Text(message.isEmpty ? "Update Boss to keep chatting." : message)
+        case .failed(let message):
+            Text("Chat stopped: \(message)")
+            Button("Retry") { chat.resume() }
+        }
+    }
+
+    @ViewBuilder private var coordinator: some View {
+        let state = chat.store.projection.state
+        switch state.phase {
+        case .starting, .initializing:
+            progress("Starting the coordinator…")
+        case .working:
+            progress("Working…")
+        case .waitingForPermission:
+            Text("Waiting for your permission")
+        case .failed:
+            Text(state.failureMessage.isEmpty ? "The coordinator failed." : state.failureMessage)
+                .foregroundStyle(.red)
+        case .idle, .unspecified, .UNRECOGNIZED:
+            EmptyView()
+        }
+    }
+
+    private func progress(_ text: String) -> some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text(text)
+        }
+    }
+}

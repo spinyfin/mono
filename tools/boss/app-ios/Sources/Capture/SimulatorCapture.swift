@@ -10,9 +10,9 @@ import Synchronization
 
 /// Launch-argument fixtures for Simulator screenshots.
 ///
-/// Injects a `CredentialsStore`, clipboard, redeem handler, and status
-/// `watch` at `AppModel`'s existing initializer. The watch never dials the
-/// engine, so screenshots taken this way do not show a live connection. Pass:
+/// Injects a `CredentialsStore`, clipboard, redeem handler, status `watch` and
+/// chat transport at `AppModel`'s initializer. None of them dial the engine,
+/// so screenshots taken this way do not show a live connection. Pass:
 ///
 /// `--capture-scene <name> [--capture-appearance light|dark]`
 @MainActor
@@ -26,6 +26,7 @@ final class SimulatorCapture {
         case tabsChat = "tabs-chat"
         case tabsInProgress = "tabs-in-progress"
         case tabsReady = "tabs-ready"
+        case chatAttachments = "chat-attachments"
         case bannerConnecting = "banner-connecting"
         case bannerLive = "banner-live"
         case bannerUnavailable = "banner-unavailable"
@@ -85,7 +86,8 @@ final class SimulatorCapture {
             clipboard: { self.clipboard },
             redeem: redeemHandler,
             runWatch: needsWatch,
-            watch: needsWatch ? watch : nil
+            watch: needsWatch ? watch : nil,
+            chatTransport: FixtureChatTransport()
         )
     }
 
@@ -94,6 +96,12 @@ final class SimulatorCapture {
         if scene == .pairingExpired {
             await model.pastePairingLink()
             return
+        }
+        if scene == .chatAttachments, let chat = model.chat {
+            // One image that can be sent and one over the size the engine takes.
+            await chat.addAttachment(FixtureChatTransport.png(width: 900, height: 1600))
+            await chat.addAttachment(FixtureChatTransport.png(width: 8001, height: 40))
+            chat.draft = "Is this the right spacing?"
         }
         guard needsWatch else { return }
         let deadline = ContinuousClock.now + .seconds(2)
@@ -105,7 +113,7 @@ final class SimulatorCapture {
 
     private var needsSavedPairing: Bool {
         switch scene {
-        case .pairingLoadFailed, .tabsChat, .tabsInProgress, .tabsReady,
+        case .pairingLoadFailed, .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments,
             .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
             .sessionUnavailable:
             true
@@ -116,7 +124,7 @@ final class SimulatorCapture {
 
     private var needsWatch: Bool {
         switch scene {
-        case .tabsChat, .tabsInProgress, .tabsReady, .bannerConnecting, .bannerLive,
+        case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments, .bannerConnecting, .bannerLive,
             .bannerUnavailable, .sessionSheet, .sessionUnpair, .sessionUnavailable:
             true
         case .pairingFresh, .pairingExpired, .pairingLoadFailed, .qrScanner:
@@ -163,7 +171,8 @@ final class SimulatorCapture {
             model.connectionStatus == .connecting
         case .bannerUnavailable, .sessionUnavailable:
             if case .failed = model.connectionStatus { true } else { false }
-        case .tabsChat, .tabsInProgress, .tabsReady, .bannerLive, .sessionSheet, .sessionUnpair:
+        case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments, .bannerLive, .sessionSheet,
+            .sessionUnpair:
             model.connectionStatus == .live
         default:
             true

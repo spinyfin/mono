@@ -4,8 +4,8 @@ enum ShellTab: Hashable, Sendable {
     case chat, inProgress, ready
 }
 
-/// Tab shell shown after this iPhone is paired. Chat and the work lists
-/// fill in later; the banner and session sheet are live now.
+/// Tab shell shown after this iPhone is paired. The work lists fill in later;
+/// the chat, banner and session sheet are live now.
 struct RootShellView: View {
     @Bindable var model: AppModel
     @Environment(\.simulatorCaptureFlags) private var captureFlags
@@ -16,12 +16,9 @@ struct RootShellView: View {
         VStack(spacing: 0) {
             header
             TabView(selection: $tab) {
-                placeholder(
-                    title: "Coordinator chat",
-                    detail: "Coordinator chat will appear here."
-                )
-                .tabItem { Label("Chat", systemImage: "bubble.left.and.bubble.right") }
-                .tag(ShellTab.chat)
+                chatTab
+                    .tabItem { Label("Chat", systemImage: "bubble.left.and.bubble.right") }
+                    .tag(ShellTab.chat)
 
                 placeholder(
                     title: "In progress",
@@ -66,6 +63,16 @@ struct RootShellView: View {
             .padding(.horizontal)
             .padding(.top, 8)
             ConnectionBannerView(banner: model.banner)
+        }
+    }
+
+    @ViewBuilder private var chatTab: some View {
+        if let chat = model.chat {
+            IOSCoordinatorChatView(chat: chat, products: model.engineStatus?.products ?? [])
+                // A new pairing is a new conversation, with none of the old state.
+                .id(ObjectIdentifier(chat))
+        } else {
+            ProgressView()
         }
     }
 

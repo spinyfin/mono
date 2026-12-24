@@ -1,4 +1,5 @@
 import AppKit
+import BossChatImage
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -97,7 +98,7 @@ struct CoordinatorChatDraftAttachment: Identifiable, Equatable, Sendable {
 enum CoordinatorChatImagePaths {
     static let storeDirectoryName = "coordinator-chat"
     static let mediaDirectoryName = "coordinator-chat-media"
-    static let maxAttachments = 8
+    static let maxAttachments = ChatImageLimits.maxCount
 
     static func storeRoot(
         isolatedSocketPath: String? = ProcessInfo.processInfo.environment["BOSS_SOCKET_PATH"],
