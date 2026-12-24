@@ -1,0 +1,304 @@
+diff --git a/Sources/Textual/Internal/Attachment/AttachmentOverlay.swift b/Sources/Textual/Internal/Attachment/AttachmentOverlay.swift
+--- a/Sources/Textual/Internal/Attachment/AttachmentOverlay.swift
++++ b/Sources/Textual/Internal/Attachment/AttachmentOverlay.swift
+@@ -7,7 +7,7 @@
+ // It’s applied at the text fragment level. The fragment exposes the resolved layout through the
+ // `Text.LayoutKey` preference; this modifier reads the anchored layout, converts its anchor to a
+ // concrete origin using `GeometryReader`, and installs an `AttachmentView` that draws attachments
+-// at their run bounds.
++// at their run bounds. A fragment without attachments never reads the layout (see `delayedTextLayout`).
+ 
+ struct AttachmentOverlay: ViewModifier {
+   private let attachments: Set<AnyAttachment>
+@@ -17,17 +17,20 @@
+   }
+ 
+   func body(content: Content) -> some View {
+-    content
+-      .overlayPreferenceValue(Text.LayoutKey.self) { value in
+-        if let anchoredLayout = value.first {
+-          GeometryReader { geometry in
+-            AttachmentView(
+-              attachments: attachments,
+-              origin: geometry[anchoredLayout.origin],
+-              layout: anchoredLayout.layout
+-            )
++    delayedTextLayout { layouts in
++      content.overlay {
++        if !attachments.isEmpty {
++          layouts.read { value, geometry in
++            if let anchoredLayout = value.first {
++              AttachmentView(
++                attachments: attachments,
++                origin: geometry[anchoredLayout.origin],
++                layout: anchoredLayout.layout
++              )
++            }
+           }
+         }
+       }
++    }
+   }
+ }
+diff --git a/Sources/Textual/Internal/TextFragment/TextFragment.swift b/Sources/Textual/Internal/TextFragment/TextFragment.swift
+--- a/Sources/Textual/Internal/TextFragment/TextFragment.swift
++++ b/Sources/Textual/Internal/TextFragment/TextFragment.swift
+@@ -14,8 +14,8 @@
+ // - AttachmentOverlay draws attachments at their run locations with selection-aware dimming
+ // - TextLinkInteraction handles tap gestures on links
+ //
+-// These overlays use backgroundPreferenceValue and overlayPreferenceValue to access
+-// Text.Layout and render in fragment-local coordinates. Fragment-level overlays enable
++// These overlays use delayedTextLayout to access Text.Layout, only while they have something
++// to draw or hit, and render in fragment-local coordinates. Fragment-level overlays enable
+ // coordinate space isolation and keep scrollable regions interactive.
+ //
+ // An ancestor view must define a named coordinate space (.textContainer) for the text
+@@ -59,7 +59,7 @@
+       }
+       .modifier(TextSelectionBackground())
+       .modifier(AttachmentOverlay(attachments: content.attachments()))
+-      .modifier(TextLinkInteraction())
++      .modifier(TextLinkInteraction(hasLinks: content.runs.contains { $0.link != nil }))
+   }
+ 
+   private var text: Text {
+@@ -74,6 +74,39 @@
+   var isTextFragment: Bool {
+     first?.first?[TextFragmentAttribute.self] != nil
+   }
++}
++
++/// Gives `content` the text layout of the view it builds without reading it.
++///
++/// SwiftUI resolves `Text.Layout` again whenever the text moves, so scrolling costs time for every
++/// mounted fragment whose layout is read, on screen or not. `overlayPreferenceValue` always reads
++/// it. Here the layout is resolved only where `content` calls `read`, and adding or removing that
++/// call does not change the identity of the text.
++@MainActor func delayedTextLayout(
++  @ViewBuilder content: @escaping (DelayedTextLayout) -> some View
++) -> some View {
++  Text.LayoutKey._delay { content(DelayedTextLayout(value: $0)) }
++}
++
++struct DelayedTextLayout {
++  fileprivate let value: _PreferenceValue<Text.LayoutKey>
++
++  /// Resolves the layout, with the geometry that converts its anchors, now and after every move.
++  @MainActor func read(
++    @ViewBuilder _ content: @escaping (Text.LayoutKey.Value, GeometryProxy) -> some View
++  ) -> some View {
++    value._force { value in
++      GeometryReader { geometry in
++        let _ = TextLayoutReads.onRead?()
++        content(value, geometry)
++      }
++    }
++  }
++}
++
++/// Lets a hosting test see each read of a text layout. Nothing is installed in production.
++@MainActor public enum TextLayoutReads {
++  public static var onRead: (@MainActor () -> Void)?
+ }
+ 
+ extension CoordinateSpaceProtocol where Self == NamedCoordinateSpace {
+diff --git a/Sources/Textual/Internal/TextInteraction/Shared/TextLayout/View+TextLayoutCollection.swift b/Sources/Textual/Internal/TextInteraction/Shared/TextLayout/View+TextLayoutCollection.swift
+--- a/Sources/Textual/Internal/TextInteraction/Shared/TextLayout/View+TextLayoutCollection.swift
++++ b/Sources/Textual/Internal/TextInteraction/Shared/TextLayout/View+TextLayoutCollection.swift
+@@ -8,15 +8,21 @@
+   //
+   // The collection includes each anchored layout plus the geometry needed to convert anchors into
+   // concrete origins. Platform interactions and selection rendering use the collection for hit
+-  // testing, position mapping, and selection rectangle computation.
++  // testing, position mapping, and selection rectangle computation. While `isActive` is false the
++  // layouts are not resolved and `content` is not built (see `delayedTextLayout`).
+ 
+   extension View {
+-    func overlayTextLayoutCollection(
++    @MainActor func overlayTextLayoutCollection(
++      isActive: Bool,
+       @ViewBuilder content: @escaping (any TextLayoutCollection) -> some View
+     ) -> some View {
+-      overlayPreferenceValue(Text.LayoutKey.self) { value in
+-        GeometryReader { geometry in
+-          content(LiveTextLayoutCollection(base: value, geometry: geometry))
++      delayedTextLayout { layouts in
++        overlay {
++          if isActive {
++            layouts.read { value, geometry in
++              content(LiveTextLayoutCollection(base: value, geometry: geometry))
++            }
++          }
+         }
+       }
+     }
+diff --git a/Sources/Textual/Internal/TextInteraction/Shared/TextLinkInteraction.swift b/Sources/Textual/Internal/TextInteraction/Shared/TextLinkInteraction.swift
+--- a/Sources/Textual/Internal/TextInteraction/Shared/TextLinkInteraction.swift
++++ b/Sources/Textual/Internal/TextInteraction/Shared/TextLinkInteraction.swift
+@@ -7,28 +7,43 @@
+ // SwiftUI resolves a `Text.Layout` for each fragment and publishes it through the `Text.LayoutKey`
+ // preference. This modifier reads the anchored layout, converts tap locations to layout-local
+ // coordinates, and looks for the first run whose typographic bounds contains the tap. When a run
+-// has a `url`, the modifier invokes the environment’s `openURL` action.
++// has a `url`, the modifier invokes the environment’s `openURL` action. A fragment without links never
++// reads the layout (see `delayedTextLayout`).
+ 
+ struct TextLinkInteraction: ViewModifier {
+   @Environment(\.openURL) private var openURL
+ 
++  private let hasLinks: Bool
++
++  init(hasLinks: Bool) {
++    self.hasLinks = hasLinks
++  }
++
+   func body(content: Content) -> some View {
+     #if TEXTUAL_ENABLE_LINKS
+-      content
+-        .overlayPreferenceValue(Text.LayoutKey.self) { value in
+-          if let anchoredLayout = value.first {
+-            GeometryReader { geometry in
+-              Color.clear
+-                .contentShape(.rect)
+-                .gesture(
+-                  tap(
+-                    origin: geometry[anchoredLayout.origin],
+-                    layout: anchoredLayout.layout
++      delayedTextLayout { layouts in
++        content.overlay {
++          if hasLinks {
++            layouts.read { value, geometry in
++              if let anchoredLayout = value.first {
++                Color.clear
++                  .contentShape(.rect)
++                  .gesture(
++                    tap(
++                      origin: geometry[anchoredLayout.origin],
++                      layout: anchoredLayout.layout
++                    )
+                   )
+-                )
++              }
+             }
++          } else {
++            // Text without links takes taps just as text with links does.
++            Color.clear
++              .contentShape(.rect)
++              .gesture(SpatialTapGesture())
+           }
+         }
++      }
+     #else
+       content
+     #endif
+diff --git a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionBackground.swift b/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionBackground.swift
+--- a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionBackground.swift
++++ b/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionBackground.swift
+@@ -7,21 +7,31 @@
+ // The platform selection interaction stores a `TextSelectionModel` in the environment at fragment
+ // scope. This modifier reads the fragment’s anchored `Text.Layout` and forwards it to the AppKit
+ // selection view so it can convert the current selected range into highlight rectangles.
++//
++// The layout is read only while the model has a selection (see `delayedTextLayout`).
+ 
+ struct TextSelectionBackground: ViewModifier {
++  #if TEXTUAL_ENABLE_TEXT_SELECTION && canImport(AppKit)
++    @Environment(TextSelectionModel.self) private var model: TextSelectionModel?
++  #endif
++
+   func body(content: Content) -> some View {
+     #if TEXTUAL_ENABLE_TEXT_SELECTION && canImport(AppKit)
+-      content
+-        .backgroundPreferenceValue(Text.LayoutKey.self) { value in
+-          if let anchoredLayout = value.first {
+-            GeometryReader { geometry in
+-              AppKitTextSelectionView(
+-                layout: anchoredLayout.layout,
+-                origin: geometry[anchoredLayout.origin]
+-              )
++      let hasSelection = model?.selectedRange != nil
++      delayedTextLayout { layouts in
++        content.background {
++          if hasSelection {
++            layouts.read { value, geometry in
++              if let anchoredLayout = value.first {
++                AppKitTextSelectionView(
++                  layout: anchoredLayout.layout,
++                  origin: geometry[anchoredLayout.origin]
++                )
++              }
+             }
+           }
+         }
++      }
+     #else
+       content
+     #endif
+diff --git a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionInteraction.swift b/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionInteraction.swift
+--- a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionInteraction.swift
++++ b/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionInteraction.swift
+@@ -10,10 +10,15 @@
+ // (`PlatformTextSelectionInteraction`), which presents the appropriate selection UI for macOS
+ // or iOS. This separation keeps model management in shared code while platform interactions
+ // remain independent.
++//
++// A host that mounts many blocks can turn layout tracking off for those the user cannot reach, with
++// `textSelectionTracksLayout`. A block with a selection keeps tracking, so its highlight and the text
++// it copies stay correct.
+ 
+ struct TextSelectionInteraction: ViewModifier {
+   #if TEXTUAL_ENABLE_TEXT_SELECTION
+     @Environment(\.textSelection) private var textSelection
++    @Environment(\.textSelectionTracksLayout) private var tracksLayout
+     @Environment(TextSelectionCoordinator.self) private var coordinator: TextSelectionCoordinator?
+ 
+     @State private var model = TextSelectionModel()
+@@ -23,7 +28,9 @@
+     #if TEXTUAL_ENABLE_TEXT_SELECTION
+       if textSelection.allowsSelection {
+         content
+-          .overlayTextLayoutCollection { layoutCollection in
++          .overlayTextLayoutCollection(
++            isActive: tracksLayout || model.selectedRange != nil
++          ) { layoutCollection in
+             #if canImport(AppKit)
+               TextSelectionLayoutUpdate(
+                 model: model, selectionCoordinator: coordinator,
+@@ -53,6 +60,11 @@
+     @available(watchOS, unavailable)
+     @usableFromInline
+     @Entry var textSelection: any TextSelectability.Type = DisabledTextSelectability.self
++
++    @available(tvOS, unavailable)
++    @available(watchOS, unavailable)
++    @usableFromInline
++    @Entry var textSelectionTracksLayout: Bool = true
+   }
+ #endif
+ 
+diff --git a/Sources/Textual/View+Textual.swift b/Sources/Textual/View+Textual.swift
+--- a/Sources/Textual/View+Textual.swift
++++ b/Sources/Textual/View+Textual.swift
+@@ -157,6 +157,21 @@
+     #endif
+   }
+ 
++  /// Sets whether selectable text keeps its text layout ready for selection.
++  ///
++  /// Tracking the layout costs time whenever the text moves, so turn it off for text that is
++  /// mounted but not on screen. Text with a selection keeps tracking either way.
++  @available(tvOS, unavailable)
++  @available(watchOS, unavailable)
++  @inlinable
++  public func textSelectionTracksLayout(_ tracksLayout: Bool) -> some View {
++    #if TEXTUAL_ENABLE_TEXT_SELECTION
++      base.environment(\.textSelectionTracksLayout, tracksLayout)
++    #else
++      base
++    #endif
++  }
++
+   /// Sets the spacing used between table cells in ``StructuredText``.
+   public func tableCellSpacing(
+     horizontal: CGFloat? = nil,

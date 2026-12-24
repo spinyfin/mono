@@ -117,12 +117,13 @@ public enum BossComponentCaptureCLI {
         do {
             for (index, job) in jobs.enumerated() {
                 watchdog.update(index: index, output: job.output)
-                let result = try ComponentCaptureRenderer.render(job)
+                let result = try ComponentCaptureRenderer.render(job, progress: watchdog)
                 let stateLabel = job.state ?? "default"
                 print(
                     "captured \(job.component) (\(stateLabel), \(job.appearance.rawValue)) -> "
                         + "\(job.output) (\(result.pixelsWide)x\(result.pixelsHigh) px)"
                 )
+                print("  timing: \(watchdog.currentTimingSummary())")
                 fflush(stdout)
             }
             return 0
@@ -200,7 +201,11 @@ enum ComponentCaptureRenderError: Error, CustomStringConvertible {
 /// so SwiftUI scroll views and semantic colors lay out identically to the app.
 @MainActor
 enum ComponentCaptureRenderer {
-    static func render(_ job: ComponentCaptureJob) throws -> ComponentCaptureResult {
+    /// `progress` receives each phase, so a timeout can say where time went.
+    static func render(
+        _ job: ComponentCaptureJob,
+        progress: CaptureWatchdog? = nil
+    ) throws -> ComponentCaptureResult {
         guard let scene = ComponentCaptureRegistry.scene(named: job.component) else {
             throw ComponentCaptureRenderError.unknownComponent(
                 job.component,
@@ -220,9 +225,11 @@ enum ComponentCaptureRenderer {
             fixtureFile: job.fixtureFile,
             arguments: job.arguments,
             size: size,
-            appearance: job.appearance
+            appearance: job.appearance,
+            noteProgress: { progress?.note($0) }
         )
 
+        progress?.enter(phase: "mount")
         NSApp.appearance = nsAppearance
         let contentView = try scene.makeView(context)
         let rootView = contentView
@@ -257,13 +264,18 @@ enum ComponentCaptureRenderer {
             targetView = hosting
         }
 
+        progress?.enter(phase: "settle")
         settle(view: targetView, appearance: nsAppearance, duration: job.after)
         if job.expandDisclosures {
             BossDisclosureCapture.expandAllCollapsedDisclosures(in: window)
             settle(view: targetView, appearance: nsAppearance, duration: max(0.1, job.after))
         }
 
-        try scene.prepareCapture?(targetView, context)
+        if let prepareCapture = scene.prepareCapture {
+            progress?.enter(phase: "drive fixture")
+            try prepareCapture(targetView, context)
+        }
+        progress?.enter(phase: "draw")
         let rep = try captureBitmap(of: targetView, appearance: nsAppearance,
                                     layoutBeforeCapture: scene.prepareCapture == nil)
         let (nonBackground, total) = sampleNonBackgroundPixels(rep)
