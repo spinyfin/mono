@@ -396,6 +396,57 @@ mod publication_tests {
     }
 
     #[tokio::test]
+    async fn published_workspace_head_waits_for_matching_ci() {
+        // Cube imports the pushed Git refs before returning. The workspace
+        // head therefore matches the announcement even if CI is still pending.
+        let mut waited = false;
+        let response = fetch_pr_checks("run", true, Some(60), Some("published"), async |request| {
+            let FrontendRequest::GetPrChecks { wait, pushed_head, .. } = request else {
+                panic!("checks request")
+            };
+            assert_eq!(pushed_head.as_deref(), Some("published"));
+            waited = wait;
+            Ok(FrontendEvent::PrChecksResult {
+                checks: PrChecksView::builder()
+                    .outcome(if wait {
+                        PrChecksOutcome::Pass
+                    } else {
+                        PrChecksOutcome::Pending
+                    })
+                    .head_sha("published")
+                    .build(),
+            })
+        })
+        .await
+        .unwrap();
+        assert!(waited);
+        let FrontendEvent::PrChecksResult { checks } = response else {
+            panic!("checks response")
+        };
+        assert_eq!(checks.outcome, PrChecksOutcome::Pass);
+        require_pushed_head(&checks, "published").unwrap();
+    }
+
+    #[tokio::test]
+    async fn external_move_is_rejected_before_waiting() {
+        let error = fetch_pr_checks("run", true, Some(60), Some("published"), async |request| {
+            assert!(matches!(request, FrontendRequest::GetPrChecks { wait: false, .. }));
+            Ok(FrontendEvent::PrChecksResult {
+                checks: PrChecksView::builder()
+                    .outcome(PrChecksOutcome::Pass)
+                    .head_sha("external")
+                    .build(),
+            })
+        })
+        .await
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("external"));
+        assert!(message.contains("published"));
+        assert!(message.contains("fetch and move"));
+    }
+
+    #[tokio::test]
     async fn headless_diagnostics_survive_the_command_flow() {
         for outcome in [
             PrChecksOutcome::NoPr,

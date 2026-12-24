@@ -904,6 +904,7 @@ pub(super) fn pr_push_at(args: PrPushArgs, runner: &dyn CommandRunner, cwd: Path
             ),
         )
         .map_err(|e| CubeError::InvalidArgument(format!("force-with-lease push of `{head_branch}` failed: {e}")))?;
+        super::jj::import_after_git_push(runner, &cwd)?;
     } else {
         // Normal fast-forward push: @ must be a descendant of the head GitHub
         // reports for the branch. A head this store has never seen cannot be an

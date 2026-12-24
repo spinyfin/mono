@@ -122,7 +122,9 @@ impl CommandRunner for BoundedPushRunner {
         invocation: &CommandInvocation,
         timeout: Duration,
     ) -> crate::app::errors::Result<String> {
-        self.timeouts.borrow_mut().push(timeout);
+        if invocation.program == "git" {
+            self.timeouts.borrow_mut().push(timeout);
+        }
         self.inner.run_with_timeout(invocation, timeout)
     }
 }
@@ -155,6 +157,7 @@ fn push_append_uses_bounded_timeout_and_retries_transient_transport_error() {
                 duration: Duration::ZERO,
             },
             ExpectedCommand::ok(f.ws.clone(), "git", args, ""),
+            ExpectedCommand::ok(f.ws.clone(), "jj", &["git", "import", "--ignore-working-copy"], ""),
         ]),
         timeouts: RefCell::new(Vec::new()),
     };

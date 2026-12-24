@@ -199,7 +199,7 @@ pub(super) fn push_append(
         )
         .map_err(|e| CubeError::InvalidArgument(format!("failed to push branch `{branch}`: {e}")))
     })?;
-    Ok(())
+    super::jj::import_after_git_push(runner, cwd)
 }
 
 pub(super) fn validate_rewrite_reason(reason: Option<&str>, body: &str) -> Result<()> {

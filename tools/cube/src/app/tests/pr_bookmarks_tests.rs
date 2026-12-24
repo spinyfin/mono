@@ -26,6 +26,9 @@ mod pr_fetch_errors;
 #[path = "fix_history_tests.rs"]
 mod fix_history;
 
+#[path = "publication_refs_tests.rs"]
+mod publication_refs;
+
 #[path = "squash_bookmark_gc_tests.rs"]
 mod squash_bookmark_gc;
 
