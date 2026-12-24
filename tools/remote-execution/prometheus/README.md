@@ -25,7 +25,7 @@ The root-owned helper `install.py` validates the incoming config with both `vali
 
 1. **Install and start `node_exporter` on the host** (never bind to `0.0.0.0`):
    - **macOS worker:** run `bash tools/remote-execution/node_exporter/setup-macos.sh`. It installs `node_exporter` via Homebrew, removes Homebrew's `sh.brew.node_exporter` service, and installs `~/Library/LaunchAgents/com.brianduff.node_exporter.plist` (`KeepAlive=true`, `ThrottleInterval=10`), which runs `run-macos.sh` to bind `<tailscale-ip>:9100` and retry every 10s if Tailscale is not yet up at login.
-   - **Ubuntu worker:** run `bash tools/remote-execution/node_exporter/setup-ubuntu.sh --mode worker` (or `--mode hub` on `headcrash` to bind `127.0.0.1:9100`). In worker mode, it also installs `/etc/systemd/system/prometheus-node-exporter.service.d/tailscale.conf` (`After=tailscaled.service`, `Wants=tailscaled.service`, `StartLimitIntervalSec=0`, `Restart=always`, `RestartSec=10`) so the unit waits for Tailscale and keeps retrying if the Tailscale IP is not yet assigned at boot.
+   - **Ubuntu worker:** run `bash tools/remote-execution/node_exporter/setup-ubuntu.sh --mode worker` (or `--mode hub` on `headcrash` to bind `127.0.0.1:9100`). In worker mode, it reports filesystems mounted under `/mnt` (the Ubuntu package excludes them by default) and installs `/etc/systemd/system/prometheus-node-exporter.service.d/tailscale.conf` (`After=tailscaled.service`, `Wants=tailscaled.service`, `StartLimitIntervalSec=0`, `Restart=always`, `RestartSec=10`) so the unit waits for Tailscale and keeps retrying if the Tailscale IP is not yet assigned at boot.
 2. **Verify the exporter is listening only on the expected IP:**
 
    ```sh
