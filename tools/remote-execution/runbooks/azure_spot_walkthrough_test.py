@@ -1203,7 +1203,7 @@ print("horza-1")
         }
         hub_env_path.write_text("\n".join(f"{k}={v}" for k, v in hub_env_dict.items()) + "\n")
         hub_bin = self.tmp / "fake-hub"
-        hub_version = "nativelink 1.8.6+spinyfin.6b724d41e9af"
+        hub_version = "nativelink 1.8.6+spinyfin.c19612069f4c"
         hub_bin.write_text(f"#!/bin/sh\necho '{hub_version}'\n")
         hub_bin.chmod(0o755)
         (home1 / "nativelink/release-state.json").write_text(json.dumps({"nativelink_version": hub_version}))

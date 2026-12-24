@@ -312,7 +312,7 @@ Check it on the hub's host. This asks the running process, not a release bundle:
 
 ```sh
 pid="$(systemctl show -p MainPID --value nativelink-macos-hub.service)"
-"/proc/$pid/exe" --version        # nativelink 1.8.6+spinyfin.6b724d41e9af, or a later fork commit
+"/proc/$pid/exe" --version        # nativelink 1.8.6+spinyfin.c19612069f4c, or a later fork commit
 config="$(tr '\0' '\n' < "/proc/$pid/cmdline" | grep 'hub\.json5$')"
 grep -n 'max_priority_bypass_s:' "$config"        # 240, not 0 and not missing
 ps -o lstart= -p "$pid"; stat -c %y "$config"     # the process started after the file was written

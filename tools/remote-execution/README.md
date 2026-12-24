@@ -244,25 +244,26 @@ A release is not persisted: a reconnect or a hub restart quarantines the host ag
 
 ## Version and fork changes
 
-Every host builds from the same pinned [`spinyfin/nativelink`](https://github.com/spinyfin/nativelink) fork commit on `v1.8.6-spinyfin` (`6b724d41e9af17cf1fa1200bfab4cfa0f30d71dd`, based on upstream NativeLink **1.8.6** `37f3b206a8e6d55613abae2b18a0665fff24e096`). One source tree serves all three roles (the hub, Linux workers, and macOS workers); Darwin-only code (`clonefile(2)`, local-network probe specifics) is `cfg`-gated on Linux. There are no per-role patch subsets or feature switches, the retired `*.patch` files have been removed. `config_test` rejects reintroduced patches; historical design and metric notes remain available through the pinned source links below.
+Every host builds from the same pinned [`spinyfin/nativelink`](https://github.com/spinyfin/nativelink) fork commit on `v1.8.6-spinyfin` (`c19612069f4c532a987f18583beb10f0b849c9f9`, based on upstream NativeLink **1.8.6** `37f3b206a8e6d55613abae2b18a0665fff24e096`). One source tree serves all three roles (the hub, Linux workers, and macOS workers); Darwin-only code (`clonefile(2)`, local-network probe specifics) is `cfg`-gated on Linux. There are no per-role patch subsets or feature switches, the retired `*.patch` files have been removed. `config_test` rejects reintroduced patches; historical design and metric notes remain available through the pinned source links below.
 
-- **Binary version string.** `build-worker.sh` stamps `BUILD.bazel` with `1.8.6+spinyfin.6b724d41e9af` (upstream version plus the 12-character pinned fork commit SHA) so every hub, Linux worker, and macOS worker binary reports `nativelink 1.8.6+spinyfin.6b724d41e9af` instead of `0.0.0`.
+- **Binary version string.** `build-worker.sh` stamps `BUILD.bazel` with `1.8.6+spinyfin.c19612069f4c` (upstream version plus the 12-character pinned fork commit SHA) so every hub, Linux worker, and macOS worker binary reports `nativelink 1.8.6+spinyfin.c19612069f4c` instead of `0.0.0`.
 - **Two-repo change workflow.** Make NativeLink changes as real commits/PRs in `spinyfin/nativelink` targeting `v1.8.6-spinyfin` (fork CI runs `rustfmt`, `clippy`, and integration tests on Linux and macOS). After the fork PR merges, bump `NATIVELINK_COMMIT` in `build-worker.sh` in a `spinyfin/mono` PR, update the version string here, and run the [cross-host side-by-side canary](nativelink/release/README.md#validate-the-candidate-before-review) before review.
 - **Hub and workers move together on upgrades.** An older binary rejects fields these configs use, and an older worker does not acknowledge a dispatch, which `dispatch_ack_timeout_s` relies on. Installation of the hub remains behind the separate [gated hub rollout](nativelink/release/README.md#hub-zstd-cas-rollout). The metrics and fork-cutover updates keep existing CAS namespaces; roll back the saved binary and config together if needed.
 - **macOS signing stays in `build-worker.sh`.** `macos_metadata.py embed-build` still embeds `__TEXT,__info_plist` with the Local Network usage description, and `stamp_developer_id` still links `__DATA,__nlsign` so the Developer ID build carries a distinct `LC_UUID` (the fork omits both).
 
 The table below summarizes the key changes carried on `v1.8.6-spinyfin` above upstream 1.8.6 (the fork's [SPINYFIN_PATCHES.md](https://github.com/spinyfin/nativelink/blob/v1.8.6-spinyfin/SPINYFIN_PATCHES.md) is the authoritative ledger):
 
-| Change                                       | Runtime/build affected | Why                                                                                                                                       |
-| -------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `rules-rust-objcopy` (fork ledger)           | all builds             | Pinned `rules_rust` omits `rust_objcopy` on its non-bootstrap `rust_toolchain`, breaking remote macOS `-Cstrip=debuginfo` builds.         |
-| `macos-clonefile-executables` (fork ledger)  | macOS (`cfg`-gated)    | Upstream stages an executable as a hardlink out of the worker's store, and `rustc` then cannot load its own library.                      |
-| `stale-entry-recovery` (fork ledger)         | macOS and Linux        | A store entry whose file is gone is never fetched again, and every action that needs the blob fails on that worker until it is restarted. |
-| `compressed-upload-restart` (fork ledger)    | the hub                | A compressed upload that is cut off fails the client's build instead of restarting.                                                       |
-| `duration-histogram-buckets` (fork ledger)   | the hub                | Queue, total and stage duration histograms need finer boundaries between one and five minutes.                                            |
-| `linux-test-spot-spillover` (fork ledger)    | the hub                | Opt-in overflow of Linux tests to Azure Spot workers when static capacity is full, with quarantine.                                       |
-| `action-cache-hit-output-size` (fork ledger) | the hub                | The dashboard needs the action cache hit rate by output size.                                                                             |
-| `queued-priority` (fork ledger)              | the hub                | A queued action keeps the priority of its first requester, and low-priority work can wait without limit.                                  |
+| Change                                           | Runtime/build affected | Why                                                                                                                                        |
+| ------------------------------------------------ | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `rules-rust-objcopy` (fork ledger)               | all builds             | Pinned `rules_rust` omits `rust_objcopy` on its non-bootstrap `rust_toolchain`, breaking remote macOS `-Cstrip=debuginfo` builds.          |
+| `macos-clonefile-executables` (fork ledger)      | macOS (`cfg`-gated)    | Upstream stages an executable as a hardlink out of the worker's store, and `rustc` then cannot load its own library.                       |
+| `stale-entry-recovery` (fork ledger)             | macOS and Linux        | A store entry whose file is gone is never fetched again, and every action that needs the blob fails on that worker until it is restarted.  |
+| `compressed-upload-restart` (fork ledger)        | the hub                | A compressed upload that is cut off fails the client's build instead of restarting.                                                        |
+| `duration-histogram-buckets` (fork ledger)       | the hub                | Queue, total and stage duration histograms need finer boundaries between one and five minutes.                                             |
+| `linux-test-spot-spillover` (fork ledger)        | the hub                | Opt-in overflow of Linux tests to Azure Spot workers when static capacity is full, with quarantine.                                        |
+| `action-cache-hit-output-size` (fork ledger)     | the hub                | The dashboard needs the action cache hit rate by output size.                                                                              |
+| `queued-priority` (fork ledger)                  | the hub                | A queued action keeps the priority of its first requester, and low-priority work can wait without limit.                                   |
+| `executable-variant-single-flight` (fork ledger) | macOS and Linux        | Concurrent cold-cache copies of an executable can fail with `PermissionDenied` on `<variant>.tmp`, and a failed copy leaves `.tmp` behind. |
 
 **Fork toolchain inputs.** Pinned NativeLink 1.8.6 overrides `rules_rust` to `hermeticbuild/rules_rust` commit `d11dcf615d6eddeb48d524d464563ca06c3b2a98`, whose `_build_file_for_rust_toolchain_template` sets `rust_objcopy` on `{toolchain_name}_bootstrap` only and omits it on the non-bootstrap `{toolchain_name}`. As a result `rust-objcopy` is omitted from the generated sysroot and declared `Rustc` action inputs; local macOS `darwin-sandbox` builds find it anyway through the `rustc` symlink into the local external repo, whereas macOS remote workers stage only declared inputs and fail `-Cstrip=debuginfo` compiles (including build scripts and `cargo_build_script_runner`) with `unable to run rust-objcopy: No such file or directory`. The fork carries a `rules_rust` diff setting `rust_objcopy = {rust_objcopy_label}` on the non-bootstrap `rust_toolchain` and carries no binary version marker because it changes only Bazel action inputs.
 
@@ -765,7 +766,7 @@ On a Mac worker the same helper applies to files that are installed unmodified (
 
 ### Updating the hub's binary
 
-The Linux gated release includes a separately built and tested hub binary (`nativelink 1.8.6+spinyfin.6b724d41e9af`), `hub.json5`, rendered `hub.env` (from `nativelink/release/hub.json`), `worker-slots-exporter.py`, and `grafana/alerting/nativelink-hub.yaml`. Approve **"Roll out NativeLink hub `<version>`?"** on a main release build to deploy them automatically through the [gated hub rollout](nativelink/release/README.md#hub-zstd-cas-rollout) (preflight diffs and disk budget, snapshot, declared one-time data-directory retirement, health/worker/probe verification, ByteStream watch window, and automatic rollback on failure; restarting the hub interrupts in-flight actions). The worker rollout gate stays independent and does not restart the hub.
+The Linux gated release includes a separately built and tested hub binary (`nativelink 1.8.6+spinyfin.c19612069f4c`), `hub.json5`, rendered `hub.env` (from `nativelink/release/hub.json`), `worker-slots-exporter.py`, and `grafana/alerting/nativelink-hub.yaml`. Approve **"Roll out NativeLink hub `<version>`?"** on a main release build to deploy them automatically through the [gated hub rollout](nativelink/release/README.md#hub-zstd-cas-rollout) (preflight diffs and disk budget, snapshot, declared one-time data-directory retirement, health/worker/probe verification, ByteStream watch window, and automatic rollback on failure; restarting the hub interrupts in-flight actions). The worker rollout gate stays independent and does not restart the hub.
 
 ### The hub unit and the host's memory
 
@@ -939,7 +940,7 @@ REPO=<checkout>/tools/remote-execution/nativelink
 export BOSS_DEVELOPER_TEAM_ID=<the same ten-character team as Boss>
 bash "$REPO/install-macos-worker.sh" "$HOME/nativelink/nativelink-1.8.6"
 cd ~/nativelink
-./nativelink --version                                    # nativelink 1.8.6+spinyfin.6b724d41e9af
+./nativelink --version                                    # nativelink 1.8.6+spinyfin.c19612069f4c
 copy_if_changed() {
   src=$1 dest=$2 mode=$3
   if [[ -e "$dest" ]] && cmp -s "$src" "$dest"; then

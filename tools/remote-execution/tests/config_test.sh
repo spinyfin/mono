@@ -506,10 +506,12 @@ if len(config_gates) != 2:
 
 commit = sys.argv[2]
 previous_pin = "8f78cbfd5660"
+earlier_fork_pin = "6b724d41e9af"
 legacy = "nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire-retry.workload-metrics.cache-events.store-lookups.fast-startup"
 config_cases = [
     (f"nativelink {sys.argv[3]}+spinyfin.{commit[:12]}", commit, True),
     (f"nativelink {sys.argv[3]}+spinyfin.{previous_pin}", commit, False),
+    (f"nativelink {sys.argv[3]}+spinyfin.{earlier_fork_pin}", commit, False),
     (f"nativelink {sys.argv[3]}+spinyfin.{commit[:12]}0", commit, False),
     (legacy, commit, False),
     ("nativelink 0.0.0", commit, False),
@@ -534,6 +536,7 @@ if len(exporter_gates) != 2:
 ok_versions = [
     f"nativelink {sys.argv[3]}+spinyfin.{commit[:12]}",
     f"nativelink {sys.argv[3]}+spinyfin.{previous_pin}",
+    f"nativelink {sys.argv[3]}+spinyfin.{earlier_fork_pin}",
     legacy,
 ]
 bad_versions = [

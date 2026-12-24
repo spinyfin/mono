@@ -45,7 +45,7 @@ sra = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(sra)
 
 VALID_COMMIT = "a" * 40
-VALID_VERSION = "nativelink 1.8.6+spinyfin.6b724d41e9af"
+VALID_VERSION = "nativelink 1.8.6+spinyfin.c19612069f4c"
 
 
 def _worker_json5(
