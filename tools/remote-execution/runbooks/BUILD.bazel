@@ -66,6 +66,7 @@ py_test(
         "ci-worker-order-audit.md",
         "ci-worker-runbook.md",
         "//tools/remote-execution:nativelink/build-worker.sh",
+        "//tools/remote-execution:nativelink/spot_routing_attestation.py",
         "//tools/remote-execution:release_files",
     ],
     imports = ["."],

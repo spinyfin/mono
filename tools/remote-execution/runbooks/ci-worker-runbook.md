@@ -3083,12 +3083,22 @@ Slots: start at the value for the host's class and raise only after a day of rea
   | `quarantine_on_connect` | `true`, so no Spot worker takes ordinary tests before it is probed                                           |
   - The hub matches `OSFamily`, `local_only`, `worker_tier` and `worker-host` as `exact`, and every connected static worker registers `worker_tier=local`, `local_only=1` and a `worker-host` that is not in `spot_hosts`.
 
-  **The routing attestation.** A separate reviewed PR will add the command that produces it, `tools/remote-execution/nativelink/spot_routing_attestation.py`. **It does not exist yet, so this gate cannot pass today.** Do not write the attestation by hand, and do not edit or skip the check. The command's contract:
+  **The routing attestation.** Run `tools/remote-execution/nativelink/spot_routing_attestation.py` on `headcrash`, from a clean checkout of `main` (it needs the loopback admin endpoint and the deployed hub files). It is read-only: it never turns spillover on, never releases quarantine, and accepts no override flags. Do not write the attestation by hand, and do not edit or skip the check. The command's contract:
 
-  - _Runs on_ `headcrash`, from a clean checkout of `main` (it needs the loopback admin endpoint and the deployed hub files). It is read-only.
   - _Inputs:_ `--host <host>`; `--worker-config <path>`, a byte-for-byte copy of `<host>`'s `~/nativelink/worker.json5`; `--hub-config` and `--hub-env`, the deployed `~/nativelink-macos-hub/hub.json5` and `hub.env`; and `--hub-binary`, the running hub executable. It reads the admin address from `hub.env` and fetches `/admin/scheduler/MAIN_SCHEDULER/workers` itself.
-  - _Checks:_ every condition above, with environment references in the hub config resolved, and that the running hub loaded this exact config and binary.
+  - _Checks:_ every condition above, with environment references in the hub config resolved, that the running hub loaded this exact config and binary, and that if `<host>` is already connected it is quarantined.
   - _Output:_ on success, one JSON object on stdout with the fields below, and exit `0`. On any failure, an error on stderr, **nothing** on stdout, and a non-zero exit. Install the output unmodified as `<host>:~/nativelink/test-only-routing.json`.
+
+  ```sh
+  # On headcrash, from a clean checkout of main (with <host>'s worker.json5 copied to /tmp/<host>-worker.json5):
+  python3 tools/remote-execution/nativelink/spot_routing_attestation.py \
+    --host <host> \
+    --worker-config /tmp/<host>-worker.json5 \
+    --hub-config "$HOME/nativelink-macos-hub/hub.json5" \
+    --hub-env "$HOME/nativelink-macos-hub/hub.env" \
+    --hub-binary "$HOME/nativelink-macos-hub/nativelink" \
+    > /tmp/<host>-test-only-routing.json
+  ```
 
   | Field                  | Value                                                                                                         |
   | ---------------------- | ------------------------------------------------------------------------------------------------------------- |
@@ -3308,9 +3318,9 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
 - [ ] Gate: probe the quarantined worker with pinned Linux tests, and show that a compile is refused (Azure Spot) {#j25 who=laptop hosts=azure-spot}
 
-  Only after J24 and J26. The probe is the sandbox test suite, pinned to the exact `worker-host=<host>`. Compiles can never run on this worker, so the probe builds the tests on the gate client itself (`--spawn_strategy=local`, on the VM but outside NativeLink) and sends only the test runs to the hub. A fresh `NL_SPOT_PROBE_ID` makes each run new to the caches, which stay on. The script checks Bazel's own record that every test executed remotely instead of coming from a cache.
+  Only after J24 and J26. Spillover must already be enabled by a person (J26) and the target host must still be quarantined (`spot-admin.py quarantined <host>` below verifies quarantine); the probe never enables spillover or releases quarantine. The probe is the sandbox test suite, pinned to the exact `worker-host=<host>`. Compiles can never run on this worker, so the probe builds the tests on the gate client itself (`--spawn_strategy=local`, on the VM but outside NativeLink) and sends only the test runs to the hub. A fresh `NL_SPOT_PROBE_ID` makes each run new to the caches, which stay on. The script checks Bazel's own record that every test executed remotely instead of coming from a cache.
 
-  The second mode sends a pinned Rust compile and requires the hub to refuse it. The compile stays queued until `unsatisfiable_action_timeout_s` (5 minutes) and then fails with `Action cannot be scheduled`. Any other outcome, including success or a different error, fails the gate.
+  The second mode sends a pinned Rust compile and requires the hub to refuse it. The compile stays queued until `unsatisfiable_action_timeout_s` (5 minutes) and then fails with `Action cannot be scheduled`. The wait is bounded (`NL_SPOT_REFUSAL_TIMEOUT_S`, default `420` seconds, allowed range `1..900`) so the negative check cannot hang. Any other outcome, including success, timeout, or a different error, fails the gate.
 
   Install the script on `<host>` as `bduff`:
 
@@ -3356,11 +3366,27 @@ Slots: start at the value for the host's class and raise only after a day of rea
     ;;
   refuse-compile)
     # The unique --cfg gives the compile a new digest, so no cache can answer it.
-    if bazel "${startup[@]}" build "${flags[@]}" --spawn_strategy=remote \
+    # Bound the wait so a stalled hub or larger unsatisfiable_action_timeout_s cannot hang.
+    python3 -c '
+  import subprocess, sys
+  log_path = sys.argv[1]
+  try:
+      timeout_s = int(sys.argv[2])
+  except ValueError:
+      sys.exit(f"ERROR: invalid NL_SPOT_REFUSAL_TIMEOUT_S={sys.argv[2]!r}; expected 1..900")
+  if not (1 <= timeout_s <= 900):
+      sys.exit(f"ERROR: NL_SPOT_REFUSAL_TIMEOUT_S={timeout_s} out of bounds (expected 1..900)")
+  try:
+      with open(log_path, "w") as log:
+          proc = subprocess.run(["bazel", *sys.argv[3:]], stdout=log, stderr=subprocess.STDOUT, timeout=timeout_s, check=False)
+  except subprocess.TimeoutExpired:
+      sys.exit(f"ERROR: timed out waiting for the hub to refuse the compile after {timeout_s}s")
+  if proc.returncode == 0:
+      sys.exit("ERROR: a compile pinned to the Spot host succeeded")
+  ' "$tmp/log" "${NL_SPOT_REFUSAL_TIMEOUT_S:-420}" "${startup[@]}" build "${flags[@]}" \
+      --spawn_strategy=remote \
       --@rules_rust//rust/settings:extra_rustc_flag="--cfg=nl_spot_refusal_$id" \
-      //tools/test-sandbox:hermeticity_guard_test > "$tmp/log" 2>&1; then
-      echo "ERROR: a compile pinned to $host succeeded"; exit 1
-    fi
+      //tools/test-sandbox:hermeticity_guard_test
     grep 'Action cannot be scheduled' "$tmp/log" || { tail -40 "$tmp/log"; echo 'ERROR: inconclusive: the hub did not refuse the compile'; exit 1; }
     echo "SPOT_COMPILE_REFUSED_OK $host"
     ;;
@@ -3380,7 +3406,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   ssh <host> 'journalctl --user -u nativelink-worker --since -30m --no-pager | grep -cE "executable-variant copy failed|ByteStream|bwrap:" || true; du -sh /mnt/ephemeral/nativelink-linux-worker/v1.8/*'
   ```
 
-  Require `SPOT_PROBE_OK`, `SPOT_COMPILE_REFUSED_OK`, a journal count of zero, and populated `content` under `/mnt/ephemeral/nativelink-linux-worker/v1.8`. Leave the host quarantined if anything fails.
+  Require `SPOT_PROBE_OK`, `SPOT_COMPILE_REFUSED_OK`, a journal count of zero, and populated `content` under `/mnt/ephemeral/nativelink-linux-worker/v1.8`. Leave the host quarantined if anything fails; once every check passes, release it using J27 (`~/.config/ci-runbook/spot-requalify.sh <host>` and its post-release compile check).
 
 - [ ] Release the probed worker from quarantine (Azure Spot) {#j27 who=laptop hosts=azure-spot}
 
