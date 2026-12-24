@@ -1069,18 +1069,18 @@ pub(crate) fn decide_execution_driver_for_probe(
         &kind,
         design_or_investigation_tier,
     ) {
-        if source == PinSource::Product {
-            if let Some(dropped) = task_pin {
-                tracing::info!(
-                    work_item_id = %work_item_id,
-                    execution_kind = %kind,
-                    pinned_driver = %dropped,
-                    pin_source = PinSource::Task.as_str(),
-                    fallback_driver = %driver,
-                    "dropping task driver pin that fails the capability gate for this execution kind; \
-                     falling through to eligible product default driver",
-                );
-            }
+        if source == PinSource::Product
+            && let Some(dropped) = task_pin
+        {
+            tracing::info!(
+                work_item_id = %work_item_id,
+                execution_kind = %kind,
+                pinned_driver = %dropped,
+                pin_source = PinSource::Task.as_str(),
+                fallback_driver = %driver,
+                "dropping task driver pin that fails the capability gate for this execution kind; \
+                 falling through to eligible product default driver",
+            );
         }
         // Honour the pin selected by `resolve_honourable_pin`: it clears the
         // capability gate for this execution kind (a product default of
