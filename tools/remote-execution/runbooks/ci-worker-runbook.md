@@ -572,6 +572,7 @@ Azure Spot boundaries:
      - `NATIVELINK_COMMIT` in `nativelink/build-worker.sh` is a fork commit that contains `466e6c9d54ef`, and the hub and every worker run that release. An older hub rejects the `spot_spillover` field.
      - Every static worker, Linux and macOS, registers `worker_tier=local`, `local_only=1` and its own non-empty `worker-host`. Roll this out before the hub gets `spot_spillover`.
      - `nativelink/hub.json5` declares `OSFamily`, `local_only`, `worker_tier` and `worker-host` as `exact`, and its `MAIN_SCHEDULER` simple scheduler has `spot_spillover` with `spot_hosts` listing the exact Spot `worker-host` names and `quarantine_on_connect: true`. `enabled` starts `false`. If it is bound to an environment variable, `release/hub.json` must render that variable; the hub rollout rejects unmanaged `hub.env` keys.
+     - `release/hosts.json` lists this host in `ephemeral_hosts` (initially `horza` only; do not add `balveda` until L10) with `platform: "linux-x86_64"`, `tier: "spot"` and `slots: 16`, and the approved `nativelink-hub-deploy` has rendered `NL_HEALTH_STATIC_WORKERS` and `NL_HEALTH_EPHEMERAL_WORKERS` (including this host) into `headcrash`'s deployed `hub.env`. Merging the entry is a NativeLink release, but the entry takes effect only after that hub rollout. J24 refuses to start the worker until the deployed list includes it.
      - The worker renderer produces a Spot `worker.json5` with `worker_tier=spot`, `OSFamily=linux`, the exact `worker-host` and **no** `local_only`.
      - The routing attestation command defined in J24 exists on `main`.
 
@@ -3242,6 +3243,15 @@ Slots: start at the value for the host's class and raise only after a day of rea
   PY
   chmod 0755 "$HOME/nativelink/check-spot-admission.py"
   "$HOME/nativelink/check-spot-admission.py" || exit 1
+  # J24 must prove the hub's deployed identity configuration, not just the
+  # reviewed checkout: an unlisted worker is reported as unexpected and blocks
+  # every worker rollout. Match one whole CSV entry, since a later approved
+  # Spot host may share the rendered line.
+  if ! ssh headcrash "grep -Eq '^NL_HEALTH_EPHEMERAL_WORKERS=([^,]*,)*<host>(,.*)?$' \"\$HOME/nativelink-macos-hub/hub.env\""; then
+    echo 'J24 blocked: <host> is missing from NL_HEALTH_EPHEMERAL_WORKERS in the hub deployed hub.env; merge its hosts.json ephemeral_hosts entry and approve nativelink-hub-deploy first' >&2
+    exit 1
+  fi
+  echo 'HUB_EPHEMERAL_IDENTITY_OK <host>'
   systemctl --user enable --now nativelink-worker.service
   journalctl --user -u nativelink-worker -n 20 --no-pager | grep 'Worker registered with scheduler'
   ```

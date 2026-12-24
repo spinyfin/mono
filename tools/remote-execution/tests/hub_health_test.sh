@@ -501,18 +501,26 @@ def row(name, osf, slots, running=0, tier=None, wid=None, include_host=True, pau
         "available_platform_properties": {"cpu_count": str(max(0, slots - running)), "OSFamily": osf},
     }
 
+approved_case = mode.startswith("approved-") or mode.startswith("missing-approved-")
 rows = []
 for idx, h in enumerate(fleet):
-    if mode.startswith("missing-empiricist") and h["name"] == "empiricist":
+    if (mode.startswith("missing-empiricist") or mode.startswith("missing-approved-")) \
+        and h["name"] == "empiricist":
         continue
     osf = "macos" if h["platform"].startswith("darwin") else "linux"
-    tier = None if mode == "legacy-static" else ("local" if idx % 2 == 0 else None)
+    tier = "local" if approved_case else (
+        None if mode == "legacy-static" else ("local" if idx % 2 == 0 else None)
+    )
     if mode == "static-mislabelled-spot" and h["name"] == "empiricist":
         tier = "spot"
     busy = h["slots"] if mode.startswith("saturated-static") else 0
     rows.append(row(h["name"], osf, h["slots"], running=busy, tier=tier))
 
-if mode in ("plus-two-spot", "missing-empiricist-two-spot"):
+if mode in ("approved-horza", "missing-approved-horza"):
+    rows.append(row("horza", "linux", 16, running=3, tier="spot"))
+elif mode == "approved-balveda":
+    rows.append(row("balveda", "linux", 16, running=3, tier="spot"))
+elif mode in ("plus-two-spot", "missing-empiricist-two-spot"):
     rows.append(row("az-spot-1", "linux", 16, running=3, tier="spot"))
     rows.append(row("az-spot-2", "linux", 16, running=2, tier="spot", draining=True))
 elif mode in ("plus-one-spot", "missing-empiricist-one-spot"):
@@ -637,6 +645,47 @@ check_ephemeral
 expect "missing static worker not masked by two spot workers" 1 \
   "UNHEALTHY: ${missing_static_count} of ${static_count} workers are connected (missing: empiricist)" \
   "${missing_static_count}/${static_count} workers" "(+2 spot:"
+
+# The production hosts.json approves horza only. Its optional Spot capacity must
+# not change the required count, and an unapproved Spot VM must still fail closed.
+reset_hub
+write_fleet_fixture approved-horza
+check_ephemeral \
+  NL_HEALTH_EPHEMERAL_WORKERS=horza \
+  NL_HEALTH_EPHEMERAL_SPECS=horza:linux-x86_64:16
+expect "real hosts.json: 13 local workers plus horza are healthy" 0 \
+  "healthy: ${static_count}/${static_count} workers, 0 of ${static_total_slots} slots busy (+1 spot: 3 of 16 slots busy), 0 queued"
+
+reset_hub
+write_fleet_fixture approved-none
+: > "${tmp}/alerts"
+alert="printf '%s|%s\\n' \"\$NL_HEALTH_STATE\" \"\$NL_HEALTH_LINE\" >> '${tmp}/alerts'"
+check_ephemeral \
+  NL_HEALTH_EPHEMERAL_WORKERS=horza \
+  NL_HEALTH_EPHEMERAL_SPECS=horza:linux-x86_64:16 \
+  NL_HEALTH_ALERT_CMD="$alert"
+expect "real hosts.json: horza absent stays healthy" 0 \
+  "healthy: ${static_count}/${static_count} workers, 0 of ${static_total_slots} slots busy, 0 queued"
+if [[ -s "${tmp}/alerts" ]]; then
+  fail "horza absent: a configured-but-offline Spot worker must not alert: $(cat "${tmp}/alerts")"
+fi
+
+reset_hub
+write_fleet_fixture missing-approved-horza
+check_ephemeral \
+  NL_HEALTH_EPHEMERAL_WORKERS=horza \
+  NL_HEALTH_EPHEMERAL_SPECS=horza:linux-x86_64:16
+expect "real hosts.json: 12 local workers plus horza is unhealthy" 1 \
+  "UNHEALTHY: ${missing_static_count} of ${static_count} workers are connected (missing: empiricist)" \
+  "${missing_static_count}/${static_count} workers" "(+1 spot:"
+
+reset_hub
+write_fleet_fixture approved-balveda
+check_ephemeral \
+  NL_HEALTH_EPHEMERAL_WORKERS=horza \
+  NL_HEALTH_EPHEMERAL_SPECS=horza:linux-x86_64:16
+expect "real hosts.json: unlisted Spot worker stays unexpected" 1 \
+  "UNHEALTHY:" "unapproved spot worker connected: balveda"
 
 # 4. Stuck-queue isolation: idle test-only Spot capacity does not false-fail a queued
 #    local_only=1 compile action, while a queued spot-eligible Linux test still trips.
