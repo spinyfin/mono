@@ -375,6 +375,12 @@ pub enum Capability {
     /// collapsing the two would make an absent signal indistinguishable from
     /// a confirmed pass.
     CommandOutcomeObservation,
+    /// Launch a worker in a restricted posture: any [`WorkerKind`] other than
+    /// [`WorkerKind::Standard`]. A driver omits this when its launch
+    /// configuration can only express a standard coding worker; execution
+    /// kinds with a restricted posture then require it strictly (see
+    /// [`worker_kind_for_execution`]).
+    RestrictedWorkerPostures,
 }
 
 impl Capability {
@@ -399,6 +405,7 @@ impl Capability {
             Self::PromptComposition,
             Self::AwaitingInputSignal,
             Self::CommandOutcomeObservation,
+            Self::RestrictedWorkerPostures,
         ]
         .into_iter()
     }
@@ -422,6 +429,9 @@ impl Capability {
             Self::PromptComposition => AbsenceDisposition::Refuse,
             Self::AwaitingInputSignal => AbsenceDisposition::Degrade,
             Self::CommandOutcomeObservation => AbsenceDisposition::Degrade,
+            // Irrelevant to standard coding work; refused via
+            // `KindRequirements` for the executions that need it.
+            Self::RestrictedWorkerPostures => AbsenceDisposition::Degrade,
         }
     }
 }
@@ -677,6 +687,11 @@ impl KindRequirements {
             Some(ExecutionKind::ConflictResolution) | Some(ExecutionKind::CiRemediation)
         ) {
             required_strict.insert(Capability::CommandOutcomeObservation);
+        }
+        if restricted_posture_gate_enabled()
+            && execution_kind.is_some_and(|execution| worker_kind_for_execution(execution) != WorkerKind::Standard)
+        {
+            required_strict.insert(Capability::RestrictedWorkerPostures);
         }
         Self { required_strict }
     }
@@ -2814,6 +2829,9 @@ pub use grok::GrokDriver;
 pub use investigation_routing::InvestigationRouting;
 pub use kiro::KiroDriver;
 pub use opencode::OpencodeBedrockDriver;
+pub use worker_posture::{
+    restricted_posture_gate_enabled, set_restricted_posture_gate_enabled, worker_kind_for_execution,
+};
 pub use provider_limit::{
     HardDriverRefusal, ProviderLimitKind, ProviderLimitSignal, classify_hard_driver_refusal,
     format_quota_terminal_detail, redact_diagnostic,
@@ -2824,7 +2842,10 @@ pub use registry::{
 };
 
 pub mod test_support;
+mod worker_posture;
 
+#[cfg(test)]
+mod launch_eligibility_tests;
 #[cfg(test)]
 mod tests;
 

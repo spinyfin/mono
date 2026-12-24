@@ -276,6 +276,7 @@ impl AgentDriver for AgyDriver {
             // (hook surface study, "PostToolUse does not establish command
             // outcome"). This also keeps agy out of ConflictResolution /
             // CiRemediation by way of the gate.
+            Capability::RestrictedWorkerPostures,
         ])
     }
 

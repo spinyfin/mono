@@ -616,7 +616,11 @@ impl WorkDb {
     /// MUST NOT be called while a pooled connection is held: every hop below
     /// takes the same connection lock, and that lock is not reentrant.
     fn answer_agent_driver_slug(&self, comment_id: &str) -> String {
-        let product_default_driver = self.answer_agent_product_default_driver(comment_id);
+        // Spawn yields a product default the capability gate refuses, so this
+        // must too, or hook events are decoded with a driver that never ran.
+        let product_default_driver = self
+            .answer_agent_product_default_driver(comment_id)
+            .filter(|driver| driver_clears_dispatch_gate(driver.trim(), &TaskKind::Chore, &ExecutionKind::AnswerAgent));
         boss_engine_effort::resolve_driver(None, product_default_driver.as_deref())
     }
 

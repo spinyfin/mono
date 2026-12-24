@@ -32,6 +32,7 @@ rust_library(
         "//tools/boss/engine/worker-settings:__pkg__",
     ],
     deps = [
+        "//tools/boss/engine/driver",
         "//tools/boss/engine/effort",
         "//tools/boss/protocol",
     ] + all_crate_deps(
@@ -46,6 +47,7 @@ rust_test(
     crate = ":storage-values",
     edition = "2024",
     deps = [
+        "//tools/boss/engine/driver",
         "//tools/boss/engine/effort",
         "//tools/boss/protocol",
     ] + all_crate_deps(

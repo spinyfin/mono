@@ -448,11 +448,11 @@ if __name__ == "__main__":
     sys.exit(main())
 "#;
 
-pub(super) struct KiroTestFixture {
+pub(crate) struct KiroTestFixture {
     pub(super) _temp: TempDir,
     _env: KiroEnvGuard,
     _transcript_store: crate::test_support::TranscriptStoreOverride,
-    pub(super) workspace: PathBuf,
+    pub(crate) workspace: PathBuf,
     pub(super) auth_dir: PathBuf,
 }
 
@@ -484,7 +484,7 @@ sys.exit(0)
 "#;
 
 impl KiroTestFixture {
-    pub(super) fn new(fake_mode: Option<&str>, create_auth_db: bool) -> Self {
+    pub(crate) fn new(fake_mode: Option<&str>, create_auth_db: bool) -> Self {
         Self::with_bin_override(fake_mode, create_auth_db, None)
     }
 
@@ -543,7 +543,7 @@ impl KiroTestFixture {
         }
     }
 
-    pub(super) fn permission_input(&self, run_id: &str, worker_kind: WorkerKind, is_remote: bool) -> PermissionInput {
+    pub(crate) fn permission_input(&self, run_id: &str, worker_kind: WorkerKind, is_remote: bool) -> PermissionInput {
         PermissionInput::builder()
             .worker_kind(worker_kind)
             .workspace_path(self.workspace.clone())

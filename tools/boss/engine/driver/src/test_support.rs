@@ -29,6 +29,7 @@ thread_local! {
     pub(crate) static OPENCODE_HOMES_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
     pub(crate) static BEDROCK_OPENCODE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static AGY_HELIUM_DEFAULT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static RESTRICTED_POSTURE_GATE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static CLAUDE_CONFIG_PATH: std::cell::RefCell<Option<std::path::PathBuf>> = const {
         std::cell::RefCell::new(None)
     };
@@ -68,6 +69,25 @@ pub fn bedrock_opencode_override(enabled: bool) -> BedrockOpencodeOverride {
 impl Drop for BedrockOpencodeOverride {
     fn drop(&mut self) {
         BEDROCK_OPENCODE_OVERRIDE.with(|value| value.set(self.prior));
+    }
+}
+
+/// Thread-scoped switch for the `restricted_posture_driver_gate` flag.
+pub struct RestrictedPostureGateOverride {
+    prior: Option<bool>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+pub fn restricted_posture_gate_override(enabled: bool) -> RestrictedPostureGateOverride {
+    RestrictedPostureGateOverride {
+        prior: RESTRICTED_POSTURE_GATE_OVERRIDE.with(|value| value.replace(Some(enabled))),
+        _thread: std::marker::PhantomData,
+    }
+}
+
+impl Drop for RestrictedPostureGateOverride {
+    fn drop(&mut self) {
+        RESTRICTED_POSTURE_GATE_OVERRIDE.with(|value| value.set(self.prior));
     }
 }
 

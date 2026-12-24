@@ -163,3 +163,69 @@ fn zero_share_capability_fallback_kill_switch_restores_strict_zero_means_zero() 
         }
     }
 }
+
+/// A stuck item whose implementation ran on opencode Bedrock must get its
+/// progression runs on a driver whose launcher accepts them, and an item
+/// that already failed to launch recovers on its next attempt.
+#[test]
+fn progression_after_a_bedrock_run_is_allocated_to_a_launchable_driver() {
+    let _harness = boss_engine_driver::test_support::bedrock_opencode_override(true);
+    let (_dir, db) = open_db();
+    let mut split = DriverTrafficSplit::new(0, 10, 0, 0);
+    split.bedrock = 90;
+    db.set_driver_traffic_split(split).unwrap();
+    let product = create_test_product(&db);
+    let run = |work_item_id: &str, kind: ExecutionKind| {
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(work_item_id.to_owned())
+                    .kind(kind)
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'failed' WHERE id = ?1",
+                [&execution.id],
+            )
+            .unwrap();
+        decision.driver.unwrap()
+    };
+    let item = (0..64)
+        .map(|i| create_test_chore(&db, &product.id, format!("stuck item {i}")))
+        .find(|task| run(&task.id, ExecutionKind::ChoreImplementation) == "bedrock")
+        .expect("a 90% share lands on bedrock");
+
+    // With the gate off the progression run inherits nothing, but the
+    // deterministic split puts it on Bedrock again.
+    {
+        let _gate = boss_engine_driver::test_support::restricted_posture_gate_override(false);
+        assert_eq!(run(&item.id, ExecutionKind::Progression), "bedrock");
+    }
+
+    assert_eq!(run(&item.id, ExecutionKind::Progression), "claude");
+    assert_eq!(run(&item.id, ExecutionKind::ChoreImplementation), "bedrock");
+
+    // A run already queued on Bedrock is moved when dispatch claims it.
+    let queued = {
+        let _gate = boss_engine_driver::test_support::restricted_posture_gate_override(false);
+        db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(item.id.clone())
+                .kind(ExecutionKind::Progression)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap()
+    };
+    assert_eq!(queued.driver.as_deref(), Some("bedrock"));
+    assert!(matches!(
+        db.claim_execution_for_dispatch(&queued.id).unwrap(),
+        DispatchClaimOutcome::Won
+    ));
+    assert_eq!(db.get_execution(&queued.id).unwrap().driver.as_deref(), Some("claude"));
+}

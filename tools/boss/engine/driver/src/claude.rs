@@ -945,6 +945,7 @@ impl AgentDriver for ClaudeDriver {
             Capability::PromptComposition,
             Capability::AwaitingInputSignal,
             Capability::CommandOutcomeObservation,
+            Capability::RestrictedWorkerPostures,
         ])
     }
 

@@ -2037,6 +2037,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bon",
+ "boss-engine-driver",
  "boss-engine-effort",
  "boss-protocol",
  "serde",

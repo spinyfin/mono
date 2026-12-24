@@ -456,7 +456,7 @@ fn coarse_and_minimal_fidelity_are_exempt_from_cadence_staleness() {
 fn all_capabilities_covers_every_variant() {
     let all: Vec<_> = Capability::all().collect();
     // Every variant must appear exactly once.
-    assert_eq!(all.len(), 14, "Capability::all() must cover all 14 variants");
+    assert_eq!(all.len(), 15, "Capability::all() must cover all 15 variants");
     // Spot-check a few to ensure the enum and all() stay in sync.
     assert!(all.contains(&Capability::Spawn));
     assert!(all.contains(&Capability::StructuredOutput));
