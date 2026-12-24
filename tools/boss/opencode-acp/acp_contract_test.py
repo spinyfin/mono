@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import select
+import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -106,19 +108,25 @@ def bridge(host, runtime, root):
     child = subprocess.Popen([host, "--socket", sock, "--journal", str(root / "host.jsonl"),
                               "--", runtime, "acp"])
     record_status()
-    connection = socket.socket(socket.AF_UNIX)
+    connection = None
     try:
         for _ in range(1000):
             if child.poll() is not None:
                 exit_reason = f"host_exited_before_connect:{child.returncode}"
                 raise RuntimeError(f"host exited {child.returncode}")
+            attempt = socket.socket(socket.AF_UNIX)
             try:
-                connection.connect(sock)
+                attempt.connect(sock)
+                connection = attempt
                 connected = True
                 record_status()
                 break
-            except FileNotFoundError:
+            except (FileNotFoundError, ConnectionRefusedError):
+                attempt.close()
                 time.sleep(.01)
+            except BaseException:
+                attempt.close()
+                raise
         else:
             exit_reason = "host_socket_timeout"
             raise RuntimeError("host socket did not appear")
@@ -159,7 +167,8 @@ def bridge(host, runtime, root):
                 exit_reason = type(exc).__name__
         raise
     finally:
-        connection.close()
+        if connection is not None:
+            connection.close()
         child.terminate()
         code = child.wait()
         host_exit_code = code
@@ -362,8 +371,72 @@ else:
         mock.server_close()
 
 
+def test_bridge_retries_bind_before_listen():
+    root = Path(tempfile.mkdtemp(prefix="oc-b-", dir=os.environ["TEST_TMPDIR"]))
+    try:
+        standin_py = root / "standin_host.py"
+        standin_py.write_text('''import json, signal, socket, sys, time
+signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(0))
+sock_path = sys.argv[sys.argv.index("--socket") + 1]
+server = socket.socket(socket.AF_UNIX)
+try:
+    server.bind(sock_path)
+    time.sleep(0.25)
+    server.listen(1)
+    conn, _ = server.accept()
+    with conn:
+        buf = b""
+        while b"\\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        if buf.strip() == b'{"replay_from":1}':
+            conn.sendall((json.dumps({"dir": "from_agent", "line": '{"ok":true}'}) + "\\n").encode())
+        while conn.recv(4096):
+            pass
+finally:
+    server.close()
+''')
+        standin = root / "standin_host.sh"
+        standin.write_text(
+            f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(standin_py))} \"$@\"\n"
+        )
+        standin.chmod(0o755)
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--bridge",
+                str(standin),
+                "unused-runtime",
+                str(root),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            line = proc.stdout.readline()
+            proc.stdin.close()
+            stdout_rest, stderr = proc.communicate(timeout=10)
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+        status = read_bridge_status(root)
+        assert proc.returncode == 0, f"bridge failed ({proc.returncode}): {stderr!r} status={status}"
+        assert status.get("connected") is True, f"bridge did not connect: {status} stderr={stderr!r}"
+        assert status.get("exit_reason") == "stdin_eof", f"unexpected status: {status}"
+        assert line.strip() == '{"ok":true}', f"unexpected bridge output: {(line + stdout_rest)!r}"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--bridge":
         bridge(*sys.argv[2:])
     else:
+        test_bridge_retries_bind_before_listen()
         contract(*sys.argv[1:])
