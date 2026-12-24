@@ -166,7 +166,11 @@ class HubReleaseTests(unittest.TestCase):
                 hub_json.chmod(0o644)
                 hub_json.write_text(json.dumps(hub_cfg_override, indent=2) + "\n")
                 (release / "hub/hub.env").write_bytes(
-                    config.render_hub_env(hub_cfg_override, hub_json5_text=self.hub_json5_text)
+                    config.render_hub_env(
+                        hub_cfg_override,
+                        hub_json5_text=self.hub_json5_text,
+                        fleet=self.fleet,
+                    )
                 )
             if exporter_extra:
                 exp = release / "hub/worker-slots-exporter.py"
@@ -198,7 +202,7 @@ class HubReleaseTests(unittest.TestCase):
             (install_dir / "hub.env").write_text(env_override)
         else:
             (install_dir / "hub.env").write_bytes(
-                config.render_hub_env(cfg, hub_json5_text=self.hub_json5_text)
+                config.render_hub_env(cfg, hub_json5_text=self.hub_json5_text, fleet=self.fleet)
             )
         (install_dir / "worker-slots-exporter.py").write_bytes(
             (SOURCE / "worker-slots-exporter.py").read_bytes()
@@ -329,7 +333,7 @@ class HubReleaseTests(unittest.TestCase):
             self.assertIn(name, manifest["files"])
         self.assertEqual(
             (release / "hub/hub.env").read_bytes(),
-            config.render_hub_env(self.hub_cfg, hub_json5_text=self.hub_json5_text),
+            config.render_hub_env(self.hub_cfg, hub_json5_text=self.hub_json5_text, fleet=self.fleet),
         )
         (release / "hub/hub.env").write_text("tampered\n")
         with self.assertRaisesRegex(ValueError, "Checksum mismatch"):

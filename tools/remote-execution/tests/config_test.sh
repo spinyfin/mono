@@ -597,7 +597,11 @@ with open(dash_path) as f:
 
 hosts_doc = json.loads(open(hosts_path).read())
 hub_doc = json.loads(open(hub_json_path).read())
-assert "ephemeral_hosts" not in hosts_doc, "production hosts.json must ship inert"
+static_names = {h["name"] for h in hosts_doc["hosts"]}
+ephemeral_names = {h["name"] for h in hosts_doc.get("ephemeral_hosts", [])}
+assert ephemeral_names.isdisjoint(static_names), (
+    f"ephemeral hosts must not also appear in static hosts: {ephemeral_names & static_names}"
+)
 assert "ephemeral_workers" not in hub_doc, "production hub.json must ship inert"
 assert hub_doc["expected_workers"] == len(hosts_doc["hosts"]), (
     hub_doc["expected_workers"],

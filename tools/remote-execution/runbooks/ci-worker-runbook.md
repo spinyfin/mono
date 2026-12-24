@@ -572,6 +572,7 @@ Azure Spot boundaries:
      - `NATIVELINK_COMMIT` in `nativelink/build-worker.sh` is a fork commit that contains `466e6c9d54ef`, and the hub and every worker run that release. An older hub rejects the `spot_spillover` field.
      - Every static worker, Linux and macOS, registers `worker_tier=local`, `local_only=1` and its own non-empty `worker-host`. Roll this out before the hub gets `spot_spillover`.
      - `nativelink/hub.json5` declares `OSFamily`, `local_only`, `worker_tier` and `worker-host` as `exact`, and its `MAIN_SCHEDULER` simple scheduler has `spot_spillover` with `spot_hosts` listing the exact Spot `worker-host` names and `quarantine_on_connect: true`. `enabled` starts `false`. If it is bound to an environment variable, `release/hub.json` must render that variable; the hub rollout rejects unmanaged `hub.env` keys.
+     - `release/hosts.json` lists this host in `ephemeral_hosts` (initially `horza` only; do not add `balveda` until L10) with `platform: "linux-x86_64"`, `tier: "spot"` and `slots: 16`, and the approved `nativelink-hub-deploy` has rendered `NL_HEALTH_STATIC_WORKERS` and `NL_HEALTH_EPHEMERAL_WORKERS` (including this host) into `headcrash`'s deployed `hub.env`. Merging the entry is a NativeLink release, but the entry takes effect only after that hub rollout. J24 refuses to start the worker until the deployed list includes it.
      - The worker renderer produces a Spot `worker.json5` with `worker_tier=spot`, `OSFamily=linux`, the exact `worker-host` and **no** `local_only`.
      - The routing attestation command defined in J24 exists on `main`.
 
@@ -2827,7 +2828,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
 - [ ] Install and verify the active fleet release worker binary (Azure Spot) {#j20 who=laptop hosts=azure-spot}
 
-  Spot workers are excluded from `release/hosts.json`, so install the exact active approved fleet release (`<build>-<40-hex-commit>` from `~/nativelink-macos-hub/release-latest-approved.json` on `headcrash`) onto the persistent OS disk, verify the outer `.sha256` and every manifest entry with `bundle.py unpack`, confirm `~/nativelink/nativelink --version` prints the version that release was built from (never install `hub/nativelink` as a worker), cross-check its SHA-256 against an active Linux fleet peer (`empiricist`), and record `~/nativelink/release-state.json`.
+  Spot workers are excluded from the static `hosts` list in `release/hosts.json`, so install the exact active approved fleet release (`<build>-<40-hex-commit>` from `~/nativelink-macos-hub/release-latest-approved.json` on `headcrash`) onto the persistent OS disk, verify the outer `.sha256` and every manifest entry with `bundle.py unpack`, confirm `~/nativelink/nativelink --version` prints the version that release was built from (never install `hub/nativelink` as a worker), cross-check its SHA-256 against an active Linux fleet peer (`empiricist`), and record `~/nativelink/release-state.json`.
 
   The expected version is read from the fork pin in `nativelink/build-worker.sh` **at the approved release's own mono commit**, so it follows pin bumps without an edit here. The step stops if that pin does not contain the Spot routing commit (`466e6c9d54ef`): the first Spot install has to wait for a release that does.
 
@@ -3099,6 +3100,24 @@ Slots: start at the value for the host's class and raise only after a day of rea
     host='<host>'
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
+    # J24 must prove the hub's deployed identity configuration, not just the
+    # reviewed checkout: an unlisted worker is reported as unexpected and blocks
+    # every worker rollout. Match one whole CSV entry, since a later approved
+    # Spot host may share the rendered line. Report SSH or read failures
+    # separately from a missing entry, and clear any stale attestation on
+    # <host> so the on-VM admission check also stops the step.
+    if ssh headcrash "grep -Eq '^NL_HEALTH_EPHEMERAL_WORKERS=([^,]*,)*${host}(,.*)?$' \"\$HOME/nativelink-macos-hub/hub.env\""; then
+      echo "HUB_EPHEMERAL_IDENTITY_OK $host"
+    else
+      rc=$?
+      ssh "$host" 'rm -f ~/nativelink/test-only-routing.json' || true
+      if [ "$rc" -eq 1 ]; then
+        echo "J24 blocked: $host is missing from NL_HEALTH_EPHEMERAL_WORKERS in the hub deployed hub.env; merge its hosts.json ephemeral_hosts entry and approve nativelink-hub-deploy first" >&2
+      else
+        echo "J24 blocked: failed to read hub.env on headcrash (ssh/grep exit $rc)" >&2
+      fi
+      exit "$rc"
+    fi
     scp "$host:nativelink/worker.json5" "$tmp/worker.json5"
     scp "$tmp/worker.json5" "headcrash:/tmp/$host-worker.json5"
     # A stale checkout runs an older producer, which admission then rejects.
@@ -4478,7 +4497,7 @@ What the rollout check does: after each Mac's deploy has gone healthy, it runs a
 
 ### N9. Drain, post-eviction check, and teardown of an Azure Spot worker (Linux)
 
-Azure Spot workers (`horza`, `balveda`) are outside `release/hosts.json`, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, and `CI_LINUX_SANDBOX_STATUS_URLS`, and run no Buildkite agent.
+Azure Spot workers (`horza`, `balveda`) are outside the static `hosts` list in `release/hosts.json`, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, and `CI_LINUX_SANDBOX_STATUS_URLS`, and run no Buildkite agent.
 
 - **Planned maintenance or binary upgrade:** run the L7 shell block with `RESUME=0` (keep its `set -euo pipefail`), draining the worker via `headcrash`'s loopback admin API as in L7 (`POST /admin/scheduler/MAIN_SCHEDULER/set_drain_worker/<worker_id>/1`, wait for `running_actions == 0`), stop `nativelink-worker.service`, apply the update (for a NativeLink fleet upgrade, repeat J20 with the newly approved `<build>-<commit>` bundle while stopped), produce a new routing attestation and re-run J24's admission check, start `nativelink-worker.service`, then run `~/.config/ci-runbook/spot-requalify.sh <host>` to probe and release it.
 - **Involuntary Spot eviction recovery:** when Azure preempts (`Deallocate`) a Spot VM, `headcrash` evicts the silent worker after `worker_timeout_s` (30 s). Check `hub-health.sh` on `headcrash` (`forced evictions` must stay `<= 2` per 600 s; if repeated rapid preemption flaps the VM more than twice in 10 minutes, leave the VM deallocated until capacity stabilizes so `hub-health.sh` is not tripped). After starting/reallocating the VM, run L8's post-reallocation check (`findmnt /mnt/ephemeral`, `.ready`, active units), then `~/.config/ci-runbook/spot-requalify.sh <host>`. The rejoined worker stays quarantined, and takes no ordinary tests, until that passes.
@@ -4490,7 +4509,7 @@ Azure Spot workers (`horza`, `balveda`) are outside `release/hosts.json`, `prome
      ssh <host> 'export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user disable --now nativelink-worker.service nativelink-sandbox-sync.timer nativelink-sandbox-status.service'
      ```
   2. Confirm `headcrash` no longer lists `<host>` in `/admin/scheduler/MAIN_SCHEDULER/workers` and `hub-health.sh` reports `healthy`.
-  3. Confirm no repository or fleet state references `<host>` (`release/hosts.json`, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, and Linux agents' `/etc/buildkite-agent/hooks/environment`).
+  3. Remove `<host>`'s `ephemeral_hosts` entry from `release/hosts.json` (and deploy the hub update), and confirm no other repository or fleet state references `<host>` (`release/hosts.json`, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, and Linux agents' `/etc/buildkite-agent/hooks/environment`).
   4. Log the node out of Tailscale (`ssh <host> 'sudo tailscale logout'`), delete `<host>` in the Tailscale admin console (and Beszel, if added), remove `~/.ssh/config.d/ci-<host>` on the laptop, and only then delete the Azure resources with N10.
 
 ### N10. Delete an Azure Spot VM and everything it costs (Linux)

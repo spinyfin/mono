@@ -271,6 +271,90 @@ if "pull" in " ".join(sys.argv[1:]):
         self.assertNotIn("spot_routing_attestation.py", "\n".join(calls))
         self.assertNotIn("balveda:nativelink/test-only-routing.json", "\n".join(calls))
 
+    def test_j24_hub_env_gate_runs_on_laptop_and_stops_on_missing_or_ssh_error(self) -> None:
+        step = self._step_by_marker("HUB_EPHEMERAL_IDENTITY_OK")
+        blocks = step_code_texts(step)
+        laptop_code = next(b for b in blocks if "HUB_EPHEMERAL_IDENTITY_OK" in b).replace("<host>", "horza")
+        vm_code = next(b for b in blocks if "systemctl --user enable --now nativelink-worker.service" in b)
+        self.assertNotIn("ssh headcrash", vm_code)
+        self.assertNotIn("HUB_EPHEMERAL_IDENTITY_OK", vm_code)
+
+        log = self.tmp / "j24.log"
+        self._fake_command("mktemp", 'os.mkdir(os.environ["HOME"] + "/work"); print(os.environ["HOME"] + "/work")')
+        self._fake_command("scp", """
+with open(os.environ["CALL_LOG"], "a") as f:
+    f.write(json.dumps(["scp", *sys.argv[1:]]) + "\\n")
+""")
+        self._fake_command("ssh", """
+import re, subprocess
+with open(os.environ["CALL_LOG"], "a") as f:
+    f.write(json.dumps(["ssh", *sys.argv[1:]]) + "\\n")
+target, cmd = sys.argv[1], " ".join(sys.argv[2:])
+if target == "headcrash" and "NL_HEALTH_EPHEMERAL_WORKERS=" in cmd:
+    forced = os.environ.get("FAKE_SSH_EXIT")
+    if forced:
+        sys.exit(int(forced))
+    m = re.search(r"grep -Eq '([^']+)'", cmd)
+    assert m, cmd
+    pattern = m.group(1)
+    env_file = os.environ["FAKE_HUB_ENV"]
+    rc = subprocess.run(["grep", "-Eq", pattern, env_file], check=False).returncode
+    sys.exit(rc)
+""")
+
+        hub_env = self.tmp / "hub.env"
+
+        def run(content: str, ssh_exit: str = "") -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+            log.write_text("")
+            shutil.rmtree(self.tmp / "work", ignore_errors=True)
+            hub_env.write_text(content, encoding="utf-8")
+            env = {"CALL_LOG": str(log), "FAKE_HUB_ENV": str(hub_env)}
+            if ssh_exit:
+                env["FAKE_SSH_EXIT"] = ssh_exit
+            result = self._run_bash(laptop_code, **env)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            return result, calls
+
+        # Listed alone and listed among several both succeed and proceed to attestation.
+        for label, content in (
+            ("listed alone", "NL_HEALTH_EPHEMERAL_WORKERS=horza\n"),
+            ("listed first", "NL_HEALTH_EPHEMERAL_WORKERS=horza,balveda\n"),
+            ("listed middle", "NL_HEALTH_EPHEMERAL_WORKERS=alpha,horza,balveda\n"),
+            ("listed last", "NL_HEALTH_EPHEMERAL_WORKERS=balveda,horza\n"),
+        ):
+            with self.subTest(case=label):
+                res, calls = run(content)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("HUB_EPHEMERAL_IDENTITY_OK horza", res.stdout)
+                self.assertTrue(any("spot_routing_attestation.py" in " ".join(c) for c in calls))
+
+        # Absent and prefix-only fail with exit 1, report missing entry, clear stale attestation,
+        # and never produce or install a new attestation.
+        for label, content in (
+            ("absent line", "NL_HEALTH_EXPECTED_WORKERS=13\n"),
+            ("different host", "NL_HEALTH_EPHEMERAL_WORKERS=balveda\n"),
+            ("suffix-extended", "NL_HEALTH_EPHEMERAL_WORKERS=horza2,balveda\n"),
+            ("prefix-extended", "NL_HEALTH_EPHEMERAL_WORKERS=myhorza,balveda\n"),
+            ("empty list", "NL_HEALTH_EPHEMERAL_WORKERS=\n"),
+        ):
+            with self.subTest(case=label):
+                res, calls = run(content)
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assertIn("missing from NL_HEALTH_EPHEMERAL_WORKERS", res.stderr)
+                self.assertIn(["ssh", "horza", "rm -f ~/nativelink/test-only-routing.json"], calls)
+                self.assertFalse(any("spot_routing_attestation.py" in " ".join(c) for c in calls))
+                self.assertFalse(any("test-only-routing.json" in " ".join(c) and c[0] == "scp" for c in calls))
+
+        # SSH or grep read failure is reported separately from a missing entry and clears stale attestation.
+        for rc_str in ("2", "255"):
+            with self.subTest(ssh_exit=rc_str):
+                res, calls = run("NL_HEALTH_EPHEMERAL_WORKERS=horza\n", ssh_exit=rc_str)
+                self.assertEqual(res.returncode, int(rc_str), res.stderr)
+                self.assertIn(f"failed to read hub.env on headcrash (ssh/grep exit {rc_str})", res.stderr)
+                self.assertNotIn("missing from NL_HEALTH_EPHEMERAL_WORKERS", res.stderr)
+                self.assertIn(["ssh", "horza", "rm -f ~/nativelink/test-only-routing.json"], calls)
+                self.assertFalse(any("spot_routing_attestation.py" in " ".join(c) for c in calls))
+
     def test_gate_shutdown_failure_prevents_unmount(self) -> None:
         code = step_code_texts(self._step_by_marker("sudo umount /mnt/ephemeral"))[0]
         checkout = self.tmp / "mono-re"

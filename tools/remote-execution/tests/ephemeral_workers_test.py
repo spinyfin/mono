@@ -104,17 +104,92 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
         sched.workers = lambda: [copy.deepcopy(r) for r in rows]
         return sched
 
-    def test_production_manifests_ship_inert_with_derived_static_count(self):
-        self.assertNotIn("ephemeral_hosts", self.prod_fleet)
+    def test_production_manifest_approves_horza_and_renders_identity_lists(self):
+        static_hosts = self.prod_fleet["hosts"]
+        ephemeral_hosts = self.prod_fleet["ephemeral_hosts"]
+        static_names = {h["name"] for h in static_hosts}
+        ephemeral_names = {h["name"] for h in ephemeral_hosts}
+        self.assertTrue(ephemeral_names.isdisjoint(static_names))
+        self.assertIn("horza", ephemeral_names)
         self.assertNotIn("ephemeral_workers", self.prod_hub)
-        self.assertEqual(self.prod_hub["expected_workers"], len(self.prod_fleet["hosts"]))
+        self.assertEqual(self.prod_hub["expected_workers"], len(static_hosts))
         rendered = config.render_hub_env(
             self.prod_hub, hub_json5_text=self.hub_json5_text, fleet=self.prod_fleet
         ).decode()
-        self.assertNotIn("NL_HEALTH_STATIC_WORKERS=", rendered)
-        self.assertNotIn("NL_HEALTH_EPHEMERAL_WORKERS=", rendered)
-        self.assertNotIn("NL_HEALTH_EPHEMERAL_SPECS=", rendered)
-        self.assertIn(f"NL_HEALTH_EXPECTED_WORKERS={len(self.prod_fleet['hosts'])}\n", rendered)
+        env_map = config.parse_hub_env(rendered)
+        self.assertEqual(
+            env_map["NL_HEALTH_STATIC_WORKERS"],
+            ",".join(sorted(static_names)),
+        )
+        expected_ephemeral_csv = ",".join(sorted(ephemeral_names))
+        expected_specs_csv = ",".join(
+            f"{h['name']}:{h['platform']}:{h['slots']}" if "slots" in h else f"{h['name']}:{h['platform']}"
+            for h in sorted(ephemeral_hosts, key=lambda item: item["name"])
+        )
+        self.assertEqual(env_map["NL_HEALTH_EPHEMERAL_WORKERS"], expected_ephemeral_csv)
+        self.assertEqual(env_map["NL_HEALTH_EPHEMERAL_SPECS"], expected_specs_csv)
+        self.assertIn(f"NL_HEALTH_EXPECTED_WORKERS={len(static_hosts)}\n", rendered)
+
+    def test_real_horza_fleet_health_and_rollout_preflight(self):
+        hosts = copy.deepcopy(self.prod_fleet["hosts"])
+        ephemeral = copy.deepcopy(self.prod_fleet["ephemeral_hosts"])
+        horza_spec = next(h for h in ephemeral if h["name"] == "horza")
+        static_rows = [
+            self._static_row(h, idx=i + 1, tier="local") for i, h in enumerate(hosts)
+        ]
+        horza = self._spot_row("horza", slots=horza_spec["slots"], idx=601)
+
+        partitioned = health.partition_fleet_workers(
+            static_rows + [horza], hosts, ephemeral_hosts=ephemeral, allow_ephemeral=True
+        )
+        self.assertEqual(set(partitioned["static"]), {h["name"] for h in hosts})
+        self.assertEqual(set(partitioned["ephemeral"]), {"horza"})
+        controller.fleet_ready(
+            self._scheduler(static_rows + [horza]),
+            hosts,
+            ephemeral_hosts=ephemeral,
+            hub=self.prod_hub,
+        )
+
+        # Horza is optional: its absence leaves the required fleet healthy.
+        partitioned = health.partition_fleet_workers(
+            static_rows, hosts, ephemeral_hosts=ephemeral, allow_ephemeral=True
+        )
+        self.assertEqual(set(partitioned["static"]), {h["name"] for h in hosts})
+        self.assertEqual(partitioned["ephemeral"], {})
+        controller.fleet_ready(
+            self._scheduler(static_rows),
+            hosts,
+            ephemeral_hosts=ephemeral,
+            hub=self.prod_hub,
+        )
+
+        # A connected Spot worker never masks a missing required static host.
+        missing_static = [row for row in static_rows if row["platform_properties"]["worker-host"] != "empiricist"]
+        self.assertEqual(len(missing_static), len(hosts) - 1)
+        with self.assertRaisesRegex(RuntimeError, "Fleet inventory mismatch"):
+            controller.fleet_ready(
+                self._scheduler(missing_static + [horza]),
+                hosts,
+                ephemeral_hosts=ephemeral,
+                hub=self.prod_hub,
+            )
+
+        # An unlisted Spot VM is still unexpected and refuses rollout preflight.
+        ephemeral_names = {h["name"] for h in ephemeral}
+        unlisted_names = [n for n in ("balveda", "az-spot-3") if n not in ephemeral_names]
+        self.assertTrue(unlisted_names)
+        for name in unlisted_names:
+            with self.subTest(unlisted_spot=name):
+                with self.assertRaisesRegex(
+                    RuntimeError, f"unapproved spot worker connected: {name}"
+                ):
+                    controller.fleet_ready(
+                        self._scheduler(static_rows + [self._spot_row(name, slots=16, idx=602)]),
+                        hosts,
+                        ephemeral_hosts=ephemeral,
+                        hub=self.prod_hub,
+                    )
 
     def test_inventory_and_hub_config_validate_ephemeral_hosts_and_render_env(self):
         configured_fleet = copy.deepcopy(self.prod_fleet)

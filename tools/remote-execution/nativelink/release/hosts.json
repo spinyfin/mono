@@ -156,5 +156,13 @@
       "store_cap": 150000000000,
       "data": "/mnt/ssd/nativelink-linux-worker/v1.8"
     }
+  ],
+  "ephemeral_hosts": [
+    {
+      "name": "horza",
+      "platform": "linux-x86_64",
+      "tier": "spot",
+      "slots": 16
+    }
   ]
 }
