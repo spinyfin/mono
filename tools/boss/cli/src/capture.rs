@@ -403,7 +403,7 @@ fn refused(refusal: CaptureRefusal, request_id: &str) -> CliError {
             EXIT_UNAVAILABLE,
             format!("{message}\n{}", unavailable_note(request_id, refusal.fallback_eligible)),
         ),
-        Code::NotConfigured | Code::Unauthorized => fail(EXIT_CONFIG, message),
+        Code::Incompatible | Code::NotConfigured | Code::Unauthorized => fail(EXIT_CONFIG, message),
         Code::Confinement => fail(EXIT_SOURCE, message),
         Code::Invalid => fail(EXIT_INVALID, message),
         Code::OutcomeUnknown => fail(
@@ -1394,6 +1394,22 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<CaptureArgs, clap::Error> {
         Harness::try_parse_from([&["capture"], args].concat()).map(|harness| harness.args)
+    }
+
+    #[test]
+    fn incompatible_fleet_reports_configuration_error() {
+        let refusal = CaptureRefusal::builder()
+            .code(CaptureRefusalCode::Incompatible)
+            .fallback_eligible(false)
+            .message("capture fleet is incompatible with this request")
+            .build();
+        let error = refused(refusal, "request");
+        assert!(matches!(error, CliError::Exit { code: EXIT_CONFIG, .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("capture fleet is incompatible with this request")
+        );
     }
 
     #[test]
