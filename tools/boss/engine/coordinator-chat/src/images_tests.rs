@@ -1,4 +1,5 @@
 use super::*;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 
 fn png(width: u32, height: u32) -> Vec<u8> {
@@ -318,6 +319,48 @@ fn upload_is_device_scoped_and_failure_does_not_delete_reused_uploads() {
     assert_eq!(rejected[0].attachment_index, 1);
     assert!(generation.images_dir().join("upload-phone-chip-1.image").exists());
     assert!(!generation.images_dir().join("9-0.image").exists());
+}
+
+#[test]
+fn store_sources_rejects_fifo_and_oversized_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let fifo = dir.path().join("pipe");
+    let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    let fifo_err = store_sources(
+        &generation,
+        1,
+        &[ImageSource::Path(fifo.to_string_lossy().into_owned())],
+        "fifo",
+    )
+    .unwrap_err();
+    assert_eq!(fifo_err[0].reason, Rejection::NotRegularFile);
+
+    let huge = dir.path().join("huge.png");
+    let file = std::fs::File::create(&huge).unwrap();
+    file.set_len(MAX_BYTES + 1).unwrap();
+    let huge_err = store_sources(
+        &generation,
+        2,
+        &[ImageSource::Path(huge.to_string_lossy().into_owned())],
+        "huge",
+    )
+    .unwrap_err();
+    assert_eq!(huge_err[0].reason, Rejection::TooLarge { max_bytes: MAX_BYTES });
+}
+
+#[test]
+fn uploaded_image_ids_are_scoped_to_the_calling_device() {
+    assert!(uploaded_image_belongs_to_device("1-0.image", "phone"));
+    assert!(uploaded_image_belongs_to_device("upload-phone-chip.image", "phone"));
+    assert!(!uploaded_image_belongs_to_device("upload-tablet-chip.image", "phone"));
+    assert!(uploaded_image_belongs_to_device("upload-tablet-chip.image", ""));
+    let digest_id = upload_image_id(&"d".repeat(128), "chip");
+    assert!(uploaded_image_belongs_to_device(&digest_id, &"d".repeat(128)));
+    assert!(!uploaded_image_belongs_to_device(&digest_id, "phone"));
 }
 
 #[test]

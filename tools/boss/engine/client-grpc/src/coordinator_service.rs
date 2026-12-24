@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use boss_engine_coordinator_chat::{
     ChatPush, ChatService, ConnectionStatus, ImageSource, PromptImageRef, is_safe_image_id,
+    uploaded_image_belongs_to_device,
 };
+use boss_engine_coordinator_instances::{CoordinatorInstanceId, DEVICE_INSTANCE_PREFIX};
 use boss_protocol::{CoordinatorChatConnectionState, CoordinatorChatHistoryPage, CoordinatorChatTopicUpdate};
 use boss_protocol_client::{Validate, v1::*};
 use boss_work_db::{CoordinatorHistoryCursor, MAIN_COORDINATOR_INSTANCE_ID};
@@ -53,7 +55,7 @@ pub trait CoordinatorRuntime: Send + Sync {
     async fn stop_instance(&self, instance_id: &str) -> Result<(), Box<Status>>;
     async fn list_history(
         &self,
-        instance_id: Option<&str>,
+        instance_ids: Option<&[String]>,
         product_id: Option<&str>,
         page_size: u32,
         before: Option<&CoordinatorHistoryCursor>,
@@ -68,7 +70,6 @@ pub struct Coordinators {
 }
 
 const IMAGE_CHUNK: usize = 64 * 1024;
-const DEVICE_PREFIX: &str = "device:";
 
 enum WatchEvent {
     Shutdown,
@@ -141,7 +142,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
             .await
             .map_err(|error| *error)?;
         if let CallerIdentity::RemotePairedDevice(device) = &caller {
-            let own = format!("{DEVICE_PREFIX}{}", device.device_id);
+            let own = format!("{DEVICE_INSTANCE_PREFIX}{}", device.device_id);
             let remote_instances = self.runtime().map_err(|error| *error)?.remote_instances_enabled();
             if remote_instances {
                 instances.retain(|instance| {
@@ -291,7 +292,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
             .live_for(&caller, &input.instance_id)
             .await
             .map_err(|error| *error)?;
-        let sources = image_sources(input.images).map_err(|error| *error)?;
+        let sources = image_sources(input.images, Self::caller_device_id(&caller)).map_err(|error| *error)?;
         let accepted = service
             .send_operator_accepted(
                 input.text,
@@ -453,19 +454,13 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
     ) -> Result<Response<ListHistoryResponse>, Status> {
         let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
         let input = request.into_inner();
-        let instance_filter = if input.instance_id.is_empty() {
-            None
-        } else {
-            Some(
-                self.authorized_instance(&caller, &input.instance_id)
-                    .map_err(|error| *error)?,
-            )
-        };
+        let instance_ids = history_instance_ids(self, &caller, &input.instance_id).map_err(|error| *error)?;
         let product = input.product_id.clone();
         let device_id = Self::caller_device_id(&caller);
+        let token_instance = input.instance_id.as_str();
         let before = decode_history_token(
             &input.page_token,
-            instance_filter.as_deref().unwrap_or(""),
+            token_instance,
             product.as_deref().unwrap_or(""),
             device_id,
         )
@@ -474,7 +469,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
             .runtime()
             .map_err(|error| *error)?
             .list_history(
-                instance_filter.as_deref(),
+                instance_ids.as_deref(),
                 product.as_deref(),
                 input.page_size,
                 before.as_ref(),
@@ -486,7 +481,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
             String::new()
         } else {
             encode_history_token(
-                instance_filter.as_deref().unwrap_or(""),
+                token_instance,
                 product.as_deref().unwrap_or(""),
                 device_id,
                 &next_cursor,
@@ -524,7 +519,7 @@ fn resolve_instance_id(caller: &CallerIdentity, requested: &str) -> Result<Strin
             ..
         } => Ok(instance_id),
         CallerIdentity::RemotePairedDevice(device) => {
-            let own = format!("{DEVICE_PREFIX}{}", device.device_id);
+            let own = format!("{DEVICE_INSTANCE_PREFIX}{}", device.device_id);
             if instance_id == MAIN_COORDINATOR_INSTANCE_ID || instance_id == own {
                 Ok(instance_id)
             } else {
@@ -536,19 +531,32 @@ fn resolve_instance_id(caller: &CallerIdentity, requested: &str) -> Result<Strin
 }
 
 fn parse_instance_id(raw: &str) -> Result<String, Box<Status>> {
-    if raw == MAIN_COORDINATOR_INSTANCE_ID {
-        return Ok(raw.to_owned());
-    }
-    let Some(device_id) = raw.strip_prefix(DEVICE_PREFIX) else {
-        return Err(Status::invalid_argument("instance_id must be main or device:<paired-device-id>").into());
-    };
-    if device_id.is_empty() || device_id.len() > 128 || device_id.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(Status::invalid_argument("invalid device instance_id").into());
-    }
-    Ok(raw.to_owned())
+    CoordinatorInstanceId::parse(raw)
+        .map(|id| id.as_id_string())
+        .map_err(|error| Status::invalid_argument(error.to_string()).into())
 }
 
-fn image_sources(images: Vec<ChatImageInput>) -> Result<Vec<ImageSource>, Box<Status>> {
+fn history_instance_ids(
+    coordinators: &Coordinators,
+    caller: &CallerIdentity,
+    requested: &str,
+) -> Result<Option<Vec<String>>, Box<Status>> {
+    if !requested.is_empty() {
+        return Ok(Some(vec![coordinators.authorized_instance(caller, requested)?]));
+    }
+    match caller {
+        CallerIdentity::RemotePairedDevice(device) => {
+            let mut ids = vec![MAIN_COORDINATOR_INSTANCE_ID.to_owned()];
+            if coordinators.runtime()?.remote_instances_enabled() {
+                ids.push(format!("{DEVICE_INSTANCE_PREFIX}{}", device.device_id));
+            }
+            Ok(Some(ids))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn image_sources(images: Vec<ChatImageInput>, device_id: &str) -> Result<Vec<ImageSource>, Box<Status>> {
     images
         .into_iter()
         .map(|input| match input.source {
@@ -560,6 +568,9 @@ fn image_sources(images: Vec<ChatImageInput>) -> Result<Vec<ImageSource>, Box<St
             Some(chat_image_input::Source::UploadedImageId(id)) => {
                 if !is_safe_image_id(&id) {
                     return Err(Status::invalid_argument("invalid uploaded_image_id").into());
+                }
+                if !uploaded_image_belongs_to_device(&id, device_id) {
+                    return Err(Status::permission_denied("uploaded_image_id is not owned by this device").into());
                 }
                 Ok(ImageSource::Stored { image_id: id })
             }
@@ -601,7 +612,8 @@ async fn replay_frames(service: &ChatService, after_seq: u64) -> Result<Vec<Conv
     let mut frames = Vec::new();
     let state = fetch.state.clone();
     let in_progress = fetch.in_progress.clone();
-    for item in fetch.items {
+    let items = order_items_for_replay(fetch.items);
+    for item in items {
         watermark = watermark.max(item.updated_seq);
         if let Some(chat_item) = map::chat_item(item) {
             frames.push(frame(
@@ -740,6 +752,18 @@ fn utf8_skip(text: &str, skip: usize) -> usize {
         .unwrap_or(text.len())
 }
 
+fn order_items_for_replay(
+    mut items: Vec<boss_protocol::CoordinatorChatItem>,
+) -> Vec<boss_protocol::CoordinatorChatItem> {
+    items.sort_by(|left, right| {
+        left.updated_seq
+            .cmp(&right.updated_seq)
+            .then(left.seq.cmp(&right.seq))
+            .then(left.id.cmp(&right.id))
+    });
+    items
+}
+
 fn frame(epoch_id: &str, seq: u64, body: conversation_frame::Body) -> ConversationFrame {
     ConversationFrame {
         cursor: Some(Cursor {
@@ -795,9 +819,27 @@ fn decode_history_token(
 }
 
 pub(crate) async fn stop_revoked_device(runtime: &Arc<dyn CoordinatorRuntime>, device_id: &str) {
-    let instance_id = format!("{DEVICE_PREFIX}{device_id}");
+    let instance_id = format!("{DEVICE_INSTANCE_PREFIX}{device_id}");
     if let Err(error) = runtime.stop_instance(&instance_id).await {
         tracing::warn!(device_id, %error, "revoked device coordinator teardown failed");
+    }
+}
+
+pub(crate) async fn reconcile_revoked_device_instances(
+    runtime: &Arc<dyn CoordinatorRuntime>,
+    auth: &boss_client_auth::ClientAuthStore,
+) {
+    let devices = match auth.list_devices(true) {
+        Ok(devices) => devices,
+        Err(error) => {
+            tracing::warn!(%error, "could not list paired devices while reconciling lagged revocations");
+            return;
+        }
+    };
+    for device in devices {
+        if device.revoked_at.is_some() {
+            stop_revoked_device(runtime, &device.device_id).await;
+        }
     }
 }
 
@@ -844,6 +886,19 @@ mod live_frame_tests {
             generation: "gen".into(),
             update: CoordinatorChatTopicUpdate::Item { item },
         }
+    }
+
+    #[test]
+    fn replay_orders_items_by_updated_seq_so_cursors_stay_monotonic() {
+        let mut late = tool_item("tool-1", 1);
+        late.updated_seq = 5;
+        let mut earlier = message_item("msg-2", 2, "later");
+        earlier.updated_seq = 3;
+        let ordered = order_items_for_replay(vec![late, earlier]);
+        assert_eq!(ordered[0].id, "msg-2");
+        assert_eq!(ordered[0].updated_seq, 3);
+        assert_eq!(ordered[1].id, "tool-1");
+        assert_eq!(ordered[1].updated_seq, 5);
     }
 
     #[test]

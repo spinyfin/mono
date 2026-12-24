@@ -109,6 +109,18 @@ pub fn store_sources(
     sources: &[ImageSource],
     text: &str,
 ) -> Result<Vec<PromptImageRef>, Vec<CoordinatorChatAttachmentRejection>> {
+    store_sources_with_digest(generation, intent_id, sources, text).map(|(images, _)| images)
+}
+
+/// Store validated copies and return a SHA-256 digest of the accepted text and
+/// image bytes. The digest is computed from the same bounded bytes
+/// [`validate`] already read, never by unbounded `fs::read` of caller paths.
+pub fn store_sources_with_digest(
+    generation: &Generation,
+    intent_id: u64,
+    sources: &[ImageSource],
+    text: &str,
+) -> Result<(Vec<PromptImageRef>, String), Vec<CoordinatorChatAttachmentRejection>> {
     if sources.len() > MAX_ATTACHMENTS {
         return Err(vec![CoordinatorChatAttachmentRejection {
             attachment_index: MAX_ATTACHMENTS,
@@ -168,6 +180,7 @@ pub fn store_sources(
             },
         }]);
     }
+    let digest = payload_digest_from_validated(text, &validated);
     let mut stored = Vec::new();
     let mut written = Vec::new();
     for (index, (bytes, mut image, already_stored)) in validated.into_iter().enumerate() {
@@ -187,7 +200,19 @@ pub fn store_sources(
         written.push(image.clone());
         stored.push(image);
     }
-    Ok(stored)
+    Ok((stored, digest))
+}
+
+fn payload_digest_from_validated(text: &str, validated: &[(Vec<u8>, PromptImageRef, bool)]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update((text.len() as u64).to_le_bytes());
+    hasher.update(text.as_bytes());
+    hasher.update((validated.len() as u64).to_le_bytes());
+    for (bytes, _, _) in validated {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 /// Why [`store_upload_for_device`] refused an image.
@@ -253,7 +278,31 @@ pub fn upload_image_id(device_id: &str, client_upload_id: &str) -> String {
     digest.update((device_id.len() as u64).to_le_bytes());
     digest.update(device_id.as_bytes());
     digest.update(client_upload_id.as_bytes());
-    format!("upload-{:x}.image", digest.finalize())
+    let content = format!("{:x}", digest.finalize());
+    if device_id.is_empty() {
+        format!("upload-{content}.image")
+    } else {
+        format!("upload-{}-{content}.image", device_upload_fingerprint(device_id))
+    }
+}
+
+fn device_upload_fingerprint(device_id: &str) -> String {
+    Sha256::digest(device_id.as_bytes())
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Uploads are scoped to the authenticated device. Intent-stored image ids
+/// (`{intent}-{index}.image`, including returned drafts) are not device-prefixed
+/// and remain usable. Local operators (`device_id` empty) may use any stored id.
+pub fn uploaded_image_belongs_to_device(image_id: &str, device_id: &str) -> bool {
+    if !image_id.starts_with("upload-") || device_id.is_empty() {
+        return true;
+    }
+    image_id.starts_with(&format!("upload-{device_id}-"))
+        || image_id.starts_with(&format!("upload-{}-", device_upload_fingerprint(device_id)))
 }
 
 pub fn read_stored(generation: &Generation, image_id: &str) -> Result<(Vec<u8>, PromptImageRef), Rejection> {

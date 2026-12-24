@@ -1876,6 +1876,34 @@ async fn replace_coordinator_through_handoff(
     }
 }
 
+impl ServerState {
+    /// Recreate `main` through the confirmed handoff path. The caller must
+    /// not hold `tmux_lock` (that lock *is* the main instance lock).
+    pub(super) async fn replace_main_coordinator_for_operator_reset(
+        self: &Arc<Self>,
+        tmux: &boss_tmux::Tmux,
+        expected_spawn_token: &str,
+    ) -> anyhow::Result<boss_engine_runtime::coordinator_tmux::CoordinatorLifecycleOutcome> {
+        let working_directory = self.coordinator.resolved_session_directory()?;
+        replace_coordinator_through_handoff(
+            CoordinatorReplacement::builder()
+                .server_state(self)
+                .tmux(tmux)
+                .working_directory(&working_directory)
+                .expected_spawn_token(expected_spawn_token)
+                .reason(boss_protocol::CoordinatorRecreateReason::OperatorReset)
+                .force_without_handoff(false)
+                .require_fresh_handoff(false)
+                .still_wanted(&|| true)
+                .on_stale_handoff(&|| {})
+                .build(),
+        )
+        .await
+        .map(|replaced| replaced.outcome)
+        .map_err(|failure| anyhow::anyhow!("{}", failure.error_text()))
+    }
+}
+
 async fn persist_switch_recovery_brief(
     server_state: &Arc<ServerState>,
     working_directory: &std::path::Path,

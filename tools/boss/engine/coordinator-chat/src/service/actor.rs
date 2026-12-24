@@ -185,12 +185,13 @@ struct PromptWatcher {
     finished: Option<oneshot::Sender<()>>,
 }
 
-/// The conversation and what is needed to extend it.
+/// Permission answer written on this connection that the reducer has not yet echoed.
 struct PermissionWrite {
     epoch: u64,
     selected: bool,
 }
 
+/// The conversation and what is needed to extend it.
 #[derive(bon::Builder)]
 struct Conversation {
     #[builder(default)]
@@ -602,37 +603,45 @@ impl Actor {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(ChatError::Rejected("the message is empty".to_owned()));
         }
-        let digest =
-            crate::accepted_sends::payload_digest(&text, &attachments, &self.wiring.generation).unwrap_or_default();
         let key = (device_id.clone(), client_message_id.clone());
-        if let Some(existing) = self.convo.accepted_sends.get(&key)
-            && (self.wiring.tuning.strict_send_idempotency.enabled()
-                || existing.generation_id == self.wiring.generation.id())
+        let existing = self.convo.accepted_sends.get(&key).cloned();
+        let strict = self.wiring.tuning.strict_send_idempotency.enabled();
+        if let Some(existing) = &existing
+            && (strict || existing.generation_id == self.wiring.generation.id())
+            && !(strict && !existing.digest.is_empty())
         {
-            if self.wiring.tuning.strict_send_idempotency.enabled()
-                && !existing.digest.is_empty()
-                && !digest.is_empty()
-                && existing.digest != digest
-            {
-                return Err(ChatError::AlreadyExists(
-                    "client_message_id already used with different content".to_owned(),
-                ));
-            }
-            let accepted = existing.clone();
-            if let Some(path) = crate::accepted_sends::store_path(&self.wiring.generation) {
-                let _ = crate::accepted_sends::append(&path, existing);
-            }
-            return Ok(accepted);
+            return Ok(existing.clone());
         }
         let generation = self.wiring.generation.clone();
         let intent_id = self.convo.intent.next_intent_id();
         let image_text = text.clone();
-        let images = tokio::task::spawn_blocking(move || {
-            crate::images::store_sources(&generation, intent_id, &attachments, &image_text)
+        let stored = tokio::task::spawn_blocking(move || {
+            crate::images::store_sources_with_digest(&generation, intent_id, &attachments, &image_text)
         })
         .await
-        .map_err(|error| ChatError::Storage(error.to_string()))?
-        .map_err(ChatError::AttachmentsRejected)?;
+        .map_err(|error| ChatError::Storage(error.to_string()))?;
+        let (images, digest) = match stored {
+            Ok(stored) => stored,
+            Err(rejections) => {
+                if let Some(existing) = existing
+                    && (strict || existing.generation_id == self.wiring.generation.id())
+                {
+                    return Ok(existing);
+                }
+                return Err(ChatError::AttachmentsRejected(rejections));
+            }
+        };
+        if let Some(existing) = &existing
+            && (strict || existing.generation_id == self.wiring.generation.id())
+        {
+            crate::images::remove_intent_images(&self.wiring.generation, intent_id);
+            if strict && !existing.digest.is_empty() && existing.digest != digest {
+                return Err(ChatError::AlreadyExists(
+                    "client_message_id already used with different content".to_owned(),
+                ));
+            }
+            return Ok(existing.clone());
+        }
         let record = self
             .convo
             .intent
@@ -677,13 +686,13 @@ impl Actor {
         Ok(accepted)
     }
 
-    fn release_accepted_sends(&mut self, client_message_id: &str) {
+    fn release_accepted_sends(&mut self, message_id: &str) {
         let keys: Vec<_> = self
             .convo
             .accepted_sends
-            .keys()
-            .filter(|(_, id)| id == client_message_id)
-            .cloned()
+            .iter()
+            .filter(|(_, receipt)| receipt.message_id == message_id)
+            .map(|(key, _)| key.clone())
             .collect();
         for key in keys {
             if let Some(mut existing) = self.convo.accepted_sends.remove(&key) {
@@ -906,7 +915,9 @@ impl Actor {
                     .any(|pending| pending == id)
                 {
                     self.convo.client_message_ids.remove(id);
-                    self.release_accepted_sends(id);
+                    if let Some(message_id) = &prompt.message_id {
+                        self.release_accepted_sends(message_id);
+                    }
                 }
             }
             returned.push(ReturnedDraft {
@@ -1219,7 +1230,9 @@ impl Actor {
                     self.convo.reducer.apply_intent_record(&record);
                     if let Some(id) = &prompt.client_message_id {
                         self.convo.client_message_ids.remove(id);
-                        self.release_accepted_sends(id);
+                        if let Some(message_id) = &prompt.message_id {
+                            self.release_accepted_sends(message_id);
+                        }
                     }
                     returned_to_composer.push(ReturnedDraft {
                         images: crate::images::project(prompt.images(), &self.wiring.redactor),

@@ -115,6 +115,23 @@ impl TestServer {
         self.inner.ensure_coordinator_instance(instance_id).await
     }
 
+    pub async fn recreate_coordinator_instance(
+        &self,
+        instance_id: &boss_engine_runtime::coordinator_tmux::CoordinatorInstanceId,
+        expected_generation_id: &str,
+    ) -> Result<boss_engine_runtime::coordinator_tmux::CoordinatorLifecycleOutcome> {
+        self.inner
+            .recreate_coordinator_instance(instance_id, expected_generation_id)
+            .await
+    }
+
+    pub fn live_coordinator_chat_service_for_instance(
+        &self,
+        instance_id: &str,
+    ) -> Option<boss_engine_coordinator_chat::ChatService> {
+        self.inner.live_coordinator_chat_service_for_instance(instance_id)
+    }
+
     pub async fn refresh_secondary_coordinator_pids(&self, tmux: &boss_tmux::Tmux) {
         self.inner.refresh_secondary_coordinator_pids(tmux).await;
     }

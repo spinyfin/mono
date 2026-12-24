@@ -673,6 +673,7 @@ dependencies = [
  "bon",
  "boss-client-auth",
  "boss-engine-coordinator-chat",
+ "boss-engine-coordinator-instances",
  "boss-engine-utils",
  "boss-feature-flags",
  "boss-protocol",
@@ -1156,6 +1157,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-engine-capture"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "bon",
+ "boss-command-runner",
+ "boss-github",
+ "boss-protocol",
+ "capture-client",
+ "capture-protocol",
+ "capture-service",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
 name = "boss-engine-codex-hook-trust"
 version = "0.1.0"
 dependencies = [
@@ -1184,31 +1210,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "walkdir",
-]
-
-[[package]]
-name = "boss-engine-capture"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.22.1",
- "bon",
- "boss-command-runner",
- "boss-github",
- "boss-protocol",
- "capture-client",
- "capture-protocol",
- "capture-service",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
- "tonic",
- "tracing",
 ]
 
 [[package]]

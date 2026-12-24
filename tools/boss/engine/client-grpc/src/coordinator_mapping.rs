@@ -2,10 +2,12 @@
 
 use boss_engine_coordinator_chat::{ChatError, PromptImageRef, ReturnedDraft, opaque_image_id};
 use boss_protocol::{
-    CoordinatorChatConnectionPhase, CoordinatorChatConnectionState, CoordinatorChatFetchOutcome,
-    CoordinatorChatHistoricalItem, CoordinatorChatHistoryPage, CoordinatorChatInProgressMessage, CoordinatorChatItem,
-    CoordinatorChatItemKind, CoordinatorChatMessageDelta, CoordinatorChatMessageImage, CoordinatorChatMessageRole,
+    CoordinatorChatAgentStatus, CoordinatorChatAttachmentRejectionReason, CoordinatorChatConnectionPhase,
+    CoordinatorChatConnectionState, CoordinatorChatFetchOutcome, CoordinatorChatHistoricalItem,
+    CoordinatorChatHistoryPage, CoordinatorChatInProgressMessage, CoordinatorChatItem, CoordinatorChatItemKind,
+    CoordinatorChatMessageDelta, CoordinatorChatMessageImage, CoordinatorChatMessageRole, CoordinatorChatNoticeKind,
     CoordinatorChatPermissionOptionKind, CoordinatorChatPermissionResolution, CoordinatorChatSessionDivider,
+    CoordinatorChatToolStatus,
 };
 use boss_protocol_client::v1::{
     ActivityKind, ChatActivity, ChatImage, ChatItem, ChatMessage, ConversationPhase, ConversationSnapshot,
@@ -98,7 +100,7 @@ pub fn chat_item(item: CoordinatorChatItem) -> Option<ChatItem> {
             kind: ActivityKind::ToolCall as i32,
             title: call.title,
             text: call.output.unwrap_or_default(),
-            status: format!("{:?}", call.status),
+            status: tool_status(call.status).to_owned(),
             parent_item_id: call.parent_tool_call_id,
             tool_call_id: Some(call.tool_call_id),
         }),
@@ -106,13 +108,13 @@ pub fn chat_item(item: CoordinatorChatItem) -> Option<ChatItem> {
             kind: ActivityKind::Agent as i32,
             title: agent.name,
             text: agent.latest_activity.unwrap_or_default(),
-            status: format!("{:?}", agent.status),
+            status: agent_status(agent.status).to_owned(),
             parent_item_id: None,
             tool_call_id: None,
         }),
         CoordinatorChatItemKind::Notice(notice) => chat_item::Body::Activity(ChatActivity {
             kind: ActivityKind::Notice as i32,
-            title: format!("{:?}", notice.notice_kind),
+            title: notice_kind(notice.notice_kind).to_owned(),
             text: notice.text,
             status: String::new(),
             parent_item_id: None,
@@ -256,7 +258,13 @@ pub fn map_chat_error(error: ChatError) -> tonic::Status {
         ChatError::AttachmentsRejected(rejections) => {
             let detail = rejections
                 .into_iter()
-                .map(|rejection| format!("{}:{:?}", rejection.attachment_index, rejection.reason))
+                .map(|rejection| {
+                    format!(
+                        "{}:{}",
+                        rejection.attachment_index,
+                        attachment_rejection_reason(&rejection.reason)
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("; ");
             tonic::Status::invalid_argument(format!("image attachments rejected: {detail}"))
@@ -265,6 +273,49 @@ pub fn map_chat_error(error: ChatError) -> tonic::Status {
             tracing::error!(%message, "coordinator chat storage failed");
             tonic::Status::internal("coordinator chat storage is unavailable")
         }
+    }
+}
+
+fn tool_status(status: CoordinatorChatToolStatus) -> &'static str {
+    match status {
+        CoordinatorChatToolStatus::Pending => "pending",
+        CoordinatorChatToolStatus::InProgress => "in_progress",
+        CoordinatorChatToolStatus::Completed => "completed",
+        CoordinatorChatToolStatus::Failed => "failed",
+        CoordinatorChatToolStatus::Unknown => "unknown",
+    }
+}
+
+fn agent_status(status: CoordinatorChatAgentStatus) -> &'static str {
+    match status {
+        CoordinatorChatAgentStatus::Running => "running",
+        CoordinatorChatAgentStatus::Completed => "completed",
+        CoordinatorChatAgentStatus::Failed => "failed",
+        CoordinatorChatAgentStatus::Stopped => "stopped",
+        CoordinatorChatAgentStatus::Unknown => "unknown",
+    }
+}
+
+fn notice_kind(kind: CoordinatorChatNoticeKind) -> &'static str {
+    match kind {
+        CoordinatorChatNoticeKind::SessionStarted => "session_started",
+        CoordinatorChatNoticeKind::Compaction => "compaction",
+        CoordinatorChatNoticeKind::Error => "error",
+        CoordinatorChatNoticeKind::LoginRequired => "login_required",
+        CoordinatorChatNoticeKind::Info => "info",
+        CoordinatorChatNoticeKind::Unknown => "unknown",
+    }
+}
+
+fn attachment_rejection_reason(reason: &CoordinatorChatAttachmentRejectionReason) -> &'static str {
+    match reason {
+        CoordinatorChatAttachmentRejectionReason::TooManyAttachments { .. } => "too_many_attachments",
+        CoordinatorChatAttachmentRejectionReason::TotalTooLarge { .. } => "total_too_large",
+        CoordinatorChatAttachmentRejectionReason::FileAccess => "file_access",
+        CoordinatorChatAttachmentRejectionReason::NotRegularFile => "not_regular_file",
+        CoordinatorChatAttachmentRejectionReason::UnsupportedFormat => "unsupported_format",
+        CoordinatorChatAttachmentRejectionReason::TooLarge { .. } => "too_large",
+        CoordinatorChatAttachmentRejectionReason::InvalidDimensions { .. } => "invalid_dimensions",
     }
 }
 
@@ -362,5 +413,48 @@ mod history_grouping_tests {
         assert_eq!(s2.items.len(), 1);
         assert_eq!(s1.generation_id, "g1");
         assert_eq!(s2.generation_id, "g2");
+    }
+}
+
+#[cfg(test)]
+mod wire_string_tests {
+    use super::*;
+
+    #[test]
+    fn wire_status_strings_are_stable() {
+        assert_eq!(tool_status(CoordinatorChatToolStatus::Pending), "pending");
+        assert_eq!(tool_status(CoordinatorChatToolStatus::InProgress), "in_progress");
+        assert_eq!(tool_status(CoordinatorChatToolStatus::Completed), "completed");
+        assert_eq!(tool_status(CoordinatorChatToolStatus::Failed), "failed");
+        assert_eq!(tool_status(CoordinatorChatToolStatus::Unknown), "unknown");
+
+        assert_eq!(agent_status(CoordinatorChatAgentStatus::Running), "running");
+        assert_eq!(agent_status(CoordinatorChatAgentStatus::Completed), "completed");
+        assert_eq!(agent_status(CoordinatorChatAgentStatus::Failed), "failed");
+        assert_eq!(agent_status(CoordinatorChatAgentStatus::Stopped), "stopped");
+        assert_eq!(agent_status(CoordinatorChatAgentStatus::Unknown), "unknown");
+
+        assert_eq!(
+            notice_kind(CoordinatorChatNoticeKind::SessionStarted),
+            "session_started"
+        );
+        assert_eq!(notice_kind(CoordinatorChatNoticeKind::Compaction), "compaction");
+        assert_eq!(notice_kind(CoordinatorChatNoticeKind::Error), "error");
+        assert_eq!(notice_kind(CoordinatorChatNoticeKind::LoginRequired), "login_required");
+        assert_eq!(notice_kind(CoordinatorChatNoticeKind::Info), "info");
+        assert_eq!(notice_kind(CoordinatorChatNoticeKind::Unknown), "unknown");
+
+        assert_eq!(
+            attachment_rejection_reason(&CoordinatorChatAttachmentRejectionReason::NotRegularFile),
+            "not_regular_file"
+        );
+        assert_eq!(
+            attachment_rejection_reason(&CoordinatorChatAttachmentRejectionReason::TooLarge { max_bytes: 1 }),
+            "too_large"
+        );
+        assert_eq!(
+            attachment_rejection_reason(&CoordinatorChatAttachmentRejectionReason::FileAccess),
+            "file_access"
+        );
     }
 }

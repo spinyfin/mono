@@ -6,6 +6,7 @@ exports_files(["Cargo.toml"])
 DEPS = [
     "//tools/boss/engine/client-auth",
     "//tools/boss/engine/coordinator-chat",
+    "//tools/boss/engine/coordinator-instances",
     "//tools/boss/engine/feature-flags",
     "//tools/boss/engine/utils",
     "//tools/boss/engine/work-db",

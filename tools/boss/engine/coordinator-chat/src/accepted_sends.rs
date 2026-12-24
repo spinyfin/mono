@@ -7,13 +7,19 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use boss_engine_utils::atomic_blob::write_blob_atomic_with_mode;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
 use crate::images::{ImageSource, read_stored};
 use crate::retention::Generation;
 
 pub const ACCEPTED_SENDS_FILE: &str = "accepted-sends.jsonl";
+/// Live receipts kept after compaction. Current-generation receipts are kept
+/// first so a busy generation is not truncated to make room for retired ones.
+pub const MAX_ACCEPTED_SENDS: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptedSend {
@@ -117,6 +123,20 @@ pub fn load_for_generation(generation: &Generation) -> io::Result<HashMap<(Strin
             tracing::warn!(%error, "could not persist released accepted send receipt");
         }
     }
+    if receipts.len() > MAX_ACCEPTED_SENDS {
+        let current = generation.id().to_owned();
+        let mut entries: Vec<_> = receipts.into_iter().collect();
+        entries.sort_by(|(left_key, left), (right_key, right)| {
+            (left.generation_id != current)
+                .cmp(&(right.generation_id != current))
+                .then(left_key.cmp(right_key))
+        });
+        entries.truncate(MAX_ACCEPTED_SENDS);
+        receipts = entries.into_iter().collect();
+    }
+    if let Err(error) = compact(&path, &receipts) {
+        tracing::warn!(%error, "could not compact accepted send receipts");
+    }
     Ok(receipts)
 }
 
@@ -168,6 +188,23 @@ pub fn append(path: &Path, record: &AcceptedSend) -> io::Result<()> {
     Ok(())
 }
 
+/// Rewrite `path` from the live map so tombstones and duplicate appends do not
+/// accumulate. Callers already bounded the map.
+pub fn compact(path: &Path, receipts: &HashMap<(String, String), AcceptedSend>) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut records: Vec<&AcceptedSend> = receipts.values().collect();
+    records.sort_by_key(|record| (&record.device_id, &record.client_message_id));
+    let mut body = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut body, record).map_err(io::Error::other)?;
+        body.push(b'\n');
+    }
+    write_blob_atomic_with_mode(path, &body, 0o600)
+}
+
+#[cfg(test)]
 pub fn payload_digest(text: &str, sources: &[ImageSource], generation: &Generation) -> Option<String> {
     let mut hasher = Sha256::new();
     hasher.update((text.len() as u64).to_le_bytes());
@@ -175,7 +212,9 @@ pub fn payload_digest(text: &str, sources: &[ImageSource], generation: &Generati
     hasher.update((sources.len() as u64).to_le_bytes());
     for source in sources {
         match source {
-            ImageSource::Path(path) => hash_bytes(&mut hasher, &std::fs::read(path).ok()?),
+            // Caller paths are digested only after `images::validate` has
+            // bounded the read. Use `store_sources_with_digest` on the send path.
+            ImageSource::Path(_) => return None,
             ImageSource::Bytes { data, .. } => hash_bytes(&mut hasher, data),
             ImageSource::Stored { image_id } => {
                 hasher.update((image_id.len() as u64).to_le_bytes());
@@ -188,6 +227,7 @@ pub fn payload_digest(text: &str, sources: &[ImageSource], generation: &Generati
     Some(format!("{:x}", hasher.finalize()))
 }
 
+#[cfg(test)]
 fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
@@ -396,5 +436,80 @@ mod tests {
         let next = store.create().unwrap();
         let loaded = load_for_generation(&next).unwrap();
         assert!(loaded.contains_key(&(String::new(), "cm-corrupt".into())));
+    }
+
+    #[test]
+    fn compact_rewrites_live_receipts_and_drops_tombstones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ACCEPTED_SENDS_FILE);
+        let live = AcceptedSend {
+            device_id: "phone".into(),
+            client_message_id: "cm-1".into(),
+            digest: "aaa".into(),
+            generation_id: "generation".into(),
+            message_id: "intent-1".into(),
+        };
+        append(&path, &live).unwrap();
+        append(&path, &live).unwrap();
+        let mut tombstone = live.clone();
+        tombstone.message_id.clear();
+        append(&path, &tombstone).unwrap();
+        let other = AcceptedSend {
+            device_id: "tablet".into(),
+            client_message_id: "cm-1".into(),
+            digest: "bbb".into(),
+            generation_id: "generation".into(),
+            message_id: "intent-2".into(),
+        };
+        append(&path, &other).unwrap();
+        let loaded = load(&path).unwrap();
+        compact(&path, &loaded).unwrap();
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(rewritten.lines().count(), 1);
+        let compacted = load(&path).unwrap();
+        assert_eq!(
+            compacted.get(&("tablet".into(), "cm-1".into())).unwrap().message_id,
+            "intent-2"
+        );
+        assert!(!compacted.contains_key(&("phone".into(), "cm-1".into())));
+    }
+
+    #[test]
+    fn load_for_generation_compacts_duplicate_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+            .create()
+            .unwrap();
+        let path = store_path(&generation).unwrap();
+        let live = AcceptedSend {
+            device_id: "phone".into(),
+            client_message_id: "cm-load".into(),
+            digest: "aaa".into(),
+            generation_id: generation.id().to_owned(),
+            message_id: "intent-1".into(),
+        };
+        append(&path, &live).unwrap();
+        append(&path, &live).unwrap();
+        let loaded = load_for_generation(&generation).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(rewritten.lines().count(), 1);
+    }
+
+    #[test]
+    fn payload_digest_does_not_read_caller_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+            .create()
+            .unwrap();
+        let fifo = dir.path().join("would-hang");
+        assert!(
+            payload_digest(
+                "hello",
+                &[ImageSource::Path(fifo.to_string_lossy().into_owned())],
+                &generation
+            )
+            .is_none()
+        );
     }
 }
