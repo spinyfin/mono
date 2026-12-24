@@ -1,0 +1,126 @@
+import BossClientKit
+import BossClientProtocol
+import Foundation
+import GRPCCore
+import Observation
+
+/// State and actions for the read-only In Progress and Ready to Merge tabs.
+///
+/// Follows one product's `BoardService.WatchNavigator` stream across both v1
+/// sections (`working` and `ready`) so cards moving between tabs update
+/// atomically from the same cursor.
+@MainActor
+@Observable
+final class WorkBoardViewModel {
+    private(set) var selectedProductID: String?
+    private(set) var store: NavigatorStreamStore?
+    private(set) var products: [Boss_Client_V1_ProductSummary] = []
+
+    @ObservationIgnored private let transport: any BoardTransport
+    @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var isActive = false
+
+    init(transport: any BoardTransport) {
+        self.transport = transport
+    }
+
+    /// Cards currently in `NavigatorSection.working`, preserving engine sort order.
+    var workingCards: [Boss_Client_V1_NavigatorCard] {
+        cards(in: .working)
+    }
+
+    /// Cards currently in `NavigatorSection.ready`, preserving engine sort order.
+    var readyCards: [Boss_Client_V1_NavigatorCard] {
+        cards(in: .ready)
+    }
+
+    var status: StreamStatus {
+        store?.status ?? .idle
+    }
+
+    /// Keeps the selected product valid against the latest `EngineStatus.products`.
+    func syncProducts(_ next: [Boss_Client_V1_ProductSummary]) {
+        products = next
+        guard !next.isEmpty else {
+            if selectedProductID != nil {
+                selectedProductID = nil
+                tearDownStore()
+            }
+            return
+        }
+        if let selectedProductID, next.contains(where: { $0.productID == selectedProductID }) {
+            if store == nil, isActive {
+                subscribe(to: selectedProductID)
+            }
+            return
+        }
+        let fallback = next[0].productID
+        selectProduct(fallback)
+    }
+
+    func selectProduct(_ productID: String) {
+        guard productID != selectedProductID || store == nil else { return }
+        selectedProductID = productID
+        if isActive {
+            subscribe(to: productID)
+        } else {
+            tearDownStore()
+        }
+    }
+
+    /// Starts following the selected product's Navigator stream. Nothing is
+    /// dialed until a work tab appears.
+    func activate() {
+        guard !isActive else { return }
+        isActive = true
+        if let selectedProductID {
+            subscribe(to: selectedProductID)
+        }
+    }
+
+    /// Catches up from the cursor after foregrounding or a network path change.
+    func resume() {
+        guard isActive else { return }
+        guard let store else {
+            if let selectedProductID { subscribe(to: selectedProductID) }
+            return
+        }
+        switch store.status {
+        case .idle, .failed, .upgradeRequired:
+            run(store)
+        case .connecting, .live, .unauthorized:
+            store.restart()
+        }
+    }
+
+    func stop() {
+        isActive = false
+        tearDownStore()
+    }
+
+    /// Loads full read-only details for a work item from `BoardService.GetWorkItem`.
+    func loadWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem {
+        try await transport.getWorkItem(workItemID: workItemID)
+    }
+
+    private func cards(in section: Boss_Client_V1_NavigatorSection) -> [Boss_Client_V1_NavigatorCard] {
+        (store?.projection.cards ?? []).filter { $0.section == section }
+    }
+
+    private func subscribe(to productID: String) {
+        let next = transport.navigator(productID: productID, sections: [.working, .ready])
+        store = next
+        run(next)
+    }
+
+    private func run(_ store: NavigatorStreamStore) {
+        streamTask?.cancel()
+        streamTask = Task { await store.run() }
+    }
+
+    private func tearDownStore() {
+        streamTask?.cancel()
+        streamTask = nil
+        store = nil
+    }
+}

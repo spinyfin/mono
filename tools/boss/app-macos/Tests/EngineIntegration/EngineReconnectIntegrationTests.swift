@@ -1,3 +1,4 @@
+import EngineFixtureReadiness
 import Foundation
 import XCTest
 import os

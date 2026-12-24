@@ -121,6 +121,22 @@ bossctl devices disable-listener
 boss engine stop
 ```
 
+## End-to-end verification checklist (physical iPhone over Tailscale)
+
+Run this checklist after installing a new build on a physical iPhone to confirm the full Tailscale path works outside the simulator and hermetic tests.
+
+- [ ] **Tailnet connectivity**: `tailscale ip -4` returns a `100.64.0.0/10` address on the laptop, and the Tailscale app shows **Connected** on the iPhone on the same tailnet.
+- [ ] **Listener active**: `bossctl devices enable-listener --port 9443` has been applied, the engine has been restarted, and `bossctl devices list` succeeds without connection errors.
+- [ ] **Pinned-TLS pairing**: `bossctl devices pair --name "<phone>"` prints a QR code and `boss-pair://v1` URI. Scanning or pasting it on the iPhone succeeds, stores credentials in Keychain, and transitions to the tab shell with no TLS warning.
+- [ ] **Single-use invite**: Reusing the same pairing URI on a second attempt or device is rejected as invalid or already used.
+- [ ] **Live engine status**: The connection banner settles to hidden (healthy engine) and the Session sheet shows the engine name, Tailscale address, engine version, device id, and health.
+- [ ] **Coordinator chat**: Sending a prompt from the **Chat** tab streams the reply back over Tailscale. Switching between **Mobile** and **Main** (when remote coordinator instances are enabled) loads each instance's conversation.
+- [ ] **In Progress and Ready to Merge**: Both read-only tabs populate from `BoardService.WatchNavigator`, show product switching when multiple products exist, and update when cards change state on the laptop.
+- [ ] **Work-item detail sheet**: Tapping a card loads its brief from `GetWorkItem`, displays status/reason/CI/merge readiness, opens the PR link in Safari (when present), and **Ask Coordinator** switches to the **Chat** tab with the composer prefilled.
+- [ ] **Background / network transition**: Switching Wi-Fi ↔ cellular (or backgrounding the iPhone for ~30 seconds) reconnects cleanly and resumes status, chat, and board streams from their cursors without losing items.
+- [ ] **Kill-switch shutoff and recovery**: Running `bossctl flags set client_network_api off` on the laptop disconnects the phone immediately and blocks new remote requests while local Boss keeps working. Running `bossctl flags set client_network_api on` lets the iPhone reconnect.
+- [ ] **Immediate revocation**: Running `bossctl devices revoke <device-id>` on the laptop immediately drops the iPhone back to the pairing screen with the unpaired notice. Re-running `bossctl devices list` shows the device as revoked.
+
 ## Certificates
 
 By default the engine creates its own certificate authority and server certificate in `client-api-tls/` inside the state directory, and the pairing URI tells the device to trust that authority only.

@@ -1,4 +1,5 @@
 import Darwin
+import EngineFixtureReadiness
 import Foundation
 import XCTest
 @testable import Boss

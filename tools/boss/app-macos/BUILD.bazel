@@ -480,16 +480,26 @@ swift_library(
 )
 
 swift_library(
+    name = "engine_fixture_readiness",
+    testonly = True,
+    srcs = ["Tests/EngineIntegration/EngineFixtureReadiness.swift"],
+    module_name = "EngineFixtureReadiness",
+    visibility = ["//tools/boss/app-ios/ClientKit:__subpackages__"],
+)
+
+swift_library(
     name = "engine_reconnect_integration_tests_lib",
     testonly = True,
     srcs = [
-        "Tests/EngineIntegration/EngineFixtureReadiness.swift",
         "Tests/EngineIntegration/EngineReconnectIntegrationTests.swift",
         "Tests/EngineIntegration/NavigatorEngineFixture.swift",
         "Tests/EngineIntegration/NavigatorLifecycleIntegrationTests.swift",
     ],
     module_name = "EngineReconnectIntegrationTests",
-    deps = [":boss_mac_app_lib"],
+    deps = [
+        ":boss_mac_app_lib",
+        ":engine_fixture_readiness",
+    ],
 )
 
 macos_unit_test(
@@ -509,12 +519,14 @@ swift_library(
     name = "token_usage_duration_integration_tests_lib",
     testonly = True,
     srcs = [
-        "Tests/EngineIntegration/EngineFixtureReadiness.swift",
         "Tests/EngineIntegration/NavigatorEngineFixture.swift",
         "Tests/EngineIntegration/TokenUsageDurationIntegrationTests.swift",
     ],
     module_name = "TokenUsageDurationIntegrationTests",
-    deps = [":boss_mac_app_lib"],
+    deps = [
+        ":boss_mac_app_lib",
+        ":engine_fixture_readiness",
+    ],
 )
 
 macos_unit_test(
@@ -534,11 +546,13 @@ swift_library(
     name = "engine_upgrade_handoff_integration_tests_lib",
     testonly = True,
     srcs = [
-        "Tests/EngineIntegration/EngineFixtureReadiness.swift",
         "Tests/EngineIntegration/EngineUpgradeHandoffIntegrationTests.swift",
     ],
     module_name = "EngineUpgradeHandoffIntegrationTests",
-    deps = [":boss_mac_app_lib"],
+    deps = [
+        ":boss_mac_app_lib",
+        ":engine_fixture_readiness",
+    ],
 )
 
 macos_unit_test(
@@ -1122,12 +1136,12 @@ swift_library(
     testonly = True,
     srcs = [
         "Tests/EngineIntegration/BoardResponsivenessTests.swift",
-        "Tests/EngineIntegration/EngineFixtureReadiness.swift",
         "Tests/EngineIntegration/NavigatorEngineFixture.swift",
     ],
     module_name = "BoardResponsivenessTests",
     deps = [
         ":boss_mac_app_lib",
+        ":engine_fixture_readiness",
         ":thrown_error_reporting",
         "//tools/boss/app-macos/Sources/UpdateCore",
     ],
