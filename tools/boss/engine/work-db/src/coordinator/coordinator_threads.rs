@@ -14,6 +14,10 @@ mod status;
 mod followup;
 pub use followup::CoordinatorTurnExcerpt;
 
+#[path = "coordinator_ongoing_efforts.rs"]
+pub(crate) mod ongoing;
+pub use ongoing::CoordinatorOngoingEffortPromotion;
+
 #[path = "coordinator_thread_lifecycle.rs"]
 pub(crate) mod lifecycle;
 pub use lifecycle::{CoordinatorThreadFinish, CoordinatorThreadLifecycleFacts};

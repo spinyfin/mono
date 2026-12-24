@@ -24,15 +24,21 @@ const RESEARCH_UNRELATED_TURNS: u32 = 1;
 const FOLLOWUP_QUIET_MS: i64 = 2 * HOUR_MS;
 /// Unrelated owner messages that clear a follow-up conversation.
 const FOLLOWUP_UNRELATED_TURNS: u32 = 2;
+/// Default dormancy window for an ongoing effort with no open linked work.
+pub const DEFAULT_ONGOING_EFFORT_INACTIVITY_DAYS: i64 = 14;
 
 /// Whether the thread is finished at `now_ms`, and how.
 pub fn decide(
     facts: &CoordinatorThreadLifecycleFacts,
     now_ms: i64,
     inactivity_ms: i64,
+    ongoing_inactivity_ms: i64,
 ) -> Option<CoordinatorThreadFinish> {
     if facts.running {
         return None;
+    }
+    if facts.ongoing_effort {
+        return decide_ongoing(facts, now_ms, ongoing_inactivity_ms);
     }
     if now_ms.saturating_sub(facts.active_at) >= inactivity_ms {
         return Some(CoordinatorThreadFinish::Expired);
@@ -60,11 +66,42 @@ pub fn decide(
         .then_some(CoordinatorThreadFinish::Resolved)
 }
 
+/// Ongoing efforts follow their linked work. While any project or task is
+/// open they stay active, whatever the clock says. Once all linked work has
+/// finished, the result must be viewed before the thread resolves. Unlinked
+/// threads and finished-but-dormant efforts use the longer ongoing-effort
+/// inactivity window.
+fn decide_ongoing(
+    facts: &CoordinatorThreadLifecycleFacts,
+    now_ms: i64,
+    inactivity_ms: i64,
+) -> Option<CoordinatorThreadFinish> {
+    if facts.effort_open {
+        return facts.reported.then_some(CoordinatorThreadFinish::Reopened);
+    }
+    if !facts.effort_linked {
+        return (now_ms.saturating_sub(facts.active_at) >= inactivity_ms).then_some(CoordinatorThreadFinish::Expired);
+    }
+    if !facts.reported {
+        return Some(CoordinatorThreadFinish::Reported);
+    }
+    let viewed = facts
+        .reported_at
+        .zip(facts.seen_at)
+        .is_some_and(|(reported, seen)| seen >= reported);
+    // A finished result is never expired out from under the owner: it stays
+    // until it has been viewed. The dormancy window applies to unlinked
+    // efforts, which have no work result to wait for.
+    viewed.then_some(CoordinatorThreadFinish::Resolved)
+}
+
 /// What one pass is allowed to do.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PassConfig {
     /// `None` leaves every thread as it is.
     inactivity_ms: Option<i64>,
+    /// Ongoing-effort dormancy window; only used when thread clearing is on.
+    ongoing_inactivity_ms: i64,
     /// `None` keeps history forever.
     retention_ms: Option<i64>,
 }
@@ -76,8 +113,16 @@ impl PassConfig {
     pub fn new(lifecycle_enabled: bool, threads_enabled: bool, inactivity_hours: i64, retention_days: i64) -> Self {
         Self {
             inactivity_ms: (lifecycle_enabled && threads_enabled).then(|| inactivity_hours.saturating_mul(HOUR_MS)),
+            ongoing_inactivity_ms: DEFAULT_ONGOING_EFFORT_INACTIVITY_DAYS.saturating_mul(DAY_MS),
             retention_ms: (lifecycle_enabled && retention_days > 0).then(|| retention_days.saturating_mul(DAY_MS)),
         }
+    }
+
+    /// Set the ongoing-effort dormancy window in days. Thread clearing still
+    /// follows the kill switches passed to [`Self::new`].
+    pub fn with_ongoing_effort_inactivity_days(mut self, days: i64) -> Self {
+        self.ongoing_inactivity_ms = days.saturating_mul(DAY_MS);
+        self
     }
 }
 
@@ -91,7 +136,9 @@ pub struct Pass {
 pub fn run_pass(db: &WorkDb, now_ms: i64, config: PassConfig) -> Result<Pass> {
     let mut pass = Pass::default();
     if let Some(inactivity_ms) = config.inactivity_ms {
-        pass.finished = db.finish_coordinator_threads(now_ms, &|facts| decide(facts, now_ms, inactivity_ms))?;
+        pass.finished = db.finish_coordinator_threads(now_ms, &|facts| {
+            decide(facts, now_ms, inactivity_ms, config.ongoing_inactivity_ms)
+        })?;
     }
     if let Some(retention_ms) = config.retention_ms {
         pass.purged = db.purge_coordinator_history(now_ms.saturating_sub(retention_ms))?;

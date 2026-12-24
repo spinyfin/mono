@@ -156,6 +156,7 @@ mod metrics;
 mod mod_order_test;
 mod native_boundary;
 mod non_blocking_review_routing;
+mod ongoing_effort_threads;
 mod pane_delivery;
 mod pane_ops;
 mod pane_provider_limit;

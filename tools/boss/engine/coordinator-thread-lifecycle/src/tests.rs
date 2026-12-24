@@ -9,6 +9,7 @@ use boss_work_db_fixtures::WorkDbFixtures;
 use super::*;
 
 mod history_retention;
+mod ongoing_effort;
 mod thread_rules;
 
 /// An archived image reference, as the history archiver writes it.

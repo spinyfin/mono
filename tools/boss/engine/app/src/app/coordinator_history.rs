@@ -387,6 +387,17 @@ impl LiveHistoryArchiver {
                                                 .retain(|thread| !settled.iter().any(|done| done.id == thread.id));
                                             changes.threads.extend(settled);
                                         }
+                                        let turn_uids: Vec<String> =
+                                            progress.turns.iter().map(|turn| turn.turn_uid.clone()).collect();
+                                        let ongoing = super::ongoing_effort_threads::reconcile_after_archive(
+                                            &state,
+                                            &turn_uids,
+                                            &changes.threads,
+                                            super::coordinator_threads::now_ms(),
+                                        )?;
+                                        changes.threads.extend(ongoing.threads);
+                                        changes.tags.extend(ongoing.tags);
+                                        changes.removed.extend(ongoing.removed);
                                         Ok(changes)
                                     }) {
                                     Ok(changes) => {

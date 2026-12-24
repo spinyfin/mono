@@ -32,8 +32,11 @@ use serde::Deserialize;
 use boss_claude_client::{self as claude_client, Message, MessagesRequest};
 use boss_engine_utility_model::{UtilityAttribution, UtilityCall};
 
-/// Minimum confidence for an attach or promote decision to be acted on.
+/// Minimum confidence for an attach or follow-up promotion to be acted on.
 pub const MIN_CONFIDENCE: f64 = 0.75;
+/// Minimum confidence for an ongoing-effort promotion. This trigger reaches
+/// further back in time, so it demands a firmer answer.
+pub const ONGOING_MIN_CONFIDENCE: f64 = 0.80;
 /// Longest thread status line the engine stores.
 pub const MAX_STATUS_LINE_CHARS: usize = 80;
 /// Longest excerpt rendered into a prompt, per field.
@@ -78,6 +81,9 @@ pub struct FollowupInput {
     pub threads: Vec<ThreadCandidate>,
     /// Recent turns in the same product that belong to no thread, newest first.
     pub prior_turns: Vec<TurnExcerpt>,
+    /// Older unthreaded turns a sustained-effort promotion may draw on. The
+    /// engine enforces the count and time/session span after the model picks.
+    pub ongoing_turns: Vec<TurnExcerpt>,
     /// Whether an unfinished request may open a thread of its own.
     pub allow_open_request: bool,
 }
@@ -94,6 +100,13 @@ pub enum FollowupDecision {
     /// The turn follows up on these earlier offered turns, which together with
     /// the current turn deserve a new thread.
     PromotePriorTurns {
+        prior_turn_uids: Vec<String>,
+        title: String,
+        status_line: String,
+    },
+    /// The turn and at least two offered turns sustain one pre-project or
+    /// cross-project technical effort.
+    PromoteOngoingEffort {
         prior_turn_uids: Vec<String>,
         title: String,
         status_line: String,
@@ -199,8 +212,20 @@ Open or recently active threads:\n"
         out.push_str(&format!("[turn id={}]\n", turn.turn_uid));
         fence_turn(&mut out, nonce, "PRIOR_OWNER", "PRIOR_REPLY", turn);
     }
+    if !input.ongoing_turns.is_empty() {
+        out.push_str("\nSustained-effort candidate turns (unthreaded, possibly older), newest first:\n");
+        for turn in &input.ongoing_turns {
+            out.push_str(&format!("[ongoing turn id={}]\n", turn.turn_uid));
+            fence_turn(&mut out, nonce, "ONGOING_OWNER", "ONGOING_REPLY", turn);
+        }
+    }
     out.push_str("\nNewest turn, the one to classify:\n");
     fence_turn(&mut out, nonce, "NEWEST_OWNER", "NEWEST_REPLY", &input.current);
+    let ongoing_action = if input.ongoing_turns.len() >= 2 {
+        "- \"promote_ongoing_effort\": the newest turn and at least two of the sustained-effort candidate turns coordinate on one specific engineering effort that has no project yet, or spans several projects/chores. Use this only for substantive coordination on the same concrete technical topic, never for passing mentions, status summaries, or loose theme similarity. Put at least two of those turn ids in \"prior_turn_uids\" and give \"new_thread\" with a \"title\" (a short noun phrase using the owner's own words where possible) and a \"status_line\" (at most 80 characters).\n"
+    } else {
+        ""
+    };
     let (open_request, open_action) = if input.allow_open_request {
         (
             "- \"open_request\": the newest turn asks for something on a topic no listed thread or turn covers, and it is \
@@ -226,12 +251,12 @@ is \"none\". Prefer \"none\" whenever you are unsure.\n\
 example asking how a batch of chores filed earlier is going. Put those turn ids in \"prior_turn_uids\", and give \
 \"new_thread\" with a \"title\" (a short noun phrase using the owner's own words where possible) and a \
 \"status_line\" (at most {MAX_STATUS_LINE_CHARS} characters) for the new thread.\n\
-{open_request}\
+{open_request}{ongoing_action}\
 \n\
 Reject loose theme similarity and passing mentions. Use only ids listed above.\n\
 \n\
 Respond with ONLY a JSON object, no explanation and no markdown fences, of the shape \
-{{\"action\": \"none\"|\"attach_existing\"|\"promote_prior_turns\"{open_action}, \"confidence\": <number from 0.0 to 1.0>, \
+{{\"action\": \"none\"|\"attach_existing\"|\"promote_prior_turns\"|\"promote_ongoing_effort\"{open_action}, \"confidence\": <number from 0.0 to 1.0>, \
 \"thread_ids\": [...], \"prior_turn_uids\": [...], \"new_thread\": {{\"title\": \"...\", \"status_line\": \"...\"}}}}."
     ));
     out
@@ -378,6 +403,24 @@ fn parse_followup_reply(text: &str, input: &FollowupInput) -> Result<FollowupDec
                 return Err("promote_prior_turns reply is missing a title".to_owned());
             }
             Ok(FollowupDecision::PromotePriorTurns {
+                prior_turn_uids,
+                title,
+                status_line: clean_line(&reply.new_thread.status_line, Some(MAX_STATUS_LINE_CHARS)),
+            })
+        }
+        "promote_ongoing_effort" => {
+            let prior_turn_uids = offered(reply.prior_turn_uids, |id| {
+                input.ongoing_turns.iter().any(|t| t.turn_uid == id)
+            });
+            let confident = reply.confidence.is_finite() && reply.confidence >= ONGOING_MIN_CONFIDENCE;
+            if !confident || prior_turn_uids.len() < 2 {
+                return Ok(FollowupDecision::None);
+            }
+            let title = clean_line(&reply.new_thread.title, None);
+            if title.is_empty() {
+                return Err("promote_ongoing_effort reply is missing a title".to_owned());
+            }
+            Ok(FollowupDecision::PromoteOngoingEffort {
                 prior_turn_uids,
                 title,
                 status_line: clean_line(&reply.new_thread.status_line, Some(MAX_STATUS_LINE_CHARS)),
