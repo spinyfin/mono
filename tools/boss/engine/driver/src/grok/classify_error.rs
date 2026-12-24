@@ -187,8 +187,8 @@ fn is_grok_boxed_composer_start(line: &str) -> bool {
     let Some(after_prompt) = rest.trim_start().strip_prefix('❯') else {
         return false;
     };
-    let lower = after_prompt.to_ascii_lowercase();
-    !crate::provider_limit::contains_any(&lower, PANE_LIMIT_CHOICE_MARKERS)
+    let label = clean_grok_dialog_line(after_prompt).to_ascii_lowercase();
+    !PANE_LIMIT_CHOICE_MARKERS.contains(&label.as_str())
 }
 
 fn is_grok_box_bottom_border(line: &str) -> bool {
@@ -458,6 +458,19 @@ mod tests {
             ╰──────────────────── Grok 4.6 (high) · always-approve ─╯\n\
             Shift+Tab:mode  │  Ctrl+.:shortcuts\n";
         assert_eq!(extract_grok_pane_provider_limit(multiline_composer, 1_000), None);
+
+        let composer_draft_with_try_again = "\
+            Found string: \"You hit your weekly limit\"\n\
+            1 (●) Buy more credits\n\
+            2 (○) Try again\n\
+            ╭─────────────────────────────────────────────╮\n\
+            │ ❯ Fix the bug when Grok says \"try again\"    │\n\
+            ╰──────────────────── Grok 4.6 (high) · always-approve ─╯\n\
+            Shift+Tab:mode  │  Ctrl+.:shortcuts\n";
+        assert_eq!(
+            extract_grok_pane_provider_limit(composer_draft_with_try_again, 1_000),
+            None
+        );
 
         let busy_turn = "\
             You hit your weekly limit\n\

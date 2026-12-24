@@ -4,27 +4,47 @@
 use super::probes::ProbeOrigin;
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderLimitDialogOutcome {
+    /// Execution was requeued to run again.
+    Requeued,
+    /// Execution stopped terminally on the provider limit (for example, a
+    /// progression run failed or the retry budget was exhausted).
+    Stopped,
+    /// Requeue hit a DB error, so the execution remains live for retry.
+    RequeueFailed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderLimitDialogOnScreen {
     pub driver: String,
     pub provider_message: String,
-    pub requeued: bool,
+    pub outcome: ProviderLimitDialogOutcome,
 }
 
 impl ProviderLimitDialogOnScreen {
     pub const PREFIX: &'static str = "ProviderLimitDialogOnScreen:";
+    const REQUEUE_FAILED_TEXT: &'static str = "execution requeue failed";
 
     pub fn is_provider_limit_detail(detail: &str) -> bool {
         detail.contains(Self::PREFIX)
+    }
+
+    pub fn is_requeue_failed_detail(detail: &str) -> bool {
+        Self::is_provider_limit_detail(detail) && detail.contains(Self::REQUEUE_FAILED_TEXT)
+    }
+
+    pub fn requeue_failed(&self) -> bool {
+        self.outcome == ProviderLimitDialogOutcome::RequeueFailed
     }
 }
 
 impl std::fmt::Display for ProviderLimitDialogOnScreen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let outcome = if self.requeued {
-            "execution requeued"
-        } else {
-            "execution requeue failed"
+        let outcome = match self.outcome {
+            ProviderLimitDialogOutcome::Requeued => "execution requeued",
+            ProviderLimitDialogOutcome::Stopped => "execution stopped on a provider limit",
+            ProviderLimitDialogOutcome::RequeueFailed => Self::REQUEUE_FAILED_TEXT,
         };
         write!(
             f,
@@ -40,7 +60,7 @@ impl std::error::Error for ProviderLimitDialogOnScreen {}
 
 enum ProviderLimitRequeueAttempt {
     Skipped,
-    Requeued { driver_slug: String },
+    Handled { driver_slug: String, requeued: bool },
     Failed { driver_slug: String },
 }
 
@@ -118,15 +138,30 @@ impl ServerState {
                 ProviderLimitRequeueAttempt::Skipped
             }
             Some(outcome) => {
-                tracing::warn!(
-                    run_id,
-                    driver = %driver_slug,
-                    provider_message = %provider_message,
-                    trigger,
-                    ?outcome,
-                    "classified run as stopped by a provider limit and requeued",
+                let requeued = matches!(
+                    outcome,
+                    boss_engine_completion::StopOutcome::ProviderLimitRequeued { .. }
                 );
-                ProviderLimitRequeueAttempt::Requeued { driver_slug }
+                if requeued {
+                    tracing::warn!(
+                        run_id,
+                        driver = %driver_slug,
+                        provider_message = %provider_message,
+                        trigger,
+                        ?outcome,
+                        "classified run as stopped by a provider limit and requeued",
+                    );
+                } else {
+                    tracing::warn!(
+                        run_id,
+                        driver = %driver_slug,
+                        provider_message = %provider_message,
+                        trigger,
+                        ?outcome,
+                        "classified run as stopped by a provider limit (not requeued)",
+                    );
+                }
+                ProviderLimitRequeueAttempt::Handled { driver_slug, requeued }
             }
         }
     }
@@ -183,15 +218,19 @@ impl ServerState {
             .await
         {
             ProviderLimitRequeueAttempt::Skipped => None,
-            ProviderLimitRequeueAttempt::Requeued { driver_slug } => Some(ProviderLimitDialogOnScreen {
+            ProviderLimitRequeueAttempt::Handled { driver_slug, requeued } => Some(ProviderLimitDialogOnScreen {
                 driver: driver_slug,
                 provider_message,
-                requeued: true,
+                outcome: if requeued {
+                    ProviderLimitDialogOutcome::Requeued
+                } else {
+                    ProviderLimitDialogOutcome::Stopped
+                },
             }),
             ProviderLimitRequeueAttempt::Failed { driver_slug } => Some(ProviderLimitDialogOnScreen {
                 driver: driver_slug,
                 provider_message,
-                requeued: false,
+                outcome: ProviderLimitDialogOutcome::RequeueFailed,
             }),
         }
     }
@@ -273,7 +312,7 @@ impl ServerState {
         matches!(
             self.attempt_provider_limit_requeue(run_id, driver.as_ref(), signal, now, "Grok StopFailure hook")
                 .await,
-            ProviderLimitRequeueAttempt::Requeued { .. }
+            ProviderLimitRequeueAttempt::Handled { .. }
         )
     }
 }
@@ -310,7 +349,7 @@ mod tests {
             .requeue_for_pane_provider_limit(missing_run_id, &grok, WEEKLY_LIMIT_PANE)
             .await
             .expect("dialog refusal must still be returned on DbError");
-        assert!(!dialog.requeued);
+        assert!(dialog.requeue_failed());
         let rendered = dialog.to_string();
         assert!(
             rendered.contains("execution requeue failed"),

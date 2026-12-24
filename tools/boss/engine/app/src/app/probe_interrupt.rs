@@ -1153,14 +1153,21 @@ async fn inject_after_interrupt(
             if error.is::<super::pane_provider_limit::ProviderLimitDialogOnScreen>() =>
         {
             let detail = error.to_string();
-            let state = server_state
-                .settle_provider_limited_probe(run_id, &probe_id, detail.clone())
-                .await;
-            InterruptingDelivery {
-                state,
-                interrupt,
-                attempts,
-                detail: Some(detail),
+            if error
+                .downcast_ref::<super::pane_provider_limit::ProviderLimitDialogOnScreen>()
+                .is_some_and(super::pane_provider_limit::ProviderLimitDialogOnScreen::requeue_failed)
+            {
+                requeue_after_write_declined(server_state, run_id, probe, interrupt, attempts, &detail).await
+            } else {
+                let state = server_state
+                    .settle_provider_limited_probe(run_id, &probe_id, detail.clone())
+                    .await;
+                InterruptingDelivery {
+                    state,
+                    interrupt,
+                    attempts,
+                    detail: Some(detail),
+                }
             }
         }
         PaneInjectOutcome::SendFailed(super::pane_delivery::PaneSendFailure::Tmux(error))
@@ -1331,6 +1338,17 @@ async fn settle_interrupt_failure(
 ) -> InterruptingDelivery {
     let probe_id = probe.probe_id.clone();
     if super::pane_provider_limit::ProviderLimitDialogOnScreen::is_provider_limit_detail(&failure.detail) {
+        if super::pane_provider_limit::ProviderLimitDialogOnScreen::is_requeue_failed_detail(&failure.detail) {
+            return requeue_after_write_declined(
+                server_state,
+                run_id,
+                probe,
+                failure.outcome,
+                failure.attempts,
+                &failure.detail,
+            )
+            .await;
+        }
         let state = server_state
             .settle_provider_limited_probe(run_id, &probe_id, failure.detail.clone())
             .await;

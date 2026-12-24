@@ -464,3 +464,118 @@ async fn kill_switch_off_leaves_grok_stop_failure_on_ordinary_event_path() {
         "with kill switch off, StopFailure must not create a ready successor"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn parked_delivery_does_not_requeue_wide_pane_mentioning_limit_only_in_transcript() {
+    let (state, _dir) = test_grok_server();
+    // Construct a wide pane (>2000 bytes in its last 20 lines) where the
+    // weekly-limit dialog text appears only in the transcript above a live
+    // boxed composer. If parked delivery classifies the byte-clipped
+    // diagnostic tail instead of the raw capture, the composer row is clipped
+    // off and the transcript mention falsely requeues the run.
+    let mut wide_pane = String::new();
+    wide_pane.push_str("Found marker: \"You hit your weekly limit\"\n");
+    wide_pane.push_str("1 (●) Buy more credits\n");
+    wide_pane.push_str("2 (○) Try again\n");
+    let padding = "x".repeat(180);
+    for i in 0..10 {
+        wide_pane.push_str(&format!("transcript line {i}: {padding}\n"));
+    }
+    let border = "─".repeat(120);
+    wide_pane.push_str(&format!("╭{border}╮\n"));
+    wide_pane.push_str(&format!("│ ❯ {:<117}│\n", "working on fix"));
+    wide_pane.push_str(&format!("╰{border}╯\n"));
+    wide_pane.push_str("Shift+Tab:mode  │  Ctrl+.:shortcuts\n");
+    let tail_bytes: usize = wide_pane
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .rev()
+        .take(20)
+        .map(|line| line.len() + 1)
+        .sum();
+    assert!(
+        tail_bytes > 2000,
+        "test fixture must exceed the 2000-byte diagnostic tail cap (got {tail_bytes})"
+    );
+    let wide_pane: &'static str = Box::leak(wide_pane.into_boxed_str());
+
+    let (_ws, work_item_id, run_id, runner) = spawn_unpinned_grok_worker(&state, false, false, wide_pane).await;
+
+    dispatch_worker_event_fanout(&state, &grok_stop_event(&run_id)).await;
+    assert!(runner.wrote_text(), "initial prompt submission proceeds");
+
+    // Advance past the first confirm window so `confirm_turn_start` captures
+    // the wide pane and runs the provider-limit check.
+    tokio::time::sleep(Duration::from_secs(35)).await;
+
+    let exec = state.work_db.get_execution(&run_id).unwrap();
+    assert!(
+        exec.status.is_live(),
+        "wide pane mentioning limit only in transcript must stay live (got {:?})",
+        exec.status
+    );
+    assert!(
+        !state.work_db.list_driver_exhaustion().unwrap().contains_key("grok"),
+        "wide pane transcript mention must not record grok exhaustion",
+    );
+    assert!(
+        state
+            .work_db
+            .list_ready_executions()
+            .unwrap()
+            .into_iter()
+            .all(|e| e.work_item_id != work_item_id),
+        "wide pane transcript mention must not requeue the task",
+    );
+    assert!(
+        runner.return_presses() >= 2,
+        "parked watch should continue normal Return retries instead of exiting as provider-limited",
+    );
+}
+
+#[tokio::test]
+async fn dispatch_probe_now_requeues_claimed_probe_when_provider_limit_requeue_hits_db_error() {
+    let (state, _dir) = test_grok_server();
+    let (_ws, _work_item_id, run_id, _runner) =
+        spawn_unpinned_grok_worker(&state, false, true, GROK_WEEKLY_LIMIT_PANE).await;
+
+    // Force `requeue_provider_limit`'s UPDATE to fail with a SQLite error
+    // while `get_execution` and `launched_driver_slug` continue to succeed.
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_exec_update_for_requeue_test \
+             BEFORE UPDATE ON work_runs \
+             BEGIN \
+                 SELECT RAISE(ABORT, 'injected requeue db failure'); \
+             END;",
+        )
+        .unwrap();
+
+    let probe_id = state.queue_probe(run_id.clone(), "follow-up check".to_owned(), false);
+    let outcome = dispatch_probe_now(&state, &run_id).await;
+    assert_eq!(
+        outcome,
+        app::ProbeDispatchOutcome::RequeuedAfterFailure,
+        "claimed probe must be returned to the pending queue when requeue hits a DB error"
+    );
+    assert_eq!(
+        state.probe_lifecycle_state(&probe_id),
+        Some(ProbeDeliveryState::Queued),
+        "probe lifecycle must revert to Queued, not Dropped or Abandoned"
+    );
+    assert!(
+        state.has_pending_probe(&run_id),
+        "probe must remain in the pending queue for retry"
+    );
+    assert!(
+        state.work_db.get_execution(&run_id).unwrap().status.is_live(),
+        "execution must stay live on DB error"
+    );
+    assert!(
+        state.work_db.list_attention_items(&run_id).unwrap().is_empty(),
+        "no undelivered-probe attention should be filed while the probe is kept pending"
+    );
+}

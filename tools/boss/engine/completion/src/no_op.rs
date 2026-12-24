@@ -584,12 +584,19 @@ impl WorkerCompletionHandler {
         self.build_wait_tracker.forget(&execution.id);
         self.background_children_tracker.forget(&execution.id);
         self.hold_registry.release(&execution.id);
-        self.probe_queuer.drop_engine_probes_for_provider_limit(
-            &execution.id,
-            "worker stopped by provider limit; execution requeued",
-        );
-        self.probe_queuer
-            .clear_pending_probes(&execution.id, "worker stopped by provider limit; execution requeued");
+        if self
+            .feature_flags
+            .is_enabled(crate::feature_flags::PROVIDER_LIMIT_PANE_AND_NUDGE_REQUEUE_FLAG)
+        {
+            let probe_detail = if exhausted {
+                "worker stopped by provider limit; retry budget exhausted"
+            } else {
+                "worker stopped by provider limit; execution requeued"
+            };
+            self.probe_queuer
+                .drop_engine_probes_for_provider_limit(&execution.id, probe_detail);
+            self.probe_queuer.clear_pending_probes(&execution.id, probe_detail);
+        }
         crate::structured_output::clear_all(&self.structured_output_dir, &execution.id);
         self.finish_worker_teardown(
             &execution.id,
@@ -711,7 +718,7 @@ impl WorkerCompletionHandler {
             }
             self.probe_queuer.drop_engine_probes_for_provider_limit(
                 &execution.id,
-                "worker stopped by provider limit; execution requeued",
+                "worker stopped by provider limit; progression run failed",
             );
             return Some(self.finalize_progression(&execution, Some(&detail)).await);
         }

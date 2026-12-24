@@ -256,7 +256,11 @@ pub(super) struct PaneDeliveryDiagnostics {
     /// `#{pane_current_command}`.
     pub(super) foreground_command: Option<String>,
     pub(super) activity: Option<WorkerActivity>,
-    /// The last lines of the visible pane, where a composer is drawn.
+    /// The raw unclipped `capture_pane` output, for classifiers that need
+    /// the bottom of the pane intact.
+    pub(super) pane_capture: Option<String>,
+    /// The last lines of the visible pane, clipped for logs and attention
+    /// bodies.
     pub(super) pane_tail: Option<String>,
 }
 
@@ -906,11 +910,8 @@ impl ServerState {
             .await
             .ok()
             .filter(|command| !command.is_empty());
-        diagnostics.pane_tail = tmux
-            .capture_pane(&session_name)
-            .await
-            .ok()
-            .and_then(|text| pane_tail(&text));
+        diagnostics.pane_capture = tmux.capture_pane(&session_name).await.ok();
+        diagnostics.pane_tail = diagnostics.pane_capture.as_deref().and_then(pane_tail);
         diagnostics
     }
 
