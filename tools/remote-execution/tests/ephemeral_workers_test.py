@@ -464,7 +464,11 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
 
     def test_hub_rollout_tolerates_spot_eviction_never_probes_spot_and_allows_env_retirement(self):
         fleet = copy.deepcopy(self.prod_fleet)
-        fleet["ephemeral_hosts"] = copy.deepcopy(self.ephemeral_specs)
+        # The hub admits only Spot workers that hub.json5 names in spot_hosts.
+        fleet["ephemeral_hosts"] = [
+            {"name": name, "platform": "linux-x86_64", "tier": "spot", "slots": 16}
+            for name in ("horza", "balveda")
+        ]
 
         version = "39001-" + "e" * 40
         binaries = self.root / "bins"
@@ -527,7 +531,6 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
         # and drop horza after hub restart to prove Spot eviction does not fail hub deploy.
         empiricist = next(h for h in fleet["hosts"] if h["name"] == "empiricist")
         anaplian = next(h for h in fleet["hosts"] if h["name"] == "anaplian")
-        # The hub admits only Spot workers that hub.json5 names in spot_hosts.
         spot1 = self._spot_row("horza", slots=16, idx=401)
         static_subset = [
             self._static_row(empiricist, idx=1, tier="local"),
@@ -574,9 +577,11 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
             sleep_fn=lambda _: None,
         )
         with patch.object(hub_install.subprocess, "run", side_effect=record_probe), \
-             contextlib.redirect_stdout(io.StringIO()):
+             contextlib.redirect_stdout(io.StringIO()) as deploy_stdout:
             inst.deploy()
 
+        # An unapproved name is also skipped by probes, so require the approved path.
+        self.assertNotIn("unapproved spot worker connected", deploy_stdout.getvalue())
         probed_hosts = {cmd[2] for cmd in probed}
         self.assertEqual(probed_hosts, {"empiricist", "anaplian"})
         self.assertNotIn("horza", probed_hosts)
