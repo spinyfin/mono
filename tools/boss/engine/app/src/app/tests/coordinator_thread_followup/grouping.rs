@@ -121,11 +121,11 @@ async fn a_turn_whose_agent_opened_a_thread_is_still_placed_in_its_conversation(
     };
     let flag = boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG;
     state.feature_flags.set(flag, false).unwrap();
-    let off = Tracker::default().collect(&state, &attribution, &history, &[], now);
+    let off = Tracker::default().collect(&state, &attribution, &history, now);
     assert!(off.turns.is_empty(), "the kill switch restores the old selection");
 
     state.feature_flags.set(flag, true).unwrap();
-    let work = Tracker::default().collect(&state, &attribution, &history, &[], now);
+    let work = Tracker::default().collect(&state, &attribution, &history, now);
     assert_eq!(work.turns.len(), 1);
     // The archived turn is dated by the seeded history, not the import above.
     run(&state, work_for(&product, &turns[1])).await;
