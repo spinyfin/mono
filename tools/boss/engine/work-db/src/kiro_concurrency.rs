@@ -311,6 +311,9 @@ pub struct BedrockConcurrencyStatus {
 pub struct BedrockThrottleUpdate {
     pub status: BedrockConcurrencyStatus,
     pub limit_changed: bool,
+    /// Whether this sample added active time or requests to the step-up window
+    /// (including when doing so completed the window).
+    pub progress_recorded: bool,
 }
 
 /// Lower the cap by `step` from live occupancy, and at least `step` below
@@ -667,9 +670,10 @@ fn apply_bedrock_step_down(
     next != before
 }
 
-/// Fold one sample into `state`. Returns whether anything has to be stored and
-/// whether the limit changed. The resume point is stored even for a sample that
-/// earns no progress, so a later engine does not count it either.
+/// Fold one sample into `state`. Returns whether anything has to be stored,
+/// whether the limit changed, and whether probe progress was recorded. The
+/// resume point is stored even for a sample that earns no progress, so a later
+/// engine does not count it either.
 fn apply_bedrock_activity(
     state: &mut StoredBedrockLimit,
     config: &BedrockConcurrencyConfig,
@@ -677,7 +681,7 @@ fn apply_bedrock_activity(
     db_occupancy: u32,
     now: i64,
     request_confirmed: bool,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let before = state.clone();
     if sample.counted_through_ms.is_some() {
         state.counted_through_ms = sample.counted_through_ms;
@@ -685,16 +689,16 @@ fn apply_bedrock_activity(
     if let Some(evidence) = sample.storm_evidence.as_deref() {
         let occupancy = db_occupancy.max(sample.active_occupancy).max(1);
         let limit_changed = apply_bedrock_step_down(state, config, occupancy, evidence, now);
-        return (true, limit_changed);
+        return (true, limit_changed, false);
     }
     if sample.storm_active {
         state.reset_probe("a throttling storm is active");
-        return (*state != before, false);
+        return (*state != before, false, false);
     }
     // Activity-gated invariant: idle wall-clock time or under-saturated
     // execution (occupancy != limit) never advances step-up probing.
     if sample.active_occupancy != state.limit {
-        return (*state != before, false);
+        return (*state != before, false, false);
     }
     state.probe.probe_active_ms = state.probe.probe_active_ms.saturating_add(sample.active_ms);
     state.probe.probe_admitted_requests = state
@@ -708,9 +712,10 @@ fn apply_bedrock_activity(
 
     if request_confirmed && state.probe.is_time_without_requests() {
         state.reset_probe("the window had active time but no requests");
-        return (*state != before, false);
+        return (*state != before, false, false);
     }
 
+    let progress_recorded = sample.active_ms > 0 || sample.admitted_requests > 0 || sample.throttled_attempts > 0;
     let min_active_ms = config.step_up_min_active_secs.saturating_mul(1000);
     let mut limit_changed = false;
     if state.probe.probe_active_ms >= min_active_ms
@@ -729,32 +734,41 @@ fn apply_bedrock_activity(
         limit_changed = next != state.limit;
         // Reset after every completed window so a later clean period after AWS
         // loosens account limits is not poisoned by an older noisy window.
-        if limit_changed {
-            state.reset_probe("the window completed and raised the limit");
-            state.limit = next;
-        } else {
-            log_window_without_step_up(state, config, qualifies);
-            state.probe = BedrockProbeWindow::default();
-        }
+        log_completed_window(state, config, next, qualifies);
+        state.probe = BedrockProbeWindow::default();
+        state.limit = next;
     }
-    (*state != before, limit_changed)
+    (*state != before, limit_changed, progress_recorded)
 }
 
-/// Explain a completed probe window that left the limit alone.
-fn log_window_without_step_up(state: &StoredBedrockLimit, config: &BedrockConcurrencyConfig, qualifies: bool) {
+/// Log one completed probe window with its counts and step-up decision.
+fn log_completed_window(
+    state: &StoredBedrockLimit,
+    config: &BedrockConcurrencyConfig,
+    next_limit: u32,
+    qualifies: bool,
+) {
     let admitted = state.probe.probe_admitted_requests;
     let throttled = state.probe.probe_throttled_attempts;
     let share = throttled as f64 * 100.0 / admitted.saturating_add(throttled).max(1) as f64;
+    let decision = if next_limit != state.limit {
+        "raised the limit"
+    } else if qualifies {
+        "already at the maximum"
+    } else {
+        "too many requests throttled"
+    };
     tracing::info!(
-        limit = state.limit,
+        previous_limit = state.limit,
+        limit = next_limit,
         max_limit = config.max_limit,
         active_secs = state.probe.probe_active_ms / 1000,
         admitted_requests = admitted,
         throttled_attempts = throttled,
         throttled_percent = %format_args!("{share:.1}"),
         required_below_percent = %format_args!("{:.1}", f64::from(config.step_up_max_throttled_bps) / 100.0),
-        reason = if qualifies { "already at the maximum" } else { "too many requests throttled" },
-        "Bedrock step-up window completed without raising the limit"
+        decision,
+        "Bedrock step-up window completed"
     );
 }
 
@@ -1235,13 +1249,14 @@ impl WorkDb {
             return Ok(BedrockThrottleUpdate {
                 status: bedrock_snapshot(&state, &config, occupancy, false),
                 limit_changed: false,
+                progress_recorded: false,
             });
         }
         if let Some(discarded) = &discarded {
             discarded.log();
         }
         let before_limit = state.limit;
-        let (changed, limit_changed) = apply_bedrock_activity(
+        let (changed, limit_changed, progress_recorded) = apply_bedrock_activity(
             &mut state,
             &config,
             sample,
@@ -1270,6 +1285,7 @@ impl WorkDb {
         Ok(BedrockThrottleUpdate {
             status: bedrock_snapshot(&state, &config, occupancy, true),
             limit_changed,
+            progress_recorded,
         })
     }
 }

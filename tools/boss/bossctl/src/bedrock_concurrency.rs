@@ -68,6 +68,9 @@ fn render(setting: &BedrockMaxWorkersSetting, live: Option<&BedrockConcurrencyLi
         lines.push("Adaptive concurrency is off: the current limit is pinned at 1.".to_owned());
     } else if live.limit < setting.max_workers {
         lines.push(step_rule(live));
+        if let Some(progress) = live.progress_line() {
+            lines.push(progress);
+        }
     }
     if live.occupancy > live.limit {
         lines.push("Workers above the limit keep running; new Bedrock admissions are held.".to_owned());
@@ -149,6 +152,32 @@ mod tests {
         assert_eq!(json["limit"], 1);
         assert_eq!(json["occupancy"], 2);
         assert!(json.get("last_signal").is_none(), "{json}");
+    }
+
+    #[test]
+    fn plain_text_renders_growing_window_progress_until_limit_reaches_maximum() {
+        let mut cap = live(1, 1, true);
+        cap.probe_active_secs = Some(480);
+        cap.probe_admitted_requests = Some(37);
+        cap.probe_throttled_attempts = Some(3);
+        cap.step_up_min_active_secs = Some(1800);
+        cap.step_up_min_admitted_requests = Some(100);
+        cap.step_up_max_throttled_bps = Some(1500);
+        cap.next_limit = Some(2);
+        let text = render(&SETTING, Some(&cap), false).unwrap();
+        assert!(
+            text.contains("Next increase, to 2: 22 more active minutes and 63 more requests."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Throttled so far: 7.50% (must stay under 15%)."),
+            "{text}"
+        );
+
+        let mut at_max = cap;
+        at_max.limit = 2;
+        let max_text = render(&SETTING, Some(&at_max), false).unwrap();
+        assert!(!max_text.contains("Next increase"), "{max_text}");
     }
 
     #[test]

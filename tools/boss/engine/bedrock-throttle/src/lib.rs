@@ -93,6 +93,9 @@ const CLOCK_SLACK_MS: i64 = 1_000;
 const PROBE_FLUSH_INTERVAL_MS: u64 = 30_000;
 /// Response-count threshold that also triggers an immediate probe flush.
 const PROBE_FLUSH_MIN_RESPONSES: u64 = 20;
+/// Request duration after which zero recorded step-up progress is reported
+/// once per run.
+pub const ZERO_PROGRESS_WARN_AFTER_MS: i64 = 3 * 60 * 1_000;
 /// Upper bound on bytes consumed from one sidecar per poll.
 const MAX_READ_BYTES: usize = 1 << 20;
 
@@ -229,27 +232,71 @@ struct Sample {
     streak: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, bon::Builder)]
+#[builder(on(String, into))]
 struct RunTail {
     path: PathBuf,
+    #[builder(default)]
     cursor: raw::Cursor,
     /// Bytes of a line still awaiting its newline.
+    #[builder(default)]
     partial: Vec<u8>,
     /// Backoffs in flight, keyed by [`ThrottleEvent::call_id`].
+    #[builder(default)]
     retries: HashMap<String, ActiveRetry>,
     /// Responses up to here were counted before this tail was opened.
     counted_through_ms: Option<i64>,
+    /// Last non-`NotFound` error reported for this sidecar, so each distinct
+    /// failure is emitted once instead of on every sweep.
+    reported_read_error: Option<String>,
+    /// Highest byte length observed on an unreadable sidecar or `usage.jsonl`
+    /// fallback so ongoing requests are still noticed when sidecar reads fail.
+    #[builder(default)]
+    observed_external_bytes: u64,
+    first_request_ms: Option<i64>,
+    latest_request_ms: Option<i64>,
+    #[builder(default)]
+    active_ms_since_first_request: u64,
+    #[builder(default)]
+    observed_requests: u64,
+    #[builder(default)]
+    counted_requests: u64,
+    #[builder(default)]
+    recorded_progress: bool,
+    #[builder(default)]
+    zero_progress_logged: bool,
 }
 
 impl RunTail {
     fn new(path: PathBuf, counted_through_ms: Option<i64>) -> Self {
-        Self {
-            path,
-            counted_through_ms,
-            cursor: raw::Cursor::default(),
-            partial: Vec::new(),
-            retries: HashMap::new(),
+        Self::builder()
+            .path(path)
+            .maybe_counted_through_ms(counted_through_ms)
+            .build()
+    }
+
+    fn note_external_request_bytes(&mut self, now_ms: i64, bytes: u64) {
+        if bytes > self.observed_external_bytes {
+            self.observed_external_bytes = bytes;
+            self.first_request_ms.get_or_insert(now_ms);
+            self.latest_request_ms = Some(self.latest_request_ms.map_or(now_ms, |prev| prev.max(now_ms)));
         }
+    }
+
+    fn pending_zero_progress_check(&self, now_ms: i64) -> bool {
+        if self.recorded_progress || self.zero_progress_logged {
+            return false;
+        }
+        let Some(first_ms) = self.first_request_ms else {
+            return false;
+        };
+        let elapsed_ms = now_ms.saturating_sub(first_ms);
+        if elapsed_ms < ZERO_PROGRESS_WARN_AFTER_MS {
+            return false;
+        }
+        let request_span_ms = self.latest_request_ms.unwrap_or(first_ms).saturating_sub(first_ms);
+        request_span_ms >= ZERO_PROGRESS_WARN_AFTER_MS
+            || self.active_ms_since_first_request >= u64::try_from(ZERO_PROGRESS_WARN_AFTER_MS).unwrap_or(0)
     }
 
     /// Whether a response still has to be counted for the limiter. Without a
@@ -278,18 +325,62 @@ impl RunTail {
 struct Tails {
     live: HashMap<String, RunTail>,
     /// Vanished runs awaiting their one final read.
-    retiring: Vec<RunTail>,
+    retiring: Vec<(String, RunTail)>,
+}
+
+/// Non-`NotFound` error encountered while reading a run's throttle sidecar,
+/// emitted once per distinct error string on that run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BedrockSidecarReadError {
+    pub run_id: String,
+    pub path: PathBuf,
+    pub error: String,
+}
+
+/// Buffered or unconfirmed probe progress discarded inside
+/// [`BedrockThrottleMonitor`] before reaching `work-db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscardedBedrockProgress {
+    pub occupancy: u32,
+    pub active_ms: u64,
+    pub admitted_requests: u64,
+    pub throttled_attempts: u64,
+    pub reason: &'static str,
+}
+
+/// One-shot diagnostic emitted when a live Bedrock worker has made requests
+/// for at least [`ZERO_PROGRESS_WARN_AFTER_MS`] while zero step-up progress
+/// has been recorded for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZeroProgressRunDiagnostic {
+    pub run_id: String,
+    pub elapsed_secs: u64,
+    pub observed_requests: u64,
+    pub counted_requests: u64,
+    pub reason: String,
 }
 
 /// Result of one [`BedrockThrottleMonitor::poll_for_concurrency`] pass.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct BedrockThrottlePoll {
+    #[builder(default)]
     pub retries: Vec<(String, Option<ActiveRetry>)>,
+    #[builder(default)]
     pub storming: bool,
     /// Concurrency probe or storm observation ready to fold into `work-db`.
     /// `None` while healthy probe progress is still buffering below the flush
     /// interval or while an already-reported storm continues without change.
     pub concurrency_sample: Option<boss_engine_storage_values::BedrockActivitySample>,
+    /// Runs whose activity contributed to `concurrency_sample`.
+    #[builder(default)]
+    pub sample_runs: Vec<String>,
+    /// Buffered or unconfirmed probe progress discarded during this poll.
+    #[builder(default)]
+    pub discarded_progress: Vec<DiscardedBedrockProgress>,
+    /// New non-`NotFound` sidecar read failures observed during this poll.
+    #[builder(default)]
+    pub sidecar_errors: Vec<BedrockSidecarReadError>,
 }
 
 /// Progress at one occupancy that has not been handed over yet.
@@ -301,6 +392,8 @@ struct PendingProbe {
     unconfirmed_ms: u64,
     /// Responses up to here are in `activity` or were counted before it.
     counted_through_ms: i64,
+    /// Run ids represented in `activity` or `unconfirmed_ms`.
+    runs: HashSet<String>,
 }
 
 impl PendingProbe {
@@ -314,9 +407,10 @@ impl PendingProbe {
             || self.activity.admitted.saturating_add(self.activity.throttled) >= PROBE_FLUSH_MIN_RESPONSES
     }
 
-    fn add(&mut self, activity: Activity, counted_through_ms: i64) {
+    fn add(&mut self, activity: Activity, counted_through_ms: i64, contributing_runs: &HashSet<String>) {
         self.unconfirmed_ms = self.unconfirmed_ms.saturating_add(activity.active_ms);
         self.activity.occupancy = activity.occupancy;
+        self.runs.extend(contributing_runs.iter().cloned());
         if !activity.has_requests() {
             return;
         }
@@ -333,27 +427,36 @@ impl PendingProbe {
     }
 
     /// Hand over the confirmed progress while the same runs keep executing.
-    fn flush(&mut self) -> Option<boss_engine_storage_values::BedrockActivitySample> {
+    fn flush(
+        &mut self,
+        still_executing: &HashSet<String>,
+    ) -> Option<(boss_engine_storage_values::BedrockActivitySample, Vec<String>)> {
         let occupancy = self.activity.occupancy;
         let unconfirmed_ms = self.unconfirmed_ms;
         let sample = self.finish();
         self.activity.occupancy = occupancy;
         self.unconfirmed_ms = unconfirmed_ms;
+        if unconfirmed_ms > 0 {
+            self.runs.extend(still_executing.iter().cloned());
+        }
         sample
     }
 
     /// Hand over the confirmed progress and drop the rest, because the runs
     /// that were executing changed.
-    fn finish(&mut self) -> Option<boss_engine_storage_values::BedrockActivitySample> {
+    fn finish(&mut self) -> Option<(boss_engine_storage_values::BedrockActivitySample, Vec<String>)> {
         let Self {
             activity,
             counted_through_ms,
+            runs,
             ..
         } = std::mem::take(self);
         if !activity.has_data() {
             return None;
         }
-        Some(
+        let mut sample_runs: Vec<String> = runs.into_iter().collect();
+        sample_runs.sort();
+        Some((
             boss_engine_storage_values::BedrockActivitySample::builder()
                 .active_occupancy(activity.occupancy)
                 .active_ms(activity.active_ms)
@@ -361,7 +464,40 @@ impl PendingProbe {
                 .throttled_attempts(activity.throttled)
                 .counted_through_ms(counted_through_ms)
                 .build(),
-        )
+            sample_runs,
+        ))
+    }
+
+    fn discard(&mut self, reason: &'static str) -> Option<DiscardedBedrockProgress> {
+        let taken = std::mem::take(self);
+        let active_ms = taken.activity.active_ms.saturating_add(taken.unconfirmed_ms);
+        if active_ms == 0 && !taken.activity.has_requests() {
+            return None;
+        }
+        Some(DiscardedBedrockProgress {
+            occupancy: taken.activity.occupancy,
+            active_ms,
+            admitted_requests: taken.activity.admitted,
+            throttled_attempts: taken.activity.throttled,
+            reason,
+        })
+    }
+
+    fn discard_unconfirmed(&mut self, reason: &'static str) -> Option<DiscardedBedrockProgress> {
+        let unconfirmed_ms = std::mem::take(&mut self.unconfirmed_ms);
+        if unconfirmed_ms == 0 {
+            return None;
+        }
+        if !self.activity.has_data() {
+            self.runs.clear();
+        }
+        Some(DiscardedBedrockProgress {
+            occupancy: self.activity.occupancy,
+            active_ms: unconfirmed_ms,
+            admitted_requests: 0,
+            throttled_attempts: 0,
+            reason,
+        })
     }
 }
 
@@ -457,7 +593,10 @@ impl BedrockThrottleMonitor {
             .filter(|(run_id, tail)| !live.iter().any(|(id, path)| id == *run_id && *path == tail.path))
             .map(|(run_id, _)| run_id.clone())
             .collect();
-        retiring.extend(gone.iter().filter_map(|run_id| runs.remove(run_id)));
+        retiring.extend(
+            gone.iter()
+                .filter_map(|run_id| runs.remove(run_id).map(|tail| (run_id.clone(), tail))),
+        );
         for (run_id, path) in live {
             runs.entry(run_id.clone())
                 .or_insert_with(|| RunTail::new(path.clone(), counted_through_ms));
@@ -497,9 +636,94 @@ impl BedrockThrottleMonitor {
     /// Forget every run, window sample and storm. Used when telemetry is
     /// switched off so nothing stale resurfaces when it is switched back on;
     /// responses up to `now_ms` are never counted for the limiter.
-    pub fn reset(&self, now_ms: i64) {
-        *self.inner.lock().expect("bedrock throttle monitor poisoned") = Inner::default();
+    pub fn reset(&self, now_ms: i64) -> Option<DiscardedBedrockProgress> {
+        let discarded = {
+            let mut guard = self.inner.lock().expect("bedrock throttle monitor poisoned");
+            let discarded = guard.probe.pending.discard("Bedrock throttle telemetry was turned off");
+            *guard = Inner::default();
+            discarded
+        };
         self.resume_from(Some(now_ms));
+        discarded
+    }
+
+    /// Record that `work-db` persisted step-up progress for `run_ids`.
+    pub fn note_progress_recorded(&self, run_ids: &[String]) {
+        if run_ids.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock().expect("bedrock throttle monitor poisoned");
+        for run_id in run_ids {
+            if let Some(tail) = guard.tails.live.get_mut(run_id) {
+                tail.recorded_progress = true;
+            }
+        }
+    }
+
+    /// Whether any live run has crossed [`ZERO_PROGRESS_WARN_AFTER_MS`] of
+    /// request activity without recording step-up progress or logging yet.
+    pub fn has_pending_zero_progress_check(&self, now_ms: i64) -> bool {
+        self.inner
+            .lock()
+            .expect("bedrock throttle monitor poisoned")
+            .tails
+            .live
+            .values()
+            .any(|tail| tail.pending_zero_progress_check(now_ms))
+    }
+
+    /// Emit at most one diagnostic per run when a worker has made requests for
+    /// at least [`ZERO_PROGRESS_WARN_AFTER_MS`] while zero step-up progress
+    /// has been recorded for it.
+    pub fn take_zero_progress_diagnostics(
+        &self,
+        now_ms: i64,
+        adaptive_enabled: bool,
+        current_limit: u32,
+        current_occupancy: u32,
+    ) -> Vec<ZeroProgressRunDiagnostic> {
+        let mut guard = self.inner.lock().expect("bedrock throttle monitor poisoned");
+        let storm_active = guard
+            .storm
+            .current
+            .as_ref()
+            .is_some_and(|state| now_ms.saturating_sub(state.last_breach_ms) <= STORM_QUIET_CLEAR_MS);
+        let executing = guard.probe.executing.clone();
+        let mut diagnostics = Vec::new();
+        for (run_id, tail) in &mut guard.tails.live {
+            if !tail.pending_zero_progress_check(now_ms) {
+                continue;
+            }
+            tail.zero_progress_logged = true;
+            let first_ms = tail.first_request_ms.unwrap_or(now_ms);
+            let elapsed_secs = u64::try_from(now_ms.saturating_sub(first_ms) / 1000).unwrap_or(0);
+            let reason = if let Some(error) = &tail.reported_read_error {
+                format!("throttle sidecar could not be read: {error}")
+            } else if tail.observed_requests == 0 {
+                "worker recorded model usage without any throttle-events.jsonl records".to_owned()
+            } else if tail.counted_requests == 0 {
+                "all throttle responses preceded the persisted resume point".to_owned()
+            } else if !adaptive_enabled {
+                "bedrock_adaptive_concurrency is disabled".to_owned()
+            } else if storm_active {
+                "a throttling storm is active".to_owned()
+            } else if !executing.contains(run_id) && tail.active_ms_since_first_request == 0 {
+                "worker was not counted as executing".to_owned()
+            } else if current_occupancy < current_limit {
+                format!("Bedrock occupancy ({current_occupancy}) is below the current limit ({current_limit})")
+            } else {
+                "no probe progress was recorded in the concurrency limiter".to_owned()
+            };
+            diagnostics.push(ZeroProgressRunDiagnostic {
+                run_id: run_id.clone(),
+                elapsed_secs,
+                observed_requests: tail.observed_requests,
+                counted_requests: tail.counted_requests,
+                reason,
+            });
+        }
+        diagnostics.sort_by(|a, b| a.run_id.cmp(&b.run_id));
+        diagnostics
     }
 
     /// Read newly appended records from every tailed run and fold them into
@@ -544,13 +768,23 @@ impl BedrockThrottleMonitor {
         } = &mut *inner;
         let mut breach: Option<(i64, StormReason, u32)> = None;
         let mut counted_runs: Vec<Vec<Response>> = Vec::new();
+        let mut contributing_runs: HashSet<String> = HashSet::new();
+        let mut sidecar_errors: Vec<BedrockSidecarReadError> = Vec::new();
+        let mut discarded_progress: Vec<DiscardedBedrockProgress> = Vec::new();
         let mut latest_ms = now_ms;
         let mut retired = std::mem::take(retiring);
-        for tail in runs.values_mut().chain(retired.iter_mut()) {
+        for (run_id, tail) in runs
+            .iter_mut()
+            .map(|(id, tail)| (id.as_str(), tail))
+            .chain(retired.iter_mut().map(|(id, tail)| (id.as_str(), tail)))
+        {
             let mut counted = Vec::new();
-            for event in read_new_events(tail, *resume_point) {
+            for event in read_new_events(run_id, tail, *resume_point, now_ms, &mut sidecar_errors) {
                 // A clock-skewed record must not outlive the window.
                 let ts_ms = event.ts_ms.min(now_ms);
+                tail.observed_requests = tail.observed_requests.saturating_add(1);
+                tail.first_request_ms = Some(tail.first_request_ms.map_or(ts_ms, |first| first.min(ts_ms)));
+                tail.latest_request_ms = Some(tail.latest_request_ms.map_or(ts_ms, |last| last.max(ts_ms)));
                 window.push_back(Sample {
                     ts_ms,
                     throttled: event.throttled(),
@@ -558,6 +792,7 @@ impl BedrockThrottleMonitor {
                 });
                 latest_ms = latest_ms.max(event.ts_ms);
                 if tail.counts(event.ts_ms, now_ms) {
+                    tail.counted_requests = tail.counted_requests.saturating_add(1);
                     counted.push(Response {
                         ts_ms,
                         status: event.status,
@@ -590,8 +825,14 @@ impl BedrockThrottleMonitor {
                     breach = Some((ts_ms, StormReason::Streak { streak: event.streak }, event.streak));
                 }
             }
+            if tail.observed_requests == 0
+                && let Some(usage_bytes) = regular_file_len(&tail.path.with_file_name("usage.jsonl"))
+            {
+                tail.note_external_request_bytes(now_ms, usage_bytes);
+            }
             tail.retries.retain(|_, retry| !retry.stale(now_ms));
             if !counted.is_empty() {
+                contributing_runs.insert(run_id.to_owned());
                 counted_runs.push(counted);
             }
         }
@@ -649,18 +890,36 @@ impl BedrockThrottleMonitor {
             ));
         }
         let live_runs = u32::try_from(inner.tails.live.len()).unwrap_or(u32::MAX);
+        let prev_tick_ms = inner.probe.clock.last_tick_ms;
+        let was_executing = inner.probe.clock.was_executing;
         let mut executing = HashSet::new();
         for (run_id, tail) in &mut inner.tails.live {
             if is_busy(run_id) {
+                if was_executing
+                    && let Some(prev_ms) = prev_tick_ms
+                    && let Some(first_ms) = tail.first_request_ms
+                {
+                    let delta = now_ms
+                        .saturating_sub(prev_ms.max(first_ms))
+                        .clamp(0, MAX_ACTIVE_TICK_MS);
+                    tail.active_ms_since_first_request = tail
+                        .active_ms_since_first_request
+                        .saturating_add(u64::try_from(delta).unwrap_or(0));
+                }
                 executing.insert(run_id.clone());
             } else {
                 tail.retries.clear();
             }
         }
         let cur_executing = u32::try_from(executing.len()).unwrap_or(u32::MAX);
-        let runs_changed = executing != inner.probe.executing;
-        inner.probe.executing = executing;
         let prev_executing = inner.probe.clock.last_executing_runs;
+        if cur_executing > 0 {
+            contributing_runs.extend(executing.iter().cloned());
+        } else if prev_executing > 0 {
+            contributing_runs.extend(inner.probe.executing.iter().cloned());
+        }
+        let runs_changed = executing != inner.probe.executing;
+        inner.probe.executing = executing.clone();
         let (active_ms_delta, credited_occupancy) = inner.probe.clock.tick(now_ms, cur_executing);
         let activity = if prev_executing == 0 {
             Activity::reconstructed(&counted_runs, cur_executing, now_ms)
@@ -676,30 +935,41 @@ impl BedrockThrottleMonitor {
             inner.probe.counted_through_ms = Some(counted_through_ms);
         }
         let pending = &mut inner.probe.pending;
-        let concurrency_sample = if let Some(evidence) = inner.storm.undelivered.clone() {
-            *pending = PendingProbe::default();
-            Some(
-                boss_engine_storage_values::BedrockActivitySample::builder()
-                    .active_occupancy(cur_executing.max(prev_executing).max(live_runs))
-                    .storm_active(true)
-                    .storm_evidence(evidence)
-                    .counted_through_ms(counted_through_ms)
-                    .build(),
+        let (concurrency_sample, sample_runs) = if let Some(evidence) = inner.storm.undelivered.clone() {
+            if let Some(discarded) = pending.discard("a throttling storm opened") {
+                discarded_progress.push(discarded);
+            }
+            (
+                Some(
+                    boss_engine_storage_values::BedrockActivitySample::builder()
+                        .active_occupancy(cur_executing.max(prev_executing).max(live_runs))
+                        .storm_active(true)
+                        .storm_evidence(evidence)
+                        .counted_through_ms(counted_through_ms)
+                        .build(),
+                ),
+                Vec::new(),
             )
         } else if storming {
-            *pending = PendingProbe::default();
-            None
+            if let Some(discarded) = pending.discard("a throttling storm is active") {
+                discarded_progress.push(discarded);
+            }
+            (None, Vec::new())
         } else {
             let mut emitted = None;
             if request_confirmed && runs_changed && cur_executing > 0 {
                 // A response arriving on the swap poll cannot confirm the departed run.
-                pending.unconfirmed_ms = 0;
+                if let Some(discarded) =
+                    pending.discard_unconfirmed("executing runs changed before a next request confirmed active time")
+                {
+                    discarded_progress.push(discarded);
+                }
             }
             if activity.has_data() {
-                if activity.occupancy != pending.activity.occupancy {
+                if pending.has_data() && activity.occupancy != pending.activity.occupancy {
                     emitted = pending.finish();
                 }
-                pending.add(activity, counted_through_ms);
+                pending.add(activity, counted_through_ms, &contributing_runs);
                 if !request_confirmed {
                     pending.activity.active_ms = pending
                         .activity
@@ -710,16 +980,23 @@ impl BedrockThrottleMonitor {
             }
             if request_confirmed && runs_changed {
                 // A later request cannot vouch for a run that has gone.
-                pending.unconfirmed_ms = 0;
+                if let Some(discarded) =
+                    pending.discard_unconfirmed("executing runs changed before a next request confirmed active time")
+                {
+                    discarded_progress.push(discarded);
+                }
             }
             if emitted.is_none() {
                 if cur_executing == 0 {
                     emitted = pending.finish();
                 } else if pending.has_data() && pending.ready_to_flush() {
-                    emitted = pending.flush();
+                    emitted = pending.flush(&executing);
                 }
             }
-            emitted
+            match emitted {
+                Some((sample, runs)) => (Some(sample), runs),
+                None => (None, Vec::new()),
+            }
         };
         let mut retries: Vec<_> = inner
             .tails
@@ -728,10 +1005,14 @@ impl BedrockThrottleMonitor {
             .map(|(run_id, tail)| (run_id.clone(), tail.retry()))
             .collect();
         retries.sort_by(|a, b| a.0.cmp(&b.0));
+        sidecar_errors.sort_by(|a, b| a.run_id.cmp(&b.run_id));
         BedrockThrottlePoll {
             retries,
             storming,
             concurrency_sample,
+            sample_runs,
+            discarded_progress,
+            sidecar_errors,
         }
     }
 
@@ -773,14 +1054,46 @@ impl BedrockThrottleMonitor {
     }
 }
 
+fn regular_file_len(path: &std::path::Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (!meta.file_type().is_symlink() && meta.is_file()).then_some(meta.len())
+}
+
 /// Read complete lines appended since the last poll. A trailing partial line
 /// is held back until its newline arrives; a truncated or replaced file is
 /// re-read from the start. The sidecar sits in a worker-writable directory, so
 /// it is only read while it is a real file inside that directory. Responses a
 /// re-read repeats, up to `counted_through_ms`, are not counted again.
-fn read_new_events(tail: &mut RunTail, counted_through_ms: Option<i64>) -> Vec<ThrottleEvent> {
-    let Ok(chunk) = raw::read_contained_sync(&tail.path, tail.path.parent(), &tail.cursor, MAX_READ_BYTES) else {
-        return Vec::new();
+fn read_new_events(
+    run_id: &str,
+    tail: &mut RunTail,
+    counted_through_ms: Option<i64>,
+    now_ms: i64,
+    sidecar_errors: &mut Vec<BedrockSidecarReadError>,
+) -> Vec<ThrottleEvent> {
+    let chunk = match raw::read_contained_sync(&tail.path, tail.path.parent(), &tail.cursor, MAX_READ_BYTES) {
+        Ok(chunk) => {
+            tail.reported_read_error = None;
+            chunk
+        }
+        Err(boss_transcript_tail::TailError::Io(ref err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Vec::new();
+        }
+        Err(error) => {
+            let message = error.to_string();
+            if tail.reported_read_error.as_deref() != Some(message.as_str()) {
+                tail.reported_read_error = Some(message.clone());
+                sidecar_errors.push(BedrockSidecarReadError {
+                    run_id: run_id.to_owned(),
+                    path: tail.path.clone(),
+                    error: message,
+                });
+            }
+            if let Some(bytes) = regular_file_len(&tail.path) {
+                tail.note_external_request_bytes(now_ms, bytes);
+            }
+            return Vec::new();
+        }
     };
     tail.cursor = chunk.cursor;
     if chunk.replaced {

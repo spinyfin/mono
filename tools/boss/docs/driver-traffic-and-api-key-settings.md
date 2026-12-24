@@ -402,13 +402,16 @@ engine is down is not counted. Progress also builds up while the limit is
 already at the maximum and is kept when the maximum is raised, but only a
 completed window ever raises the limit.
 
-A window that completes without raising the limit starts again from zero. The
-engine log then has a "Bedrock step-up window completed without raising the
-limit" line with the admitted and throttled requests, the throttled share and
-the reason. When progress is discarded or used up for any other cause, such as
-a throttling storm or a raised limit, the line is "Bedrock step-up window
-reset", with the window's counters and the reason. Both are logged at info,
-which the engine records by default.
+Each completed window logs one "Bedrock step-up window completed" line with its
+active seconds, admitted and throttled requests, throttled share and step-up
+decision ("raised the limit", "already at the maximum", or "too many requests
+throttled"). When partial or buffered progress is discarded before completing a
+window, such as on a throttling storm or when a run ends with unconfirmed time
+after its last request, the engine logs "Bedrock step-up window reset" (or
+"Bedrock buffered probe progress discarded") with the counters and reason. If a
+worker makes requests for several minutes while zero step-up progress is
+recorded for it, the engine logs a warning once for that run naming the reason.
+All are logged at info or warn, which the engine records by default.
 
 So the current limit can stay below the maximum when throttling is heavy.
 When the limiter was designed, 9.4–14.5% of a single worker's requests were

@@ -933,6 +933,17 @@ mod tests {
             let socket_path = dir.path().join("acp.sock");
             let journal_path = dir.path().join("acp-journal.jsonl");
             let usage_jsonl_path = dir.path().join("usage.jsonl");
+            Self::start_at(dir, socket_path, journal_path, usage_jsonl_path, "1.0.0", script).await
+        }
+
+        async fn start_at(
+            dir: tempfile::TempDir,
+            socket_path: PathBuf,
+            journal_path: PathBuf,
+            usage_jsonl_path: PathBuf,
+            agent_version: &'static str,
+            script: Vec<ScriptedTurn>,
+        ) -> Self {
             let listener = UnixListener::bind(&socket_path).expect("bind fake host socket");
             let state = Arc::new(StdMutex::new(HostState {
                 seq: 0,
@@ -1019,7 +1030,7 @@ mod tests {
                                         "id": id,
                                         "result": {
                                             "protocolVersion": 1,
-                                            "agentInfo": { "name": "fake-acp", "version": "1.0.0" },
+                                            "agentInfo": { "name": "fake-acp", "version": agent_version },
                                             "agentCapabilities": {
                                                 "sessionCapabilities": { "close": {} }
                                             }

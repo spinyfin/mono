@@ -30,6 +30,17 @@ fn execution_has_ended(work_db: &WorkDb, run_id: &str) -> bool {
         .is_ok_and(|execution| execution.status.is_terminal())
 }
 
+fn log_discarded_progress(discarded: &boss_bedrock_throttle::DiscardedBedrockProgress) {
+    tracing::info!(
+        occupancy = discarded.occupancy,
+        active_secs = discarded.active_ms / 1000,
+        admitted_requests = discarded.admitted_requests,
+        throttled_attempts = discarded.throttled_attempts,
+        reason = discarded.reason,
+        "Bedrock buffered probe progress discarded"
+    );
+}
+
 impl ServerState {
     /// One sweep; `was_storming` carries the last published storm verdict.
     pub(super) async fn sweep_bedrock_throttle(self: &Arc<Self>, was_storming: &mut bool) {
@@ -52,7 +63,9 @@ impl ServerState {
         let work_db = self.work_db.clone();
         let (retries, storming, limit_changed) = tokio::task::spawn_blocking(move || {
             if !enabled {
-                monitor.reset(now_ms);
+                if let Some(discarded) = monitor.reset(now_ms) {
+                    log_discarded_progress(&discarded);
+                }
                 return (Vec::new(), false, false);
             }
             if monitor.needs_resume_point() {
@@ -74,14 +87,30 @@ impl ServerState {
                 |id| executing.iter().any(|busy| busy == id),
                 request_confirmed,
             );
+            for sidecar_error in &poll.sidecar_errors {
+                tracing::warn!(
+                    run_id = %sidecar_error.run_id,
+                    path = %sidecar_error.path.display(),
+                    error = %sidecar_error.error,
+                    "failed to read Bedrock worker throttle sidecar"
+                );
+            }
+            for discarded in &poll.discarded_progress {
+                log_discarded_progress(discarded);
+            }
             let mut limit_changed = false;
+            let mut observed_status = None;
             if adaptive_enabled && let Some(sample) = poll.concurrency_sample {
                 match work_db.observe_bedrock_throttle(&sample, now_epoch_s) {
                     Ok(update) => {
                         limit_changed = update.limit_changed;
+                        if update.progress_recorded {
+                            monitor.note_progress_recorded(&poll.sample_runs);
+                        }
                         if sample.storm_evidence.is_some() && update.status.adaptive_enabled {
                             monitor.mark_storm_consumed();
                         }
+                        observed_status = Some(update.status);
                     }
                     Err(error) => {
                         tracing::warn!(
@@ -89,6 +118,23 @@ impl ServerState {
                             "failed to record bedrock throttle telemetry for concurrency limiter"
                         );
                     }
+                }
+            }
+            if monitor.has_pending_zero_progress_check(now_ms) {
+                let (limit, occupancy) = observed_status
+                    .or_else(|| work_db.bedrock_concurrency_status().ok())
+                    .map_or((1, 0), |status| (status.limit, status.occupancy));
+                for stalled in monitor.take_zero_progress_diagnostics(now_ms, adaptive_enabled, limit, occupancy) {
+                    tracing::warn!(
+                        run_id = %stalled.run_id,
+                        elapsed_secs = stalled.elapsed_secs,
+                        observed_requests = stalled.observed_requests,
+                        counted_requests = stalled.counted_requests,
+                        limit,
+                        occupancy,
+                        reason = %stalled.reason,
+                        "Bedrock worker recorded zero step-up progress after making requests"
+                    );
                 }
             }
             (poll.retries, poll.storming, limit_changed)
