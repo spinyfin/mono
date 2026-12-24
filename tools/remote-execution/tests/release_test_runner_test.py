@@ -1,0 +1,109 @@
+"""Exercise diagnostics through a pipe, including a child killed while stalled."""
+
+import io
+import os
+import queue
+import subprocess
+import sys
+import threading
+import unittest
+from unittest.mock import patch
+
+import release_test_runner as runner
+
+
+class RunnerTests(unittest.TestCase):
+    def test_killed_case_is_named_and_dumped_before_process_exit(self):
+        child = subprocess.Popen(
+            [sys.executable, "-B", __file__, "--stalled-fixture"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True,
+        )
+        lines = queue.Queue()
+
+        def read():
+            for line in child.stdout:
+                lines.put(line)
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        output = ""
+        try:
+            while "RELEASE_TEST_TIMING stacks_end" not in output:
+                output += lines.get(timeout=10)
+            self.assertIsNone(child.poll(), "diagnostics must not end the stalled test")
+            self.assertIn("start test=__main__.StalledFixture.test_waiting_for_input", output)
+            self.assertIn("test=__main__.StalledFixture.test_waiting_for_input", output)
+            self.assertIn("load_average=", output)
+            self.assertIn("case_elapsed_seconds=", output)
+            self.assertIn("in test_waiting_for_input", output)
+            self.assertIn("in background_wait", output)
+            self.assertNotIn("finish test=", output)
+            self.assertEqual(output.count("RELEASE_TEST_TIMING stacks_begin"), 1)
+            # Model the executor killing the child. There must already be a
+            # complete diagnostic on the pipe, not in an exit-time buffer.
+            child.kill()
+            child.wait(timeout=5)
+            self.assertNotEqual(child.returncode, 0)
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+            reader.join(timeout=5)
+            child.stdin.close()
+            child.stdout.close()
+
+    def test_timings_survive_redirects_and_fake_clock_and_include_cleanup(self):
+        output = io.StringIO()
+        diagnostic = runner.Diagnostics(output)
+
+        class Case(unittest.TestCase):
+            def test_case(self):
+                self.addCleanup(lambda: output.write("cleanup\n"))
+
+        result = runner.TimingResult(io.StringIO(), False, 0, diagnostics=diagnostic)
+        with patch("time.monotonic", return_value=-100), patch("sys.stderr", io.StringIO()):
+            Case("test_case").run(result)
+        self.assertTrue(result.wasSuccessful())
+        text = output.getvalue()
+        self.assertLess(text.index("start test="), text.index("cleanup"))
+        self.assertLess(text.index("cleanup"), text.index("finish test="))
+        self.assertRegex(text, r"finish test=.* elapsed_seconds=\d+\.\d+")
+        self.assertIsNone(diagnostic.active)
+
+    def test_failure_remains_a_failure(self):
+        child = subprocess.run(
+            [sys.executable, "-B", __file__, "--failed-fixture"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(child.returncode, 0)
+        self.assertIn("FAILED (failures=1)", child.stderr)
+        self.assertIn("start test=__main__.FailedFixture.test_failure", child.stderr)
+        self.assertIn("finish test=__main__.FailedFixture.test_failure", child.stderr)
+        self.assertNotIn("stacks_begin", child.stderr)
+
+
+if __name__ == "__main__":
+    mode = sys.argv.pop() if len(sys.argv) > 1 else None
+    if mode == "--stalled-fixture":
+        class StalledFixture(unittest.TestCase):
+            def test_waiting_for_input(self):
+                def background_wait():
+                    threading.Event().wait()
+                threading.Thread(target=background_wait, daemon=True).start()
+                # Redirected stderr and a frozen test clock must not hide the
+                # watchdog output or prevent it from firing.
+                with patch("sys.stderr", io.StringIO()), patch("time.monotonic", return_value=0):
+                    os.read(sys.stdin.fileno(), 1)
+
+        sys.argv.append("StalledFixture")
+        runner.main(module=__name__, dump_after=0.1)
+    elif mode == "--failed-fixture":
+        class FailedFixture(unittest.TestCase):
+            def test_failure(self):
+                self.fail("intentional fixture failure")
+
+        sys.argv.append("FailedFixture")
+        runner.main(module=__name__)
+    else:
+        unittest.main()
