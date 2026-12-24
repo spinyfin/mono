@@ -131,8 +131,8 @@ async fn root_project_rpc_and_work_notices_reach_live_pushes_and_filtered_histor
                 {
                     upserted_thread = Some(row.clone());
                 }
-                if saw_tags && upserted_thread.is_some() {
-                    return upserted_thread.unwrap();
+                if saw_tags && let Some(row) = upserted_thread.take() {
+                    return row;
                 }
             }
         }
