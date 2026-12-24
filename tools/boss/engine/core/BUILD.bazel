@@ -149,6 +149,7 @@ rust_binary(
     edition = "2024",
     stamp = 0,
     visibility = [
+        "//tools/boss/app-ios/ClientKit:__pkg__",
         "//tools/boss/app-macos:__pkg__",
         "//tools/boss/installer:__pkg__",
     ],

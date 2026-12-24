@@ -61,3 +61,36 @@ macos_unit_test(
     target_compatible_with = ["@platforms//os:macos"],
     deps = [":boss_client_kit_tests_lib"],
 )
+
+swift_library(
+    name = "boss_client_integration_tests_lib",
+    testonly = True,
+    srcs = glob(["Tests/BossClientIntegrationTests/**/*.swift"]),
+    copts = [
+        "-swift-version",
+        "6",
+    ],
+    module_name = "BossClientIntegrationTests",
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":boss_client_kit",
+        "//tools/boss/protocol-client:client_v1_swift_proto",
+        "@swiftpkg_grpc_swift_2//:GRPCCore",
+        "@swiftpkg_grpc_swift_nio_transport//:GRPCNIOTransportHTTP2Posix",
+        "@swiftpkg_grpc_swift_protobuf//:GRPCProtobuf",
+    ],
+)
+
+macos_unit_test(
+    name = "live_engine_grpc_integration_tests",
+    size = "medium",
+    data = [
+        "//tools/boss/bossctl",
+        "//tools/boss/engine/core:engine_fixture_test",
+    ],
+    env = XCODE_TEST_ENV,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [":boss_client_integration_tests_lib"],
+)

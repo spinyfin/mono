@@ -216,6 +216,21 @@ final class CoordinatorChatViewModel {
 
     var composerError: String? { composers[selected]?.error }
 
+    /// Inserts a contextual prompt into the active composer without dropping
+    /// any text the user has already typed.
+    func prefillDraft(_ text: String) {
+        let addition = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !addition.isEmpty else { return }
+        let existing = draft
+        if existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            draft = text
+        } else if existing.hasSuffix("\n") {
+            draft = existing + text
+        } else {
+            draft = existing + "\n" + text
+        }
+    }
+
     private var trimmedDraft: String {
         draft.trimmingCharacters(in: .whitespacesAndNewlines)
     }

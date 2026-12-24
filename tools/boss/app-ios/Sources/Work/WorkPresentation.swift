@@ -1,0 +1,161 @@
+import BossClientKit
+import BossClientProtocol
+import Foundation
+import GRPCCore
+import Observation
+import SwiftUI
+
+/// Presentation helpers shared by the read-only work list rows and detail sheet.
+enum WorkPresentation {
+    enum BadgeTone: Equatable, Sendable {
+        case neutral
+        case info
+        case positive
+        case warning
+        case negative
+
+        var color: Color {
+            switch self {
+            case .neutral: .secondary
+            case .info: .blue
+            case .positive: .green
+            case .warning: .orange
+            case .negative: .red
+            }
+        }
+    }
+
+    struct StatusBadge: Equatable, Sendable {
+        let label: String
+        let systemImage: String
+        let tone: BadgeTone
+    }
+
+    /// Formats a card or work-item short id as `#123`. Returns `nil` when unset or zero.
+    static func shortIDLabel(_ shortID: UInt64?) -> String? {
+        guard let shortID, shortID > 0 else { return nil }
+        return "#\(shortID)"
+    }
+
+    /// Parses a PR URL only when it uses `http` or `https` with a host.
+    static func safeWebURL(_ raw: String?) -> URL? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+            let components = URLComponents(string: trimmed),
+            let scheme = components.scheme?.lowercased(),
+            scheme == "http" || scheme == "https",
+            let host = components.host, !host.isEmpty
+        else { return nil }
+        return components.url
+    }
+
+    /// Compact pull request label, e.g. `PR #42` for GitHub URLs or `View PR`.
+    static func prLinkLabel(_ raw: String?) -> String {
+        guard let url = safeWebURL(raw) else { return "View PR" }
+        let parts = url.pathComponents
+        if let pullIndex = parts.firstIndex(of: "pull"),
+            pullIndex + 1 < parts.count,
+            let number = Int(parts[pullIndex + 1])
+        {
+            return "PR #\(number)"
+        }
+        return "View PR"
+    }
+
+    /// Compact CI status badge for `NavigatorCard.ciStatus`.
+    static func ciBadge(_ raw: String) -> StatusBadge? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return nil }
+        switch value.lowercased() {
+        case "passing", "success", "green", "passed":
+            return StatusBadge(label: "CI passing", systemImage: "checkmark.circle.fill", tone: .positive)
+        case "failing", "failure", "failed", "error", "red":
+            return StatusBadge(label: "CI failing", systemImage: "xmark.octagon.fill", tone: .negative)
+        case "running", "pending", "in_progress", "queued", "yellow":
+            return StatusBadge(label: "CI running", systemImage: "clock.fill", tone: .warning)
+        case "cancelled", "canceled", "skipped", "neutral":
+            return StatusBadge(label: "CI \(value.lowercased())", systemImage: "minus.circle", tone: .neutral)
+        default:
+            return StatusBadge(label: "CI: \(value)", systemImage: "circle.dotted", tone: .neutral)
+        }
+    }
+
+    /// Compact merge readiness badge for `NavigatorCard.mergeReadiness`.
+    static func mergeBadge(_ raw: String) -> StatusBadge? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return nil }
+        let lower = value.lowercased()
+        if lower == "mergeable" || lower.contains("ready to merge") {
+            return StatusBadge(label: value, systemImage: "arrow.triangle.merge", tone: .positive)
+        }
+        if lower.contains("conflict") || lower.contains("blocked") || lower.contains("dirty") {
+            return StatusBadge(label: value, systemImage: "exclamationmark.triangle.fill", tone: .negative)
+        }
+        if lower.contains("pending") || lower.contains("waiting") || lower.contains("review")
+            || lower.contains("unstable")
+        {
+            return StatusBadge(label: value, systemImage: "hourglass", tone: .warning)
+        }
+        return StatusBadge(label: value, systemImage: "arrow.triangle.branch", tone: .info)
+    }
+
+    /// Friendly display label for `NavigatorSection`.
+    static func sectionLabel(_ section: Boss_Client_V1_NavigatorSection) -> String? {
+        switch section {
+        case .working: "In Progress"
+        case .ready: "Ready to Merge"
+        case .unspecified, .UNRECOGNIZED: nil
+        }
+    }
+
+    /// Compact elapsed duration string from a Unix epoch millisecond timestamp.
+    static func elapsedLabel(startedAtMs: UInt64?, now: Date = Date()) -> String? {
+        guard let startedAtMs, startedAtMs > 0 else { return nil }
+        let started = Date(timeIntervalSince1970: Double(startedAtMs) / 1000)
+        let seconds = max(0, Int(now.timeIntervalSince(started)))
+        if seconds < 60 { return "\(seconds)s" }
+        let minutes = seconds / 60
+        if minutes < 60 { return "\(minutes)m" }
+        let hours = minutes / 60
+        let remainingMinutes = minutes % 60
+        if hours < 24 {
+            return remainingMinutes == 0 ? "\(hours)h" : "\(hours)h \(remainingMinutes)m"
+        }
+        let days = hours / 24
+        let remainingHours = hours % 24
+        return remainingHours == 0 ? "\(days)d" : "\(days)d \(remainingHours)h"
+    }
+
+    /// Short contextual prompt inserted into the coordinator chat composer.
+    static func askCoordinatorPrompt(
+        title: String,
+        shortID: UInt64?,
+        workItemID: String,
+        prURL: String?
+    ) -> String {
+        let prefix = shortIDLabel(shortID).map { "\($0) " } ?? ""
+        var summary = "About \(prefix)\"\(title)\" (\(workItemID))"
+        if let pr = safeWebURL(prURL) {
+            summary += " (\(pr.absoluteString))"
+        }
+        return "\(summary): "
+    }
+
+    /// Friendly error message for `GetWorkItem` failures.
+    static func describe(_ error: any Error) -> String {
+        guard let rpc = error as? RPCError else {
+            return "Could not load work item details."
+        }
+        switch rpc.code {
+        case .notFound:
+            return "This work item is no longer available."
+        case .unavailable, .resourceExhausted, .deadlineExceeded:
+            return "Could not reach the engine."
+        case .unauthenticated, .permissionDenied:
+            return "This iPhone is no longer authorized to view this work item."
+        default:
+            return rpc.message.isEmpty ? "Could not load work item details." : rpc.message
+        }
+    }
+}

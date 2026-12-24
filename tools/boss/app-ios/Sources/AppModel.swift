@@ -5,8 +5,8 @@ import GRPCCore
 import Observation
 import SwiftUI
 
-/// Owns pairing, the Keychain session, the live engine-status stream and the
-/// coordinator chat.
+/// Owns pairing, the Keychain session, the live engine-status stream, the
+/// coordinator chat and the read-only board stream.
 @MainActor
 @Observable
 final class AppModel {
@@ -32,6 +32,8 @@ final class AppModel {
     private(set) var statusStore: StreamStore<EngineStatusProjection>?
     /// The chat of the current session. It dials nothing until a view shows it.
     private(set) var chat: CoordinatorChatViewModel?
+    /// The read-only board stream of the current session. It dials nothing until a work tab shows it.
+    private(set) var board: WorkBoardViewModel?
     var connectionStatus: StreamStatus { statusStore?.status ?? .idle }
     var engineStatus: Boss_Client_V1_EngineStatus? {
         connectionStatus == .live ? statusStore?.projection.latest : nil
@@ -48,6 +50,7 @@ final class AppModel {
     @ObservationIgnored private let runWatch: Bool
     @ObservationIgnored private let watch: StreamStore<EngineStatusProjection>.Subscribe?
     @ObservationIgnored private let chatTransport: (any CoordinatorChatTransport)?
+    @ObservationIgnored private let boardTransport: (any BoardTransport)?
     @ObservationIgnored private var channel: BossChannelManager?
     /// Watches the network path for as long as the session lasts.
     @ObservationIgnored private var pathMonitorTask: Task<Void, Never>?
@@ -64,7 +67,8 @@ final class AppModel {
         },
         runWatch: Bool = true,
         watch: StreamStore<EngineStatusProjection>.Subscribe? = nil,
-        chatTransport: (any CoordinatorChatTransport)? = nil
+        chatTransport: (any CoordinatorChatTransport)? = nil,
+        boardTransport: (any BoardTransport)? = nil
     ) {
         self.store = store
         self.identity = identity
@@ -74,6 +78,7 @@ final class AppModel {
         self.runWatch = runWatch
         self.watch = watch
         self.chatTransport = chatTransport
+        self.boardTransport = boardTransport
     }
 
     /// Bundle version sent in Handshake and RedeemPairingToken.
@@ -155,6 +160,8 @@ final class AppModel {
         statusStore = nil
         chat?.stop()
         chat = nil
+        board?.stop()
+        board = nil
         try? store.delete()
         screen = .pairing
         switch reason {
@@ -183,6 +190,7 @@ final class AppModel {
             await channel?.disconnect()
             resumeStatusStream()
             chat?.resume()
+            board?.resume()
         }
     }
 
@@ -250,11 +258,15 @@ final class AppModel {
         chat = CoordinatorChatViewModel(
             deviceID: credentials.deviceID,
             transport: chatTransport ?? LiveCoordinatorChatTransport(channel: channel))
+        board?.stop()
+        board = WorkBoardViewModel(
+            transport: boardTransport ?? LiveBoardTransport(channel: channel))
         guard runWatch else { return }
         pathMonitorTask = Task { [weak self] in
             await channel.reconnectOnNetworkPathChanges {
                 self?.resumeStatusStream()
                 self?.chat?.resume()
+                self?.board?.resume()
             }
         }
         run(stream, generation: generation)

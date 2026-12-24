@@ -90,7 +90,8 @@ final class SimulatorCapture {
             redeem: redeemHandler,
             runWatch: needsWatch,
             watch: needsWatch ? watch : nil,
-            chatTransport: chatTransport
+            chatTransport: chatTransport,
+            boardTransport: FixtureBoardTransport()
         )
     }
 
@@ -192,6 +193,7 @@ final class SimulatorCapture {
                 var status = Boss_Client_V1_EngineStatus()
                 status.health = .healthy
                 status.engineVersion = "0.0.0-dev"
+                status.products = FixtureBoardTransport.fixtureProducts
                 _ = await deliver(status)
                 try await Task.sleep(for: .seconds(3600))
             }
