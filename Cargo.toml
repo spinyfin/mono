@@ -21,6 +21,7 @@ members = [
   "tools/boss/agent-host",
   "tools/boss/backoff",
   "tools/boss/cli",
+  "tools/boss/cli-capture",
   "tools/boss/comment_anchor",
   "tools/boss/client",
   "tools/boss/engine-handoff",

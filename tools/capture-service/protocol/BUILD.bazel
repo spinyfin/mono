@@ -25,6 +25,7 @@ rust_library(
     visibility = [
         "//tools/boss/capture-client:__pkg__",
         "//tools/boss/cli:__pkg__",
+        "//tools/boss/cli-capture:__pkg__",
         "//tools/boss/engine/capture:__pkg__",
         "//tools/capture-service:__pkg__",
         "//tools/capture-service/runner:__pkg__",

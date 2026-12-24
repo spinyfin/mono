@@ -480,6 +480,7 @@ dependencies = [
  "base64 0.22.1",
  "bon",
  "boss-build-info",
+ "boss-cli-capture",
  "boss-client",
  "boss-deterministic-resolvers",
  "boss-editorial",
@@ -619,6 +620,23 @@ dependencies = [
  "tokio",
  "tracing",
  "wiremock",
+]
+
+[[package]]
+name = "boss-cli-capture"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bon",
+ "boss-protocol",
+ "capture-protocol",
+ "git-utils",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -97,9 +97,6 @@ pub(crate) use serde::Serialize;
 mod attach;
 mod buildkite_release;
 mod capture;
-mod capture_download;
-mod capture_local;
-mod capture_source;
 mod ci;
 mod context;
 mod pr;
@@ -265,6 +262,15 @@ pub(crate) enum CliError {
         message: String,
     },
     Internal(anyhow::Error),
+}
+
+impl From<boss_cli_capture::CaptureError> for CliError {
+    fn from(err: boss_cli_capture::CaptureError) -> Self {
+        match err {
+            boss_cli_capture::CaptureError::Exit { code, message } => Self::Exit { code, message },
+            boss_cli_capture::CaptureError::Internal(err) => Self::internal(err),
+        }
+    }
 }
 
 impl CliError {

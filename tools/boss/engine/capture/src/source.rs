@@ -14,7 +14,7 @@ use std::{
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: usize = capture_protocol::source::MAX_MANIFEST_BYTES;
 pub(crate) const MAX_UPLOAD_BYTES: u64 = capture_protocol::source::MAX_OVERLAY_BYTES;
 pub(crate) const MAX_PENDING_UPLOADS: usize = 8;
 const MAX_UPLOAD_CHUNKS: usize = 4096;

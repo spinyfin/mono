@@ -9,6 +9,7 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 bon = { workspace = true }
 boss-build-info = { path = "../build-info" }
+boss-cli-capture = { path = "../cli-capture" }
 boss-client = { path = "../client" }
 boss-deterministic-resolvers = { path = "../engine/deterministic-resolvers" }
 boss-editorial = { path = "../engine/editorial" }

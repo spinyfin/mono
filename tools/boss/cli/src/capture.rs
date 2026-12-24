@@ -26,21 +26,15 @@ use serde_json::{Value, json};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use uuid::Uuid;
 
-use crate::capture_download::{self, Partial, Published};
-use crate::capture_local::{self, LocalJob, Runner};
-use crate::capture_source::{Overlay, Resolved, SourceRequest, Workspace};
 use crate::data::{WorkerClient, connect_for_work};
 use crate::propose::parse_wait_duration_secs;
 use crate::{CliError, OutputMode, RunContext};
-
-pub(crate) const EXIT_INVALID: u8 = 2;
-pub(crate) const EXIT_SOURCE: u8 = 3;
-pub(crate) const EXIT_BUILD: u8 = 4;
-pub(crate) const EXIT_CAPTURE: u8 = 5;
-pub(crate) const EXIT_UNAVAILABLE: u8 = 6;
-pub(crate) const EXIT_CONFIG: u8 = 7;
-pub(crate) const EXIT_INCOMPLETE: u8 = 8;
-pub(crate) const EXIT_CANCELLED: u8 = 130;
+use boss_cli_capture::download::{self as capture_download, Partial, Published, ResultChunkClient};
+use boss_cli_capture::local::{self as capture_local, LocalJob, Runner};
+use boss_cli_capture::source::{Overlay, Resolved, SourceRequest, Workspace};
+use boss_cli_capture::{
+    EXIT_BUILD, EXIT_CANCELLED, EXIT_CAPTURE, EXIT_CONFIG, EXIT_INCOMPLETE, EXIT_INVALID, EXIT_SOURCE, EXIT_UNAVAILABLE,
+};
 
 const BOSS_PROFILE: &str = include_str!(env!("BOSS_CAPTURE_PROFILE"));
 
@@ -49,11 +43,11 @@ const MAX_BUILD_SECS: u64 = 2 * 60 * 60;
 const MAX_CAPTURE_SECS: u64 = 10 * 60;
 const WATCH_MS: u64 = 30_000;
 const HEARTBEAT: Duration = Duration::from_secs(30);
-/// How long Ctrl-C waits for the service to confirm cancellation and cleanup.
 /// How long past a wait deadline an engine reply is still accepted.
 const REPLY_GRACE: Duration = Duration::from_secs(5);
 /// The least time a finished job's results get to download.
 const MIN_DOWNLOAD: Duration = Duration::from_secs(10);
+/// How long Ctrl-C waits for the service to confirm cancellation and cleanup.
 const CANCEL_ACK: Duration = Duration::from_secs(15);
 const MAX_WATCH_FAILURES: u32 = 3;
 const SERVICE_LOG: &str = "capture.log";
@@ -425,10 +419,10 @@ async fn by<T>(until: Instant, reply: impl Future<Output = T>) -> Option<T> {
 }
 
 /// The wait deadline passed with the job unfinished.
-fn stopped_waiting(state: CaptureJobState, id: &str) -> CliError {
+fn stopped_waiting(state: CaptureJobState, id: &str, custom_out_dir: Option<&Path>) -> CliError {
+    let wait_cmd = capture_download::wait_command(id, custom_out_dir);
     let message = format!(
-        "stopped waiting while the job was {}. It was not cancelled: `boss capture wait {id}` or \
-         `boss capture cancel {id}`",
+        "stopped waiting while the job was {}. It was not cancelled: `{wait_cmd}` or `boss capture cancel {id}`",
         state_name(state)
     );
     if state == CaptureJobState::Accepted {
@@ -445,13 +439,14 @@ fn stopped_waiting(state: CaptureJobState, id: &str) -> CliError {
 }
 
 /// The engine never answered a submission.
-fn unanswered_submission(id: &str) -> CliError {
+fn unanswered_submission(id: &str, custom_out_dir: Option<&Path>) -> CliError {
+    let wait_cmd = capture_download::wait_command(id, custom_out_dir);
     fail(
         EXIT_INCOMPLETE,
         format!(
             "the engine did not answer within the wait timeout, so it cannot tell whether the request was \
              accepted. Nothing was resubmitted or cancelled: check `boss capture status {id}`, then \
-             `boss capture wait {id}` or `boss capture cancel {id}`"
+             `{wait_cmd}` or `boss capture cancel {id}`"
         ),
     )
 }
@@ -569,13 +564,28 @@ fn unix_ms() -> u64 {
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
+/// Adapter exposing `WorkerClient` through `boss_cli_capture::download::ResultChunkClient`.
+struct WorkerChunkClient<'a>(&'a mut WorkerClient);
+
+impl ResultChunkClient for WorkerChunkClient<'_> {
+    async fn send_request(&mut self, request: &FrontendRequest) -> anyhow::Result<FrontendEvent> {
+        self.0.send_request(request).await
+    }
+}
+
 /// The output directory and the manifest kept in it.
 struct Session {
     dir: PathBuf,
     manifest: Value,
+    custom_out_dir: Option<PathBuf>,
+    /// When true, leave an existing manifest written for a different request
+    /// (such as a local fallback sharing the unavailable request's directory)
+    /// untouched on disk.
+    preserve_existing: bool,
 }
 
 impl Session {
+    #[cfg(test)]
     fn open(
         workspace: &Path,
         dir: PathBuf,
@@ -584,8 +594,37 @@ impl Session {
         requested: Value,
         resolved: Value,
     ) -> Result<Self, CliError> {
+        Self::open_with_options(
+            workspace,
+            dir,
+            request_ids,
+            request_id,
+            requested,
+            resolved,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_options(
+        workspace: &Path,
+        dir: PathBuf,
+        request_ids: &[&str],
+        request_id: &str,
+        requested: Value,
+        resolved: Value,
+        custom_out_dir: Option<PathBuf>,
+        preserve_other_request: bool,
+    ) -> Result<Self, CliError> {
         capture_download::prepare(workspace, &dir, request_ids)?;
-        let manifest = json!({
+        let earlier = capture_download::read_manifest(&dir);
+        let preserve_existing = preserve_other_request
+            && earlier
+                .as_ref()
+                .and_then(|value| value["request_id"].as_str())
+                .is_some_and(|existing| existing != request_id);
+        let mut manifest = json!({
             "request_id": request_id,
             "cli_version": env!("CARGO_PKG_VERSION"),
             "requested": requested,
@@ -596,8 +635,23 @@ impl Session {
             "artifacts": [],
             "timings": {"submitted_unix_ms": unix_ms()},
         });
-        capture_download::write_manifest(&dir, &manifest)?;
-        Ok(Self { dir, manifest })
+        if !preserve_existing
+            && let Some(version) = earlier
+                .as_ref()
+                .filter(|value| value["request_id"].as_str() == Some(request_id))
+                .and_then(|value| value.get("runner_version"))
+        {
+            manifest["runner_version"] = version.clone();
+        }
+        if !preserve_existing {
+            capture_download::write_manifest(&dir, &manifest)?;
+        }
+        Ok(Self {
+            dir,
+            manifest,
+            custom_out_dir,
+            preserve_existing,
+        })
     }
 
     fn observe(&mut self, job: &CaptureJobView) {
@@ -616,7 +670,9 @@ impl Session {
         self.manifest["timings"]["finished_unix_ms"] = json!(unix_ms());
         self.manifest["timings"]["elapsed_ms"] = json!(progress.started.elapsed().as_millis() as u64);
         self.manifest["timings"]["phases"] = json!(progress.phases);
-        capture_download::write_manifest(&self.dir, &self.manifest)?;
+        if !self.preserve_existing {
+            capture_download::write_manifest(&self.dir, &self.manifest)?;
+        }
         if matches!(ctx.output_mode, OutputMode::Json) {
             println!(
                 "{}",
@@ -654,29 +710,35 @@ impl Files<'_> {
         artifact: &CaptureArtifact,
         dir: &Path,
         save_as: &str,
+        custom_out_dir: Option<&Path>,
     ) -> Result<Published, CliError> {
         match self {
             Self::Engine { client, run_id } => {
-                capture_download::fetch(client, run_id, request_id, artifact, dir, save_as).await
+                let mut adapter = WorkerChunkClient(client);
+                Ok(
+                    capture_download::fetch(&mut adapter, run_id, request_id, artifact, dir, save_as, custom_out_dir)
+                        .await?,
+                )
             }
             Self::Local { files, .. } => {
                 let bytes = std::fs::read(files.join(&artifact.name)).map_err(CliError::internal)?;
                 let mut partial = Partial::begin(dir, save_as)?;
                 partial.write(&bytes)?;
-                partial.publish(artifact)
+                Ok(partial.publish(artifact)?)
             }
         }
     }
 }
 
 /// Save a finished job's complete artifacts and truncated logs and decide how the command ends.
-/// `outputs` are the images the plan declared, when known.
+/// `outputs` is `Some(list)` when the plan's declared PNG names are known, or
+/// `None` when recovering via `wait` without the original manifest.
 async fn finish(
     session: &mut Session,
     mut files: Files<'_>,
     job: &CaptureJobView,
     phase: Option<&str>,
-    outputs: &[String],
+    outputs: Option<&[String]>,
 ) -> Result<(), CliError> {
     session.observe(job);
     let mut saved = Vec::new();
@@ -684,6 +746,7 @@ async fn finish(
     let mut transfer_error = None;
     let phase = job.phase.as_deref().or(phase);
     let request_id = &job.request_id;
+    let custom_out_dir = session.custom_out_dir.as_deref().map(Path::to_path_buf);
     // Where to look next: the engine tracks only the jobs it submitted.
     let (local, recheck) = match &files {
         Files::Engine { .. } => (false, format!("Check `boss capture status {request_id}`")),
@@ -710,7 +773,16 @@ async fn finish(
                 records.push(json!({"name": save_as, "complete": false}));
                 continue;
             }
-            match files.fetch(&job.request_id, artifact, &session.dir, save_as).await {
+            match files
+                .fetch(
+                    &job.request_id,
+                    artifact,
+                    &session.dir,
+                    save_as,
+                    custom_out_dir.as_deref(),
+                )
+                .await
+            {
                 Ok(published) => {
                     records.push(json!({
                         "name": save_as,
@@ -757,16 +829,32 @@ async fn finish(
             if let Some(error) = transfer_error {
                 return Err(error);
             }
-            let have = |name: &str| saved.iter().any(|(saved, _)| saved == name);
-            let mut missing: Vec<&str> = outputs.iter().map(String::as_str).filter(|name| !have(name)).collect();
-            if outputs.is_empty() && !saved.iter().any(|(name, _)| name.ends_with(".png")) {
-                missing.push("any PNG");
-            }
-            if !missing.is_empty() {
-                return Err(fail(
-                    EXIT_CAPTURE,
-                    format!("the job reported success without {}{see_logs}", missing.join(", ")),
-                ));
+            match outputs {
+                Some(outputs) => {
+                    let have = |name: &str| saved.iter().any(|(saved, _)| saved == name);
+                    let mut missing: Vec<&str> =
+                        outputs.iter().map(String::as_str).filter(|name| !have(name)).collect();
+                    if outputs.is_empty() && !saved.iter().any(|(name, _)| name.ends_with(".png")) {
+                        missing.push("any PNG");
+                    }
+                    if !missing.is_empty() {
+                        return Err(fail(
+                            EXIT_CAPTURE,
+                            format!("the job reported success without {}{see_logs}", missing.join(", ")),
+                        ));
+                    }
+                }
+                None => {
+                    return Err(fail(
+                        EXIT_INCOMPLETE,
+                        format!(
+                            "the job succeeded, but the expected output images could not be verified because \
+                             {} has no request manifest. If the capture used `--out-dir`, re-run \
+                             `boss capture wait {request_id} --out-dir <original-dir>`{see_logs}",
+                            session.dir.display()
+                        ),
+                    ));
+                }
             }
             if !job.cleanup_verified {
                 return Err(unclean());
@@ -837,9 +925,10 @@ impl Follow<'_> {
         progress: &mut Progress,
         mut job: CaptureJobView,
         states: &[String],
-        outputs: &[String],
+        outputs: Option<&[String]>,
     ) -> Result<(), CliError> {
         let id = job.request_id.clone();
+        let wait_cmd = capture_download::wait_command(&id, session.custom_out_dir.as_deref());
         let mut failures = 0;
         loop {
             progress.job(&job, states);
@@ -849,7 +938,7 @@ impl Follow<'_> {
             }
             let remaining = self.deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(stopped_waiting(job.state, &id));
+                return Err(stopped_waiting(job.state, &id, session.custom_out_dir.as_deref()));
             }
             let request = FrontendRequest::CaptureWatch {
                 run_id: self.run_id.to_owned(),
@@ -870,7 +959,7 @@ impl Follow<'_> {
             };
             let next = tokio::select! {
                 next = by(self.deadline + REPLY_GRACE, step) => {
-                    next.ok_or_else(|| stopped_waiting(job.state, &id))?
+                    next.ok_or_else(|| stopped_waiting(job.state, &id, session.custom_out_dir.as_deref()))?
                 }
                 _ = self.interrupted.recv() => {
                     return Err(cancel_after_interrupt(self.ctx, self.run_id, &id).await);
@@ -887,7 +976,7 @@ impl Follow<'_> {
                     if failures >= MAX_WATCH_FAILURES {
                         return Err(fail(
                             EXIT_INCOMPLETE,
-                            format!("lost track of the job: {error}. Retry `boss capture wait {id}`"),
+                            format!("lost track of the job: {error}. Retry `{wait_cmd}`"),
                         ));
                     }
                 }
@@ -905,12 +994,12 @@ impl Follow<'_> {
             result = by(until, finish(session, files, &job, phase, outputs)) => result.unwrap_or_else(|| {
                 Err(fail(
                     EXIT_INCOMPLETE,
-                    format!("the capture finished but its results did not arrive in time; run `boss capture wait {id}`"),
+                    format!("the capture finished but its results did not arrive in time; run `{wait_cmd}`"),
                 ))
             }),
             _ = self.interrupted.recv() => Err(fail(
                 EXIT_CANCELLED,
-                format!("download interrupted after the capture finished; run `boss capture wait {id}`"),
+                format!("download interrupted after the capture finished; run `{wait_cmd}`"),
             )),
         }
     }
@@ -929,6 +1018,7 @@ async fn wait(
     let ids = [id.as_str()];
     let dir = capture_download::output_dir(&workspace.root, &cwd, out_dir, &id, &ids)?;
     let deadline = Instant::now() + Duration::from_secs(wait_timeout.unwrap_or(MAX_WAIT_SECS).min(MAX_WAIT_SECS));
+    let wait_cmd = capture_download::wait_command(&id, out_dir);
     let (client, job) = by(deadline + REPLY_GRACE, async {
         let mut client = connect(ctx).await?;
         let request = FrontendRequest::CaptureStatus {
@@ -944,13 +1034,21 @@ async fn wait(
             EXIT_INCOMPLETE,
             format!(
                 "the engine did not answer within the wait timeout. The job was not cancelled: \
-                 `boss capture wait {id}` or `boss capture cancel {id}`"
+                 `{wait_cmd}` or `boss capture cancel {id}`"
             ),
         )
     })??;
     // Keep what the submitting command recorded about the request.
-    let earlier = capture_download::read_manifest(&dir).unwrap_or_default();
-    let requested = earlier["requested"].clone();
+    let earlier = capture_download::read_manifest(&dir);
+    let earlier_for_id = earlier
+        .as_ref()
+        .filter(|value| value["request_id"].as_str() == Some(id.as_str()));
+    let requested = earlier_for_id
+        .map(|value| value["requested"].clone())
+        .unwrap_or(Value::Null);
+    let resolved = earlier_for_id
+        .map(|value| value["resolved"].clone())
+        .unwrap_or(Value::Null);
     let strings = |value: &Value| -> Vec<String> {
         value
             .as_array()
@@ -959,8 +1057,23 @@ async fn wait(
             .filter_map(|item| item.as_str().map(str::to_owned))
             .collect()
     };
-    let (states, outputs) = (strings(&requested["states"]), strings(&requested["outputs"]));
-    let mut session = Session::open(&workspace.root, dir, &ids, &id, requested, earlier["resolved"].clone())?;
+    let states = strings(&requested["states"]);
+    let outputs = requested.get("outputs").and_then(Value::as_array).map(|items| {
+        items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    });
+    let mut session = Session::open_with_options(
+        &workspace.root,
+        dir,
+        &ids,
+        &id,
+        requested,
+        resolved,
+        out_dir.map(Path::to_path_buf),
+        true,
+    )?;
     let mut progress = Progress::new(ctx.quiet, &id);
     let follow = Follow {
         ctx,
@@ -970,7 +1083,7 @@ async fn wait(
         deadline,
     };
     let result = follow
-        .complete(&mut session, &mut progress, job, &states, &outputs)
+        .complete(&mut session, &mut progress, job, &states, outputs.as_deref())
         .await;
     session.close(ctx, &progress, result)
 }
@@ -1032,6 +1145,7 @@ struct Submission {
     request_id: String,
     after_unavailable: Option<String>,
     dir: PathBuf,
+    custom_out_dir: Option<PathBuf>,
     timeouts: Timeouts,
     requested: Value,
 }
@@ -1117,6 +1231,7 @@ impl Submission {
             .request_id(request_id)
             .maybe_after_unavailable(after_unavailable)
             .dir(dir)
+            .maybe_custom_out_dir(args.out_dir.clone())
             .timeouts(timeouts)
             .requested(requested)
             .build())
@@ -1151,13 +1266,15 @@ impl Submission {
             "source": self.source,
             "tree_digest": self.resolved.overlay.as_ref().map(|overlay| &overlay.digest),
         });
-        Session::open(
+        Session::open_with_options(
             &self.workspace.root,
             self.dir.clone(),
             &ids,
             &self.request_id,
             self.requested.clone(),
             resolved,
+            self.custom_out_dir.clone(),
+            false,
         )
     }
 }
@@ -1218,7 +1335,7 @@ async fn remote(
         loop {
             tokio::select! {
                 response = &mut pending => break response,
-                _ = &mut expired => return Err(unanswered_submission(id)),
+                _ = &mut expired => return Err(unanswered_submission(id, session.custom_out_dir.as_deref())),
                 _ = heartbeat.tick() => progress.phase("waiting for host"),
                 _ = interrupted.recv() => {
                     // Until the engine has recorded the request there is
@@ -1259,7 +1376,7 @@ async fn remote(
                 };
                 let answer = by(deadline + REPLY_GRACE, client.send_request(&status))
                     .await
-                    .ok_or_else(|| unanswered_submission(id))?;
+                    .ok_or_else(|| unanswered_submission(id, session.custom_out_dir.as_deref()))?;
                 let known = !matches!(
                     answer,
                     Ok(FrontendEvent::CaptureRefused { refusal }) if refusal.code == CaptureRefusalCode::Unauthorized
@@ -1288,7 +1405,7 @@ async fn remote(
             progress,
             job,
             &submission.plan.states,
-            &submission.plan.outputs,
+            Some(&submission.plan.outputs),
         )
         .await
 }
@@ -1311,7 +1428,7 @@ async fn local_fallback(ctx: &RunContext, run_id: &str, submission: Submission) 
         Ok::<_, CliError>(client.send_request(&submission.request(run_id, None)).await)
     })
     .await
-    .ok_or_else(|| unanswered_submission(&id))??
+    .ok_or_else(|| unanswered_submission(&id, submission.custom_out_dir.as_deref()))??
     .map_err(|error| {
         fail(
             EXIT_CONFIG,
@@ -1352,8 +1469,10 @@ async fn local_fallback(ctx: &RunContext, run_id: &str, submission: Submission) 
         .revision(&submission.resolved.commit_sha)
         .plan_json(&plan_json)
         .outputs(&submission.plan.outputs)
-        .deadline(Duration::from_secs(
-            submission.timeouts.build + submission.timeouts.capture * states,
+        .deadline(capture_local::job_deadline(
+            submission.timeouts.build,
+            submission.timeouts.capture,
+            states,
         ))
         .build_deadline(Duration::from_secs(submission.timeouts.build))
         .build();
@@ -1370,12 +1489,12 @@ async fn local_fallback(ctx: &RunContext, run_id: &str, submission: Submission) 
                         files: run.files.path(),
                         job_root: &run.job_root,
                     };
-                    finish(&mut session, files, &run.job, None, &submission.plan.outputs).await
+                    finish(&mut session, files, &run.job, None, Some(&submission.plan.outputs)).await
                 }
-                Err(error) => Err(error),
+                Err(error) => Err(error.into()),
             }
         }
-        Err(error) => Err(error),
+        Err(error) => Err(error.into()),
     };
     session.close(ctx, &progress, result)
 }
@@ -1480,7 +1599,7 @@ mod tests {
                 files: &workspace,
                 job_root: Path::new("/service/jobs/job"),
             };
-            let error = finish(&mut session, files, &job, None, &[]).await;
+            let error = finish(&mut session, files, &job, None, Some(&[])).await;
             // Success without any PNG is reported before the cleanup state.
             let message = match error {
                 Err(error) => error.to_string(),
@@ -1501,5 +1620,78 @@ mod tests {
             let error = build_plan(&args.submit, Path::new("/")).unwrap_err();
             assert!(matches!(error, CliError::Exit { code: EXIT_INVALID, .. }), "{error}");
         }
+    }
+
+    #[test]
+    fn wait_session_preserves_an_earlier_manifest_for_a_different_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(temp.path()).unwrap();
+        let dir = workspace.join("out");
+        let unavailable = "11111111-1111-4111-8111-111111111111";
+        let fallback = "22222222-2222-4222-8222-222222222222";
+        capture_download::prepare(&workspace, &dir, &[fallback, unavailable]).unwrap();
+        let original = json!({
+            "request_id": fallback,
+            "runner_version": "1.2.3",
+            "requested": {"after_unavailable": unavailable},
+            "artifacts": [{"name": "default.png", "complete": true}],
+        });
+        capture_download::write_manifest(&dir, &original).unwrap();
+
+        let session = Session::open_with_options(
+            &workspace,
+            dir.clone(),
+            &[unavailable],
+            unavailable,
+            Value::Null,
+            Value::Null,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(session.preserve_existing);
+        assert_eq!(capture_download::read_manifest(&dir).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn wait_without_known_outputs_refuses_to_exit_zero() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(temp.path()).unwrap();
+        let dir = workspace.join("out");
+        let mut session = Session::open(&workspace, dir, &["job"], "job", Value::Null, Value::Null).unwrap();
+        let job = CaptureJobView::builder()
+            .cleanup_verified(true)
+            .cursor(0_u64)
+            .fallback_eligible(false)
+            .request_id("job")
+            .state(CaptureJobState::Succeeded)
+            .build();
+        let files = Files::Local {
+            files: &workspace,
+            job_root: Path::new("/service/jobs/job"),
+        };
+        let error = finish(&mut session, files, &job, None, None).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CliError::Exit {
+                    code: EXIT_INCOMPLETE,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains("--out-dir"), "{error}");
+    }
+
+    #[test]
+    fn stopped_waiting_hint_includes_custom_out_dir() {
+        let error = stopped_waiting(CaptureJobState::Building, "req-1", Some(Path::new("shots/out")));
+        assert!(
+            error
+                .to_string()
+                .contains("boss capture wait req-1 --out-dir shots/out"),
+            "{error}"
+        );
     }
 }
