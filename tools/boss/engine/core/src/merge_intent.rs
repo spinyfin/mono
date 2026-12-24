@@ -374,6 +374,7 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
     let unchanged = approved == current;
     let started = remediation.ci_fixes > 0
         || remediation.conflict_resolutions > 0
+        || remediation.base_updates > 0
         || has_review_fix
         || (unchanged && facts.head_reapproved);
     let fixes = started && facts.head_accounted_for;
@@ -1462,6 +1463,10 @@ async fn remerge(
     };
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     if merge_transient_retry_enabled() && !db.merge_retry_due(&intent.id, now)? {
+        return Ok(None);
+    }
+    // An old base is brought up to date first; the request keeps waiting.
+    if executor.hold_before_submit(candidate, &head).await {
         return Ok(None);
     }
     db.observe_merge_lifecycle(

@@ -1,0 +1,46 @@
+load("@mono_crates_rs//boss-engine-merge-freshness:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "merge-freshness",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_engine_merge_freshness",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/core:__pkg__",
+    ],
+    deps = [
+        "//tools/boss/engine/storage-values",
+        "//tools/boss/engine/utils",
+        "//tools/boss/engine/work-db",
+        "//tools/boss/gh_telemetry",
+        "//tools/boss/github",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "merge-freshness_test",
+    size = "small",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [
+        "//tools/boss/engine/storage-values",
+        "//tools/boss/engine/utils",
+        "//tools/boss/engine/work-db",
+        "//tools/boss/gh_telemetry",
+        "//tools/boss/github",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

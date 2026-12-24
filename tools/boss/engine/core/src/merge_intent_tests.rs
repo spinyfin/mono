@@ -1,6 +1,8 @@
 use boss_work_db::WorkDbTestCreators;
 #[path = "merge_intent_tests/append_fixes.rs"]
 mod append_fixes;
+#[path = "merge_intent_tests/base_freshness.rs"]
+mod base_freshness;
 
 struct EquivalentReview;
 #[async_trait::async_trait]
@@ -119,6 +121,7 @@ fn fixes(ci_fixes: usize, conflict_resolutions: usize) -> MergeIntentRemediation
         ci_fixes,
         conflict_resolutions,
         review_fix_revisions: 0,
+        base_updates: 0,
     }
 }
 
@@ -202,6 +205,7 @@ fn an_owed_fix_that_is_never_started_asks_owner_rather_than_dropping_silently() 
         ci_fixes: 1,
         conflict_resolutions: 0,
         review_fix_revisions: 0,
+        base_updates: 0,
     };
     let (head, detail) = asked_owner(decide(&intent(Some(APPROVED)), Some(APPROVED), direct(earlier_attempt)));
     assert_eq!(
@@ -324,6 +328,10 @@ struct Fixture {
 /// A chore in review on [`PR`], probed green and mergeable at `head`.
 fn fixture(head: &str) -> Fixture {
     let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
+    fixture_in(db, head)
+}
+
+fn fixture_in(db: WorkDb, head: &str) -> Fixture {
     let product = boss_work_db::test_support::create_test_product_named(&db, "Merge intent");
     let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Ship it");
     db.update_work_item(

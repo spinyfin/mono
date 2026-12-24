@@ -191,9 +191,18 @@ macro_rules! stub_cube_client {
     // the default" convention as rebase_workspace/push_resolution: a double
     // that doesn't script this never makes a network call.
     (@munch $ty:ty [$($acc:tt)*] @verify_deletion_tripwire async fn verify_deletion_tripwire $a:tt -> $r:ty $b:block $($rest:tt)*) => {
-        $crate::stub_cube_client!(@munch $ty [$($acc)* async fn verify_deletion_tripwire $a -> $r $b] @release_workspace $($rest)*);
+        $crate::stub_cube_client!(@munch $ty [$($acc)* async fn verify_deletion_tripwire $a -> $r $b] @pr_head_sha $($rest)*);
     };
     (@munch $ty:ty [$($acc:tt)*] @verify_deletion_tripwire $($rest:tt)*) => {
+        $crate::stub_cube_client!(@munch $ty [$($acc)*] @pr_head_sha $($rest)*);
+    };
+
+    // ── pr_head_sha ─────────────────────────────────────────────────────────
+    // Has a trait default (`None`): unlisted keeps it.
+    (@munch $ty:ty [$($acc:tt)*] @pr_head_sha async fn pr_head_sha $a:tt -> $r:ty $b:block $($rest:tt)*) => {
+        $crate::stub_cube_client!(@munch $ty [$($acc)* async fn pr_head_sha $a -> $r $b] @release_workspace $($rest)*);
+    };
+    (@munch $ty:ty [$($acc:tt)*] @pr_head_sha $($rest:tt)*) => {
         $crate::stub_cube_client!(@munch $ty [$($acc)*] @release_workspace $($rest)*);
     };
 

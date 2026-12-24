@@ -1097,6 +1097,11 @@ async fn serve_scoped(
         }
     }
 
+    // An update interrupted by the restart no longer holds its merge request.
+    if let Err(err) = server_state.work_db.reconcile_stale_merge_freshness_updates() {
+        tracing::error!(?err, "merge freshness recovery sweep failed; continuing");
+    }
+
     post_bind.mark("conflict_ladder_orphan_recovery");
 
     // Production engines copy boss-event into the application-support bin

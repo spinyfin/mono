@@ -1239,6 +1239,23 @@ fn resolve_with_admission_and_note(
             };
             return status(summary, detail, "progress", MergeStep::Boss);
         }
+        let freshness_detail = task
+            .merge_intent
+            .as_ref()
+            .filter(|i| i.is_active())
+            .and_then(|i| i.detail.as_deref());
+        if let Some(updating) =
+            freshness_detail.filter(|d| d.starts_with(crate::merge_freshness::MERGE_FRESHNESS_UPDATING_PREFIX))
+        {
+            return status(
+                "Merge: updating the pull request",
+                updating,
+                "progress",
+                MergeStep::Boss,
+            );
+        }
+        let updated_detail =
+            freshness_detail.filter(|d| d.starts_with(crate::merge_freshness::MERGE_FRESHNESS_UPDATED_PREFIX));
         if let Some(continued) = continued_review_fix_detail {
             return status(
                 "Merge: continued",
@@ -1262,7 +1279,9 @@ fn resolve_with_admission_and_note(
             ),
             _ if task.ci_required_state.as_deref() == Some("in_progress") => status(
                 "Merge: waiting for checks",
-                if held_for_review_fix {
+                if let Some(updated) = updated_detail {
+                    updated
+                } else if held_for_review_fix {
                     "Required checks are running after the review fix. Your merge request is held and will continue automatically if the fix is minor."
                 } else {
                     "Required checks are running. The merge will continue when its requirements are met."

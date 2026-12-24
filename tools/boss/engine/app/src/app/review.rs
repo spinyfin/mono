@@ -632,11 +632,26 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
         .as_ref()
         .and_then(|after| after.rebased_head_sha.as_deref());
     let external_started = std::time::Instant::now();
-    work_db.observe_merge_lifecycle(&work_item_id, MergeLedgerEvent::MergeAttempted, "direct_merge");
-    let result = direct_merge_executor
-        .execute_matching_head(&pr_url, expected_head_sha)
-        .await;
-    let failure_observation = result.as_ref().err().map(|err| {
+    // A click on an old base is recorded as waiting; the poller then updates it.
+    let deferred_head = match after_rebase {
+        None => {
+            direct_merge_executor
+                .defers_for_base_update(&work_item_id, &pr_url)
+                .await
+        }
+        Some(_) => None,
+    };
+    let deferred = deferred_head.is_some();
+    let result = match deferred_head {
+        Some(head_sha) => Err(merge_when_ready::WaitingForChecks { head_sha }.into()),
+        None => {
+            work_db.observe_merge_lifecycle(&work_item_id, MergeLedgerEvent::MergeAttempted, "direct_merge");
+            direct_merge_executor
+                .execute_matching_head(&pr_url, expected_head_sha)
+                .await
+        }
+    };
+    let failure_observation = result.as_ref().err().filter(|_| !deferred).map(|err| {
         let detail = err
             .downcast_ref::<merge_when_ready::MergeFailure>()
             .map(ToString::to_string)

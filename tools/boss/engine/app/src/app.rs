@@ -1978,8 +1978,21 @@ impl ServerState {
         let ci_probe: Arc<dyn MergeProbe> = merge_probe_override
             .unwrap_or_else(|| Arc::new(CommandMergeProbe::new().with_feature_flags(feature_flags.clone())));
         let merge_probe_for_state = ci_probe.clone();
-        let direct_merge_executor_for_state: Arc<dyn merge_when_ready::DirectMergeExecutor> =
-            direct_merge_executor_override.unwrap_or_else(|| Arc::new(merge_when_ready::CommandDirectMergeExecutor));
+        // An injected executor is the whole submission boundary: it stands in
+        // for GitHub, so the freshness gate's GitHub reads do not run around it.
+        let direct_merge_executor_for_state = direct_merge_executor_override.unwrap_or_else(|| {
+            boss_engine_runtime::merge_freshness_wiring::gate_merge_submissions(
+                Arc::new(merge_when_ready::CommandDirectMergeExecutor),
+                boss_engine_runtime::merge_freshness_wiring::MergeFreshnessWiring::builder()
+                    .work_db(work_db.clone())
+                    .publisher(publisher.clone())
+                    .cube_client(cube_client.clone())
+                    .probe(ci_probe.clone())
+                    .feature_flags(feature_flags.clone())
+                    .settings(settings.clone())
+                    .build(),
+            )
+        });
 
         // Create the live per-slot worker registry and the operator-hold
         // registry before the completion handler is built, so the

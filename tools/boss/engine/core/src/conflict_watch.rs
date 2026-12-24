@@ -78,7 +78,7 @@ use boss_feature_flags::ConflictDeferralArm;
 ///
 /// Phase 6 #18 / design Q7: both gates fire on either the conflict
 /// flip or the retire path; "opted out" means leave the row alone.
-fn auto_pr_maintenance_disabled(work_db: &WorkDb, candidate: &PendingMergeCheck, labels: &[String]) -> bool {
+pub(crate) fn auto_pr_maintenance_disabled(work_db: &WorkDb, candidate: &PendingMergeCheck, labels: &[String]) -> bool {
     if pr_labels_opt_out(labels) {
         tracing::debug!(
             work_item_id = %candidate.work_item_id,
@@ -403,19 +403,62 @@ pub async fn rebase_for_ci_failure_merge(
     probe: &PrLifecycleProbe,
     blocked_reason: &str,
 ) -> CiMergeRebaseOutcome {
+    rebase_for_merge(
+        work_db,
+        publisher,
+        cube_client,
+        pr_checker,
+        candidate,
+        probe,
+        MergeRebaseTerms {
+            blocked_reason,
+            refusal: conflict_ladder::WorkspaceRefusal::StopRemediation,
+        },
+    )
+    .await
+    .0
+}
+
+/// What differs between the callers of [`rebase_for_merge`].
+pub(crate) struct MergeRebaseTerms<'a> {
+    /// The block a foreign takeover puts on the card.
+    pub(crate) blocked_reason: &'a str,
+    pub(crate) refusal: conflict_ladder::WorkspaceRefusal,
+}
+
+/// [`rebase_for_ci_failure_merge`] with the caller's choice of what a refused
+/// workspace does, also returning the id of the attempt it ran. The attempt
+/// may be reclassified on the way, so it is only reliably found by id.
+pub(crate) async fn rebase_for_merge(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    cube_client: &dyn CubeClient,
+    pr_checker: &dyn PrStateChecker,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+    terms: MergeRebaseTerms<'_>,
+) -> (CiMergeRebaseOutcome, Option<String>) {
+    let MergeRebaseTerms {
+        blocked_reason,
+        refusal,
+    } = terms;
     let base_branch = probe
         .base_ref_name
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("main");
     if let Some(busy) = ci_merge_rebase_busy_reason(work_db, &candidate.work_item_id, &candidate.pr_url) {
-        return CiMergeRebaseOutcome::Busy(busy.log_reason(base_branch));
+        return (CiMergeRebaseOutcome::Busy(busy.log_reason(base_branch)), None);
     }
     let mut attempt = match insert_ci_merge_rebase_attempt(work_db, candidate, probe) {
         Ok(attempt) => attempt,
-        Err(reason) => return CiMergeRebaseOutcome::Failed(reason),
+        Err(reason) => return (CiMergeRebaseOutcome::Failed(reason), None),
     };
-    match conflict_ladder::try_mechanical_rungs(work_db, publisher, cube_client, candidate, &attempt).await {
+    let attempt_id = attempt.id.clone();
+    let ladder =
+        conflict_ladder::try_mechanical_rungs_on_refusal(work_db, publisher, cube_client, candidate, &attempt, refusal)
+            .await;
+    let outcome = match ladder {
         conflict_ladder::LadderOutcome::Retired => CiMergeRebaseOutcome::RebasedAndPushed,
         conflict_ladder::LadderOutcome::FellThrough {
             residual_conflict_files: Some(residual_files),
@@ -488,7 +531,8 @@ pub async fn rebase_for_ci_failure_merge(
             CiMergeRebaseOutcome::MechanicalRungsUnavailable
         }
         conflict_ladder::LadderOutcome::WorkspacePreparationFailed => CiMergeRebaseOutcome::WorkspacePreparationFailed,
-    }
+    };
+    (outcome, Some(attempt_id))
 }
 
 /// How a caller of [`on_conflict_detected_with`] wants the mechanical

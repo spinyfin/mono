@@ -1018,7 +1018,8 @@ pub(crate) fn end_on_pr_terminal(conn: &Connection, work_item_id: &str, pr_url: 
 }
 
 /// What the engine knows about fixes made since a merge was requested.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct MergeIntentRemediation {
     /// The merge attempt left the queue on failed checks and no CI fix has
     /// been started for it yet. One is owed; nothing can be concluded until
@@ -1033,6 +1034,9 @@ pub struct MergeIntentRemediation {
     pub conflict_resolutions: usize,
     /// Automatic pre-merge PR review-finding revisions created since the request.
     pub review_fix_revisions: usize,
+    /// Base-freshness updates that rewrote the approved head. One may have
+    /// started before this request was made.
+    pub base_updates: usize,
 }
 
 /// Why a failed-checks dequeue will not mint a CI-fix attempt. The standing
@@ -2138,6 +2142,12 @@ impl WorkDb {
                )",
             post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
         ))?;
+        let base_updates: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM merge_freshness_updates
+             WHERE work_item_id = ?1 AND pr_url = ?2 AND old_head_sha = ?3 AND result = 'updated'",
+            params![intent.work_item_id, intent.pr_url, intent.approved_head_sha],
+            |row| row.get(0),
+        )?;
         let (fix_owed, fix_owed_age_secs) = fix_owed_on(&conn, intent)?;
         Ok(MergeIntentRemediation {
             fix_owed,
@@ -2145,6 +2155,7 @@ impl WorkDb {
             ci_fixes,
             conflict_resolutions,
             review_fix_revisions,
+            base_updates: base_updates as usize,
         })
     }
 }
