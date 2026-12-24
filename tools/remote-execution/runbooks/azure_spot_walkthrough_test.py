@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -221,6 +222,39 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
         self.assertEqual(result.returncode, 22, result.stderr)
         self.assertNotIn("systemctl", log.read_text())
         self.assertIn("SCHEDULER=", log.read_text())
+
+    def test_routing_attestation_targets_selected_host_after_refreshing_producer(self) -> None:
+        step = self._step_by_marker('scp "$tmp/test-only-routing.json"')
+        code = step_code_texts(step)[0].replace("<host>", "balveda")
+        log = self.tmp / "calls.log"
+        # macOS mktemp ignores TMPDIR, which the test sandbox does not allow.
+        self._fake_command("mktemp", 'os.mkdir(os.environ["HOME"] + "/work"); print(os.environ["HOME"] + "/work")')
+        for name in ("ssh", "scp"):
+            self._fake_command(name, f"""
+with open(os.environ["CALL_LOG"], "a") as f:
+    f.write(json.dumps([{name!r}, *sys.argv[1:]]) + "\\n")
+if "pull" in " ".join(sys.argv[1:]):
+    sys.exit(int(os.environ.get("PULL_EXIT", "0")))
+""")
+
+        def run(**env: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+            log.write_text("")
+            shutil.rmtree(self.tmp / "work", ignore_errors=True)
+            result = self._run_bash(code, CALL_LOG=str(log), **env)
+            return result, [" ".join(json.loads(line)) for line in log.read_text().splitlines()]
+
+        ok, calls = run()
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertNotIn("horza", "\n".join(calls))
+        self.assertTrue(calls[-1].endswith("balveda:nativelink/test-only-routing.json"), calls)
+        pull = next(i for i, call in enumerate(calls) if "git -C ~/mono-re pull --ff-only" in call)
+        producer = next(i for i, call in enumerate(calls) if "spot_routing_attestation.py" in call)
+        self.assertLess(pull, producer)
+
+        failed, calls = run(PULL_EXIT="1")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertNotIn("spot_routing_attestation.py", "\n".join(calls))
+        self.assertNotIn("balveda:nativelink/test-only-routing.json", "\n".join(calls))
 
     def test_gate_shutdown_failure_prevents_unmount(self) -> None:
         code = step_code_texts(self._step_by_marker("sudo umount /mnt/ephemeral"))[0]

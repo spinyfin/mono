@@ -3093,11 +3093,13 @@ Slots: start at the value for the host's class and raise only after a day of rea
   # Run on the laptop. headcrash's clean main checkout is ~/mono-re.
   (
     set -euo pipefail
-    host=horza  # Use balveda when onboarding the second host.
+    host='<host>'
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     scp "$host:nativelink/worker.json5" "$tmp/worker.json5"
     scp "$tmp/worker.json5" "headcrash:/tmp/$host-worker.json5"
+    # A stale checkout runs an older producer, which admission then rejects.
+    ssh headcrash 'git -C ~/mono-re pull --ff-only'
     ssh headcrash "python3 \"\$HOME/mono-re/tools/remote-execution/nativelink/spot_routing_attestation.py\" \
       --host $host \
       --worker-config /tmp/$host-worker.json5 \
