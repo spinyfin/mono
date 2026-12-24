@@ -25,11 +25,10 @@ struct WorkHistoryTimeline: View {
                                     .padding(.bottom, 6)
                                 let groups = WorkItemHistoryPresentation.attemptGroups(day.events, rowsByID: byID)
                                 ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                                    let previousLabeled = index > 0 && (groups[index - 1].label.map { !$0.isEmpty } ?? false)
-                                    let labeled = group.label.map { !$0.isEmpty } ?? false
+                                    let header = WorkItemHistoryPresentation.groupHeader(at: index, in: groups)
                                     VStack(alignment: .leading, spacing: 0) {
-                                        if labeled, let label = group.label {
-                                            Text(label)
+                                        if let header {
+                                            Text(header)
                                                 .font(.subheadline.weight(.semibold))
                                                 .foregroundStyle(.secondary)
                                                 .padding(.bottom, 2)
@@ -40,7 +39,7 @@ struct WorkHistoryTimeline: View {
                                                                 initiallyExpanded: row.records.contains { $0.id == initiallyExpandedEventID })
                                         }
                                     }
-                                    .padding(.top, index == 0 ? 0 : (labeled || previousLabeled ? 10 : 0))
+                                    .padding(.top, index == 0 || header == nil ? 0 : 10)
                                 }
                             }
                         }

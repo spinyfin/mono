@@ -131,9 +131,10 @@ pub(crate) fn upsert_refreshing_work_item_attention_in_tx(
 
 /// Transaction-scoped body of [`WorkDb::upsert_refreshing_work_item_attention_for_execution`]:
 /// create the open `kind` item for `work_item_id` (optionally recording
-/// `source_execution_id`) or re-raise and refresh the existing one's title,
-/// body, and source-execution attribution. Keeps `execution_id` NULL so the
-/// mutually exclusive `(execution_id, work_item_id)` CHECK constraint holds.
+/// `source_execution_id`) or re-raise and refresh the existing one's title and
+/// body while preserving an already-recorded `source_execution_id` (backfilling
+/// it only when NULL). Keeps `execution_id` NULL so the mutually exclusive
+/// `(execution_id, work_item_id)` CHECK constraint holds.
 pub(crate) fn upsert_refreshing_work_item_attention_with_execution_in_tx(
     tx: &Connection,
     work_item_id: &str,
@@ -173,7 +174,7 @@ pub(crate) fn upsert_refreshing_work_item_attention_with_execution_in_tx(
             "UPDATE work_attention_items
                 SET title = ?3,
                     body_markdown = ?4,
-                    source_execution_id = COALESCE(?5, source_execution_id)
+                    source_execution_id = COALESCE(source_execution_id, ?5)
               WHERE work_item_id = ?1
                 AND kind = ?2
                 AND status = 'open'",
@@ -307,9 +308,11 @@ impl WorkDb {
     }
 
     /// Variant of [`Self::upsert_refreshing_work_item_attention`] that also
-    /// records `execution_id` on the attention row (when inserted, or when
-    /// refreshing an existing open row) so history attributes it to the
-    /// producing attempt.
+    /// records `source_execution_id` on the attention row (on insert, or when
+    /// backfilling a NULL value on an existing open row) so history attributes
+    /// the original raise event to the producing attempt. Keeps `execution_id`
+    /// NULL because work-item attention rows satisfy the mutually exclusive
+    /// `(execution_id, work_item_id)` CHECK constraint.
     pub fn upsert_refreshing_work_item_attention_for_execution(
         &self,
         work_item_id: &str,

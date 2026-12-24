@@ -1,15 +1,17 @@
 //! Attempt grouping and recorded-outcome titles for work-item history.
 //!
-//! Numbered from `work_executions` (one attempt per execution of a given kind
-//! on a work item). Titles and metadata use only recorded columns and stale-reap
+//! Numbered from `work_executions`, per work item and execution kind, for kinds
+//! whose executions are successive attempts (see [`is_successive_kind`]). An
+//! execution counts only if it has a run or a visible event, so one cancelled
+//! before launch takes no number. Titles and metadata use only recorded columns and stale-reap
 //! guardrail fields — never transcript text.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use boss_engine_storage_values::work_item_history::{
     HistoryExecutionRecord, HistoryRunRecord, WorkItemHistorySnapshot,
 };
-use boss_protocol::{WorkItemHistoryEvent, WorkItemHistoryEventKind, WorkItemHistoryLinkKind};
+use boss_protocol::{ExecutionKind, WorkItemHistoryEvent, WorkItemHistoryEventKind, WorkItemHistoryLinkKind};
 use serde_json::{Value, json};
 
 use crate::{
@@ -30,7 +32,7 @@ struct AttemptStory {
     run_details: HashMap<String, String>,
     /// Appended to the final run's detail.
     last_error: Option<String>,
-    number: u32,
+    number: Option<u32>,
     label: String,
     outcome: AttemptOutcomeRecord,
     window: AttemptWindow,
@@ -54,7 +56,7 @@ struct AttemptWindow {
 /// execution's on its final run, each earlier run's own otherwise), and
 /// attribute PR events that match a producing execution's recorded `pr_url`.
 pub(crate) fn apply_attempt_story(events: &mut [WorkItemHistoryEvent], snapshot: &WorkItemHistorySnapshot) {
-    let attempts = number_attempts(snapshot);
+    let attempts = number_attempts(snapshot, events);
     if attempts.is_empty() {
         return;
     }
@@ -82,7 +84,68 @@ pub(crate) fn apply_attempt_story(events: &mut [WorkItemHistoryEvent], snapshot:
     }
 }
 
-fn number_attempts(snapshot: &WorkItemHistorySnapshot) -> HashMap<String, AttemptStory> {
+/// Whether executions of `kind` on one work item are successive attempts at the
+/// same job. Parallel reviewers and independent one-off agents are not, so they
+/// are never numbered or titled as retries of each other.
+fn is_successive_kind(kind: &ExecutionKind) -> bool {
+    match kind {
+        ExecutionKind::ChoreImplementation
+        | ExecutionKind::CiRemediation
+        | ExecutionKind::ConflictResolution
+        | ExecutionKind::InvestigationImplementation
+        | ExecutionKind::ProductDesign
+        | ExecutionKind::ProjectDesign
+        // At most one is live per item; each follows the last on the same stuck item.
+        | ExecutionKind::Progression
+        | ExecutionKind::RevisionImplementation
+        | ExecutionKind::TaskImplementation => true,
+        ExecutionKind::AnswerAgent
+        | ExecutionKind::AutomationTriage
+        | ExecutionKind::PrReview
+        | ExecutionKind::PrReviewGuide => false,
+    }
+}
+
+fn attempt_noun(kind: &str, parsed: Option<&ExecutionKind>, number: u32) -> String {
+    match parsed {
+        Some(
+            ExecutionKind::ChoreImplementation
+            | ExecutionKind::RevisionImplementation
+            | ExecutionKind::TaskImplementation,
+        ) => format!("Attempt {number}"),
+        _ => format!("{} {number}", capitalize_first(&human_execution_kind(kind))),
+    }
+}
+
+fn number_attempts(
+    snapshot: &WorkItemHistorySnapshot,
+    events: &[WorkItemHistoryEvent],
+) -> HashMap<String, AttemptStory> {
+    let mut visible_execs: HashSet<&str> = HashSet::new();
+    for run in &snapshot.runs {
+        visible_execs.insert(run.execution_id.as_str());
+    }
+    for event in events {
+        if let Some(id) = event.metadata.get("execution_id").and_then(Value::as_str)
+            && !id.is_empty()
+        {
+            visible_execs.insert(id);
+        }
+    }
+    let mut revision_prefixes: HashMap<&str, String> = HashMap::new();
+    for (idx, rev) in snapshot.revisions.iter().enumerate() {
+        if rev.id == snapshot.root.id {
+            continue;
+        }
+        let prefix = if let Some(short_id) = rev.short_id {
+            format!("Revision #{short_id}")
+        } else if !rev.name.trim().is_empty() {
+            format!("Revision ({})", truncate_inline(rev.name.trim(), 40))
+        } else {
+            format!("Revision {}", idx + 1)
+        };
+        revision_prefixes.insert(rev.id.as_str(), prefix);
+    }
     let mut by_kind: BTreeMap<(&str, &str), Vec<&HistoryExecutionRecord>> = BTreeMap::new();
     for exec in &snapshot.executions {
         by_kind
@@ -91,11 +154,17 @@ fn number_attempts(snapshot: &WorkItemHistorySnapshot) -> HashMap<String, Attemp
             .push(exec);
     }
     let mut out = HashMap::new();
-    for ((_work_item, kind), execs) in by_kind {
-        let show_labels = execs.len() > 1;
+    for ((work_item, kind), execs) in by_kind {
+        let parsed_kind = kind.parse::<ExecutionKind>().ok();
+        let is_sequential_kind = parsed_kind.as_ref().is_some_and(is_successive_kind);
+        let visible_count = execs
+            .iter()
+            .filter(|exec| visible_execs.contains(exec.id.as_str()))
+            .count();
+        let show_labels = is_sequential_kind && visible_count > 1;
+        let mut attempt_counter: u32 = 0;
         let mut predecessor: Option<(u32, String, bool)> = None;
-        for (index, exec) in execs.iter().enumerate() {
-            let number = (index + 1) as u32;
+        for exec in execs {
             let mut runs = snapshot.runs.iter().filter(|run| run.execution_id == exec.id);
             let final_run = runs.next_back();
             let has_earlier_runs = runs.next().is_some();
@@ -104,23 +173,30 @@ fn number_attempts(snapshot: &WorkItemHistorySnapshot) -> HashMap<String, Attemp
             // still describes why an earlier run stopped.
             let stale_error = has_earlier_runs && matches!(outcome.as_str(), "completed" | "succeeded");
             let stale_reaped = exec.stale_reap_path.is_some() || exec.stale_reap_threshold_secs.is_some();
-            let kind_is_implementation = matches!(
-                kind,
-                "chore_implementation" | "task_implementation" | "revision_implementation"
-            );
-            let noun = if kind_is_implementation {
-                format!("Attempt {number}")
-            } else {
-                format!("{} {number}", capitalize_first(&human_execution_kind(kind)))
-            };
-            let retry = predecessor
-                .as_ref()
-                .and_then(|(prev_n, prev_outcome, prev_stale)| retry_clause(*prev_n, prev_outcome, *prev_stale));
-            let label = match (show_labels || retry.is_some(), retry) {
-                (true, Some(clause)) => format!("{noun} — {clause}"),
-                (true, None) => noun,
-                (false, _) => String::new(),
-            };
+            let (number, label, predecessor_number, predecessor_outcome) =
+                if is_sequential_kind && visible_execs.contains(exec.id.as_str()) {
+                    attempt_counter += 1;
+                    let num = attempt_counter;
+                    let noun = attempt_noun(kind, parsed_kind.as_ref(), num);
+                    let noun = match revision_prefixes.get(work_item) {
+                        Some(prefix) => format!("{prefix} · {noun}"),
+                        None => noun,
+                    };
+                    let retry = predecessor.as_ref().and_then(|(prev_n, prev_outcome, prev_stale)| {
+                        retry_clause(*prev_n, prev_outcome, *prev_stale)
+                    });
+                    let label = match (show_labels || retry.is_some(), retry) {
+                        (true, Some(clause)) => format!("{noun} — {clause}"),
+                        (true, None) => noun,
+                        (false, _) => String::new(),
+                    };
+                    let prev_number = predecessor.as_ref().map(|(n, _, _)| *n);
+                    let prev_outcome = predecessor.as_ref().map(|(_, o, _)| o.clone());
+                    predecessor = Some((num, outcome.clone(), stale_reaped));
+                    (Some(num), label, prev_number, prev_outcome)
+                } else {
+                    (None, String::new(), None, None)
+                };
             let started = exec.started_at.as_deref().and_then(parse_timestamp).map(|t| t.epoch_s);
             let created = parse_timestamp(&exec.created_at).map(|t| t.epoch_s);
             let run_details = snapshot
@@ -134,14 +210,14 @@ fn number_attempts(snapshot: &WorkItemHistorySnapshot) -> HashMap<String, Attemp
                 .maybe_final_run_id(final_run.map(|run| run.id.clone()))
                 .run_details(run_details)
                 .maybe_last_error(exec.last_error.clone().filter(|err| !stale_error && !err.is_empty()))
-                .number(number)
+                .maybe_number(number)
                 .label(label)
                 .outcome(AttemptOutcomeRecord {
                     status: outcome.clone(),
                     cause: outcome_cause(exec, final_run, &outcome),
                     last_activity: last_activity(exec, final_run),
-                    predecessor_number: predecessor.as_ref().map(|(n, _, _)| *n),
-                    predecessor_outcome: predecessor.as_ref().map(|(_, o, _)| o.clone()),
+                    predecessor_number,
+                    predecessor_outcome,
                 })
                 .window(AttemptWindow {
                     pr_url: exec.pr_url.clone().filter(|url| !url.is_empty()),
@@ -149,15 +225,24 @@ fn number_attempts(snapshot: &WorkItemHistorySnapshot) -> HashMap<String, Attemp
                     finish_epoch_s: exec.finished_at.as_deref().and_then(parse_timestamp).map(|t| t.epoch_s),
                 })
                 .build();
-            predecessor = Some((number, outcome, stale_reaped));
             out.insert(exec.id.clone(), story);
         }
     }
     out
 }
 
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 fn stamp_attempt(event: &mut WorkItemHistoryEvent, attempt: &AttemptStory, attributed_via: Option<&str>) {
-    event.metadata.insert("attempt_number".into(), json!(attempt.number));
+    if let Some(number) = attempt.number {
+        event.metadata.insert("attempt_number".into(), json!(number));
+    }
     event
         .metadata
         .insert("execution_id".into(), json!(attempt.execution_id));
@@ -397,14 +482,6 @@ fn material_last_activity(attempt: &AttemptStory, finished_epoch_s: Option<i64>)
     (lag >= MATERIAL_LAST_ACTIVITY_SECS).then_some(last)
 }
 
-fn capitalize_first(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,7 +674,7 @@ mod tests {
             .root(root())
             .executions(vec![first, second])
             .build();
-        let attempts = number_attempts(&snapshot);
+        let attempts = number_attempts(&snapshot, &[]);
         assert!(attribute_pr_event(&event, &attempts).is_none());
     }
 
@@ -745,6 +822,175 @@ mod tests {
         assert_eq!(
             last.detail, None,
             "the refusal reason is stale after a successful retry"
+        );
+    }
+
+    #[test]
+    fn parallel_pr_reviews_are_not_numbered_or_titled_as_retries() {
+        let mut review_1 = exec("exec_rev_1", "failed", "100", "100", Some("200"));
+        review_1.kind = "pr_review".into();
+        review_1.last_error = Some("reviewer timed out".into());
+        let mut review_2 = exec("exec_rev_2", "completed", "101", "101", Some("250"));
+        review_2.kind = "pr_review".into();
+        let mut run_1 = run("run_rev_1", "exec_rev_1", "failed", "100", Some("200"), None);
+        run_1.execution_kind = "pr_review".into();
+        let mut run_2 = run("run_rev_2", "exec_rev_2", "completed", "101", Some("250"), None);
+        run_2.execution_kind = "pr_review".into();
+
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(root())
+            .executions(vec![review_1, review_2])
+            .runs(vec![run_1, run_2])
+            .build();
+        let history = crate::build_work_item_history(&snapshot, false, 300);
+
+        let finish_1 = history
+            .events
+            .iter()
+            .find(|e| e.id == "run_finished:run_rev_1")
+            .unwrap();
+        let finish_2 = history
+            .events
+            .iter()
+            .find(|e| e.id == "run_finished:run_rev_2")
+            .unwrap();
+        for event in [finish_1, finish_2] {
+            assert!(!event.metadata.contains_key("attempt_number"));
+            assert!(!event.metadata.contains_key("attempt_label"));
+            assert!(!event.metadata.contains_key("predecessor_attempt"));
+            assert!(!event.metadata.contains_key("predecessor_outcome"));
+        }
+        assert_eq!(
+            finish_1.title,
+            "codex review run finished (failed (reviewer timed out), 1m 40s)"
+        );
+        assert_eq!(finish_2.title, "codex review run finished (completed, 2m 29s)");
+    }
+
+    #[test]
+    fn retried_non_implementation_executions_are_numbered_with_their_own_noun() {
+        for (kind, noun) in [
+            ("investigation_implementation", "Investigation implementation"),
+            ("project_design", "Project design"),
+            ("product_design", "Product design"),
+            ("ci_remediation", "CI repair"),
+            ("conflict_resolution", "Conflict resolution"),
+        ] {
+            let mut first = exec("exec_1", "failed", "100", "100", Some("200"));
+            first.kind = kind.into();
+            let mut second = exec("exec_2", "completed", "210", "210", Some("300"));
+            second.kind = kind.into();
+            let snapshot = WorkItemHistorySnapshot::builder()
+                .requested_work_item_id("wrk_root")
+                .root(root())
+                .executions(vec![first, second])
+                .runs(vec![
+                    run("run_1", "exec_1", "failed", "100", Some("200"), None),
+                    run("run_2", "exec_2", "completed", "210", Some("300"), None),
+                ])
+                .build();
+            let history = crate::build_work_item_history(&snapshot, false, 400);
+
+            let retry = history.events.iter().find(|e| e.id == "run_finished:run_2").unwrap();
+            assert_eq!(
+                retry.metadata.get("attempt_label"),
+                Some(&json!(format!("{noun} 2 — retry after attempt 1 failed")))
+            );
+            assert_eq!(retry.metadata.get("predecessor_attempt"), Some(&json!(1)));
+        }
+    }
+
+    #[test]
+    fn unlaunched_implementation_execution_is_skipped_from_numbering_and_retries() {
+        let queued_cancelled = HistoryExecutionRecord::builder()
+            .id("exec_queued")
+            .work_item_id("wrk_root")
+            .kind("chore_implementation")
+            .status("cancelled")
+            .driver("codex")
+            .created_at("100")
+            .finished_at("105")
+            .build();
+        let first_run_exec = exec("exec_launched_1", "failed", "110", "110", Some("200"));
+        let second_run_exec = exec("exec_launched_2", "completed", "210", "210", Some("300"));
+
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(root())
+            .executions(vec![queued_cancelled, first_run_exec, second_run_exec])
+            .runs(vec![
+                run("run_1", "exec_launched_1", "failed", "110", Some("200"), None),
+                run("run_2", "exec_launched_2", "completed", "210", Some("300"), None),
+            ])
+            .build();
+        let history = crate::build_work_item_history(&snapshot, false, 400);
+
+        let finish_1 = history.events.iter().find(|e| e.id == "run_finished:run_1").unwrap();
+        assert_eq!(finish_1.metadata.get("attempt_number"), Some(&json!(1)));
+        assert_eq!(finish_1.metadata.get("attempt_label"), Some(&json!("Attempt 1")));
+        assert!(!finish_1.metadata.contains_key("predecessor_attempt"));
+
+        let finish_2 = history.events.iter().find(|e| e.id == "run_finished:run_2").unwrap();
+        assert_eq!(finish_2.metadata.get("attempt_number"), Some(&json!(2)));
+        assert_eq!(
+            finish_2.metadata.get("attempt_label"),
+            Some(&json!("Attempt 2 — retry after attempt 1 failed"))
+        );
+    }
+
+    #[test]
+    fn non_root_revision_attempt_labels_include_revision_identity() {
+        let rev = HistoryTaskRecord::builder()
+            .id("wrk_rev")
+            .short_id(42)
+            .name("Fix review findings")
+            .kind("chore")
+            .status("in_review")
+            .parent_task_id("wrk_root")
+            .created_at("1790001000")
+            .updated_at("1790001000")
+            .created_via("pr_review:1")
+            .build();
+        let mut rev_exec_1 = exec("exec_rev_1", "failed", "200", "200", Some("250"));
+        rev_exec_1.work_item_id = "wrk_rev".into();
+        rev_exec_1.kind = "revision_implementation".into();
+        let mut rev_exec_2 = exec("exec_rev_2", "completed", "260", "260", Some("300"));
+        rev_exec_2.work_item_id = "wrk_rev".into();
+        rev_exec_2.kind = "revision_implementation".into();
+        let mut rev_run_1 = run("run_rev_1", "exec_rev_1", "failed", "200", Some("250"), None);
+        rev_run_1.work_item_id = "wrk_rev".into();
+        rev_run_1.execution_kind = "revision_implementation".into();
+        let mut rev_run_2 = run("run_rev_2", "exec_rev_2", "completed", "260", Some("300"), None);
+        rev_run_2.work_item_id = "wrk_rev".into();
+        rev_run_2.execution_kind = "revision_implementation".into();
+
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(root())
+            .revisions(vec![rev])
+            .executions(vec![rev_exec_1, rev_exec_2])
+            .runs(vec![rev_run_1, rev_run_2])
+            .build();
+        let history = crate::build_work_item_history(&snapshot, false, 400);
+
+        let finish_1 = history
+            .events
+            .iter()
+            .find(|e| e.id == "run_finished:run_rev_1")
+            .unwrap();
+        let finish_2 = history
+            .events
+            .iter()
+            .find(|e| e.id == "run_finished:run_rev_2")
+            .unwrap();
+        assert_eq!(
+            finish_1.metadata.get("attempt_label"),
+            Some(&json!("Revision #42 · Attempt 1"))
+        );
+        assert_eq!(
+            finish_2.metadata.get("attempt_label"),
+            Some(&json!("Revision #42 · Attempt 2 — retry after attempt 1 failed"))
         );
     }
 }
