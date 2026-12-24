@@ -148,7 +148,7 @@ Common to every Mac:
 | Account           | Short name `brianduff`. Worker plist, action wrapper and every launchd job use `/Users/brianduff`.                                                                                                                                                                                                       |
 | Xcode             | `/Applications/Xcode-27.2.0.app` (27B52, selected; `Xcode.app` symlinks to it; pinned by `.bazelrc` `build:macos --xcode_version=27.2.0.27B52`) and `/Applications/Xcode-26.5.0.app` (17F42).                                                                                                            |
 | Buildkite         | Org `flunge`, Default cluster, one agent token per host. Agent 3.138.x from Homebrew. Two LaunchAgents: `homebrew.mxcl.buildkite-agent@3` (`queue=macos-arm64`) and `homebrew.mxcl.buildkite-agent@3-bazel-any` (`queue=bazel-any`), all tagged `os=darwin,arch=arm64`.                                  |
-| NativeLink worker | `~/nativelink/nativelink`, Developer ID signed (`com.brianduff.nativelink`, team `6ZYE3S7J62`), reporting `nativelink 1.8.6+spinyfin.8f78cbfd5660`. Deployed by the gated release pipeline from `release/hosts.json`. Registers with the hub as `rbe.local` on ports 50051 and 50061 over the wired LAN. |
+| NativeLink worker | `~/nativelink/nativelink`, Developer ID signed (`com.brianduff.nativelink`, team `6ZYE3S7J62`), reporting `nativelink 1.8.6+spinyfin.c19612069f4c`. Deployed by the gated release pipeline from `release/hosts.json`. Registers with the hub as `rbe.local` on ports 50051 and 50061 over the wired LAN. |
 | CI paths          | `/Volumes/ssd/bazel/disk_cache`, `/Volumes/ssd/bazel/repo_cache` (`.ci.bazelrc`), output bases under `/private/var/tmp/bazel_darwin_ci_output_base` (`.ci.darwin.startup.bazelrc`), which must be case-insensitive APFS.                                                                                 |
 | Network           | Wired Ethernet on the hub's LAN (192.168.4.0/22), Wi-Fi off, Homebrew `tailscaled` as a root daemon. CI reaches the hub as `rbe.dubh.org` (its Tailscale address); workers as `rbe.local` (mDNS on the LAN).                                                                                             |
 | Monitoring        | Beszel agent on the Tailscale address, port 45876 (hub at `https://zakalwe.taildbc1e.ts.net`). node_exporter 9100, volume probe 9111, fseventsd monitor 9112, all on the Tailscale address, scraped by Prometheus on `headcrash`.                                                                        |
@@ -172,7 +172,7 @@ Common to every local Linux host (`beelink-ser`, `nuc11`):
 | Account           | `bduff` (login user, owns the NativeLink worker as a systemd **user** unit with lingering enabled). Buildkite runs as `buildkite-agent` (system unit).                                                                                                |
 | Firmware          | AC power restore set to **Power On** (not Last State); no BMC, so this can only be set at the machine.                                                                                                                                                |
 | Buildkite         | Agent 3.127.1 from apt, held. `queue=bazel-any,os=linux,arch=amd64`. Hook `/etc/buildkite-agent/hooks/environment` exports `CI_BAZEL_REMOTE_EXECUTOR="grpc://rbe.local:50051"`.                                                                       |
-| NativeLink worker | `~/nativelink/nativelink`, `nativelink 1.8.6+spinyfin.8f78cbfd5660`, user unit `nativelink-worker.service` plus a `90-release.conf` drop-in written by the release pipeline. Every action runs through `~/nativelink/action-sandbox.sh` (bubblewrap). |
+| NativeLink worker | `~/nativelink/nativelink`, `nativelink 1.8.6+spinyfin.c19612069f4c`, user unit `nativelink-worker.service` plus a `90-release.conf` drop-in written by the release pipeline. Every action runs through `~/nativelink/action-sandbox.sh` (bubblewrap). |
 | CI paths          | `/mnt/ssd/bazel/{output_base,disk_cache,repo_cache}` (`.ci.linux.startup.bazelrc`, `.ci.bazelrc`), on an ext4 filesystem mounted `nofail`.                                                                                                            |
 | Monitoring        | Beszel agent (system unit) on the Tailscale address, port 45876. node_exporter on the Tailscale address, port 9100.                                                                                                                                   |
 
@@ -2485,7 +2485,7 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
 
 ### Hub at-rest compression maintenance window
 
-The Linux gated release carries the separate hub artifact `1.8.6+spinyfin.8f78cbfd5660` together with `hub.json5`, rendered `hub.env` (from `nativelink/release/hub.json`), `worker-slots-exporter.py`, and `grafana/alerting/nativelink-hub.yaml`. It ships inert until the repo owner approves the independent **"Roll out NativeLink hub `<version>`?"** Buildkite gate (`nativelink-hub-deploy`) after reviewing the candidate canary and gated release tests ([hub release procedure](../nativelink/release/README.md#hub-zstd-cas-rollout)). Automatic worker rollout does not install or restart the hub; repository validation does not run a release or contact hosts.
+The Linux gated release carries the separate hub artifact `1.8.6+spinyfin.c19612069f4c` together with `hub.json5`, rendered `hub.env` (from `nativelink/release/hub.json`), `worker-slots-exporter.py`, and `grafana/alerting/nativelink-hub.yaml`. It ships inert until the repo owner approves the independent **"Roll out NativeLink hub `<version>`?"** Buildkite gate (`nativelink-hub-deploy`) after reviewing the candidate canary and gated release tests ([hub release procedure](../nativelink/release/README.md#hub-zstd-cas-rollout)). Automatic worker rollout does not install or restart the hub; repository validation does not run a release or contact hosts.
 
 The hub routes digests below 1 MiB to a 300 GB small CAS and all others to a large CAS, both zstd over filesystem with compressed passthrough. New `cas-zstd-small-{content,tmp,stage}-v1` and `cas-zstd-large-{content,tmp,stage}-v1` directories on `/mnt/cache` start cold. AC is 20 GB at the same path. Client/worker compression flags and slots stay unchanged. One-time removals of obsolete directories (such as legacy raw `cas-content`, `cas-content.exec`, `cas-tmp`) are declared explicitly under `data_retirements` in `nativelink/release/hub.json`, printed and validated by `hub_install.py preflight`, deleted by `hub_install.py` after stopping the hub, and recorded under `applied_retirements` in `hub-release-state.json` so they run at most once. Active `ac-content` and `cas-zstd-{small,large}-*` directories are never removed unless `allow_active_reset: true` is explicitly declared.
 
@@ -2541,7 +2541,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   ~/nativelink/nativelink --version; codesign -dv ~/nativelink/nativelink 2>&1 | grep -E '^Identifier|TeamIdentifier'
   ```
 
-  Expect `nativelink 1.8.6+spinyfin.8f78cbfd5660`, `Identifier=com.brianduff.nativelink`, `TeamIdentifier=6ZYE3S7J62`. The installer refuses a loaded LaunchAgent and leaves the previous binary on any verification failure.
+  Expect `nativelink 1.8.6+spinyfin.c19612069f4c`, `Identifier=com.brianduff.nativelink`, `TeamIdentifier=6ZYE3S7J62`. The installer refuses a loaded LaunchAgent and leaves the previous binary on any verification failure.
 
 - [ ] Install the worker config and plist with this host's values {#j3 who=claude hosts=mac}
 
@@ -2669,7 +2669,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   ssh <host> 'install -m 755 ~/nativelink-stage/nativelink ~/nativelink/nativelink && ~/nativelink/nativelink --version'
   ```
 
-  Expect `nativelink 1.8.6+spinyfin.8f78cbfd5660`. Repeating the same bootstrap release is safe while the worker is stopped. Once inventoried, use N1 instead of copying a binary.
+  Expect `nativelink 1.8.6+spinyfin.c19612069f4c`. Repeating the same bootstrap release is safe while the worker is stopped. Once inventoried, use N1 instead of copying a binary.
 
 - [ ] Write `worker.json5` for this host {#j13 who=claude hosts=beelink-ser,nuc11}
 

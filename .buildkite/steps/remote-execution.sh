@@ -89,6 +89,23 @@ CI_REMOTE_SIGTERM_PROBE_TIMEOUT_SECS="${CI_REMOTE_SIGTERM_PROBE_TIMEOUT_SECS:-3}
 # measured not to provide that bound. Tests set this to 0.
 CI_REMOTE_WATCHDOG_INTERVAL_SECS="${CI_REMOTE_WATCHDOG_INTERVAL_SECS:-15}"
 
+# The switch for sending a remote execution priority with each build. Only the
+# exact value 1 is on. Off, no priority is sent and the hub treats every build
+# alike. The hub must run a NativeLink with the `queued-priority` change and
+# have max_priority_bypass_s set before this is turned on: .buildkite/README.md,
+# "Remote execution priority", has the check. A value in the environment wins
+# over the default here.
+CI_REMOTE_EXECUTION_PRIORITY="${CI_REMOTE_EXECUTION_PRIORITY:-0}"
+
+# What each kind of build sends as --remote_execution_priority. The hub runs
+# the HIGHEST value first, the opposite of what the Remote Execution API text
+# says. 0 is also what a build that sends nothing gets, so a pull request
+# branch older than the switch, or a developer's build, ranks with the other
+# pull request builds.
+CI_REMOTE_PRIORITY_MERGE_QUEUE=20
+CI_REMOTE_PRIORITY_MAIN_OR_RELEASE=10
+CI_REMOTE_PRIORITY_PULL_REQUEST=0
+
 # Parsing, TCP probe, /status, stuck classification: shared with the
 # developer watchdog. Relative to this file so both the checkout (CI) and
 # runfiles (tests) resolve it.
@@ -443,6 +460,47 @@ ci_remote_failure_reason() {
   fi
 }
 
+# ci_remote_build_type
+#
+# Prints the kind of build this is, from Buildkite's own variables:
+#
+#   merge-queue      A native merge queue build (the merge_group event), or a
+#                    build of a branch that a merge queue makes: GitHub's
+#                    gh-readonly-queue/*, Trunk's trunk-merge/*. The branch
+#                    decides even if the build has a pull request number.
+#   main-or-release  A tag, the default branch, or a release branch, and not a
+#                    pull request from a branch of that name.
+#   pull-request     Everything else. Buildkite builds the first push of a
+#                    branch before its pull request exists, so a build with
+#                    no pull request number is not by itself anything more.
+ci_remote_build_type() {
+  local branch="${BUILDKITE_BRANCH:-}" default_branch="${BUILDKITE_PIPELINE_DEFAULT_BRANCH:-main}"
+  if [[ "${BUILDKITE_GITHUB_EVENT:-}" == "merge_group" || "$branch" == gh-readonly-queue/* || "$branch" == trunk-merge/* ]]; then
+    echo "merge-queue"
+    return 0
+  fi
+  if [[ "${BUILDKITE_PULL_REQUEST:-false}" != "false" ]]; then
+    echo "pull-request"
+    return 0
+  fi
+  if [[ -n "${BUILDKITE_TAG:-}" || "$branch" == "$default_branch" || "$branch" == release* ]]; then
+    echo "main-or-release"
+    return 0
+  fi
+  echo "pull-request"
+}
+
+# ci_remote_build_priority <build type>
+#
+# Prints the --remote_execution_priority value for a ci_remote_build_type.
+ci_remote_build_priority() {
+  case "$1" in
+    merge-queue) echo "$CI_REMOTE_PRIORITY_MERGE_QUEUE" ;;
+    main-or-release) echo "$CI_REMOTE_PRIORITY_MAIN_OR_RELEASE" ;;
+    *) echo "$CI_REMOTE_PRIORITY_PULL_REQUEST" ;;
+  esac
+}
+
 # ci_remote_execution_decide <os_type> <arch>
 #
 # <os_type> is `uname -s` in lower case and <arch> is `uname -m`. Applies the
@@ -468,7 +526,7 @@ ci_remote_failure_reason() {
 # ci-env.sh then fails the step. It never returns success with remote off
 # because a probe failed.
 ci_remote_execution_decide() {
-  local os_type="$1" arch="${2:-}" endpoint="${CI_BAZEL_REMOTE_EXECUTOR:-}" host_port config scope http_status
+  local os_type="$1" arch="${2:-}" endpoint="${CI_BAZEL_REMOTE_EXECUTOR:-}" host_port config scope http_status build_type priority
   CI_REMOTE_EXECUTION=off
   CI_REMOTE_EXECUTION_REASON=""
   CI_REMOTE_BAZEL_FLAGS=""
@@ -519,5 +577,11 @@ ci_remote_execution_decide() {
   CI_REMOTE_EXECUTION=on
   CI_REMOTE_EXECUTION_REASON="$scope"
   CI_REMOTE_BAZEL_FLAGS="--config=${config} --remote_executor=${endpoint} --remote_cache=${endpoint}"
+  if [[ "${CI_REMOTE_EXECUTION_PRIORITY:-0}" == "1" ]]; then
+    build_type="$(ci_remote_build_type)"
+    priority="$(ci_remote_build_priority "$build_type")"
+    CI_REMOTE_EXECUTION_REASON="${scope}, with priority ${priority} (${build_type} build)"
+    CI_REMOTE_BAZEL_FLAGS="${CI_REMOTE_BAZEL_FLAGS} --remote_execution_priority=${priority}"
+  fi
   CI_BAZEL_VERIFY_ONLY_FLAGS="--remote_download_minimal"
 }

@@ -109,6 +109,7 @@ expect_setting "$hub" max_worker_loss_retries 6
 expect_setting "$hub" max_timeout_retries 1
 expect_setting "$hub" no_worker_action_timeout_s 120
 expect_setting "$hub" unsatisfiable_action_timeout_s 300
+expect_documented_setting "$hub" max_priority_bypass_s
 expect_documented_setting "$hub" hold_after_s
 expect_documented_setting "$hub" max_hold_s
 expect_documented_setting "$hub" max_held_workers
@@ -270,6 +271,16 @@ max_held="$(setting "$hub" max_held_workers)"
 unsatisfiable_timeout="$(setting "$hub" unsatisfiable_action_timeout_s)"
 if ((hold_after <= 0 || hold_after >= unsatisfiable_timeout)); then
   fail "hub.json5's hold_after_s (${hold_after}) must be positive and below unsatisfiable_action_timeout_s (${unsatisfiable_timeout})"
+fi
+# 0 is NativeLink's "no limit": pull request builds could starve. At or above
+# hub-health.sh's default queue age, an action held back for priority on one
+# pool is reported as a stuck scheduler while the other pool has free slots.
+priority_bypass="$(setting "$hub" max_priority_bypass_s)"
+health_queue_age="$(sed -n 's/^max_queue_age_s="${NL_HEALTH_MAX_QUEUE_AGE_S:-\([0-9]*\)}"$/\1/p' "$health")"
+if [[ -z "$health_queue_age" ]]; then
+  fail "hub-health.sh no longer sets max_queue_age_s from NL_HEALTH_MAX_QUEUE_AGE_S with a numeric default"
+elif ((priority_bypass <= 0 || priority_bypass >= health_queue_age)); then
+  fail "hub.json5's max_priority_bypass_s (${priority_bypass}) must be positive and below hub-health.sh's queue age limit (${health_queue_age})"
 fi
 if ((max_hold < hold_after)); then
   fail "hub.json5's max_hold_s (${max_hold}) must be at least hold_after_s (${hold_after})"
@@ -480,13 +491,53 @@ reported_version="${version}+spinyfin.${commit:0:12}"
 python3 -c '
 import re, subprocess, sys
 text = open(sys.argv[1]).read()
-pattern = re.compile(r"(if printf \x27%s\\n\x27 \"\$hub_version\".*?;\s*then)", re.S)
-gates = [" ".join(match.group(1).splitlines()) for match in pattern.finditer(text)]
-if len(gates) != 2:
-    sys.exit(f"expected 2 hub.json5 version-gate blocks in README.md (hub-file sync and new-hub setup), found {len(gates)}")
+
+# hub.json5 may only be installed by this checkout\x27s pinned fork build. The
+# gates execute against candidate versions below, including the previous pin,
+# which also has the legacy zstd markers but rejects the new scheduler field.
+config_pattern = re.compile(
+    r"(if \[\[ \"\$hub_commit\" =~\s+\^\[0-9a-f\]\{40\}\$ \]\] &&\s+"
+    r"printf \x27%s\\n\x27 \"\$hub_version\" \| grep -qE \"[^\"]*\";\s*then)",
+    re.S,
+)
+config_gates = [" ".join(match.group(1).splitlines()) for match in config_pattern.finditer(text)]
+if len(config_gates) != 2:
+    sys.exit(f"expected 2 pinned-commit hub.json5 version gates in README.md, found {len(config_gates)}")
+
+commit = sys.argv[2]
+previous_pin = "8f78cbfd5660"
+earlier_fork_pin = "6b724d41e9af"
+legacy = "nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire-retry.workload-metrics.cache-events.store-lookups.fast-startup"
+config_cases = [
+    (f"nativelink {sys.argv[3]}+spinyfin.{commit[:12]}", commit, True),
+    (f"nativelink {sys.argv[3]}+spinyfin.{previous_pin}", commit, False),
+    (f"nativelink {sys.argv[3]}+spinyfin.{earlier_fork_pin}", commit, False),
+    (f"nativelink {sys.argv[3]}+spinyfin.{commit[:12]}0", commit, False),
+    (legacy, commit, False),
+    ("nativelink 0.0.0", commit, False),
+    ("nativelink 1.8.6", commit, False),
+    ("", commit, False),
+    (f"nativelink {sys.argv[3]}+spinyfin.{commit[:12]}", "", False),
+    (f"nativelink {sys.argv[3]}+spinyfin.{commit[:12]}", "not-a-commit", False),
+]
+for idx, gate_cond in enumerate(config_gates, start=1):
+    for version, gate_commit, accepted in config_cases:
+        script = "hub_version=\"$1\"; hub_commit=\"$2\"; " + gate_cond + " exit 0; else exit 1; fi"
+        actual = subprocess.run(["bash", "-c", script, "_", version, gate_commit]).returncode == 0
+        if actual != accepted:
+            sys.exit(f"README.md pinned-commit hub.json5 gate #{idx} accepted={actual}: version {version!r}, commit {gate_commit!r}")
+
+# worker-slots-exporter.py only needs a zstd-capable binary, so its separate
+# gate still accepts any fork build and the legacy transition binary.
+exporter_pattern = re.compile(r"(if printf \x27%s\\n\x27 \"\$hub_version\".*?;\s*then)", re.S)
+exporter_gates = [" ".join(match.group(1).splitlines()) for match in exporter_pattern.finditer(text)]
+if len(exporter_gates) != 2:
+    sys.exit(f"expected 2 zstd exporter gates in README.md, found {len(exporter_gates)}")
 ok_versions = [
-    "nativelink " + sys.argv[2],
-    "nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire-retry.workload-metrics.cache-events.store-lookups.fast-startup",
+    f"nativelink {sys.argv[3]}+spinyfin.{commit[:12]}",
+    f"nativelink {sys.argv[3]}+spinyfin.{previous_pin}",
+    f"nativelink {sys.argv[3]}+spinyfin.{earlier_fork_pin}",
+    legacy,
 ]
 bad_versions = [
     "nativelink 0.0.0",
@@ -495,17 +546,26 @@ bad_versions = [
     "nativelink 1.8.6+cache-events",
     "nativelink 1.8.6+spinyfin.short",
 ]
-for idx, gate_cond in enumerate(gates, start=1):
+for idx, gate_cond in enumerate(exporter_gates, start=1):
     script = "hub_version=\"$1\"; " + gate_cond + " exit 0; else exit 1; fi"
     for ver in ok_versions:
         if subprocess.run(["bash", "-c", script, "_", ver]).returncode != 0:
-            sys.exit(f"README.md hub.json5 gate #{idx} rejected valid version: {ver}")
+            sys.exit(f"README.md zstd exporter gate #{idx} rejected valid version: {ver}")
     for ver in bad_versions:
         if subprocess.run(["bash", "-c", script, "_", ver]).returncode == 0:
-            sys.exit(f"README.md hub.json5 gate #{idx} accepted invalid version: {ver}")
-' "$readme" "$reported_version" || fail "README.md hub.json5 version gate check failed"
+            sys.exit(f"README.md zstd exporter gate #{idx} accepted invalid version: {ver}")
+
+copy_gates = re.findall(
+    r"if \[\[ \"\$hub_config_compatible\" == 1 \]\]; then\n\s*copy_if_changed [^\n]*hub\.json5",
+    text,
+)
+if len(copy_gates) != 2:
+    sys.exit(f"expected both hub.json5 copies to use the pinned-commit gate, found {len(copy_gates)}")
+if re.search(r"if \[\[ \"\$hub_has_zstd\" == 1 \]\]; then\s*\n\s*copy_if_changed [^\n]*hub\.json5", text):
+    sys.exit("hub.json5 must not use the zstd exporter gate: legacy zstd binaries reject max_priority_bypass_s")
+' "$readme" "$commit" "$version" || fail "README.md hub.json5 version gate check failed"
 grep -q -F 'if [[ "$hub_has_zstd" == 1 ]]; then' "$readme" ||
-  fail "README.md's routine sync must install hub.json5 only when the hub binary passes the version gate"
+  fail "README.md's routine sync must install worker-slots-exporter.py only when the hub binary passes the zstd gate"
 # Metrics come from the native map. The exporter must not stat/walk blobs
 # or classify filesystem renames as LRU removals.
 if grep -q -E 'os.scandir|inotify_add_watch|target=_scan_loop' "$slots_exporter"; then

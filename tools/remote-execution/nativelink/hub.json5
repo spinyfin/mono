@@ -305,6 +305,29 @@
             // simply not back yet.
             unsatisfiable_action_timeout_s: 300,
 
+            // How long a queued action may be passed over for work of a higher
+            // priority. The queue runs the highest ExecutionPolicy priority
+            // first, then the oldest. An action that has waited this long goes
+            // ahead of everything that has not, and such actions run oldest
+            // first whatever their priority. It does not stop a running action.
+            // Seconds; the default, 0, is no limit, and pull request builds
+            // could then wait for as long as merge queue builds keep coming.
+            //
+            // 240 s is above the waits of a normal busy hour, so priority still
+            // decides the order then. In the four busiest hours of 2026-12-21
+            // and 2026-12-22 (execution logs of 51 builds, before priorities)
+            // Linux actions waited 44 s at the median, 123 s at p99 and 142 s
+            // at most; macOS actions 1 s, 57 s and 113 s. Pull request work
+            // will wait longer once merge queue and main builds, 37% of worker
+            // time, go first: by estimate 1.6 times (1 / (1 - 0.37)), so 195 s
+            // at the Linux p99. A limit below that would often make a busy
+            // queue overdue, and an overdue queue ignores priority.
+            // It is below the 300 s after which hub-health.sh reports a queued
+            // action beside free slots, which it counts across both pools: a
+            // Linux action held back for priority must not look like a stuck
+            // scheduler because Macs are idle.
+            max_priority_bypass_s: 240,
+
             // Holds a matching worker for a queued multi-CPU action (such as a
             // 4-CPU compile) that has waited hold_after_s and cannot fit on any
             // busy worker after a single completion, stopping 1-CPU backfill

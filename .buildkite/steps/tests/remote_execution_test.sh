@@ -13,6 +13,10 @@ workspace="${TEST_SRCDIR:?}/${TEST_WORKSPACE:?}"
 # shellcheck source=../remote-execution.sh
 source "${workspace}/.buildkite/steps/remote-execution.sh"
 
+# Cases not about priority must not depend on the default in
+# remote-execution.sh: turning the switch on changes that default to 1.
+CI_REMOTE_EXECUTION_PRIORITY=0
+
 # Production retries for 180s. Tests that are not about the retry window
 # fail on the first probe; an unexpected sleep is a bug in those cases.
 CI_REMOTE_PROBE_RETRY_WINDOW_SECS=0
@@ -433,6 +437,76 @@ expect_equal "5" "$(cat "$sleep_calls")" "retry 503 then 200: backoff"
 restore_no_retry
 : > "$curl_seq"
 curl_http=200
+
+# ---------------------------------------------------------------------------
+# Remote execution priority: one switch, and a value for each build type.
+# ---------------------------------------------------------------------------
+
+# decide_build <os_type> [<variable>=<value>...]: the decision for a build with
+# only these Buildkite variables set, whatever this test itself runs under.
+# Leaves the priority flag that would be sent, or nothing, in priority_flags.
+decide_build() {
+  local os="$1" setting flag
+  shift
+  unset BUILDKITE_GITHUB_EVENT BUILDKITE_BRANCH BUILDKITE_TAG BUILDKITE_PULL_REQUEST BUILDKITE_PIPELINE_DEFAULT_BRANCH
+  for setting in "$@"; do
+    printf -v "${setting%%=*}" '%s' "${setting#*=}"
+  done
+  decide "$os" 1 "$endpoint" 0 || fail "$os $*: decide failed"
+  priority_flags=""
+  for flag in $CI_REMOTE_BAZEL_FLAGS; do
+    [[ "$flag" != *priority* ]] || priority_flags="${priority_flags:+$priority_flags }$flag"
+  done
+}
+
+# expect_priority <value> [<variable>=<value>...]: with the switch on, both
+# platforms send exactly this value. With it off, or set to anything but 1,
+# they send none, and the other flags are the same.
+expect_priority() {
+  local value="$1" os off_flags
+  shift
+  for os in darwin linux; do
+    for CI_REMOTE_EXECUTION_PRIORITY in 0 "" true; do
+      decide_build "$os" "$@"
+      expect_equal "" "$priority_flags" "$os $*: priority with the switch at '$CI_REMOTE_EXECUTION_PRIORITY'"
+      off_flags="$CI_REMOTE_BAZEL_FLAGS"
+    done
+    CI_REMOTE_EXECUTION_PRIORITY=1
+    decide_build "$os" "$@"
+    expect_equal "--remote_execution_priority=${value}" "$priority_flags" "$os $*: priority with the switch on"
+    expect_equal "${off_flags} ${priority_flags}" "$CI_REMOTE_BAZEL_FLAGS" "$os $*: the other flags"
+    [[ "$CI_REMOTE_EXECUTION_REASON" == *"priority ${value} "* ]] || fail "$os $*: the log line does not name the priority"
+  done
+  CI_REMOTE_EXECUTION_PRIORITY=0
+}
+
+# Merge queue builds first.
+expect_priority 20 BUILDKITE_GITHUB_EVENT=merge_group BUILDKITE_BRANCH=gh-readonly-queue/main/pr-7-abc BUILDKITE_PULL_REQUEST=false
+expect_priority 20 BUILDKITE_GITHUB_EVENT=merge_group BUILDKITE_BRANCH=any-name BUILDKITE_PULL_REQUEST=7
+expect_priority 20 BUILDKITE_BRANCH=gh-readonly-queue/main/pr-7-abc BUILDKITE_PULL_REQUEST=false
+expect_priority 20 BUILDKITE_BRANCH=trunk-merge/pr-7/abc BUILDKITE_PULL_REQUEST=false
+expect_priority 20 BUILDKITE_BRANCH=trunk-merge/pr-7/abc BUILDKITE_PULL_REQUEST=8
+
+# Then main and releases.
+expect_priority 10 BUILDKITE_BRANCH=main BUILDKITE_PULL_REQUEST=false
+expect_priority 10 BUILDKITE_BRANCH=trunk BUILDKITE_PIPELINE_DEFAULT_BRANCH=trunk BUILDKITE_PULL_REQUEST=false
+expect_priority 10 BUILDKITE_BRANCH=release-1.2 BUILDKITE_PULL_REQUEST=false
+expect_priority 10 BUILDKITE_BRANCH=v1.2 BUILDKITE_TAG=v1.2 BUILDKITE_PULL_REQUEST=false
+
+# Then pull requests: also one from a branch called main, and a branch whose
+# pull request does not exist yet. A build that says nothing about itself gets
+# no head start either.
+expect_priority 0 BUILDKITE_GITHUB_EVENT=pull_request BUILDKITE_BRANCH=my-feature BUILDKITE_PULL_REQUEST=7
+expect_priority 0 BUILDKITE_BRANCH=main BUILDKITE_PULL_REQUEST=7
+expect_priority 0 BUILDKITE_BRANCH=release-next BUILDKITE_PULL_REQUEST=7
+expect_priority 0 BUILDKITE_BRANCH=my-feature BUILDKITE_PULL_REQUEST=false
+expect_priority 0
+
+# The switch does not send anything for a step that stays on the agent.
+CI_REMOTE_EXECUTION_PRIORITY=1
+decide linux 0 "$endpoint" 0 || fail "priority on, not opted in: decide failed"
+expect_local "priority on, not opted in"
+CI_REMOTE_EXECUTION_PRIORITY=0
 
 # ---------------------------------------------------------------------------
 # ci_remote_failure_reason: telling an executor that failed from an action
