@@ -101,6 +101,9 @@ pub enum CreationTrigger {
     /// Design task seeded with a new project:
     /// `work-db/src/revision_helpers.rs` `insert_design_task_for_project_in_tx`.
     ProjectDesignSeed { project_id: String },
+    /// Design task seeded to recover a project that has no submitted plan:
+    /// `work-db/src/project_plan_recovery.rs` `request_project_plan_worker`.
+    ProjectPlanRecovery { project_id: String },
     /// `work-db/src/design_postmortem.rs` `insert_design_postmortem_in_tx`,
     /// `work-db/src/project_postmortem.rs` `start_postmortem`.
     DesignPostmortem { project_id: String },
@@ -241,6 +244,7 @@ impl CreationTrigger {
             Self::StoredDesignPlan { .. } => "stored_design_plan",
             Self::DesignPlanner { .. } => "design_planner",
             Self::ProjectDesignSeed { .. } => "project_design_seed",
+            Self::ProjectPlanRecovery { .. } => "project_plan_recovery",
             Self::DesignPostmortem { .. } => "design_postmortem",
             Self::PostmortemFollowup { .. } => "postmortem_followup",
             Self::AutomationRun { .. } => "automation_run",

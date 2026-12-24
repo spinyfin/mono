@@ -285,6 +285,12 @@ fn project_triggers_name_and_link_their_project() {
             "Created as the design task of project Search",
         ),
         (
+            CreationTrigger::ProjectPlanRecovery {
+                project_id: project.clone(),
+            },
+            "Created to recover the missing plan of project Search",
+        ),
+        (
             CreationTrigger::DesignPostmortem {
                 project_id: project.clone(),
             },
@@ -519,6 +525,33 @@ fn a_new_project_design_task_names_the_project_that_seeded_it() {
     assert_eq!(
         provenance.trigger,
         Some(CreationTrigger::ProjectDesignSeed { project_id: project.id })
+    );
+}
+
+#[test]
+fn a_recovered_project_plan_task_says_which_plan_it_recovers() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Recovery");
+    let project = create_project(&db, &product.id, "Search");
+    // An unfinished design task is reused; recovery only creates one after it.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'done' WHERE project_id = ?1 AND kind = 'design'",
+            [&project],
+        )
+        .unwrap();
+
+    let recovery = db.request_project_plan_worker(&project, false).unwrap().unwrap();
+
+    let provenance = read(&db, &recovery.task.id).provenance.unwrap();
+    assert_eq!(
+        provenance.summary,
+        "Created to recover the missing plan of project Search"
+    );
+    assert_eq!(
+        provenance.trigger,
+        Some(CreationTrigger::ProjectPlanRecovery { project_id: project })
     );
 }
 

@@ -268,6 +268,10 @@ fn describe(line: &mut Line, trigger: &CreationTrigger, pf: &Prefetch) {
             line.text("Created as the design task of project ")
                 .project(project_id, pf);
         }
+        T::ProjectPlanRecovery { project_id } => {
+            line.text("Created to recover the missing plan of project ")
+                .project(project_id, pf);
+        }
         T::DesignPostmortem { project_id } => {
             line.text("Scheduled as the design postmortem of project ")
                 .project(project_id, pf);

@@ -70,7 +70,9 @@ pub(super) fn load<'a>(
                 items.insert(design_task_id.clone());
             }
             T::DesignPlanner { design_task_id, .. } => items.extend(design_task_id.clone()),
-            T::ProjectDesignSeed { project_id } | T::DesignPostmortem { project_id } => {
+            T::ProjectDesignSeed { project_id }
+            | T::ProjectPlanRecovery { project_id }
+            | T::DesignPostmortem { project_id } => {
                 projects.insert(project_id.clone());
             }
             T::PostmortemFollowup { postmortem_task_id, .. } => {

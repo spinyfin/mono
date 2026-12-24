@@ -78,7 +78,7 @@ impl WorkDb {
                         LAST_STATUS_ACTOR_HUMAN,
                         Some("project_plan_recovery"),
                     ),
-                    boss_protocol::CreationTrigger::ProjectDesignSeed {
+                    boss_protocol::CreationTrigger::ProjectPlanRecovery {
                         project_id: project_id.to_owned(),
                     },
                 )?;
