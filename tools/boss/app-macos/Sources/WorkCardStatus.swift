@@ -139,6 +139,10 @@ struct WorkCardStatus: Equatable, Identifiable {
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
     }
+    var shaComparison: WorkMergeIntent.ShaComparison? = nil
+    /// Evidence heading, shown only inside collapsed Details.
+    var findingSummary: String? = nil
+    var findingDetails: [String] = []
     var repairReview: WorkMergeRepairReview? = nil
     var link: URL? = nil
     struct BuildLink: Equatable { let name: String; let url: URL }
@@ -181,9 +185,9 @@ struct WorkCardStatus: Equatable, Identifiable {
     var startAIReviewPending: Bool = false
     /// Plain-language error for the last start-review attempt; shown inline.
     var startAIReviewError: String? = nil
-    /// Merge only: the engine's sentence naming who moves the merge forward.
+    /// Sentence naming who moves this status forward.
     var nextStep: String? = nil
-    /// Merge only: true when that actor is the person looking at the card.
+    /// True when that actor is the person looking at the card.
     var waitsOnPerson: Bool = false
     /// Merge only: the step the popover offers the person.
     var mergeAction: WorkMergePopoverAction? = nil
@@ -220,6 +224,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             }
         }
         return [checks, aiReview, merging, worker(task, context), revision(task, context: context, pr: pr)]
+            .map { $0.withNextStep(task: task, context: context) }
     }
 
     private struct CiRepairPresentation {
@@ -387,7 +392,9 @@ struct WorkCardStatus: Equatable, Identifiable {
             : task.ciFailureClassifications
         for classification in visibleClassifications {
             let line = classification.summaryLine
-            if !line.isEmpty && !detailLines.contains(line) {
+            if classification.matchedSignature == "bg_coordinator", !line.isEmpty {
+                result.findingDetails.append(line)
+            } else if !line.isEmpty && !detailLines.contains(line) {
                 detailLines.append(line)
             }
         }
@@ -581,7 +588,8 @@ struct WorkCardStatus: Equatable, Identifiable {
             task.aiReviewBadge?.composedTooltip,
             outcome: task.aiReviewBadge?.skipGateOutcome
         )
-        var detailLines = (waitDetailLines + [task.reviewBlockedReason, tooltipText].compactMap { $0 })
+        result.findingDetails = [task.reviewBlockedReason].compactMap { $0 }.filter { !$0.isEmpty }
+        var detailLines = (waitDetailLines + [tooltipText].compactMap { $0 })
             .filter { !$0.isEmpty && $0 != result.summary }
         if task.aiReviewState == "reviewed_with_findings" {
             let revisionSuffix = findingsRevisionSuffix(task)
@@ -604,7 +612,16 @@ struct WorkCardStatus: Equatable, Identifiable {
                 || task.aiReviewState == "review_not_required")
             && (task.aiReviewState == "review_not_required"
                 || (task.aiReviewState == "not_reviewed" && waitOverride == nil))
-        if isExplicitStartRequired, let prIdentity, let prNumber = Int(prIdentity.number) {
+        // A queued review held by focus mode still needs the owner's Start review;
+        // only a review that is running or being readmitted is already in motion.
+        let reviewRunning = task.aiReviewing
+            || task.aiReviewState == "reviewing"
+            || task.reviewBlockedCategory == "review_readmission_pending"
+            || ["review_batch", "review_reservation"].contains(context.runtime?.dispatchWaitReason ?? "")
+        let focusHeld = context.runtime?.dispatchWaitReason == "focus_mode"
+            && !reviewRunning && isWaitingForCurrentHeadAIReview(task)
+            && !["done", "cancelled", "archived"].contains(task.status)
+        if isExplicitStartRequired || focusHeld, let prIdentity, let prNumber = Int(prIdentity.number) {
             result.startAIReviewTarget = StartAIReviewTarget(
                 workItemID: task.id,
                 prNumber: prNumber,
@@ -646,6 +663,23 @@ struct WorkCardStatus: Equatable, Identifiable {
         return ""
     }
 
+    static func isWaitingForCurrentHeadAIReview(_ task: WorkTask) -> Bool {
+        switch task.aiReviewState {
+        case "reviewing", "review_queued", "stale":
+            return true
+        case "not_reviewed":
+            return !(!task.hasInProgressRevision && task.aiReviewBadge?.label == "Findings addressed")
+        case nil:
+            if task.aiReviewing || task.reviewBlockedCategory == "review_readmission_pending" {
+                return true
+            }
+            let lastReviewed = task.lastReviewedSha?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return !lastReviewed.isEmpty
+        default:
+            return false
+        }
+    }
+
     /// Renders the engine's merge status and nothing else: who acts next, the
     /// tone and the copy are the engine's to decide, so raw mergeability and
     /// blocking state are not read here.
@@ -669,10 +703,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             .compactMap { $0 }
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
-        let sanitizedDetail = sanitizeUnshownChangesCopy(
-            detail,
-            hasShownChanges: status.repairReview?.items.isEmpty == false
-        )
+        let sanitizedDetail = sanitizeUnshownChangesCopy(detail)
         var result = Self(id: .merge, tone: tone, symbol: symbol,
                           summary: status.summary, detail: sanitizedDetail,
                           repairReview: status.repairReview, link: pr)
@@ -680,6 +711,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         result.retryReason = retryIntent?.detail?.replacingOccurrences(of: "; Boss will retry automatically", with: "")
         result.retrySupplement = task.fileCountAllowance?.summary
         result.requestMerge = status.requestMerge
+        result.findingDetails = status.details
         result.nextStep = status.nextStep
         result.waitsOnPerson = status.nextActor == "human"
         result.mergeAction = status.action.flatMap(WorkMergePopoverAction.init(rawValue:))
@@ -699,11 +731,10 @@ struct WorkCardStatus: Equatable, Identifiable {
     }
 
     /// Never refer to "the changes above" when no difference list is shown above.
-    private static func sanitizeUnshownChangesCopy(_ text: String, hasShownChanges: Bool) -> String {
-        guard !hasShownChanges, text.localizedCaseInsensitiveContains("review the changes above") else {
-            return text
-        }
-        return text
+    private static func sanitizeUnshownChangesCopy(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "Inspect the file differences below.",
+                                  with: "Open the pull request to inspect the changed files.")
             .replacingOccurrences(
                 of: "Your action: review the changes above, then merge again.",
                 with: "Your action: open the pull request’s changed files to compare the latest commits with the approved changes, then request the merge again."
@@ -748,7 +779,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         let needsAttention = live.needsAttention
         let activity = AgentActivityState(runtime: nil, liveState: live).tooltip
         let progress = live.recoveryStatus ?? live.liveStatus ?? live.currentTool
-        let detailLines = [live.model, activity, progress]
+        let detailLines = [live.model, activity]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
         var result = Self(id: .worker, tone: needsAttention ? (live.recoveryStatus == nil ? .attention : .pending) : .progress,
@@ -758,6 +789,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         result.iconDescription = (["Worker: \(live.displayName)", activity, progress]
             .compactMap { $0 }.filter { !$0.isEmpty }).joined(separator: " — ")
         result.workerRunID = live.runId
+        result.findingDetails = [progress].compactMap { $0 }.filter { !$0.isEmpty }
         result.workerCheck = needsAttention ? context.workerCheck : nil
         result.attachedWorkers = presented
         return result

@@ -137,6 +137,7 @@ struct WorkTask: Identifiable, Hashable {
     /// blocked merge intent). Mirrors `Task.merge_blocking_state`.
     var mergeBlockingState: WorkMergeBlockingState? = nil
     var mergePopoverStatus: WorkMergePopoverStatus? = nil
+    var backgroundReviewState: String? = nil
     /// Recorded small-overage file-count allowance. Mirrors `Task.file_count_allowance`.
     var fileCountAllowance: WorkFileCountAllowance? = nil
     /// Raw GitHub mergeability at last poll, independent of CI, review, and
@@ -1127,6 +1128,7 @@ struct WorkMergePopoverStatus: Hashable {
     var summary: String
     var detail: String
     var tone: String
+    var details: [String] = []
     /// Who moves the merge forward: `boss`, `human` or `external`. Absent
     /// when no step is pending on this card.
     var nextActor: String? = nil
@@ -1148,6 +1150,7 @@ struct WorkMergePopoverStatus: Hashable {
             requestMerge: object["request_merge"] as? Bool ?? false,
             repairReview: WorkMergeRepairReview.parse(object["repair_review"]),
             summary: summary, detail: detail, tone: tone,
+            details: object["details"] as? [String] ?? [],
             nextActor: object["next_actor"] as? String,
             nextStep: object["next_step"] as? String,
             action: object["action"] as? String,

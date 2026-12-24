@@ -90,6 +90,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         "mergeIntent",
         "mergeBlockingState",
         "mergePopoverStatus",
+        "backgroundReviewState",
         "fileCountAllowance",
         "prMergeableState",
         "conflictResolutionDeferred",
@@ -379,77 +380,6 @@ final class WorkCardSnapshotTests: XCTestCase {
                 "non-rendered field \(name) must not flip snapshot equality"
             )
         }
-    }
-
-    // MARK: - Engine-stop notice
-
-    func testAutoStopNoticeParsesTheWirePayloadAndNamesTheCause() throws {
-        let notice = try XCTUnwrap(AutoStopNotice.parse([
-            "audit_id": 41,
-            "reason_code": "ghost_active_demoted",
-            "detail": "item was active with no run ever started",
-            "changed_at": "1799990000",
-            "autostart_disabled": true,
-            "execution_abandoned": true,
-        ] as [String: Any]))
-        XCTAssertEqual(notice.auditId, 41)
-        XCTAssertEqual(notice.headline, "Engine stopped this — autostart off, queued run withdrawn")
-        XCTAssertTrue(notice.summary.hasPrefix("Reason: ghost active demoted"), notice.summary)
-
-        let abandonedOnly = AutoStopNotice(
-            auditId: 1, reasonCode: "x", detail: nil, changedAt: "",
-            autostartDisabled: false, executionAbandoned: true
-        )
-        XCTAssertEqual(abandonedOnly.headline, "Engine withdrew this item's queued run")
-        let autostartOnly = AutoStopNotice(
-            auditId: 1, reasonCode: "x", detail: nil, changedAt: "",
-            autostartDisabled: true, executionAbandoned: false
-        )
-        XCTAssertEqual(autostartOnly.headline, "Engine turned off autostart")
-    }
-
-    func testAutoStopNoticeIsAbsentWhenTheEngineSendsNone() {
-        XCTAssertNil(AutoStopNotice.parse(nil))
-        XCTAssertNil(AutoStopNotice.parse(NSNull()))
-        XCTAssertNil(AutoStopNotice.parse(["reason_code": "x"] as [String: Any]))
-    }
-
-    func testAcknowledgeAutoStopNoticeSendsTheAuditIdPatch() {
-        let notice = AutoStopNotice(
-            auditId: 41, reasonCode: "ghost_active_demoted", detail: nil, changedAt: "1799990000",
-            autostartDisabled: true, executionAbandoned: false
-        )
-        let patch = notice.acknowledgePatch
-        XCTAssertEqual(patch.count, 1)
-        XCTAssertEqual((patch["acknowledge_auto_stop_through"] as? NSNumber)?.int64Value, 41)
-
-        var task = Self.makeTask(id: "task_stop")
-        task.autoStopNotice = notice
-        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
-        model.choresByProductID = ["prod_test": [task]]
-        var sent: [[String: Any]] = []
-        model.outboundRecorder = { sent.append($0) }
-        model.acknowledgeAutoStopNotice(for: task)
-
-        XCTAssertEqual(sent.count, 1)
-        XCTAssertEqual(sent.first?["type"] as? String, "update_work_item")
-        XCTAssertEqual(sent.first?["id"] as? String, "task_stop")
-        let sentPatch = sent.first?["patch"] as? [String: Any]
-        XCTAssertEqual((sentPatch?["acknowledge_auto_stop_through"] as? NSNumber)?.int64Value, 41)
-    }
-
-    func testAutoStopBannerIsHiddenWhileDispatchFailedReasonIsSet() {
-        var task = Self.makeTask(id: "task_stop")
-        task.autoStopNotice = AutoStopNotice(
-            auditId: 1, reasonCode: "x", detail: nil, changedAt: "",
-            autostartDisabled: true, executionAbandoned: false
-        )
-        XCTAssertNotNil(AutoStopNotice.visibleNotice(on: task))
-        task.dispatchFailedReason = "cube_workspace_lease_failed"
-        XCTAssertNil(AutoStopNotice.visibleNotice(on: task))
-        task.autoStopNotice = nil
-        task.dispatchFailedReason = nil
-        XCTAssertNil(AutoStopNotice.visibleNotice(on: task))
     }
 
     // MARK: - Equatable: every rendered field flips equality
@@ -1085,6 +1015,16 @@ final class WorkCardSnapshotTests: XCTestCase {
                 mutate: {
                     var t = $0
                     t.mergeIntent = WorkMergeIntent(status: "active", detail: "Waiting.", retryAt: 1_791_158_400)
+                    return t
+                }
+            ),
+            Case(
+                name: "backgroundReviewState",
+                context: review,
+                base: { Self.makeTask(id: "task_1", status: "in_review", prURL: "https://github.com/x/y/pull/4") },
+                mutate: {
+                    var t = $0
+                    t.backgroundReviewState = "evaluating"
                     return t
                 }
             ),

@@ -175,6 +175,7 @@ impl WorkDb {
         let mut provenance = HashMap::with_capacity(retained.tasks.len() + retained.chores.len());
         for card in retained.tasks.iter_mut().chain(&mut retained.chores) {
             card.merge_popover_status = None;
+            card.background_review_state = None;
             // Eligibility and skip prose are re-derived from comparison facts
             // and the runtime rule on response copies, keeping retained bytes small.
             card.review_guide_eligible = None;
@@ -383,6 +384,7 @@ fn incremental(
         match &mut entry.item {
             WorkItem::Task(task) | WorkItem::Chore(task) => {
                 task.merge_popover_status = None;
+                task.background_review_state = None;
                 // Keep the retained model free of these derived fields; the
                 // response copy re-derives them from `kind` and PR/guide state.
                 task.review_guide_eligible = None;

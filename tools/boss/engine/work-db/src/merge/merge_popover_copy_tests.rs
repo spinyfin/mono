@@ -293,14 +293,14 @@ fn held_and_continued_requests_assign_responsibility_once() {
         "Merge: continued",
         "Waiting on Boss. Nothing is needed from you.",
     );
-    assert!(status.detail.contains(&continued));
+    assert!(status.details.contains(&continued));
     task.merge_queue_state = Some("queued".into());
     let status = rendered_copy(
         &task,
         "Merge: in queue",
         "Waiting on the merge queue. Nothing is needed from you.",
     );
-    assert!(status.detail.contains(&continued));
+    assert!(status.details.contains(&continued));
 }
 
 #[test]
@@ -330,7 +330,7 @@ fn repair_review_copy_keeps_owner_responsibility() {
     assert!(
         status
             .detail
-            .contains("Review these changes, then request the merge again")
+            .contains("Open the pull request to inspect the changes, then request the merge again")
     );
     assert_eq!(status.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
 }
@@ -406,4 +406,72 @@ fn review_fix_transient_hold_shows_the_reason_and_boss_responsibility() {
     assert!(status.detail.contains("Boss will check again"));
     assert!(!status.detail.contains("checking whether"));
     assert_eq!(status.next_actor.as_deref(), Some("boss"));
+}
+
+#[test]
+fn queue_rejections_keep_cause_and_instruction_in_primary_copy() {
+    for (cause, instruction) in [
+        (
+            "Merge queue rejected: pull request targets the wrong branch",
+            "retarget the pull request to the queue's base branch, then merge again.",
+        ),
+        (
+            "Merge queue submission failed",
+            "check the merge queue submission failure and merge again.",
+        ),
+        (
+            "Merge queue rejected; automatic retries exhausted",
+            "check why the merge queue rejected this pull request, then merge again.",
+        ),
+    ] {
+        let mut task = requested_card();
+        task.merge_queue_state = None;
+        task.merge_blocking_state = Some(Box::new(
+            boss_protocol::MergeBlockingState::builder()
+                .kind("queue_rejected")
+                .badge_label("Queue rejected")
+                .status_line(cause)
+                .tooltip(cause)
+                .next_actor("human")
+                .next_step(format!("Your action: {instruction}"))
+                .build(),
+        ));
+        let status = resolve(&task, None);
+        assert!(status.detail.contains(cause), "{}", status.detail);
+        assert!(
+            status.detail.contains(&capitalize_first(instruction)),
+            "{}",
+            status.detail
+        );
+        assert_eq!(status.action.as_deref(), Some(MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST));
+        assert!(!status.request_merge);
+    }
+}
+
+#[test]
+fn ended_blocked_request_names_the_item_blocker() {
+    for detail in [None, Some(""), Some("A decision is needed")] {
+        let mut task = requested_card();
+        task.merge_queue_state = None;
+        task.status = TaskStatus::Blocked;
+        task.blocked_reason = Some("manual".into());
+        task.blocked_detail = detail.map(str::to_owned);
+        let intent = MergeIntent::builder()
+            .id("request")
+            .work_item_id("card")
+            .pr_url(task.pr_url.as_deref().unwrap())
+            .status("ended")
+            .requested_at("1")
+            .reason(MERGE_INTENT_REASON_BLOCKED)
+            .build();
+        let status = resolve_ended_intent(&task, &intent, None, "attention");
+        assert!(status.detail.contains("Resolve the item's blocker"));
+        assert!(status.detail.contains("then request the merge again"));
+        assert_eq!(
+            status.detail.contains("see Details"),
+            detail.is_some_and(|d| !d.is_empty())
+        );
+        assert!(!status.detail.contains("Open the pull request"));
+        assert_eq!(status.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+    }
 }

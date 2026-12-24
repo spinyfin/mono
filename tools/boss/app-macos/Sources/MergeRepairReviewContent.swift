@@ -55,6 +55,16 @@ struct MergeRepairReviewContent: View {
     let explanation: String
     var prURL: URL? = nil
     var actions: MergeRepairReviewActions? = nil
+    @State private var showingDetails: Bool
+
+    init(review: WorkMergeRepairReview, explanation: String, prURL: URL? = nil,
+         actions: MergeRepairReviewActions? = nil, detailsExpanded: Bool = false) {
+        self.review = review
+        self.explanation = explanation
+        self.prURL = prURL
+        self.actions = actions
+        _showingDetails = State(initialValue: detailsExpanded)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -63,26 +73,36 @@ struct MergeRepairReviewContent: View {
                 .help(FriendlyDateProse.engine(explanation).help)
                 .lineLimit(6)
                 .fixedSize(horizontal: false, vertical: true)
-            ForEach(Array(review.visibleItems.enumerated()), id: \.offset) { _, item in
-                HStack(alignment: .top, spacing: 6) {
-                    Text("•").font(.caption)
-                    MergeRepairReviewItemView(item: item, prURL: prURL)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            DisclosureGroup("Details", isExpanded: $showingDetails) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        MergeGateFindingText(review.primaryConcern ?? review.summary, textStyle: .caption)
+                        ForEach(Array(review.visibleItems.enumerated()), id: \.offset) { _, item in
+                            HStack(alignment: .top, spacing: 6) {
+                                Text("•").font(.caption)
+                                MergeRepairReviewItemView(item: item, prURL: prURL)
+                                    .lineLimit(3)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        if review.remainingCount > 0 {
+                            Text("and \(review.remainingCount) more").font(.caption).foregroundStyle(.secondary)
+                        }
+                        if !review.additionalDetail.isEmpty {
+                            Text(review.additionalDetail).font(.caption).textSelection(.enabled)
+                        }
+                        HStack(spacing: 12) {
+                            Button("View full details") { MergeRepairReviewWindow.show(review: review, prURL: prURL, actions: actions) }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                            if review.items.isEmpty, let filesURL = WorkMergeRepairReview.filesURL(prURL: prURL) {
+                                Link("Open changed files", destination: filesURL).font(.caption)
+                            }
+                        }
+                    }
                 }
-            }
-            if review.remainingCount > 0 {
-                Text("and \(review.remainingCount) more").font(.caption).foregroundStyle(.secondary)
-            }
-            HStack(spacing: 12) {
-                Button("View full details") { MergeRepairReviewWindow.show(review: review, prURL: prURL, actions: actions) }
-                    .buttonStyle(.link)
-                    .font(.caption)
-                if review.items.isEmpty, let filesURL = WorkMergeRepairReview.filesURL(prURL: prURL) {
-                    Link("Open changed files", destination: filesURL)
-                        .font(.caption)
-                }
+                .frame(maxHeight: 220)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

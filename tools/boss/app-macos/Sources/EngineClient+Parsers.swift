@@ -254,6 +254,7 @@ extension EngineClient {
             mergeIntent: WorkMergeIntent.parse(payload["merge_intent"]),
             mergeBlockingState: WorkMergeBlockingState.parse(payload["merge_blocking_state"]),
             mergePopoverStatus: WorkMergePopoverStatus.parse(payload["merge_popover_status"]),
+            backgroundReviewState: payload["background_review_state"] as? String,
             fileCountAllowance: WorkFileCountAllowance.parse(payload["file_count_allowance"]),
             prMergeableState: payload["pr_mergeable_state"] as? String,
             conflictResolutionDeferred: payload["conflict_resolution_deferred"] as? Bool ?? false,

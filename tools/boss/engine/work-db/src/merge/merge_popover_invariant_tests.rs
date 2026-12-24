@@ -70,6 +70,11 @@ const COMPARISON_FAILURES: &[&str] = &[
 
 /// The other details the gate records on a merge request that stopped.
 const GATE_DETAILS: &[&str] = &[
+    "The request ended. The revision that ended this request was MODEL EVIDENCE: inspect the changes above",
+    "Review before merging: MODEL EVIDENCE: inspect the changes above",
+    "Merge paused: MODEL EVIDENCE: inspect the changes above",
+    "Merge cancelled: MODEL EVIDENCE: inspect the changes above",
+    "MODEL EVIDENCE: inspect the changes above",
     "Review before merging",
     "Review before merging: repair review did not finish after three attempts.",
     "Review before merging: repair review failed three times: no verdict was returned",
@@ -112,6 +117,7 @@ const GATE_DETAILS: &[&str] = &[
 /// Text a status must never show: the gate's own labels, commit ids, and the
 /// comparison's failure wording.
 const NEVER_SHOWN: &[&str] = &[
+    "MODEL EVIDENCE",
     "Review before merging",
     "Your action:",
     "Merge paused:",
@@ -142,11 +148,14 @@ const NEVER_SHOWN: &[&str] = &[
     "canonical GitHub PR URL",
     "none scheduled",
     "last reviewed",
+    "changes above",
+    "changes below",
+    "differences below",
 ];
 
 /// Statuses on which no step is pending for anybody.
 const FINISHED: &[&str] = &["Merge: merged", "Merge: merged before pause"];
-const ELSEWHERE: &[&str] = &["Merge: see parent card", "Merge: no pull request"];
+const ELSEWHERE: &[&str] = &["Merge: parent pull request", "Merge: no pull request"];
 /// A merge nobody has asked for. Nothing is pending only while the card
 /// cannot take the request; once it can, the person is who acts.
 const UNREQUESTED: &[&str] = &[
@@ -810,8 +819,7 @@ fn an_uncomparable_fix_waits_on_the_person_and_offers_the_merge_request() {
     assert_eq!(
         popover.detail,
         "Boss could not confirm that the automatic fix kept the changes you approved.\n\
-         GitHub did not provide the full change to packages/contracts/src/lesson-plan.ts, so Boss could not compare it.\n\
-         Review these changes, then request the merge again."
+         Open the pull request to inspect the changes, then request the merge again."
     );
     assert_eq!(popover.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     assert_eq!(popover.next_step.as_deref(), Some("Waiting on you."));
@@ -872,7 +880,7 @@ fn a_request_ended_by_review_findings_offers_the_merge_request_once_the_fixes_la
     assert_eq!(popover.summary, "Merge: request ended");
     assert_eq!(
         popover.detail,
-        "The merge request ended because the automatic review asked for changes.\nReview the updated pull request, then request the merge again."
+        "The merge request ended because a revision ran after the merge was requested.\nReview the updated pull request, then request the merge again."
     );
     assert_eq!(popover.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     assert_eq!(popover.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
@@ -1094,28 +1102,129 @@ fn a_request_stopped_by_spent_ci_repairs_sends_the_person_to_the_failing_checks(
     }
 }
 
-/// A finding is written for a reader. One that happens to mention a phrase
-/// the comparison also uses is shown as written, not swapped for the
-/// restatement of a failure that did not happen.
+/// Model evidence remains available without becoming the primary message.
 #[test]
-fn a_finding_that_mentions_a_failure_phrase_is_shown_as_written() {
-    let finding =
-        "The fix rewrote the parser, and there is no complete text patch for the vendored copy to compare against.";
+fn review_evidence_is_only_in_details() {
+    let finding = "Model evidence: inspect the changes above before accepting.";
+    for prefix in ["Review before merging: ", "Review before merging again: ", ""] {
+        let mut task = card();
+        task.merge_intent = Some(ended_intent(
+            MERGE_INTENT_NEEDS_REVIEW,
+            Some(MERGE_INTENT_REASON_NO_DECISION),
+            Some(&format!("{prefix}{finding}")),
+            Some(HEAD_A),
+        ));
+        let signals = MergeBlockingSignals::builder().pr_head_sha(HEAD_A).build();
+        let popover = through_the_gate(&mut task, &signals, None);
+        assert_someone_acts_next(&task, None, &popover);
+        assert!(!popover.detail.contains(finding));
+        let review = popover.repair_review.expect("keep the evidence in Details");
+        assert!(serde_json::to_string(&review).unwrap().contains(finding));
+    }
+}
+
+#[test]
+fn typed_ended_request_reasons_keep_recorded_prose_in_details() {
+    use boss_protocol::{MergeRequestEndReason, MergeRequestEnded};
+    for reason in [
+        MergeRequestEndReason::OutsideScope,
+        MergeRequestEndReason::ReversedOwnerDecision,
+        MergeRequestEndReason::MissingMainSnapshot,
+    ] {
+        let note = MergeRequestEnded::builder()
+            .reason(reason)
+            .files(vec!["src/client.rs".into()])
+            .approved_head(HEAD_A)
+            .repaired_head(HEAD_B)
+            .detail("MODEL EVIDENCE: inspect the changes above")
+            .build();
+        let mut task = card();
+        task.merge_intent = Some(ended_intent(
+            MERGE_INTENT_NEEDS_REVIEW,
+            Some(note.reason.code()),
+            Some(&note.detail),
+            Some(HEAD_B),
+        ));
+        let status = resolve_with_admission_and_note(&task, None, Some(HEAD_B), false, Some(&note));
+        assert_someone_acts_next(&task, None, &status);
+        assert!(
+            status
+                .summary
+                .ends_with(note.summary().strip_prefix("Merge request ended: ").unwrap())
+        );
+        assert_eq!(status.details, vec![note.detail.clone()]);
+        assert_eq!(status.ended_request, Some(note));
+        assert_eq!(status.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
+    }
+}
+
+#[test]
+fn background_reviewer_states_name_the_actor_without_an_owner_action() {
+    use boss_protocol::GatekeeperEventState;
+    for state in GatekeeperEventState::ALL {
+        let mut task = card();
+        task.background_review_state = Some(*state);
+        let popover = resolve(&task, None);
+        assert_someone_acts_next(&task, None, &popover);
+        match state {
+            GatekeeperEventState::Queued | GatekeeperEventState::Evaluating => {
+                assert!(popover.detail.contains("background reviewer is evaluating"));
+                assert_eq!(popover.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
+                assert!(popover.action.is_none());
+            }
+            GatekeeperEventState::Resolved | GatekeeperEventState::Passthrough => {
+                assert!(!popover.detail.contains("background reviewer"));
+            }
+        }
+    }
     let mut task = card();
-    task.merge_intent = Some(ended_intent(
-        MERGE_INTENT_NEEDS_REVIEW,
-        Some(MERGE_INTENT_REASON_NO_DECISION),
-        Some(&format!("Review before merging: {finding}")),
-        Some(HEAD_A),
-    ));
-    let signals = MergeBlockingSignals::builder().pr_head_sha(HEAD_A).build();
-    let popover = through_the_gate(&mut task, &signals, None);
-    assert_eq!(
-        popover.detail,
-        format!(
-            "Boss could not confirm that the automatic fix kept the changes you approved.\n{finding}\nReview these changes, then request the merge again."
-        )
-    );
+    task.status = TaskStatus::Blocked;
+    task.blocked_reason = Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER.into());
+    let popover = resolve(&task, None);
+    assert_someone_acts_next(&task, None, &popover);
+    assert!(popover.detail.contains("background reviewer is evaluating"));
+    assert!(popover.action.is_none());
+}
+
+#[test]
+fn active_background_review_never_masks_a_failed_disarm_or_a_merged_pull_request() {
+    use boss_protocol::GatekeeperEventState;
+    let outcomes = [
+        (r#"{"disarm_error":"boom"}"#, None, "could not pause merging"),
+        (r#"{"state":"merged"}"#, None, "merged"),
+        ("{}", Some("merged"), "merged"),
+    ];
+    for (detail, queue, expected) in outcomes {
+        for state in GatekeeperEventState::ALL {
+            let mut task = card();
+            task.background_review_state = Some(*state);
+            task.merge_queue_detail = Some(detail.into());
+            task.merge_queue_state = queue.map(str::to_owned);
+            let popover = resolve(&task, None);
+            assert_someone_acts_next(&task, None, &popover);
+            assert!(
+                popover.summary.contains(expected),
+                "{state:?} {detail}: {}",
+                popover.summary
+            );
+        }
+    }
+}
+
+#[test]
+fn background_review_projection_drops_resolved_events() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE gatekeeper_events(work_item_id TEXT, state TEXT);")
+        .unwrap();
+    let mut tasks = vec![card()];
+    for state in boss_protocol::GatekeeperEventState::ALL {
+        conn.execute("DELETE FROM gatekeeper_events", []).unwrap();
+        conn.execute("INSERT INTO gatekeeper_events VALUES ('card', ?1)", [state.as_str()])
+            .unwrap();
+        attach_background_review(&conn, &mut tasks, &mut []);
+        assert_eq!(tasks[0].background_review_state, state.is_active().then_some(*state));
+        assert_someone_acts_next(&tasks[0], None, &resolve(&tasks[0], None));
+    }
 }
 
 /// Each failure the comparison can report is restated; none reaches the

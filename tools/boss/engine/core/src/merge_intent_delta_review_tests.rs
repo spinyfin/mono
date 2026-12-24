@@ -144,7 +144,17 @@ async fn repair_return_to_ready_ends_without_questions_and_new_merge_approves_cu
         assert_eq!(intent.status, boss_protocol::MERGE_INTENT_NEEDS_REVIEW);
         assert_eq!(intent.reason.as_deref(), Some(note.reason.code()));
         let popover = card.merge_popover_status.unwrap();
-        assert_eq!(popover.summary, note.summary());
+        assert_eq!(
+            popover.summary,
+            note.summary()
+                .replacen("Merge request ended:", "Merge: request ended —", 1)
+        );
+        assert!(!popover.detail.contains(&note.detail));
+        assert_eq!(popover.details, vec![note.detail.clone()]);
+        assert_eq!(
+            popover.action.as_deref(),
+            Some(boss_protocol::MERGE_POPOVER_ACTION_REQUEST_MERGE)
+        );
         assert_eq!(popover.ended_request, Some(note));
         let renewed =
             f.db.record_merge_intent(&f.candidate.work_item_id, PR, Some(FIXED))
