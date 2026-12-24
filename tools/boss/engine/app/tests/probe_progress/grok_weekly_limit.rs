@@ -579,3 +579,65 @@ async fn dispatch_probe_now_requeues_claimed_probe_when_provider_limit_requeue_h
         "no undelivered-probe attention should be filed while the probe is kept pending"
     );
 }
+
+#[tokio::test]
+async fn dispatch_probe_now_interrupting_requeues_claimed_probe_when_provider_limit_requeue_hits_db_error() {
+    let (state, _dir) = test_grok_server();
+    let (_ws, _work_item_id, run_id, runner) =
+        spawn_unpinned_grok_worker(&state, true, true, GROK_WEEKLY_LIMIT_PANE).await;
+
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_exec_update_for_interrupt_requeue_test \
+             BEFORE UPDATE ON work_runs \
+             BEGIN \
+                 SELECT RAISE(ABORT, 'injected requeue db failure'); \
+             END;",
+        )
+        .unwrap();
+
+    let probe_id = state.queue_interrupting_hung_wait_probe(&run_id, "declare that wait");
+    let outcome = dispatch_probe_now(&state, &run_id).await;
+    assert_eq!(
+        outcome,
+        app::ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Injected),
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let captured = runner
+                .calls()
+                .iter()
+                .any(|call| call.iter().any(|arg| arg == "capture-pane"));
+            if captured
+                && state.in_flight_probe_id(&run_id).is_none()
+                && state.probe_lifecycle_state(&probe_id) == Some(ProbeDeliveryState::Queued)
+                && state.has_pending_probe(&run_id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("interrupting probe must revert to Queued and stay pending when requeue hits a DB error");
+
+    assert!(
+        !runner.calls().iter().any(|call| call
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "send-keys" | "paste-buffer" | "load-buffer"))),
+        "no keystrokes may be sent into the limit dialog: {:?}",
+        runner.calls(),
+    );
+    assert!(
+        state.work_db.get_execution(&run_id).unwrap().status.is_live(),
+        "execution must stay live on DB error"
+    );
+    assert!(
+        state.work_db.list_attention_items(&run_id).unwrap().is_empty(),
+        "no undelivered-probe attention should be filed while the probe is kept pending"
+    );
+}

@@ -391,4 +391,37 @@ mod tests {
             "pending engine probe must remain untouched after failed StopFailure requeue"
         );
     }
+
+    #[test]
+    fn provider_limit_dialog_outcome_rendering_and_detail_classifier() {
+        let requeued = ProviderLimitDialogOnScreen {
+            driver: "grok".to_owned(),
+            provider_message: "You hit your weekly limit".to_owned(),
+            outcome: ProviderLimitDialogOutcome::Requeued,
+        };
+        let stopped = ProviderLimitDialogOnScreen {
+            driver: "grok".to_owned(),
+            provider_message: "You hit your weekly limit".to_owned(),
+            outcome: ProviderLimitDialogOutcome::Stopped,
+        };
+        let failed = ProviderLimitDialogOnScreen {
+            driver: "grok".to_owned(),
+            provider_message: "You hit your weekly limit".to_owned(),
+            outcome: ProviderLimitDialogOutcome::RequeueFailed,
+        };
+
+        let requeued_text = requeued.to_string();
+        let stopped_text = stopped.to_string();
+        let failed_text = failed.to_string();
+
+        assert!(requeued_text.contains("execution requeued"));
+        assert!(stopped_text.contains("execution stopped on a provider limit"));
+        assert!(!stopped_text.contains("execution requeued"));
+        assert!(!stopped_text.contains("execution requeue failed"));
+        assert!(failed_text.contains("execution requeue failed"));
+
+        assert!(!ProviderLimitDialogOnScreen::is_requeue_failed_detail(&requeued_text));
+        assert!(!ProviderLimitDialogOnScreen::is_requeue_failed_detail(&stopped_text));
+        assert!(ProviderLimitDialogOnScreen::is_requeue_failed_detail(&failed_text));
+    }
 }
