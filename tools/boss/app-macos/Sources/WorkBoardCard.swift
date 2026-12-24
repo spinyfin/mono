@@ -224,6 +224,7 @@ struct WorkBoardCardItem: View {
                 onRetryReviewGuide: onRetryReviewGuide,
                 onOpenAttachments: onOpenAttachments,
                 onRevealAIReviewFindings: popover.onRevealFindings,
+                onRouteReviewFindings: popover.onRouteFindings,
                 aiReviewFindingsTooltipNote: snapshot.aiReviewState == "reviewed_with_findings"
                     ? model.aiReviewFindingsTooltipNote(revisionID: snapshot.aiReviewFindingsRevisionId)
                     : nil,
@@ -566,6 +567,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     /// Supplied for every findings badge; with no findings revision the
     /// click opens the task's PR instead and reveals nothing.
     var onRevealAIReviewFindings: (() -> Void)? = nil
+    var onRouteReviewFindings: ((ReviewFindingAction) -> Void)? = nil
     /// Tooltip sentence for the findings badge; see `AIReviewStateBadge`.
     var aiReviewFindingsTooltipNote: String? = nil
     /// Invoked with an attention item id when the popup's "Accept" button
@@ -658,6 +660,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 onCheckWorker: onCheckWorker,
                 onFocusAgent: onFocusAgent,
                 onRevealFindings: onRevealAIReviewFindings,
+                onRouteFindings: onRouteReviewFindings,
                 onRevealRevision: onRevisionBadgeTap,
                 onRevisionHover: onRevisionBadgeHover,
                 onGrantCiFixAttempt: onGrantCiFixAttempt,

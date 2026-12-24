@@ -61,6 +61,8 @@ extension ChatViewModel {
     private func handle(_ event: EngineEvent) {
         recordRemediationEvent(event)
         switch event {
+        case .reviewFindingReply(let reply, let requestId):
+            reviewFindingRouting.receive(reply, requestId: requestId, engine: engine)
         case .operatorDecisionSnapshot(let questions):
             reviewNotifier.applyDecisionSnapshot(questions)
         case .criticalPriorityRequests(let requests):
@@ -187,6 +189,7 @@ extension ChatViewModel {
             failLoadingReviewGuideViewer(message: "Connection lost while loading this guide.")
             navigatorReviewGuides.disconnect()
             prDiffs.disconnect()
+            reviewFindingRouting.disconnect()
             // Same reasoning for a drag-to-Doing admission check in
             // flight: the socket drop means no `dispatch_admission_evaluated`
             // reply is ever coming, so nothing else would clear
@@ -380,6 +383,7 @@ extension ChatViewModel {
             repositoryHistoryByProductID[productID] = urls
             repositoryHistoryRequestedAt.removeValue(forKey: productID)
         case .workError(let message, let requestId):
+            if reviewFindingRouting.receiveError(message, requestId: requestId) { return }
             if receiveDoneHistoryError(message, requestID: requestId) { return }
             if receiveRevealLookupError(message, requestID: requestId) { return }
             if let requestId, let name = flagCleanupRequests.removeValue(forKey: requestId) {
@@ -565,6 +569,7 @@ extension ChatViewModel {
             if affected.isEmpty { handle(.error(message: message)); return }
             for id in affected { bounceBackAdmissionCheck(taskID: id, message: message) }
         case .error(let message, let requestId):
+            if reviewFindingRouting.receiveError(message, requestId: requestId) { return }
             if settleProductListError(message: message, requestId: requestId) { return }
             if settleGrantCiFixWorkError(message: message, requestId: requestId) { return }
             if let requestId { reviewTerminalVM.fail(message, requestID: requestId) }

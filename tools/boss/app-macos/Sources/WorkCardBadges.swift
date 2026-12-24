@@ -854,6 +854,7 @@ struct AIReviewBadgePresentation: Hashable {
     var skipGateOutcome: String? = nil
     var lastReview: AIReviewLastReview? = nil
     var tooltipAfterReview: String? = nil
+    var nonBlockingRouting: ReviewFindingRoutingSummary? = nil
 
     /// The whole hover text, with the last-review line composed from its
     /// structured fields. Its instant is localized where the text is rendered.
@@ -875,7 +876,8 @@ struct AIReviewBadgePresentation: Hashable {
             severityCounts: AIReviewSeverityCounts.parse(value["severity_counts"]),
             skipGateOutcome: value["skip_gate_outcome"] as? String,
             lastReview: AIReviewLastReview.parse(value["last_review"]),
-            tooltipAfterReview: value["tooltip_after_review"] as? String
+            tooltipAfterReview: value["tooltip_after_review"] as? String,
+            nonBlockingRouting: ReviewFindingRoutingSummary.parse(value["non_blocking_routing"])
         )
     }
 }

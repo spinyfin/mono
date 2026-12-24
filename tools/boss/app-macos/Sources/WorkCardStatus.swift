@@ -483,6 +483,10 @@ struct WorkCardStatus: Equatable, Identifiable {
                 if let count = task.aiReviewBadge?.findingCount, count > 0 {
                     result.summary = "AI review: \(count) non-blocking finding\(count == 1 ? "" : "s")"
                     result.symbol = "text.bubble"
+                    if let badge = task.aiReviewBadge, let routing = badge.nonBlockingRouting, routing.routedCount > 0 {
+                        result.summary = badge.label
+                        result.symbol = badge.systemImage
+                    }
                 } else if task.aiReviewBadge?.skipGateOutcome == "skipped_noop_clean" {
                     result.summary = "AI review: clean (unchanged from reviewed head)"
                 }

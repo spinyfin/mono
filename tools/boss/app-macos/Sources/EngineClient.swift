@@ -69,6 +69,7 @@ final class EngineClient: @unchecked Sendable {
         "add_host", "remove_host", "add_host_tag", "remove_host_tag",
         "update_work_item", "move_work_item_on_board", "evaluate_dispatch_admission",
         "evaluate_editorial_rules", "create_revision",
+        "fix_non_blocking_review_findings", "follow_up_non_blocking_review_findings",
         "accept_deferred_scope_attention", "action_attention_group", "answer_operator_question", "dismiss_operator_question",
         "create_task_from_deferred_scope_attention", "comments_revise_doc", "retry_review_guide",
         "recreate_coordinator", "generate_review_guide", "open_live_workspace_terminal",
@@ -1281,6 +1282,22 @@ final class EngineClient: @unchecked Sendable {
                 alreadyActive: alreadyActive,
                 requestId: envelopeRequestId
             ))
+        case "non_blocking_review_findings_result", "non_blocking_review_findings_routed", "non_blocking_review_findings_routing_rejected":
+            do {
+                let reply: ReviewFindingReply
+                switch payload["type"] as? String {
+                case "non_blocking_review_findings_result":
+                    reply = .snapshot(try decodeReviewFindingPayload(ReviewFindingsSnapshot.self, payload))
+                case "non_blocking_review_findings_routed":
+                    reply = .routed(try decodeReviewFindingPayload(ReviewFindingsRouted.self, payload))
+                default:
+                    reply = .rejected(workItemId: payload["work_item_id"] as? String ?? "",
+                                      message: payload["message"] as? String ?? "The findings could not be routed.")
+                }
+                emit(.reviewFindingReply(reply, requestId: envelopeRequestId))
+            } catch {
+                emit(.workError(message: "The review findings response could not be read. Reload the findings.", requestId: envelopeRequestId))
+            }
         case "work_error":
             let message = payload["message"] as? String ?? "unknown work error"
             // A refused "Add revision…" belongs to the parent card it was filed
