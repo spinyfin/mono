@@ -838,7 +838,7 @@ async fn live_near_limit_images_and_subagent_burst_succeed_with_limits_enabled()
                 .into_inner();
             let first = snap_stream.next().await.unwrap().unwrap();
             if let Some(conversation_frame::Body::Snapshot(snap)) = first.body
-                && snap.items.len() as u64 >= expected_tools + 1
+                && snap.items.len() as u64 > expected_tools
             {
                 break;
             }
