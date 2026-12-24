@@ -2597,9 +2597,11 @@ mod failure_publication_tests {
         state
             .work_db
             .record_coordinator_tmux_spawn_intent_with_driver_for_instance(
-                instance_id,
-                "boss-coordinator-dev_runtime_stop",
-                "phone-token-runtime-stop",
+                boss_work_db::CoordinatorSpawnTarget {
+                    instance_id,
+                    session_name: "boss-coordinator-dev_runtime_stop",
+                    spawn_token: "phone-token-runtime-stop",
+                },
                 ("opus", None),
                 (boss_work_db::CoordinatorDriver::Claude, None),
                 CoordinatorBackend::Chat,
