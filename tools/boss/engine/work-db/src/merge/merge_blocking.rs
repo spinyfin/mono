@@ -631,6 +631,7 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
     }
 
     attach_active_revisions(tasks, chores, &mut signals);
+    label_revisions_without_a_worker(conn, &mut signals);
 
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         project(task, signals.get(&task.id));
@@ -770,6 +771,59 @@ fn revision_run_label(status: &TaskStatus) -> &'static str {
     }
 }
 
+/// A revision stays `active` while Boss replaces a dead worker; nothing is
+/// running it until the next one starts, so do not say it is.
+fn label_revisions_without_a_worker(conn: &Connection, signals: &mut HashMap<String, MergeBlockingSignals>) {
+    for revision in signals.values_mut().flat_map(|sig| &mut sig.active_revisions) {
+        if revision.status == "running" && lost_its_worker(conn, &revision.id).unwrap_or(false) {
+            revision.status = WAITING_FOR_WORKER.to_owned();
+        }
+    }
+}
+
+fn lost_its_worker(conn: &Connection, revision_id: &str) -> Result<bool> {
+    if crate::merge_intent_board::has_running_worker(conn, revision_id)? {
+        return Ok(false);
+    }
+    // The latest coding worker that actually launched. A replacement may
+    // already have a `ready` execution row; it has not started, so the worker
+    // it replaces is still the one this label describes.
+    let mut stmt = conn.prepare(
+        "SELECT e.kind, e.status,
+                (SELECT r.status FROM work_runs r
+                 WHERE r.execution_id = e.id ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+         FROM work_executions e
+         WHERE e.work_item_id = ?1
+           AND EXISTS (SELECT 1 FROM work_runs r WHERE r.execution_id = e.id)
+         ORDER BY e.created_at DESC, e.id DESC",
+    )?;
+    let mut rows = stmt.query([revision_id])?;
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        let Ok(kind) = kind.parse::<boss_protocol::ExecutionKind>() else {
+            continue;
+        };
+        if !crate::merge_intent_board::is_coding_execution(&kind) {
+            continue;
+        }
+        let status: String = row.get(1)?;
+        let run_status: Option<String> = row.get(2)?;
+        return Ok(match status.as_str() {
+            // A finished repair held for its review is not waiting on a
+            // worker: the worker did its job.
+            "completed" => false,
+            "failed" | "orphaned" | "abandoned" => true,
+            "running" | "waiting_human" => {
+                run_status.is_some_and(|status| crate::navigator_projection::RUN_EXITED.contains(&status.as_str()))
+            }
+            _ => false,
+        });
+    }
+    Ok(false)
+}
+
+const WAITING_FOR_WORKER: &str = "waiting for a worker";
+
 fn record_active_revision(entry: &mut MergeBlockingSignals, id: &str, title: &str, status_label: &str) {
     if entry.active_revisions.iter().any(|r| r.id == id) {
         return;
@@ -783,7 +837,7 @@ fn record_active_revision(entry: &mut MergeBlockingSignals, id: &str, title: &st
 
 fn revision_work(revisions: &[ActiveRevisionSummary]) -> Option<String> {
     let mut sentences = Vec::new();
-    for status in ["running", "queued", "pending"] {
+    for status in ["running", WAITING_FOR_WORKER, "queued", "pending"] {
         let titles: Vec<&str> = revisions
             .iter()
             .filter(|r| r.status == status)

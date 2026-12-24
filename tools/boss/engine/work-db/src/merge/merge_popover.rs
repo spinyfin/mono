@@ -277,25 +277,18 @@ pub(crate) fn attach(
             Vec::new()
         })
     };
-    let mut repairs: Vec<&Task> = tasks
-        .iter()
-        .chain(chores.iter())
-        .filter(|task| {
-            task.board_folded_revision
-                && super::merge_intent_board::is_running_repair(&task.kind, &task.status, &task.created_via, false)
+    let running_repairs = super::merge_intent_board::running_repairs(conn, tasks, chores);
+    let repairs_with_their_own_card: std::collections::HashSet<&str> = running_repairs
+        .values()
+        .map(String::as_str)
+        .filter(|id| {
+            tasks
+                .iter()
+                .chain(chores.iter())
+                .find(|task| task.id == *id)
+                .is_some_and(|task| !task.board_folded_revision)
         })
         .collect();
-    // Prefer an active writer to a queued repair, with stable ordering across
-    // board snapshots, single-item reads, and incremental response copies.
-    repairs.sort_by_key(|task| (task.status != TaskStatus::Active, task.revision_seq, &task.id));
-    let mut running_repairs = HashMap::new();
-    for repair in repairs {
-        if let Some(parent) = &repair.parent_task_id {
-            running_repairs
-                .entry(parent.clone())
-                .or_insert_with(|| repair.id.clone());
-        }
-    }
     for card in tasks.iter_mut().chain(chores.iter_mut()) {
         let hold = runtimes.get(card.id.as_str()).copied();
         let current_head = heads.get(card.id.as_str()).map(String::as_str);
@@ -313,8 +306,13 @@ pub(crate) fn attach(
                 admissions.iter().any(|candidate| candidate.task_id == card.id),
                 ended_note,
             );
-            if status.running_revision_id.is_none() {
-                status.running_revision_id = running_repairs.get(&card.id).cloned();
+            if let Some(repair) = running_repairs.get(&card.id)
+                && (status.running_revision_id.is_none() || repairs_with_their_own_card.contains(repair.as_str()))
+            {
+                // The blocking state may name a queued conflict fix while a
+                // different repair is running with its own Doing card; send
+                // "Show running revision" to the card that is actually running.
+                status.running_revision_id = Some(repair.clone());
             }
             if status.repair_review.is_some()
                 && let Some(review) = card.merge_intent.as_ref().and_then(|i| reviews.get(&i.id))

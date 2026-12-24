@@ -712,7 +712,7 @@ pub(crate) fn project(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]
         false
     });
     if hold_intent {
-        super::merge_intent_board::fold_repairs(tasks, chores);
+        super::merge_intent_board::fold_repairs(conn, tasks, chores);
     }
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         // A stopped-merge explanation only describes a card under review. A

@@ -2,6 +2,7 @@ use super::merge_conflict_merging::tests::*;
 use super::merge_intent_board::REQUESTED;
 use crate::WorkDbTestCreators;
 use crate::{WorkDb, WorkItemPatch};
+use boss_protocol::NavigatorSection::{Backlog, NeedsAttention, Working};
 use boss_protocol::{CreateRevisionInput, TaskStatus, WorkItem};
 
 const PR: &str = "https://github.com/example/repo/pull/42";
@@ -82,7 +83,7 @@ fn pushed_conflict_fix_keeps_merging_with_current_checks_and_review_gate() {
             .build(),
     )
     .unwrap();
-    assert_folded(&db, &product, &revision, true);
+    assert_folded(&db, &product, &revision, false);
     db.clear_resolved_pr_signal(&id, PR, false).unwrap();
     db.connect()
         .unwrap()
@@ -97,7 +98,7 @@ fn pushed_conflict_fix_keeps_merging_with_current_checks_and_review_gate() {
     clean_review(&db, &id);
     // Publication can precede the worker's final completion declaration.
     assert_merging(&db, &product, &id, true, "pushed, worker active");
-    assert_folded(&db, &product, &revision, true);
+    assert_folded(&db, &product, &revision, false);
     db.connect()
         .unwrap()
         .execute(
@@ -429,4 +430,366 @@ fn switch_off_makes_a_standing_request_not_withdrawable() {
     assert!(db.merge_request_withdrawable(&id).unwrap());
     db.set_merge_intent_board(false).unwrap();
     assert!(!db.merge_request_withdrawable(&id).unwrap());
+}
+
+/// Start a worker on a repair through the dispatch path, which is what flips
+/// the revision to `active`.
+fn start_repair_worker(db: &WorkDb, revision: &str) -> (String, String) {
+    let execution = crate::test_support::request_manual_execution(db, revision);
+    let (execution, run) = db
+        .start_execution_run(&execution.id, "worker", "repo", "lease", "workspace", "/tmp/fixture")
+        .unwrap();
+    (execution.id, run.id)
+}
+
+fn finish_repair_execution(db: &WorkDb, execution: &str, run: &str) {
+    db.finish_execution_run(
+        crate::FinishExecutionRunInput::builder()
+            .execution_id(execution)
+            .run_id(run)
+            .execution_status(crate::ExecutionStatus::Completed)
+            .run_status("completed")
+            .build(),
+    )
+    .unwrap();
+}
+
+fn finish_repair_worker(db: &WorkDb, execution: &str, run: &str, revision: &str) {
+    finish_repair_execution(db, execution, run);
+    set_revision_status(db, revision, "in_review");
+}
+
+fn board_column(task: &boss_protocol::Task) -> boss_protocol::BoardColumn {
+    boss_engine_board_gesture::BoardRow {
+        status: task.status.clone(),
+        autostart: task.autostart,
+        deferred: task.deferred,
+        blocked_reason: task.blocked_reason.clone(),
+        merge_queue_state: task.merge_queue_state.clone(),
+        has_open_question: task.operator_question.is_some(),
+        merge_request_withdrawable: false,
+    }
+    .position()
+    .column
+}
+
+/// The original stays in Merging on every read; the repair has a Doing card of
+/// its own exactly while `running`, and is otherwise folded onto the original.
+/// The navigator has one row per family, in `section`: it has no Merging lane,
+/// so a request that only waits on checks or the queue sits in its Backlog.
+fn assert_placement(
+    db: &WorkDb,
+    product: &str,
+    parent: &str,
+    revision: &str,
+    running: bool,
+    section: boss_protocol::NavigatorSection,
+    step: &str,
+) {
+    assert_merging(db, product, parent, true, step);
+    assert_folded(db, product, revision, !running);
+    let original = card(db, product, parent);
+    assert_eq!(
+        original.navigator.clone().unwrap().root.unwrap().section,
+        section,
+        "{step}"
+    );
+    if !running {
+        return;
+    }
+    let row = single(db, revision);
+    assert_eq!(board_column(&row), boss_protocol::BoardColumn::Doing, "{step}");
+    let selection = boss_protocol::DoneSectionSelection::for_local_day(1_800_000_000, 0, 1, []);
+    let index =
+        crate::done_sections::classify_board(&db.connect().unwrap(), product, &Default::default(), &selection).unwrap();
+    assert!(index.visible_ids.contains(revision), "{step}: the Doing card is served");
+    for read in [original.clone(), single(db, parent)] {
+        let popover = read.merge_popover_status.unwrap();
+        assert_eq!(popover.running_revision_id.as_deref(), Some(revision), "{step}");
+    }
+}
+
+#[test]
+fn a_running_conflict_fix_has_its_own_doing_card_from_start_to_merge() {
+    let (db, product, id, attempt) = fixture(true);
+    record_earlier_intent(&db, &id);
+    // Requested, and the engine is resolving mechanically: no worker, no card.
+    assert_merging(&db, &product, &id, true, "requested, mechanical resolution");
+    assert!(db.get_work_tree(&product).unwrap().tasks.is_empty());
+
+    let revision = hand_off_to_revision(&db, &id, &attempt);
+    assert_placement(&db, &product, &id, &revision, false, Backlog, "queued");
+    let (execution, run) = start_repair_worker(&db, &revision);
+    assert_placement(&db, &product, &id, &revision, true, Working, "running");
+    assert_eq!(
+        card(&db, &product, &id).merge_popover_status.unwrap().summary,
+        "Merge: resolving conflicts"
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'waiting_human' WHERE id = ?1",
+            [&execution],
+        )
+        .unwrap();
+    assert_placement(
+        &db,
+        &product,
+        &id,
+        &revision,
+        true,
+        NeedsAttention,
+        "worker waiting on a person",
+    );
+
+    db.clear_resolved_pr_signal(&id, PR, false).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_mergeable_state = 'mergeable', pr_head_sha = 'repaired-head',
+             ci_observed_head_sha = 'repaired-head', ci_required_state = 'in_progress' WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    assert_placement(
+        &db,
+        &product,
+        &id,
+        &revision,
+        true,
+        NeedsAttention,
+        "pushed, still coding",
+    );
+
+    finish_repair_worker(&db, &execution, &run, &revision);
+    assert_placement(
+        &db,
+        &product,
+        &id,
+        &revision,
+        false,
+        Backlog,
+        "coding ended, CI running",
+    );
+    clean_review(&db, &id);
+    assert_placement(&db, &product, &id, &revision, false, Backlog, "reviewed");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET ci_required_state = 'success', merge_queue_state = 'queued' WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    assert_placement(&db, &product, &id, &revision, false, Backlog, "merge queue");
+    db.update_work_item(
+        &id,
+        WorkItemPatch {
+            status: Some("done".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(card(&db, &product, &id).status, TaskStatus::Done);
+    assert_folded(&db, &product, &revision, true);
+}
+
+/// A requested merge with one repair revision of the given source, not started.
+fn requested_merge_with_repair(source: &str) -> (WorkDb, String, String, String, String) {
+    let db = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
+    let product = crate::test_support::create_test_product_named(&db, "Running repair");
+    let task = crate::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge repaired changes");
+    db.update_work_item(
+        &task.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(PR.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let revision = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&task.id)
+                .description("Repair the pull request")
+                .created_via(source)
+                .build(),
+            &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+        )
+        .unwrap();
+    let intent = db.record_merge_intent(&task.id, PR, Some("head")).unwrap();
+    (db, product.id, task.id, revision.id, intent.id)
+}
+
+#[test]
+fn running_ci_and_review_finding_repairs_have_their_own_doing_card() {
+    for source in ["ci-fix:repair", "pr_review:repair"] {
+        let (db, product, id, revision, _) = requested_merge_with_repair(source);
+        assert_placement(&db, &product, &id, &revision, false, Backlog, source);
+        let (execution, run) = start_repair_worker(&db, &revision);
+        assert_placement(&db, &product, &id, &revision, true, Working, source);
+        finish_repair_worker(&db, &execution, &run, &revision);
+        assert_placement(&db, &product, &id, &revision, false, Backlog, source);
+    }
+}
+
+#[test]
+fn a_dead_repair_worker_leaves_no_doing_card() {
+    let (db, product, id, attempt) = fixture(true);
+    record_earlier_intent(&db, &id);
+    let revision = hand_off_to_revision(&db, &id, &attempt);
+    let (execution, _) = start_repair_worker(&db, &revision);
+
+    // The run has exited but the execution is not yet reconciled.
+    let set_run_status = |status: &str| {
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_runs SET status = ?2 WHERE execution_id = ?1",
+                [execution.as_str(), status],
+            )
+            .unwrap();
+    };
+    set_run_status("failed");
+    assert_placement(&db, &product, &id, &revision, false, Backlog, "run exited");
+    set_run_status("active");
+
+    db.mark_execution_orphaned(&execution, "worker pane died").unwrap();
+    assert_placement(&db, &product, &id, &revision, false, Backlog, "orphaned");
+    for read in [card(&db, &product, &id), single(&db, &id)] {
+        let popover = read.merge_popover_status.unwrap();
+        assert_eq!(popover.summary, "Merge: resolving conflicts");
+        assert_eq!(
+            popover.detail,
+            "Boss is fixing the merge conflict (Resolve merge conflict is waiting for a worker)."
+        );
+    }
+}
+
+#[test]
+fn a_finished_conflict_repair_in_review_hold_is_not_waiting_for_a_worker() {
+    let (db, product, id, attempt) = fixture(true);
+    record_earlier_intent(&db, &id);
+    let revision = hand_off_to_revision(&db, &id, &attempt);
+    let (execution, run) = start_repair_worker(&db, &revision);
+    finish_repair_execution(&db, &execution, &run);
+
+    // The execution completed, but the revision stays active until the
+    // automatic review of its pushed head reaches a decision.
+    assert_eq!(single(&db, &revision).status, TaskStatus::Active);
+    for read in [card(&db, &product, &id), single(&db, &id)] {
+        let popover = read.merge_popover_status.unwrap();
+        assert_eq!(popover.summary, "Merge: resolving conflicts");
+        assert_eq!(
+            popover.detail,
+            "Boss is fixing the merge conflict (Resolve merge conflict is running)."
+        );
+    }
+}
+
+#[test]
+fn show_running_revision_prefers_a_running_repair_over_a_queued_conflict_fix() {
+    let (db, product, id, attempt) = fixture(true);
+    record_earlier_intent(&db, &id);
+    let conflict_revision = hand_off_to_revision(&db, &id, &attempt);
+    let running = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&id)
+                .description("Fix CI")
+                .created_via("ci-fix:repair")
+                .build(),
+            &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+        )
+        .unwrap();
+    // A repair is queued behind the conflict fix in revision order. This test
+    // is about the card link, so let the CI repair run at the same time.
+    db.connect()
+        .unwrap()
+        .execute(
+            "DELETE FROM work_item_dependencies WHERE dependent_id = ?1 OR prerequisite_id = ?1",
+            [&running.id],
+        )
+        .unwrap();
+    set_revision_status(&db, &running.id, "todo");
+    start_repair_worker(&db, &running.id);
+
+    let blocking = card(&db, &product, &id).merge_blocking_state.unwrap();
+    assert_eq!(
+        blocking.active_revision_id.as_deref(),
+        Some(conflict_revision.as_str()),
+        "the queued conflict fix is what the blocking state names"
+    );
+    for read in [card(&db, &product, &id), single(&db, &id)] {
+        let popover = read.merge_popover_status.unwrap();
+        assert_eq!(popover.running_revision_id.as_deref(), Some(running.id.as_str()));
+    }
+}
+
+#[test]
+fn withdrawing_while_a_repair_runs_gives_both_cards_their_ordinary_placement() {
+    let (db, product, id, revision, intent) = requested_merge_with_repair("ci-fix:repair");
+    start_repair_worker(&db, &revision);
+    end_intent(&db, &intent);
+    assert_merging(&db, &product, &id, false, "withdrawn");
+    assert_folded(&db, &product, &revision, false);
+    assert_eq!(board_column(&single(&db, &revision)), boss_protocol::BoardColumn::Doing);
+}
+
+#[test]
+fn warm_board_follows_a_repair_worker_and_the_kill_switch() {
+    let (db, product, _id, revision, _) = requested_merge_with_repair("ci-fix:repair");
+    let selection = boss_protocol::DoneSectionSelection::for_local_day(1_800_000_000, 0, 1, []);
+    let mut cached = None;
+    let caches = crate::board_caches::BoardCaches::default();
+    let conn = db.connect().unwrap();
+    let mut index = crate::done_sections::classify_board(&conn, &product, &Default::default(), &selection).unwrap();
+    drop(conn);
+    let affected = std::collections::BTreeSet::from([revision.clone()]);
+    let mut assert_state = |folded: bool, step: &str, cold: bool| {
+        let (tree, refresh) = db
+            .refresh_board_projection_for_selection(
+                &product,
+                &mut cached,
+                &mut boss_metrics::population_timing::PopulationTrace::disabled(),
+                &caches,
+                1_800_000_000,
+                Some(&selection),
+            )
+            .unwrap();
+        if cold {
+            assert!(
+                matches!(refresh, crate::board_projection::Refresh::Snapshot(_)),
+                "{step}"
+            );
+        } else {
+            assert!(
+                matches!(refresh, crate::board_projection::Refresh::Incremental(_)),
+                "{step}: the selective index applies the transition"
+            );
+        }
+        let served = tree.tasks.iter().find(|task| task.id == revision);
+        if folded {
+            assert!(served.is_none(), "{step}: the folded revision is not served");
+        } else {
+            assert!(
+                served.is_some_and(|task| !task.board_folded_revision),
+                "{step}: the running repair is served as its own card"
+            );
+        }
+        let conn = db.connect().unwrap();
+        index
+            .apply_affected(&conn, &product, &Default::default(), &selection, &affected)
+            .unwrap();
+        assert_eq!(index.visible_ids.contains(&revision), !folded, "{step}: visible_ids");
+    };
+    assert_state(true, "queued", true);
+    let (execution, _) = start_repair_worker(&db, &revision);
+    assert_state(false, "running", false);
+    db.set_merge_running_repair_cards(false).unwrap();
+    assert_state(true, "kill switch off", false);
+    db.set_merge_running_repair_cards(true).unwrap();
+    assert_state(false, "kill switch on", false);
+    db.mark_execution_orphaned(&execution, "worker pane died").unwrap();
+    assert_state(true, "dead worker", false);
 }

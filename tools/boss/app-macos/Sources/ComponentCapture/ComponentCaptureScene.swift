@@ -118,6 +118,7 @@ enum ComponentCaptureRegistry {
         WorkOriginComponentScene.scene,
         WorkBoardCardComponentScene.scene,
         WorkCardMergeStatusComponentScene.scene,
+        RunningRepairCardsComponentScene.scene,
         ReviewColumnFindingsComponentScene.scene,
         FlagCleanupComponentScene.scene,
         CoordinatorChatSelectionQuoteComponentScene.scene,
