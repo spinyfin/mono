@@ -337,3 +337,145 @@ fn slug_normalization_and_storage_errors_are_worker_safe() {
     assert!(!refusal.message.contains("sentinel"));
     assert!(!refusal.message.contains("/private"));
 }
+
+#[tokio::test]
+async fn pre_acceptance_failures_release_the_request_id_for_a_clean_retry() {
+    for (kind, expected) in [
+        ("incompatible", CaptureRefusalCode::Incompatible),
+        ("unavailable", CaptureRefusalCode::RemoteUnavailable),
+        ("not_submitted", CaptureRefusalCode::Invalid),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeCapture::new();
+        fake.fail_next(kind);
+        let service = CaptureService::open(root.path(), Some(fake), true).unwrap();
+        let caller = caller(root.path());
+        let FrontendEvent::CaptureRefused { refusal } = service.handle(&caller, request(ID)).await else {
+            panic!("expected {kind} refusal");
+        };
+        assert_eq!(refusal.code, expected, "{kind}");
+        assert!(!refusal.fallback_eligible, "{kind}");
+        let store = OwnershipStore::open(&root.path().join("capture/ownership.sqlite")).unwrap();
+        assert!(store.get(ID).unwrap().is_none(), "{kind} must release ownership");
+        let retry = service.handle(&caller, request(ID)).await;
+        assert!(
+            matches!(retry, FrontendEvent::CaptureJob { .. }),
+            "{kind} retry must submit again, got {retry:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_busy_workspace_submit_keeps_its_upload_for_the_retry() {
+    use base64::Engine as _;
+    let root = tempfile::tempdir().unwrap();
+    let (workspace, identity, overlay) = crate::source::tests::workspace(root.path());
+    let fake = FakeCapture::new();
+    let service = CaptureService::open(root.path(), Some(fake.clone()), true).unwrap();
+    let caller = caller(&workspace);
+    let upload = FrontendRequest::CaptureUploadSourceChunk {
+        run_id: caller.execution_id.clone(),
+        request_id: ID.into(),
+        upload_id: "source".into(),
+        offset: 0,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&overlay.bytes),
+        eof: true,
+        manifest_json: Some(capture_protocol::source::encode_manifest(&overlay.manifest).unwrap()),
+    };
+    assert!(matches!(
+        service.handle(&caller, upload).await,
+        FrontendEvent::CaptureSourceChunkAccepted { .. }
+    ));
+    let mut req = request(ID);
+    let FrontendRequest::CaptureSubmit {
+        commit_sha,
+        source,
+        tree_digest,
+        upload_id,
+        ..
+    } = &mut req
+    else {
+        unreachable!()
+    };
+    *commit_sha = identity.commit_sha.clone();
+    *source = CaptureSourceKind::Workspace;
+    *tree_digest = identity.tree_digest.clone();
+    *upload_id = Some("source".into());
+
+    fake.fail_next("busy");
+    expect_refused(service.handle(&caller, req.clone()).await, CaptureRefusalCode::Busy);
+    assert!(
+        OwnershipStore::open(&root.path().join("capture/ownership.sqlite"))
+            .unwrap()
+            .get(ID)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        matches!(service.handle(&caller, req).await, FrontendEvent::CaptureJob { .. }),
+        "retry must reuse the retained upload"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_submit_before_the_router_journals_releases_the_reservation() {
+    use crate::{CaptureRuntime, CaptureSubmitSpec, CaptureTransportError};
+    use boss_protocol::CaptureJobView;
+    use std::sync::Arc;
+
+    struct BlockingRuntime {
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl CaptureRuntime for BlockingRuntime {
+        fn configured(&self) -> bool {
+            true
+        }
+        fn set_admissions_enabled(&self, _enabled: bool) {}
+        fn request_journaled(&self, _request_id: &str) -> bool {
+            false
+        }
+        async fn submit(&self, _spec: CaptureSubmitSpec) -> Result<CaptureJobView, CaptureTransportError> {
+            self.entered.notify_one();
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+        async fn status(&self, _request_id: &str) -> Result<CaptureJobView, CaptureTransportError> {
+            unreachable!()
+        }
+        async fn cancel(&self, _request_id: &str) -> Result<CaptureJobView, CaptureTransportError> {
+            unreachable!()
+        }
+        async fn watch(
+            &self,
+            _request_id: &str,
+            _cursor: u64,
+            _timeout: std::time::Duration,
+        ) -> Result<CaptureJobView, CaptureTransportError> {
+            unreachable!()
+        }
+        async fn download(
+            &self,
+            _request_id: &str,
+            _artifact: &str,
+            _dest: &Path,
+        ) -> Result<boss_protocol::CaptureArtifact, CaptureTransportError> {
+            unreachable!()
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let runtime = Arc::new(BlockingRuntime {
+        entered: entered.clone(),
+    });
+    let service = CaptureService::open(root.path(), Some(runtime), true).unwrap();
+    let caller = caller(root.path());
+    let reply = service
+        .handle_reply_with_cancel(&caller, request(ID), async move { entered.notified().await })
+        .await;
+    assert!(reply.is_none());
+    let store = OwnershipStore::open(&root.path().join("capture/ownership.sqlite")).unwrap();
+    assert!(store.get(ID).unwrap().is_none());
+}

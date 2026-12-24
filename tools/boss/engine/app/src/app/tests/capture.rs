@@ -642,3 +642,54 @@ async fn capture_failure_text_is_sanitized_at_the_worker_socket_writer() {
     assert_eq!(response["payload"]["job"]["cleanup_failure"], "capture cleanup failed");
     assert!(!String::from_utf8(bytes).unwrap().contains("sentinel"));
 }
+
+#[tokio::test]
+async fn replay_is_counted_separately_from_a_new_submission() {
+    let (fixture, _) = CaptureFixture::with_fake();
+    assert!(matches!(
+        fixture.submit(REQUEST_A).await,
+        FrontendEvent::CaptureJob { .. }
+    ));
+    assert!(matches!(
+        fixture.submit(REQUEST_A).await,
+        FrontendEvent::CaptureJob { .. }
+    ));
+    assert_eq!(fixture.server_state.metrics.counter_value("capture.submitted"), Some(1));
+    assert_eq!(fixture.server_state.metrics.counter_value("capture.replayed"), Some(1));
+}
+
+#[tokio::test]
+async fn corrupt_capture_state_does_not_abort_engine_startup() {
+    let temp = tempfile::tempdir().unwrap();
+    let capture_dir = temp.path().join("capture");
+    std::fs::create_dir_all(&capture_dir).unwrap();
+    std::fs::write(capture_dir.join("ownership.sqlite"), b"not a sqlite database").unwrap();
+    let cfg = Arc::new(boss_engine_runtime::config::RuntimeConfig::from_parts(
+        boss_engine_runtime::config::WorkConfig::builder()
+            .cwd(temp.path().to_path_buf())
+            .db_path(temp.path().join("state.db"))
+            .build(),
+        None,
+    ));
+    let server = crate::app::test_api::TestServer::from_config(cfg, ServerStateOverrides::default());
+    let caller = boss_engine_capture::CaptureCaller {
+        execution_id: "capture-owner".into(),
+        work_item_id: "capture-work".into(),
+        workspace: temp.path().to_path_buf(),
+        product_slug: "spinyfin/mono".into(),
+    };
+    let event = server
+        .inner
+        .capture
+        .handle(
+            &caller,
+            FrontendRequest::CaptureStatus {
+                run_id: caller.execution_id.clone(),
+                request_id: REQUEST_A.into(),
+            },
+        )
+        .await;
+    let (code, eligible, _) = expect_refused(event);
+    assert_eq!(code, CaptureRefusalCode::NotConfigured);
+    assert!(!eligible);
+}

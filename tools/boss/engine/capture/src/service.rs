@@ -1,5 +1,5 @@
 use crate::{
-    CaptureCaller, CaptureRuntime, CaptureSubmitSpec, CaptureTransportError, RouterRuntime,
+    CaptureCaller, CaptureReply, CaptureRuntime, CaptureSubmitSpec, CaptureTransportError, RouterRuntime,
     download::Downloads,
     internal, invalid, job_event,
     ownership::{OwnedJob, OwnershipStore},
@@ -26,13 +26,48 @@ use std::{
 };
 use tokio::time::Duration;
 
+struct ReservationGuard<'a> {
+    ownership: &'a OwnershipStore,
+    runtime: &'a dyn CaptureRuntime,
+    id: &'a str,
+    armed: bool,
+}
+
+impl<'a> ReservationGuard<'a> {
+    fn new(ownership: &'a OwnershipStore, runtime: &'a dyn CaptureRuntime, id: &'a str) -> Self {
+        Self {
+            ownership,
+            runtime,
+            id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed && !self.runtime.request_journaled(self.id) {
+            // The submit future was cancelled before the router journaled the
+            // request, so no host can have accepted it. Do not leave a
+            // reservation that would turn the next retry into outcome_unknown.
+            if let Err(error) = self.ownership.remove(self.id) {
+                tracing::warn!(request_id = self.id, %error, "failed to release cancelled capture reservation");
+            }
+        }
+    }
+}
+
 #[derive(bon::Builder)]
 #[builder(on(String, into), builder_type(vis = "pub(crate)"), start_fn(vis = "pub(crate)"))]
 pub struct CaptureService {
     runtime: Arc<dyn CaptureRuntime>,
-    ownership: OwnershipStore,
+    ownership: Option<OwnershipStore>,
     uploads: Mutex<Uploads>,
-    downloads: Downloads,
+    downloads: Option<Downloads>,
     enabled: AtomicBool,
 }
 
@@ -53,11 +88,24 @@ impl CaptureService {
         runtime.set_admissions_enabled(enabled);
         Ok(Arc::new(Self {
             runtime,
-            ownership: OwnershipStore::open(&directory.join("ownership.sqlite"))?,
+            ownership: Some(OwnershipStore::open(&directory.join("ownership.sqlite"))?),
             uploads: Mutex::default(),
-            downloads: Downloads::open(&directory.join("downloads"))?,
+            downloads: Some(Downloads::open(&directory.join("downloads"))?),
             enabled: AtomicBool::new(enabled),
         }))
+    }
+
+    /// A service that reports capture as unavailable without touching any
+    /// on-disk state. Used when startup storage or router construction fails
+    /// so the engine itself can still boot.
+    pub fn unavailable(enabled: bool) -> Arc<Self> {
+        Arc::new(Self {
+            runtime: Arc::new(crate::runtime::NotConfiguredRuntime),
+            ownership: None,
+            uploads: Mutex::default(),
+            downloads: None,
+            enabled: AtomicBool::new(enabled),
+        })
     }
 
     pub fn set_admissions_enabled(&self, enabled: bool) {
@@ -66,17 +114,57 @@ impl CaptureService {
     }
 
     pub async fn handle(&self, caller: &CaptureCaller, req: FrontendRequest) -> FrontendEvent {
+        self.handle_reply(caller, req).await.event
+    }
+
+    pub async fn handle_reply(&self, caller: &CaptureCaller, req: FrontendRequest) -> CaptureReply {
         match self.handle_result(caller, req).await {
-            Ok(event) => event,
-            Err(refusal) => FrontendEvent::CaptureRefused { refusal },
+            Ok((event, replayed)) => CaptureReply { event, replayed },
+            Err(refusal) => CaptureReply {
+                event: FrontendEvent::CaptureRefused { refusal },
+                replayed: false,
+            },
         }
+    }
+
+    /// Like [`Self::handle_reply`], but returns `None` if `cancel` resolves
+    /// first. Dropping the handler future is safe: the submit path removes a
+    /// reservation that the router never journaled, and a watch is read-only.
+    pub async fn handle_reply_with_cancel(
+        &self,
+        caller: &CaptureCaller,
+        req: FrontendRequest,
+        cancel: impl std::future::Future<Output = ()>,
+    ) -> Option<CaptureReply> {
+        tokio::select! {
+            reply = self.handle_reply(caller, req) => Some(reply),
+            _ = cancel => None,
+        }
+    }
+
+    fn ownership(&self) -> &OwnershipStore {
+        self.ownership.as_ref().expect("capture state checked")
+    }
+
+    fn downloads(&self) -> &Downloads {
+        self.downloads.as_ref().expect("capture state checked")
     }
 
     async fn handle_result(
         &self,
         caller: &CaptureCaller,
         req: FrontendRequest,
-    ) -> Result<FrontendEvent, CaptureRefusal> {
+    ) -> Result<(FrontendEvent, bool), CaptureRefusal> {
+        if self.ownership.is_none() || self.downloads.is_none() {
+            return Err(if self.enabled.load(Ordering::Acquire) {
+                refusal(
+                    CaptureRefusalCode::NotConfigured,
+                    "capture service state is unavailable",
+                )
+            } else {
+                refusal(CaptureRefusalCode::Disabled, "remote capture is disabled")
+            });
+        }
         match req {
             req @ FrontendRequest::CaptureSubmit { .. } => self.submit(caller, req).await,
             req @ FrontendRequest::CaptureUploadSourceChunk { .. } => {
@@ -88,7 +176,7 @@ impl CaptureService {
                     .lock()
                     .expect("capture uploads lock")
                     .chunk(&caller.execution_id, &req)?;
-                Ok(FrontendEvent::CaptureSourceChunkAccepted { ack })
+                Ok((FrontendEvent::CaptureSourceChunkAccepted { ack }, false))
             }
             FrontendRequest::DownloadCaptureResultChunk {
                 request_id,
@@ -100,20 +188,20 @@ impl CaptureService {
                 let id = uuid(&request_id)?;
                 self.owned(caller, &id)?;
                 let chunk = self
-                    .downloads
+                    .downloads()
                     .range(&*self.runtime, &id, &artifact, offset, max_bytes)
                     .await?;
-                Ok(FrontendEvent::CaptureResultChunk { chunk })
+                Ok((FrontendEvent::CaptureResultChunk { chunk }, false))
             }
             FrontendRequest::CaptureStatus { request_id, .. } => {
                 let id = uuid(&request_id)?;
                 let owned = self.owned(caller, &id)?;
                 if owned.outcome == CaptureJobState::RemoteUnavailable {
-                    return Ok(job_event(view_for(&id, owned.outcome, self.fresh(&owned))));
+                    return Ok((job_event(view_for(&id, owned.outcome, self.fresh(&owned))), false));
                 }
                 let job = self.runtime.status(&id).await.map_err(|e| transport_refusal(e, &id))?;
-                self.ownership.update(&id, job.state, false).map_err(internal)?;
-                Ok(job_event(job))
+                self.ownership().update(&id, job.state, false).map_err(internal)?;
+                Ok((job_event(job), false))
             }
             FrontendRequest::CaptureWatch {
                 request_id,
@@ -128,22 +216,22 @@ impl CaptureService {
                     .watch(&id, cursor, Duration::from_millis(timeout_ms.clamp(1, MAX_WATCH_MS)))
                     .await
                     .map_err(|e| transport_refusal(e, &id))?;
-                self.ownership.update(&id, job.state, false).map_err(internal)?;
-                Ok(job_event(job))
+                self.ownership().update(&id, job.state, false).map_err(internal)?;
+                Ok((job_event(job), false))
             }
             FrontendRequest::CancelCapture { request_id, .. } => {
                 let id = uuid(&request_id)?;
                 self.owned(caller, &id)?;
                 let job = self.runtime.cancel(&id).await.map_err(|e| transport_refusal(e, &id))?;
-                self.ownership.update(&id, job.state, false).map_err(internal)?;
-                Ok(job_event(job))
+                self.ownership().update(&id, job.state, false).map_err(internal)?;
+                Ok((job_event(job), false))
             }
             _ => Err(invalid("not a capture request")),
         }
     }
 
     fn owned(&self, caller: &CaptureCaller, id: &str) -> Result<OwnedJob, CaptureRefusal> {
-        let owned = self.ownership.get(id).map_err(internal)?.ok_or_else(|| {
+        let owned = self.ownership().get(id).map_err(internal)?.ok_or_else(|| {
             refusal(
                 CaptureRefusalCode::Unauthorized,
                 "this execution does not own that capture request",
@@ -188,14 +276,18 @@ impl CaptureService {
         }
         match self.runtime.status(id).await {
             Ok(job) => {
-                self.ownership.update(id, job.state, false).map_err(internal)?;
+                self.ownership().update(id, job.state, false).map_err(internal)?;
                 Ok(job_event(job))
             }
             Err(_) => Ok(job_event(view_for(id, owned.outcome, false))),
         }
     }
 
-    async fn submit(&self, caller: &CaptureCaller, req: FrontendRequest) -> Result<FrontendEvent, CaptureRefusal> {
+    async fn submit(
+        &self,
+        caller: &CaptureCaller,
+        req: FrontendRequest,
+    ) -> Result<(FrontendEvent, bool), CaptureRefusal> {
         let FrontendRequest::CaptureSubmit {
             request_id,
             repository,
@@ -264,7 +356,7 @@ impl CaptureService {
                 return Err(refusal(CaptureRefusalCode::Disabled, "remote capture is disabled"));
             }
             let prior_id = uuid(&prior_id)?;
-            let prior = match self.ownership.get(&prior_id).map_err(internal)? {
+            let prior = match self.ownership().get(&prior_id).map_err(internal)? {
                 Some(_) => self.owned(caller, &prior_id)?,
                 None => {
                     return Err(refusal(
@@ -282,17 +374,20 @@ impl CaptureService {
                     "local fallback requires a current matching remote-unavailable result",
                 ));
             }
-            return Ok(FrontendEvent::CaptureLocalFallbackAuthorized {
-                authorization: CaptureLocalFallbackAuthorization::builder()
-                    .after_unavailable(prior_id)
-                    .request_id(id)
-                    .runner_requirement(CAPTURE_LOCAL_RUNNER_REQUIREMENT)
-                    .warning(CAPTURE_LOCAL_FALLBACK_WARNING)
-                    .build(),
-            });
+            return Ok((
+                FrontendEvent::CaptureLocalFallbackAuthorized {
+                    authorization: CaptureLocalFallbackAuthorization::builder()
+                        .after_unavailable(prior_id)
+                        .request_id(id)
+                        .runner_requirement(CAPTURE_LOCAL_RUNNER_REQUIREMENT)
+                        .warning(CAPTURE_LOCAL_FALLBACK_WARNING)
+                        .build(),
+                },
+                false,
+            ));
         }
-        if self.ownership.get(&id).map_err(internal)?.is_some() {
-            return self.replay(caller, &id, &identity).await;
+        if self.ownership().get(&id).map_err(internal)?.is_some() {
+            return self.replay(caller, &id, &identity).await.map(|event| (event, true));
         }
         if !self.enabled.load(Ordering::Acquire) {
             return Err(refusal(CaptureRefusalCode::Disabled, "remote capture is disabled"));
@@ -300,13 +395,28 @@ impl CaptureService {
         if !self.runtime.configured() {
             return Err(transport_refusal(CaptureTransportError::NotConfigured, &id));
         }
-        let upload = if source == CaptureSourceKind::Workspace {
-            let upload_id = upload_id.ok_or_else(|| invalid("workspace source requires a completed overlay upload"))?;
+        let workspace_upload_id = if source == CaptureSourceKind::Workspace {
+            Some(upload_id.ok_or_else(|| invalid("workspace source requires a completed overlay upload"))?)
+        } else {
+            None
+        };
+        let deadlines = identity.timeouts.deadlines(unix_ms());
+        if !self
+            .ownership()
+            .reserve(&id, caller, &identity, deadlines.absolute_unix_ms)
+            .map_err(internal)?
+        {
+            // The winning submit owns the upload; a losing replay must not
+            // consume it.
+            return self.replay(caller, &id, &identity).await.map(|event| (event, true));
+        }
+        let mut reservation = ReservationGuard::new(self.ownership(), self.runtime.as_ref(), &id);
+        let upload = if let Some(upload_id) = workspace_upload_id.as_deref() {
             let overlay =
                 self.uploads
                     .lock()
                     .expect("capture uploads lock")
-                    .take(&caller.execution_id, &id, &upload_id)?;
+                    .peek(&caller.execution_id, &id, upload_id)?;
             let identity = identity.clone();
             let workspace = caller.workspace.clone();
             Some(
@@ -327,14 +437,6 @@ impl CaptureService {
         } else {
             None
         };
-        let deadlines = identity.timeouts.deadlines(unix_ms());
-        if !self
-            .ownership
-            .reserve(&id, caller, &identity, deadlines.absolute_unix_ms)
-            .map_err(internal)?
-        {
-            return self.replay(caller, &id, &identity).await;
-        }
         let request = capture_protocol::v1::SubmitJobRequest {
             request_uuid: id.clone(),
             canonical_request_hash: String::new(),
@@ -355,27 +457,42 @@ impl CaptureService {
             .build();
         match self.runtime.submit(spec).await {
             Ok(job) => {
+                // The router accepted the request, so the caller no longer
+                // needs the staged workspace overlay.
+                reservation.disarm();
+                if let Some(upload_id) = workspace_upload_id.as_deref() {
+                    self.uploads
+                        .lock()
+                        .expect("capture uploads lock")
+                        .consume(&caller.execution_id, &id, upload_id);
+                }
                 let unavailable = job.state == CaptureJobState::RemoteUnavailable && job.fallback_eligible;
-                self.ownership.update(&id, job.state, unavailable).map_err(internal)?;
+                self.ownership().update(&id, job.state, unavailable).map_err(internal)?;
                 if unavailable {
                     return Err(transport_refusal(CaptureTransportError::RemoteUnavailable, &id));
                 }
-                Ok(job_event(job))
+                Ok((job_event(job), false))
             }
             Err(error) => {
                 match &error {
                     CaptureTransportError::RemoteUnavailable => self
-                        .ownership
+                        .ownership()
                         .update(&id, CaptureJobState::RemoteUnavailable, true)
                         .map_err(internal)?,
                     CaptureTransportError::Busy
                     | CaptureTransportError::Disabled
+                    | CaptureTransportError::Incompatible
                     | CaptureTransportError::NotConfigured
-                    | CaptureTransportError::Unauthorized => self.ownership.remove(&id).map_err(internal)?,
-                    // Ambiguous failures retain ownership and the stable request
-                    // identity, even if the worker has lost its acceptance reply.
+                    | CaptureTransportError::NotSubmitted
+                    | CaptureTransportError::Unauthorized
+                    | CaptureTransportError::Unavailable => self.ownership().remove(&id).map_err(internal)?,
+                    // Post-journal failures retain ownership and the stable
+                    // request identity, even if the worker lost its reply.
                     CaptureTransportError::Invalid(_) | CaptureTransportError::OutcomeUnknown { .. } => {}
                 }
+                // Keep the staged upload for a retry when the router did not
+                // accept the request.
+                reservation.disarm();
                 Err(transport_refusal(error, &id))
             }
         }

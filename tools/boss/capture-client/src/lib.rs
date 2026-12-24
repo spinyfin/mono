@@ -6,7 +6,9 @@ mod transfer;
 
 pub use config::{ConfigFiles, Host, Inventory};
 pub use journal::{COMPLETED_RETENTION_MS, MAX_MAPPINGS};
-pub use router::{AdmissionFailure, OutcomeUnknown, Router, RoutingTelemetry, Telemetry, TransferTelemetry};
+pub use router::{
+    AdmissionFailure, NotSubmitted, OutcomeUnknown, Router, RoutingTelemetry, Telemetry, TransferTelemetry,
+};
 pub use transfer::Upload;
 
 use anyhow::Result;

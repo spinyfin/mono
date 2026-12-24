@@ -3,7 +3,7 @@ use super::*;
 use boss_engine_capture::CaptureCaller;
 #[cfg(test)]
 pub(crate) use boss_engine_capture::fake::FakeCapture;
-pub(crate) use boss_engine_capture::{CaptureRuntime, CaptureService};
+pub(crate) use boss_engine_capture::{CaptureReply, CaptureRuntime, CaptureService};
 use boss_metrics::Registry;
 use boss_protocol::{CaptureRefusal, CaptureRefusalCode};
 
@@ -108,17 +108,46 @@ async fn handle(ctx: Dispatch, req: FrontendRequest) {
         _ => unreachable!(),
     };
     let submitting = matches!(req, FrontendRequest::CaptureSubmit { .. });
-    let event = match attribute(&ctx, run_id) {
-        Ok(caller) => ctx.server_state.capture.handle(&caller, req).await,
-        Err(refusal) => FrontendEvent::CaptureRefused { refusal },
+    let wait_for_reply = matches!(
+        req,
+        FrontendRequest::CaptureSubmit { .. } | FrontendRequest::CaptureWatch { .. }
+    );
+    let reply = match attribute(&ctx, run_id) {
+        Ok(caller) if wait_for_reply => {
+            // A killed CLI must not leave the read loop blocked for the whole
+            // capacity wait. Cancellation drops the handler; the capture
+            // service releases a reservation only if the router has not
+            // journaled the request, and a watch is read-only.
+            let cancel_sink = ctx.sink.clone();
+            match ctx
+                .server_state
+                .capture
+                .handle_reply_with_cancel(&caller, req, cancel_sink.closed())
+                .await
+            {
+                Some(reply) => reply,
+                None => {
+                    tracing::debug!(request_id = %ctx.request_id, "capture wait cancelled with its caller");
+                    return;
+                }
+            }
+        }
+        Ok(caller) => ctx.server_state.capture.handle_reply(&caller, req).await,
+        Err(refusal) => CaptureReply {
+            event: FrontendEvent::CaptureRefused { refusal },
+            replayed: false,
+        },
     };
-    match &event {
+    match &reply.event {
         FrontendEvent::CaptureRefused { .. } => CAPTURE_REFUSED.inc(&ctx.server_state.metrics),
         FrontendEvent::CaptureLocalFallbackAuthorized { .. } => CAPTURE_LOCAL_FALLBACK.inc(&ctx.server_state.metrics),
+        FrontendEvent::CaptureJob { .. } if submitting && reply.replayed => {
+            CAPTURE_REPLAYED.inc(&ctx.server_state.metrics)
+        }
         FrontendEvent::CaptureJob { .. } if submitting => CAPTURE_SUBMITTED.inc(&ctx.server_state.metrics),
         _ => {}
     }
-    send_response(&ctx.sink, &ctx.request_id, event);
+    send_response(&ctx.sink, &ctx.request_id, reply.event);
 }
 
 pub(super) async fn handle_capture_submit(ctx: Dispatch, req: FrontendRequest) {

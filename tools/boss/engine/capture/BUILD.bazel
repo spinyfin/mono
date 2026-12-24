@@ -5,6 +5,7 @@ exports_files(["Cargo.toml"])
 
 _DEPS = [
     "//tools/boss/command-runner",
+    "//tools/boss/engine/conflict-diagnosis",
     "//tools/boss/github",
     "//tools/boss/protocol",
     "//tools/boss/capture-client:capture_client",

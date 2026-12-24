@@ -199,6 +199,40 @@ fn tonic_codes_and_ambiguous_deadlines_fail_closed() {
         crate::runtime::map_router_error(anyhow::anyhow!("no eligible capture host before queue deadline")),
         CaptureTransportError::Invalid(_)
     ));
+    assert!(matches!(
+        crate::runtime::map_router_error(capture_client::NotSubmitted.into()),
+        CaptureTransportError::NotSubmitted
+    ));
+    // A status raised before journaling keeps its diagnosis under the marker.
+    let marked = |code| {
+        let error =
+            anyhow::Error::from(tonic::Status::new(code, "source upload")).context(capture_client::NotSubmitted);
+        crate::runtime::map_router_error(error)
+    };
+    assert!(matches!(
+        marked(tonic::Code::PermissionDenied),
+        CaptureTransportError::Unauthorized
+    ));
+    assert!(matches!(
+        marked(tonic::Code::Unauthenticated),
+        CaptureTransportError::Unauthorized
+    ));
+    assert!(matches!(
+        marked(tonic::Code::ResourceExhausted),
+        CaptureTransportError::Busy
+    ));
+    assert!(matches!(
+        marked(tonic::Code::Internal),
+        CaptureTransportError::NotSubmitted
+    ));
+    assert!(matches!(
+        crate::runtime::map_router_error(capture_client::AdmissionFailure::Ambiguous.into()),
+        CaptureTransportError::Unavailable
+    ));
+    assert!(matches!(
+        crate::runtime::map_router_error(capture_client::AdmissionFailure::Incompatible.into()),
+        CaptureTransportError::Incompatible
+    ));
 }
 
 #[test]

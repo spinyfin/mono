@@ -116,8 +116,8 @@ pub(super) async fn serve_frontend_connection(
             .run(),
     );
 
-    // Ordered CI-wait handlers run off the read loop so a disconnect is
-    // observed promptly, but their wait-hold cleanup must still finish as
+    // Ordered CI and capture wait handlers run off the read loop so a
+    // disconnect is observed promptly, but their cleanup must still finish as
     // part of this connection's teardown.
     let mut ordered_wait_handlers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     // Every exit from the read loop — EOF, peer disconnect, or a genuine
@@ -300,6 +300,8 @@ pub(super) async fn serve_frontend_connection(
                     timeout_secs: Some(_),
                     ..
                 }
+                | FrontendRequest::CaptureSubmit { .. }
+                | FrontendRequest::CaptureWatch { .. }
         );
         let dispatch_fut =
             boss_engine_utils::heap_future::on_heap(|| dispatch::dispatch_request(ctx, request, bulk_read));
@@ -349,9 +351,11 @@ pub(super) async fn serve_frontend_connection(
             // Awaited Ordered handlers block the read loop, so a killed CLI
             // cannot be observed until the wait times out. Spawn the wait so
             // peer EOF closes the sink and the handler reports cancelled.
-            // Keep the handle so teardown can await the hold's release.
-            // Reap completed handlers so a long-lived app connection does
-            // not retain one handle per historical CI wait.
+            // Capture waits observe the same closed sink and stop seeking
+            // admission; the service releases a reservation only when the
+            // router has not journaled the request. Keep handles so teardown
+            // can await cleanup, and reap completed ones so a long-lived app
+            // connection does not retain one per historical wait.
             ordered_wait_handlers.retain(|handler| !handler.is_finished());
             ordered_wait_handlers.push(boss_task_scope::spawn(dispatch_fut));
         } else {

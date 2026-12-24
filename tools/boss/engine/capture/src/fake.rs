@@ -15,8 +15,11 @@ pub enum FakeSubmit {
     Accept,
     RemoteUnavailable,
     Busy,
+    Incompatible,
+    NotSubmitted,
     OutcomeUnknown,
     Disabled,
+    Unavailable,
     NotConfigured,
 }
 
@@ -55,8 +58,11 @@ impl FakeCapture {
         *self.next_submit.lock().expect("fake capture") = match kind {
             "remote_unavailable" => FakeSubmit::RemoteUnavailable,
             "busy" => FakeSubmit::Busy,
+            "incompatible" => FakeSubmit::Incompatible,
+            "not_submitted" => FakeSubmit::NotSubmitted,
             "outcome_unknown" => FakeSubmit::OutcomeUnknown,
             "disabled" => FakeSubmit::Disabled,
+            "unavailable" => FakeSubmit::Unavailable,
             "not_configured" => FakeSubmit::NotConfigured,
             _ => FakeSubmit::Accept,
         };
@@ -70,6 +76,9 @@ impl CaptureRuntime for FakeCapture {
     }
     fn set_admissions_enabled(&self, enabled: bool) {
         self.admissions.store(enabled, Ordering::Release);
+    }
+    fn request_journaled(&self, request_id: &str) -> bool {
+        self.hashes.lock().expect("fake capture").contains_key(request_id)
     }
     async fn submit(&self, spec: CaptureSubmitSpec) -> Result<CaptureJobView, CaptureTransportError> {
         if let Some(path) = self.reservation_path.lock().expect("reservation path").as_ref() {
@@ -114,6 +123,9 @@ impl CaptureRuntime for FakeCapture {
         match outcome {
             FakeSubmit::Busy => return Err(CaptureTransportError::Busy),
             FakeSubmit::Disabled => return Err(CaptureTransportError::Disabled),
+            FakeSubmit::Incompatible => return Err(CaptureTransportError::Incompatible),
+            FakeSubmit::NotSubmitted => return Err(CaptureTransportError::NotSubmitted),
+            FakeSubmit::Unavailable => return Err(CaptureTransportError::Unavailable),
             FakeSubmit::NotConfigured => return Err(CaptureTransportError::NotConfigured),
             FakeSubmit::OutcomeUnknown => {}
             FakeSubmit::RemoteUnavailable => {

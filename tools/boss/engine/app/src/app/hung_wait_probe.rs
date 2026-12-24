@@ -749,7 +749,26 @@ mod tests {
         state.hung_probe_states.lock().unwrap().clear();
         state.refresh_worker_liveness().await.unwrap();
         assert_eq!(state.pending_probe_count("run"), 1);
+        // The spawned dispatch task must run while the probe is still queued;
+        // popping first makes it find nothing to deliver.
+        let dispatched_probe_id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let events = boss_dispatch_reader::read_current(&state.dispatch_event_root)
+                    .unwrap()
+                    .events;
+                if let Some(event) = events.iter().find(|event| {
+                    event.details["action"] == "hung_wait_probe"
+                        && event.details["reason"].as_str().unwrap().contains("NoSlotMapping")
+                }) {
+                    break event.details["probe_id"].clone();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         let probe = state.pop_pending_probe("run").unwrap();
+        assert_eq!(dispatched_probe_id, probe.probe_id.as_str());
         assert!(probe.text.contains("propose wait"));
         assert!(
             probe.interrupt,
@@ -759,23 +778,6 @@ mod tests {
             state.probe_record(&probe.probe_id).unwrap().state,
             ProbeDeliveryState::Queued
         );
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let events = boss_dispatch_reader::read_current(&state.dispatch_event_root)
-                    .unwrap()
-                    .events;
-                if events.iter().any(|event| {
-                    event.details["action"] == "hung_wait_probe"
-                        && event.details["probe_id"] == probe.probe_id
-                        && event.details["reason"].as_str().unwrap().contains("NoSlotMapping")
-                }) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
     }
 
     #[tokio::test]
