@@ -45,9 +45,19 @@ pub(crate) fn normalize(
         None
     };
     let explicit_project_id = overrides.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let override_kind = overrides.work_kind.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    // Refuse contradictory overrides before the work kind is rewritten below,
+    // which would otherwise hide the conflict from the placement rule.
+    if override_kind == Some("task") {
+        if overrides.no_project {
+            bail!("cannot combine no_project with work_kind = \"task\"");
+        }
+        if !same_product && explicit_project_id.is_none() {
+            bail!("re-parenting to product {target_product_id} as a task requires an explicit project_id");
+        }
+    }
     let has_target_project =
         !overrides.no_project && (explicit_project_id.is_some() || inheritable_project_id.is_some());
-    let override_kind = overrides.work_kind.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let proposed_kind = member
         .proposed_work_kind
         .as_deref()
@@ -70,11 +80,12 @@ pub(crate) fn normalize(
             bail!("cannot combine work_kind = \"project\" with an explicit project_id");
         }
         if explicit_project_id.is_some() {
-            // An explicit target project keeps the item inside that project.
-            "task"
-        } else {
-            "project"
+            bail!(
+                "a multi-PR follow-up ({prs} PRs) cannot go into an existing project as one task; drop project_id \
+                 so a project is created, or split the proposal into single-PR follow-ups"
+            );
         }
+        "project"
     } else if has_target_project {
         "task"
     } else {

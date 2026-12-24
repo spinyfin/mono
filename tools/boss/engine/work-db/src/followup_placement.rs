@@ -52,9 +52,6 @@ pub(crate) struct FollowupPlacementRequest<'a> {
     /// Explicit opt-out to leave any project and create a standalone chore.
     #[builder(default)]
     pub no_project: bool,
-    /// Whether the caller explicitly named a target product override.
-    #[builder(default)]
-    pub product_overridden: bool,
 }
 
 /// Resolve the originating task's project through its revision chain.
@@ -163,24 +160,14 @@ pub(crate) fn resolve_followup_placement_in_tx(
     // 4. Changing products without an explicit project creates a chore in the
     //    target product, unless the caller explicitly asked for a `task`
     //    (which requires an explicit project in the destination product).
-    let product_changed = req.product_overridden && req.target_product_id != req.origin_product_id;
+    let product_changed = req.target_product_id != req.origin_product_id;
     if product_changed {
-        if effective_kind == Some("task") && override_kind == Some("task") {
+        if override_kind == Some("task") {
             bail!(
                 "re-parenting to product {} as a task requires an explicit project_id",
                 req.target_product_id
             );
         }
-        return Ok(ResolvedFollowupPlacement {
-            placement: FollowupPlacement::Chore,
-            reason_note: None,
-        });
-    }
-    if req.product_overridden && req.target_product_id == req.origin_product_id {
-        // Explicit same-product override without project_id: legacy callers
-        // echo the origin product back, so fall through to normal origin
-        // project inheritance below.
-    } else if req.target_product_id != req.origin_product_id {
         return Ok(ResolvedFollowupPlacement {
             placement: FollowupPlacement::Chore,
             reason_note: None,

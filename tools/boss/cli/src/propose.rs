@@ -643,8 +643,11 @@ pub(crate) struct FollowupTaskArgs {
     #[arg(long, value_enum)]
     effort: Option<EffortLevelArg>,
 
-    /// Work-item kind the proposal should become: `task`, `chore`, or
-    /// `project`. Omit for the engine default (`chore`).
+    /// Size of the proposed work: `task`, `chore`, or `project`. It describes
+    /// size, not placement. When omitted, a follow-up from a project task
+    /// becomes a task in that project, and one from an item with no project
+    /// (or an archived project) becomes a chore; use `project` only for
+    /// multi-PR work.
     #[arg(long = "work-kind", value_enum)]
     work_kind: Option<ProposedWorkKindArg>,
 

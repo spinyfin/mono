@@ -23,8 +23,7 @@ use regex::Regex;
 pub const STRUCTURED_MARKERS: &[&str] = &[
     // The `proposed_work_kind` / `--work-kind` enum values accepted by the
     // follow-up proposal verb.
-    "one of `task` | `chore` | `project` (defaults to `task`)",
-    "one of `task` | `chore` | `project` (defaults to `chore`)",
+    "one of `task` | `chore` | `project`",
     // The flag that carries a prerequisite task's description.
     "--prerequisite-brief",
     // Progression verb-catalogue flags the agent must echo verbatim.

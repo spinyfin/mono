@@ -27,7 +27,15 @@ remaining_requests! {
     },
 
     /// Create a Backlog task from a candidate. Repeated acceptance returns the same task.
-    AcceptCandidate { id: String },
+    AcceptCandidate {
+        id: String,
+        /// Leave any project and create a standalone chore.
+        #[serde(default)]
+        no_project: bool,
+        /// Place the task in this project instead of the origin's.
+        #[serde(default)]
+        project_id: Option<String>,
+    },
 
     /// Accept an open `deferred_scope` item with no followup task.
     AcceptDeferredScopeAttention {

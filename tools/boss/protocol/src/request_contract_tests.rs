@@ -7,7 +7,11 @@ use crate::{
 #[test]
 fn candidate_owner_decisions_refuse_agent_tiers_and_reject_unknown_reasons() {
     for request in [
-        FrontendRequest::AcceptCandidate { id: "cand_one".into() },
+        FrontendRequest::AcceptCandidate {
+            id: "cand_one".into(),
+            no_project: false,
+            project_id: None,
+        },
         FrontendRequest::RejectCandidate {
             id: "cand_one".into(),
             reason: None,

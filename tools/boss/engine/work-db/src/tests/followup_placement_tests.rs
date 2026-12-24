@@ -771,6 +771,27 @@ fn candidate_with_project_work_kind_creates_new_project_seed() {
 }
 
 #[test]
+fn chore_size_hint_on_a_project_item_is_not_reported_as_a_placement_change() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let project = create_project(&db, &product.id, "Origin project");
+    let origin = create_project_task(&db, &product.id, &project.id, "Origin task");
+
+    let (task, reason) = human_accept_followup(
+        &db,
+        &origin.id,
+        "Small cleanup",
+        None,
+        FollowupMemberOverride {
+            work_kind: Some("chore".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(task.project_id.as_deref(), Some(project.id.as_str()));
+    assert_eq!(reason.as_deref(), Some("accepted as proposed"));
+}
+
+#[test]
 fn conflicting_placement_overrides_are_refused() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);

@@ -1,6 +1,8 @@
 use super::gatekeeper_routing_tests::{load_task, sample_question};
 use super::*;
-use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
+use crate::test_support::{
+    create_ready_chore_execution, create_test_chore, create_test_product, create_test_product_named, open_db,
+};
 use boss_protocol::{FollowupMemberOverride, FollowupShapeAssessment, GatekeeperFollowupAction};
 
 fn triage_fixture(
@@ -221,6 +223,62 @@ fn forwarded_multi_pr_task_explains_project_and_yes_or_no_preserves_that_shape()
                 boss_protocol::ProjectStatus::Archived
             }
         );
+    }
+}
+
+#[test]
+fn contradictory_or_oversized_placement_overrides_are_refused_on_accept_and_forward() {
+    let (db, binding, proposal, origin, _dir) = triage_fixture("task", "86 files across ordered PRs.");
+    let product_id = load_task(&db, &origin).product_id;
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(&product_id)
+                .name("Existing project")
+                .no_design_task(true)
+                .build(),
+        )
+        .unwrap();
+    let other_product = create_test_product_named(&db, "Other product");
+    let multi_pr = FollowupMemberOverride {
+        project_id: Some(project.id),
+        ..Default::default()
+    };
+    let detached_task = FollowupMemberOverride {
+        no_project: true,
+        work_kind: Some("task".into()),
+        ..Default::default()
+    };
+    let cross_product_task = FollowupMemberOverride {
+        product_id: Some(other_product.id),
+        work_kind: Some("task".into()),
+        ..Default::default()
+    };
+    let cases = [
+        (multi_pr, large_shape(), "drop project_id"),
+        (detached_task, small_followup_shape(), "cannot combine no_project"),
+        (
+            cross_product_task,
+            small_followup_shape(),
+            "requires an explicit project_id",
+        ),
+    ];
+    for (overrides, shape, expected) in cases {
+        for action in [
+            GatekeeperFollowupAction::Accept {
+                overrides: overrides.clone(),
+                reason: None,
+                shape: shape.clone(),
+            },
+            GatekeeperFollowupAction::Forward {
+                overrides: overrides.clone(),
+                shape: shape.clone(),
+                question: Box::new(sample_question("Approve improving attention filing?")),
+            },
+        ] {
+            let error = db.triage_followup_proposal(&binding, &proposal, action).unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{expected}: {error:#}");
+        }
     }
 }
 

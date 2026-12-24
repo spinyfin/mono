@@ -1219,7 +1219,7 @@ fn describe_followup_override(
     override_: &FollowupMemberOverride,
     origin: &Task,
     origin_project_id: Option<&str>,
-    placement_note: Option<&str>,
+    placement: &crate::followup_placement::ResolvedFollowupPlacement,
     actor_label: &str,
 ) -> Option<String> {
     let mut changes = Vec::new();
@@ -1238,6 +1238,9 @@ fn describe_followup_override(
     }
     if let Some(work_kind) = override_.work_kind.as_deref()
         && Some(work_kind) != member.proposed_work_kind.as_deref()
+        // A `chore` size hint does not take an item out of its project.
+        && !(work_kind == "chore"
+            && matches!(placement.placement, crate::followup_placement::FollowupPlacement::ProjectTask { .. }))
     {
         changes.push(format!("work_kind -> {work_kind}"));
     }
@@ -1251,8 +1254,8 @@ fn describe_followup_override(
     {
         changes.push(format!("re-parented to project {project_id}"));
     }
-    if let Some(note) = placement_note {
-        changes.push(note.to_owned());
+    if let Some(note) = &placement.reason_note {
+        changes.push(note.clone());
     }
     if changes.is_empty() {
         None
@@ -1417,7 +1420,6 @@ pub(crate) fn create_followup_task_for_member_in_tx(
             .maybe_override_work_kind(override_.work_kind.as_deref())
             .maybe_explicit_project_id(override_.project_id.as_deref())
             .no_project(override_.no_project)
-            .product_overridden(override_.product_id.is_some())
             .build(),
     )?;
 
@@ -1482,7 +1484,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
         FollowupAcceptMode::Human | FollowupAcceptMode::BackgroundCoordinatorForwardCard
     );
 
-    let mut created = match resolved_placement.placement {
+    let mut created = match resolved_placement.placement.clone() {
         crate::followup_placement::FollowupPlacement::NewProject => crate::followup_shape::create_project_seed(
             conn,
             CreateChoreInput::builder()
@@ -1555,7 +1557,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
                 override_,
                 origin,
                 origin_project_id.as_deref(),
-                placement_note,
+                &resolved_placement,
                 "human",
             )
             .unwrap_or_else(|| "accepted as proposed".to_owned());
@@ -1575,7 +1577,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
                 override_,
                 origin,
                 origin_project_id.as_deref(),
-                placement_note,
+                &resolved_placement,
                 "background coordinator",
             )
             .unwrap_or_else(|| "accepted by background coordinator (autostart off)".to_owned());

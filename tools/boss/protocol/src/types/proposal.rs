@@ -612,8 +612,10 @@ pub struct FollowupTaskProposalPayload {
     pub rationale: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_effort: Option<EffortLevel>,
-    /// One of `"task"` / `"chore"` / `"project"`. `None` → engine default
-    /// (`"chore"`, matching `CreateChoreInput`'s historical default).
+    /// One of `"task"` / `"chore"` / `"project"`. The kind describes size, not
+    /// placement. When `None`, a follow-up from a project task becomes a task
+    /// in that project, and one from an item with no project (or an archived
+    /// project) becomes a chore. Use `"project"` only for multi-PR work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_work_kind: Option<String>,
 }

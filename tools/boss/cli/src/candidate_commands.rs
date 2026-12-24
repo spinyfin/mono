@@ -32,6 +32,12 @@ pub(crate) enum CandidateCommand {
     Accept {
         #[arg(value_name = "CANDIDATE")]
         candidate: CandidateRef,
+        /// Create the task in this project instead of the origin's project.
+        #[arg(long = "project-id", value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME, conflicts_with = "no_project")]
+        project_id: Option<String>,
+        /// Create a standalone chore outside any project.
+        #[arg(long = "no-project", conflicts_with = "project_id")]
+        no_project: bool,
     },
     /// Reject a candidate without creating work.
     Reject {
@@ -99,9 +105,22 @@ pub(crate) async fn run(command: CandidateCommand, ctx: &RunContext) -> Result<(
                 }
             })
         }
-        CandidateCommand::Accept { candidate } => {
+        CandidateCommand::Accept {
+            candidate,
+            project_id,
+            no_project,
+        } => {
+            let project_id = match project_id {
+                Some(id) => Some(resolve_selector_to_primary_id(&mut client, ctx, &id, None).await?),
+                None => None,
+            };
+            let request = FrontendRequest::AcceptCandidate {
+                id: candidate.0,
+                no_project,
+                project_id,
+            };
             let item = rpc_call!(
-                client, FrontendRequest::AcceptCandidate { id: candidate.0 }, "candidate accept",
+                client, request, "candidate accept",
                 FrontendEvent::WorkItemCreated { item } => item,
             )?;
             print_entity(ctx, &serde_json::json!({ "item": item }), || {
@@ -156,6 +175,30 @@ mod tests {
                 assert!(Cli::try_parse_from(["boss", "candidate", action, invalid]).is_err());
             }
         }
+    }
+
+    #[test]
+    fn candidate_accept_takes_one_placement_choice() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(["boss", "candidate", "accept", "cand_one"].iter().chain(extra)).map(|cli| cli.command)
+        };
+        assert!(matches!(
+            parse(&["--project-id", "proj_one"]),
+            Ok(Commands::Candidate {
+                command: CandidateCommand::Accept { project_id: Some(p), no_project: false, .. }
+            }) if p == "proj_one"
+        ));
+        assert!(matches!(
+            parse(&["--no-project"]),
+            Ok(Commands::Candidate {
+                command: CandidateCommand::Accept {
+                    project_id: None,
+                    no_project: true,
+                    ..
+                }
+            })
+        ));
+        assert!(parse(&["--no-project", "--project-id", "proj_one"]).is_err());
     }
 
     #[test]

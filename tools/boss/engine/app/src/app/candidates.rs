@@ -1,5 +1,6 @@
 //! Candidate inspection and owner decisions; session authorization is in RequestContract.
 use super::*;
+use boss_work_db::candidate_decisions::CandidatePlacementChoice;
 
 pub(super) async fn handle(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
@@ -36,13 +37,21 @@ pub(super) async fn handle(ctx: Dispatch, req: FrontendRequest) {
         return;
     }
     let result = match req {
-        FrontendRequest::AcceptCandidate { id } => work_db
-            .accept_candidate(
+        FrontendRequest::AcceptCandidate {
+            id,
+            no_project,
+            project_id,
+        } => work_db
+            .accept_candidate_with_placement(
                 &id,
                 resolve_status_actor(&server_state, peer_pid),
                 server_state
                     .feature_flags
                     .is_enabled("deferred_scope_classified_routing"),
+                CandidatePlacementChoice {
+                    no_project,
+                    project_id: project_id.as_deref(),
+                },
             )
             .map(|task| {
                 (
@@ -121,7 +130,11 @@ mod tests {
         let (state, _dir) = test_server_state();
         state.feature_flags.set("worker_rpc_tier", true).unwrap();
         for request in [
-            FrontendRequest::AcceptCandidate { id: "cand_one".into() },
+            FrontendRequest::AcceptCandidate {
+                id: "cand_one".into(),
+                no_project: false,
+                project_id: None,
+            },
             FrontendRequest::RejectCandidate {
                 id: "cand_one".into(),
                 reason: None,
@@ -193,7 +206,12 @@ mod tests {
             matches!(call(&state, FrontendRequest::RestoreCandidate { id: id.clone() }).await,
             FrontendEvent::CandidateUpdated { candidate } if candidate.candidate.state == "unreviewed")
         );
-        let response = call(&state, FrontendRequest::AcceptCandidate { id }).await;
+        let accept = FrontendRequest::AcceptCandidate {
+            id,
+            no_project: false,
+            project_id: None,
+        };
+        let response = call(&state, accept).await;
         let FrontendEvent::WorkItemCreated {
             item: WorkItem::Chore(task),
         } = response
