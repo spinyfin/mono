@@ -50,14 +50,10 @@ pub(crate) fn folds_repair(conn: &Connection, revision_id: &str) -> Result<bool>
     Ok(enabled(conn)? && !(switch_on(conn, RUNNING_REPAIR_CARDS_SWITCH)? && has_running_worker(conn, revision_id)?))
 }
 
-/// A worker is writing code for this item: a live execution of a coding kind
-/// whose latest run has not exited. A dead worker's execution can outlive its
-/// run until it is reconciled, and must not hold a card in Doing meanwhile.
-pub(crate) fn has_running_worker(conn: &Connection, work_item_id: &str) -> Result<bool> {
-    let Some(execution) = crate::query_live_execution_for_work_item(conn, work_item_id)? else {
-        return Ok(false);
-    };
-    let writes_code = match execution.kind {
+/// Whether this kind of execution writes code. Review, answer, automation and
+/// progression executions do not, so they never count as a repair's worker.
+pub(crate) fn is_coding_execution(kind: &ExecutionKind) -> bool {
+    match kind {
         ExecutionKind::ChoreImplementation
         | ExecutionKind::CiRemediation
         | ExecutionKind::ConflictResolution
@@ -71,8 +67,17 @@ pub(crate) fn has_running_worker(conn: &Connection, work_item_id: &str) -> Resul
         | ExecutionKind::PrReview
         | ExecutionKind::PrReviewGuide
         | ExecutionKind::Progression => false,
+    }
+}
+
+/// A worker is writing code for this item: a live execution of a coding kind
+/// whose latest run has not exited. A dead worker's execution can outlive its
+/// run until it is reconciled, and must not hold a card in Doing meanwhile.
+pub(crate) fn has_running_worker(conn: &Connection, work_item_id: &str) -> Result<bool> {
+    let Some(execution) = crate::query_live_execution_for_work_item(conn, work_item_id)? else {
+        return Ok(false);
     };
-    if !writes_code {
+    if !is_coding_execution(&execution.kind) {
         return Ok(false);
     }
     let run_status: Option<String> = conn

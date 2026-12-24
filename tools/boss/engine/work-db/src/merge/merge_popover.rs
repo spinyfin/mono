@@ -278,6 +278,17 @@ pub(crate) fn attach(
         })
     };
     let running_repairs = super::merge_intent_board::running_repairs(conn, tasks, chores);
+    let repairs_with_their_own_card: std::collections::HashSet<&str> = running_repairs
+        .values()
+        .map(String::as_str)
+        .filter(|id| {
+            tasks
+                .iter()
+                .chain(chores.iter())
+                .find(|task| task.id == *id)
+                .is_some_and(|task| !task.board_folded_revision)
+        })
+        .collect();
     for card in tasks.iter_mut().chain(chores.iter_mut()) {
         let hold = runtimes.get(card.id.as_str()).copied();
         let current_head = heads.get(card.id.as_str()).map(String::as_str);
@@ -295,8 +306,13 @@ pub(crate) fn attach(
                 admissions.iter().any(|candidate| candidate.task_id == card.id),
                 ended_note,
             );
-            if status.running_revision_id.is_none() {
-                status.running_revision_id = running_repairs.get(&card.id).cloned();
+            if let Some(repair) = running_repairs.get(&card.id)
+                && (status.running_revision_id.is_none() || repairs_with_their_own_card.contains(repair.as_str()))
+            {
+                // The blocking state may name a queued conflict fix while a
+                // different repair is running with its own Doing card; send
+                // "Show running revision" to the card that is actually running.
+                status.running_revision_id = Some(repair.clone());
             }
             if status.repair_review.is_some()
                 && let Some(review) = card.merge_intent.as_ref().and_then(|i| reviews.get(&i.id))

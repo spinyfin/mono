@@ -442,7 +442,7 @@ fn start_repair_worker(db: &WorkDb, revision: &str) -> (String, String) {
     (execution.id, run.id)
 }
 
-fn finish_repair_worker(db: &WorkDb, execution: &str, run: &str, revision: &str) {
+fn finish_repair_execution(db: &WorkDb, execution: &str, run: &str) {
     db.finish_execution_run(
         crate::FinishExecutionRunInput::builder()
             .execution_id(execution)
@@ -452,6 +452,10 @@ fn finish_repair_worker(db: &WorkDb, execution: &str, run: &str, revision: &str)
             .build(),
     )
     .unwrap();
+}
+
+fn finish_repair_worker(db: &WorkDb, execution: &str, run: &str, revision: &str) {
+    finish_repair_execution(db, execution, run);
     set_revision_status(db, revision, "in_review");
 }
 
@@ -663,6 +667,66 @@ fn a_dead_repair_worker_leaves_no_doing_card() {
 }
 
 #[test]
+fn a_finished_conflict_repair_in_review_hold_is_not_waiting_for_a_worker() {
+    let (db, product, id, attempt) = fixture(true);
+    record_earlier_intent(&db, &id);
+    let revision = hand_off_to_revision(&db, &id, &attempt);
+    let (execution, run) = start_repair_worker(&db, &revision);
+    finish_repair_execution(&db, &execution, &run);
+
+    // The execution completed, but the revision stays active until the
+    // automatic review of its pushed head reaches a decision.
+    assert_eq!(single(&db, &revision).status, TaskStatus::Active);
+    for read in [card(&db, &product, &id), single(&db, &id)] {
+        let popover = read.merge_popover_status.unwrap();
+        assert_eq!(popover.summary, "Merge: resolving conflicts");
+        assert_eq!(
+            popover.detail,
+            "Boss is fixing the merge conflict (Resolve merge conflict is running)."
+        );
+    }
+}
+
+#[test]
+fn show_running_revision_prefers_a_running_repair_over_a_queued_conflict_fix() {
+    let (db, product, id, attempt) = fixture(true);
+    record_earlier_intent(&db, &id);
+    let conflict_revision = hand_off_to_revision(&db, &id, &attempt);
+    let running = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&id)
+                .description("Fix CI")
+                .created_via("ci-fix:repair")
+                .build(),
+            &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+        )
+        .unwrap();
+    // A repair is queued behind the conflict fix in revision order. This test
+    // is about the card link, so let the CI repair run at the same time.
+    db.connect()
+        .unwrap()
+        .execute(
+            "DELETE FROM work_item_dependencies WHERE dependent_id = ?1 OR prerequisite_id = ?1",
+            [&running.id],
+        )
+        .unwrap();
+    set_revision_status(&db, &running.id, "todo");
+    start_repair_worker(&db, &running.id);
+
+    let blocking = card(&db, &product, &id).merge_blocking_state.unwrap();
+    assert_eq!(
+        blocking.active_revision_id.as_deref(),
+        Some(conflict_revision.as_str()),
+        "the queued conflict fix is what the blocking state names"
+    );
+    for read in [card(&db, &product, &id), single(&db, &id)] {
+        let popover = read.merge_popover_status.unwrap();
+        assert_eq!(popover.running_revision_id.as_deref(), Some(running.id.as_str()));
+    }
+}
+
+#[test]
 fn withdrawing_while_a_repair_runs_gives_both_cards_their_ordinary_placement() {
     let (db, product, id, revision, intent) = requested_merge_with_repair("ci-fix:repair");
     start_repair_worker(&db, &revision);
@@ -675,31 +739,57 @@ fn withdrawing_while_a_repair_runs_gives_both_cards_their_ordinary_placement() {
 #[test]
 fn warm_board_follows_a_repair_worker_and_the_kill_switch() {
     let (db, product, _id, revision, _) = requested_merge_with_repair("ci-fix:repair");
+    let selection = boss_protocol::DoneSectionSelection::for_local_day(1_800_000_000, 0, 1, []);
     let mut cached = None;
     let caches = crate::board_caches::BoardCaches::default();
-    let mut folded = || {
-        let (tree, _) = db
-            .refresh_board_projection(
+    let conn = db.connect().unwrap();
+    let mut index = crate::done_sections::classify_board(&conn, &product, &Default::default(), &selection).unwrap();
+    drop(conn);
+    let affected = std::collections::BTreeSet::from([revision.clone()]);
+    let mut assert_state = |folded: bool, step: &str, cold: bool| {
+        let (tree, refresh) = db
+            .refresh_board_projection_for_selection(
                 &product,
                 &mut cached,
                 &mut boss_metrics::population_timing::PopulationTrace::disabled(),
                 &caches,
                 1_800_000_000,
+                Some(&selection),
             )
             .unwrap();
-        tree.tasks
-            .iter()
-            .find(|task| task.id == revision)
-            .unwrap()
-            .board_folded_revision
+        if cold {
+            assert!(
+                matches!(refresh, crate::board_projection::Refresh::Snapshot(_)),
+                "{step}"
+            );
+        } else {
+            assert!(
+                matches!(refresh, crate::board_projection::Refresh::Incremental(_)),
+                "{step}: the selective index applies the transition"
+            );
+        }
+        let served = tree.tasks.iter().find(|task| task.id == revision);
+        if folded {
+            assert!(served.is_none(), "{step}: the folded revision is not served");
+        } else {
+            assert!(
+                served.is_some_and(|task| !task.board_folded_revision),
+                "{step}: the running repair is served as its own card"
+            );
+        }
+        let conn = db.connect().unwrap();
+        index
+            .apply_affected(&conn, &product, &Default::default(), &selection, &affected)
+            .unwrap();
+        assert_eq!(index.visible_ids.contains(&revision), !folded, "{step}: visible_ids");
     };
-    assert!(folded(), "queued");
+    assert_state(true, "queued", true);
     let (execution, _) = start_repair_worker(&db, &revision);
-    assert!(!folded(), "running");
+    assert_state(false, "running", false);
     db.set_merge_running_repair_cards(false).unwrap();
-    assert!(folded(), "kill switch off");
+    assert_state(true, "kill switch off", false);
     db.set_merge_running_repair_cards(true).unwrap();
-    assert!(!folded(), "kill switch on");
+    assert_state(false, "kill switch on", false);
     db.mark_execution_orphaned(&execution, "worker pane died").unwrap();
-    assert!(folded(), "dead worker");
+    assert_state(true, "dead worker", false);
 }
