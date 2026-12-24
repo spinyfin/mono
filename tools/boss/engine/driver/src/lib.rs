@@ -2829,9 +2829,6 @@ pub use grok::GrokDriver;
 pub use investigation_routing::InvestigationRouting;
 pub use kiro::KiroDriver;
 pub use opencode::OpencodeBedrockDriver;
-pub use worker_posture::{
-    restricted_posture_gate_enabled, set_restricted_posture_gate_enabled, worker_kind_for_execution,
-};
 pub use provider_limit::{
     HardDriverRefusal, ProviderLimitKind, ProviderLimitSignal, classify_hard_driver_refusal,
     format_quota_terminal_detail, redact_diagnostic,
@@ -2839,6 +2836,9 @@ pub use provider_limit::{
 pub use registry::{
     DriverRegistry, UnknownDriverSlug, agy_helium_default_enabled, bedrock_opencode_acp_enabled,
     live_agy_review_member_model, set_agy_helium_default_enabled, set_bedrock_opencode_acp_enabled,
+};
+pub use worker_posture::{
+    restricted_posture_gate_enabled, set_restricted_posture_gate_enabled, worker_kind_for_execution,
 };
 
 pub mod test_support;

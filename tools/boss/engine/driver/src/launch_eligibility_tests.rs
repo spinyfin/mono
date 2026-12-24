@@ -102,7 +102,9 @@ async fn launch(registry: &DriverRegistry, slug: &'static str, kind: &ExecutionK
             if workspace_kind == ExecutionWorkspaceKind::Cube {
                 input.workspace_path = fixture.workspace.clone();
             }
-            input.boss_event_path = fixture.permission_input(&run_id, WorkerKind::Standard, false).boss_event_path;
+            input.boss_event_path = fixture
+                .permission_input(&run_id, WorkerKind::Standard, false)
+                .boss_event_path;
             provision(&input.workspace_path).await?;
             driver.write_permission_config(&input, tmp.path()).await?;
         }
