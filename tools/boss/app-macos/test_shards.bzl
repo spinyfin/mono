@@ -105,6 +105,11 @@ def navigator_performance_test_shards(name, shards, fixture_srcs, principal_srcs
             size = "small",
             env = dict(
                 XCODE_TEST_ENV,
+                # SwiftUI compares views with per-type layouts that it builds on
+                # the utility queue, and re-renders equal views until they are
+                # ready. Build them on first use so work counts do not depend
+                # on when that queue runs. The LayoutQueue shard covers this.
+                AG_ASYNC_LAYOUTS = "0",
                 NAVIGATOR_PERFORMANCE_PARTITION_INDEX = str(index),
                 NAVIGATOR_PERFORMANCE_PARTITION_COUNT = str(count),
             ),
