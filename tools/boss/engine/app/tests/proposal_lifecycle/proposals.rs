@@ -476,47 +476,7 @@ async fn accepted_run_done_delivered_immediately_terminalizes_a_resolved_pr() {
     );
 }
 
-/// A worker can declare `delivered` without the engine being able to resolve
-/// any PR (no bound `pr_url`, nothing staged, no artifact) — the declaration
-/// is still definitive: the run ends and its resources are released. The
-/// task records a visible failure and a flagged attention records the mismatch.
-#[tokio::test]
-async fn accepted_run_done_delivered_without_a_resolvable_pr_still_terminalizes() {
-    let (server_state, _dir, execution_id, work_item_id) = live_chore_execution();
-    let peer_pid = std::process::id() as libc::pid_t;
-
-    let (proposal, _) = submitted(
-        call_with_peer(
-            &server_state,
-            Some(peer_pid),
-            submit_request(
-                &execution_id,
-                ProposalKind::RunDone,
-                json!({"outcome": "delivered", "summary": "Shipped it, I think"}),
-            ),
-        )
-        .await,
-    );
-    assert_eq!(proposal.state, ProposalState::Applied);
-    let execution = server_state.work_db.get_execution(&execution_id).unwrap();
-    assert_eq!(
-        execution.status,
-        boss_protocol::ExecutionStatus::Failed,
-        "still terminalizes — a declaration is definitive even when the engine cannot verify it"
-    );
-    assert_eq!(
-        task_status(&server_state.work_db, &work_item_id),
-        boss_protocol::TaskStatus::Blocked,
-        "an unverifiable delivery is a visible failure"
-    );
-    let items = server_state.work_db.list_attention_items(&execution_id).unwrap();
-    assert!(
-        items
-            .iter()
-            .any(|i| i.kind == boss_engine_completion::RUN_DONE_AUDIT_FLAGGED_ATTENTION_KIND),
-        "the unresolved PR must be flagged for a human: {items:?}"
-    );
-}
+mod missing_pr_report;
 
 mod no_op_declarations;
 
@@ -1858,7 +1818,7 @@ async fn every_kind_can_be_submitted() {
                     "contradictions": [],
                 },
             }),
-            ProposalKind::RunDone => json!({"outcome": "delivered", "summary": "S"}),
+            ProposalKind::RunDone => json!({"outcome": "blocked", "summary": "S"}),
             ProposalKind::Wait => json!({"reason": "bazel test", "duration_secs": 60}),
             ProposalKind::SupersedeRevision => json!({"revision":"task_revision","reason":"Unstarted recovery"}),
             ProposalKind::Revise => json!({"brief": "Fix it"}),

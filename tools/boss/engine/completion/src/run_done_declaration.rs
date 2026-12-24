@@ -95,6 +95,7 @@
 //!   hold/ask sequence ends in a visible failure for those attempts.
 
 use super::*;
+use crate::pr_metadata_followup::PrMetadataFollowupDecision;
 use boss_github::pr_url::same_pr;
 use boss_protocol::{OperatorAnswer, OperatorAnswerType, OperatorQuestionStatus};
 
@@ -104,6 +105,10 @@ use boss_protocol::{OperatorAnswer, OperatorAnswerType, OperatorQuestionStatus};
 /// execution is left live for the network-capable Stop / recheck paths — it
 /// never binds an unverified URL to make the deadline.
 pub(crate) const DECLARED_DELIVERY_NETWORK_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Refusal returned synchronously when a live run submits `done --outcome delivered`
+/// under `proposal_only_pr_reports` without an applied `pr-created` proposal.
+pub const MISSING_PR_CREATED_REPORT_REFUSAL: &str = "this execution has no applied pr-created proposal, so `done --outcome delivered` was refused and the run is still live. Publish and verify the PR, then run `boss propose pr-created --url <PR URL>`, then run the same `boss propose done --outcome delivered` command again.";
 
 /// What [`WorkerCompletionHandler::resolve_declared_pr_url`] concluded about
 /// the PR a `delivered` declaration may bind to.
@@ -283,6 +288,63 @@ impl WorkerCompletionHandler {
     /// — both network-capable and both honouring the stamped declaration —
     /// finalize it. That keeps the module's rule that a GitHub hang can never
     /// hold a slot indefinitely, without binding anything unverified.
+    /// Refuse `done --outcome delivered` at submission when a live run must
+    /// report a PR under `proposal_only_pr_reports` and has no applied
+    /// `pr-created` proposal. Returns `None` when the submission should
+    /// proceed, including when reading the run's proposals fails (leaving
+    /// [`Self::resolve_declared_pr_url`] to preserve its existing
+    /// [`DeclaredPrResolution::Transient`] handling).
+    pub fn delivered_without_pr_report_refusal(
+        &self,
+        execution_id: &str,
+        outcome: boss_protocol::RunDoneOutcome,
+    ) -> Option<String> {
+        if outcome != boss_protocol::RunDoneOutcome::Delivered
+            || !self.feature_flags.worker_terminal_policy().proposal_only_pr_reports
+        {
+            return None;
+        }
+        let execution = match self.work_db.get_execution(execution_id) {
+            Ok(execution) => execution,
+            Err(err) => {
+                tracing::warn!(
+                    execution_id,
+                    ?err,
+                    "run_done pre-check: failed to read execution; deferring to finalize path",
+                );
+                return None;
+            }
+        };
+        if !execution.status.is_live() || execution.kind == ExecutionKind::Progression {
+            return None;
+        }
+        let report = match self.applied_pr_created_report(&execution) {
+            Ok((report, _)) => report,
+            Err(err) => {
+                tracing::warn!(
+                    execution_id,
+                    ?err,
+                    "run_done pre-check: could not read this execution's PR proposals; \
+                     deferring to existing transient handling",
+                );
+                return None;
+            }
+        };
+        if report.is_some() {
+            return None;
+        }
+        if self.non_publishing_ci_retrigger(&execution) && self.resolve_bound_pr_url(&execution).is_some() {
+            return None;
+        }
+        if matches!(
+            self.classify_pr_metadata_followup(&execution),
+            PrMetadataFollowupDecision::DescriptionOnly
+        ) {
+            return None;
+        }
+        Some(MISSING_PR_CREATED_REPORT_REFUSAL.to_owned())
+    }
+
     async fn resolve_declared_pr_url(
         &self,
         execution: &crate::work::WorkExecution,
