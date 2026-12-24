@@ -36,6 +36,9 @@ impl ServerState {
         let now_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
         let now_ms = now_epoch_s.saturating_mul(1000);
         let enabled = self.feature_flags.is_enabled(BEDROCK_THROTTLE_TELEMETRY_FLAG);
+        let request_confirmed = self
+            .feature_flags
+            .is_enabled(boss_feature_flags::BEDROCK_REQUEST_CONFIRMED_CREDITING_FLAG);
         let adaptive_enabled = self.feature_flags.is_enabled(BEDROCK_ADAPTIVE_CONCURRENCY_FLAG);
         let (sources, executing) = if enabled {
             (
@@ -66,7 +69,11 @@ impl ServerState {
                 .filter(|run_id| !execution_has_ended(&work_db, run_id))
                 .collect();
             monitor.sync_runs(&sources);
-            let poll = monitor.poll_for_concurrency(now_ms, |id| executing.iter().any(|busy| busy == id));
+            let poll = monitor.poll_for_concurrency_with_crediting(
+                now_ms,
+                |id| executing.iter().any(|busy| busy == id),
+                request_confirmed,
+            );
             let mut limit_changed = false;
             if adaptive_enabled && let Some(sample) = poll.concurrency_sample {
                 match work_db.observe_bedrock_throttle(&sample, now_epoch_s) {

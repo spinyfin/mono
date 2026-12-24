@@ -265,14 +265,14 @@ impl StoredBedrockLimit {
 
     /// Pull the limit inside the configured bounds and drop a window that
     /// cannot count towards the next increase.
-    fn repair(&mut self, config: &BedrockConcurrencyConfig) -> Option<DiscardedWindow> {
+    fn repair(&mut self, config: &BedrockConcurrencyConfig, request_confirmed: bool) -> Option<DiscardedWindow> {
         let clamped = self.limit.clamp(config.min_limit, config.max_limit);
         if clamped != self.limit {
             let discarded = self.take_probe("the limit moved inside the configured bounds");
             self.limit = clamped;
             return discarded;
         }
-        if self.probe.is_time_without_requests() {
+        if request_confirmed && self.probe.is_time_without_requests() {
             return self.take_probe("the stored window had active time but no requests");
         }
         None
@@ -429,6 +429,17 @@ pub(crate) fn bedrock_occupancy(conn: &Connection, exclude: Option<&str>) -> Res
     driver_occupancy(conn, DRIVER_SLUG_BEDROCK, exclude)
 }
 
+fn bedrock_request_confirmed_crediting_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key=?1",
+            [boss_feature_flags::BEDROCK_REQUEST_CONFIRMED_CREDITING_FLAG],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
+
 fn bedrock_concurrency_cap_enabled(conn: &Connection) -> Result<bool> {
     let value: Option<String> = conn
         .query_row(
@@ -520,7 +531,7 @@ fn reclamp_stored_bedrock_state(conn: &Connection, config: &BedrockConcurrencyCo
         && let Ok(mut state) = serde_json::from_str::<StoredBedrockLimit>(&raw)
     {
         let before = state.clone();
-        let discarded = state.repair(config);
+        let discarded = state.repair(config, bedrock_request_confirmed_crediting_enabled(conn)?);
         if state != before {
             store_bedrock_state(conn, &state)?;
         }
@@ -557,7 +568,7 @@ fn load_repaired_bedrock_state(
     };
     match serde_json::from_str::<StoredBedrockLimit>(&raw) {
         Ok(mut state) => {
-            let discarded = state.repair(config);
+            let discarded = state.repair(config, bedrock_request_confirmed_crediting_enabled(conn)?);
             Ok((state, discarded))
         }
         Err(error) => {
@@ -635,6 +646,7 @@ fn apply_bedrock_activity(
     sample: &BedrockActivitySample,
     db_occupancy: u32,
     now: i64,
+    request_confirmed: bool,
 ) -> (bool, bool) {
     let before = state.clone();
     if sample.counted_through_ms.is_some() {
@@ -664,7 +676,7 @@ fn apply_bedrock_activity(
         .probe_throttled_attempts
         .saturating_add(sample.throttled_attempts);
 
-    if state.probe.is_time_without_requests() {
+    if request_confirmed && state.probe.is_time_without_requests() {
         state.reset_probe("the window had active time but no requests");
         return (*state != before, false);
     }
@@ -1199,7 +1211,14 @@ impl WorkDb {
             discarded.log();
         }
         let before_limit = state.limit;
-        let (changed, limit_changed) = apply_bedrock_activity(&mut state, &config, sample, occupancy, now);
+        let (changed, limit_changed) = apply_bedrock_activity(
+            &mut state,
+            &config,
+            sample,
+            occupancy,
+            now,
+            bedrock_request_confirmed_crediting_enabled(&tx)?,
+        );
         let mut pending = PendingEvents::new();
         if changed || discarded.is_some() {
             store_bedrock_state(&tx, &state)?;

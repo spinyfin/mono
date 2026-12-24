@@ -58,9 +58,10 @@ impl DurableRun {
         db.set_driver_runtime_state(&execution_id, Some(&state.to_driver_runtime_state()))
             .unwrap();
 
-        server.worker_registry.register_run_slot(&execution_id, 1);
+        let slot = u8::try_from(server.live_worker_states.snapshot().len() + 1).unwrap();
+        server.worker_registry.register_run_slot(&execution_id, slot);
         server.live_worker_states.register_spawn_with_capabilities(
-            1,
+            slot,
             &execution_id,
             "model",
             current_pid(),
@@ -244,4 +245,102 @@ async fn a_run_whose_worker_died_mid_turn_earns_no_more_time() {
         .assert_nothing_earned_after_the_end(ADOPTION_PASS_WITHOUT_HOST_S)
         .await;
     assert!(!replay.server.acp_workers.contains(&execution_id));
+}
+
+/// With a second worker answering requests, confirmation alone cannot hide a
+/// zombie occupying the ended or disconnected worker's slot.
+async fn two_workers_with_one_stopping(disconnect: bool) {
+    let mut replay = Replay::new();
+    replay
+        .server
+        .work_db
+        .set_metadata("bedrock_concurrency", r#"{"limit":2}"#)
+        .unwrap();
+    replay.clock.set_to(START);
+    let stopped = DurableRun::start(&replay).await;
+    let live = DurableRun::start(&replay).await;
+    assert_eq!(replay.limit(), 2);
+    for now in (START..=END).step_by(SWEEP_STEP_S as usize) {
+        if now % 60 == 0 {
+            stopped.respond(now);
+            live.respond(now);
+        }
+        replay.sweep(now).await;
+    }
+    let before = replay.progress();
+    assert!(before.probe_active_secs >= 540, "{before:?}");
+    let DurableRun { execution_id, host } = stopped;
+    let mut retained_host = Some(host);
+    if disconnect {
+        // Retain the real entry across disconnect cleanup, then restore it after
+        // the event pump exits. This isolates the connected filter from removal.
+        let mut entry = replay
+            .server
+            .acp_workers
+            .entries
+            .lock()
+            .unwrap()
+            .remove(&execution_id)
+            .unwrap();
+        let controller = entry.controller.clone();
+        retained_host.as_ref().unwrap().state.lock().unwrap().active_client = None;
+        drop(retained_host.take());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while controller.status().connected {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("host disconnection must reach the controller");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            entry.pump_shutdown.as_mut().unwrap().closed(),
+        )
+        .await
+        .expect("disconnect cleanup must finish before restoring the entry");
+        entry.pump_shutdown = None;
+        assert!(controller.status().busy, "the unanswered prompt must remain busy");
+        replay
+            .server
+            .acp_workers
+            .entries
+            .lock()
+            .unwrap()
+            .insert(execution_id.clone(), entry);
+    } else {
+        replay
+            .server
+            .work_db
+            .complete_pane_parked_execution(&execution_id, "completed", None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            replay
+                .server
+                .acp_workers
+                .controller(&execution_id)
+                .unwrap()
+                .status()
+                .busy
+        );
+    }
+    for now in (END + SWEEP_STEP_S..=IDLE_UNTIL).step_by(SWEEP_STEP_S as usize) {
+        if now % 60 == 0 {
+            live.respond(now);
+        }
+        replay.sweep(now).await;
+    }
+    let after = replay.progress();
+    assert_eq!(after.probe_active_secs, before.probe_active_secs, "{after:?}");
+    assert!(replay.server.acp_workers.contains(&execution_id));
+}
+
+#[tokio::test]
+async fn an_ended_worker_cannot_fill_a_slot_while_another_worker_responds() {
+    two_workers_with_one_stopping(false).await;
+}
+
+#[tokio::test]
+async fn a_disconnected_worker_cannot_fill_a_slot_while_another_worker_responds() {
+    two_workers_with_one_stopping(true).await;
 }

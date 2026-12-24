@@ -40,7 +40,9 @@
 //! For the limiter, active time counts only together with requests. Time since
 //! the last counted response is held back until the next one arrives, and is
 //! dropped if the runs in flight change or end first. A worker that stopped
-//! calling Bedrock but still looks busy therefore earns nothing.
+//! calling Bedrock but still looks busy therefore earns nothing when it is the
+//! sole executing run. With multiple runs, any run’s response confirms time at
+//! their shared occupancy.
 //!
 //! The sweep clocks active time from one poll to the next, at most
 //! [`MAX_ACTIVE_TICK_MS`] a poll. Traffic made while nothing was being clocked
@@ -512,6 +514,17 @@ impl BedrockThrottleMonitor {
     /// for `work-db`'s adaptive Bedrock concurrency limiter, counting the
     /// tailed runs `is_busy` reports as the current occupancy.
     pub fn poll_for_concurrency(&self, now_ms: i64, is_busy: impl Fn(&str) -> bool) -> BedrockThrottlePoll {
+        self.poll_for_concurrency_with_crediting(now_ms, is_busy, true)
+    }
+
+    /// Poll with the runtime crediting policy. Disabling request confirmation
+    /// restores independent accumulation of active time and requests.
+    pub fn poll_for_concurrency_with_crediting(
+        &self,
+        now_ms: i64,
+        is_busy: impl Fn(&str) -> bool,
+        request_confirmed: bool,
+    ) -> BedrockThrottlePoll {
         let mut guard = self.inner.lock().expect("bedrock throttle monitor poisoned");
         let inner = &mut *guard;
         let Inner {
@@ -678,13 +691,24 @@ impl BedrockThrottleMonitor {
             None
         } else {
             let mut emitted = None;
+            if request_confirmed && runs_changed && cur_executing > 0 {
+                // A response arriving on the swap poll cannot confirm the departed run.
+                pending.unconfirmed_ms = 0;
+            }
             if activity.has_data() {
                 if activity.occupancy != pending.activity.occupancy {
                     emitted = pending.finish();
                 }
                 pending.add(activity, counted_through_ms);
+                if !request_confirmed {
+                    pending.activity.active_ms = pending
+                        .activity
+                        .active_ms
+                        .saturating_add(std::mem::take(&mut pending.unconfirmed_ms));
+                    pending.counted_through_ms = counted_through_ms;
+                }
             }
-            if runs_changed {
+            if request_confirmed && runs_changed {
                 // A later request cannot vouch for a run that has gone.
                 pending.unconfirmed_ms = 0;
             }
@@ -1017,6 +1041,37 @@ mod concurrency_signal_tests {
         runs.responses("b", &[(615, 200, 0)]);
         runs.sweep(620, &["b"], true);
         assert_eq!(totals(&runs.sweep(622, &["b"], false).unwrap()), (1, 10, 1, 0));
+    }
+
+    #[test]
+    fn a_response_on_the_swap_poll_does_not_confirm_the_departed_run() {
+        let runs = Runs::resumed(BASE_MS);
+        runs.sweep(0, &["a"], true);
+        runs.responses("a", &[(10, 200, 0)]);
+        runs.sweep(30, &["a"], true).unwrap();
+        for at_s in (40..=600).step_by(10) {
+            assert_eq!(runs.sweep(at_s, &["a"], true), None);
+        }
+        runs.responses("b", &[(605, 200, 0)]);
+        runs.sweep(610, &["b"], true);
+        assert_eq!(totals(&runs.sweep(620, &["b"], false).unwrap()), (1, 10, 1, 0));
+    }
+
+    #[test]
+    fn disabling_confirmation_credits_silent_time_and_can_be_reenabled() {
+        let runs = Runs::resumed(BASE_MS);
+        runs.monitor.sync_runs(&[("a".to_owned(), runs.path("a"))]);
+        runs.monitor
+            .poll_for_concurrency_with_crediting(BASE_MS, |_| true, false);
+        let sample = runs
+            .monitor
+            .poll_for_concurrency_with_crediting(BASE_MS + 30_000, |_| true, false)
+            .concurrency_sample
+            .unwrap();
+        assert_eq!(totals(&sample), (1, 30, 0, 0));
+        assert_eq!(runs.sweep(60, &["a"], true), None);
+        runs.responses("a", &[(70, 200, 0)]);
+        assert_eq!(totals(&runs.sweep(70, &["a"], true).unwrap()), (1, 40, 1, 0));
     }
 
     /// Responses the previous engine already counted cannot confirm time that

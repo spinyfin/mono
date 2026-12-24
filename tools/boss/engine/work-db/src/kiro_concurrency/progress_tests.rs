@@ -182,3 +182,17 @@ fn every_reset_is_logged_with_its_reason() {
         assert!(line.contains("INFO") && line.contains(reason), "{line}");
     }
 }
+
+#[test]
+fn disabling_request_confirmation_preserves_and_accumulates_time_only_windows() {
+    let (_dir, db) = open_db();
+    db.set_metadata(boss_feature_flags::BEDROCK_REQUEST_CONFIRMED_CREDITING_FLAG, "false")
+        .unwrap();
+    stored_window(&db, 1_200_000, 0, 0);
+    assert_eq!(db.bedrock_concurrency_status().unwrap().probe_active_secs, 1200);
+    assert_eq!(observe(&db, 600_000, 0).status.probe_active_secs, 1800);
+    assert!(observe(&db, 0, 100).limit_changed);
+    db.set_metadata(boss_feature_flags::BEDROCK_REQUEST_CONFIRMED_CREDITING_FLAG, "true")
+        .unwrap();
+    assert_eq!(observe(&db, 600_000, 0).status.probe_active_secs, 0);
+}
