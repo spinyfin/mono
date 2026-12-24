@@ -50,6 +50,24 @@ rust_test(
     ),
 )
 
+rust_library(
+    name = "test_support",
+    testonly = True,
+    srcs = ["testing/test_support.rs"],
+    crate_name = "boss_client_grpc_test_support",
+    crate_root = "testing/test_support.rs",
+    edition = "2024",
+    visibility = ["//visibility:private"],
+    deps = [
+        ":client-grpc",
+        "//tools/boss/engine/coordinator-chat:mock_host",
+    ] + DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
 rust_test(
     name = "coordinator_stream_test",
     size = "small",
@@ -57,6 +75,7 @@ rust_test(
     edition = "2024",
     deps = [
         ":client-grpc",
+        ":test_support",
         "//tools/boss/engine/coordinator-chat:mock_host",
     ] + DEPS + all_crate_deps(
         cargo_only = True,
@@ -72,6 +91,7 @@ rust_test(
     edition = "2024",
     deps = [
         ":client-grpc",
+        ":test_support",
         "//tools/boss/engine/coordinator-chat:mock_host",
     ] + DEPS + all_crate_deps(
         cargo_only = True,

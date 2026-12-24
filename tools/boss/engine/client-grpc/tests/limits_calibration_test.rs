@@ -7,32 +7,22 @@
 
 use boss_client_auth::{ClientApiConfig, ClientAuthStore};
 use boss_client_grpc::auth_interceptor::LocalPeerClass;
-use boss_client_grpc::coordinator_service::{InstanceSnapshot, buffered_stream};
+use boss_client_grpc::coordinator_service::buffered_stream;
 use boss_client_grpc::limits::{
     ClientApiLimits, MAX_FRAME_BYTES, STREAM_BUFFER_CAPACITY, TONIC_DEFAULT_MAX_RECV_MESSAGE_SIZE,
 };
-use boss_client_grpc::{ClientServer, CoordinatorRuntime, EngineHealth, EngineStatus, RunningServer};
-use boss_engine_coordinator_chat::{
-    ChatService, CredentialRedactor, GenerationStore, HostEndpoint, ServiceConfig, ServiceTuning,
-};
-use boss_engine_coordinator_chat_mock_host::{MockHost, session_established_records};
+use boss_client_grpc::{ClientServer, ClientServerStart, EngineHealth, EngineStatus, RunningServer};
+use boss_client_grpc_test_support::{TestRuntime, connect_unix};
 use boss_feature_flags::FeatureFlagsStore;
-use boss_protocol::CoordinatorChatHistoryPage;
 use boss_protocol_client::v1::{coordinator_service_client::CoordinatorServiceClient, *};
-use boss_work_db::{CoordinatorHistoryCursor, WorkDb};
+use boss_work_db::WorkDb;
 use futures::StreamExt;
-use hyper_util::rt::TokioIo;
 use prost::Message;
 use serde_json::json;
-use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, watch};
-use tonic::{
-    Code, Request, Status,
-    transport::{Channel, Endpoint},
-};
+use tokio::sync::watch;
+use tonic::{Code, Request, Status};
 
 // Mirrors `tools/boss/engine/coordinator-chat/src/images.rs` constants so the
 // measurement reflects the engine's actual attachment policy.
@@ -44,9 +34,11 @@ const WIRE_EPOCH_HEADER: &str = "x-boss-wire-epoch";
 const WIRE_EPOCH_VALUE: &str = "1";
 
 fn make_minimal_png(target_bytes: usize) -> Vec<u8> {
-    // Valid PNG magic header followed by deterministic filler bytes for
-    // transport/protobuf sizing (image sniffing happens inside `images.rs`).
-    let mut data = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    // Valid PNG magic header + IHDR dimensions accepted by `boss_engine_attachments::sniff`,
+    // followed by deterministic filler bytes for transport/protobuf sizing.
+    let mut data = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    data.extend(1u32.to_be_bytes());
+    data.extend(1u32.to_be_bytes());
     data.resize(target_bytes, 0xAB);
     data
 }
@@ -105,162 +97,6 @@ fn synthetic_navigator_card(idx: u64, section: NavigatorSection, title_len: usiz
     }
 }
 
-struct LiveChat {
-    service: ChatService,
-    _host: Arc<MockHost>,
-}
-
-struct BenchRuntime {
-    instances: Mutex<HashMap<String, (tempfile::TempDir, Option<LiveChat>)>>,
-}
-
-impl BenchRuntime {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            instances: Mutex::new(HashMap::new()),
-        })
-    }
-
-    async fn start_instance(&self, instance_id: &str) -> (ChatService, Arc<MockHost>) {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).ok();
-        let store = GenerationStore::new(dir.path().join("chat"));
-        let generation = store.create().unwrap();
-        let host = Arc::new(MockHost::start(
-            generation.dir(),
-            generation.wire_path(),
-            session_established_records("sess-bench"),
-            true,
-        ));
-        let service = ChatService::start(ServiceConfig {
-            generation,
-            endpoint: HostEndpoint {
-                socket_path: host.socket_path.clone(),
-                peer_pid: std::process::id() as i32,
-            },
-            redactor: CredentialRedactor::none(),
-            tuning: ServiceTuning::default(),
-        })
-        .await
-        .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let mut status = service.status();
-            loop {
-                if matches!(
-                    *status.borrow_and_update(),
-                    boss_engine_coordinator_chat::ConnectionStatus::Live
-                ) {
-                    break;
-                }
-                status.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("service reached Live");
-        self.instances.lock().await.insert(
-            instance_id.to_owned(),
-            (
-                dir,
-                Some(LiveChat {
-                    service: service.clone(),
-                    _host: host.clone(),
-                }),
-            ),
-        );
-        (service, host)
-    }
-}
-
-#[async_trait::async_trait]
-impl CoordinatorRuntime for BenchRuntime {
-    async fn list_instances(&self) -> Result<Vec<InstanceSnapshot>, Box<Status>> {
-        let map = self.instances.lock().await;
-        Ok(map
-            .iter()
-            .filter_map(|(id, (_, live))| {
-                let svc = &live.as_ref()?.service;
-                Some(InstanceSnapshot {
-                    instance_id: id.clone(),
-                    generation_id: svc.generation_id().to_owned(),
-                    display_name: id.clone(),
-                    state: boss_protocol::CoordinatorChatConnectionState::default(),
-                })
-            })
-            .collect())
-    }
-
-    async fn ensure_instance(&self, instance_id: &str) -> Result<InstanceSnapshot, Box<Status>> {
-        let list = self.list_instances().await?;
-        list.into_iter()
-            .find(|s| s.instance_id == instance_id)
-            .ok_or_else(|| Status::not_found("instance not seeded").into())
-    }
-
-    async fn live_or_ensure(&self, instance_id: &str) -> Result<ChatService, Box<Status>> {
-        self.live(instance_id)
-            .await?
-            .ok_or_else(|| Status::not_found("instance not live").into())
-    }
-
-    async fn live(&self, instance_id: &str) -> Result<Option<ChatService>, Box<Status>> {
-        Ok(self
-            .instances
-            .lock()
-            .await
-            .get(instance_id)
-            .and_then(|(_, live)| live.as_ref().map(|l| l.service.clone())))
-    }
-
-    async fn read_generation_image(
-        &self,
-        _instance_id: &str,
-        _generation_id: &str,
-        _image_id: &str,
-    ) -> Result<(Vec<u8>, boss_engine_coordinator_chat::PromptImageRef), Box<Status>> {
-        Err(Status::not_found("no image").into())
-    }
-
-    async fn recreate(
-        &self,
-        instance_id: &str,
-        _expected_generation_id: &str,
-    ) -> Result<InstanceSnapshot, Box<Status>> {
-        self.ensure_instance(instance_id).await
-    }
-
-    async fn stop_instance(&self, _instance_id: &str) -> Result<(), Box<Status>> {
-        Ok(())
-    }
-
-    async fn list_history(
-        &self,
-        _instance_id: Option<&str>,
-        _product_id: Option<&str>,
-        _page_size: u32,
-        _before: Option<&CoordinatorHistoryCursor>,
-    ) -> Result<CoordinatorChatHistoryPage, Box<Status>> {
-        Ok(CoordinatorChatHistoryPage {
-            items: vec![],
-            session_dividers: vec![],
-            next_cursor: None,
-            item_threads: vec![],
-        })
-    }
-}
-
-async fn connect_unix(path: &Path) -> Channel {
-    let owned = path.to_owned();
-    Endpoint::try_from("http://[::]:50051")
-        .unwrap()
-        .connect_with_connector(tower::service_fn(move |_| {
-            let owned = owned.clone();
-            async move { Ok::<_, std::io::Error>(TokioIo::new(tokio::net::UnixStream::connect(owned).await?)) }
-        }))
-        .await
-        .unwrap()
-}
-
 fn with_epoch<T>(body: T) -> Request<T> {
     let mut req = Request::new(body);
     req.metadata_mut()
@@ -270,11 +106,12 @@ fn with_epoch<T>(body: T) -> Request<T> {
 
 async fn start_server(
     dir: &tempfile::TempDir,
-    runtime: Arc<BenchRuntime>,
     limits_enabled: bool,
-) -> (RunningServer, Arc<FeatureFlagsStore>) {
+) -> (RunningServer, Arc<FeatureFlagsStore>, Arc<TestRuntime>) {
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
-    let auth = ClientAuthStore::open(db).unwrap();
+    let auth = ClientAuthStore::open(db.clone()).unwrap();
+    let runtime = TestRuntime::new(db);
+    runtime.ensure_instance("main").await.unwrap();
     let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
     flags.load().unwrap();
     flags
@@ -288,18 +125,20 @@ async fn start_server(
         engine_version: "bench".into(),
     });
     let server = ClientServer::start_with_coordinator(
-        dir.path().join("engine.grpc.sock"),
-        ClientApiConfig::builder().build(),
-        true,
-        auth,
-        flags.clone(),
-        Arc::new(|_| LocalPeerClass::Operator),
-        rx,
-        runtime,
+        ClientServerStart::builder()
+            .path(dir.path().join("engine.grpc.sock"))
+            .config(ClientApiConfig::builder().build())
+            .fixture(true)
+            .auth(auth)
+            .flags(flags.clone())
+            .classify(Arc::new(|_| LocalPeerClass::Operator))
+            .status(rx)
+            .coordinator(runtime.clone())
+            .build(),
     )
     .await
     .unwrap();
-    (server, flags)
+    (server, flags, runtime)
 }
 
 #[test]
@@ -465,9 +304,8 @@ fn measure_protobuf_payload_sizes() {
 #[tokio::test]
 async fn measure_live_tonic_defaults_and_reconnect_burst() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = BenchRuntime::new();
-    let (_svc, host) = runtime.start_instance("main").await;
-    let (server, _flags) = start_server(&dir, runtime, false).await;
+    let (server, _flags, runtime) = start_server(&dir, false).await;
+    let host = runtime.host("main").await;
 
     let channel = connect_unix(&server.local_path).await;
     let mut client = CoordinatorServiceClient::new(channel);
@@ -479,7 +317,7 @@ async fn measure_live_tonic_defaults_and_reconnect_burst() {
             "jsonrpc": "2.0",
             "method": "session/update",
             "params": {
-                "sessionId": "sess-bench",
+                "sessionId": "sess-1",
                 "update": {
                     "sessionUpdate": "tool_call",
                     "toolCallId": format!("tc-{i}"),
@@ -494,7 +332,7 @@ async fn measure_live_tonic_defaults_and_reconnect_burst() {
             "jsonrpc": "2.0",
             "method": "session/update",
             "params": {
-                "sessionId": "sess-bench",
+                "sessionId": "sess-1",
                 "update": {
                     "sessionUpdate": "agent_message_chunk",
                     "content": { "type": "text", "text": format!("delta-{i} ") }
@@ -580,9 +418,7 @@ async fn measure_live_tonic_defaults_and_reconnect_burst() {
 #[tokio::test]
 async fn calibrated_limits_allow_large_uploads_and_shed_stalled_streams() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = BenchRuntime::new();
-    runtime.start_instance("main").await;
-    let (server, flags) = start_server(&dir, runtime, true).await;
+    let (server, flags, _runtime) = start_server(&dir, true).await;
     assert_eq!(ClientApiLimits::for_flags(&flags), Some(ClientApiLimits::CALIBRATED));
 
     let channel = connect_unix(&server.local_path).await;
@@ -664,9 +500,7 @@ async fn calibrated_limits_allow_large_uploads_and_shed_stalled_streams() {
 #[tokio::test]
 async fn live_toggle_client_api_limits_reloads_max_frame_size_without_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = BenchRuntime::new();
-    runtime.start_instance("main").await;
-    let (server, flags) = start_server(&dir, runtime, true).await;
+    let (server, flags, _runtime) = start_server(&dir, true).await;
 
     let oversized_request = || {
         with_epoch(UploadChatImageRequest {
@@ -732,9 +566,8 @@ async fn live_toggle_client_api_limits_reloads_max_frame_size_without_restart() 
 #[tokio::test]
 async fn live_cold_start_and_large_replay_succeed_with_limits_enabled() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = BenchRuntime::new();
-    let (_svc, host) = runtime.start_instance("main").await;
-    let (server, _flags) = start_server(&dir, runtime, true).await;
+    let (server, _flags, runtime) = start_server(&dir, true).await;
+    let host = runtime.host("main").await;
 
     let mut client = CoordinatorServiceClient::new(connect_unix(&server.local_path).await);
 
@@ -747,7 +580,7 @@ async fn live_cold_start_and_large_replay_succeed_with_limits_enabled() {
             "jsonrpc": "2.0",
             "method": "session/update",
             "params": {
-                "sessionId": "sess-bench",
+                "sessionId": "sess-1",
                 "update": {
                     "sessionUpdate": "tool_call",
                     "toolCallId": format!("tc-large-{i}"),
@@ -762,7 +595,7 @@ async fn live_cold_start_and_large_replay_succeed_with_limits_enabled() {
             "jsonrpc": "2.0",
             "method": "session/update",
             "params": {
-                "sessionId": "sess-bench",
+                "sessionId": "sess-1",
                 "update": {
                     "sessionUpdate": "agent_message_chunk",
                     "content": { "type": "text", "text": format!("delta-{i} ") }
@@ -850,6 +683,215 @@ async fn live_cold_start_and_large_replay_succeed_with_limits_enabled() {
         "CAL live_limits_on_large_replay frames={replay_frames} total_bytes={replay_bytes} elapsed_ms={:.2}",
         replay_start.elapsed().as_secs_f64() * 1000.0
     );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn flag_reload_accepts_new_connections_with_stalled_watch_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, flags, runtime) = start_server(&dir, true).await;
+    let host = runtime.host("main").await;
+
+    // Open a WatchConversation stream and hold it open without reading from it.
+    let mut stalled_client = CoordinatorServiceClient::new(connect_unix(&server.local_path).await);
+    let _stalled_stream = stalled_client
+        .watch_conversation(with_epoch(WatchConversationRequest {
+            instance_id: "main".into(),
+            resume_cursor: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "stalled-subscriber-frame " }
+            }
+        }
+    }));
+
+    // Toggle OFF while the stalled stream is still held open. A brand-new
+    // connection must succeed promptly instead of hanging behind old connections.
+    flags.set(boss_feature_flags::CLIENT_API_LIMITS_FLAG, false).unwrap();
+    let off_result = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut client = CoordinatorServiceClient::new(connect_unix(&server.local_path).await);
+        client
+            .list_instances(with_epoch(ListInstancesRequest {}))
+            .await
+            .unwrap()
+    })
+    .await;
+    assert!(
+        off_result.is_ok(),
+        "new connections must succeed promptly after toggling client_api_limits OFF with a stalled stream"
+    );
+
+    // Toggle back ON while the stalled stream is still held open and verify the
+    // replacement generation accepts new connections and enforces M_frame again.
+    flags.set(boss_feature_flags::CLIENT_API_LIMITS_FLAG, true).unwrap();
+    let on_result = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut client = CoordinatorServiceClient::new(connect_unix(&server.local_path).await);
+        client
+            .list_instances(with_epoch(ListInstancesRequest {}))
+            .await
+            .unwrap()
+    })
+    .await;
+    assert!(
+        on_result.is_ok(),
+        "new connections must succeed promptly after toggling client_api_limits back ON with a stalled stream"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_near_limit_images_and_subagent_burst_succeed_with_limits_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _flags, runtime) = start_server(&dir, true).await;
+    let host = runtime.host("main").await;
+
+    let mut client = CoordinatorServiceClient::new(connect_unix(&server.local_path).await);
+
+    // 1. Send a near-limit 8-image message (~15 MB raw PNGs) through the live
+    // gRPC server with client_api_limits=true.
+    let per_image_bytes = ENGINE_MAX_TOTAL_IMAGE_BYTES / ENGINE_MAX_ATTACHMENTS;
+    let send_req = SendMessageRequest {
+        instance_id: "main".into(),
+        client_message_id: "cm-near-limit-8-imgs".into(),
+        text: "Review these 8 screenshots from the subagent run.".into(),
+        images: (0..ENGINE_MAX_ATTACHMENTS)
+            .map(|i| ChatImageInput {
+                source: Some(chat_image_input::Source::InlineImage(InlineChatImage {
+                    data: make_minimal_png(per_image_bytes),
+                    mime_type: "image/png".into(),
+                    filename: Some(format!("shot-{i}.png")),
+                })),
+            })
+            .collect(),
+    };
+    let send_encoded = send_req.encoded_len();
+    assert!(
+        send_encoded > TONIC_DEFAULT_MAX_RECV_MESSAGE_SIZE,
+        "8-image request ({send_encoded} B) must exceed tonic's 4 MiB default"
+    );
+    assert!(
+        send_encoded * 2 < MAX_FRAME_BYTES,
+        "8-image request ({send_encoded} B) must have >2x headroom under M_frame"
+    );
+    let send_start = Instant::now();
+    let accepted = client
+        .send_message(with_epoch(send_req))
+        .await
+        .expect("near-limit 8-image SendMessage must succeed with client_api_limits=true")
+        .into_inner();
+    let send_ms = send_start.elapsed().as_secs_f64() * 1000.0;
+    println!("CAL live_limits_on_send_8_images encoded_bytes={send_encoded} elapsed_ms={send_ms:.2}");
+
+    // 2. Emit a multi-subagent burst (4 subagents x 20 tool calls + interleaved text).
+    let subagents = 4u64;
+    let tools_per_subagent = 20u64;
+    for s in 1..=subagents {
+        for t in 1..=tools_per_subagent {
+            host.emit_from_agent(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess-1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": format!("sub-{s}-tc-{t}"),
+                        "title": format!("subagent-{s}: step {t}"),
+                        "status": "completed"
+                    }
+                }
+            }));
+        }
+        host.emit_from_agent(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": format!("subagent-{s} summary complete. ") }
+                }
+            }
+        }));
+    }
+
+    let expected_tools = subagents * tools_per_subagent;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut snap_stream = client
+                .watch_conversation(with_epoch(WatchConversationRequest {
+                    instance_id: "main".into(),
+                    resume_cursor: None,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let first = snap_stream.next().await.unwrap().unwrap();
+            if let Some(conversation_frame::Body::Snapshot(snap)) = first.body
+                && snap.items.len() as u64 >= expected_tools + 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("subagent burst and image turn must be ingested");
+
+    // 3. Cold-start snapshot succeeds within M_frame margin.
+    let mut snap_stream = client
+        .watch_conversation(with_epoch(WatchConversationRequest {
+            instance_id: "main".into(),
+            resume_cursor: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let snap_frame = snap_stream.next().await.unwrap().unwrap();
+    let caught_up = snap_stream.next().await.unwrap().unwrap();
+    assert!(matches!(snap_frame.body, Some(conversation_frame::Body::Snapshot(_))));
+    assert!(matches!(caught_up.body, Some(conversation_frame::Body::CaughtUp(_))));
+    let snap_bytes = snap_frame.encoded_len();
+    assert!(snap_bytes * 10 < MAX_FRAME_BYTES);
+    println!("CAL live_limits_on_image_subagent_snapshot encoded_bytes={snap_bytes}");
+
+    // 4. Reconnect replay from seq 1 succeeds cleanly with zero ResourceExhausted.
+    let mut replay_stream = client
+        .watch_conversation(with_epoch(WatchConversationRequest {
+            instance_id: "main".into(),
+            resume_cursor: Some(Cursor {
+                epoch_id: accepted.generation_id,
+                seq: 1,
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut replay_frames = 0usize;
+    let mut replay_bytes = 0usize;
+    let mut saw_caught_up = false;
+    while let Some(frame) = replay_stream.next().await {
+        let frame = frame.expect("image + subagent replay must succeed without ResourceExhausted");
+        replay_frames += 1;
+        replay_bytes += frame.encoded_len();
+        if matches!(frame.body, Some(conversation_frame::Body::CaughtUp(_))) {
+            saw_caught_up = true;
+            break;
+        }
+    }
+    assert!(saw_caught_up);
+    assert!(replay_frames * 4 < STREAM_BUFFER_CAPACITY);
+    println!("CAL live_limits_on_image_subagent_replay frames={replay_frames} total_bytes={replay_bytes}");
 
     server.shutdown().await;
 }

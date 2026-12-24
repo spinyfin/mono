@@ -743,6 +743,13 @@ impl ServerState {
         instance_id: &str,
         service: Option<ChatService>,
     ) {
+        if service.is_some() {
+            self.coordinator
+                .pending_secondary_teardown
+                .lock()
+                .expect("pending_secondary_teardown lock")
+                .remove(instance_id);
+        }
         let mut registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
         let slot = registry.slot_mut(instance_id);
         slot.backend = service

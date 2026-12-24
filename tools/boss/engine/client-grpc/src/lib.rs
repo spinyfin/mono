@@ -197,6 +197,7 @@ impl ClientServer {
         ));
         let cleanup = path.clone();
         let task = tokio::spawn(async move {
+            let mut active: Option<ActiveGeneration> = None;
             loop {
                 if *shutdown_rx.borrow() {
                     break;
@@ -205,71 +206,51 @@ impl ClientServer {
                     let _ = rx.borrow_and_update();
                 }
                 let active_limits = limits::ClientApiLimits::for_flags(&flags);
-                let (gen_shutdown_tx, gen_shutdown_rx) = watch::channel(false);
-                let sessions = Sessions::builder()
-                    .auth(auth_interceptor.clone())
-                    .status(status.clone())
-                    .status_watchers(status_watchers_tx.clone())
-                    .shutdown(gen_shutdown_rx.clone())
-                    .endpoint(endpoint_rx.clone())
-                    .maybe_coordinator(coordinator.clone())
-                    .build();
-                let coordinators = Coordinators {
-                    auth: auth_interceptor.clone(),
-                    runtime: coordinator.clone(),
-                    shutdown: gen_shutdown_rx.clone(),
-                };
-                let mut session_service = SessionServiceServer::new(sessions);
-                let mut coordinator_service = CoordinatorServiceServer::new(coordinators);
-                let mut server = Server::builder();
-                if let Some(limits) = active_limits {
-                    session_service = session_service
-                        .max_decoding_message_size(limits.max_frame_bytes)
-                        .max_encoding_message_size(limits.max_frame_bytes);
-                    coordinator_service = coordinator_service
-                        .max_decoding_message_size(limits.max_frame_bytes)
-                        .max_encoding_message_size(limits.max_frame_bytes);
-                    server = server
-                        .http2_keepalive_interval(Some(limits.http2_keepalive_interval))
-                        .http2_keepalive_timeout(Some(limits.http2_keepalive_timeout));
-                } else {
-                    tracing::info!("client_api_limits disabled; using tonic transport defaults");
-                }
-                let gen_incoming = shared_incoming(incoming.clone(), gen_shutdown_rx.clone());
-                let mut stop_signal = gen_shutdown_rx.clone();
-                let mut server_fut = std::pin::pin!(
-                    server
-                        .add_service(session_service)
-                        .add_service(coordinator_service)
-                        .serve_with_incoming_shutdown(gen_incoming, async move {
-                            if !*stop_signal.borrow() {
-                                let _ = stop_signal.changed().await;
-                            }
-                        })
+                let generation = spawn_server_generation(
+                    active_limits,
+                    incoming.clone(),
+                    auth_interceptor.clone(),
+                    status.clone(),
+                    status_watchers_tx.clone(),
+                    endpoint_rx.clone(),
+                    coordinator.clone(),
                 );
+                let mut gen_task = generation.task;
+                let gen_shutdown_tx = generation.shutdown;
+                let gen_force_close_tx = generation.force_close;
+                active = Some(ActiveGeneration {
+                    shutdown: gen_shutdown_tx.clone(),
+                    force_close: gen_force_close_tx.clone(),
+                    task: None,
+                });
                 let mut reload = false;
                 loop {
                     tokio::select! {
                         biased;
-                        result = &mut server_fut => {
+                        result = &mut gen_task => {
                             if let Err(error) = result {
-                                tracing::error!(%error, "client gRPC router stopped");
+                                tracing::error!(%error, "client gRPC router task panicked");
                             }
+                            active = None;
                             break;
                         }
                         _ = async {
                             if !*shutdown_rx.borrow() {
                                 let _ = shutdown_rx.changed().await;
                             }
-                        }, if !*gen_shutdown_tx.borrow() => {
-                            gen_shutdown_tx.send_replace(true);
+                        } => {
+                            if let Some(mut current) = active.take() {
+                                current.task = Some(gen_task);
+                                drain_generation(current).await;
+                            }
+                            break;
                         }
                         changed = async {
                             match &mut limits_changes {
                                 Some(rx) => rx.changed().await,
                                 None => std::future::pending().await,
                             }
-                        }, if !*gen_shutdown_tx.borrow() => {
+                        } => {
                             match changed {
                                 Err(_) => limits_changes = None,
                                 Ok(()) => {
@@ -280,7 +261,11 @@ impl ClientServer {
                                             "client_api_limits changed; reloading client gRPC server"
                                         );
                                         reload = true;
-                                        gen_shutdown_tx.send_replace(true);
+                                        if let Some(mut retiring) = active.take() {
+                                            retiring.task = Some(gen_task);
+                                            tokio::spawn(drain_generation(retiring));
+                                        }
+                                        break;
                                     }
                                 }
                             }
@@ -290,6 +275,9 @@ impl ClientServer {
                 if !reload || *shutdown_rx.borrow() {
                     break;
                 }
+            }
+            if let Some(current) = active.take() {
+                drain_generation(current).await;
             }
             if let Err(error) = tokio::fs::remove_file(cleanup).await {
                 tracing::warn!(%error, "remove client gRPC socket");
@@ -305,10 +293,202 @@ impl ClientServer {
     }
 }
 
+const RELOAD_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct ActiveGeneration {
+    shutdown: watch::Sender<bool>,
+    force_close: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct SpawnedGeneration {
+    shutdown: watch::Sender<bool>,
+    force_close: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_server_generation(
+    active_limits: Option<limits::ClientApiLimits>,
+    incoming: Arc<tokio::sync::Mutex<futures::stream::BoxStream<'static, std::io::Result<transport::Connection>>>>,
+    auth_interceptor: ClientAuthInterceptor,
+    status: watch::Receiver<EngineStatus>,
+    status_watchers_tx: watch::Sender<usize>,
+    endpoint_rx: watch::Receiver<Option<RemoteEndpoint>>,
+    coordinator: Option<Arc<dyn CoordinatorRuntime>>,
+) -> SpawnedGeneration {
+    let (gen_shutdown_tx, gen_shutdown_rx) = watch::channel(false);
+    let (force_close_tx, force_close_rx) = watch::channel(false);
+    let sessions = Sessions::builder()
+        .auth(auth_interceptor.clone())
+        .status(status)
+        .status_watchers(status_watchers_tx)
+        .shutdown(gen_shutdown_rx.clone())
+        .endpoint(endpoint_rx)
+        .maybe_coordinator(coordinator.clone())
+        .build();
+    let coordinators = Coordinators {
+        auth: auth_interceptor,
+        runtime: coordinator,
+        shutdown: gen_shutdown_rx.clone(),
+    };
+    let mut session_service = SessionServiceServer::new(sessions);
+    let mut coordinator_service = CoordinatorServiceServer::new(coordinators);
+    let mut server = Server::builder();
+    if let Some(limits) = active_limits {
+        session_service = session_service
+            .max_decoding_message_size(limits.max_frame_bytes)
+            .max_encoding_message_size(limits.max_frame_bytes);
+        coordinator_service = coordinator_service
+            .max_decoding_message_size(limits.max_frame_bytes)
+            .max_encoding_message_size(limits.max_frame_bytes);
+        server = server
+            .http2_keepalive_interval(Some(limits.http2_keepalive_interval))
+            .http2_keepalive_timeout(Some(limits.http2_keepalive_timeout));
+    } else {
+        tracing::info!("client_api_limits disabled; using tonic transport defaults");
+    }
+    let gen_incoming = shared_incoming(incoming, gen_shutdown_rx.clone(), force_close_rx);
+    let mut stop_signal = gen_shutdown_rx;
+    let task = tokio::spawn(async move {
+        if let Err(error) = server
+            .add_service(session_service)
+            .add_service(coordinator_service)
+            .serve_with_incoming_shutdown(gen_incoming, async move {
+                if !*stop_signal.borrow() {
+                    let _ = stop_signal.changed().await;
+                }
+            })
+            .await
+        {
+            tracing::error!(%error, "client gRPC router stopped");
+        }
+    });
+    SpawnedGeneration {
+        shutdown: gen_shutdown_tx,
+        force_close: force_close_tx,
+        task,
+    }
+}
+
+async fn drain_generation(mut generation: ActiveGeneration) {
+    generation.shutdown.send_replace(true);
+    let Some(mut task) = generation.task.take() else {
+        return;
+    };
+    tokio::select! {
+        _ = &mut task => {}
+        _ = tokio::time::sleep(RELOAD_DRAIN_GRACE) => {
+            tracing::warn!(
+                grace_secs = RELOAD_DRAIN_GRACE.as_secs(),
+                "client gRPC generation did not drain before deadline; force-closing remaining connections"
+            );
+            generation.force_close.send_replace(true);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut task).await;
+            task.abort();
+        }
+    }
+}
+
+struct CancelableConnection {
+    inner: transport::Connection,
+    force_close: watch::Receiver<bool>,
+    force_fut: std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
+}
+
+impl CancelableConnection {
+    fn new(inner: transport::Connection, force_close: watch::Receiver<bool>) -> Self {
+        let mut wait_rx = force_close.clone();
+        let force_fut = Box::pin(async move {
+            loop {
+                if *wait_rx.borrow() {
+                    return true;
+                }
+                if wait_rx.changed().await.is_err() {
+                    return false;
+                }
+            }
+        });
+        Self {
+            inner,
+            force_close,
+            force_fut,
+        }
+    }
+
+    fn is_force_closed(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        if *self.force_close.borrow() {
+            return true;
+        }
+        matches!(self.force_fut.as_mut().poll(cx), std::task::Poll::Ready(true))
+    }
+
+    fn closed_error() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "client gRPC server generation force-closed",
+        )
+    }
+}
+
+impl tonic::transport::server::Connected for CancelableConnection {
+    type ConnectInfo = <transport::Connection as tonic::transport::server::Connected>::ConnectInfo;
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.inner.connect_info()
+    }
+}
+
+impl tokio::io::AsyncRead for CancelableConnection {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.is_force_closed(cx) {
+            return std::task::Poll::Ready(Err(Self::closed_error()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for CancelableConnection {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.is_force_closed(cx) {
+            return std::task::Poll::Ready(Err(Self::closed_error()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.is_force_closed(cx) {
+            return std::task::Poll::Ready(Err(Self::closed_error()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.is_force_closed(cx) {
+            return std::task::Poll::Ready(Err(Self::closed_error()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 fn shared_incoming(
     incoming: Arc<tokio::sync::Mutex<futures::stream::BoxStream<'static, std::io::Result<transport::Connection>>>>,
     mut stop: watch::Receiver<bool>,
-) -> futures::stream::BoxStream<'static, std::io::Result<transport::Connection>> {
+    force_close: watch::Receiver<bool>,
+) -> futures::stream::BoxStream<'static, std::io::Result<CancelableConnection>> {
     Box::pin(async_stream::stream! {
         loop {
             if *stop.borrow() {
@@ -323,7 +503,8 @@ fn shared_incoming(
                 }
             };
             match next {
-                Some(item) => yield item,
+                Some(Ok(conn)) => yield Ok(CancelableConnection::new(conn, force_close.clone())),
+                Some(Err(err)) => yield Err(err),
                 None => break,
             }
         }

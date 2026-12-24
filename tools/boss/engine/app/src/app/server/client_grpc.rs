@@ -88,17 +88,75 @@ pub(super) async fn start(
 const SECONDARY_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 impl ServerState {
+    /// Retry tmux teardown for any secondary `device:<id>` instances that were
+    /// already detached by an earlier idle reap whose `kill_session_verified`
+    /// failed. Drops an entry if the instance has since been re-ensured.
+    async fn retry_pending_secondary_teardown(self: &Arc<Self>) -> usize {
+        let pending: Vec<String> = self
+            .coordinator
+            .pending_secondary_teardown
+            .lock()
+            .expect("pending_secondary_teardown lock")
+            .iter()
+            .cloned()
+            .collect();
+        let mut completed = 0usize;
+        for instance_id in pending {
+            let Ok(parsed) = boss_engine_runtime::coordinator_tmux::CoordinatorInstanceId::parse(&instance_id) else {
+                self.coordinator
+                    .pending_secondary_teardown
+                    .lock()
+                    .expect("pending_secondary_teardown lock")
+                    .remove(&instance_id);
+                continue;
+            };
+            let lock = self.coordinator_instance_lock(&instance_id);
+            let _guard = lock.lock().await;
+            if self.live_coordinator_chat_service_for_instance(&instance_id).is_some() {
+                self.coordinator
+                    .pending_secondary_teardown
+                    .lock()
+                    .expect("pending_secondary_teardown lock")
+                    .remove(&instance_id);
+                continue;
+            }
+            match self.stop_coordinator_instance_locked(&parsed, &instance_id).await {
+                Ok(()) => {
+                    self.coordinator
+                        .pending_secondary_teardown
+                        .lock()
+                        .expect("pending_secondary_teardown lock")
+                        .remove(&instance_id);
+                    tracing::info!(
+                        instance_id,
+                        "completed deferred tmux teardown for idle secondary coordinator instance"
+                    );
+                    completed += 1;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        instance_id,
+                        %error,
+                        "deferred tmux teardown for detached secondary coordinator instance still failing; will retry"
+                    );
+                }
+            }
+        }
+        completed
+    }
+
     /// One pass of the secondary `device:<id>` coordinator idle reaper.
     /// Does nothing and clears tracked windows whenever `client_api_limits` is
     /// disabled. Never touches `main`.
     pub(super) async fn sweep_secondary_coordinator_idle(self: &Arc<Self>, now: Instant) -> usize {
+        let mut reaped = self.retry_pending_secondary_teardown().await;
         let Some(limits) = boss_client_grpc::limits::ClientApiLimits::for_flags(&self.feature_flags) else {
             self.coordinator
                 .secondary_idle_tracker
                 .lock()
                 .expect("secondary_idle_tracker lock")
                 .clear();
-            return 0;
+            return reaped;
         };
         let live_secondary: Vec<(String, boss_engine_coordinator_chat::ChatService)> = self
             .list_coordinator_instances()
@@ -116,7 +174,6 @@ impl ServerState {
             .expect("secondary_idle_tracker lock")
             .retain_live(&live_ids);
 
-        let mut reaped = 0usize;
         for (instance_id, service) in live_secondary {
             let observed_generation_id = service.generation_id().to_owned();
             let Ok(snapshot) = service.activity_snapshot().await else {
@@ -203,6 +260,11 @@ impl ServerState {
                             .lock()
                             .expect("secondary_idle_tracker lock")
                             .remove(&instance_id);
+                        self.coordinator
+                            .pending_secondary_teardown
+                            .lock()
+                            .expect("pending_secondary_teardown lock")
+                            .remove(&instance_id);
                         tracing::info!(
                             instance_id,
                             idle_timeout_secs = limits.secondary_coordinator_idle_timeout.as_secs(),
@@ -213,15 +275,22 @@ impl ServerState {
                     Err(error) => {
                         // stop_coordinator_instance_locked detaches the chat service
                         // before killing tmux, so unfreeze() would be a no-op here.
+                        // Keep the instance in pending_secondary_teardown so future
+                        // sweeps retry tmux kill until it succeeds or is re-ensured.
                         self.coordinator
                             .secondary_idle_tracker
                             .lock()
                             .expect("secondary_idle_tracker lock")
                             .remove(&instance_id);
+                        self.coordinator
+                            .pending_secondary_teardown
+                            .lock()
+                            .expect("pending_secondary_teardown lock")
+                            .insert(instance_id.clone());
                         tracing::warn!(
                             instance_id,
                             %error,
-                            "failed to kill tmux for detached idle secondary coordinator instance"
+                            "failed to kill tmux for detached idle secondary coordinator instance; queued for retry"
                         );
                     }
                 },
@@ -319,15 +388,28 @@ mod secondary_idle_sweep_tests {
     use super::*;
     use crate::app::tests::test_server_state;
     use boss_engine_coordinator_chat::{
-        ChatService, CredentialRedactor, GenerationStore, HostEndpoint, ServiceConfig, ServiceTuning,
+        ChatService, ConnectionStatus, CredentialRedactor, GenerationStore, HostEndpoint, ServiceConfig, ServiceTuning,
     };
+    use boss_engine_coordinator_chat_mock_host::{MockHost, session_established_records};
+    use boss_engine_runtime::tmux_preflight::TmuxPreflight;
+    use boss_protocol::CoordinatorBackend;
+    use boss_work_db::{CoordinatorDriver, CoordinatorSpawnTarget};
+    use std::os::unix::fs::PermissionsExt;
 
-    async fn start_disconnected_service(dir: &Path, name: &str) -> ChatService {
-        let generation = GenerationStore::new(dir.join(name)).create().unwrap();
-        let socket_path = generation.dir().join("absent.sock");
-        ChatService::start(ServiceConfig {
+    async fn start_live_service(dir: &Path, name: &str) -> (ChatService, Arc<MockHost>) {
+        let root = dir.join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).ok();
+        let generation = GenerationStore::new(root.join("chat")).create().unwrap();
+        let host = Arc::new(MockHost::start(
+            generation.dir(),
+            generation.wire_path(),
+            session_established_records("sess-idle"),
+            true,
+        ));
+        let service = ChatService::start(ServiceConfig {
             endpoint: HostEndpoint {
-                socket_path,
+                socket_path: host.socket_path.clone(),
                 peer_pid: std::process::id() as i32,
             },
             generation,
@@ -335,24 +417,57 @@ mod secondary_idle_sweep_tests {
             tuning: ServiceTuning::default(),
         })
         .await
-        .unwrap()
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut status = service.status();
+            loop {
+                if matches!(*status.borrow_and_update(), ConnectionStatus::Live) {
+                    break;
+                }
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("MockHost-backed ChatService must reach Live");
+        (service, host)
+    }
+
+    fn install_fake_tmux(state: &ServerState, script_path: &Path, body: &str) {
+        std::fs::write(script_path, body).unwrap();
+        std::fs::set_permissions(script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        *state.tmux.preflight.write().unwrap() = TmuxPreflight::ReadyUnknown {
+            program: script_path.to_path_buf(),
+        };
+    }
+
+    fn record_secondary_tmux(state: &ServerState, instance_id: &str, session_name: &str, spawn_token: &str) {
+        state
+            .work_db
+            .record_coordinator_tmux_spawn_intent_with_driver_for_instance(
+                CoordinatorSpawnTarget {
+                    instance_id,
+                    session_name,
+                    spawn_token,
+                },
+                ("claude-sonnet-4", None),
+                (CoordinatorDriver::Claude, None),
+                CoordinatorBackend::Chat,
+                (None, None, None),
+            )
+            .unwrap();
     }
 
     #[tokio::test]
     async fn flag_off_clears_tracker_and_never_reaps() {
         let (state, dir) = test_server_state();
-        let service = start_disconnected_service(dir.path(), "secondary").await;
+        install_fake_tmux(&state, &dir.path().join("fake-tmux"), "#!/bin/sh\nexit 0\n");
+        let (service, _host) = start_live_service(dir.path(), "secondary").await;
         let instance_id = "device:flag-off";
         state.set_live_coordinator_chat_service_for_instance(instance_id, Some(service.clone()));
 
         let now = Instant::now();
         let timeout = boss_client_grpc::limits::ClientApiLimits::CALIBRATED.secondary_coordinator_idle_timeout;
-        state
-            .coordinator
-            .secondary_idle_tracker
-            .lock()
-            .expect("secondary_idle_tracker lock")
-            .observe(instance_id, service.generation_id(), true, (0, 0), now, timeout);
+        assert_eq!(state.sweep_secondary_coordinator_idle(now).await, 0);
         assert_eq!(
             state
                 .coordinator
@@ -383,11 +498,20 @@ mod secondary_idle_sweep_tests {
     #[tokio::test]
     async fn main_is_never_tracked_or_reaped_and_non_quiescent_secondary_is_skipped() {
         let (state, dir) = test_server_state();
-        let main_service = start_disconnected_service(dir.path(), "main").await;
+        install_fake_tmux(&state, &dir.path().join("fake-tmux"), "#!/bin/sh\nexit 0\n");
+        let (main_service, _main_host) = start_live_service(dir.path(), "main").await;
         state.set_live_coordinator_chat_service_for_instance(MAIN_COORDINATOR_INSTANCE_ID, Some(main_service));
 
-        let secondary_id = "device:disconnected";
-        let secondary_service = start_disconnected_service(dir.path(), "secondary").await;
+        let secondary_id = "device:busy";
+        let (secondary_service, secondary_host) = start_live_service(dir.path(), "secondary").await;
+        secondary_host.set_auto_reply(false);
+        secondary_service
+            .send_operator_accepted("keep busy".into(), "cm-busy".into(), vec![], "busy".into())
+            .await
+            .unwrap();
+        secondary_host.wait_for_prompt_count(1).await;
+        let snap = secondary_service.activity_snapshot().await.unwrap();
+        assert!(!snap.is_quiescent(), "secondary must have an active turn");
         state.set_live_coordinator_chat_service_for_instance(secondary_id, Some(secondary_service));
 
         let now = Instant::now();
@@ -414,20 +538,126 @@ mod secondary_idle_sweep_tests {
     #[tokio::test]
     async fn stale_generation_in_tracker_does_not_reap_replacement_generation() {
         let (state, dir) = test_server_state();
+        install_fake_tmux(&state, &dir.path().join("fake-tmux"), "#!/bin/sh\nexit 0\n");
         let secondary_id = "device:replaced";
-        let new_service = start_disconnected_service(dir.path(), "new-gen").await;
-        state.set_live_coordinator_chat_service_for_instance(secondary_id, Some(new_service.clone()));
+        let (old_service, _old_host) = start_live_service(dir.path(), "old-gen").await;
+        state.set_live_coordinator_chat_service_for_instance(secondary_id, Some(old_service.clone()));
 
         let now = Instant::now();
         let timeout = boss_client_grpc::limits::ClientApiLimits::CALIBRATED.secondary_coordinator_idle_timeout;
-        state
-            .coordinator
-            .secondary_idle_tracker
-            .lock()
-            .expect("secondary_idle_tracker lock")
-            .observe(secondary_id, "old-gen-id", true, (0, 0), now, timeout);
+        assert_eq!(state.sweep_secondary_coordinator_idle(now).await, 0);
+
+        let (new_service, _new_host) = start_live_service(dir.path(), "new-gen").await;
+        assert_ne!(old_service.generation_id(), new_service.generation_id());
+        state.set_live_coordinator_chat_service_for_instance(secondary_id, Some(new_service.clone()));
 
         assert_eq!(state.sweep_secondary_coordinator_idle(now + timeout * 2).await, 0);
+        let live = state
+            .live_coordinator_chat_service_for_instance(secondary_id)
+            .expect("replacement generation must remain live");
+        assert_eq!(live.generation_id(), new_service.generation_id());
+    }
+
+    #[tokio::test]
+    async fn quiescent_secondary_past_idle_timeout_is_reaped() {
+        let (state, dir) = test_server_state();
+        install_fake_tmux(&state, &dir.path().join("fake-tmux"), "#!/bin/sh\nexit 0\n");
+        let secondary_id = "device:reap-me";
+        let (service, _host) = start_live_service(dir.path(), "reap-me").await;
+        assert!(service.activity_snapshot().await.unwrap().is_quiescent());
+        state.set_live_coordinator_chat_service_for_instance(secondary_id, Some(service));
+
+        let now = Instant::now();
+        let timeout = boss_client_grpc::limits::ClientApiLimits::CALIBRATED.secondary_coordinator_idle_timeout;
+        assert_eq!(state.sweep_secondary_coordinator_idle(now).await, 0);
+        assert_eq!(
+            state
+                .sweep_secondary_coordinator_idle(now + timeout + Duration::from_secs(1))
+                .await,
+            1
+        );
+        assert!(state.live_coordinator_chat_service_for_instance(secondary_id).is_none());
+        assert_eq!(
+            state
+                .coordinator
+                .secondary_idle_tracker
+                .lock()
+                .expect("secondary_idle_tracker lock")
+                .tracked_count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_tmux_kill_queues_pending_teardown_and_retries_next_sweep() {
+        let (state, dir) = test_server_state();
+        let marker = dir.path().join("kill-failed-once");
+        let script = format!(
+            "#!/bin/sh\n\
+if [ ! -f \"{marker}\" ]; then\n\
+  echo fail > \"{marker}\"\n\
+  echo \"transient tmux error\" >&2\n\
+  exit 1\n\
+fi\n\
+echo \"can't find session\" >&2\n\
+exit 1\n",
+            marker = marker.display()
+        );
+        install_fake_tmux(&state, &dir.path().join("fake-tmux"), &script);
+        let secondary_id = "device:retry-kill";
+        record_secondary_tmux(&state, secondary_id, "boss-coordinator-dev_retry", "tok-retry");
+        let (service, _host) = start_live_service(dir.path(), "retry-kill").await;
+        state.set_live_coordinator_chat_service_for_instance(secondary_id, Some(service));
+
+        let now = Instant::now();
+        let timeout = boss_client_grpc::limits::ClientApiLimits::CALIBRATED.secondary_coordinator_idle_timeout;
+        assert_eq!(state.sweep_secondary_coordinator_idle(now).await, 0);
+        // First reap detaches the service, fails tmux kill, and queues retry.
+        assert_eq!(state.sweep_secondary_coordinator_idle(now + timeout * 2).await, 0);
+        assert!(state.live_coordinator_chat_service_for_instance(secondary_id).is_none());
+        assert!(
+            state
+                .coordinator
+                .pending_secondary_teardown
+                .lock()
+                .expect("pending_secondary_teardown lock")
+                .contains(secondary_id)
+        );
+        // Subsequent sweep retries the detached instance and completes teardown.
+        assert_eq!(state.sweep_secondary_coordinator_idle(now + timeout * 3).await, 1);
+        assert!(
+            !state
+                .coordinator
+                .pending_secondary_teardown
+                .lock()
+                .expect("pending_secondary_teardown lock")
+                .contains(secondary_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_teardown_is_dropped_when_instance_is_reensured() {
+        let (state, dir) = test_server_state();
+        install_fake_tmux(&state, &dir.path().join("fake-tmux"), "#!/bin/sh\nexit 0\n");
+        let secondary_id = "device:reensured";
+        state
+            .coordinator
+            .pending_secondary_teardown
+            .lock()
+            .expect("pending_secondary_teardown lock")
+            .insert(secondary_id.to_owned());
+        let (new_service, _host) = start_live_service(dir.path(), "reensured").await;
+        state.set_live_coordinator_chat_service_for_instance(secondary_id, Some(new_service));
+
+        assert_eq!(state.sweep_secondary_coordinator_idle(Instant::now()).await, 0);
+        assert!(
+            !state
+                .coordinator
+                .pending_secondary_teardown
+                .lock()
+                .expect("pending_secondary_teardown lock")
+                .contains(secondary_id)
+        );
         assert!(state.live_coordinator_chat_service_for_instance(secondary_id).is_some());
     }
 }

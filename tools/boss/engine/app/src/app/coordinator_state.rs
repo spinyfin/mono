@@ -128,6 +128,11 @@ pub(super) struct CoordinatorState {
     /// coordinator instances behind `client_api_limits`.
     #[builder(default)]
     pub(super) secondary_idle_tracker: Arc<StdMutex<boss_engine_runtime::coordinator_tmux::SecondaryIdleTracker>>,
+    /// Secondary `device:<id>` instances whose live `ChatService` was detached
+    /// by the idle reaper but whose tmux teardown failed and must be retried on
+    /// subsequent sweeps (unless re-ensured in the meantime).
+    #[builder(default)]
+    pub(super) pending_secondary_teardown: Arc<StdMutex<BTreeSet<String>>>,
     /// Captures token usage for the Boss coordinator session behind the
     /// pluggable `CoordinatorUsageSource` interface.
     #[builder(default = Arc::new(boss_engine_runtime::coordinator_usage::CoordinatorUsageRecorder::for_provider_transcripts()))]
