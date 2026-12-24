@@ -8,6 +8,8 @@ struct ChatAttachment: Identifiable, Equatable, Sendable {
     let filename: String
     /// Why this image cannot be sent, whatever it is sent with.
     var problem: String?
+    /// Server image id when restored from a withdrawn draft; resent without re-uploading.
+    var uploadedImageID: String?
 }
 
 enum ChatAttachmentPreparer {

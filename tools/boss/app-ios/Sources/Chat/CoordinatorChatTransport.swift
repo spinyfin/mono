@@ -12,6 +12,7 @@ protocol CoordinatorChatTransport: Sendable {
     func uploadImage(_ request: Boss_Client_V1_UploadChatImageRequest) async throws -> Boss_Client_V1_ChatImage
     func imageData(instanceID: String, generationID: String, imageID: String) async throws -> Data
     func answerPermission(_ request: Boss_Client_V1_AnswerPermissionRequest) async throws
+    func stopTurn(_ request: Boss_Client_V1_StopTurnRequest) async throws -> Boss_Client_V1_StopTurnResponse
     func history(_ request: Boss_Client_V1_ListHistoryRequest) async throws -> Boss_Client_V1_ListHistoryResponse
 }
 
@@ -88,6 +89,13 @@ struct LiveCoordinatorChatTransport: CoordinatorChatTransport {
     func answerPermission(_ request: Boss_Client_V1_AnswerPermissionRequest) async throws {
         try await channel.call(retry: .never) { client in
             _ = try await Boss_Client_V1_CoordinatorService.Client(wrapping: client).answerPermission(request)
+        }
+    }
+
+    // Not repeated: StopTurn cancels the running turn and withdraws queued drafts once.
+    func stopTurn(_ request: Boss_Client_V1_StopTurnRequest) async throws -> Boss_Client_V1_StopTurnResponse {
+        try await channel.call(retry: .never) { client in
+            try await Boss_Client_V1_CoordinatorService.Client(wrapping: client).stopTurn(request)
         }
     }
 

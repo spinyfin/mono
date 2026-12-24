@@ -202,14 +202,53 @@ private struct ConversationStatusView: View {
         case .starting, .initializing:
             progress("Starting the coordinator…")
         case .working:
-            progress("Working…")
+            stoppableRow(status: "Working…", showProgress: true)
         case .waitingForPermission:
-            Text("Waiting for your permission")
+            stoppableRow(status: "Waiting for your permission", showProgress: false)
         case .failed:
             Text(state.failureMessage.isEmpty ? "The coordinator failed." : state.failureMessage)
                 .foregroundStyle(.red)
         case .idle, .unspecified, .UNRECOGNIZED:
             EmptyView()
+        }
+    }
+
+    private func stoppableRow(status: String, showProgress: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                if showProgress {
+                    progress(status)
+                } else {
+                    Text(status)
+                }
+                Spacer(minLength: 8)
+                stopControl
+            }
+            if case .failed(let message) = chat.stopState {
+                Text("Could not stop: \(message)")
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    @ViewBuilder private var stopControl: some View {
+        if chat.isStopping {
+            HStack(spacing: 4) {
+                ProgressView().controlSize(.small)
+                Text("Stopping…")
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Stopping coordinator turn")
+        } else if chat.canStopTurn {
+            Button {
+                chat.stopTurn()
+            } label: {
+                Label("Stop", systemImage: "stop.circle.fill")
+                    .labelStyle(.titleAndIcon)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityLabel("Stop coordinator turn")
         }
     }
 

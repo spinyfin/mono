@@ -36,6 +36,11 @@ final class CoordinatorChatViewModel {
         case failed(String)
     }
 
+    enum StopState: Equatable {
+        case stopping
+        case failed(String)
+    }
+
     struct ImageKey: Hashable {
         let instanceID: String
         let generationID: String
@@ -46,6 +51,12 @@ final class CoordinatorChatViewModel {
         case loading
         case loaded(Data)
         case failed
+    }
+
+    /// Ties a stop state to the generation it was issued against.
+    private struct StopRecord: Equatable {
+        let generationID: String
+        var state: StopState
     }
 
     /// What one coordinator's composer holds.
@@ -67,6 +78,7 @@ final class CoordinatorChatViewModel {
     private var composers: [Instance: Composer] = [:]
     private(set) var outbox: [OutboxMessage] = []
     private var permissionAnswers: [String: PermissionAnswer] = [:]
+    private var stopStates: [Instance: StopRecord] = [:]
     private var images: [ImageKey: ImageState] = [:]
 
     private(set) var history = ChatHistory()
@@ -322,16 +334,20 @@ final class CoordinatorChatViewModel {
         var uploading: Int?
         do {
             for (index, attachment) in message.attachments.enumerated() {
-                uploading = index
-                var upload = Boss_Client_V1_UploadChatImageRequest()
-                upload.instanceID = message.instanceID
-                upload.clientUploadID = "\(message.id)-\(index)"
-                upload.image.data = attachment.data
-                upload.image.mimeType = attachment.mimeType
-                upload.image.filename = attachment.filename
                 var input = Boss_Client_V1_ChatImageInput()
-                try Task.checkCancellation()
-                input.uploadedImageID = try await transport.uploadImage(upload).imageID
+                if let uploadedImageID = attachment.uploadedImageID {
+                    input.uploadedImageID = uploadedImageID
+                } else {
+                    uploading = index
+                    var upload = Boss_Client_V1_UploadChatImageRequest()
+                    upload.instanceID = message.instanceID
+                    upload.clientUploadID = "\(message.id)-\(index)"
+                    upload.image.data = attachment.data
+                    upload.image.mimeType = attachment.mimeType
+                    upload.image.filename = attachment.filename
+                    try Task.checkCancellation()
+                    input.uploadedImageID = try await transport.uploadImage(upload).imageID
+                }
                 request.images.append(input)
             }
             uploading = nil
@@ -414,6 +430,203 @@ final class CoordinatorChatViewModel {
                 permissionAnswers[key] = .failed(Self.describe(error))
             }
         }
+    }
+
+    // MARK: - Stopping a turn
+
+    private static func isStoppablePhase(_ phase: Boss_Client_V1_ConversationPhase) -> Bool {
+        switch phase {
+        case .working, .waitingForPermission: true
+        default: false
+        }
+    }
+
+    private func projection(for instance: Instance) -> ConversationProjection {
+        (instance == selected ? store : (stores[instance] ?? store)).projection
+    }
+
+    private func clearStaleStopState(for instance: Instance, projection: ConversationProjection) {
+        guard let record = stopStates[instance] else { return }
+        guard let epochID = projection.epochID, !epochID.isEmpty, record.generationID == epochID else {
+            stopStates[instance] = nil
+            return
+        }
+        if case .failed = record.state, !Self.isStoppablePhase(projection.state.phase) {
+            stopStates[instance] = nil
+        }
+    }
+
+    private func watchStopState(for instance: Instance) {
+        guard let store = stores[instance] else { return }
+        withObservationTracking {
+            _ = store.projection.epochID
+            _ = store.projection.state.phase
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, let store = self.stores[instance] else { return }
+                self.clearStaleStopState(for: instance, projection: store.projection)
+                if self.stopStates[instance] != nil {
+                    self.watchStopState(for: instance)
+                }
+            }
+        }
+    }
+
+    var stopState: StopState? {
+        guard let record = stopStates[selected],
+            let generationID = store.projection.epochID,
+            record.generationID == generationID,
+            Self.isStoppablePhase(store.projection.state.phase)
+        else { return nil }
+        return record.state
+    }
+
+    var isStopping: Bool {
+        stopState == .stopping || store.projection.state.cancelRequested
+    }
+
+    var canStopTurn: Bool {
+        Self.isStoppablePhase(store.projection.state.phase)
+            && !store.projection.state.cancelRequested
+            && !(store.projection.epochID ?? "").isEmpty
+    }
+
+    @discardableResult
+    func stopTurn() -> Task<Void, Never>? {
+        let instance = selected
+        guard canStopTurn,
+            let generationID = store.projection.epochID,
+            !generationID.isEmpty
+        else { return nil }
+        if let existing = stopStates[instance],
+            existing.generationID == generationID,
+            existing.state == .stopping
+        {
+            return nil
+        }
+        let targetInstanceID = instanceID(for: instance)
+        stopStates[instance] = StopRecord(generationID: generationID, state: .stopping)
+        watchStopState(for: instance)
+        var request = Boss_Client_V1_StopTurnRequest()
+        request.instanceID = targetInstanceID
+        request.generationID = generationID
+        return Task { [request] in
+            do {
+                let response = try await transport.stopTurn(request)
+                if stopStates[instance]?.generationID == generationID {
+                    stopStates[instance] = nil
+                }
+                await restoreReturnedDrafts(
+                    response.returnedToComposer,
+                    from: instance,
+                    targetInstanceID: targetInstanceID,
+                    generationID: generationID)
+            } catch let error as RPCError where error.code == .failedPrecondition {
+                let active = projection(for: instance)
+                let stillActive =
+                    active.epochID == generationID && Self.isStoppablePhase(active.state.phase)
+                guard stopStates[instance]?.generationID == generationID else { return }
+                // Suppress FAILED_PRECONDITION (e.g. stale generation_id) only when the stream
+                // no longer shows this generation working or waiting; otherwise surface it
+                // (e.g. "the chat backend is not running").
+                stopStates[instance] =
+                    stillActive
+                    ? StopRecord(generationID: generationID, state: .failed(Self.describe(error)))
+                    : nil
+                if stillActive {
+                    watchStopState(for: instance)
+                }
+            } catch {
+                let active = projection(for: instance)
+                guard stopStates[instance]?.generationID == generationID else { return }
+                let stillActive =
+                    active.epochID == generationID && Self.isStoppablePhase(active.state.phase)
+                stopStates[instance] =
+                    stillActive
+                    ? StopRecord(generationID: generationID, state: .failed(Self.describe(error)))
+                    : nil
+                if stillActive {
+                    watchStopState(for: instance)
+                }
+            }
+        }
+    }
+
+    /// Removes outbox entries for withdrawn messages and puts their text and
+    /// images (in queue order, ahead of any existing draft) back into the
+    /// composer of the instance that was stopped.
+    private func restoreReturnedDrafts(
+        _ drafts: [Boss_Client_V1_ReturnedDraft],
+        from instance: Instance,
+        targetInstanceID: String,
+        generationID: String
+    ) async {
+        guard !drafts.isEmpty else { return }
+        let removedOutbox: [String: [ChatAttachment]] = drafts.reduce(into: [:]) { result, draft in
+            guard draft.hasClientMessageID, !draft.clientMessageID.isEmpty,
+                let index = outbox.firstIndex(where: { $0.id == draft.clientMessageID })
+            else { return }
+            result[draft.clientMessageID] = outbox.remove(at: index).attachments
+        }
+
+        let target = offered(instance)
+        let texts = drafts.map(\.text).filter { !$0.isEmpty }
+        if !texts.isEmpty {
+            var composer = composers[target] ?? Composer()
+            composer.draft = (texts + [composer.draft]).filter { !$0.isEmpty }.joined(separator: "\n")
+            composers[target] = composer
+        }
+
+        var restoredAttachments: [ChatAttachment] = []
+        var failedImageFetches = 0
+        for draft in drafts where !draft.images.isEmpty {
+            if draft.hasClientMessageID,
+                let local = removedOutbox[draft.clientMessageID],
+                local.count == draft.images.count
+            {
+                for (attachment, image) in zip(local, draft.images) {
+                    var copy = attachment
+                    copy.uploadedImageID = image.imageID
+                    restoredAttachments.append(copy)
+                }
+                continue
+            }
+            for image in draft.images {
+                let id = UUID()
+                let ext = image.mimeType == "image/png" ? "png" : "jpg"
+                let filename =
+                    image.hasFilename && !image.filename.isEmpty
+                    ? image.filename
+                    : "image-\(id.uuidString.prefix(8).lowercased()).\(ext)"
+                let data: Data
+                do {
+                    data = try await transport.imageData(
+                        instanceID: targetInstanceID, generationID: generationID, imageID: image.imageID)
+                } catch {
+                    failedImageFetches += 1
+                    data = Data()
+                }
+                restoredAttachments.append(
+                    ChatAttachment(
+                        id: id,
+                        data: data,
+                        mimeType: image.mimeType.isEmpty ? "image/png" : image.mimeType,
+                        filename: filename,
+                        uploadedImageID: image.imageID))
+            }
+        }
+
+        guard !restoredAttachments.isEmpty || failedImageFetches > 0 else { return }
+        let destination = offered(instance)
+        var composer = composers[destination] ?? Composer()
+        composer.attachments = restoredAttachments + composer.attachments
+        if failedImageFetches > 0 && composer.error == nil {
+            composer.error =
+                failedImageFetches == 1
+                ? "Could not load a returned image."
+                : "Could not load \(failedImageFetches) returned images."
+        }
+        composers[destination] = composer
     }
 
     // MARK: - History

@@ -27,6 +27,9 @@ final class SimulatorCapture {
         case tabsInProgress = "tabs-in-progress"
         case tabsReady = "tabs-ready"
         case chatAttachments = "chat-attachments"
+        case chatWorking = "chat-working"
+        case chatStopping = "chat-stopping"
+        case chatStopFailed = "chat-stop-failed"
         case bannerConnecting = "banner-connecting"
         case bannerLive = "banner-live"
         case bannerUnavailable = "banner-unavailable"
@@ -87,8 +90,23 @@ final class SimulatorCapture {
             redeem: redeemHandler,
             runWatch: needsWatch,
             watch: needsWatch ? watch : nil,
-            chatTransport: FixtureChatTransport()
+            chatTransport: chatTransport
         )
+    }
+
+    private var chatTransport: FixtureChatTransport {
+        switch scene {
+        case .chatWorking:
+            FixtureChatTransport(phase: .working)
+        case .chatStopping:
+            FixtureChatTransport(phase: .working, stopBehavior: .hold)
+        case .chatStopFailed:
+            FixtureChatTransport(
+                phase: .working,
+                stopBehavior: .fail(RPCError(code: .unavailable, message: "Lost the connection to Studio.")))
+        default:
+            FixtureChatTransport()
+        }
     }
 
     /// Completes async fixture work after `start()` (paste, wait for banner).
@@ -103,6 +121,18 @@ final class SimulatorCapture {
             await chat.addAttachment(FixtureChatTransport.png(width: 8001, height: 40))
             chat.draft = "Is this the right spacing?"
         }
+        if [.chatWorking, .chatStopping, .chatStopFailed].contains(scene), let chat = model.chat {
+            chat.activate()
+            let chatDeadline = ContinuousClock.now + .seconds(2)
+            while chat.store.status != .live, ContinuousClock.now < chatDeadline {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            if scene == .chatStopping {
+                chat.stopTurn()
+            } else if scene == .chatStopFailed {
+                await chat.stopTurn()?.value
+            }
+        }
         guard needsWatch else { return }
         let deadline = ContinuousClock.now + .seconds(2)
         while ContinuousClock.now < deadline {
@@ -114,6 +144,7 @@ final class SimulatorCapture {
     private var needsSavedPairing: Bool {
         switch scene {
         case .pairingLoadFailed, .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments,
+            .chatWorking, .chatStopping, .chatStopFailed,
             .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
             .sessionUnavailable:
             true
@@ -124,8 +155,10 @@ final class SimulatorCapture {
 
     private var needsWatch: Bool {
         switch scene {
-        case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments, .bannerConnecting, .bannerLive,
-            .bannerUnavailable, .sessionSheet, .sessionUnpair, .sessionUnavailable:
+        case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments,
+            .chatWorking, .chatStopping, .chatStopFailed,
+            .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
+            .sessionUnavailable:
             true
         case .pairingFresh, .pairingExpired, .pairingLoadFailed, .qrScanner:
             false
@@ -171,8 +204,9 @@ final class SimulatorCapture {
             model.connectionStatus == .connecting
         case .bannerUnavailable, .sessionUnavailable:
             if case .failed = model.connectionStatus { true } else { false }
-        case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments, .bannerLive, .sessionSheet,
-            .sessionUnpair:
+        case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments,
+            .chatWorking, .chatStopping, .chatStopFailed,
+            .bannerLive, .sessionSheet, .sessionUnpair:
             model.connectionStatus == .live
         default:
             true

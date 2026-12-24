@@ -46,6 +46,30 @@ final class SimulatorCaptureTests: XCTestCase {
         XCTAssertFalse(chat.canSend)
     }
 
+    func testChatStopScenesSetUpWorkingStoppingAndFailedStates() async throws {
+        let working = SimulatorCapture(scene: .chatWorking).makeModel()
+        working.start()
+        await SimulatorCapture(scene: .chatWorking).finishSetup(working)
+        let workingChat = try XCTUnwrap(working.chat)
+        XCTAssertTrue(workingChat.canStopTurn)
+        XCTAssertNil(workingChat.stopState)
+        workingChat.stop()
+
+        let stopping = SimulatorCapture(scene: .chatStopping).makeModel()
+        stopping.start()
+        await SimulatorCapture(scene: .chatStopping).finishSetup(stopping)
+        let stoppingChat = try XCTUnwrap(stopping.chat)
+        XCTAssertEqual(stoppingChat.stopState, .stopping)
+        stoppingChat.stop()
+
+        let failed = SimulatorCapture(scene: .chatStopFailed).makeModel()
+        failed.start()
+        await SimulatorCapture(scene: .chatStopFailed).finishSetup(failed)
+        let failedChat = try XCTUnwrap(failed.chat)
+        XCTAssertEqual(failedChat.stopState, .failed("Could not reach the engine."))
+        failedChat.stop()
+    }
+
     func testPairingFreshShowsTheEmptyForm() async {
         let capture = SimulatorCapture(scene: .pairingFresh)
         let model = capture.makeModel()
