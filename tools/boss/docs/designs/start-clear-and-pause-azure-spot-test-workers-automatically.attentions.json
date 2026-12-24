@@ -1,29 +1,13 @@
 [
   {
     "question_type": "multiple_choice",
-    "prompt": "Monthly spending cap for both Spot VMs together, disks included? Two disks cost about $26 a month before anything runs. $50 buys about 141 running hours, $75 about 288, $100 about 435. The doc recommends $75, to be reviewed once against recorded hours before balveda joins.",
+    "prompt": "Monthly spending cap for both Spot VMs together, disks included? Two disks cost about $26 a month before anything runs. $50 buys about 141 running hours, $75 about 288, $100 about 435. With horza alone ($13 fixed), $75 buys 365 hours. The doc recommends $75, to be reviewed once against horza's real hours before balveda is enabled.",
     "choices": ["$50", "$75", "$100"],
     "anchor": "spending-cap"
   },
   {
-    "question_type": "multiple_choice",
-    "prompt": "How often should the five-minute compile refusal check run? The doc recommends running it only when the hub, its config, the hub process or the worker version changed, and at least weekly; the one-minute test probe still runs on every connection. Running it on every connection adds five minutes to every start.",
-    "choices": ["On change and at least weekly", "On every connection"],
-    "anchor": "clearing-without-a-person"
-  },
-  {
     "question_type": "yes_no",
-    "prompt": "Set a fixed maximum Spot price of $0.20 an hour on both VMs and count spending at that price? Today the VMs accept any price up to the on-demand rate, so the controller's count could run low if the Spot price rises. Yes makes the cap a true ceiling at the cost of about 15 percent fewer running hours and eviction above $0.20. The doc recommends yes.",
+    "prompt": "Set a fixed maximum Spot price of $0.20 an hour on both VMs and count spending at that price? Today the VMs use --max-price -1 (up to about $0.82/hour on-demand), so the ledger could undercount if the Spot price rises. Yes makes the cap a true ceiling at about 15 percent fewer running hours and eviction above $0.20. The doc recommends yes.",
     "anchor": "spending-cap"
-  },
-  {
-    "question_type": "yes_no",
-    "prompt": "Create an Azure daily auto-shutdown for each Spot VM as the backstop for when the hub machine itself is down? It is the only layer that still works then, and limits unnoticed running to about a day (about $8 for both). It can interrupt tests if CI is busy at that hour; the hub retries them locally. The doc recommends yes, at the quietest hour.",
-    "anchor": "failing-safely"
-  },
-  {
-    "question_type": "prompt",
-    "prompt": "Where should Spot controller alerts be delivered? The repository defines Grafana alert rules for the hub but no route to a person. The doc recommends the same route the existing hub alerts use, confirmed by a test alert before the controller is allowed to act. If no route exists yet, say so: setting one up becomes a prerequisite.",
-    "anchor": "alerts"
   }
 ]
