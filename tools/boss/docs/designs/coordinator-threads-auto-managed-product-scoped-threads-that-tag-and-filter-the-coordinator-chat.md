@@ -364,13 +364,13 @@ Work-item and project status never appears in this table or in the automatic cle
 
 #### Automatic clearing
 
-`thread_lifecycle_sweep` runs every 60 seconds on `spawn_sweep_loop`. The rules live in `tools/boss/engine/coordinator-thread-lifecycle` and read an explicit clock. They apply to `active` and `reported` threads other than hand-made and ongoing-effort ones. A thread with a running agent is left alone.
+`thread_lifecycle_sweep` runs every 60 seconds on `spawn_sweep_loop`. The rules live in `tools/boss/engine/coordinator-thread-lifecycle` and read an explicit clock. They apply to `active` and `reported` threads other than hand-made and ongoing-effort ones. A thread with a running agent is left alone. An unanswered coordinator question holds the thread against both resolution rules; inactivity expiry still applies.
 
 - **Research result** (an agent reported and the owner has not written in the thread since): once the owner has viewed it, `resolved` after 1 unrelated owner message or 15 minutes of quiet. An unread result waits, until it expires.
 - **Follow-up conversation** (anything else with nothing running, including a filed thread the owner reopened with a question): `resolved` after 2 unrelated owner messages or 2 hours of quiet.
 - **Inactivity** (`coordinator.thread_inactivity_hours`, default `72`, `1`–`720`): `expired` after that long without activity, read or not.
 
-Activity is conversation in the thread, a background agent starting or reporting, and reopening it by hand. Engine notices and work-item progress are not activity. Viewing a thread restarts its quiet period but does not postpone expiry. An unrelated message is an owner message, sent after the last activity or view, that is not tagged to the thread; the count is derived from history, so the `unrelated_turns_since_report` column is unused.
+Activity is conversation in the thread, a background agent starting or reporting, and reopening it by hand. Engine notices and work-item progress are not activity. Viewing a thread restarts its quiet period but does not postpone expiry. An unrelated message is a completed owner turn (including image-only messages), sent after the last activity or view, that is not tagged to the thread; the count is derived from history, so the `unrelated_turns_since_report` column is unused.
 
 Ongoing-effort threads do not exist yet. Their clearing and expiry rules belong to the change that creates them.
 
@@ -378,7 +378,7 @@ Ongoing-effort threads do not exist yet. Their clearing and expiry rules belong 
 
 - **Manual close and reopen:** Clicking `×` (or `boss coordinator thread close <id>`) sets `status = 'closed'`, `close_reason = 'manual'`. Manually closed threads are never reopened by background status churn — only by explicit `"Reopen"` or a new owner turn sent while filtering/referencing the thread.
 - **Queued items (`coordinator_thread_per_request` off, topic grouping on):** A linked `todo` item with `autostart = 0` is filed but not set to start, so it does not count as non-terminal work in the table above: the thread can report and resolve while it is queued. A `reported` thread returns to `active` when an agent or item on it starts running; an already `resolved` thread does not. With `coordinator_thread_topic_grouping` off, every non-terminal item keeps the thread `active` and running work does not reactivate it.
-- **Reply reactivation:** A new owner turn about a `resolved` or `expired` thread's topic or items returns it to `active`. Item questions, review fixes, CI fixes, merging and completion do not; the board and its question cards cover those.
+- **Reply reactivation:** A new owner turn about a `resolved` or `expired` thread's topic or items returns it to `active`. The follow-up classifier offers expired threads for 72 hours after expiry with one thread per request on, or 24 hours otherwise; this window starts at expiry rather than at the old conversation. Item questions, review fixes, CI fixes, merging and completion do not; the board and its question cards cover those.
 
 #### Settings and history retention
 

@@ -27,6 +27,9 @@ pub struct CoordinatorThreadLifecycleFacts {
     /// A background agent is running or has not reported.
     #[builder(default)]
     pub running: bool,
+    /// The coordinator asked a question after the owner last spoke.
+    #[builder(default)]
+    pub awaiting_owner: bool,
     /// The newest conversation or agent activity. Work progress never moves it.
     pub active_at: i64,
     pub reported_at: Option<i64>,
@@ -52,8 +55,8 @@ pub enum CoordinatorThreadFinish {
 /// Open threads the sweep may finish. Hand-made threads stay until closed by
 /// hand, and ongoing-effort threads have their own rules.
 ///
-/// A turn counts as the owner's when it has `owner_excerpt`, and as finished
-/// once its exchange was recorded or a later turn started. A notice's
+/// Owner messages include image-only prompts. A turn is finished once its
+/// exchange or boundary was recorded, or a later turn started. A notice's
 /// membership belongs to that item, not to its turn.
 const FACTS: &str = "
 WITH open AS (
@@ -72,18 +75,25 @@ WITH open AS (
 SELECT o.id, o.status='reported', o.running, o.active_at, o.reported_at, o.last_seen_at,
     EXISTS(SELECT 1 FROM coordinator_thread_items i
            JOIN coordinator_history_turns h ON h.turn_uid=i.turn_uid
-           WHERE i.thread_id=o.id AND i.tag_source!='engine_notice' AND h.owner_excerpt!=''
+           WHERE i.thread_id=o.id AND i.tag_source!='engine_notice' AND (h.owner_excerpt!='' OR EXISTS(
+                 SELECT 1 FROM coordinator_history_items m WHERE m.turn_uid=h.turn_uid
+                 AND json_extract(m.item_json,'$.kind.role')='operator'))
              AND h.started_at > o.reported_at),
     (SELECT COUNT(*) FROM coordinator_history_turns h
-     WHERE h.started_at > MAX(o.active_at, COALESCE(o.last_seen_at,0)) AND h.owner_excerpt!=''
+     WHERE h.started_at > MAX(o.active_at, COALESCE(o.last_seen_at,0)) AND (h.owner_excerpt!='' OR EXISTS(
+           SELECT 1 FROM coordinator_history_items m WHERE m.turn_uid=h.turn_uid
+           AND json_extract(m.item_json,'$.kind.role')='operator'))
        AND NOT EXISTS(SELECT 1 FROM coordinator_thread_items i
                       WHERE i.thread_id=o.id AND i.turn_uid=h.turn_uid AND i.tag_source!='engine_notice')
        AND (EXISTS(SELECT 1 FROM coordinator_turn_exchanges e WHERE e.turn_uid=h.turn_uid AND e.operator)
-            OR EXISTS(SELECT 1 FROM coordinator_history_turns n WHERE n.started_at > h.started_at)))
+            OR EXISTS(SELECT 1 FROM coordinator_history_items b WHERE b.turn_uid=h.turn_uid AND b.item_kind='turn_boundary')
+            OR EXISTS(SELECT 1 FROM coordinator_history_turns n WHERE n.started_at > h.started_at))),
+    {awaiting_owner}
 FROM open o ORDER BY o.id";
 
 fn facts(conn: &Connection) -> Result<Vec<CoordinatorThreadLifecycleFacts>> {
-    conn.prepare(FACTS)?
+    let awaiting_owner = requests::unanswered_question_sql("o.id", "i", "t", "e.operator");
+    conn.prepare(&FACTS.replace("{awaiting_owner}", &awaiting_owner))?
         .query_map([], |r| {
             Ok(CoordinatorThreadLifecycleFacts {
                 id: r.get(0)?,
@@ -94,6 +104,7 @@ fn facts(conn: &Connection) -> Result<Vec<CoordinatorThreadLifecycleFacts>> {
                 seen_at: r.get(5)?,
                 owner_followed_up: r.get(6)?,
                 unrelated_owner_turns: r.get(7)?,
+                awaiting_owner: r.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()

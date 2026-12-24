@@ -59,7 +59,13 @@ where
         let sweep = Arc::clone(&sweep);
         let publish = Arc::clone(&publish);
         async move {
-            let pass = sweep.run_one_pass();
+            let pass = match tokio::task::spawn_blocking(move || sweep.run_one_pass()).await {
+                Ok(pass) => pass,
+                Err(err) => {
+                    tracing::warn!(?err, "thread-lifecycle sweep: blocking pass failed to join");
+                    Pass::default()
+                }
+            };
             if !pass.finished.is_empty() {
                 publish(pass.finished.clone()).await;
             }

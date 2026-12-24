@@ -79,17 +79,16 @@ impl WorkDb {
             "INSERT INTO metadata (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![PURGED_BEFORE_KEY, watermark.to_string()],
         )?;
-        let mut orphaned_media = Vec::new();
-        for name in candidates {
-            let referenced: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM coordinator_history_items WHERE instr(item_json,?1) > 0)",
-                [&name],
-                |r| r.get(0),
-            )?;
-            if !referenced {
-                orphaned_media.push(name);
+        let referenced = {
+            let mut names = BTreeSet::new();
+            let mut statement =
+                tx.prepare("SELECT item_json FROM coordinator_history_items WHERE instr(item_json,?1) > 0")?;
+            for json in statement.query_map([MEDIA_PREFIX], |r| r.get::<_, String>(0))? {
+                names.extend(media_names(&json?));
             }
-        }
+            names
+        };
+        let orphaned_media = candidates.difference(&referenced).cloned().collect();
         tx.commit()?;
         Ok(CoordinatorHistoryPurge { turns, orphaned_media })
     }

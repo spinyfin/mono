@@ -37,6 +37,9 @@ pub fn decide(
     if now_ms.saturating_sub(facts.active_at) >= inactivity_ms {
         return Some(CoordinatorThreadFinish::Expired);
     }
+    if facts.awaiting_owner {
+        return None;
+    }
     // An agent's result the owner has not replied to follows the research rule;
     // once they write about it, it is a follow-up conversation.
     let (unrelated, quiet_ms) = if facts.reported && !facts.owner_followed_up {

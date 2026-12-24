@@ -238,3 +238,40 @@ fn the_kill_switches_leave_threads_alone() {
     }
     assert_eq!(chat.status("thr_talk"), Status::Active);
 }
+
+#[test]
+fn an_unanswered_question_holds_a_thread_until_answered_or_expired() {
+    for research_result in [false, true] {
+        let mut chat = if research_result { research() } else { follow_up() };
+        let id = if research_result { "thr_research" } else { "thr_talk" };
+        let turn = chat.say("Please explain the options", START + 2 * MINUTE);
+        chat.join(id, Trigger::Followup, &turn, START + 2 * MINUTE);
+        chat.db.record_coordinator_turn_exchange(&turn, true, true).unwrap();
+        chat.view(id, START + 3 * MINUTE);
+        chat.elsewhere(START + 4 * MINUTE);
+        chat.elsewhere(START + 5 * MINUTE);
+        assert!(chat.sweep(START + 6 * MINUTE).is_empty());
+        assert!(chat.sweep(START + 3 * HOUR).is_empty());
+        assert_eq!(chat.sweep(START + 2 * MINUTE + INACTIVITY)[0].status, Status::Expired);
+    }
+
+    let mut chat = follow_up();
+    chat.db
+        .record_coordinator_turn_exchange("session:turn-1", true, true)
+        .unwrap();
+    assert!(chat.sweep(START + 3 * HOUR).is_empty());
+    chat.write_about("thr_talk", START + 4 * HOUR);
+    assert_eq!(chat.sweep(START + 6 * HOUR)[0].status, Status::Resolved);
+}
+
+#[test]
+fn image_only_owner_turns_count_when_finished_without_per_request_exchanges() {
+    let chat = follow_up();
+    chat.persist_with_boundary("session:image-1", "", START + MINUTE, &["aaaa.png"], true);
+    assert!(chat.sweep(START + 2 * MINUTE).is_empty());
+    // An unfinished latest turn must not count yet.
+    chat.persist("session:image-2", "", START + 3 * MINUTE, &["bbbb.png"]);
+    assert!(chat.sweep(START + 4 * MINUTE).is_empty());
+    chat.persist_with_boundary("session:image-2", "", START + 3 * MINUTE, &["bbbb.png"], true);
+    assert_eq!(chat.sweep(START + 5 * MINUTE)[0].status, Status::Resolved);
+}

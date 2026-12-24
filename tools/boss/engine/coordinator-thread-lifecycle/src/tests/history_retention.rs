@@ -71,3 +71,18 @@ fn orphaned_images_are_removed_from_disk() {
 
     assert!(!image.exists());
 }
+
+#[test]
+fn a_filename_mentioned_in_text_is_not_a_shared_image_reference() {
+    let chat = two_turns();
+    chat.persist(
+        "session:turn-2",
+        "We discussed aaaa.png",
+        START + 10 * DAY,
+        SHARED_IMAGE,
+    );
+
+    let purged = purge(&chat, START + 10 * DAY + HOUR, 7);
+
+    assert_eq!(purged.orphaned_media, ["aaaa.png"]);
+}

@@ -1,7 +1,7 @@
 use boss_protocol::{
     CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageImage, CoordinatorChatMessageItem,
-    CoordinatorChatMessageRole, CoordinatorThreadCreationTrigger as Trigger, CoordinatorThreadStatus as Status,
-    CreateChoreInput, CreateProductInput, Product, Task, WorkItemPatch,
+    CoordinatorChatMessageRole, CoordinatorChatTurnBoundaryItem, CoordinatorThreadCreationTrigger as Trigger,
+    CoordinatorThreadStatus as Status, CreateChoreInput, CreateProductInput, Product, Task, WorkItemPatch,
 };
 use boss_work_db::{CoordinatorHistoryItemInput, CoordinatorHistorySessionInput, CoordinatorHistoryTurnInput};
 use boss_work_db_fixtures::WorkDbFixtures;
@@ -66,6 +66,10 @@ impl Chat {
     }
 
     fn persist(&self, turn: &str, owner: &str, at: i64, images: &[&str]) {
+        self.persist_with_boundary(turn, owner, at, images, false);
+    }
+
+    fn persist_with_boundary(&self, turn: &str, owner: &str, at: i64, images: &[&str], boundary: bool) {
         let message = CoordinatorChatMessageItem::builder()
             .role(CoordinatorChatMessageRole::Operator)
             .text(owner)
@@ -87,6 +91,32 @@ impl Chat {
             .item_json(serde_json::to_string(&archived).unwrap())
             .searchable_text(owner)
             .build();
+        let mut items = vec![item];
+        if boundary {
+            let end = CoordinatorChatItem {
+                id: format!("{turn}:end"),
+                seq: 2,
+                updated_seq: 2,
+                ts_ms: at as u64,
+                kind: CoordinatorChatItemKind::TurnBoundary(CoordinatorChatTurnBoundaryItem {
+                    agent_initiated: false,
+                    error: None,
+                    origin: None,
+                    stop_reason: Some("end_turn".into()),
+                    origin_detail: None,
+                }),
+            };
+            items.push(
+                CoordinatorHistoryItemInput::builder()
+                    .item_uid(&end.id)
+                    .item_id(&end.id)
+                    .item_seq(2)
+                    .created_at_ms(at)
+                    .item_kind("turn_boundary")
+                    .item_json(serde_json::to_string(&end).unwrap())
+                    .build(),
+            );
+        }
         let input = CoordinatorHistoryTurnInput::builder()
             .turn_uid(turn)
             .turn_seq(self.turns as i64)
@@ -96,7 +126,7 @@ impl Chat {
             .owner_excerpt(owner)
             .started_at_ms(at)
             .ended_at_ms(at)
-            .items(vec![item])
+            .items(items)
             .build();
         let session = CoordinatorHistorySessionInput::builder()
             .session_id("session")
