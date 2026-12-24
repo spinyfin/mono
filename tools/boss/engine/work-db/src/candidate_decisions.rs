@@ -85,17 +85,22 @@ pub fn create_task_from_candidate_in_transaction(
     );
     check_duplicate(tx, &candidate)?;
     let origins = candidate_origins_in_tx(tx, id)?;
-    let mut project_id = candidate.project_id.clone();
-    let mut postmortem_project_override = false;
+    let mut postmortem_project_id: Option<Option<String>> = None;
+    let mut first_origin_project_id: Option<String> = None;
     for origin in &origins {
-        if let Some(task) = query_task(tx, &origin.work_item_id)?
-            && task.kind == TaskKind::DesignPostmortem
-        {
-            project_id = task.project_id;
-            postmortem_project_override = project_id.is_some();
-            break;
+        if let Some(task) = query_task(tx, &origin.work_item_id)? {
+            let resolved = crate::followup_placement::resolve_origin_project_in_tx(tx, &task)?;
+            if task.kind == TaskKind::DesignPostmortem {
+                postmortem_project_id = Some(resolved);
+                break;
+            }
+            if first_origin_project_id.is_none() {
+                first_origin_project_id = resolved;
+            }
         }
     }
+    let origin_project_id =
+        postmortem_project_id.unwrap_or_else(|| candidate.project_id.clone().or(first_origin_project_id));
     let effort = candidate
         .effort
         .as_deref()
@@ -103,46 +108,78 @@ pub fn create_task_from_candidate_in_transaction(
         .transpose()
         .map_err(anyhow::Error::msg)?;
     let created_via = format!("{CREATED_VIA_CANDIDATE_PREFIX}{id}");
-    let as_chore = !postmortem_project_override && candidate.work_kind.as_deref() == Some("chore");
-    let task = if let Some(project_id) = project_id.filter(|_| !as_chore) {
-        insert_task_in_tx_as_actor(
+    let resolved_placement = crate::followup_placement::resolve_followup_placement_in_tx(
+        tx,
+        crate::followup_placement::FollowupPlacementRequest::builder()
+            .origin_product_id(&candidate.product_id)
+            .maybe_origin_project_id(origin_project_id.as_deref())
+            .target_product_id(&candidate.product_id)
+            .maybe_proposed_work_kind(candidate.work_kind.as_deref())
+            .build(),
+    )?;
+    // Candidates have no decision_reason column; persist any fallback reason
+    // (such as an archived origin project) on the created chore's description.
+    let description = match &resolved_placement.reason_note {
+        Some(note) if candidate.description.trim().is_empty() => format!("_Placement: {note}._"),
+        Some(note) => format!("{}\n\n_Placement: {note}._", candidate.description.trim_end()),
+        None => candidate.description.clone(),
+    };
+    let task = match resolved_placement.placement {
+        crate::followup_placement::FollowupPlacement::NewProject => crate::followup_shape::create_project_seed(
+            tx,
+            CreateChoreInput::builder()
+                .product_id(&candidate.product_id)
+                .name(&candidate.name)
+                .description(&description)
+                .maybe_effort_level(effort)
+                .autostart(autostart)
+                .force_duplicate(true)
+                .created_via(&created_via)
+                .build(),
+            actor,
+            None,
+        )?,
+        crate::followup_placement::FollowupPlacement::ProjectTask { project_id } => insert_task_in_tx_as_actor(
             tx,
             CreateTaskInput::builder()
                 .product_id(&candidate.product_id)
                 .project_id(project_id)
                 .name(&candidate.name)
-                .description(&candidate.description)
+                .description(&description)
                 .maybe_effort_level(effort)
                 .autostart(autostart)
                 .force_duplicate(true)
                 .created_via(&created_via)
                 .build(),
             actor,
-        )?
-    } else {
-        crate::insert_helpers::insert_chore_in_tx_as_actor(
+        )?,
+        crate::followup_placement::FollowupPlacement::Chore => crate::insert_helpers::insert_chore_in_tx_as_actor(
             tx,
             CreateChoreInput::builder()
                 .product_id(&candidate.product_id)
                 .name(&candidate.name)
-                .description(&candidate.description)
+                .description(&description)
                 .maybe_effort_level(effort)
                 .autostart(autostart)
                 .force_duplicate(true)
                 .created_via(&created_via)
                 .build(),
             actor,
-        )?
+        )?,
     };
     anyhow::ensure!(
         accept_candidate_for_owner_in_transaction(tx, id, &task.id, classified_routing)?,
         "candidate cannot be accepted"
     );
+    let finish_message = match &resolved_placement.reason_note {
+        Some(note) => format!("Candidate accepted ({note})"),
+        None => "Candidate accepted".to_owned(),
+    };
     crate::candidate_review::finish_candidate_review_in_transaction(
         pending,
         tx,
         id,
-        "Candidate accepted",
+        &finish_message,
         "candidate_accepted",
     )?;
     stage_task_board_change(pending, tx, &task.id)?;

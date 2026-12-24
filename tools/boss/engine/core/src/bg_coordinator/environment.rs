@@ -251,10 +251,18 @@ closing the event:
 - Never accept a proposal that just restates the originating task's own
   deliverable; reject it citing the originating item.
 - Before accepting OR forwarding, check shape and size against current source
-  and the product's BOSS_COORDINATOR.md. One implementation PR per work item;
-  chores are the default. Multiple PRs, ordered phases, or crate-by-crate steps
-  require `--work-kind project` and a design seed, never a task or chore.
-  Conversely, a project that fits one PR becomes `--work-kind chore`.
+  and the product's BOSS_COORDINATOR.md. One implementation PR per work item.
+  When the origin belongs to an active (non-archived) project (walking through
+  a revision's chain to its root) and the product does not change, a single-PR
+  follow-up stays a project task in that project whether the proposal said
+  `chore`, `task`, or omitted `--work-kind`; a proposed `chore` describes size,
+  not placement. Use `--no-project` only to deliberately leave the project and
+  create a standalone chore. When the origin has no project (or its project is
+  archived), single-PR follow-ups become chores. Multiple PRs, ordered phases,
+  or crate-by-crate steps require `--work-kind project` and a design seed,
+  never a task or chore. Conversely, a single-PR proposal marked `project`
+  becomes a project task when placed in a project, or a chore when there is no
+  project.
 - Estimate total changed files using repository per-change costs, not deliverable
   counts. For Boss, read "Sizing rows against the changed-file limit": RPC/event
   variants cost about 12-15 files, migrations 4 plus writers, crates 4 plus 2-3
@@ -277,8 +285,9 @@ closing the event:
   final triage decision summary, including rejected proposals where estimable.
 - Accept genuine, concrete, non-duplicate follow-on work with
   `boss gatekeeper followup accept <event-id> <proposal-or-attention-id>` (pass
-  `--name`, `--description` / `--description-file`, `--project-id`, `--effort`,
-  or `--work-kind` to tighten scope or place it in the right project). Accepted
+  `--name`, `--description` / `--description-file`, `--project-id`, `--no-project`,
+  `--effort`, or `--work-kind` to tighten scope or place it deliberately;
+  `--work-kind chore` alone never detaches from the origin's project). Accepted
   tasks are always created with autostart off (parked in the backlog) so the
   human decides when to start them.
 - Work that belongs to a repository another product owns is accepted into that

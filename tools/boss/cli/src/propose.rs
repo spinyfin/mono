@@ -92,7 +92,7 @@ pub(crate) enum ProposeCommand {
     /// visible via `--list`).
     ///
     /// Example: `boss propose followup-task --name "Add retry to the X
-    /// client" --description-file d.md --effort small --work-kind chore
+    /// client" --description-file d.md --effort small --work-kind task
     /// --rationale "observed transient 5xx during this task"`
     FollowupTask(FollowupTaskArgs),
     /// Record scope you consciously decided not to deliver from this run's

@@ -1133,7 +1133,7 @@ fn dismissing_a_followup_group_with_everything_rejected_writes_back_rejected() {
 }
 
 #[test]
-fn action_followup_chore_hint_creates_standalone_chore() {
+fn action_followup_chore_hint_keeps_origin_project() {
     let (db, product, project, task_id) = fixture();
     let mut input = followup(&task_id, "tidy the logs");
     input.proposed_work_kind = Some("chore".to_owned());
@@ -1144,19 +1144,19 @@ fn action_followup_chore_hint_creates_standalone_chore() {
     let actioned = db
         .action_attention_group(&g.id, false, &Default::default(), &checker)
         .unwrap();
-    let chore = read_task(&db, &actioned.produced_work_item_ids[0]);
-    assert_eq!(chore.kind, TaskKind::Chore);
-    assert!(chore.project_id.is_none());
+    let task = read_task(&db, &actioned.produced_work_item_ids[0]);
+    assert_eq!(task.kind, TaskKind::ProjectTask);
+    assert_eq!(task.project_id.as_deref(), Some(project.as_str()));
     assert!(
         db.list_tasks(&product, Some(&project), None, false)
             .unwrap()
             .iter()
-            .all(|t| t.id != chore.id)
+            .any(|t| t.id == task.id)
     );
 }
 
 #[test]
-fn action_followup_human_chore_override_matches_the_recorded_decision() {
+fn action_followup_human_no_project_override_matches_the_recorded_decision() {
     let (db, _product, _project, task_id) = fixture();
     let execution = create_ready_chore_execution(&db, task_id.clone());
     let submitted = db.submit_worker_proposal(SubmitWorkerProposalInput {
@@ -1171,7 +1171,7 @@ fn action_followup_human_chore_override_matches_the_recorded_decision() {
     let overrides = std::collections::HashMap::from([(
         member.id.clone(),
         FollowupMemberOverride {
-            work_kind: Some("chore".into()),
+            no_project: true,
             ..Default::default()
         },
     )]);
@@ -1192,7 +1192,7 @@ fn action_followup_human_chore_override_matches_the_recorded_decision() {
         .into_iter()
         .find(|p| p.id == submitted.proposal.id)
         .unwrap();
-    assert!(proposal.decision_reason.unwrap().contains("work_kind -> chore"));
+    assert!(proposal.decision_reason.unwrap().contains("no_project"));
 }
 
 #[test]
@@ -1581,9 +1581,14 @@ fn action_followup_chore_from_open_pr_adds_blocks_edge_and_does_not_dispatch() {
     let g = db.answer_attention(&a.id, None, false, false).unwrap();
 
     let checker = FakePrStateChecker::always(PrOpenState::Open);
-    let actioned = db
-        .action_attention_group(&g.id, false, &Default::default(), &checker)
-        .unwrap();
+    let overrides = std::collections::HashMap::from([(
+        a.id.clone(),
+        FollowupMemberOverride {
+            no_project: true,
+            ..Default::default()
+        },
+    )]);
+    let actioned = db.action_attention_group(&g.id, false, &overrides, &checker).unwrap();
     let followup_id = &actioned.produced_work_item_ids[0];
 
     let created = read_task(&db, followup_id);
@@ -1968,7 +1973,7 @@ fn action_followup_from_unfinished_source_without_pr_waits_on_it() {
 }
 
 /// Follow-up from a finished item that never had a PR adds no dependency edge
-/// and dispatches normally (as a chore, independent of the source's project).
+/// and dispatches normally (explicitly detached as a chore via `no_project`).
 #[test]
 fn action_followup_from_done_source_without_pr_adds_no_edge_and_dispatches_normally() {
     let (db, product_id, _project_id, source_task_id) = fixture();
@@ -1979,8 +1984,15 @@ fn action_followup_from_done_source_without_pr_adds_no_edge_and_dispatches_norma
     let (a, _g) = db.create_attention(input).unwrap();
     let g = db.answer_attention(&a.id, None, false, false).unwrap();
 
+    let overrides = std::collections::HashMap::from([(
+        a.id.clone(),
+        FollowupMemberOverride {
+            no_project: true,
+            ..Default::default()
+        },
+    )]);
     let actioned = db
-        .action_attention_group(&g.id, false, &Default::default(), &FailingPrStateChecker)
+        .action_attention_group(&g.id, false, &overrides, &FailingPrStateChecker)
         .unwrap();
     let followup_id = &actioned.produced_work_item_ids[0];
 

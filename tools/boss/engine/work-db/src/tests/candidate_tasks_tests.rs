@@ -368,15 +368,15 @@ fn candidate_owner_accept_respects_chore_work_kind_below_postmortem_override() {
         )
         .unwrap();
 
-    // Candidate with work_kind = "chore" from a project task is filed as a chore.
+    // Candidate with work_kind = "chore" from a project task stays in the project.
     let mut chore_input = input(&project_origin, "work-kind-chore");
     chore_input.work_kind = Some("chore".into());
     let chore_cand_id = created(db.intake_candidate(&chore_input).unwrap());
     let accepted_chore = db.accept_candidate(&chore_cand_id, "human", true).unwrap();
-    assert_eq!(accepted_chore.kind, TaskKind::Chore);
-    assert!(accepted_chore.project_id.is_none());
+    assert_eq!(accepted_chore.kind, TaskKind::ProjectTask);
+    assert_eq!(accepted_chore.project_id.as_deref(), Some(project.id.as_str()));
     let tree = db.get_work_tree(&product.id).unwrap();
-    assert!(tree.chores.iter().any(|chore| chore.id == accepted_chore.id));
+    assert!(tree.tasks.iter().any(|task| task.id == accepted_chore.id));
 
     // Postmortem origin override stays above work_kind = "chore" in precedence.
     let postmortem_origin = db

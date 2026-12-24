@@ -864,6 +864,7 @@ mod finding_disposition_report;
 mod finding_dispositions;
 mod finding_identity;
 pub mod fleet_episodes;
+mod followup_placement;
 mod followup_shape;
 mod forwarded_question;
 pub mod gatekeeper;
