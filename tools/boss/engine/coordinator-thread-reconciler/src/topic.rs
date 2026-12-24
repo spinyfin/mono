@@ -424,13 +424,12 @@ fn is_acknowledgement(text: &str) -> bool {
         if normalized == *start {
             return true;
         }
-        if let Some(rest) = normalized.strip_prefix(start).and_then(|rest| rest.strip_prefix(' ')) {
-            if rest
+        if let Some(rest) = normalized.strip_prefix(start).and_then(|rest| rest.strip_prefix(' '))
+            && rest
                 .split_whitespace()
                 .all(|word| STOP_WORDS.contains(&word) || ACK_TAIL.contains(&word) || word.chars().count() == 1)
-            {
-                return true;
-            }
+        {
+            return true;
         }
     }
     let words: Vec<&str> = normalized.split_whitespace().collect();
