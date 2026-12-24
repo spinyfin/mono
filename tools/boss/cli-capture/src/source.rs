@@ -12,50 +12,47 @@ use std::process::Command;
 
 use boss_protocol::CaptureSourceKind;
 use capture_protocol::source::{
-    MAX_OVERLAY_BYTES, content_digest, encode_manifest, jj_changed_paths, jj_symlink_target, validate_entries,
+    MAX_MANIFEST_BYTES, MAX_OVERLAY_BYTES, content_digest, encode_manifest, jj_changed_paths, jj_symlink_target,
+    validate_entries,
 };
 use capture_protocol::v1::{PinnedSource, RegularFile, SourceEntry, SourceManifest, source_entry::Change};
 
-use crate::CliError;
-use crate::capture::{EXIT_INVALID, EXIT_SOURCE, fail};
+use crate::{CaptureError, EXIT_INVALID, EXIT_SOURCE, fail};
 
-/// Largest encoded manifest the engine accepts.
-const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
-
-pub(crate) struct Workspace {
+pub struct Workspace {
     jj: OsString,
-    pub(crate) root: PathBuf,
+    pub root: PathBuf,
 }
 
 /// The source the caller asked for.
-pub(crate) struct SourceRequest<'a> {
-    pub(crate) repo: Option<&'a str>,
-    pub(crate) branch: Option<&'a str>,
-    pub(crate) commit: Option<&'a str>,
-    pub(crate) source: CaptureSourceKind,
-    pub(crate) run_id: &'a str,
+pub struct SourceRequest<'a> {
+    pub repo: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub commit: Option<&'a str>,
+    pub source: CaptureSourceKind,
+    pub run_id: &'a str,
 }
 
-pub(crate) struct Resolved {
+pub struct Resolved {
     /// Lowercase `owner/repo`.
-    pub(crate) repository: String,
-    pub(crate) commit_sha: String,
-    pub(crate) overlay: Option<Overlay>,
+    pub repository: String,
+    pub commit_sha: String,
+    pub overlay: Option<Overlay>,
 }
 
-pub(crate) struct Overlay {
-    pub(crate) digest: String,
-    pub(crate) manifest_json: String,
+pub struct Overlay {
+    pub digest: String,
+    pub manifest_json: String,
     /// Regular-file contents, concatenated in manifest entry order.
-    pub(crate) bytes: Vec<u8>,
+    pub bytes: Vec<u8>,
 }
 
-fn source_error(message: impl Into<String>) -> CliError {
+fn source_error(message: impl Into<String>) -> CaptureError {
     fail(EXIT_SOURCE, message)
 }
 
 impl Workspace {
-    pub(crate) fn discover(cwd: &Path) -> Result<Self, CliError> {
+    pub fn discover(cwd: &Path) -> Result<Self, CaptureError> {
         let jj = std::env::var_os("BOSS_JJ_BIN")
             .map(PathBuf::from)
             .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
@@ -70,7 +67,7 @@ impl Workspace {
         Ok(workspace)
     }
 
-    fn output(&self, args: &[&str]) -> Result<Vec<u8>, CliError> {
+    fn output(&self, args: &[&str]) -> Result<Vec<u8>, CaptureError> {
         let output = Command::new(&self.jj)
             .current_dir(&self.root)
             .args(["--no-pager", "--color=never"])
@@ -93,11 +90,11 @@ impl Workspace {
         Ok(output.stdout)
     }
 
-    fn text(&self, args: &[&str]) -> Result<String, CliError> {
+    fn text(&self, args: &[&str]) -> Result<String, CaptureError> {
         String::from_utf8(self.output(args)?).map_err(|_| source_error("jj printed text that is not UTF-8"))
     }
 
-    fn lines(&self, args: &[&str]) -> Result<Vec<String>, CliError> {
+    fn lines(&self, args: &[&str]) -> Result<Vec<String>, CaptureError> {
         Ok(self
             .text(args)?
             .lines()
@@ -107,14 +104,14 @@ impl Workspace {
     }
 
     /// The GitHub remote as `(name, lowercase owner/repo)`.
-    fn github_remote(&self) -> Result<Option<(String, String)>, CliError> {
+    fn github_remote(&self) -> Result<Option<(String, String)>, CaptureError> {
         let remotes = self.text(&["git", "remote", "list"])?;
         Ok(git_utils::repo_slug::parse_github_remote(&remotes).map(|(name, slug)| (name, slug.to_ascii_lowercase())))
     }
 
     /// Pin the requested source to one full commit SHA, plus the overlay when
     /// the working copy is what should be captured.
-    pub(crate) fn resolve(&self, request: &SourceRequest<'_>) -> Result<Resolved, CliError> {
+    pub fn resolve(&self, request: &SourceRequest<'_>) -> Result<Resolved, CaptureError> {
         if let Some(commit) = request.commit
             && (commit.len() < 4 || commit.len() > 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()))
         {
@@ -196,7 +193,7 @@ impl Workspace {
         }
     }
 
-    fn commit_sha(&self, commit: &str) -> Result<String, CliError> {
+    fn commit_sha(&self, commit: &str) -> Result<String, CaptureError> {
         if commit.len() == 40 {
             return Ok(commit.to_ascii_lowercase());
         }
@@ -210,7 +207,7 @@ impl Workspace {
         }
     }
 
-    fn branch_sha(&self, remote: &str, branch: &str) -> Result<String, CliError> {
+    fn branch_sha(&self, remote: &str, branch: &str) -> Result<String, CaptureError> {
         if branch.is_empty() || branch.contains(['"', '\\']) || remote.contains(['"', '\\']) {
             return Err(fail(EXIT_INVALID, format!("`{branch}` is not a usable branch name")));
         }
@@ -226,14 +223,14 @@ impl Workspace {
         }
     }
 
-    fn remote_branch(&self, remote: &str, branch: &str) -> Result<Vec<String>, CliError> {
+    fn remote_branch(&self, remote: &str, branch: &str) -> Result<Vec<String>, CaptureError> {
         let revset = format!("remote_bookmarks(exact:\"{branch}\", remote=exact:\"{remote}\")");
         self.lines(&["log", "-r", &revset, "--no-graph", "-T", "commit_id ++ \"\\n\""])
     }
 
     /// The run's own pushed branch, else the only tracked branch with commits of
     /// its own behind the working copy. Never the default branch.
-    fn pushed_sha(&self, remote: &str, run_id: &str) -> Result<String, CliError> {
+    fn pushed_sha(&self, remote: &str, run_id: &str) -> Result<String, CaptureError> {
         const ADVICE: &str = "pass `--commit <sha>` or `--branch <name>`, or use `--source workspace`";
         if remote.contains(['"', '\\']) {
             return Err(source_error(format!("unusable remote name; {ADVICE}")));
@@ -281,7 +278,7 @@ impl Workspace {
     }
 
     /// The newest ancestor of the working copy that the remote is known to have.
-    fn fetched_base(&self, remote: &str) -> Result<String, CliError> {
+    fn fetched_base(&self, remote: &str) -> Result<String, CaptureError> {
         if remote.contains(['"', '\\']) {
             return Err(source_error("unusable remote name"));
         }
@@ -301,7 +298,7 @@ impl Workspace {
 
     /// Encode every difference between `base` and one frozen working-copy
     /// commit. `None` when there is no difference.
-    fn snapshot(&self, repository: &str, base: &str) -> Result<Option<Overlay>, CliError> {
+    fn snapshot(&self, repository: &str, base: &str) -> Result<Option<Overlay>, CaptureError> {
         let frozen = self.text(&["log", "-r", "@", "--no-graph", "-T", "commit_id"])?;
         let frozen = frozen.trim();
         let listed = self.text(&[
@@ -352,7 +349,7 @@ impl Workspace {
             }
             // A fileset literal rooted at the workspace; JSON quoting matches
             // jj's string syntax for the characters a path can hold.
-            let fileset = format!("root:{}", serde_json::to_string(path).map_err(CliError::internal)?);
+            let fileset = format!("root:{}", serde_json::to_string(path).map_err(CaptureError::internal)?);
             let change = match tree.get(path.as_str()) {
                 None => Change::Deleted(true),
                 Some(("symlink", _)) => {

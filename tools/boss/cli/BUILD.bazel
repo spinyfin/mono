@@ -52,6 +52,7 @@ rust_library(
     visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = [
         "//lib/rust/git_utils",
+        "//tools/boss/cli-capture:cli_capture",
         "//tools/boss/client",
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/engine/deterministic-resolvers",
@@ -123,6 +124,7 @@ rust_test(
     visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = [
         "//lib/rust/git_utils",
+        "//tools/boss/cli-capture:cli_capture",
         "//tools/boss/client",
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/engine/deterministic-resolvers",

@@ -17,6 +17,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/cli:__pkg__",
+        "//tools/boss/cli-capture:__pkg__",
         "//tools/boss/engine/capture:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/core:__pkg__",

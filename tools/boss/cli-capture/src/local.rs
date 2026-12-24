@@ -15,14 +15,29 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::signal::unix::Signal;
 
-use crate::CliError;
-use crate::capture::{EXIT_CONFIG, EXIT_INCOMPLETE, EXIT_UNAVAILABLE, fail};
+use crate::{CaptureError, EXIT_CONFIG, EXIT_INCOMPLETE, EXIT_UNAVAILABLE, fail};
 
-pub(crate) const DESCRIPTOR: &str = "/opt/capture/local-runner.json";
-pub(crate) const RUNNER_LOG: &str = "runner.log";
+pub const DESCRIPTOR: &str = "/opt/capture/local-runner.json";
+pub const RUNNER_LOG: &str = "runner.log";
+/// Maximum deadline the local runner accepts for a single job.
+pub const MAX_DEADLINE_SECS: u64 = 7200;
+/// Allowance for cube lease and checkout before the build starts, matching the
+/// engine's `ResolvedTimeouts::preparation_ms`.
+pub const PREPARATION_ALLOWANCE_SECS: u64 = 30 * 60;
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
 /// How long to wait for the runner to clean up after Ctrl-C.
 const CANCEL_WAIT: Duration = Duration::from_secs(90);
+
+/// Compute the total local-runner deadline from build, per-state capture, and
+/// preparation allowances, clamped to the runner's maximum.
+pub fn job_deadline(build_secs: u64, capture_secs: u64, states: u64) -> Duration {
+    Duration::from_secs(
+        build_secs
+            .saturating_add(capture_secs.saturating_mul(states))
+            .saturating_add(PREPARATION_ALLOWANCE_SECS)
+            .clamp(1, MAX_DEADLINE_SECS),
+    )
+}
 
 #[derive(Debug, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
@@ -39,31 +54,34 @@ struct Descriptor {
     cube: PathBuf,
     bazel: PathBuf,
     jj: PathBuf,
+    /// Optional installed signed window-capture helper and its signing team id.
+    capture_helper: Option<PathBuf>,
+    capture_team_id: Option<String>,
 }
 
 #[derive(Debug)]
-pub(crate) struct Runner(Descriptor);
+pub struct Runner(Descriptor);
 
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
-pub(crate) struct LocalJob<'a> {
-    pub(crate) request_id: &'a str,
-    pub(crate) revision: &'a str,
-    pub(crate) plan_json: &'a [u8],
+pub struct LocalJob<'a> {
+    pub request_id: &'a str,
+    pub revision: &'a str,
+    pub plan_json: &'a [u8],
     /// PNG names the plan declares.
-    pub(crate) outputs: &'a [String],
-    pub(crate) deadline: Duration,
+    pub outputs: &'a [String],
+    pub deadline: Duration,
     /// Tighter bound on the build alone.
-    pub(crate) build_deadline: Duration,
+    pub build_deadline: Duration,
 }
 
 /// The outcome in the same shape a remote job has. Artifacts are read from
 /// `files`, which lives as long as this value.
-pub(crate) struct LocalRun {
-    pub(crate) job: CaptureJobView,
-    pub(crate) files: tempfile::TempDir,
+pub struct LocalRun {
+    pub job: CaptureJobView,
+    pub files: tempfile::TempDir,
     /// The runner's own directory for this job, which holds its record.
-    pub(crate) job_root: PathBuf,
+    pub job_root: PathBuf,
 }
 
 /// A regular file only `owner` can change, in a directory only `owner` can change.
@@ -90,7 +108,7 @@ fn check_ownership(path: &Path, owner: u32) -> Result<(), String> {
 impl Runner {
     /// The installed runner for `repository`, or why there is none to trust.
     /// `owner` is the user id that must own the installation (root).
-    pub(crate) fn installed(descriptor: &Path, owner: u32, repository: &str) -> Result<Self, String> {
+    pub fn installed(descriptor: &Path, owner: u32, repository: &str) -> Result<Self, String> {
         check_ownership(descriptor, owner)?;
         let parsed: Descriptor = fs::read(descriptor)
             .map_err(|error| error.to_string())
@@ -109,6 +127,23 @@ impl Runner {
         if tools.iter().any(|path| !path.is_absolute()) {
             return Err(format!("{} must name absolute paths", descriptor.display()));
         }
+        match (&parsed.capture_helper, &parsed.capture_team_id) {
+            (Some(path), Some(team_id)) => {
+                if !path.is_absolute() {
+                    return Err(format!("{} must name absolute paths", descriptor.display()));
+                }
+                if team_id.trim().is_empty() {
+                    return Err(format!("{} capture_team_id must not be empty", descriptor.display()));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(format!(
+                    "{} must set both capture_helper and capture_team_id, or neither",
+                    descriptor.display()
+                ));
+            }
+        }
         check_ownership(&parsed.runner, owner)?;
         let bytes = fs::read(&parsed.runner).map_err(|error| error.to_string())?;
         if capture_protocol::sha256_hex(&bytes) != parsed.runner_sha256 {
@@ -121,22 +156,22 @@ impl Runner {
         Ok(Self(parsed))
     }
 
-    pub(crate) fn version(&self) -> &str {
+    pub fn version(&self) -> &str {
         &self.0.version
     }
 
     /// Run one job to completion. Ctrl-C asks the runner to cancel and waits a
     /// bounded time for its cleanup.
-    pub(crate) async fn run(&self, job: &LocalJob<'_>, interrupted: &mut Signal) -> Result<LocalRun, CliError> {
+    pub async fn run(&self, job: &LocalJob<'_>, interrupted: &mut Signal) -> Result<LocalRun, CaptureError> {
         let descriptor = &self.0;
         let files = tempfile::Builder::new()
             .prefix("boss-capture-local-")
             .tempdir()
-            .map_err(CliError::internal)?;
+            .map_err(CaptureError::internal)?;
         let plan = files.path().join("plan.json");
-        fs::write(&plan, job.plan_json).map_err(CliError::internal)?;
+        fs::write(&plan, job.plan_json).map_err(CaptureError::internal)?;
         let log_path = files.path().join("runner.full.log");
-        let log = fs::File::create(&log_path).map_err(CliError::internal)?;
+        let log = fs::File::create(&log_path).map_err(CaptureError::internal)?;
 
         let mut command = tokio::process::Command::new(&descriptor.runner);
         command
@@ -148,20 +183,30 @@ impl Runner {
             .args(["--revision", job.revision])
             .arg("--plan")
             .arg(&plan)
-            .args(["--deadline-seconds", &job.deadline.as_secs().clamp(1, 7200).to_string()])
+            .args([
+                "--deadline-seconds",
+                &job.deadline.as_secs().clamp(1, MAX_DEADLINE_SECS).to_string(),
+            ])
             .args([
                 "--build-deadline-seconds",
-                &job.build_deadline.as_secs().clamp(1, 7200).to_string(),
+                &job.build_deadline.as_secs().clamp(1, MAX_DEADLINE_SECS).to_string(),
             ])
             .arg("--cube")
             .arg(&descriptor.cube)
             .arg("--bazel")
             .arg(&descriptor.bazel)
             .arg("--jj")
-            .arg(&descriptor.jj)
+            .arg(&descriptor.jj);
+        if let (Some(helper), Some(team_id)) = (&descriptor.capture_helper, &descriptor.capture_team_id) {
+            command
+                .arg("--capture-helper")
+                .arg(helper)
+                .args(["--capture-team-id", team_id]);
+        }
+        command
             .current_dir("/")
             .stdin(Stdio::null())
-            .stdout(log.try_clone().map_err(CliError::internal)?)
+            .stdout(log.try_clone().map_err(CaptureError::internal)?)
             .stderr(log);
         // Its own process group, so a terminal Ctrl-C reaches only this
         // command and the runner is cancelled in a way that still cleans up.
@@ -173,7 +218,7 @@ impl Runner {
         let job_root = descriptor.service_root.join("jobs").join(job.request_id);
         let mut cancelled = false;
         let status = tokio::select! {
-            status = child.wait() => Some(status.map_err(CliError::internal)?),
+            status = child.wait() => Some(status.map_err(CaptureError::internal)?),
             _ = interrupted.recv() => {
                 cancelled = true;
                 eprintln!("Cancelling the local capture and waiting for cleanup...");
@@ -181,7 +226,7 @@ impl Runner {
             }
         };
 
-        write_bounded_log(&log_path, &files.path().join(RUNNER_LOG)).map_err(CliError::internal)?;
+        write_bounded_log(&log_path, &files.path().join(RUNNER_LOG)).map_err(CaptureError::internal)?;
         let record: Option<Value> = fs::read(job_root.join("ownership.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
@@ -241,13 +286,13 @@ impl Runner {
             if !fs::symlink_metadata(&source).is_ok_and(|meta| meta.is_file()) {
                 continue;
             }
-            let bytes = fs::read(&source).map_err(CliError::internal)?;
-            fs::write(files.path().join(name), &bytes).map_err(CliError::internal)?;
+            let bytes = fs::read(&source).map_err(CaptureError::internal)?;
+            fs::write(files.path().join(name), &bytes).map_err(CaptureError::internal)?;
             result
                 .artifacts
                 .push(artifact(name, &bytes, state == CaptureJobState::Succeeded));
         }
-        let log = fs::read(files.path().join(RUNNER_LOG)).map_err(CliError::internal)?;
+        let log = fs::read(files.path().join(RUNNER_LOG)).map_err(CaptureError::internal)?;
         result.artifacts.push(artifact(RUNNER_LOG, &log, true));
         Ok(LocalRun {
             job: result,
@@ -317,15 +362,16 @@ mod tests {
 root="$3/jobs/$5"
 mkdir -p "$root/output"
 printf image > "$root/output/default.png"
+printf '%s\n' "$@" > "$root/args.txt"
 printf '{"phase":"Complete","failure":null,"cleanup_failure":null,"timeline":[{"step":"Capturing"}]}' > "$root/ownership.json"
 "#;
 
-    fn install(dir: &Path, runner_body: &str, digest_of: &str) -> (PathBuf, u32) {
+    fn install_with(dir: &Path, runner_body: &str, digest_of: &str, extra: serde_json::Value) -> (PathBuf, u32) {
         let runner = dir.join("capture-runner");
         fs::write(&runner, runner_body).unwrap();
         fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)).unwrap();
         let descriptor = dir.join("local-runner.json");
-        let content = serde_json::json!({
+        let mut content = serde_json::json!({
             "version": "1.2.3",
             "repository": "acme/widgets",
             "cube_repo": "widgets",
@@ -336,9 +382,27 @@ printf '{"phase":"Complete","failure":null,"cleanup_failure":null,"timeline":[{"
             "bazel": "/opt/capture/bazel",
             "jj": "/opt/capture/jj",
         });
+        if let (Some(map), Some(extra_map)) = (content.as_object_mut(), extra.as_object()) {
+            for (k, v) in extra_map {
+                map.insert(k.clone(), v.clone());
+            }
+        }
         fs::write(&descriptor, content.to_string()).unwrap();
         fs::set_permissions(&descriptor, fs::Permissions::from_mode(0o600)).unwrap();
         (descriptor, fs::metadata(dir).unwrap().uid())
+    }
+
+    fn install(dir: &Path, runner_body: &str, digest_of: &str) -> (PathBuf, u32) {
+        install_with(dir, runner_body, digest_of, serde_json::json!({}))
+    }
+
+    #[test]
+    fn job_deadline_adds_preparation_allowance_and_clamps_to_runner_max() {
+        assert_eq!(
+            job_deadline(300, 60, 2),
+            Duration::from_secs(300 + 120 + PREPARATION_ALLOWANCE_SECS)
+        );
+        assert_eq!(job_deadline(7200, 600, 4), Duration::from_secs(MAX_DEADLINE_SECS));
     }
 
     #[test]
@@ -361,10 +425,42 @@ printf '{"phase":"Complete","failure":null,"cleanup_failure":null,"timeline":[{"
         assert!(refused.contains("does not match the digest"), "{refused}");
     }
 
+    #[test]
+    fn capture_helper_and_team_id_must_be_paired_and_valid() {
+        let temp = tempfile::tempdir().unwrap();
+        for bad in [
+            serde_json::json!({"capture_helper": "/opt/capture/capture-helper"}),
+            serde_json::json!({"capture_team_id": "TEAM123"}),
+            serde_json::json!({"capture_helper": "relative/helper", "capture_team_id": "TEAM123"}),
+            serde_json::json!({"capture_helper": "/opt/capture/capture-helper", "capture_team_id": "  "}),
+        ] {
+            let (descriptor, owner) = install_with(temp.path(), FAKE_RUNNER, FAKE_RUNNER, bad.clone());
+            assert!(Runner::installed(&descriptor, owner, "acme/widgets").is_err(), "{bad}");
+        }
+        let (descriptor, owner) = install_with(
+            temp.path(),
+            FAKE_RUNNER,
+            FAKE_RUNNER,
+            serde_json::json!({
+                "capture_helper": "/opt/capture/capture-helper",
+                "capture_team_id": "TEAM123",
+            }),
+        );
+        assert!(Runner::installed(&descriptor, owner, "acme/widgets").is_ok());
+    }
+
     #[tokio::test]
     async fn a_completed_local_job_reports_its_verified_outputs() {
         let temp = tempfile::tempdir().unwrap();
-        let (descriptor, owner) = install(temp.path(), FAKE_RUNNER, FAKE_RUNNER);
+        let (descriptor, owner) = install_with(
+            temp.path(),
+            FAKE_RUNNER,
+            FAKE_RUNNER,
+            serde_json::json!({
+                "capture_helper": "/opt/capture/capture-helper",
+                "capture_team_id": "TEAM123",
+            }),
+        );
         let runner = Runner::installed(&descriptor, owner, "acme/widgets").unwrap();
         let outputs = ["default.png".to_owned()];
         let job = LocalJob::builder()
@@ -382,5 +478,11 @@ printf '{"phase":"Complete","failure":null,"cleanup_failure":null,"timeline":[{"
         let names: Vec<_> = run.job.artifacts.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["default.png", RUNNER_LOG]);
         assert_eq!(fs::read(run.files.path().join("default.png")).unwrap(), b"image");
+        let args = fs::read_to_string(run.job_root.join("args.txt")).unwrap();
+        assert!(
+            args.contains("--capture-helper\n/opt/capture/capture-helper\n"),
+            "{args}"
+        );
+        assert!(args.contains("--capture-team-id\nTEAM123\n"), "{args}");
     }
 }

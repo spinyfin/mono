@@ -15,33 +15,39 @@ use serde_json::Value;
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-use crate::CliError;
-use crate::capture::{EXIT_CAPTURE, EXIT_INCOMPLETE, EXIT_INVALID, fail};
-use crate::data::WorkerClient;
+use crate::{CaptureError, EXIT_CAPTURE, EXIT_INCOMPLETE, EXIT_INVALID, fail};
 
-pub(crate) const DEFAULT_DIR: &str = ".boss-captures";
-pub(crate) const MANIFEST: &str = "manifest.json";
+pub const DEFAULT_DIR: &str = ".boss-captures";
+pub const MANIFEST: &str = "manifest.json";
 const IGNORE_FILE: &str = ".gitignore";
 const IGNORE_CONTENT: &str = "# Written by `boss capture`: everything in this directory is ignored.\n*\n";
 const PARTIAL_SUFFIX: &str = ".partial";
 
+/// Transport seam for downloading result chunks from the engine.
+pub trait ResultChunkClient {
+    fn send_request(
+        &mut self,
+        request: &FrontendRequest,
+    ) -> impl std::future::Future<Output = anyhow::Result<FrontendEvent>> + Send;
+}
+
 /// A file that has been verified and given its real name.
-pub(crate) struct Published {
-    pub(crate) path: PathBuf,
-    pub(crate) sha256: String,
-    pub(crate) size: u64,
-    pub(crate) dimensions: Option<(u32, u32)>,
+pub struct Published {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub size: u64,
+    pub dimensions: Option<(u32, u32)>,
 }
 
 /// Resolve and check an output directory. Creates nothing. `request_ids` names
 /// the requests whose earlier results may already be there.
-pub(crate) fn output_dir(
+pub fn output_dir(
     workspace: &Path,
     cwd: &Path,
     requested: Option<&Path>,
     default_name: &str,
     request_ids: &[&str],
-) -> Result<PathBuf, CliError> {
+) -> Result<PathBuf, CaptureError> {
     let requested = match requested {
         Some(path) => cwd.join(path),
         None => workspace.join(DEFAULT_DIR).join(default_name),
@@ -53,7 +59,7 @@ pub(crate) fn output_dir(
 
 /// The canonical form of `path`, which must be strictly inside `workspace` and
 /// outside version-control metadata, however symlinks spell it.
-fn confine(workspace: &Path, path: &Path) -> Result<PathBuf, CliError> {
+fn confine(workspace: &Path, path: &Path) -> Result<PathBuf, CaptureError> {
     let refuse = |why: &str| fail(EXIT_INVALID, format!("output directory {} {why}", path.display()));
     if path.components().any(|part| part == Component::ParentDir) {
         return Err(refuse("must not contain `..`"));
@@ -62,7 +68,7 @@ fn confine(workspace: &Path, path: &Path) -> Result<PathBuf, CliError> {
     while fs::symlink_metadata(existing).is_err() {
         existing = existing.parent().ok_or_else(|| refuse("has no existing parent"))?;
     }
-    let remainder = path.strip_prefix(existing).map_err(CliError::internal)?;
+    let remainder = path.strip_prefix(existing).map_err(CaptureError::internal)?;
     let mut resolved = fs::canonicalize(existing).map_err(|_| refuse("goes through a dangling symlink"))?;
     if !remainder.as_os_str().is_empty() {
         resolved.push(remainder);
@@ -84,7 +90,7 @@ fn confine(workspace: &Path, path: &Path) -> Result<PathBuf, CliError> {
 
 /// An existing directory is usable when it is empty, or when `boss capture`
 /// wrote it for one of `request_ids`. Anything else might not be ours to touch.
-fn check_reusable(dir: &Path, request_ids: &[&str]) -> Result<(), CliError> {
+fn check_reusable(dir: &Path, request_ids: &[&str]) -> Result<(), CaptureError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -98,7 +104,7 @@ fn check_reusable(dir: &Path, request_ids: &[&str]) -> Result<(), CliError> {
     let names: Vec<_> = entries
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<io::Result<_>>()
-        .map_err(CliError::internal)?;
+        .map_err(CaptureError::internal)?;
     if names.is_empty() {
         return Ok(());
     }
@@ -125,7 +131,7 @@ fn check_reusable(dir: &Path, request_ids: &[&str]) -> Result<(), CliError> {
 }
 
 /// Create (or adopt) the directory: owner-only and ignored by version control.
-pub(crate) fn prepare(workspace: &Path, dir: &Path, request_ids: &[&str]) -> Result<(), CliError> {
+pub fn prepare(workspace: &Path, dir: &Path, request_ids: &[&str]) -> Result<(), CaptureError> {
     let io_error = |error: io::Error| {
         fail(
             EXIT_INCOMPLETE,
@@ -168,7 +174,7 @@ fn replace(dir: &Path, name: &str, content: &[u8]) -> io::Result<()> {
 }
 
 /// The id of an earlier local attempt at `after_unavailable` recorded in `dir`.
-pub(crate) fn previous_attempt(dir: &Path, after_unavailable: &str) -> Option<String> {
+pub fn previous_attempt(dir: &Path, after_unavailable: &str) -> Option<String> {
     let manifest = read_manifest(dir)?;
     if manifest["requested"]["after_unavailable"].as_str() != Some(after_unavailable) {
         return None;
@@ -180,7 +186,7 @@ pub(crate) fn previous_attempt(dir: &Path, after_unavailable: &str) -> Option<St
 
 /// Move an earlier attempt's files among `names` into `previous-<id>/`, so the
 /// retry can publish its own without overwriting or losing them.
-pub(crate) fn set_aside(dir: &Path, id: &str, names: &[String]) -> Result<(), CliError> {
+pub fn set_aside(dir: &Path, id: &str, names: &[String]) -> Result<(), CaptureError> {
     let aside = dir.join(format!("previous-{id}"));
     for name in names {
         let from = dir.join(name);
@@ -199,24 +205,33 @@ pub(crate) fn set_aside(dir: &Path, id: &str, names: &[String]) -> Result<(), Cl
     Ok(())
 }
 
-pub(crate) fn read_manifest(dir: &Path) -> Option<Value> {
+pub fn read_manifest(dir: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(dir.join(MANIFEST)).ok()?).ok()
 }
 
-pub(crate) fn write_manifest(dir: &Path, manifest: &Value) -> Result<(), CliError> {
-    let content = serde_json::to_vec_pretty(manifest).map_err(CliError::internal)?;
+pub fn write_manifest(dir: &Path, manifest: &Value) -> Result<(), CaptureError> {
+    let content = serde_json::to_vec_pretty(manifest).map_err(CaptureError::internal)?;
     replace(dir, MANIFEST, &content).map_err(|error| fail(EXIT_INCOMPLETE, format!("cannot write {MANIFEST}: {error}")))
 }
 
+/// Format the `boss capture wait` recovery command, including `--out-dir` when
+/// a custom output directory was used.
+pub fn wait_command(request_id: &str, custom_out_dir: Option<&Path>) -> String {
+    match custom_out_dir {
+        Some(path) => format!("boss capture wait {request_id} --out-dir {}", path.display()),
+        None => format!("boss capture wait {request_id}"),
+    }
+}
+
 /// One file being received.
-pub(crate) struct Partial {
+pub struct Partial {
     file: NamedTempFile,
     target: PathBuf,
 }
 
 impl Partial {
     /// `name` must be a plain file name that is not one of this command's own.
-    pub(crate) fn begin(dir: &Path, name: &str) -> Result<Self, CliError> {
+    pub fn begin(dir: &Path, name: &str) -> Result<Self, CaptureError> {
         let plain = !name.is_empty()
             && !name.starts_with('.')
             && !name.contains(['/', '\\', ':', '\0'])
@@ -231,7 +246,7 @@ impl Partial {
         Ok(Self { file, target })
     }
 
-    pub(crate) fn write(&mut self, bytes: &[u8]) -> Result<(), CliError> {
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), CaptureError> {
         self.file.write_all(bytes).map_err(|error| {
             fail(
                 EXIT_INCOMPLETE,
@@ -241,7 +256,7 @@ impl Partial {
     }
 
     /// Verify what reached disk against `expected`, then give it its name.
-    pub(crate) fn publish(self, expected: &CaptureArtifact) -> Result<Published, CliError> {
+    pub fn publish(self, expected: &CaptureArtifact) -> Result<Published, CaptureError> {
         let (partial, target) = (self.file.path(), &self.target);
         let io_error = |error: io::Error| fail(EXIT_INCOMPLETE, format!("cannot save {}: {error}", target.display()));
         self.file.as_file().sync_all().map_err(io_error)?;
@@ -289,20 +304,22 @@ impl Partial {
 }
 
 /// Download one listed artifact through the engine, saving it as `save_as`.
-pub(crate) async fn fetch(
-    client: &mut WorkerClient,
+pub async fn fetch<C: ResultChunkClient>(
+    client: &mut C,
     run_id: &str,
     request_id: &str,
     artifact: &CaptureArtifact,
     dir: &Path,
     save_as: &str,
-) -> Result<Published, CliError> {
+    custom_out_dir: Option<&Path>,
+) -> Result<Published, CaptureError> {
     let broken = |why: String| {
         fail(
             EXIT_INCOMPLETE,
             format!(
-                "transfer of {} failed: {why}. Retry with `boss capture wait {request_id}`",
-                artifact.name
+                "transfer of {} failed: {why}. Retry with `{}`",
+                artifact.name,
+                wait_command(request_id, custom_out_dir)
             ),
         )
     };
@@ -363,10 +380,19 @@ mod tests {
             .build()
     }
 
-    fn receive(dir: &Path, expected: &CaptureArtifact, content: &[u8]) -> Result<Published, CliError> {
+    fn receive(dir: &Path, expected: &CaptureArtifact, content: &[u8]) -> Result<Published, CaptureError> {
         let mut partial = Partial::begin(dir, &expected.name)?;
         partial.write(content)?;
         partial.publish(expected)
+    }
+
+    #[test]
+    fn wait_command_includes_custom_out_dir() {
+        assert_eq!(wait_command("abc", None), "boss capture wait abc");
+        assert_eq!(
+            wait_command("abc", Some(Path::new("custom/shots"))),
+            "boss capture wait abc --out-dir custom/shots"
+        );
     }
 
     #[test]

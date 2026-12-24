@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use crate::v1::{PinnedSource, SourceEntry, source_entry::Change};
 
 pub const MAX_SOURCE_ENTRIES: usize = 10_000;
+/// Largest encoded source manifest the service accepts.
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 /// Largest total of changed file bytes one overlay may carry.
 pub const MAX_OVERLAY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LINK_BYTES: usize = 1024;
