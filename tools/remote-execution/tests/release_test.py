@@ -175,6 +175,31 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
             bundle.verify(release)
 
+    def test_runtime_bundle_imports_worker_identity_without_source_tree(self):
+        code = (
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import install\n"
+            "import hub_install\n"
+            "print('runtime imports ok')\n"
+        )
+        for platform in ("darwin-arm64", "linux-x86_64"):
+            with self.subTest(platform=platform):
+                _, release = self.package(
+                    platform=platform,
+                    destination=self.root / f"release-{platform}",
+                )
+                manifest = bundle.verify(release)
+                self.assertIn("runtime/worker_identity.py", manifest["files"])
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", code, str(release / "runtime")],
+                    cwd=self.root,
+                    check=True,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertIn("runtime imports ok", result.stdout)
+
     def staged_release(self, host, version, content):
         release = Path(host["home"]) / "nativelink/releases" / version
         _, release = self.package(version=version, content=content, destination=release,

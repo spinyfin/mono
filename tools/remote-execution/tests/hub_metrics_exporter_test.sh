@@ -604,13 +604,12 @@ try:
     assert f"nativelink_hub_connected_workers {static_count - 1}\n" in r_mis, r_mis
     assert "nativelink_hub_unexpected_workers 1\n" in r_mis, r_mis
 
-    # 6. NL_HEALTH_EPHEMERAL_SPECS (rendered into hub.env) enforces OSFamily, slot drift,
-    #    and seeded (os, spot)=0 series without requiring NL_FLEET_HOSTS_JSON.
+    # 6. NL_HEALTH_EPHEMERAL_SPECS (rendered into hub.env) enforces OSFamily,
+    #    slot drift, and seeded (os, spot)=0 series.
     os.environ["NL_HEALTH_EXPECTED_WORKERS"] = str(static_count)
     os.environ["NL_HEALTH_STATIC_WORKERS"] = ",".join(static_names)
     os.environ["NL_HEALTH_EPHEMERAL_WORKERS"] = "az-spot-1,az-spot-2"
     os.environ["NL_HEALTH_EPHEMERAL_SPECS"] = "az-spot-1:linux-x86_64:16,az-spot-2:linux-x86_64:16"
-    os.environ.pop("NL_FLEET_HOSTS_JSON", None)
     r_spec_static = mod.render_workers(static_payload)
     assert "nativelink_pool_worker_slots_by_tier{os=\"linux\",tier=\"spot\"} 0\n" in r_spec_static, r_spec_static
     r_spec_wrong_os = mod.render_workers(static_payload + [make_spot_worker("az-spot-1", idx=403, osf="macos")])
@@ -623,32 +622,6 @@ try:
     r_spec_mismatch = mod.render_workers(static_payload + [spot1])
     assert "nativelink_hub_unexpected_workers 0\n" not in r_spec_mismatch, r_spec_mismatch
     os.environ.pop("NL_HEALTH_EPHEMERAL_SPECS", None)
-
-    # 6b. NL_FLEET_HOSTS_JSON derives expected static & ephemeral identities without env CSVs.
-    with tempfile.TemporaryDirectory() as ftmp:
-        fhosts = Path(ftmp) / "hosts.json"
-        custom_doc = dict(fleet_doc, ephemeral_hosts=[
-            {"name": "az-spot-1", "platform": "linux-x86_64", "tier": "spot", "slots": 16}
-        ])
-        fhosts.write_text(json.dumps(custom_doc))
-        os.environ.pop("NL_HEALTH_EXPECTED_WORKERS", None)
-        os.environ.pop("NL_HEALTH_STATIC_WORKERS", None)
-        os.environ.pop("NL_HEALTH_EPHEMERAL_WORKERS", None)
-        os.environ["NL_FLEET_HOSTS_JSON"] = str(fhosts)
-        r_file_static = mod.render_workers(static_payload)
-        assert "nativelink_pool_worker_slots_by_tier{os=\"linux\",tier=\"spot\"} 0\n" in r_file_static, r_file_static
-        r_file = mod.render_workers(static_payload + [spot1])
-        assert f"nativelink_hub_expected_workers {static_count}\n" in r_file, r_file
-        assert f"nativelink_hub_connected_workers {static_count}\n" in r_file, r_file
-        assert "nativelink_hub_ephemeral_connected_workers 1\n" in r_file, r_file
-        wrong_os = make_spot_worker("az-spot-1", idx=401, osf="macos")
-        r_os = mod.render_workers(static_payload + [wrong_os])
-        assert "nativelink_hub_unexpected_workers 1\n" in r_os, r_os
-        assert "nativelink_hub_ephemeral_connected_workers 0\n" in r_os, r_os
-        slot_drift = make_spot_worker("az-spot-1", idx=402, slots=8)
-        r_slots = mod.render_workers(static_payload + [slot_drift])
-        assert "nativelink_hub_unexpected_workers 1\n" in r_slots, r_slots
-        os.environ.pop("NL_FLEET_HOSTS_JSON", None)
 
     # Empty static list with an ephemeral list is config_ok=False.
     os.environ["NL_HEALTH_EXPECTED_WORKERS"] = str(static_count)

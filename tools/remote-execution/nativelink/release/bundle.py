@@ -103,6 +103,9 @@ def pack(repo, binaries, output, version, platform):
         for path in (source / "release").glob("*.py"):
             (root / "runtime").mkdir(exist_ok=True)
             shutil.copy2(path, root / "runtime" / path.name)
+        # runtime/install.py imports worker_identity from its own directory;
+        # the hub copy under hub/ is a separate deploy artifact.
+        shutil.copy2(source / "worker_identity.py", root / "runtime" / "worker_identity.py")
         shutil.copy2(source / "release/hosts.json", root / "hosts.json")
         (root / "signer").mkdir()
         for name in ("sign-boss-app.sh", "sign-standalone-tool.sh"):

@@ -244,14 +244,13 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
         config.hub_config(rollback_hub, hub_json5_text=self.hub_json5_text, fleet=validated)
         self.assertFalse(config.ephemeral_workers_enabled(env={}, hub=rollback_hub))
 
-        # Ephemeral workers without a static list fail closed (unknown legacy
-        # workers must not be counted as required static capacity).
-        eph_only = copy.deepcopy(self.prod_hub)
-        eph_only["ephemeral_workers"] = ["az-spot-1"]
-        with self.assertRaisesRegex(ValueError, "non-empty static"):
-            config.hub_config(eph_only, hub_json5_text=self.hub_json5_text)
-        with self.assertRaisesRegex(ValueError, "non-empty static"):
-            config.render_hub_env(eph_only, hub_json5_text=self.hub_json5_text)
+        # Retired hub.json identity keys are rejected: hosts.json is the single
+        # source for static and elastic worker identities.
+        for key in ("static_workers", "ephemeral_workers"):
+            legacy = copy.deepcopy(self.prod_hub)
+            legacy[key] = ["az-spot-1"]
+            with self.assertRaisesRegex(ValueError, "no longer supported"):
+                config.hub_config(legacy, hub_json5_text=self.hub_json5_text)
 
     def test_fleet_ready_across_static_optional_scale_in_and_static_loss(self):
         hosts = copy.deepcopy(self.prod_fleet["hosts"])

@@ -692,7 +692,10 @@ fi
 if [[ "$hub_has_zstd" == 1 ]]; then
   copy_if_changed "$REPO/hub.json5" "$NL/hub.json5" 644
 fi
-copy_if_changed "$REPO/worker_identity.py" "$NL/worker_identity.py" 644
+identity_changed=0
+if ! [[ -e "$NL/worker_identity.py" ]] || ! cmp -s "$REPO/worker_identity.py" "$NL/worker_identity.py"; then
+  identity_changed=1
+fi
 copy_if_changed "$REPO/hub-health.sh" "$NL/hub-health.sh" 755
 copy_if_changed "$REPO/hub-textfile-metrics.sh" "$NL/hub-textfile-metrics.sh" 755
 copy_if_changed "$REPO/nativelink-macos-hub-health.service" "$USER_UNIT/nativelink-macos-hub-health.service" 644
@@ -702,12 +705,26 @@ sudo_copy_if_changed "$REPO/nativelink-macos-hub.service" /etc/systemd/system/na
 sudo_copy_if_changed "$REPO/nativelink-hub-textfile.service" /etc/systemd/system/nativelink-hub-textfile.service 644
 sudo_copy_if_changed "$REPO/nativelink-hub-textfile.timer" /etc/systemd/system/nativelink-hub-textfile.timer 644
 
-if [[ "$hub_has_zstd" != 1 ]] || { [[ -e "$NL/worker-slots-exporter.py" ]] && cmp -s "$REPO/worker-slots-exporter.py" "$NL/worker-slots-exporter.py" && [[ -e "$NL/worker_identity.py" ]] && cmp -s "$REPO/worker_identity.py" "$NL/worker_identity.py"; }; then
-  :
-else
-  install -m 755 "$REPO/worker-slots-exporter.py" "$NL/worker-slots-exporter.py"
+if [[ "$hub_has_zstd" == 1 ]]; then
+  exporter_changed=0
+  if ! [[ -e "$NL/worker-slots-exporter.py" ]] || ! cmp -s "$REPO/worker-slots-exporter.py" "$NL/worker-slots-exporter.py"; then
+    exporter_changed=1
+  fi
+  if ((exporter_changed)); then
+    install -m 755 "$REPO/worker-slots-exporter.py" "$NL/worker-slots-exporter.py"
+  fi
+  if ((identity_changed)); then
+    install -m 644 "$REPO/worker_identity.py" "$NL/worker_identity.py"
+  fi
+  # The long-running exporter imports worker_identity.py, so either file
+  # changing requires a restart to load the new classification code.
+  if ((exporter_changed || identity_changed)); then
+    systemctl --user restart nativelink-worker-slots-exporter.service
+  fi
+elif ((identity_changed)); then
+  # hub-health.sh reads worker_identity.py on every run even when the
+  # exporter is skipped because the installed binary cannot serve zstd.
   install -m 644 "$REPO/worker_identity.py" "$NL/worker_identity.py"
-  systemctl --user restart nativelink-worker-slots-exporter.service
 fi
 
 systemctl --user daemon-reload
