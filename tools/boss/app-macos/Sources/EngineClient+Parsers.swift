@@ -1041,7 +1041,8 @@ extension EngineClient {
             closedAtMs: parseCoordinatorUInt64(payload["closed_at"]),
             closeReason: payload["close_reason"] as? String,
             productIds: (payload["product_ids"] as? [Any] ?? []).compactMap { $0 as? String },
-            links: links
+            links: links,
+            awaitingOwnerReply: payload["awaiting_owner_reply"] as? Bool ?? false
         )
     }
 

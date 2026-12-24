@@ -216,7 +216,7 @@ CREATE TABLE coordinator_threads (
     primary_product_id  TEXT NOT NULL REFERENCES products(id),
     product_source      TEXT NOT NULL,                 -- 'explicit' | 'ambient_selection'
     title               TEXT NOT NULL,
-    title_source        TEXT NOT NULL,                 -- 'seed' | 'work_item' | 'utility_refined' | 'manual'
+    title_source        TEXT NOT NULL,                 -- 'seed' | 'topic' | 'work_item' | 'utility_refined' | 'manual'
     status_line         TEXT NOT NULL DEFAULT '',
     status              TEXT NOT NULL,                 -- 'active' | 'reported' | 'resolved' | 'closed' | 'expired'
     creation_trigger    TEXT NOT NULL,                 -- 'subagent' | 'work_item' | 'followup' | 'ongoing_effort' | 'manual'
@@ -310,7 +310,7 @@ When a human-initiated root turn completes with no thread attached by Tier 1 (an
 - `attach_existing { thread_ids }` (`confidence >= 0.75`) — attaches natural-language continuations without explicit IDs (for instance, _"Yes, go with option B"_).
 - `promote_followup { prior_turn_uids, linked_work_item_ids, product_id, title, status_line }` (`confidence >= 0.75`, **Trigger 2**) — promotes a follow-up on an earlier one-shot question or batch-filed chore (`creation_trigger = 'followup'`), retroactively tagging `prior_turn_uids` + the current turn. A promoted thread with no filing of its own stays open even if the item it discusses was filed earlier.
 - `promote_ongoing_effort { prior_turn_uids, product_id, title, status_line }` (`confidence >= 0.80`, **Trigger 3b**, sequenced in the ongoing-effort slice) — promotes a sustained pre-project or unlinked technical effort when the current turn + $\ge 2$ prior substantive turns ($\ge 3$ turns total spanning $\ge 30$ minutes or $\ge 2$ sessions) coordinate on the same specific topic.
-- **One-time title refinement:** Polishes generic `'seed'` subagent labels (`"Agent"`, `"Explore"`) once into a 3–6 word noun phrase (`title_source = 'utility_refined'`), never renaming settled titles and degrading cleanly if API credentials are absent.
+- **One-time title refinement:** Polishes leftover generic `'seed'` labels (`"Agent"`, `"Explore"`) once into a short noun phrase from the owner's words (`title_source = 'utility_refined'`), never renaming settled `'topic'`, `'work_item'`, `'utility_refined'`, or `'manual'` titles and degrading cleanly if API credentials are absent. New threads are named from the owner's words (or the full work-item/agent fallback) when they are first shown.
 
 #### One topic, one thread
 
@@ -340,7 +340,8 @@ This trigger is not built. If it is, the rules in [One thread per request](#one-
 
 ### Thread naming, live status line, and product scoping
 
-- **Title stability (`title`, <= 48 chars):** Seeded synchronously from project/work-item `name` (`title_source = 'work_item'`), subagent name/prompt (`'seed'`), classifier noun phrase (`'utility_refined'`), or CLI (`'manual'`). Once `title_source` is `'work_item'`, `'utility_refined'`, or `'manual'`, automatic turns never rename the thread.
+- **Title (`title`, stored in full):** A thread is named after the topic of the conversation, as a short noun phrase using the owner's own words where possible (`title_source = 'topic'`). It does not take the title of a work item filed from it. If no topic name can be generated, fall back to the full work-item or agent name (`title_source = 'work_item'`). Classifier noun phrases (`'utility_refined'`) and CLI renames (`'manual'`) are the other settled sources. Once a name has been shown, automatic turns never rename the thread; only an explicit rename does. Do not cut the stored title at a fixed character count — the pane row truncates with an ellipsis.
+- **Pane order:** Open threads are listed in three groups, applied on first load and on every update, newest activity first (id descending on ties) within each group: (1) the coordinator asked the owner something in chat and is waiting for the reply (`awaiting_owner_reply`; not work-item question cards, which the board shows), (2) running threads, (3) finished threads with an unread result. Remaining reported threads follow. This extends the rule that active threads come before completed ones.
 - **Live status line (`status_line`, <= 80 chars):**
   1. Open human blocker: `"Needs attention · <short-id> question open"`.
   2. Running subagents: `"Agent running · <agent.name>"` (or `"N agents running"`).
@@ -396,7 +397,7 @@ Passive session awareness:
   - `ListThreads { product_id: Option<String>, include_closed: bool, search: Option<String> }`
   - `CloseThread { thread_id: String }`, `ReopenThread { thread_id: String }`, `MarkThreadSeen { thread_id: Option<String>, seen_ts_ms: u64 }`
   - `CoordinatorChatFetchOutcome` adds `threads: Vec<CoordinatorThreadSummary>` and `item_threads: Vec<CoordinatorChatItemThreadTags>`; `CoordinatorChatTopicUpdate` adds `Threads { upserted, removed_ids, item_threads, threads_enabled }`.
-- **Top Threads pane (`CoordinatorThreadsPane.swift`):** Zero-height `EmptyView` when empty (24 pt `"No active threads · Closed (N)"` bar when only closed threads exist); capped at 3.5 visible rows (~132 pt) with internal scroll; status glyph (running spinner, orange `Needs attention`, green `reported` unread check, ongoing-effort project glyph), `title`, optional `+ <other-slug>` pill, `status_line`, clickable Kanban `RevealWorkItem` chip, `×` close button, and `"Closed"` search/reopen popover.
+- **Top Threads pane (`CoordinatorThreadsPane.swift`):** Zero-height `EmptyView` when empty (24 pt `"No active threads · Closed (N)"` bar when only closed threads exist); capped at 3.5 visible rows (~132 pt) with internal scroll; order is awaiting a chat reply, then running, then unread results; status glyph (question mark while waiting for a chat reply, running spinner, orange board `Needs attention`, green `reported` unread check, ongoing-effort project glyph), full `title` truncated with an ellipsis in the row, optional `+ <other-slug>` pill, `status_line`, clickable Kanban `RevealWorkItem` chip, `×` close button, and `"Closed"` search/reopen popover.
 - **Cross-session scroll-back, inline `M:N` pills, and scroll/permission safety:** Clicking a thread row or message pill filters `transcriptItems` across perpetual cross-session history (`FetchHistory { thread_id }`) and live items with session-boundary dividers; `"Show in full chat"` clears the filter anchored at `item_uid`; off-filter incoming items/deltas do not bump `scrollVersion`; and off-filter `WaitingForPermission` renders a sticky orange jump banner above the composer.
 
 ### Kill switches

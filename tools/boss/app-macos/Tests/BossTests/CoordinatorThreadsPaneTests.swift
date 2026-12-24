@@ -60,7 +60,8 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
         reportedAt: UInt64? = nil,
         lastSeenAt: UInt64? = nil,
         updatedAt: UInt64 = 0,
-        closedAt: UInt64? = nil
+        closedAt: UInt64? = nil,
+        awaitingOwnerReply: Bool = false
     ) -> CoordinatorThreadSummary {
         CoordinatorThreadSummary(
             id: id,
@@ -74,7 +75,8 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
             lastSeenAtMs: lastSeenAt,
             closedAtMs: closedAt,
             productIds: products.isEmpty ? [product] : products,
-            links: links
+            links: links,
+            awaitingOwnerReply: awaitingOwnerReply
         )
     }
 
@@ -128,6 +130,14 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
         XCTAssertEqual(decoded.links.map(\.kind), [.project, .subagent])
         XCTAssertTrue(decoded.needsAttention)
         XCTAssertTrue(decoded.hasUnreadReport)
+        XCTAssertFalse(decoded.awaitingOwnerReply)
+
+        let awaiting = try XCTUnwrap(client.parseCoordinatorThreadSummary([
+            "id": "thr_ask", "primary_product_id": "prod_a", "title": "Retry policy",
+            "status": "active", "awaiting_owner_reply": true,
+        ]))
+        XCTAssertTrue(awaiting.awaitingOwnerReply)
+        XCTAssertEqual(awaiting.paneGroup, 0)
         XCTAssertEqual(decoded.revealTargets.map(\.targetId), ["proj_1"])
 
         let update = try XCTUnwrap(client.parseCoordinatorChatTopicUpdate([
@@ -201,59 +211,75 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
 
     // MARK: - Ordering
 
-    func testActiveThreadsGroupAboveCompletedIncludingUnreadResults() {
-        let (model, _) = makeModel()
-        model.setSelectedProduct("prod_a")
-        model.applyList(
-            threads: [
-                thread("active_new", status: .active, activity: 400),
-                thread("reported_unread", status: .reported, statusLine: "Result reported in chat", activity: 300, reportedAt: 300),
-                thread("active_old", status: .active, activity: 200),
-                thread("reported_read", status: .reported, activity: 100, reportedAt: 100, lastSeenAt: 100),
-                thread("reported_newest", status: .reported, activity: 500, reportedAt: 500),
-            ],
-            threadsEnabled: true,
-            requestId: nil
+    func testEveryPairOfGroupsKeepsWaitingThenRunningThenUnread() {
+        let waiting = thread("ask", status: .active, activity: 100, awaitingOwnerReply: true)
+        let running = thread("run", status: .active, activity: 900)
+        let unread = thread("unread", status: .reported, activity: 800, reportedAt: 800)
+        let read = thread("read", status: .reported, activity: 700, reportedAt: 700, lastSeenAt: 700)
+        let boardQuestion = thread(
+            "board", status: .active, statusLine: "Needs attention · question open", activity: 500
         )
+
+        func ids(_ threads: [CoordinatorThreadSummary]) -> [String] {
+            let (model, _) = makeModel()
+            model.setSelectedProduct("prod_a")
+            model.applyList(threads: threads, threadsEnabled: true, requestId: nil)
+            return model.visibleThreads.map(\.id)
+        }
+
+        XCTAssertEqual(ids([running, waiting]), ["ask", "run"], "waiting vs running")
+        XCTAssertEqual(ids([unread, waiting]), ["ask", "unread"], "waiting vs unread")
+        XCTAssertEqual(ids([unread, running]), ["run", "unread"], "running vs unread")
+        XCTAssertEqual(ids([read, waiting]), ["ask", "read"], "waiting vs read result")
+        XCTAssertEqual(ids([read, running]), ["run", "read"], "running vs read result")
+        XCTAssertEqual(ids([read, unread]), ["unread", "read"], "unread vs read result")
         XCTAssertEqual(
-            model.visibleThreads.map(\.id),
-            ["active_new", "active_old", "reported_newest", "reported_unread", "reported_read"]
+            ids([boardQuestion, waiting, running, unread, read]),
+            ["ask", "run", "board", "unread", "read"],
+            "a board question card does not jump ahead of a chat reply the owner owes"
         )
-        XCTAssertTrue(model.visibleThreads.first { $0.id == "reported_unread" }?.hasUnreadReport == true)
     }
 
     func testOrderingAppliesOnInitialLoadAndLifecycleTransitions() {
         let (model, _) = makeModel()
         model.setSelectedProduct("prod_a")
-        // Initial load via Fetch overlay
         model.applyFetch(
             threads: [
-                thread("a", status: .active, activity: 400),
-                thread("b", status: .reported, statusLine: "Result reported in chat", activity: 300, reportedAt: 300),
-                thread("c", status: .active, activity: 200),
-                thread("d", status: .reported, activity: 100, reportedAt: 100, lastSeenAt: 100),
+                thread("run", status: .active, activity: 400),
+                thread("unread", status: .reported, activity: 300, reportedAt: 300),
+                thread("ask", status: .active, activity: 200, awaitingOwnerReply: true),
+                thread("read", status: .reported, activity: 100, reportedAt: 100, lastSeenAt: 100),
             ],
             itemThreads: []
         )
-        XCTAssertEqual(model.visibleThreads.map(\.id), ["a", "c", "b", "d"])
+        XCTAssertEqual(model.visibleThreads.map(\.id), ["ask", "run", "unread", "read"])
 
-        // Transition: active -> reported drops "a" below active "c", above older reported "b" and "d".
+        // The owner replied: waiting -> running, still above unread.
         model.applyUpdate(
-            upserted: [thread("a", status: .reported, statusLine: "Result reported in chat", activity: 400, reportedAt: 400)],
+            upserted: [thread("ask", status: .active, activity: 200)],
             removedIds: [],
             itemThreads: [],
             threadsEnabled: true
         )
-        XCTAssertEqual(model.visibleThreads.map(\.id), ["c", "a", "b", "d"])
+        XCTAssertEqual(model.visibleThreads.map(\.id), ["run", "ask", "unread", "read"])
 
-        // Transition: reported -> active moves "d" back into the active group, ordered by activity.
+        // Running finishes with an unread result.
         model.applyUpdate(
-            upserted: [thread("d", status: .active, activity: 100)],
+            upserted: [thread("run", status: .reported, activity: 400, reportedAt: 400)],
             removedIds: [],
             itemThreads: [],
             threadsEnabled: true
         )
-        XCTAssertEqual(model.visibleThreads.map(\.id), ["c", "d", "a", "b"])
+        XCTAssertEqual(model.visibleThreads.map(\.id), ["ask", "run", "unread", "read"])
+
+        // Coordinator asks again on the older running thread.
+        model.applyUpdate(
+            upserted: [thread("ask", status: .active, activity: 200, awaitingOwnerReply: true)],
+            removedIds: [],
+            itemThreads: [],
+            threadsEnabled: true
+        )
+        XCTAssertEqual(model.visibleThreads.map(\.id), ["ask", "run", "unread", "read"])
     }
 
     func testOrderingTiesBreakByIdDescendingWithinEachGroup() {
@@ -261,16 +287,21 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
         model.setSelectedProduct("prod_a")
         model.applyUpdate(
             upserted: [
-                thread("rep_a", status: .reported, activity: 100, reportedAt: 100),
-                thread("act_a", status: .active, activity: 100),
-                thread("rep_b", status: .reported, activity: 100, reportedAt: 100),
-                thread("act_b", status: .active, activity: 100),
+                thread("unread_a", status: .reported, activity: 100, reportedAt: 100),
+                thread("run_a", status: .active, activity: 100),
+                thread("unread_b", status: .reported, activity: 100, reportedAt: 100),
+                thread("run_b", status: .active, activity: 100),
+                thread("ask_a", status: .active, activity: 100, awaitingOwnerReply: true),
+                thread("ask_b", status: .active, activity: 100, awaitingOwnerReply: true),
             ],
             removedIds: [],
             itemThreads: [],
             threadsEnabled: true
         )
-        XCTAssertEqual(model.visibleThreads.map(\.id), ["act_b", "act_a", "rep_b", "rep_a"])
+        XCTAssertEqual(
+            model.visibleThreads.map(\.id),
+            ["ask_b", "ask_a", "run_b", "run_a", "unread_b", "unread_a"]
+        )
     }
 
     func testOrderingUsesAuthoritativeStatusNotStatusLineOrUnread() {
@@ -280,12 +311,31 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
             upserted: [
                 thread("looks_done", status: .active, statusLine: "Result reported in chat", activity: 100),
                 thread("looks_running", status: .reported, statusLine: "Running · claude", activity: 900, reportedAt: 900),
+                thread(
+                    "looks_waiting",
+                    status: .active,
+                    statusLine: "Waiting for a reply",
+                    activity: 50
+                ),
             ],
             removedIds: [],
             itemThreads: [],
             threadsEnabled: true
         )
-        XCTAssertEqual(model.visibleThreads.map(\.id), ["looks_done", "looks_running"])
+        XCTAssertEqual(model.visibleThreads.map(\.id), ["looks_done", "looks_waiting", "looks_running"])
+    }
+
+    func testATitleLongerThanFortyEightCharactersIsKeptInFull() {
+        let (model, _) = makeModel()
+        model.setSelectedProduct("prod_a")
+        let title = "NativeLink worker rollout: skip only when a newer build is healthy"
+        XCTAssertGreaterThan(title.count, 48)
+        model.applyList(
+            threads: [thread("long", title: title, status: .active, activity: 100)],
+            threadsEnabled: true,
+            requestId: nil
+        )
+        XCTAssertEqual(model.visibleThreads.first?.title, title)
     }
 
     // MARK: - Product scoping

@@ -34,8 +34,6 @@ use boss_engine_utility_model::{UtilityAttribution, UtilityCall};
 
 /// Minimum confidence for an attach or promote decision to be acted on.
 pub const MIN_CONFIDENCE: f64 = 0.75;
-/// Longest thread title the engine stores.
-pub const MAX_TITLE_CHARS: usize = 48;
 /// Longest thread status line the engine stores.
 pub const MAX_STATUS_LINE_CHARS: usize = 80;
 /// Longest excerpt rendered into a prompt, per field.
@@ -205,18 +203,16 @@ Open or recently active threads:\n"
     fence_turn(&mut out, nonce, "NEWEST_OWNER", "NEWEST_REPLY", &input.current);
     let (open_request, open_action) = if input.allow_open_request {
         (
-            format!(
-                "- \"open_request\": the newest turn asks for something on a topic no listed thread or turn covers, and it is \
+            "- \"open_request\": the newest turn asks for something on a topic no listed thread or turn covers, and it is \
 still being worked out: the coordinator asked a question back, proposed a plan, or the two are discussing it. Never \
 use it for an answered question, a completed action, an acknowledgement, a status roundup, or a passing mention. \
-Give \"new_thread\" with a \"title\" (3 to 6 words, at most {MAX_TITLE_CHARS} characters) and a \"status_line\".\n\
+Give \"new_thread\" with a \"title\" (a short noun phrase using the owner's own words where possible) and a \"status_line\".\n\
 An \"attach_existing\" turn may also be a short answer to a question asked in a thread, or ask about or discuss the \
-work of a resolved thread.\n"
-            ),
+work of a resolved thread.\n",
             "|\"open_request\"",
         )
     } else {
-        (String::new(), "")
+        ("", "")
     };
     out.push_str(&format!(
         "\n\
@@ -228,7 +224,7 @@ is \"none\". Prefer \"none\" whenever you are unsure.\n\
 \"thread_ids\".\n\
 - \"promote_prior_turns\": the newest turn follows up on one or more of the listed turns that belong to no thread, for \
 example asking how a batch of chores filed earlier is going. Put those turn ids in \"prior_turn_uids\", and give \
-\"new_thread\" with a \"title\" (a noun phrase of 3 to 6 words, at most {MAX_TITLE_CHARS} characters) and a \
+\"new_thread\" with a \"title\" (a short noun phrase using the owner's own words where possible) and a \
 \"status_line\" (at most {MAX_STATUS_LINE_CHARS} characters) for the new thread.\n\
 {open_request}\
 \n\
@@ -259,12 +255,12 @@ Placeholder label:\n"
     for turn in excerpts {
         fence_turn(&mut out, nonce, "OWNER", "REPLY", turn);
     }
-    out.push_str(&format!(
-        "\nWrite a noun phrase of 3 to 6 words, at most {MAX_TITLE_CHARS} characters, that says what the thread is about. \
-No trailing punctuation.\n\
+    out.push_str(
+        "\nWrite a short noun phrase that says what the thread is about, using the owner's own words where they already name the topic. \
+Do not take the title of a work item filed from the conversation. No trailing punctuation. Do not cut the title mid-word.\n\
 \n\
-Respond with ONLY a JSON object, no explanation and no markdown fences, of the shape {{\"title\": \"...\"}}."
-    ));
+Respond with ONLY a JSON object, no explanation and no markdown fences, of the shape {\"title\": \"...\"}.",
+    );
     out
 }
 
@@ -330,15 +326,18 @@ fn json_object(text: &str) -> Result<&str, String> {
 }
 
 /// First line, whitespace collapsed, wrapping quotes and a trailing period
-/// removed, truncated to `max` characters.
-fn clean_line(raw: &str, max: usize) -> String {
+/// removed. `max` is `None` for titles, which are stored in full.
+fn clean_line(raw: &str, max: Option<usize>) -> String {
     let line = raw.lines().next().unwrap_or_default();
     let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = collapsed
         .trim_matches(|c| c == '"' || c == '\'' || c == '`')
         .trim_end_matches('.')
         .trim();
-    trimmed.chars().take(max).collect::<String>().trim_end().to_owned()
+    match max {
+        Some(max) => trimmed.chars().take(max).collect::<String>().trim_end().to_owned(),
+        None => trimmed.to_owned(),
+    }
 }
 
 /// Keep ids the prompt offered, once each, in reply order.
@@ -374,27 +373,27 @@ fn parse_followup_reply(text: &str, input: &FollowupInput) -> Result<FollowupDec
             if !confident || prior_turn_uids.is_empty() {
                 return Ok(FollowupDecision::None);
             }
-            let title = clean_line(&reply.new_thread.title, MAX_TITLE_CHARS);
+            let title = clean_line(&reply.new_thread.title, None);
             if title.is_empty() {
                 return Err("promote_prior_turns reply is missing a title".to_owned());
             }
             Ok(FollowupDecision::PromotePriorTurns {
                 prior_turn_uids,
                 title,
-                status_line: clean_line(&reply.new_thread.status_line, MAX_STATUS_LINE_CHARS),
+                status_line: clean_line(&reply.new_thread.status_line, Some(MAX_STATUS_LINE_CHARS)),
             })
         }
         "open_request" if input.allow_open_request => {
             if !confident {
                 return Ok(FollowupDecision::None);
             }
-            let title = clean_line(&reply.new_thread.title, MAX_TITLE_CHARS);
+            let title = clean_line(&reply.new_thread.title, None);
             if title.is_empty() {
                 return Err("open_request reply is missing a title".to_owned());
             }
             Ok(FollowupDecision::OpenRequest {
                 title,
-                status_line: clean_line(&reply.new_thread.status_line, MAX_STATUS_LINE_CHARS),
+                status_line: clean_line(&reply.new_thread.status_line, Some(MAX_STATUS_LINE_CHARS)),
             })
         }
         other => Err(format!("classifier returned unknown action: {other}")),
@@ -405,7 +404,7 @@ fn parse_title_reply(text: &str) -> Result<String, String> {
     let candidate = json_object(text)?;
     let reply: TitleReply = serde_json::from_str(candidate)
         .map_err(|err| format!("failed to parse title JSON reply: {err} (raw: {candidate})"))?;
-    let title = clean_line(&reply.title, MAX_TITLE_CHARS);
+    let title = clean_line(&reply.title, None);
     if title.is_empty() {
         return Err("title reply is empty".to_owned());
     }

@@ -18,6 +18,7 @@ mod memo;
 mod proof;
 mod questions;
 mod selectors;
+mod topic;
 mod work;
 pub use completion::reconcile_completed_agents;
 pub use grouping::{Combined, combine_duplicate_threads};
@@ -118,9 +119,10 @@ impl Reconciler {
                                 discussing: questions::owner_discussing(turn),
                                 activity_at,
                             },
+                            &turn.owner_excerpt,
                         )?
                     } else {
-                        legacy_mention(db, &entity, &turn.turn_uid, activity_at)?
+                        legacy_mention(db, &entity, &turn.turn_uid, activity_at, &turn.owner_excerpt)?
                     };
                     let Some(mention) = mention else {
                         continue;
@@ -170,7 +172,14 @@ impl Reconciler {
                 if self.topic_grouping {
                     conversation.extend(by_id(db.coordinator_turn_topic_threads(&turn.turn_uid)?));
                 }
-                for saved in filing::attach(db, &turn.turn_uid, &filed, conversation, activity_at)? {
+                for saved in filing::attach(
+                    db,
+                    &turn.turn_uid,
+                    &filed,
+                    conversation,
+                    activity_at,
+                    &turn.owner_excerpt,
+                )? {
                     attached.insert(saved.id.clone(), saved);
                 }
             } else if !filed.is_empty() {
@@ -206,6 +215,7 @@ impl Reconciler {
                             &format!("thr_work_{}", entity.link.target_id),
                             Trigger::WorkItem,
                             activity_at,
+                            &turn.owner_excerpt,
                         )]
                     };
                     for mut seed in seeds {
@@ -256,6 +266,11 @@ impl Reconciler {
                 if attached.is_empty()
                     && let Some((product, source)) = db.coordinator_turn_product(&turn.turn_uid)?
                 {
+                    let fallback = agents
+                        .first()
+                        .filter(|a| !a.name.trim().is_empty())
+                        .map_or("Background work", |a| a.name.as_str());
+                    let (title, title_source) = topic::named(&turn.owner_excerpt, fallback);
                     let seed = Thread::builder()
                         .id(format!("thr_agent_{generation}_{}", span.turn_id))
                         .primary_product_id(product)
@@ -264,15 +279,8 @@ impl Reconciler {
                         } else {
                             &source
                         })
-                        .title(
-                            agents
-                                .first()
-                                .filter(|a| !a.name.trim().is_empty())
-                                .map_or("Background work", |a| a.name.as_str())
-                                .chars()
-                                .take(48)
-                                .collect::<String>(),
-                        )
+                        .title(title)
+                        .title_source(title_source)
                         .creation_trigger(Trigger::Subagent)
                         .created_at(activity_at)
                         .updated_at(activity_at)
@@ -430,6 +438,7 @@ fn legacy_mention(
     entity: &selectors::Entity,
     turn_uid: &str,
     activity_at: i64,
+    owner: &str,
 ) -> Result<Option<filing::Mention>> {
     let candidates = db.coordinator_thread_candidates(&entity.link)?;
     let mut anchors = db.coordinator_latent_turns(&entity.link.target_id)?;
@@ -442,6 +451,7 @@ fn legacy_mention(
             &format!("thr_followup_{}", entity.link.target_id),
             Trigger::Followup,
             activity_at,
+            owner,
         )]
     } else {
         candidates

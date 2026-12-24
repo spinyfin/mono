@@ -106,9 +106,12 @@ impl WorkDb {
     }
 
     /// Threads under `product_id` (any of their products), or across all products
-    /// when it is `None`, newest activity first. Open threads are always listed;
-    /// `include_closed` adds closed ones, with `limit` applied to each group. Search
-    /// is a literal, case-insensitive substring of title/status.
+    /// when it is `None`. Open threads are listed awaiting a chat reply, then
+    /// running, then an unread result, newest activity first (id descending on
+    /// ties) within each group; remaining reported threads and closed threads
+    /// follow. Open threads are always listed; `include_closed` adds closed ones,
+    /// with `limit` applied to each group. Search is a literal, case-insensitive
+    /// substring of title/status.
     pub fn list_coordinator_threads(
         &self,
         product_id: Option<&str>,
@@ -138,7 +141,12 @@ impl WorkDb {
                 threads.push(read_thread(&tx, &id)?.context("listed thread missing")?);
             }
         }
-        threads.sort_by(|a, b| (b.last_activity_at, &b.id).cmp(&(a.last_activity_at, &a.id)));
+        threads.sort_by(|a, b| {
+            pane_group(a)
+                .cmp(&pane_group(b))
+                .then(b.last_activity_at.cmp(&a.last_activity_at))
+                .then(b.id.cmp(&a.id))
+        });
         Ok(threads)
     }
 
@@ -711,10 +719,42 @@ fn normalize_link(conn: &Connection, link: &CoordinatorThreadLink) -> Result<(Co
     Ok((link, project))
 }
 
+/// The coordinator asked in this open thread after the owner's last message in it.
+const AWAITS_OWNER: &str =
+    "status IN ('active','reported') AND COALESCE((SELECT MAX(CASE WHEN e.asks THEN h.started_at END)
+                 >= COALESCE(MAX(CASE WHEN e.operator THEN h.started_at END),0)
+             FROM coordinator_thread_items i
+             JOIN coordinator_history_turns h ON h.turn_uid=i.turn_uid
+             JOIN coordinator_turn_exchanges e ON e.turn_uid=i.turn_uid
+             WHERE i.thread_id=coordinator_threads.id AND i.tag_source!='engine_notice'),0)";
+
+/// Pane rank: awaiting a chat reply, then running, then an unread result.
+fn pane_group(thread: &CoordinatorThreadSummary) -> u8 {
+    if !matches!(
+        thread.status,
+        CoordinatorThreadStatus::Active | CoordinatorThreadStatus::Reported
+    ) {
+        return 4;
+    }
+    if thread.awaiting_owner_reply {
+        0
+    } else if thread.status == CoordinatorThreadStatus::Active {
+        1
+    } else if thread.status == CoordinatorThreadStatus::Reported {
+        let unread = match (thread.last_seen_at, thread.reported_at) {
+            (Some(seen), Some(reported)) => seen < reported,
+            (seen, _) => seen.is_none(),
+        };
+        if unread { 2 } else { 3 }
+    } else {
+        4
+    }
+}
+
 fn read_thread(conn: &Connection, id: &str) -> Result<Option<CoordinatorThreadSummary>> {
     let mut thread = conn
         .query_row(
-            &format!("SELECT {COLUMNS} FROM coordinator_threads WHERE id=?1"),
+            &format!("SELECT {COLUMNS}, ({AWAITS_OWNER}) FROM coordinator_threads WHERE id=?1"),
             [id],
             |r| {
                 Ok(CoordinatorThreadSummary {
@@ -743,6 +783,7 @@ fn read_thread(conn: &Connection, id: &str) -> Result<Option<CoordinatorThreadSu
                     close_reason: r.get(19)?,
                     product_ids: Vec::new(),
                     links: Vec::new(),
+                    awaiting_owner_reply: r.get(20)?,
                 })
             },
         )

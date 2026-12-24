@@ -73,6 +73,7 @@ pub(super) fn mention(
     entity: &selectors::Entity,
     turn_uid: &str,
     turn: MentionTurn,
+    owner: &str,
 ) -> Result<Option<Mention>> {
     let mut candidates = db.coordinator_thread_candidates(&entity.link)?;
     let mut anchors = vec![turn_uid.to_owned()];
@@ -114,6 +115,7 @@ pub(super) fn mention(
             &format!("thr_followup_{}", entity.link.target_id),
             Trigger::Followup,
             turn.activity_at,
+            owner,
         )],
         anchors,
         reopen: true,
@@ -129,6 +131,7 @@ pub(super) fn attach(
     filed: &BTreeMap<String, Filed>,
     conversation: BTreeMap<String, Thread>,
     activity_at: i64,
+    owner: &str,
 ) -> Result<Vec<Thread>> {
     let links = |items: &[&Filed]| items.iter().map(|f| f.entity.link.clone()).collect::<Vec<_>>();
     let mut targets = Vec::new();
@@ -168,6 +171,7 @@ pub(super) fn attach(
             &format!("thr_work_{}", first.entity.link.target_id),
             Trigger::WorkItem,
             activity_at,
+            owner,
         );
         seed.links = links(&new);
         seed.primary_project_id = shared.clone();
@@ -176,19 +180,13 @@ pub(super) fn attach(
                 Some(id) => selectors::entity(db, id)?,
                 None => None,
             };
-            let title = project.map_or_else(
-                || {
-                    format!(
-                        "{} +{}",
-                        first.entity.name.chars().take(42).collect::<String>(),
-                        new.len() - 1
-                    )
-                },
-                |project| project.name.chars().take(48).collect(),
+            let fallback = project.map_or_else(
+                || format!("{} +{}", first.entity.name, new.len() - 1),
+                |project| project.name,
             );
-            // A placeholder the follow-up pass may name after the topic.
+            let (title, title_source) = super::topic::named(owner, &fallback);
             seed.title = title;
-            seed.title_source = "seed".into();
+            seed.title_source = title_source;
         }
         targets.push(seed);
     }

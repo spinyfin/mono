@@ -36,6 +36,7 @@ pub fn reconcile_work_with_notice_policy(
                     &format!("thr_followup_{}", entity.link.target_id),
                     Trigger::Followup,
                     now,
+                    "",
                 );
                 threads.push(db.reconcile_coordinator_thread(&seed, &anchors, "engine_selector", false)?);
                 changes

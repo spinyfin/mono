@@ -139,14 +139,15 @@ fn promote_validates_turns_and_cleans_the_title() {
             status_line: "Three chores queued".to_owned(),
         }
     );
-    let long_title = "w".repeat(MAX_TITLE_CHARS * 2);
+    let long_title = "NativeLink worker rollout: skip only when a newer build is healthy";
     let long = format!(
         r#"{{"action":"promote_prior_turns","confidence":0.9,"prior_turn_uids":["gen:a:turn:7"],"new_thread":{{"title":"{long_title}"}}}}"#
     );
     let FollowupDecision::PromotePriorTurns { title, .. } = parse_followup_reply(&long, &input()).unwrap() else {
         panic!("expected a promotion");
     };
-    assert_eq!(title.chars().count(), MAX_TITLE_CHARS);
+    assert_eq!(title, long_title);
+    assert!(title.chars().count() > 48);
 }
 
 #[test]

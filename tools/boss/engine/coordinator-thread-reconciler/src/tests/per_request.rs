@@ -230,6 +230,8 @@ fn a_request_filed_in_the_same_turn_is_resolved_and_never_listed() {
     let closed = chat.closed();
     assert_eq!(closed.len(), 1, "{closed:?}");
     assert_eq!(closed[0].status, Status::Resolved);
+    assert_eq!(closed[0].title, "Add a retry to uploads");
+    assert_eq!(closed[0].title_source, "topic");
     assert!(closed[0].links.iter().any(|l| l.target_id == task.id));
     // Nothing published to the app shows it as open.
     assert!(!changes.threads.is_empty());
@@ -310,6 +312,7 @@ fn a_filing_waits_for_an_unanswered_coordinator_question() {
     chat.pass();
     let active = chat.active();
     assert_eq!(active.len(), 1, "{active:?}");
+    assert!(active[0].awaiting_owner_reply);
 
     chat.say("No, leave downloads alone", "Understood.");
     chat.sent_in(&active[0].id);
@@ -317,6 +320,42 @@ fn a_filing_waits_for_an_unanswered_coordinator_question() {
 
     assert!(chat.active().is_empty(), "{:?}", chat.active());
     assert_eq!(chat.history_len(&active[0].id), 4);
+}
+
+#[test]
+fn a_background_agent_thread_is_named_from_the_owners_words() {
+    let mut chat = Chat::new();
+    let turn = chat.say(
+        "Look into NativeLink worker rollout: skip only when a newer build is healthy",
+        "Starting an agent.",
+    );
+    chat.launch_agent(&turn);
+    chat.pass();
+    let active = chat.active();
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_eq!(
+        active[0].title,
+        "NativeLink worker rollout: skip only when a newer build is healthy"
+    );
+    assert_eq!(active[0].title_source, "topic");
+    assert!(active[0].title.chars().count() > 48);
+}
+
+#[test]
+fn a_thread_falls_back_to_the_full_work_item_name() {
+    let mut chat = Chat::new();
+    let task = chat.chore("NativeLink worker rollout: skip only when a newer build is healthy");
+    let turn = chat.say("ok", "Filed it. Should downloads retry too?");
+    chat.file(&turn, &task);
+    chat.pass();
+    let active = chat.active();
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_eq!(
+        active[0].title,
+        "NativeLink worker rollout: skip only when a newer build is healthy"
+    );
+    assert_eq!(active[0].title_source, "work_item");
+    assert!(active[0].title.chars().count() > 48);
 }
 
 #[test]

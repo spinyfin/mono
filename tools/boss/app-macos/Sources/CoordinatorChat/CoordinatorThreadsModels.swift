@@ -118,10 +118,21 @@ struct CoordinatorThreadSummary: Identifiable, Equatable, Sendable {
     var closeReason: String? = nil
     var productIds: [String] = []
     var links: [CoordinatorThreadLink] = []
+    /// The coordinator asked something in this thread's chat and the owner
+    /// has not answered yet. Board question cards are not this.
+    var awaitingOwnerReply = false
 
     /// A linked work item has an open human question.
     var needsAttention: Bool {
         statusLine.hasPrefix(Self.needsAttentionPrefix)
+    }
+
+    /// Pane rank: awaiting a chat reply, then running, then an unread result.
+    var paneGroup: Int {
+        if awaitingOwnerReply { return 0 }
+        if status == .active { return 1 }
+        if hasUnreadReport { return 2 }
+        return 3
     }
 
     /// The thread finished and the owner has not looked at its report yet.

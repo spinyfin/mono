@@ -353,7 +353,7 @@ fn combined(keep: &CoordinatorThreadSummary, gone: &CoordinatorThreadSummary, no
     // or agent's name.
     let title_rank = |source: &str| match source {
         "manual" => 3,
-        "utility_refined" => 2,
+        "utility_refined" | "topic" => 2,
         "work_item" => 1,
         _ => 0,
     };
