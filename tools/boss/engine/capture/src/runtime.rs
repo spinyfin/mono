@@ -133,17 +133,22 @@ pub(crate) fn map_router_error(err: anyhow::Error) -> CaptureTransportError {
             capture_client::AdmissionFailure::Ambiguous => CaptureTransportError::Unavailable,
         };
     }
+    let status = err.downcast_ref::<tonic::Status>();
+    match status.map(tonic::Status::code) {
+        Some(tonic::Code::ResourceExhausted) => return CaptureTransportError::Busy,
+        Some(tonic::Code::PermissionDenied | tonic::Code::Unauthenticated) => {
+            return CaptureTransportError::Unauthorized;
+        }
+        _ => {}
+    }
     if err.downcast_ref::<capture_client::NotSubmitted>().is_some() {
         return CaptureTransportError::NotSubmitted;
     }
-    if let Some(status) = err.downcast_ref::<tonic::Status>() {
-        return match status.code() {
-            tonic::Code::ResourceExhausted => CaptureTransportError::Busy,
-            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => CaptureTransportError::Unauthorized,
-            _ => CaptureTransportError::Invalid("capture operation failed".into()),
-        };
-    }
-    CaptureTransportError::Invalid("capture routing failed".into())
+    CaptureTransportError::Invalid(if status.is_some() {
+        "capture operation failed".into()
+    } else {
+        "capture routing failed".into()
+    })
 }
 
 fn artifact_io_error(error: std::io::Error) -> CaptureTransportError {
