@@ -200,6 +200,7 @@ impl WorkDb {
                 &actor,
                 true,
                 self.pr_state_checker.as_ref(),
+                false,
             )?;
             // Keep a reused progression stamp: the redispatch bound and churn
             // guard count by it. Overwrite only unattributed or reconcile rows.

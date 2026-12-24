@@ -41,6 +41,16 @@ pub(crate) fn returned_plan_owes_a_run(conn: &Connection, work_item_id: &str) ->
     )?)
 }
 
+/// Whether `work_item_id` still owes a primary run despite having a bound PR:
+/// its submitted plan is returned (`changes_requested`) and no open revision
+/// is already writing to that PR (keeping one writer per PR).
+pub(crate) fn bound_pr_owes_a_run(conn: &Connection, work_item_id: &str) -> Result<bool> {
+    if !returned_plan_owes_a_run(conn, work_item_id)? {
+        return Ok(false);
+    }
+    Ok(crate::parking::open_revision_ids(conn, work_item_id)?.is_empty())
+}
+
 impl WorkDb {
     /// Whether a run of `work_item_id` revises a returned plan, on the pull
     /// request the design already opened.
@@ -88,7 +98,7 @@ pub(super) fn apply_without_live_run_in_tx(
     if !restarts {
         append_to_description(tx, target, brief, options.now)?;
         // Approved, merged, or being revised by a revision: nothing to queue.
-        restore_plan_approval_from_pr_state_in_tx(tx, pending, target, attribution.actor, options.now)?;
+        restore_plan_approval_from_pr_state_in_tx(tx, pending, target, yes, attribution.actor, options.now)?;
         return Ok(RestartAfterAnswer::none());
     }
     // The revising run continues in the stopped run's workspace.

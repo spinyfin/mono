@@ -138,11 +138,19 @@ fn no_after_the_run_stopped_queues_the_revision_and_raises_no_second_card() {
     for expected in [
         "**Question asked:** Build seven PRs?",
         "**Answer:** No",
+        "**Context of the question:** The plan has seven PRs.",
         "**What No means:** Cut the plan to four.",
         "Cut the plan to four PRs.",
         "do not ask it again",
     ] {
         assert!(revised.description.contains(expected), "{}", revised.description);
+    }
+    for forbidden in ["Build seven.", "Yes:"] {
+        assert!(
+            !revised.description.contains(forbidden),
+            "brief leaked `{forbidden}`: {}",
+            revised.description
+        );
     }
     assert!(db.project_plan_returned_for_revision(&design).unwrap());
 }
@@ -297,6 +305,159 @@ fn a_linked_revision_carries_out_no_and_the_design_is_neither_stopped_nor_parked
     assert_eq!(open_questions(&db, &revision.id).len(), 1);
     for id in [&design, &revision.id] {
         assert!(!db.get_work_item(id).map(is_parked).unwrap(), "{id}");
+    }
+    let audit_bases: Vec<String> = {
+        let conn = db.connect().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT basis FROM task_status_audit WHERE work_item_id = ?1")
+            .unwrap();
+        stmt.query_map([&design], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert!(
+        audit_bases
+            .iter()
+            .any(|basis| basis == "project_plan_escalation_owner_rejected_restore"),
+        "expected rejected restore audit basis, got {audit_bases:?}"
+    );
+    assert!(
+        !audit_bases
+            .iter()
+            .any(|basis| basis == "project_plan_escalation_owner_approved_restore"),
+        "No handled by linked revision must not be audited as owner-approved: {audit_bases:?}"
+    );
+}
+
+#[test]
+fn returned_design_that_loses_its_queued_run_can_be_reconciled_and_started_again() {
+    let (_dir, db, design, execution, card) = escalated();
+    let expected_pr = task(&db, &design).pr_url.expect("design has bound PR");
+    stop(&db, &design, &execution);
+    answer(&db, &card, false);
+    let queued = pending_runs(&db, &design);
+    assert_eq!(queued.len(), 1);
+    assert_eq!(
+        db.get_execution(&queued[0]).unwrap().pr_url.as_deref(),
+        Some(expected_pr.as_str())
+    );
+
+    // Abandon the never-started queued run; the reconciler must replace it
+    // (not skip it in `insert_fresh` due to the bound PR) and stamp pr_url.
+    set_status(&db, &queued[0], "abandoned");
+    assert_eq!(pending_runs(&db, &design), Vec::<String>::new());
+
+    // Admission facts must not report a bound-PR refusal while changes_requested.
+    let facts = db.dispatch_admission_facts(&design).unwrap();
+    assert!(
+        facts.ineligible_reason.is_none(),
+        "expected eligible returned design, got {:?}",
+        facts.ineligible_reason
+    );
+
+    // The reconciler replaces the lost run and stamps pr_url.
+    db.reconcile_product_executions(&task(&db, &design).product_id).unwrap();
+    let reconciled = pending_runs(&db, &design);
+    assert_eq!(reconciled.len(), 1, "reconciler must replace lost run");
+    assert_eq!(
+        db.get_execution(&reconciled[0]).unwrap().pr_url.as_deref(),
+        Some(expected_pr.as_str())
+    );
+
+    // Lose it again and verify explicit start also succeeds.
+    set_status(&db, &reconciled[0], "cancelled");
+    let restarted = db
+        .request_execution(
+            boss_protocol::RequestExecutionInput::builder()
+                .work_item_id(&design)
+                .explicit_start(true)
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(restarted.pr_url.as_deref(), Some(expected_pr.as_str()));
+    assert_eq!(pending_runs(&db, &design), vec![restarted.id]);
+
+    // An open revision takes write ownership of the PR (one writer per PR).
+    let parent = task(&db, &design);
+    let revision = db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(parent.product_id)
+                .project_id(parent.project_id.unwrap())
+                .name("Open revision")
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?2, status = 'todo' WHERE id = ?1",
+            params![revision.id, design],
+        )
+        .unwrap();
+    assert!(
+        !crate::project_plans::bound_pr_owes_a_run(&db.connect().unwrap(), &design).unwrap(),
+        "bound_pr_owes_a_run must be false while an open revision holds the PR"
+    );
+}
+
+#[test]
+fn rerun_as_is_on_pr_bound_design_queues_run_with_no_plan_and_with_pending_plan() {
+    for submit_pending_plan in [false, true] {
+        let (_dir, db, design, execution) = fixture();
+        let expected_pr = task(&db, &design).pr_url.expect("design has bound PR");
+        set_status(&db, &execution, "ready");
+        db.start_execution_run(&execution, "worker", "session", "lease", "workspace", "/tmp/workspace")
+            .unwrap();
+        if submit_pending_plan {
+            submit_with_bg(&db, &design, &execution, &plan("Pending plan"), "plan-pending");
+            let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+            assert_eq!(stored.review.status, ProjectPlanReviewStatus::Pending);
+        } else {
+            assert!(db.project_plan_for_design_task(&design).unwrap().is_none());
+        }
+
+        stop(&db, &design, &execution);
+        db.reconcile_declared_incomplete_decisions(false).unwrap();
+        let card = db
+            .list_operator_questions(&design)
+            .unwrap()
+            .into_iter()
+            .find(|record| {
+                record.status == OperatorQuestionStatus::Open
+                    && record
+                        .question
+                        .id
+                        .starts_with(boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX)
+            })
+            .expect("expected declared-incomplete stop card")
+            .question
+            .id;
+
+        db.answer_operator_question_from(
+            &card,
+            OperatorAnswer::MultipleChoice {
+                value: "Re-run as is".into(),
+            },
+            db.pr_state_checker.as_ref(),
+            "human",
+            None,
+            false,
+        )
+        .unwrap();
+
+        let queued = pending_runs(&db, &design);
+        assert_eq!(
+            queued.len(),
+            1,
+            "Re-run as is must queue a runnable execution (submit_pending_plan={submit_pending_plan})"
+        );
+        assert_eq!(
+            db.get_execution(&queued[0]).unwrap().pr_url.as_deref(),
+            Some(expected_pr.as_str()),
+            "Re-run execution must carry the design PR URL for positioning (submit_pending_plan={submit_pending_plan})"
+        );
     }
 }
 

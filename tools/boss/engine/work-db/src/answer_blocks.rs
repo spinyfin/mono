@@ -115,6 +115,30 @@ pub(crate) fn declined_block(question: &OperatorQuestionView, timestamp: &str, a
     lines
 }
 
+/// Body of `heading` inside a structured decision card explanation, stopping
+/// at the next known card section heading so `Context:` does not absorb `Yes:`
+/// or `No:` outcomes (or round-limit task lists).
+fn card_section(explanation: &str, heading: &str) -> Option<String> {
+    let mut in_section = false;
+    let mut body = Vec::new();
+    for line in explanation.lines() {
+        let trimmed = line.trim();
+        if !in_section {
+            if trimmed == heading {
+                in_section = true;
+            }
+            continue;
+        }
+        if matches!(trimmed, "Context:" | "Yes:" | "No:" | "Recommendation:" | "Details:") {
+            break;
+        }
+        if !trimmed.is_empty() {
+            body.push(trimmed);
+        }
+    }
+    if body.is_empty() { None } else { Some(body.join(" ")) }
+}
+
 /// The brief addendum when the owner answers No to a project-plan card: the
 /// question, the answer, what the card said it means, and the review findings,
 /// so the next worker revises the plan instead of asking again.
@@ -135,7 +159,7 @@ pub(crate) fn plan_returned_block(
         lines.push_str(&format!("- **Answered by:** {} (`{actor}`)\n", author.display_actor()));
     }
     for (label, section) in [("Context of the question", "Context:"), ("What No means", "No:")] {
-        if let Some(text) = boss_protocol::explanation_section(&question.explanation, section) {
+        if let Some(text) = card_section(&question.explanation, section) {
             lines.push_str(&format!("- **{label}:** {text}\n"));
         }
     }

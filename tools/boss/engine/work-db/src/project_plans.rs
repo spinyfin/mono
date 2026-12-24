@@ -42,7 +42,7 @@ pub(super) const EDITORIAL_REVIEW_MIGRATION_ID: &str = "20261212_1900_project_pl
 pub(super) const REVIEW_ATTEMPTS_MIGRATION_ID: &str = "20261213_0000_project_plan_review_attempts";
 pub(crate) const PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY: &str = "project_plan_review_delivery";
 
-pub(crate) use self::owner_decision::{PlanCardAnswer, returned_plan_owes_a_run};
+pub(crate) use self::owner_decision::{PlanCardAnswer, bound_pr_owes_a_run};
 
 
 pub(crate) fn project_plan_review_delivery_enabled(conn: &Connection) -> Result<bool> {
@@ -1075,13 +1075,14 @@ fn last_project_plan_review_resolved_at(tx: &Connection, design_task_id: &str) -
     Ok(resolved)
 }
 
-/// On owner Yes with no live run, restore the item from its PR state rather
-/// than queueing a worker that could submit a replacement plan and override
-/// the owner's approval.
+/// On owner Yes (or a No handled without queueing a design run) with no live
+/// run, restore the item from its PR state rather than queueing a worker that
+/// could submit a replacement plan and override the owner's decision.
 fn restore_plan_approval_from_pr_state_in_tx(
     tx: &Connection,
     pending: &mut PendingEvents,
     target_work_item_id: &str,
+    approved: bool,
     actor: &str,
     now: &str,
 ) -> Result<()> {
@@ -1131,9 +1132,14 @@ fn restore_plan_approval_from_pr_state_in_tx(
              {autostart_sql}
          WHERE id = ?1 AND status NOT IN ('done', 'archived')"
     );
+    let basis = if approved {
+        "project_plan_escalation_owner_approved_restore"
+    } else {
+        "project_plan_escalation_owner_rejected_restore"
+    };
     crate::task_status_audit::execute(
         tx,
-        "project_plan_escalation_owner_approved_restore",
+        basis,
         actor,
         &sql,
         params![target_work_item_id, status, now, now, actor],
@@ -2640,7 +2646,7 @@ pub(crate) fn answer_escalation_in_tx(
         // The owner approved the stored plan; do not queue a worker that
         // could submit a replacement and restart review. Finalize or restore
         // the item from its PR state instead.
-        restore_plan_approval_from_pr_state_in_tx(tx, pending, &target_work_item_id, actor, now)?;
+        restore_plan_approval_from_pr_state_in_tx(tx, pending, &target_work_item_id, true, actor, now)?;
     } else {
         crate::task_status_audit::execute(
             tx,
