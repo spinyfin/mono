@@ -34,8 +34,8 @@ use crate::effort::{
 };
 use crate::structured_output::StructuredOutputKind;
 use crate::work::{
-    REASON_ALLOCATION, REASON_ALLOCATION_OVERFLOW, REASON_CAPABILITY, REASON_LEGACY_PERCENTAGE, REASON_TRIAL, WorkDb,
-    WorkExecution, WorkItem, pin_is_honourable,
+    PinSource, REASON_ALLOCATION, REASON_ALLOCATION_OVERFLOW, REASON_CAPABILITY, REASON_LEGACY_PERCENTAGE,
+    REASON_TRIAL, WorkDb, WorkExecution, WorkItem, resolve_honourable_pin,
 };
 use boss_execution_contracts::{PoolDispatchPolicy, REVIEW_GUIDE_DRIVER, pool_dispatch_policy_for_worker_id_with};
 use boss_protocol::{
@@ -506,49 +506,54 @@ fn yield_pins_that_fail_capability_gate<'a>(
     let Some(task_kind) = task_kind else {
         return (task_driver, product_default_driver);
     };
-    let task_driver = match task_driver.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(pin) if !pin_is_honourable(pin, Some(task_kind), execution_kind, design_or_investigation_tier, true) => {
-            tracing::info!(
-                execution_id = %execution_id,
-                execution_kind = %execution_kind,
-                pinned_driver = %pin,
-                pin_source = "tasks.driver",
-                "dropping driver pin that fails the capability gate for this execution kind; \
-                 falling through to product/allocation/engine default",
-            );
-            None
-        }
-        other => other,
-    };
-    // Product pin only matters when the task pin is absent (or just yielded).
-    let product_default_driver = if task_driver.is_some() {
-        product_default_driver
-    } else {
-        match product_default_driver.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(pin)
-                if !pin_is_honourable(
-                    pin,
-                    Some(task_kind),
-                    execution_kind,
-                    design_or_investigation_tier,
-                    false,
-                ) =>
-            {
+    let task_trimmed = task_driver.map(str::trim).filter(|s| !s.is_empty());
+    let product_trimmed = product_default_driver.map(str::trim).filter(|s| !s.is_empty());
+    match resolve_honourable_pin(
+        task_trimmed,
+        product_trimmed,
+        Some(task_kind),
+        execution_kind,
+        design_or_investigation_tier,
+    ) {
+        Some((pin, PinSource::Task)) => (Some(pin), product_trimmed),
+        Some((pin, PinSource::Product)) => {
+            if let Some(dropped) = task_trimmed {
                 tracing::info!(
                     execution_id = %execution_id,
                     execution_kind = %execution_kind,
-                    pinned_driver = %pin,
-                    pin_source = "products.default_driver",
+                    pinned_driver = %dropped,
+                    pin_source = PinSource::Task.as_str(),
+                    "dropping driver pin that fails the capability gate for this execution kind; \
+                     falling through to product/allocation/engine default",
+                );
+            }
+            (None, Some(pin))
+        }
+        None => {
+            if let Some(dropped) = task_trimmed {
+                tracing::info!(
+                    execution_id = %execution_id,
+                    execution_kind = %execution_kind,
+                    pinned_driver = %dropped,
+                    pin_source = PinSource::Task.as_str(),
+                    "dropping driver pin that fails the capability gate for this execution kind; \
+                     falling through to product/allocation/engine default",
+                );
+            }
+            if let Some(dropped) = product_trimmed {
+                tracing::info!(
+                    execution_id = %execution_id,
+                    execution_kind = %execution_kind,
+                    pinned_driver = %dropped,
+                    pin_source = PinSource::Product.as_str(),
                     "dropping product default driver that fails the capability gate or lacks the \
                      design/investigation tier model for this execution; falling through to the \
                      recorded allocation",
                 );
-                None
             }
-            other => other,
+            (None, None)
         }
-    };
-    (task_driver, product_default_driver)
+    }
 }
 
 /// Model/driver compatibility gate. Returns an error naming both the driver

@@ -842,6 +842,53 @@ pub fn pin_is_honourable(
     gate_ok && tier_ok
 }
 
+/// The source of a live driver pin selected by [`resolve_honourable_pin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinSource {
+    Task,
+    Product,
+}
+
+impl PinSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "tasks.driver",
+            Self::Product => "products.default_driver",
+        }
+    }
+}
+
+/// Resolve the live driver pin that governs `(task_kind, execution_kind)`.
+///
+/// Checks `tasks.driver` first (`from_task_pin = true`). If absent or refused
+/// by [`pin_is_honourable`], checks `products.default_driver` independently
+/// (`from_task_pin = false`, keeping the tier-model rule for product defaults).
+/// Returns `None` when neither pin is honourable.
+///
+/// The single pin-precedence rule allocation, spawn composition and the
+/// events-socket driver lookup all apply, so the three cannot disagree when
+/// a task pin is refused while the product default is eligible.
+pub fn resolve_honourable_pin<'a>(
+    task_driver: Option<&'a str>,
+    product_default_driver: Option<&'a str>,
+    task_kind: Option<&TaskKind>,
+    execution_kind: &ExecutionKind,
+    design_or_investigation_tier: bool,
+) -> Option<(&'a str, PinSource)> {
+    if let Some(pin) = task_driver
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|pin| pin_is_honourable(pin, task_kind, execution_kind, design_or_investigation_tier, true))
+    {
+        return Some((pin, PinSource::Task));
+    }
+    product_default_driver
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|pin| pin_is_honourable(pin, task_kind, execution_kind, design_or_investigation_tier, false))
+        .map(|pin| (pin, PinSource::Product))
+}
+
 /// Decide which driver governs a newly-created execution row and why.
 /// Called from insertion and dispatch revalidation, using the open `Connection`
 /// (never `WorkDb::connect()` — see `load_driver_traffic_split_conn`).
@@ -1009,44 +1056,53 @@ pub(crate) fn decide_execution_driver_for_probe(
         .as_deref()
         .map(str::trim)
         .filter(|model| !model.is_empty());
-    let explicit_driver = row.explicit_driver.filter(|s| !s.trim().is_empty());
-    let from_task_pin = explicit_driver.is_some();
-    let pinned = explicit_driver.or_else(|| row.product_default_driver.filter(|s| !s.trim().is_empty()));
-    if let Some(driver) = pinned {
-        // Honour the pin only when `pin_is_honourable`: it clears the
+    let task_pin = row.explicit_driver.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let product_pin = row
+        .product_default_driver
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some((driver, source)) = resolve_honourable_pin(
+        task_pin,
+        product_pin,
+        task_kind.as_ref().ok(),
+        &kind,
+        design_or_investigation_tier,
+    ) {
+        if source == PinSource::Product {
+            if let Some(dropped) = task_pin {
+                tracing::info!(
+                    work_item_id = %work_item_id,
+                    execution_kind = %kind,
+                    pinned_driver = %dropped,
+                    pin_source = PinSource::Task.as_str(),
+                    fallback_driver = %driver,
+                    "dropping task driver pin that fails the capability gate for this execution kind; \
+                     falling through to eligible product default driver",
+                );
+            }
+        }
+        // Honour the pin selected by `resolve_honourable_pin`: it clears the
         // capability gate for this execution kind (a product default of
         // codex/grok must not stall ConflictResolution / CiRemediation) and,
         // for a product default on a tier row, has a dedicated tier model.
-        // Otherwise drop it and allocate among the eligible set instead of
-        // recording an explicit decision the spawn path would hard-fail on.
-        let pin_honourable = pin_is_honourable(
-            &driver,
+        let exhausted =
+            crate::driver_exhaustion::available_drivers_with_model(conn, &[driver], probe, model_override)?.exhausted;
+        return enforce_concurrency_limit(
+            conn,
+            work_item_id,
             task_kind.as_ref().ok(),
-            &kind,
-            design_or_investigation_tier,
-            from_task_pin,
+            &[],
+            probe,
+            ProbeDriverRouting::new(DriverDecision::explicit(driver.to_owned()), exhausted),
         );
-        if pin_honourable {
-            let exhausted = crate::driver_exhaustion::available_drivers_with_model(
-                conn,
-                &[driver.as_str()],
-                probe,
-                model_override,
-            )?
-            .exhausted;
-            return enforce_concurrency_limit(
-                conn,
-                work_item_id,
-                task_kind.as_ref().ok(),
-                &[],
-                probe,
-                ProbeDriverRouting::new(DriverDecision::explicit(driver), exhausted),
-            );
-        }
+    }
+    if task_pin.is_some() || product_pin.is_some() {
         tracing::info!(
             work_item_id = %work_item_id,
             execution_kind = %kind,
-            pinned_driver = %driver,
+            task_driver = ?task_pin,
+            product_default_driver = ?product_pin,
             "dropping driver pin that fails the capability gate or design/investigation tier model \
              requirement for this execution kind; allocating among eligible drivers instead",
         );

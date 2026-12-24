@@ -287,6 +287,30 @@ mod permission_args;
 
 /// A named capability Boss needs from an agent driver.
 ///
+/// Declares [`Capability`] and its `ALL` list from one variant list, so a new
+/// variant cannot be left out of [`Capability::all`].
+macro_rules! capability_enum {
+    ($(#[$em:meta])* pub enum $name:ident { $( $(#[$vm:meta])* $variant:ident ),+ $(,)? }) => {
+        $(#[$em])*
+        pub enum $name { $( $(#[$vm])* $variant ),+ }
+
+        impl $name {
+            /// Every defined capability variant in a stable, canonical order.
+            pub const ALL: &'static [Self] = &[$($name::$variant),+];
+
+            /// Returns all defined capability variants in a stable, canonical order.
+            ///
+            /// Used by [`CapabilityResolver::check_dispatch`] to iterate every
+            /// capability and resolve its effective disposition for a `(kind, driver)`
+            /// pair. Generated from the enum definition so variants cannot drift.
+            pub fn all() -> impl Iterator<Item = Self> {
+                Self::ALL.iter().copied()
+            }
+        }
+    };
+}
+
+capability_enum! {
 /// A driver declares, per capability, that it provides that capability; for
 /// any capability not declared the absence disposition applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -382,34 +406,9 @@ pub enum Capability {
     /// [`worker_kind_for_execution`]).
     RestrictedWorkerPostures,
 }
+}
 
 impl Capability {
-    /// Returns all defined capability variants in a stable, canonical order.
-    ///
-    /// Used by [`CapabilityResolver::check_dispatch`] to iterate every
-    /// capability and resolve its effective disposition for a `(kind, driver)`
-    /// pair. New capabilities should be appended here when added to the enum.
-    pub fn all() -> impl Iterator<Item = Self> {
-        [
-            Self::Spawn,
-            Self::WorkspaceProvisioning,
-            Self::PermissionPolicy,
-            Self::ModelAndEffortMenu,
-            Self::ProgressObservation,
-            Self::ToolUseInterception,
-            Self::TurnBoundary,
-            Self::StructuredOutput,
-            Self::TranscriptAccess,
-            Self::ControlVerbs,
-            Self::ToolProvisioning,
-            Self::PromptComposition,
-            Self::AwaitingInputSignal,
-            Self::CommandOutcomeObservation,
-            Self::RestrictedWorkerPostures,
-        ]
-        .into_iter()
-    }
-
     /// Default absence disposition: what Boss does when a driver does not
     /// declare this capability. Per-kind escalation via [`KindRequirements`]
     /// can upgrade Degrade/Synthesize to Refuse.

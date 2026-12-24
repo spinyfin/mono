@@ -116,21 +116,14 @@ fn resolve_task_bound_driver(
         .and_then(|value| value.parse().ok());
     let design_or_investigation_tier =
         boss_engine_effort::is_design_or_investigation_tier(task_kind.as_ref(), reasoning);
-    let task_pin = row.task_driver.as_deref().filter(|s| !s.trim().is_empty());
-    let product_pin = row.product_default_driver.as_deref().filter(|s| !s.trim().is_empty());
-    let pinned = task_pin.or(product_pin);
-    if let Some(pinned) = pinned {
-        let from_task_pin = task_pin.is_some();
-        let honourable = pin_is_honourable(
-            pinned,
-            task_kind.as_ref(),
-            &exec_kind,
-            design_or_investigation_tier,
-            from_task_pin,
-        );
-        if honourable {
-            return Ok(pinned.to_owned());
-        }
+    if let Some((pinned, _source)) = resolve_honourable_pin(
+        row.task_driver.as_deref(),
+        row.product_default_driver.as_deref(),
+        task_kind.as_ref(),
+        &exec_kind,
+        design_or_investigation_tier,
+    ) {
+        return Ok(pinned.to_owned());
     }
     // Allocation and capability decisions route. An `explicit` one is an audit
     // record of a pin that the branch above reads live, so honouring it here
@@ -727,6 +720,97 @@ mod tests {
         assert_eq!(
             db.get_execution_driver_slug(&execution_id).unwrap(),
             Some("codex".to_owned()),
+        );
+    }
+
+    #[test]
+    fn answer_agent_execution_filters_refused_bedrock_product_default() {
+        let _harness = boss_engine_driver::test_support::bedrock_opencode_override(true);
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        db.update_work_item(
+            &product.id,
+            WorkItemPatch {
+                default_driver: Some("bedrock".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let execution_id = answer_agent_execution(&db, &product.id);
+
+        assert_eq!(
+            db.get_execution_driver_slug(&execution_id).unwrap(),
+            Some(boss_engine_effort::ENGINE_DEFAULT_DRIVER.to_owned()),
+        );
+
+        let _gate = boss_engine_driver::test_support::restricted_posture_gate_override(false);
+        assert_eq!(
+            db.get_execution_driver_slug(&execution_id).unwrap(),
+            Some("bedrock".to_owned()),
+        );
+    }
+
+    /// Regression: when a task is pinned to a driver the capability gate
+    /// refuses for `ExecutionKind::Progression` (`bedrock` with opencode on)
+    /// while its product default is eligible (`codex`) and the traffic split
+    /// selects a third driver (`claude`), allocation and both the single and
+    /// batch hook lookups must fall through to the product default (`codex`),
+    /// matching `yield_pins_that_fail_capability_gate` at spawn.
+    #[test]
+    fn refused_bedrock_task_pin_falls_through_to_eligible_product_pin() {
+        use boss_protocol::{
+            CreateExecutionInput, DRIVER_SLUG_CODEX, DriverTrafficSplit, ExecutionKind, ExecutionStatus,
+        };
+
+        let _harness = boss_engine_driver::test_support::bedrock_opencode_override(true);
+        let (_dir, db) = open_db();
+        // Force the traffic split to pick claude (the third driver).
+        db.set_driver_traffic_split(DriverTrafficSplit::new(0, 100, 0, 0))
+            .unwrap();
+        let product = create_test_product(&db);
+        db.update_work_item(
+            &product.id,
+            WorkItemPatch {
+                default_driver: Some(DRIVER_SLUG_CODEX.to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let chore = create_test_chore(&db, &product.id, "bedrock task pin with codex product default");
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                driver: Some("bedrock".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .kind(ExecutionKind::Progression)
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+        assert_eq!(
+            decision.driver.as_deref(),
+            Some(DRIVER_SLUG_CODEX),
+            "allocation must fall through from refused bedrock task pin to eligible codex product default",
+        );
+        assert_eq!(
+            db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
+            Some(DRIVER_SLUG_CODEX),
+            "single hook lookup must agree with allocation and spawn",
+        );
+        let batch = db.get_execution_driver_slugs_lenient(&[&execution.id]).unwrap();
+        assert_eq!(
+            batch.get(&execution.id).cloned().flatten().as_deref(),
+            Some(DRIVER_SLUG_CODEX),
+            "batch hook lookup must agree with allocation, single lookup and spawn",
         );
     }
 

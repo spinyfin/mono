@@ -2159,6 +2159,31 @@ mod compose_worker_spawn_tests {
         assert_eq!(product, Some("grok"));
     }
 
+    #[test]
+    fn refused_bedrock_task_pin_falls_through_to_codex_product_pin_over_allocated_claude() {
+        let _harness = boss_engine_driver::test_support::bedrock_opencode_override(true);
+        let (task, product) = yield_pins_that_fail_capability_gate(
+            "exec_progression",
+            &ExecutionKind::Progression,
+            Some(&TaskKind::Chore),
+            Some("bedrock"),
+            Some("codex"),
+            false,
+        );
+        assert_eq!(task, None);
+        assert_eq!(product, Some("codex"));
+
+        let registry = crate::driver::DriverRegistry::default();
+        let input = SpawnResolutionInput::builder()
+            .execution_kind(&ExecutionKind::Progression)
+            .maybe_task_driver(task)
+            .maybe_product_default_driver(product)
+            .allocated_driver("claude")
+            .build();
+        let cfg = resolve_spawn_config_in(&registry, &input).unwrap();
+        assert_eq!(cfg.driver, "codex");
+    }
+
     #[tokio::test]
     async fn restore_report_reaches_the_initial_prompt_only_when_recorded() {
         use boss_engine_recovery::execution_bookmark::RestoreReport;
