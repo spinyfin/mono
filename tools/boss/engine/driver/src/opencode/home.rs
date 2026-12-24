@@ -169,13 +169,17 @@ fn runtime_state_for_in(
     workspace: &Path,
     journal_path: PathBuf,
 ) -> OpencodeRuntimeState {
+    // Watch the real durable sessions directory alongside `acp-journal.jsonl`,
+    // not `<home>/sessions/usage.jsonl`: `<home>/sessions` is a symlink, which
+    // contained sidecar readers (`boss-transcript-tail`) reject as a root.
+    let usage_jsonl_path = journal_path.with_file_name("usage.jsonl");
     OpencodeRuntimeState::builder()
         .harness(crate::HARNESS_OPENCODE)
         .opencode_home(home.to_owned())
         .workspace_path(workspace.to_owned())
         .socket_path(socket_path_in(scoped_homes_root, home))
         .journal_path(journal_path)
-        .usage_jsonl_path(super::config::telemetry_home(home).join("usage.jsonl"))
+        .usage_jsonl_path(usage_jsonl_path)
         .build()
 }
 

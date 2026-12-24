@@ -158,7 +158,7 @@ fn time_without_requests_never_starts_a_window() {
 }
 
 #[test]
-fn every_reset_is_logged_with_its_reason() {
+fn every_reset_and_completed_window_is_logged_with_its_counts_and_decision() {
     let log = crate::test_support::log_capture::install();
     let (_dir, db) = open_db();
     stored_window(&db, 611_000, 7, 0);
@@ -171,15 +171,33 @@ fn every_reset_is_logged_with_its_reason() {
         1000,
     )
     .unwrap();
+    stored_window(&db, 1_800_000, 173, 31);
+    assert!(!observe(&db, 1_000, 0).limit_changed);
     stored_window(&db, 1_799_000, 211, 0);
     assert!(observe(&db, 18_000, 1).limit_changed);
     let log = String::from_utf8_lossy(&log.lock()).into_owned();
-    for (counts, reason) in [
-        ("active_secs=611 admitted_requests=7", "a throttling signal arrived"),
-        ("active_secs=1817 admitted_requests=212", "raised the limit"),
+    for (counts, expected_msg, detail) in [
+        (
+            "active_secs=611 admitted_requests=7",
+            "Bedrock step-up window reset",
+            "a throttling signal arrived",
+        ),
+        (
+            "active_secs=1801 admitted_requests=173 throttled_attempts=31",
+            "Bedrock step-up window completed",
+            "too many requests throttled",
+        ),
+        (
+            "active_secs=1817 admitted_requests=212 throttled_attempts=0",
+            "Bedrock step-up window completed",
+            "raised the limit",
+        ),
     ] {
         let line = log.lines().find(|line| line.contains(counts)).expect(counts);
-        assert!(line.contains("INFO") && line.contains(reason), "{line}");
+        assert!(
+            line.contains("INFO") && line.contains(expected_msg) && line.contains(detail),
+            "{line}"
+        );
     }
 }
 

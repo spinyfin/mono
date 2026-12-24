@@ -407,7 +407,27 @@ fn private_provisioning_guards_and_teardown_preserve_the_durable_journal() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(launch.usage_jsonl_path, Some(plugin_home.join("usage.jsonl")));
+    let durable_usage = state.journal_path.with_file_name("usage.jsonl");
+    assert_eq!(launch.usage_jsonl_path, Some(durable_usage.clone()));
+    let throttle_parent = launch.throttle_events_path().unwrap().parent().unwrap().to_path_buf();
+    let throttle_parent_meta = std::fs::symlink_metadata(&throttle_parent).unwrap();
+    assert!(
+        throttle_parent_meta.is_dir() && !throttle_parent_meta.file_type().is_symlink(),
+        "throttle sidecar parent must be a real directory, not the <home>/sessions symlink"
+    );
+    assert_eq!(
+        std::fs::canonicalize(&plugin_home).unwrap(),
+        std::fs::canonicalize(&throttle_parent).unwrap()
+    );
+    // Serialized states from builds that recorded `<home>/sessions/usage.jsonl`
+    // are rewritten onto the real durable directory on re-adoption.
+    let mut symlinked = serde_json::to_value(&state).unwrap();
+    symlinked["usage_jsonl_path"] = serde_json::json!(plugin_home.join("usage.jsonl"));
+    let symlinked = DriverRuntimeState::new(symlinked);
+    let adopted_launch = OpencodeBedrockDriver::default()
+        .acp_worker_launch(Some(&symlinked), "private-run", &workspace)
+        .unwrap();
+    assert_eq!(adopted_launch.usage_jsonl_path, Some(durable_usage));
     // Serialized states from before telemetry relocation have no explicit path.
     let mut legacy = serde_json::to_value(&state).unwrap();
     legacy.as_object_mut().unwrap().remove("usage_jsonl_path");

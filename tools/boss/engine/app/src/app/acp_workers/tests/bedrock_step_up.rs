@@ -8,6 +8,7 @@ use boss_engine_utils::epoch_time::NowGuard;
 use super::*;
 use crate::app::test_api::TestServer;
 
+mod opencode_path;
 mod run_end;
 
 /// 2026-12-23 00:00 CET, the day the traffic was recorded.

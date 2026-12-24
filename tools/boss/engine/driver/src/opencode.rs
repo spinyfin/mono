@@ -378,15 +378,21 @@ impl AgentDriver for OpencodeBedrockDriver {
         workspace: &Path,
     ) -> Option<AcpWorkerLaunch> {
         let state = OpencodeRuntimeState::from_driver_runtime_state(state?).ok()?;
+        let symlinked_usage = config::telemetry_home(&state.opencode_home).join("usage.jsonl");
+        let usage_jsonl_path = match state.usage_jsonl_path {
+            // Runs provisioned before durable sidecar resolution recorded the
+            // `<opencode_home>/sessions/usage.jsonl` symlink alias alongside a
+            // durable `journal_path`. Point sidecar readers at the real durable
+            // directory so contained reads succeed on restart takeover too.
+            Some(path) if path == symlinked_usage => state.journal_path.with_file_name("usage.jsonl"),
+            Some(path) => path,
+            // Older hosts keep writing to the original home after re-adoption.
+            None => state.opencode_home.join("usage.jsonl"),
+        };
         Some(AcpWorkerLaunch {
             socket_path: state.socket_path,
             journal_path: Some(state.journal_path),
-            // Older hosts keep writing to the original home after re-adoption.
-            usage_jsonl_path: Some(
-                state
-                    .usage_jsonl_path
-                    .unwrap_or_else(|| state.opencode_home.join("usage.jsonl")),
-            ),
+            usage_jsonl_path: Some(usage_jsonl_path),
             peer_pid: None,
             session_config: boss_engine_acp_worker::AcpSessionConfig::builder()
                 .cwd(workspace.to_owned())

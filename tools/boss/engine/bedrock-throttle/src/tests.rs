@@ -343,3 +343,83 @@ fn idle_run_loses_retry_even_while_another_run_remains_busy() {
     assert!(monitor.poll(NOW + 2, |_| true)[0].1.is_none());
     assert_eq!(monitor.snapshot(NOW + 2).throttled_in_window, 2);
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_sidecar_parent_reports_error_once_and_fires_zero_progress_once_per_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let durable = dir.path().join("durable");
+    std::fs::create_dir(&durable).unwrap();
+    let alias = dir.path().join("sessions");
+    std::os::unix::fs::symlink(&durable, &alias).unwrap();
+    let broken_path = alias.join("throttle-events.jsonl");
+
+    let monitor = BedrockThrottleMonitor::new();
+    monitor.resume_from(None);
+    monitor.sync_runs(&[("run-symlink".to_owned(), broken_path.clone())]);
+
+    std::fs::write(&broken_path, event_line(NOW, 200, 0, 0, "r1")).unwrap();
+    let first = monitor.poll_for_concurrency(NOW, |_| true);
+    assert_eq!(first.sidecar_errors.len(), 1);
+    assert!(
+        first.sidecar_errors[0].error.contains("not a real directory"),
+        "{:?}",
+        first.sidecar_errors
+    );
+    assert!(!monitor.has_pending_zero_progress_check(NOW));
+
+    // Repeated polls with the same containment error do not spam `sidecar_errors`.
+    let second = monitor.poll_for_concurrency(NOW + 10_000, |_| true);
+    assert!(second.sidecar_errors.is_empty());
+
+    // After several minutes of executing after the sidecar appeared, zero progress
+    // is reported once and never repeated on later polls of the same run.
+    for step in (20_000..=ZERO_PROGRESS_WARN_AFTER_MS).step_by(20_000) {
+        monitor.poll_for_concurrency(NOW + step, |_| true);
+    }
+    assert!(monitor.has_pending_zero_progress_check(NOW + ZERO_PROGRESS_WARN_AFTER_MS));
+    let diagnostics = monitor.take_zero_progress_diagnostics(NOW + ZERO_PROGRESS_WARN_AFTER_MS, true, 1, 1);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].run_id, "run-symlink");
+    assert!(
+        diagnostics[0].reason.contains("throttle sidecar could not be read"),
+        "{diagnostics:?}"
+    );
+    assert!(!monitor.has_pending_zero_progress_check(NOW + ZERO_PROGRESS_WARN_AFTER_MS + 30_000));
+    assert!(
+        monitor
+            .take_zero_progress_diagnostics(NOW + ZERO_PROGRESS_WARN_AFTER_MS + 30_000, true, 1, 1)
+            .is_empty()
+    );
+}
+
+#[test]
+fn recorded_progress_suppresses_zero_progress_diagnostic_and_discards_are_reported() {
+    let sidecar = Sidecar::new();
+    let monitor = BedrockThrottleMonitor::new();
+    monitor.resume_from(None);
+    monitor.sync_runs(&[("run-ok".to_owned(), sidecar.path.clone())]);
+
+    monitor.poll_for_concurrency(NOW, |_| true);
+    sidecar.append(&event_line(NOW + 10_000, 200, 0, 0, "ok-1"));
+    monitor.poll_for_concurrency(NOW + 10_000, |_| true);
+    let flushed = monitor.poll_for_concurrency(NOW + 30_000, |_| true);
+    assert!(flushed.concurrency_sample.is_some());
+    assert_eq!(flushed.sample_runs, vec!["run-ok".to_owned()]);
+    monitor.note_progress_recorded(&flushed.sample_runs);
+
+    for step in (40_000..=ZERO_PROGRESS_WARN_AFTER_MS + 60_000).step_by(20_000) {
+        monitor.poll_for_concurrency(NOW + step, |_| true);
+    }
+    assert!(!monitor.has_pending_zero_progress_check(NOW + ZERO_PROGRESS_WARN_AFTER_MS + 60_000));
+
+    // Ending the run with unconfirmed active time reports the discarded duration.
+    let ended = monitor.poll_for_concurrency(NOW + ZERO_PROGRESS_WARN_AFTER_MS + 70_000, |_| false);
+    assert_eq!(ended.discarded_progress.len(), 1);
+    assert!(
+        ended.discarded_progress[0]
+            .reason
+            .contains("executing runs changed before a next request confirmed active time")
+    );
+    assert!(ended.discarded_progress[0].active_ms > 0);
+}
