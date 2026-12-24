@@ -70,11 +70,11 @@ struct WorkerConversationStatus: Equatable {
         }
         if let retry = input.apiRetry, input.phase == .idle || input.phase == .working
             || input.phase == .waitingForPermission {
-            let next = FriendlyDate.relative(elapsedSeconds: -Int(retry.retryDelayMs / 1000))
+            let delay = FriendlyDate.retryDelay(seconds: Int(retry.retryDelayMs / 1000))
             return Self(
                 kind: .retrying,
                 title: "Waiting to retry (attempt \(retry.attempt) of \(retry.maxRetries))",
-                detail: "\(retry.message) · next attempt \(next)"
+                detail: "\(retry.message) · retrying \(delay)"
             )
         }
         if let recovery = live.recoveryCaption(now: now) {

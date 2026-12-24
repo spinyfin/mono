@@ -8,7 +8,8 @@ enum WorkerConversationComponentScene {
         name: "worker-conversation",
         summary: "Worker pane conversation for a worker without terminal output",
         defaultSize: CGSize(width: 520, height: 640),
-        states: ["busy", "rate-limited", "waiting", "stuck", "denied", "finished", "load-failed"]
+        states: ["busy", "rate-limited", "waiting", "stuck", "denied", "finished", "load-failed",
+                 "load-failed-then-push", "short-retry", "queued-at-run-end"]
     ) { context in
         let fixture = Fixture(state: context.state ?? "busy")
         let store = WorkerConversationStore()
@@ -16,10 +17,17 @@ enum WorkerConversationComponentScene {
         store.transport = WorkerConversationTransport(requestPage: { [weak store] _, _ in
             let requestId = UUID().uuidString
             DispatchQueue.main.async {
-                store?.model(runId: runId).receivePage(fixture.snapshot, requestId: requestId)
+                guard let model = store?.model(runId: runId) else { return }
+                model.receivePage(fixture.snapshot, requestId: requestId)
+                if let push = fixture.push { model.receiveUpdate(push) }
+                if let message = fixture.queuedMessage {
+                    model.draft = message
+                    model.sendDraft()
+                    model.receiveProbe(.queued, requestId: "send")
+                }
             }
             return requestId
-        })
+        }, send: { _, _ in "send" })
         return AnyView(
             WorkerConversationPane(store: store, runId: runId, live: fixture.live.map(WorkerSlotLiveSlice.init))
                 .environment(\.coordinatorChatDetailsStartExpanded, context.state == "denied")
@@ -30,6 +38,10 @@ enum WorkerConversationComponentScene {
     private struct Fixture {
         let snapshot: WorkerConversationSnapshot
         let live: WorkerLiveState?
+        /// Delivered after the page.
+        var push: WorkerConversationSnapshot?
+        /// Sent after the page, and answered "queued".
+        var queuedMessage: String?
 
         init(state: String) {
             var items = [
@@ -58,6 +70,20 @@ enum WorkerConversationComponentScene {
                     attempt: 3, maxRetries: 8, retryDelayMs: 40_000,
                     message: "Rate limited by the model provider"
                 )
+            case "short-retry":
+                apiRetry = CoordinatorChatApiRetry(
+                    attempt: 1, maxRetries: 8, retryDelayMs: 2_000,
+                    message: "Rate limited by the model provider"
+                )
+            case "queued-at-run-end":
+                queuedMessage = "Also update the docs for the retry helper."
+                phase = .idle
+                runStatus = "completed"
+                isReleased = true
+            case "load-failed-then-push":
+                push = WorkerConversationSnapshot(items: [
+                    Self.message("pushed", 6, .engine, "Please also check the timeout path."),
+                ])
             case "waiting":
                 activity = .waitingOnWork
                 waitReason = "the retry test run"
@@ -87,7 +113,7 @@ enum WorkerConversationComponentScene {
                 agentName: "opencode", agentVersion: nil, mode: nil, model: nil,
                 sessionId: "capture", usage: nil, apiRetry: apiRetry
             )
-            snapshot = state == "load-failed"
+            snapshot = state.hasPrefix("load-failed")
                 ? WorkerConversationSnapshot(unavailable: "No conversation was recorded for this run.")
                 : WorkerConversationSnapshot(items: items, state: connection, runStatus: runStatus)
             live = isReleased ? nil : WorkerLiveState(

@@ -83,6 +83,36 @@ final class WorkerConversationModelTests: XCTestCase {
         XCTAssertEqual(model.loadPhase, .failed(reason: "Not connected to the engine."))
     }
 
+    func testAPushAfterAFailedFirstPageKeepsTheFailureAndGuessesNoBrief() {
+        let engine = FakeConversationEngine()
+        let model = WorkerConversationModel(runId: "run", transport: engine.transport)
+        model.load()
+        XCTAssertTrue(model.handleRequestError("boom", requestId: engine.lastRequestId))
+
+        model.receiveUpdate(WorkerConversationSnapshot(items: [message("m", seq: 7, role: .engine, text: "carry on")]))
+        XCTAssertEqual(model.loadPhase, .failed(reason: "boom"))
+        XCTAssertEqual(model.rows.map(\.isBrief), [false])
+    }
+
+    func testAMessageStillQueuedWhenTheRunEndsIsGivenBack() {
+        let engine = FakeConversationEngine()
+        let model = loadedModel(engine, items: [])
+        model.draft = "also update the docs"
+        model.sendDraft()
+        model.receiveProbe(.queued, requestId: engine.lastRequestId)
+
+        model.queuedMessageStranded()
+        XCTAssertEqual(model.draft, "also update the docs")
+        guard case .failed = model.sendStatus else { return XCTFail("expected not sent, got \(model.sendStatus)") }
+
+        // The final conversation shows the worker got it after all.
+        model.receiveUpdate(WorkerConversationSnapshot(items: [
+            message("echo", seq: 3, role: .engine, text: "also update the docs"),
+        ]))
+        XCTAssertEqual(model.sendStatus, .idle)
+        XCTAssertEqual(model.draft, "")
+    }
+
     func testARefusedOrUnsendableMessageStaysInTheComposer() {
         let engine = FakeConversationEngine()
         let model = loadedModel(engine, items: [])
@@ -168,6 +198,27 @@ final class WorkerConversationStoreTests: XCTestCase {
         XCTAssertEqual(engine.log, ["subscribe worker_conversation.shown", "page shown"])
     }
 
+    func testUnsentInputSurvivesAReconnectAndTheRetentionLimit() {
+        let engine = FakeConversationEngine()
+        let store = WorkerConversationStore()
+        store.transport = engine.transport
+        let owner = UUID()
+        store.watch("typing", owner: owner)
+        store.model(runId: "typing").draft = "half a thought"
+        store.watch("sending", owner: owner)
+        store.model(runId: "sending").draft = "go"
+        store.model(runId: "sending").sendDraft()
+        for index in 0...WorkerConversationStore.retainedModelLimit {
+            store.watch("other-\(index)", owner: owner)
+        }
+
+        store.connectionLost()
+        store.connectionRestored()
+        XCTAssertEqual(store.model(runId: "typing").draft, "half a thought")
+        // The lost send is reported and its text returned.
+        XCTAssertEqual(store.model(runId: "sending").draft, "go")
+    }
+
     func testAFinishedRunKeepsItsConversationView() {
         let store = WorkerConversationStore()
         store.note(["run": conversationState(runId: "run")])
@@ -221,7 +272,12 @@ final class WorkerConversationStatusTests: XCTestCase {
         )
         let status = WorkerConversationStatus.resolve(input)
         XCTAssertEqual(status.kind, .retrying)
-        XCTAssertTrue(status.detail?.contains("Rate limited by the provider") == true)
+        XCTAssertEqual(status.detail, "Rate limited by the provider · retrying after a 30s delay")
+
+        input.apiRetry = CoordinatorChatApiRetry(
+            attempt: 1, maxRetries: 8, retryDelayMs: 2_000, message: "Overloaded"
+        )
+        XCTAssertEqual(WorkerConversationStatus.resolve(input).detail, "Overloaded · retrying shortly")
     }
 
     func testARunThatIsOverSaysHowItEnded() {

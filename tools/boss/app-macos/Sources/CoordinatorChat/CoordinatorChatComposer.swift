@@ -35,43 +35,19 @@ struct CoordinatorChatComposer: View {
                     .padding(.horizontal, 10)
             }
             HStack(alignment: .bottom, spacing: 8) {
-                ZStack(alignment: .topLeading) {
-                    CoordinatorChatComposerTextView(
-                        text: $model.draft,
-                        onSend: { model.submitDraft() },
-                        onStop: { model.requestStop() },
-                        onImages: { model.addDraftAttachments(from: $0) }
-                    )
-                    if draft.text.isEmpty {
-                        Text(Self.placeholder)
-                            .font(.system(size: 13))
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, CoordinatorChatComposerTextView.horizontalInset + 5)
-                            .padding(.vertical, CoordinatorChatComposerTextView.verticalInset)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(nsColor: .controlBackgroundColor))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                CoordinatorChatComposerField(
+                    text: $model.draft,
+                    showsPlaceholder: draft.text.isEmpty,
+                    placeholder: Self.placeholder,
+                    onSend: { model.submitDraft() },
+                    onStop: { model.requestStop() },
+                    onImages: { model.addDraftAttachments(from: $0) }
                 )
 
-                Button {
+                CoordinatorChatSendButton(iconSize: 24, isEnabled: model.canSubmitDraft) {
                     model.submitDraft()
-                } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 24))
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(model.canSubmitDraft ? Color.accentColor : Color.secondary.opacity(0.5))
-                .disabled(!model.canSubmitDraft)
                 .help(sendHelp)
-                .accessibilityLabel("Send")
                 .accessibilityIdentifier("coordinator-chat-send")
             }
             .padding(10)

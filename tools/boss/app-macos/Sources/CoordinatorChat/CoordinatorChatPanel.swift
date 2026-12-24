@@ -195,17 +195,9 @@ struct CoordinatorChatPanel: View {
             }
 
             if showsJumpToLatest {
-                Button {
+                CoordinatorChatJumpToLatestButton(labelPadding: CGSize(width: 10, height: 6)) {
                     follow.pinToBottom()
-                } label: {
-                    Label("Jump to latest", systemImage: "arrow.down.to.line")
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
                 .padding(12)
                 .help("Scroll to the latest coordinator activity and resume tail-follow")
                 .accessibilityIdentifier("coordinator-chat-jump-to-latest")
