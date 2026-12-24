@@ -115,6 +115,31 @@ impl WorkerCompletionHandler {
         .await
     }
 
+    /// Why the workspace does not allow closing a run without a PR, or `None`
+    /// when its contribution is verified empty.
+    pub(super) async fn workspace_contribution_blocker(
+        &self,
+        execution: &crate::work::WorkExecution,
+    ) -> Option<&'static str> {
+        const UNVERIFIABLE: &str = "the engine could not verify that the workspace contribution is empty";
+        let Some(path) = execution.workspace_path.as_deref() else {
+            return Some(UNVERIFIABLE);
+        };
+        match self
+            .workspace_diff_verifier
+            .is_workspace_contribution_empty(std::path::Path::new(path))
+            .await
+        {
+            Ok(true) => None,
+            Ok(false) => Some("the workspace still contains uncommitted or unpublished changes"),
+            Err(err) => {
+                tracing::warn!(execution_id = %execution.id, ?err,
+                    "done report: workspace contribution could not be verified");
+                Some(UNVERIFIABLE)
+            }
+        }
+    }
+
     /// The one guard every `no-changes-needed` acceptance path runs before
     /// closing a run as a no-op — the Stop-boundary paths (`on_stop_inner`'s
     /// primary arm, [`Self::try_revision_no_op`], and the declaration seam).
@@ -220,35 +245,26 @@ impl WorkerCompletionHandler {
         }
         // Both the proposal seam and the ordinary Stop path must verify a
         // primary workspace before accepting its no-changes-needed declaration.
-        if should_enqueue_reviewer_for_primary(&execution.kind) {
-            let empty = if let Some(path) = execution.workspace_path.as_deref() {
-                match self
-                    .workspace_diff_verifier
-                    .is_workspace_contribution_empty(std::path::Path::new(path))
-                    .await
-                {
-                    Ok(empty) => empty,
-                    Err(err) => {
-                        tracing::warn!(execution_id = %execution.id, ?err,
-                            "no-op declaration: workspace contribution could not be verified");
-                        false
-                    }
+        if should_enqueue_reviewer_for_primary(&execution.kind)
+            && let Some(reason) = self.workspace_contribution_blocker(execution).await
+        {
+            if self.stranded_nudge_recovery() {
+                if let Err(err) = self.work_db.clear_no_changes_needed_declaration(&execution.id) {
+                    tracing::error!(execution_id = %execution.id, ?err,
+                        "no-op declaration: failed to consume the refused declaration");
                 }
-            } else {
-                false
-            };
-            if !empty {
-                return on_heap(|| {
-                    self.nudge_or_park(
-                        execution,
-                        PROBE_NO_PR,
-                        NO_PR_FINGERPRINT,
-                        None,
-                        StopOutcome::AwaitingInput,
-                    )
-                })
-                .await;
+                return on_heap(|| self.nudge_refused_no_op(execution, reason)).await;
             }
+            return on_heap(|| {
+                self.nudge_or_park(
+                    execution,
+                    PROBE_NO_PR,
+                    NO_PR_FINGERPRINT,
+                    None,
+                    StopOutcome::AwaitingInput,
+                )
+            })
+            .await;
         }
         let mut confirmed_merged_pr = None;
         if execution.kind == ExecutionKind::RevisionImplementation {

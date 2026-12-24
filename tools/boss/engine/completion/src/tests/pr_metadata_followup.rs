@@ -643,6 +643,15 @@ async fn description_only_followup_dirty_workspace_asks_to_discard_stray_edits()
         "dirty workspace probe must not ask for a follow-up PR:\n{}",
         queued[0].1
     );
+    assert!(
+        queued[0]
+            .1
+            .contains("Why it was refused: the workspace still contains uncommitted or unpublished changes"),
+        "the refusal must give its reason:\n{}",
+        queued[0].1
+    );
+    assert_eq!(db.execution_run_done_outcome(&execution_id).unwrap(), None);
+    assert!(db.owed_nudge(&execution_id).unwrap().is_some());
     assert_eq!(task_row(&db, &followup_id).status, TaskStatus::Active);
 }
 

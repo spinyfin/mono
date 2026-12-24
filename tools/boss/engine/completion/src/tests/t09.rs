@@ -26,7 +26,13 @@ async fn no_op_declaration_is_refused_when_a_committed_stack_has_a_contribution(
 
         let outcome = handler.on_stop(&execution_id).await;
         assert!(matches!(outcome, StopOutcome::AwaitingInput));
-        assert_eq!(probes.snapshot(), [(execution_id.clone(), PROBE_NO_PR.to_owned())]);
+        assert_eq!(
+            probes.snapshot(),
+            [(
+                execution_id.clone(),
+                refused_no_op_probe("the workspace still contains uncommitted or unpublished changes")
+            )]
+        );
         match db.get_work_item(&chore_id).unwrap() {
             WorkItem::Chore(t) => assert_eq!(t.status, TaskStatus::Active),
             other => panic!("expected chore, got {other:?}"),
@@ -45,7 +51,13 @@ async fn no_op_declaration_is_refused_when_the_working_copy_cannot_be_verified()
 
     let outcome = handler.on_stop(&execution_id).await;
     assert!(matches!(outcome, StopOutcome::AwaitingInput));
-    assert_eq!(probes.snapshot(), [(execution_id.clone(), PROBE_NO_PR.to_owned())]);
+    assert_eq!(
+        probes.snapshot(),
+        [(
+            execution_id.clone(),
+            refused_no_op_probe("the engine could not verify that the workspace contribution is empty")
+        )]
+    );
     match db.get_work_item(&chore_id).unwrap() {
         WorkItem::Chore(t) => assert_eq!(t.status, TaskStatus::Active),
         other => panic!("expected chore, got {other:?}"),
@@ -69,7 +81,13 @@ async fn no_op_declaration_is_refused_without_a_recorded_workspace_path() {
 
     let outcome = handler.on_stop(&execution_id).await;
     assert!(matches!(outcome, StopOutcome::AwaitingInput));
-    assert_eq!(probes.snapshot(), [(execution_id.clone(), PROBE_NO_PR.to_owned())]);
+    assert_eq!(
+        probes.snapshot(),
+        [(
+            execution_id.clone(),
+            refused_no_op_probe("the engine could not verify that the workspace contribution is empty")
+        )]
+    );
     match db.get_work_item(&chore_id).unwrap() {
         WorkItem::Chore(t) => assert_eq!(t.status, TaskStatus::Active),
         other => panic!("expected chore, got {other:?}"),
