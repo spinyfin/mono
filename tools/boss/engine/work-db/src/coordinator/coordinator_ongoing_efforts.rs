@@ -37,10 +37,10 @@ pub(super) fn enabled(conn: &Connection) -> Result<bool> {
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "CREATE TABLE coordinator_effort_removals (
+        "CREATE TABLE IF NOT EXISTS coordinator_effort_removals (
         thread_id TEXT NOT NULL REFERENCES coordinator_threads(id) ON DELETE CASCADE,
         kind TEXT NOT NULL, target_id TEXT NOT NULL, PRIMARY KEY(thread_id,kind,target_id));
-        CREATE TABLE coordinator_effort_backfilled_links (
+        CREATE TABLE IF NOT EXISTS coordinator_effort_backfilled_links (
         thread_id TEXT NOT NULL REFERENCES coordinator_threads(id) ON DELETE CASCADE,
         target_kind TEXT NOT NULL, target_id TEXT NOT NULL, PRIMARY KEY(thread_id,target_kind,target_id))",
     )?;
