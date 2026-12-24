@@ -45,7 +45,7 @@ elif name == "xcrun":
         Path(args[args.index("--json-output") + 1]).write_text(json.dumps({
             "result": {"devices": [{
                 "identifier": "phone-1",
-                "hardwareProperties": {"productType": "iPhone17,1"},
+                "hardwareProperties": {"productType": "iPhone17,1", "udid": "00008140-FIXTURE"},
                 "connectionProperties": {"tunnelState": "disconnected"},
                 "deviceProperties": {"name": "Fixture iPhone"}
             }]}
@@ -70,6 +70,12 @@ class InstallOnIPhoneTests(unittest.TestCase):
             binary = binaries / name
             binary.write_text(COMMAND)
             binary.chmod(0o755)
+        entitlements = self.root / "tools/boss/app-ios/entitlements/BossIOS.entitlements"
+        entitlements.parent.mkdir(parents=True)
+        entitlements.write_bytes(plistlib.dumps({
+            "com.apple.developer.fixture": True,
+            "keychain-access-groups": ["$(AppIdentifierPrefix)shared"],
+        }))
         ipa = self.root / "bazel-bin/tools/boss/app-ios/BossIOS.ipa"
         ipa.parent.mkdir(parents=True)
         with zipfile.ZipFile(ipa, "w") as archive:
@@ -112,9 +118,17 @@ class InstallOnIPhoneTests(unittest.TestCase):
                        ["xcrun", "devicectl", "device", "install", "app"])
         self.assertEqual(install[install.index("--device") + 1], "phone-1")
         claimed = plistlib.loads((self.root / "claimed.plist").read_bytes())
-        self.assertEqual(claimed["keychain-access-groups"], [APP_ID])
+        self.assertEqual(claimed["keychain-access-groups"], [APP_ID, TEAM + ".shared"])
+        self.assertTrue(claimed["com.apple.developer.fixture"])
         self.assertEqual(claimed["application-identifier"], APP_ID)
         self.assertTrue(claimed["get-task-allow"])
+
+    def test_device_can_be_chosen_by_any_of_its_names(self):
+        for wanted in ("phone-1", "00008140-FIXTURE", "Fixture iPhone"):
+            with self.subTest(wanted=wanted):
+                self.signed("--device", wanted)
+                last = json.loads((self.root / "commands.jsonl").read_text().splitlines()[-1])
+                self.assertEqual(last[last.index("--device") + 1], "phone-1")
 
     def test_skip_install_keeps_separate_staged_apps(self):
         self.signed("--skip-install")

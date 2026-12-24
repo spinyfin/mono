@@ -82,12 +82,22 @@ final class SimulatorCaptureTests: XCTestCase {
         model.unpair()
     }
 
-    func testSessionSheetFlagsAndTabs() {
-        XCTAssertTrue(SimulatorCapture(scene: .sessionSheet).flags.presentSessionSheet)
-        XCTAssertTrue(SimulatorCapture(scene: .sessionUnpair).flags.presentUnpairConfirmation)
-        XCTAssertTrue(SimulatorCapture(scene: .qrScanner).flags.presentQRScanner)
-        XCTAssertEqual(SimulatorCapture(scene: .tabsInProgress).flags.selectedTab, .inProgress)
-        XCTAssertEqual(SimulatorCapture(scene: .tabsReady).flags.selectedTab, .ready)
-        XCTAssertEqual(SimulatorCapture(scene: .tabsChat).flags.selectedTab, .chat)
+    func testSessionSheetReportsATerminalFailureAsDisconnected() async {
+        let capture = SimulatorCapture(scene: .sessionUnavailable)
+        let model = capture.makeModel()
+        model.start()
+        await capture.finishSetup(model)
+        XCTAssertEqual(
+            DeviceSessionSheet.healthLabel(status: model.connectionStatus, engine: model.engineStatus),
+            "Disconnected")
+        model.unpair()
+    }
+
+    func testSessionSheetNeverReportsConnectingAfterATerminalStatus() {
+        XCTAssertEqual(
+            DeviceSessionSheet.healthLabel(status: .upgradeRequired(message: "old"), engine: nil),
+            "Update required")
+        XCTAssertEqual(DeviceSessionSheet.healthLabel(status: .unauthorized, engine: nil), "Unpaired")
+        XCTAssertEqual(DeviceSessionSheet.healthLabel(status: .connecting, engine: nil), "Connecting")
     }
 }

@@ -9,33 +9,36 @@ import UIKit
 @main
 struct BossIOSApp: App {
     @State private var model: AppModel
-    @State private var capture: SimulatorCapture?
     @Environment(\.scenePhase) private var scenePhase
+    private let captureFlags: SimulatorCaptureFlags
+    /// Non-nil only when launched with a Simulator screenshot fixture.
+    private let captureSetup: (@MainActor (AppModel) async -> Void)?
 
     init() {
+#if targetEnvironment(simulator)
         if let capture = SimulatorCapture.parse(ProcessInfo.processInfo.arguments) {
             let model = capture.makeModel()
             model.start()
             _model = State(initialValue: model)
-            _capture = State(initialValue: capture)
-        } else {
-            _model = State(initialValue: .live)
-            _capture = State(initialValue: nil)
+            captureFlags = capture.flags
+            captureSetup = { await capture.finishSetup($0) }
+            return
         }
+#endif
+        _model = State(initialValue: .live)
+        captureFlags = SimulatorCaptureFlags()
+        captureSetup = nil
     }
 
     var body: some Scene {
         WindowGroup {
-            RootView(capture: capture)
+            RootView(setup: captureSetup)
                 .environment(model)
-                .environment(\.simulatorCaptureFlags, capture?.flags ?? SimulatorCaptureFlags())
-                .preferredColorScheme(capture?.flags.colorScheme)
-                .onOpenURL { url in
-                    Task { await model.redeem(linkText: url.absoluteString) }
-                }
+                .environment(\.simulatorCaptureFlags, captureFlags)
+                .preferredColorScheme(captureFlags.colorScheme)
         }
         .onChange(of: scenePhase) { _, phase in
-            guard capture == nil else { return }
+            guard captureSetup == nil else { return }
             model.handleScenePhase(phase)
         }
     }
@@ -44,7 +47,7 @@ struct BossIOSApp: App {
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
-    var capture: SimulatorCapture? = nil
+    var setup: (@MainActor (AppModel) async -> Void)? = nil
 
     var body: some View {
         Group {
@@ -59,7 +62,7 @@ struct RootView: View {
             }
         }
         .task {
-            await capture?.finishSetup(model)
+            await setup?(model)
         }
     }
 }

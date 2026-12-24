@@ -205,6 +205,35 @@ final class AppPairingModelTests: XCTestCase {
         model.unpair()
     }
 
+    func testForegroundRestartsAStreamThatFailedForGood() async throws {
+        let attempts = Mutex(0)
+        let model = model(clipboard: link(), watch: { _, deliver in
+            let attempt = attempts.withLock { value in value += 1; return value }
+            if attempt == 1 {
+                throw RPCError(code: .internalError, message: "client session storage is unavailable")
+            }
+            _ = await deliver(Boss_Client_V1_EngineStatus())
+            try await Task.sleep(for: .seconds(60))
+        })
+        model.start()
+        await model.pastePairingLink()
+        await waitFor(.failed("client session storage is unavailable"), in: model)
+
+        model.handleScenePhase(.active)
+
+        await waitFor(.live, in: model)
+        XCTAssertEqual(attempts.withLock { $0 }, 2)
+        model.unpair()
+    }
+
+    private func waitFor(_ status: StreamStatus, in model: AppModel) async {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while model.connectionStatus != status, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.connectionStatus, status)
+    }
+
     func testTransientLoadFailurePreservesPairingAndRetryLoadsIt() async throws {
         let model = model(clipboard: link())
         model.start()
@@ -241,7 +270,7 @@ final class AppPairingModelTests: XCTestCase {
 
     func testPairingLinkCannotReplaceAnActiveSession() async throws {
         let model = model(clipboard: link())
-        // A URL arriving before start loads the saved session first.
+        model.start()
         await model.redeem(linkText: link())
         let saved = try XCTUnwrap(store.value)
         let generation = model.sessionGeneration

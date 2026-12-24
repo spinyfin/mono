@@ -5,7 +5,8 @@
     Entitlements for the Boss iOS app. CI signs the bundle ad-hoc with this
     file and no provisioning profile. Physical-device install
     (scripts/install-on-iphone.sh) re-signs with the local Apple Development
-    identity and the entitlements inside that device's provisioning profile.
+    identity, claiming this file's entries plus the application, team and
+    Keychain group identifiers checked against the provisioning profile.
 
     The list is empty on purpose:
 
