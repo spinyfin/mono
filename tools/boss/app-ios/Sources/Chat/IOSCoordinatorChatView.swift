@@ -232,14 +232,14 @@ private struct ConversationStatusView: View {
     }
 
     @ViewBuilder private var stopControl: some View {
-        if chat.stopState == .stopping {
+        if chat.isStopping {
             HStack(spacing: 4) {
                 ProgressView().controlSize(.small)
                 Text("Stopping…")
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Stopping coordinator turn")
-        } else {
+        } else if chat.canStopTurn {
             Button {
                 chat.stopTurn()
             } label: {

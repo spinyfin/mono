@@ -25,12 +25,14 @@ private final class FakeChatTransport: CoordinatorChatTransport, Sendable {
         var uploadGate: AsyncStream<Void>?
         var answerError: RPCError?
         var stopError: RPCError?
+        var stopResponse = Boss_Client_V1_StopTurnResponse()
         var stopGate: AsyncStream<Void>?
         var pages: [Boss_Client_V1_ListHistoryResponse] = []
 
         var subscriptions: [Subscription] = []
         var sent: [Boss_Client_V1_SendMessageRequest] = []
         var uploads: [Boss_Client_V1_UploadChatImageRequest] = []
+        var fetchedImages: [(instanceID: String, generationID: String, imageID: String)] = []
         var answers: [Boss_Client_V1_AnswerPermissionRequest] = []
         var stops: [Boss_Client_V1_StopTurnRequest] = []
         var historyRequests: [Boss_Client_V1_ListHistoryRequest] = []
@@ -83,7 +85,10 @@ private final class FakeChatTransport: CoordinatorChatTransport, Sendable {
     }
 
     func imageData(instanceID: String, generationID: String, imageID: String) async throws -> Data {
-        Data("\(instanceID)/\(generationID)/\(imageID)".utf8)
+        script.withLock {
+            $0.fetchedImages.append((instanceID: instanceID, generationID: generationID, imageID: imageID))
+        }
+        return Data("\(instanceID)/\(generationID)/\(imageID)".utf8)
     }
 
     func answerPermission(_ request: Boss_Client_V1_AnswerPermissionRequest) async throws {
@@ -95,15 +100,16 @@ private final class FakeChatTransport: CoordinatorChatTransport, Sendable {
     }
 
     func stopTurn(_ request: Boss_Client_V1_StopTurnRequest) async throws -> Boss_Client_V1_StopTurnResponse {
-        let (error, gate) = script.withLock { script -> (RPCError?, AsyncStream<Void>?) in
+        let (error, response, gate) = script.withLock {
+            script -> (RPCError?, Boss_Client_V1_StopTurnResponse, AsyncStream<Void>?) in
             script.stops.append(request)
-            return (script.stopError, script.stopGate)
+            return (script.stopError, script.stopResponse, script.stopGate)
         }
         if let gate {
             for await _ in gate {}
         }
         if let error { throw error }
-        return Boss_Client_V1_StopTurnResponse()
+        return response
     }
 
     func history(_ request: Boss_Client_V1_ListHistoryRequest) async throws -> Boss_Client_V1_ListHistoryResponse {
@@ -151,14 +157,17 @@ final class CoordinatorChatViewModelTests: XCTestCase {
     private func push(
         snapshot items: [Boss_Client_V1_ChatItem],
         to subscription: FakeChatTransport.Subscription,
-        phase: Boss_Client_V1_ConversationPhase = .idle
+        phase: Boss_Client_V1_ConversationPhase = .idle,
+        epochID: String = "generation-live",
+        cancelRequested: Bool = false
     ) {
         var cursor = Boss_Client_V1_Cursor()
-        cursor.epochID = "generation-live"
+        cursor.epochID = epochID
         cursor.seq = 10
         var snapshot = Boss_Client_V1_ConversationSnapshot()
         snapshot.items = items
         snapshot.state.phase = phase
+        snapshot.state.cancelRequested = cancelRequested
         for body: Boss_Client_V1_ConversationFrame.OneOf_Body in [
             .snapshot(snapshot), .caughtUp(Boss_Client_V1_CaughtUp()),
         ] {
@@ -459,14 +468,179 @@ final class CoordinatorChatViewModelTests: XCTestCase {
     }
 
     func testStoppingATurnThatAlreadyFinishedIsNotAnError() async {
-        transport.script.withLock {
-            $0.stopError = RPCError(code: .failedPrecondition, message: "no active turn")
-        }
+        var response = Boss_Client_V1_StopTurnResponse()
+        response.cancelledTurn = false
+        transport.script.withLock { $0.stopResponse = response }
         let chat = model()
         await goLive(chat, [], phase: .working)
 
         await chat.stopTurn()?.value
         XCTAssertNil(chat.stopState)
+    }
+
+    func testStopReturnsWithdrawnDraftsToTheStoppedInstanceComposer() async throws {
+        let (gate, release) = AsyncStream.makeStream(of: Void.self)
+        let chat = model()
+        await goLive(chat, [], phase: .working)
+
+        // Send a queued message with a local image while the turn is running.
+        chat.draft = "first queued"
+        await chat.addAttachment(png)
+        await chat.send()?.value
+        let localID = try XCTUnwrap(chat.outbox.first?.id)
+        XCTAssertEqual(chat.pendingMessages.map(\.text), ["first queued"])
+
+        // Leave an unsent draft in Mobile's composer.
+        chat.draft = "existing draft"
+
+        var first = Boss_Client_V1_ReturnedDraft()
+        first.clientMessageID = localID
+        first.text = "first queued"
+        var firstImage = Boss_Client_V1_ChatImage()
+        firstImage.imageID = "img-local"
+        firstImage.mimeType = "image/png"
+        first.images = [firstImage]
+
+        // A second queued message with no local outbox entry (e.g. from another client).
+        var second = Boss_Client_V1_ReturnedDraft()
+        second.text = "second queued"
+        var secondImage = Boss_Client_V1_ChatImage()
+        secondImage.imageID = "img-remote"
+        secondImage.mimeType = "image/png"
+        secondImage.filename = "remote.png"
+        second.images = [secondImage]
+
+        var response = Boss_Client_V1_StopTurnResponse()
+        response.cancelledTurn = true
+        response.returnedToComposer = [first, second]
+        transport.script.withLock {
+            $0.stopResponse = response
+            $0.stopGate = gate
+        }
+
+        let stop = chat.stopTurn()
+        // Switch away before StopTurn replies; drafts must still go back to Mobile.
+        chat.select(.main)
+        chat.draft = "main draft"
+
+        release.finish()
+        await stop?.value
+
+        XCTAssertEqual(chat.draft, "main draft")
+        XCTAssertTrue(chat.attachments.isEmpty)
+
+        chat.select(.mobile)
+        XCTAssertTrue(chat.pendingMessages.isEmpty)
+        XCTAssertTrue(chat.outbox.isEmpty)
+        XCTAssertEqual(chat.draft, "first queued\nsecond queued\nexisting draft")
+        XCTAssertEqual(chat.attachments.map(\.uploadedImageID), ["img-local", "img-remote"])
+        XCTAssertEqual(chat.attachments[0].data, png)
+        XCTAssertEqual(chat.attachments[1].filename, "remote.png")
+        XCTAssertEqual(
+            transport.script.withLock { $0.fetchedImages.map(\.imageID) }, ["img-remote"])
+    }
+
+    func testAFailedStopClearsWhenLeavingWorkingAndDoesNotReappear() async {
+        transport.script.withLock { $0.stopError = RPCError(code: .unavailable, message: "down") }
+        let chat = model()
+        await goLive(chat, [], phase: .working)
+
+        await chat.stopTurn()?.value
+        XCTAssertEqual(chat.stopState, .failed("Could not reach the engine."))
+
+        push(snapshot: [], to: subscriptions[0], phase: .idle)
+        await wait { chat.store.projection.state.phase == .idle }
+        XCTAssertNil(chat.stopState)
+
+        // Yield once so observation tracking clears the stored failure.
+        try? await Task.sleep(for: .milliseconds(10))
+        push(snapshot: [], to: subscriptions[0], phase: .working)
+        await wait { chat.store.projection.state.phase == .working }
+        XCTAssertNil(chat.stopState)
+    }
+
+    func testAnInFlightStopForAnOldGenerationDoesNotBlockOrFailTheNewOne() async {
+        let (oldGate, oldRelease) = AsyncStream.makeStream(of: Void.self)
+        transport.script.withLock {
+            $0.stopGate = oldGate
+            $0.stopError = RPCError(code: .unavailable, message: "old failure")
+        }
+        let chat = model()
+        await goLive(chat, [], phase: .working)
+
+        let oldStop = chat.stopTurn()
+        XCTAssertEqual(chat.stopState, .stopping)
+
+        push(snapshot: [], to: subscriptions[0], phase: .working, epochID: "generation-next")
+        await wait { chat.store.projection.epochID == "generation-next" }
+        XCTAssertNil(chat.stopState)
+
+        let (newGate, newRelease) = AsyncStream.makeStream(of: Void.self)
+        transport.script.withLock { $0.stopGate = newGate }
+        let newStop = chat.stopTurn()
+        XCTAssertNotNil(newStop)
+        XCTAssertEqual(chat.stopState, .stopping)
+
+        // Completing the old generation's stop must not overwrite the new generation's state.
+        oldRelease.finish()
+        await oldStop?.value
+        XCTAssertEqual(chat.stopState, .stopping)
+
+        transport.script.withLock { $0.stopError = nil }
+        newRelease.finish()
+        await newStop?.value
+    }
+
+    func testFailedPreconditionIsShownWhileTheGenerationIsStillWorking() async {
+        transport.script.withLock {
+            $0.stopError = RPCError(code: .failedPrecondition, message: "the chat backend is not running")
+        }
+        let chat = model()
+        await goLive(chat, [], phase: .working)
+
+        await chat.stopTurn()?.value
+        XCTAssertEqual(chat.stopState, .failed("the chat backend is not running"))
+    }
+
+    func testFailedPreconditionIsSuppressedAfterTheGenerationMovesOn() async {
+        let (gate, release) = AsyncStream.makeStream(of: Void.self)
+        transport.script.withLock {
+            $0.stopGate = gate
+            $0.stopError = RPCError(
+                code: .failedPrecondition,
+                message: "generation_id does not match the live coordinator instance")
+        }
+        let chat = model()
+        await goLive(chat, [], phase: .working)
+
+        let stop = chat.stopTurn()
+        push(snapshot: [], to: subscriptions[0], phase: .idle, epochID: "generation-next")
+        await wait { chat.store.projection.epochID == "generation-next" }
+
+        release.finish()
+        await stop?.value
+        XCTAssertNil(chat.stopState)
+    }
+
+    func testCancelRequestedShowsStoppingAndDisablesStopTurn() async {
+        let chat = model()
+        await goLive(chat, [], phase: .working)
+        push(snapshot: [], to: subscriptions[0], phase: .working, cancelRequested: true)
+        await wait { chat.store.projection.state.cancelRequested }
+
+        XCTAssertTrue(chat.isStopping)
+        XCTAssertFalse(chat.canStopTurn)
+        XCTAssertNil(chat.stopTurn())
+    }
+
+    func testCanStopTurnRequiresAGenerationID() async {
+        let chat = model()
+        await goLive(chat, [], phase: .working)
+        push(snapshot: [], to: subscriptions[0], phase: .working, epochID: "")
+        await wait { chat.store.projection.epochID == "" }
+
+        XCTAssertFalse(chat.canStopTurn)
+        XCTAssertNil(chat.stopTurn())
     }
 
     func testScrollingBackReadsPastWhatIsAlreadyOnScreen() async {
