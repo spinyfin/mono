@@ -980,6 +980,38 @@ fn name_focus_held_reviews(
     Ok(())
 }
 
+pub(crate) const HUMAN_HOLD_WAIT_LABEL: &str = "AI review cycle limit reached; decide whether to review or merge";
+pub(crate) const CHANGES_REQUESTED_WAIT_LABEL: &str = "requested changes to address before merging";
+pub(crate) const REVIEW_REQUIRED_WAIT_LABEL: &str = "approve the pull request on GitHub before merging";
+
+/// Emit an actionable human-review wait, or wait on outstanding required CI first.
+fn name_human_review_or_ci(
+    waits: &mut HashMap<String, DispatchWait>,
+    task: &Task,
+    ci: Option<&[String]>,
+    human_label: &str,
+) {
+    if let Some(ci) = ci {
+        name_composed(
+            waits,
+            task,
+            DISPATCH_WAIT_REASON_REVIEW_COMPLETE,
+            review_head_wait_label(Some(ci), ReviewHeadReview::Complete),
+            true,
+            None,
+        );
+    } else {
+        name_composed(
+            waits,
+            task,
+            DISPATCH_WAIT_REASON_HUMAN_REVIEW,
+            human_label.to_owned(),
+            true,
+            None,
+        );
+    }
+}
+
 /// Actionable caption when the current head has review findings that did not
 /// produce a pending or owed revision, so a person must read them before merging.
 pub(crate) fn findings_review_wait_label(findings_count: Option<i64>) -> String {
@@ -1039,7 +1071,8 @@ fn classify_review(
     if !settle_skips {
         rest.retain(|task| {
             if human.contains(&task.id) && !merge_request_authorized_roots.contains(&roots[&task.id]) {
-                name(waits, task, HUMAN_REVIEW);
+                let ci = ci_names_if_outstanding(task);
+                name_human_review_or_ci(waits, task, ci.as_deref(), HUMAN_HOLD_WAIT_LABEL);
                 false
             } else {
                 true
@@ -1058,7 +1091,8 @@ fn classify_review(
                 .and_then(|review| review.gate_outcome.as_deref())
                 .is_some_and(|outcome| crate::review_verdicts::SKIPPED_GATE_OUTCOMES.contains(&outcome));
             if !skip && human.contains(&task.id) && !merge_request_authorized_roots.contains(&roots[&task.id]) {
-                name(waits, task, HUMAN_REVIEW);
+                let ci = ci_names_if_outstanding(task);
+                name_human_review_or_ci(waits, task, ci.as_deref(), HUMAN_HOLD_WAIT_LABEL);
                 return false;
             }
             true
@@ -1233,14 +1267,26 @@ fn classify_review(
             ),
             _ => None,
         } {
-            name_composed(waits, task, HUMAN_REVIEW, label.to_owned(), true, None);
+            let ci = owner_ci
+                .get(&roots[&task.id])
+                .cloned()
+                .unwrap_or_else(|| ci_names_if_outstanding(task));
+            name_human_review_or_ci(waits, task, ci.as_deref(), label);
         } else if human.contains(&task.id) && !merge_request_authorizes {
-            name(waits, task, HUMAN_REVIEW);
+            let ci = owner_ci
+                .get(&roots[&task.id])
+                .cloned()
+                .unwrap_or_else(|| ci_names_if_outstanding(task));
+            name_human_review_or_ci(waits, task, ci.as_deref(), HUMAN_HOLD_WAIT_LABEL);
         } else if revision_pending || revision_owed {
             name(waits, task, DISPATCH_WAIT_REASON_REVISION_PENDING);
             walk_ids.push((task.id.as_str(), roots[&task.id].as_str()));
         } else if task.review_required_state.as_deref() == Some("changes_requested") {
-            name(waits, task, HUMAN_REVIEW);
+            let ci = owner_ci
+                .get(&roots[&task.id])
+                .cloned()
+                .unwrap_or_else(|| ci_names_if_outstanding(task));
+            name_human_review_or_ci(waits, task, ci.as_deref(), CHANGES_REQUESTED_WAIT_LABEL);
         } else if let Some(review) = review.filter(|review| review.state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS) {
             let ci = owner_ci
                 .get(&roots[&task.id])
@@ -1316,7 +1362,11 @@ fn classify_review(
         } else if state == Some("approved") {
             name(waits, task, DISPATCH_WAIT_REASON_AWAITING_MERGE);
         } else if matches!(state, Some("required" | "review_required")) {
-            name(waits, task, HUMAN_REVIEW);
+            let ci = owner_ci
+                .get(&roots[&task.id])
+                .cloned()
+                .unwrap_or_else(|| ci_names_if_outstanding(task));
+            name_human_review_or_ci(waits, task, ci.as_deref(), REVIEW_REQUIRED_WAIT_LABEL);
         } else {
             let root = &roots[&task.id];
             let own = TaskBrief::of(task);

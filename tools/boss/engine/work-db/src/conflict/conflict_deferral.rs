@@ -854,7 +854,7 @@ mod tests {
         // explains the remaining review decision, without moving the bucket.
         set("review_required_state = 'required'");
         assert_eq!(classify(), "review_without_live_work:conflict_deferred");
-        assert_eq!(card_wait(), "waiting for a human review decision");
+        assert_eq!(card_wait(), "approve the pull request on GitHub before merging");
         set("review_required_state = 'approved'");
 
         // By contrast, the attempt that follows a release *is* in flight.
