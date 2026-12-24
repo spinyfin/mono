@@ -1690,6 +1690,8 @@ async fn serve_scoped(
     // Bedrock HTTP 429 telemetry: live retry text on workers and the
     // throttling-storm condition (kill switch: `bedrock_throttle_telemetry`).
     let _bedrock_throttle_handle = server_state.spawn_bedrock_throttle_sweep();
+    // Secondary `device:<id>` coordinator idle reaper (kill switch: `client_api_limits`).
+    let _secondary_coordinator_idle_handle = server_state.spawn_secondary_coordinator_idle_reaper();
     // Reconcile persisted episodes before a surviving reviewer can claim them.
     if let Err(error) = super::conditions::record_fleet_episodes(&server_state) {
         server_state.work_db.set_fleet_episode_review(false)?;

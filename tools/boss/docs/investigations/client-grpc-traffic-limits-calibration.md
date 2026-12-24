@@ -1,0 +1,165 @@
+# Client gRPC Traffic Limits Calibration
+
+- **Date:** 2026-12-24
+- **Status:** Calibrated baseline enforced behind default-on `client_api_limits`
+- **Related design:** [`../designs/engine-as-a-service-networked-engine-api-with-a-remote-coordinator-chat.md`](../designs/engine-as-a-service-networked-engine-api-with-a-remote-coordinator-chat.md)
+- **Prior board measurements:** [`hub-invalidation-measurement-2026-10-22.md`](hub-invalidation-measurement-2026-10-22.md), [`../board-invalidation-routing.md`](../board-invalidation-routing.md), [`../work-tree-scale-measurement.md`](../work-tree-scale-measurement.md)
+- **Reproducible benchmark:** `bazel test //tools/boss/engine/client-grpc:limits_calibration_test --test_output=all --test_arg=--nocapture`
+
+## Summary of Calibrated Bounds
+
+All five bounds below are derived as outputs of empirical measurements, existing repository constants, and prior board-invalidation measurements. Transport bounds and secondary idle reaping are gated behind the default-on `client_api_limits` runtime kill switch (`bossctl flags set client_api_limits false`).
+
+| Parameter                                    |            Calibrated value | `tonic 0.12.3` / prior default        | Governing peak / basis                                                                                                             |                                                                                                     Margin |
+| :------------------------------------------- | --------------------------: | :------------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------: |
+| `M_frame` (max decode/encode bytes)          | **32 MiB** (`33,554,432` B) | `4 MiB` decode / `usize::MAX` encode  | 8-image `SendMessageRequest` at engine `MAX_TOTAL_BYTES` (`15,016,717` B); extreme 500-item `ConversationSnapshot` (`1,897,799` B) | **2.23×** max image send, **17.7×** extreme chat snapshot, **79.8×** extreme 1,500-card navigator snapshot |
+| `B_stream` (per-stream outbound buffer)      |            **1,024 frames** | Unbounded direct `async_stream`       | 64-frame live reconnect replay (60 tool calls + 100 deltas); matches `ChatService::PUSH_CHANNEL_CAPACITY = 1024`                   |                                **16×** measured reconnect replay, **128 s** at max 8 deltas/s publish rate |
+| `T_keepalive` / `T_keepalive_timeout`        |             **30 s / 20 s** | `None` (disabled) / `20 s` (inactive) | Tailscale / CGNAT idle mapping timeouts (≥60–120 s) and mobile Wi-Fi→cellular handoff detection                                    |                                 **50 s** worst-case dead-peer detection; **2–4×** below 60–120 s NAT cliff |
+| `N_ring` (Navigator delta ring, per product) |         **4,096 revisions** | Not yet implemented (`BoardService`)  | 64 workers over 15 min: 257 steady-state + up to 960 uncoalesced PR-poll sweep pushes (`1,217` total)                              |                             **15.9×** steady-state 15 min, **3.4×** extreme uncoalesced 64-PR 15 min burst |
+| `T_idle` (secondary `device:<id>` idle reap) |      **60 min** (`3,600 s`) | No automatic idle reap                | `COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD` = 15 min; typical CI/review wait loops are 10–30 min                                     |                                                **4×** `main` auto-upgrade threshold, **2×** 30 min CI wait |
+
+> **Kill-switch behavior (`client_api_limits`):**
+>
+> - **ON (default):** Enforces `M_frame`, `B_stream`, `T_keepalive` / `T_keepalive_timeout`, and secondary-instance idle reaping at `T_idle` (never reaping `main`).
+> - **OFF (`bossctl flags set client_api_limits false`):** `B_stream` buffering and secondary idle reaping stop immediately with no restart (tracked idle windows are cleared so re-enabling starts fresh). `M_frame` and `T_keepalive` are bound at `tonic::transport::Server` startup and revert to `tonic 0.12.3` library defaults (`4 MiB` decode, `usize::MAX` encode, no server PINGs) on engine restart.
+
+## 1. Measurement Methodology and Boundary
+
+No live production state (`~/Library/Application Support/Boss/` is off-limits to workers), paired iPhone cellular session, or live `claude-agent-acp` / `codex-agent-acp` subprocess was accessed for this calibration. Instead, measurements combine three reproducible sources:
+
+1. **In-process protobuf and live gRPC benchmark** (`tools/boss/engine/client-grpc/tests/limits_calibration_test.rs`): encodes real `boss-protocol-client::v1` messages with `prost::Message::encoded_len()` and runs real `ChatService` + `MockHost` + `ClientServer` streams over Unix sockets.
+2. **Existing engine scale and invalidation measurements** in this repository (`hub-invalidation-measurement-2026-10-22.md`, `board-invalidation-routing.md`, and `work-tree-scale-measurement.md`).
+3. **Inspected library and engine source constants** (`tonic 0.12.3` codec/transport defaults, `coordinator-chat/src/images.rs` attachment caps, `coordinator-chat/src/service.rs` push channel capacity, and `coordinator-chat/src/service/push.rs` delta coalescing interval).
+
+Metrics that require live post-deploy field telemetry (physical iPhone cellular/Tailscale NAT timeout behavior and multi-hour secondary ACP subprocess RSS / mobile inter-turn gap histograms) are explicitly called out in §6 with the exact commands to collect them.
+
+## 2. Observed Measurements
+
+Run on local macOS (`darwin_arm64`) via:
+
+```sh
+bazel test //tools/boss/engine/client-grpc:limits_calibration_test --test_output=all --test_arg=--nocapture
+```
+
+Raw output captured prior to applying custom limits:
+
+```text
+CAL conversation_snapshot label=typical_20_turns items=20 encoded_bytes=16697
+CAL conversation_snapshot label=active_100_turns items=100 encoded_bytes=127779
+CAL conversation_snapshot label=heavy_250_items_with_tool_output items=250 encoded_bytes=530264
+CAL conversation_snapshot label=extreme_500_items_with_8k_tools items=500 encoded_bytes=1897799
+CAL navigator_snapshot label=small_product_20_cards cards=20 encoded_bytes=5561
+CAL navigator_snapshot label=busy_product_100_cards cards=100 encoded_bytes=27724
+CAL navigator_snapshot label=large_product_500_cards cards=500 encoded_bytes=139698
+CAL navigator_snapshot label=extreme_product_1500_cards cards=1500 encoded_bytes=420700
+CAL navigator_delta cards=1 encoded_bytes=318
+CAL navigator_delta cards=10 encoded_bytes=2827
+CAL navigator_delta cards=64 encoded_bytes=18010
+CAL navigator_delta cards=256 encoded_bytes=72405
+CAL upload_chat_image_single_max raw_bytes=3750000 encoded_bytes=3750065
+CAL send_message_8_images_max_total raw_image_bytes=15000000 text_bytes=16384 encoded_bytes=15016717
+CAL chat_image_chunk_64kib encoded_bytes=65603
+CAL live_cold_start_after_burst encoded_bytes=4442 elapsed_ms=366.28
+CAL live_reconnect_replay frames=64 total_bytes=6585 elapsed_ms=2.15
+CAL tonic_default_decode_limit_error code=OutOfRange message=Error, decoded message length too large: found 4195375 bytes, the limit is: 4194304 bytes
+```
+
+### Critical finding against `tonic 0.12.3` defaults
+
+Inspecting the pinned `tonic 0.12.3` crate source confirms:
+
+- `DEFAULT_MAX_RECV_MESSAGE_SIZE = 4 * 1024 * 1024` (`4,194,304` B)
+- `DEFAULT_MAX_SEND_MESSAGE_SIZE = usize::MAX` (unbounded server send)
+- `http2_keepalive_interval = None` (no server-side HTTP/2 `PING`s)
+- `DEFAULT_HTTP2_KEEPALIVE_TIMEOUT_SECS = 20` (inactive while interval is `None`)
+
+Meanwhile, `tools/boss/engine/coordinator-chat/src/images.rs` permits:
+
+- `MAX_BYTES = 3,750,000` B per image (fits under 4 MiB singly at `3,750,065` B encoded)
+- `MAX_ATTACHMENTS = 8` images per send
+- `MAX_TOTAL_BYTES = 15,000,000` B total raw images per send (`15,016,717` B encoded with 16 KiB text)
+
+Therefore, under untouched `tonic 0.12.3` defaults, any `SendMessageRequest` attaching **two or more** large screenshots (or >4 MiB total) is rejected with `Code::OutOfRange` before reaching application validation.
+
+## 3. Parameter Derivations
+
+### 3.1 `M_frame` — Maximum gRPC Message Bytes: `32 MiB` (`33,554,432` B)
+
+- **Inbound peak:** `15,016,717` B (`SendMessageRequest` with 8 inline images summing to `MAX_TOTAL_BYTES = 15,000,000` B + 16 KiB prompt text).
+- **Outbound peak:** `1,897,799` B (extreme 500-item `ConversationSnapshot` with 8 KiB tool outputs) and `420,700` B (extreme 1,500-card `NavigatorSnapshot`; note the legacy 29.9 MB `WorkTree` in `work-tree-scale-measurement.md` carries 7,585 done cards and 24 MB of descriptions, neither of which appears on `NavigatorCard`).
+- **Choice:** `32 MiB` (`33,554,432` B), symmetric for decode and encode.
+  - **2.23×** headroom above the engine's hard 15 MB image-send ceiling (which is already lower than the 64 MiB ACP host line limit).
+  - **17.7×** headroom above an extreme 500-item chat snapshot.
+  - **79.8×** headroom above an extreme 1,500-card navigator snapshot.
+  - Replaces `tonic`'s unbounded `usize::MAX` server encode default with a finite memory ceiling.
+- **Note on rejection code:** `tonic` returns `Code::OutOfRange` when a frame exceeds `max_decoding_message_size` / `max_encoding_message_size`. Clients treat oversized uploads as non-retryable and surface the size ceiling inline.
+
+### 3.2 `B_stream` — Per-Stream Outbound Buffer Depth: `1,024` frames
+
+- **Measured catch-up burst:** Reconnecting to `WatchConversation` after 60 tool calls + 100 streaming deltas delivered **64 frames** (`6,585` B) in `2.15 ms`.
+- **Live publish cadence:** `coordinator-chat/src/service/push.rs` coalesces streaming text at `DELTA_PUBLISH_INTERVAL = 125 ms` (≤8 deltas/s per active stream).
+- **Upstream channel bound:** `ChatService::PUSH_CHANNEL_CAPACITY` in `coordinator-chat/src/service.rs` is **1,024**.
+- **Choice:** `1,024` frames per `WatchConversation` stream.
+  - **16×** the measured 64-frame reconnect replay.
+  - **128 seconds** of maximum-rate continuous delta streaming before a stalled subscriber is shed.
+  - Matches `ChatService::PUSH_CHANNEL_CAPACITY`, so the gRPC layer never sheds earlier than the engine's own chat push channel.
+  - At ~1.5 KiB average frame (conservative vs. the 103 B/frame live replay average), worst-case memory is ~1.5 MiB per stalled stream.
+- **Overflow behavior:** When a slow subscriber fills the 1,024-frame buffer, the producer terminates that stream with `Code::ResourceExhausted` so the client silently reopens from its last `(epoch_id, seq)` cursor.
+- **Other v1 streams:** `WatchEngineStatus` uses a `watch::Receiver<EngineStatus>` (always coalesced to depth 1). `GetChatImage` yields 64 KiB chunks lazily on pull (no background buffer).
+
+### 3.3 `T_keepalive` / `T_keepalive_timeout` — HTTP/2 `PING`: `30 s` / `20 s`
+
+- **Problem with default:** `tonic 0.12.3` disables server-side HTTP/2 keepalives (`interval = None`), so half-open sockets left behind by iPhone Wi-Fi↔cellular handoffs or dropped Tailscale DERP paths linger until OS TCP timeouts (hours).
+- **Choice:** `http2_keepalive_interval = 30 s`, `http2_keepalive_timeout = 20 s` (matching `tonic`'s `DEFAULT_HTTP2_KEEPALIVE_TIMEOUT_SECS`).
+  - Worst-case dead-peer detection: `30 s + 20 s = 50 s`.
+  - Sends only 2 small PING frames per minute on quiet connections, preserving mobile battery/radio efficiency compared to the datacenter WAN worker config (`10 s` in `worker-macos.json5`, designed for a 30 s hub eviction deadline).
+  - Keeps NAT/Tailscale mappings warm with **2–4× margin** below typical 60–120 s idle timeouts.
+
+### 3.4 `N_ring` — Navigator Delta-Ring Capacity: `4,096` revisions per product
+
+From `hub-invalidation-measurement-2026-10-22.md` §4–5 and `board-invalidation-routing.md`:
+
+- **64-worker steady-state lifecycle rate:** `17.1` invalidations/min (`~257` revisions over a **15-minute** mobile offline/tunnel drop).
+- **Merge-poller burst upper bound:** 1 sweep every 60 s across 64 open PRs moving on _every_ sweep for 15 straight minutes = `960` uncoalesced revisions (coalescing at 150 ms / 1 s reduces this substantially).
+- **Combined 15-minute active-product ceiling (64 workers):** `257 + 960 = 1,217` revisions.
+- **Choice:** `N_ring = 4,096` revisions per product (exported from `boss_client_grpc::limits::CALIBRATED.navigator_delta_ring_capacity` for `BoardService`).
+  - **15.9×** steady-state 64-worker 15-minute window.
+  - **3.4×** extreme uncoalesced 64-worker + 64-moving-PRs 15-minute burst.
+  - **Memory cost:** Measured `NavigatorDelta` is `318 B` (1 card), `2,827 B` (10 cards), `18,010 B` (64 cards). At the `1.01–1.03` cards/patch average measured in `board-invalidation-routing.md`, a full 4,096-entry ring uses **~1.3 MiB per active product**.
+- **Fallback:** Reconnects older than `N_ring` never error; `BoardService` emits an authoritative `SNAPSHOT` with `reset_reason = CURSOR_EXPIRED`.
+
+### 3.5 `T_idle` — Secondary Coordinator Idle-Reap Window: `60 min` (`3,600 s`)
+
+- **Constraints:**
+  - `main` is **never** reaped by this timer.
+  - `COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD` for `main` is `15 min` (`tools/boss/engine/app/src/app/coordinator_auto_upgrade.rs:18`).
+  - Active mobile sessions commonly wait **10–30 minutes** for CI or PR reviews between replies; reaping at 15 min would force avoidable cold ACP/tmux respawns mid-conversation.
+  - Secondary instances run only when live and quiescent (`is_live && has_session && !has_active_turn && queued_prompts == 0 && running_subagents == 0 && phase == Idle`) with an unchanged `(last_wire_seq, last_intent_seq)` marker; before teardown, the reaper calls `ChatService::freeze_if_quiescent()` atomically under the instance lock so an arriving turn cannot race teardown.
+- **Choice:** `T_idle = 60 min` (`3,600 s`).
+  - **4×** `main`'s auto-upgrade idle threshold.
+  - **2×** a 30-minute CI/review wait.
+  - Reclaims forgotten overnight `device:<id>` ACP/tmux sessions while keeping all reduced turns in `WorkDb` history so the next `SendMessage` or `EnsureInstance` transparently respawns with shared memory.
+
+## 4. Verification Checklist
+
+`tools/boss/engine/client-grpc/tests/limits_calibration_test.rs` verifies:
+
+1. All measured cold-start snapshots (`ConversationSnapshot` up to 500 items, `NavigatorSnapshot` up to 1,500 cards) fit comfortably below `M_frame` with >17× headroom.
+2. Live `ClientServer` with `client_api_limits = true` accepts a `>4 MiB` `UploadChatImageRequest` past `tonic`'s decoder (whereas `client_api_limits = false` rejects it with `Code::OutOfRange` at `tonic`'s 4 MiB default).
+3. Live reconnect catch-up bursts (`WatchConversation` after 60 tool calls + 100 deltas) stay far below `B_stream` without tripping any limit.
+4. A stalled slow subscriber overflowing a bounded `mpsc` stream terminates cleanly with `Code::ResourceExhausted` so the client reconnects and heals from its cursor.
+5. `SecondaryIdleTracker` unit tests confirm `main` is never reaped, `client_api_limits = false` clears and never reaps, busy/active secondary instances reset their idle clock, and a quiescent secondary instance past `T_idle` is selected for reap.
+
+## 5. Post-Deploy Field Measurements Still Needed
+
+Because this worker runs in an isolated sandbox without access to live Boss state, a paired iPhone over Tailscale, or live ACP subprocesses, the following items should be verified on a real host after deploy and used to adjust `T_keepalive` or `T_idle` if warranted:
+
+1. **Secondary ACP coordinator RSS & startup latency:**
+   ```sh
+   ps -o pid,rss,etime,args -p <secondary-pane-pid>
+   ```
+   Collect idle RSS across Claude Code (`claude-agent-acp`) and Codex (`codex-agent-acp`) secondary instances and compare against host RAM pressure.
+2. **Real mobile inter-turn idle gaps:**
+   Inspect `coordinator_history_turns` timestamp deltas per `device:<id>` instance over 1–2 weeks of normal iPhone use to confirm whether `T_idle = 60 min` sits cleanly in the gap between active conversations and abandoned sessions.
+3. **Live Wi-Fi↔cellular handoff & Tailscale DERP keepalive behavior:**
+   Confirm dead streams are detected within ~50 s (`30 s + 20 s`) and idle battery draw on iOS remains negligible; adjust `T_keepalive` only if real carrier CGNAT drops connections earlier than 30 s.

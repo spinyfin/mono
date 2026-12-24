@@ -64,3 +64,18 @@ rust_test(
         normal_dev = True,
     ),
 )
+
+rust_test(
+    name = "limits_calibration_test",
+    size = "small",
+    srcs = ["tests/limits_calibration_test.rs"],
+    edition = "2024",
+    deps = [
+        ":client-grpc",
+        "//tools/boss/engine/coordinator-chat:mock_host",
+    ] + DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

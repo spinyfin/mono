@@ -3,6 +3,7 @@
 pub mod auth_interceptor;
 mod coordinator_mapping;
 pub mod coordinator_service;
+pub mod limits;
 mod pairing_invite;
 pub mod session_service;
 pub mod tailscale;
@@ -186,7 +187,11 @@ impl ClientServer {
                 }
             });
         }
-        let auth_interceptor = ClientAuthInterceptor { store: auth, flags };
+        let auth_interceptor = ClientAuthInterceptor {
+            store: auth,
+            flags: flags.clone(),
+        };
+        let active_limits = limits::ClientApiLimits::for_flags(&flags);
         let sessions = Sessions::builder()
             .auth(auth_interceptor.clone())
             .status(status)
@@ -200,11 +205,27 @@ impl ClientServer {
             runtime: coordinator,
             shutdown: shutdown_rx.clone(),
         };
+        let mut session_service = SessionServiceServer::new(sessions);
+        let mut coordinator_service = CoordinatorServiceServer::new(coordinators);
+        let mut server = Server::builder();
+        if let Some(limits) = active_limits {
+            session_service = session_service
+                .max_decoding_message_size(limits.max_frame_bytes)
+                .max_encoding_message_size(limits.max_frame_bytes);
+            coordinator_service = coordinator_service
+                .max_decoding_message_size(limits.max_frame_bytes)
+                .max_encoding_message_size(limits.max_frame_bytes);
+            server = server
+                .http2_keepalive_interval(Some(limits.http2_keepalive_interval))
+                .http2_keepalive_timeout(Some(limits.http2_keepalive_timeout));
+        } else {
+            tracing::info!("client_api_limits disabled; using tonic transport defaults");
+        }
         let cleanup = path.clone();
         let task = tokio::spawn(async move {
-            let result = Server::builder()
-                .add_service(SessionServiceServer::new(sessions))
-                .add_service(CoordinatorServiceServer::new(coordinators))
+            let result = server
+                .add_service(session_service)
+                .add_service(coordinator_service)
                 .serve_with_incoming_shutdown(stream::select(local_incoming, remote_incoming), async move {
                     if !*shutdown_rx.borrow() {
                         let _ = shutdown_rx.changed().await;

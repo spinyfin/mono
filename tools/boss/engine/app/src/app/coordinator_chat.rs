@@ -484,7 +484,7 @@ impl ServerState {
         self.stop_coordinator_instance_locked(instance_id, &id_str).await
     }
 
-    async fn stop_coordinator_instance_locked(
+    pub(super) async fn stop_coordinator_instance_locked(
         &self,
         instance_id: &CoordinatorInstanceId,
         id_str: &str,

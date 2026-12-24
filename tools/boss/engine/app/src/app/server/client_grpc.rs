@@ -3,6 +3,7 @@
 use super::*;
 use boss_client_grpc::auth_interceptor::LocalPeerClass;
 use boss_client_grpc::{ClientServer, ClientServerStart, EngineHealth, EngineStatus, ProductSummary, RunningServer};
+use boss_work_db::MAIN_COORDINATOR_INSTANCE_ID;
 
 pub(super) async fn start(
     state: Arc<ServerState>,
@@ -82,6 +83,133 @@ pub(super) async fn start(
         state.topic_broker.remove_session(&session_id).await;
     });
     Ok(server)
+}
+
+const SECONDARY_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+impl ServerState {
+    /// One pass of the secondary `device:<id>` coordinator idle reaper.
+    /// Does nothing and clears tracked windows whenever `client_api_limits` is
+    /// disabled. Never touches `main`.
+    pub(super) async fn sweep_secondary_coordinator_idle(self: &Arc<Self>, now: Instant) -> usize {
+        let Some(limits) = boss_client_grpc::limits::ClientApiLimits::for_flags(&self.feature_flags) else {
+            self.coordinator
+                .secondary_idle_tracker
+                .lock()
+                .expect("secondary_idle_tracker lock")
+                .clear();
+            return 0;
+        };
+        let live_secondary: Vec<(String, boss_engine_coordinator_chat::ChatService)> = self
+            .list_coordinator_instances()
+            .into_iter()
+            .filter(|summary| summary.instance_id != MAIN_COORDINATOR_INSTANCE_ID && summary.has_live_chat)
+            .filter_map(|summary| {
+                self.live_coordinator_chat_service_for_instance(&summary.instance_id)
+                    .map(|service| (summary.instance_id, service))
+            })
+            .collect();
+        let live_ids: std::collections::BTreeSet<String> = live_secondary.iter().map(|(id, _)| id.clone()).collect();
+        self.coordinator
+            .secondary_idle_tracker
+            .lock()
+            .expect("secondary_idle_tracker lock")
+            .retain_live(&live_ids);
+
+        let mut reaped = 0usize;
+        for (instance_id, service) in live_secondary {
+            let Ok(snapshot) = service.activity_snapshot().await else {
+                continue;
+            };
+            let due = self
+                .coordinator
+                .secondary_idle_tracker
+                .lock()
+                .expect("secondary_idle_tracker lock")
+                .observe(
+                    &instance_id,
+                    snapshot.is_quiescent(),
+                    (snapshot.last_wire_seq, snapshot.last_intent_seq),
+                    now,
+                    limits.secondary_coordinator_idle_timeout,
+                );
+            if !due {
+                continue;
+            }
+            let Ok(parsed) = boss_engine_runtime::coordinator_tmux::CoordinatorInstanceId::parse(&instance_id) else {
+                continue;
+            };
+            let lock = self.coordinator_instance_lock(&instance_id);
+            let _guard = lock.lock().await;
+            if !self
+                .feature_flags
+                .is_enabled(boss_feature_flags::CLIENT_API_LIMITS_FLAG)
+            {
+                self.coordinator
+                    .secondary_idle_tracker
+                    .lock()
+                    .expect("secondary_idle_tracker lock")
+                    .clear();
+                return reaped;
+            }
+            let Some(current) = self.live_coordinator_chat_service_for_instance(&instance_id) else {
+                self.coordinator
+                    .secondary_idle_tracker
+                    .lock()
+                    .expect("secondary_idle_tracker lock")
+                    .remove(&instance_id);
+                continue;
+            };
+            match current.freeze_if_quiescent().await {
+                Ok(Ok(())) => match self.stop_coordinator_instance_locked(&parsed, &instance_id).await {
+                    Ok(()) => {
+                        self.coordinator
+                            .secondary_idle_tracker
+                            .lock()
+                            .expect("secondary_idle_tracker lock")
+                            .remove(&instance_id);
+                        tracing::info!(
+                            instance_id,
+                            idle_timeout_secs = limits.secondary_coordinator_idle_timeout.as_secs(),
+                            "reaped idle secondary coordinator instance"
+                        );
+                        reaped += 1;
+                    }
+                    Err(error) => {
+                        current.unfreeze().await;
+                        tracing::warn!(instance_id, %error, "failed to reap idle secondary coordinator instance");
+                    }
+                },
+                Ok(Err(_)) => {
+                    self.coordinator
+                        .secondary_idle_tracker
+                        .lock()
+                        .expect("secondary_idle_tracker lock")
+                        .remove(&instance_id);
+                }
+                Err(_) => {}
+            }
+        }
+        reaped
+    }
+
+    pub(super) fn spawn_secondary_coordinator_idle_reaper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let weak_state = Arc::downgrade(self);
+        boss_event_bus::spawn_supervised("secondary_coordinator_idle_reaper", move || {
+            let weak_state = weak_state.clone();
+            async move {
+                let mut interval = tokio::time::interval(SECONDARY_IDLE_SWEEP_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    let Some(state) = weak_state.upgrade() else {
+                        return;
+                    };
+                    let _ = state.sweep_secondary_coordinator_idle(Instant::now()).await;
+                }
+            }
+        })
+    }
 }
 
 async fn publish_snapshot(state: &Arc<ServerState>, status_tx: &tokio::sync::watch::Sender<EngineStatus>) {

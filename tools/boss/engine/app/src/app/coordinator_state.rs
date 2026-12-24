@@ -124,6 +124,10 @@ pub(super) struct CoordinatorState {
     /// coordinator upgrades.
     #[builder(default)]
     pub(super) idle_tracker: Arc<StdMutex<CoordinatorIdleTracker>>,
+    /// Continuous-idle tracker for reaping quiet secondary `device:<id>`
+    /// coordinator instances behind `client_api_limits`.
+    #[builder(default)]
+    pub(super) secondary_idle_tracker: Arc<StdMutex<boss_engine_runtime::coordinator_tmux::SecondaryIdleTracker>>,
     /// Captures token usage for the Boss coordinator session behind the
     /// pluggable `CoordinatorUsageSource` interface.
     #[builder(default = Arc::new(boss_engine_runtime::coordinator_usage::CoordinatorUsageRecorder::for_provider_transcripts()))]
