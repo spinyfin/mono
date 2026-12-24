@@ -47,9 +47,15 @@ pub(super) async fn publish_changes(state: &ServerState, changes: Changes) {
     }
 }
 
-/// An empty push still tells clients whether threads are enabled.
-async fn push(state: &ServerState, changes: Changes) {
+/// An empty push still tells clients whether threads are enabled. Unsettled
+/// `seed` threads are withheld until the detached naming pass settles them, so
+/// clients never display a placeholder name and archival never waits on a model
+/// call.
+async fn push(state: &ServerState, mut changes: Changes) {
     let threads_enabled = enabled(state);
+    if threads_enabled {
+        changes.threads.retain(|thread| thread.title_source != "seed");
+    }
     let generation = state
         .coordinator
         .chat
@@ -86,7 +92,7 @@ async fn push(state: &ServerState, changes: Changes) {
         .await;
 }
 
-fn list(
+pub(super) fn list(
     db: &WorkDb,
     product: Option<&str>,
     include_closed: bool,
@@ -95,7 +101,11 @@ fn list(
     let Some(product) = product else {
         return Ok(Vec::new());
     };
-    db.list_coordinator_threads(Some(product), include_closed, search, 500)
+    Ok(db
+        .list_coordinator_threads(Some(product), include_closed, search, 500)?
+        .into_iter()
+        .filter(|thread| thread.title_source != "seed")
+        .collect())
 }
 
 pub(super) async fn handle(state: &Arc<ServerState>, operation: &CoordinatorChatOperation) -> Option<FrontendEvent> {

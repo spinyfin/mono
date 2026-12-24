@@ -16,8 +16,8 @@ import Foundation
 @MainActor
 final class CoordinatorThreadsModel: ObservableObject {
     /// Threads shown in the pane for the selected product: open (`active` or
-    /// `reported`), with active threads grouped above reported threads and
-    /// most recently active first within each group.
+    /// `reported`), grouped as awaiting a chat reply, then running, then an
+    /// unread result, most recently active first within each group.
     @Published private(set) var visibleThreads: [CoordinatorThreadSummary] = []
     /// Resolved, closed, and expired threads of the selected product.
     @Published private(set) var closedThreads: [CoordinatorThreadSummary] = []
@@ -112,15 +112,21 @@ final class CoordinatorThreadsModel: ObservableObject {
             refreshRevealLabels()
             return
         }
-        let scoped = threadsById.values
-            .filter { $0.belongs(toProduct: productId) }
-            .sorted { ($0.lastActivityAtMs, $0.id) > ($1.lastActivityAtMs, $1.id) }
-        let open = scoped.filter { $0.status.isOpen }
+        let scoped = threadsById.values.filter { $0.belongs(toProduct: productId) }
+        let open = scoped.filter(\.status.isOpen).sorted { lhs, rhs in
+            if lhs.paneGroup != rhs.paneGroup { return lhs.paneGroup < rhs.paneGroup }
+            if lhs.lastActivityAtMs != rhs.lastActivityAtMs {
+                return lhs.lastActivityAtMs > rhs.lastActivityAtMs
+            }
+            return lhs.id > rhs.id
+        }
+        setIfChanged(&visibleThreads, open)
         setIfChanged(
-            &visibleThreads,
-            open.filter { $0.status == .active } + open.filter { $0.status != .active }
+            &closedThreads,
+            scoped.filter(\.status.isArchived).sorted {
+                ($0.lastActivityAtMs, $0.id) > ($1.lastActivityAtMs, $1.id)
+            }
         )
-        setIfChanged(&closedThreads, scoped.filter { $0.status.isArchived })
         refreshRevealLabels()
     }
 

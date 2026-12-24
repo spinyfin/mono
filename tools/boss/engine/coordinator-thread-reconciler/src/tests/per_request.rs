@@ -230,6 +230,8 @@ fn a_request_filed_in_the_same_turn_is_resolved_and_never_listed() {
     let closed = chat.closed();
     assert_eq!(closed.len(), 1, "{closed:?}");
     assert_eq!(closed[0].status, Status::Resolved);
+    assert_eq!(closed[0].title, "Retry uploads");
+    assert_eq!(closed[0].title_source, "seed");
     assert!(closed[0].links.iter().any(|l| l.target_id == task.id));
     // Nothing published to the app shows it as open.
     assert!(!changes.threads.is_empty());
@@ -310,6 +312,7 @@ fn a_filing_waits_for_an_unanswered_coordinator_question() {
     chat.pass();
     let active = chat.active();
     assert_eq!(active.len(), 1, "{active:?}");
+    assert!(active[0].awaiting_owner_reply);
 
     chat.say("No, leave downloads alone", "Understood.");
     chat.sent_in(&active[0].id);
@@ -317,6 +320,38 @@ fn a_filing_waits_for_an_unanswered_coordinator_question() {
 
     assert!(chat.active().is_empty(), "{:?}", chat.active());
     assert_eq!(chat.history_len(&active[0].id), 4);
+}
+
+#[test]
+fn a_background_agent_thread_starts_as_a_seed_for_naming() {
+    let mut chat = Chat::new();
+    let turn = chat.say(
+        "Look into NativeLink worker rollout: skip only when a newer build is healthy",
+        "Starting an agent.",
+    );
+    chat.launch_agent(&turn);
+    chat.pass();
+    let active = chat.active();
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_eq!(active[0].title, "Investigate cache");
+    assert_eq!(active[0].title_source, "seed");
+}
+
+#[test]
+fn a_thread_falls_back_to_the_full_work_item_name() {
+    let mut chat = Chat::new();
+    let task = chat.chore("NativeLink worker rollout: skip only when a newer build is healthy");
+    let turn = chat.say("ok", "Filed it. Should downloads retry too?");
+    chat.file(&turn, &task);
+    chat.pass();
+    let active = chat.active();
+    assert_eq!(active.len(), 1, "{active:?}");
+    assert_eq!(
+        active[0].title,
+        "NativeLink worker rollout: skip only when a newer build is healthy"
+    );
+    assert_eq!(active[0].title_source, "seed");
+    assert!(active[0].title.chars().count() > 48);
 }
 
 #[test]
@@ -550,4 +585,45 @@ fn filing_does_not_attach_new_work_to_a_closed_thread() {
         "{:?}",
         chat.closed()
     );
+}
+
+#[test]
+fn an_owner_reply_clears_waiting_before_its_span_completes() {
+    let mut chat = Chat::new();
+    let task = chat.chore("Retry uploads");
+    let turn = chat.say("Add a retry to uploads", "Filed it. Should downloads retry too?");
+    chat.file(&turn, &task);
+    chat.pass();
+    let thread = chat.active().remove(0);
+    assert!(thread.awaiting_owner_reply);
+
+    // The owner answers in a turn that is still running. The waiting glyph
+    // clears now, but the filing must not settle until the turn ends.
+    chat.say("Yes, include downloads", "");
+    chat.session.snapshot.turns.last_mut().unwrap().completed = false;
+    chat.sent_in(&thread.id);
+    chat.pass();
+
+    let thread = chat.db.get_coordinator_thread(&thread.id).unwrap().unwrap();
+    assert!(!thread.awaiting_owner_reply, "{thread:?}");
+    assert_eq!(thread.status, Status::Active, "{thread:?}");
+}
+
+#[test]
+fn waiting_state_works_with_per_request_filing_resolution_off() {
+    let mut chat = Chat::new();
+    chat.reconciler.set_resolve_on_filing(false);
+    let task = chat.chore("Retry uploads");
+    let turn = chat.say("Add a retry to uploads", "Started. Should downloads retry too?");
+    chat.record_filing(&turn, &task, true);
+    chat.pass();
+    let thread = chat.active().remove(0);
+    assert!(thread.awaiting_owner_reply, "{thread:?}");
+
+    chat.say("No, leave downloads alone", "Understood.");
+    chat.sent_in(&thread.id);
+    chat.pass();
+
+    let thread = chat.db.get_coordinator_thread(&thread.id).unwrap().unwrap();
+    assert!(!thread.awaiting_owner_reply, "{thread:?}");
 }

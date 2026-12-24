@@ -337,7 +337,7 @@ impl WorkDb {
     }
 }
 
-fn is_unread(thread: &CoordinatorThreadSummary) -> bool {
+pub(super) fn is_unread(thread: &CoordinatorThreadSummary) -> bool {
     thread.status == CoordinatorThreadStatus::Reported
         && match (thread.last_seen_at, thread.reported_at) {
             (Some(seen), Some(reported)) => seen < reported,
@@ -349,15 +349,10 @@ fn is_unread(thread: &CoordinatorThreadSummary) -> bool {
 /// any of its work is unfinished.
 fn combined(keep: &CoordinatorThreadSummary, gone: &CoordinatorThreadSummary, now_ms: i64) -> CoordinatorThreadSummary {
     let mut thread = keep.clone();
-    // A person's title wins, then a title for the conversation, then an item's
-    // or agent's name.
-    let title_rank = |source: &str| match source {
-        "manual" => 3,
-        "utility_refined" => 2,
-        "work_item" => 1,
-        _ => 0,
-    };
-    if title_rank(&gone.title_source) > title_rank(&keep.title_source) {
+    // A thread keeps the name it was already shown with. The only automatic
+    // exception is a name the owner set by hand on the retired thread, which
+    // the survivor has not overridden.
+    if gone.title_source == "manual" && keep.title_source != "manual" {
         thread.title = gone.title.clone();
         thread.title_source = gone.title_source.clone();
     }

@@ -742,3 +742,132 @@ fn turning_per_request_off_lets_running_work_hold_a_tracked_thread() {
         .unwrap();
     assert_eq!(kept.status, Status::Active);
 }
+
+fn move_turn_to(db: &WorkDb, turn: &str, started_at: i64) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE coordinator_history_turns SET started_at=?2 WHERE turn_uid=?1",
+            params![turn, started_at],
+        )
+        .unwrap();
+}
+
+#[test]
+fn listing_orders_waiting_running_unread_read_and_closed_threads() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let mut waiting = thread("waiting", &product.id);
+    waiting.last_activity_at = 100;
+    db.save_coordinator_thread(&waiting).unwrap();
+    let mut running = thread("running", &product.id);
+    running.last_activity_at = 400;
+    db.save_coordinator_thread(&running).unwrap();
+    let mut unread = thread("unread", &product.id);
+    unread.status = Status::Reported;
+    unread.last_activity_at = 300;
+    unread.reported_at = Some(500);
+    unread.last_seen_at = Some(100);
+    db.save_coordinator_thread(&unread).unwrap();
+    let mut read = thread("read", &product.id);
+    read.status = Status::Reported;
+    read.last_activity_at = 200;
+    read.reported_at = Some(500);
+    read.last_seen_at = Some(500);
+    db.save_coordinator_thread(&read).unwrap();
+    let mut resolved = thread("resolved", &product.id);
+    resolved.status = Status::Resolved;
+    resolved.last_activity_at = 600;
+    db.save_coordinator_thread(&resolved).unwrap();
+    let mut closed = thread("closed", &product.id);
+    closed.status = Status::Closed;
+    closed.last_activity_at = 50;
+    db.save_coordinator_thread(&closed).unwrap();
+    // An engine-notice-only turn must not make a thread wait for the owner.
+    let mut notice = thread("notice", &product.id);
+    notice.last_activity_at = 50;
+    db.save_coordinator_thread(&notice).unwrap();
+
+    history_of(&db, "question", 2);
+    move_turn_to(&db, "question:turn", 150);
+    db.record_coordinator_turn_exchange("question:turn", false, true)
+        .unwrap();
+    db.tag_coordinator_thread_turn("waiting", "question:turn", "engine_turn", 160)
+        .unwrap();
+    history_of(&db, "notice_only", 2);
+    move_turn_to(&db, "notice_only:turn", 175);
+    db.record_coordinator_turn_exchange("notice_only:turn", false, true)
+        .unwrap();
+    db.tag_coordinator_thread_turn("notice", "notice_only:turn", "engine_notice", 180)
+        .unwrap();
+
+    let ids = |db: &WorkDb| {
+        db.list_coordinator_threads(Some(&product.id), false, None, 50)
+            .unwrap()
+            .into_iter()
+            .map(|thread| thread.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&db), ["waiting", "running", "notice", "unread", "read"]);
+
+    let all = db
+        .list_coordinator_threads(Some(&product.id), true, None, 50)
+        .unwrap()
+        .into_iter()
+        .map(|thread| thread.id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        all,
+        ["waiting", "running", "notice", "unread", "read", "resolved", "closed"]
+    );
+}
+
+#[test]
+fn listing_breaks_group_ties_by_activity_then_id_descending() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    for (id, activity) in [("a", 100), ("b", 100), ("c", 200)] {
+        let mut thread = thread(id, &product.id);
+        thread.last_activity_at = activity;
+        db.save_coordinator_thread(&thread).unwrap();
+    }
+    let ids = db
+        .list_coordinator_threads(Some(&product.id), false, None, 50)
+        .unwrap()
+        .into_iter()
+        .map(|thread| thread.id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["c", "b", "a"]);
+}
+
+#[test]
+fn an_incomplete_owner_turn_clears_waiting_without_resolving_the_thread() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    db.save_coordinator_thread(&thread("thr", &product.id)).unwrap();
+    history_of(&db, "question", 2);
+    move_turn_to(&db, "question:turn", 100);
+    db.record_coordinator_turn_exchange("question:turn", false, true)
+        .unwrap();
+    db.tag_coordinator_thread_turn("thr", "question:turn", "engine_turn", 110)
+        .unwrap();
+    assert!(db.get_coordinator_thread("thr").unwrap().unwrap().awaiting_owner_reply);
+
+    // The owner's reply is tagged, but its turn has not completed, so no
+    // exchange row exists for it yet.
+    history_of(&db, "reply", 2);
+    move_turn_to(&db, "reply:turn", 200);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE coordinator_history_turns SET owner_excerpt='Yes, please do' WHERE turn_uid='reply:turn'",
+            [],
+        )
+        .unwrap();
+    db.tag_coordinator_thread_turn("thr", "reply:turn", "owner_reply", 210)
+        .unwrap();
+
+    let thread = db.get_coordinator_thread("thr").unwrap().unwrap();
+    assert!(!thread.awaiting_owner_reply, "{thread:?}");
+    assert_eq!(thread.status, Status::Active);
+}

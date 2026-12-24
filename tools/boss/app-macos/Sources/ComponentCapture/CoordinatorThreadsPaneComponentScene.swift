@@ -8,7 +8,7 @@ enum CoordinatorThreadsPaneComponentScene {
         name: "coordinator-threads-pane",
         summary: "Product-scoped Threads pane and Closed popover in the coordinator chat panel",
         defaultSize: CGSize(width: 520, height: 420),
-        states: ["empty", "single", "three", "many", "multi-product", "attention", "reported", "closed-only", "closed-search"]
+        states: ["empty", "single", "three", "many", "multi-product", "attention", "reported", "closed-only", "closed-search", "mixed", "long-name", "awaiting-reply"]
     ) { context in
         let state = context.state ?? "many"
         let model = CoordinatorChatModel()
@@ -69,7 +69,8 @@ enum CoordinatorThreadsPaneComponentScene {
         products: [String] = [productId],
         links: [CoordinatorThreadLink] = [],
         reported: Bool = false,
-        seen: Bool = false
+        seen: Bool = false,
+        awaitingOwnerReply: Bool = false
     ) -> CoordinatorThreadSummary {
         let activity = nowMs - agoHours * hourMs
         return CoordinatorThreadSummary(
@@ -87,7 +88,8 @@ enum CoordinatorThreadsPaneComponentScene {
             lastSeenAtMs: seen ? activity : nil,
             closedAtMs: state.isArchived ? activity : nil,
             productIds: products,
-            links: links
+            links: links,
+            awaitingOwnerReply: awaitingOwnerReply
         )
     }
 
@@ -148,6 +150,42 @@ enum CoordinatorThreadsPaneComponentScene {
             ]
         case "closed-only":
             return closedThreads()
+        case "mixed":
+            return [
+                thread(
+                    "thr_board", "Migrate cache to two CAS backends",
+                    status: "Needs attention · question open",
+                    agoHours: 2, links: [backendLink]
+                ),
+                thread("thr_run", "Flag cleanup", status: "Running · claude", agoHours: 3, links: [flagsLink]),
+                thread(
+                    "thr_ask", "Upload retry policy", status: "Waiting for a reply",
+                    trigger: .followup, agoHours: 4, awaitingOwnerReply: true
+                ),
+                thread(
+                    "thr_unread", "Eviction policy research", status: "Result reported in chat",
+                    state: .reported, trigger: .subagent, agoHours: 1, reported: true
+                ),
+                thread(
+                    "thr_read", "Docs link checker", status: "Answered",
+                    state: .reported, trigger: .followup, agoHours: 5, reported: true, seen: true
+                ),
+            ]
+        case "long-name":
+            return [thread(
+                "thr_long",
+                "NativeLink worker rollout: skip only when a newer build is healthy",
+                status: "Running · claude",
+                links: [backendLink]
+            )]
+        case "awaiting-reply":
+            return [
+                thread(
+                    "thr_ask", "Upload retry policy", status: "Waiting for a reply",
+                    trigger: .followup, agoHours: 2, awaitingOwnerReply: true
+                ),
+                thread("thr_run", "Flag cleanup", status: "Running · claude", agoHours: 1, links: [flagsLink]),
+            ]
         default:
             return [
                 thread(

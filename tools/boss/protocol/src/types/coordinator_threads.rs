@@ -88,6 +88,11 @@ pub struct CoordinatorThreadSummary {
     pub product_ids: Vec<String>,
     #[builder(default)]
     pub links: Vec<CoordinatorThreadLink>,
+    /// The coordinator asked something in this thread's chat and the owner has
+    /// not answered yet. Work-item question cards on the board are not this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub awaiting_owner_reply: bool,
 }
 
 /// Operations on [`crate::FrontendRequest::CoordinatorThreads`].

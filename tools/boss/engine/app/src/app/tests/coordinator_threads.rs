@@ -117,19 +117,30 @@ async fn root_project_rpc_and_work_notices_reach_live_pushes_and_filtered_histor
         "content":[{"type":"content","content":{"type":"text","text":project_id}}]}),
     ));
     host.finish_prompt(prompts[0].0);
-    let tagged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let thread = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut saw_tags = false;
+        let mut upserted_thread = None;
         loop {
             let frame: serde_json::Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
             let update = &frame["payload"]["event"]["update"];
-            if update["type"] == "threads" && update["item_threads"].as_array().is_some_and(|tags| !tags.is_empty()) {
-                return update.clone();
+            if update["type"] == "threads" {
+                saw_tags |= update["item_threads"].as_array().is_some_and(|tags| !tags.is_empty());
+                if let Some(row) = update["upserted"]
+                    .as_array()
+                    .and_then(|rows| rows.iter().find(|row| row["primary_project_id"] == project_id))
+                {
+                    upserted_thread = Some(row.clone());
+                }
+                if saw_tags && let Some(row) = upserted_thread.take() {
+                    return row;
+                }
             }
         }
     })
     .await
     .expect("automatic root attribution push");
-    let thread_id = tagged["upserted"][0]["id"].as_str().unwrap().to_owned();
-    assert_eq!(tagged["upserted"][0]["primary_project_id"], project_id);
+    let thread_id = thread["id"].as_str().unwrap().to_owned();
+    assert_eq!(thread["primary_project_id"], project_id);
     let (history, _) = thread_socket_request(
         &mut reader,
         &mut writer,

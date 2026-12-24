@@ -34,18 +34,33 @@ const FILED_AT: &str = "SELECT MAX(h.started_at) FROM coordinator_thread_items i
     JOIN coordinator_history_turns h ON h.turn_uid=i.turn_uid
     WHERE i.thread_id=t.id AND i.tag_source!='engine_notice' AND h.latent_work_items_json NOT IN ('','[]')";
 
+/// The coordinator asked in a thread after the owner's last message in it.
+/// `owner_when` is the SQL condition that counts an owner turn: the settle rule
+/// uses the recorded exchange, while the pane's waiting flag also counts an
+/// owner turn that has been tagged but has not finished yet.
+pub(crate) fn unanswered_question_sql(thread_id: &str, item_alias: &str, turn_alias: &str, owner_when: &str) -> String {
+    format!(
+        "COALESCE((SELECT MAX(CASE WHEN e.asks THEN {turn_alias}.started_at END)
+                     >= COALESCE(MAX(CASE WHEN {owner_when} THEN {turn_alias}.started_at END),0)
+                 FROM coordinator_thread_items {item_alias}
+                 JOIN coordinator_history_turns {turn_alias} ON {turn_alias}.turn_uid={item_alias}.turn_uid
+                 LEFT JOIN coordinator_turn_exchanges e ON e.turn_uid={item_alias}.turn_uid
+                 WHERE {item_alias}.thread_id={thread_id} AND {item_alias}.tag_source!='engine_notice'),0)"
+    )
+}
+
 /// A background agent has not reported, or the coordinator asked a question in
 /// this thread after the owner's last message in it.
-const UNFINISHED: &str = "SELECT
+fn unfinished_sql() -> String {
+    format!(
+        "SELECT
     EXISTS(SELECT 1 FROM coordinator_thread_agent_activity WHERE thread_id=?1 AND status_line!='')
     OR EXISTS(SELECT 1 FROM coordinator_thread_requests
               WHERE thread_id=?1 AND agent_at>COALESCE(agent_reported_at,-1))
-    OR COALESCE((SELECT MAX(CASE WHEN e.asks THEN t.started_at END)
-                     >= COALESCE(MAX(CASE WHEN e.operator THEN t.started_at END),0)
-                 FROM coordinator_thread_items i
-                 JOIN coordinator_history_turns t ON t.turn_uid=i.turn_uid
-                 JOIN coordinator_turn_exchanges e ON e.turn_uid=i.turn_uid
-                 WHERE i.thread_id=?1 AND i.tag_source!='engine_notice'),0)";
+    OR {}",
+        unanswered_question_sql("?1", "i", "t", "e.operator")
+    )
+}
 
 #[work_db_boundary::instrument]
 impl WorkDb {
@@ -169,8 +184,9 @@ impl WorkDb {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut resolved = Vec::new();
+        let unfinished = unfinished_sql();
         for (id, filed, open) in candidates {
-            if open && tx.query_row(UNFINISHED, [&id], |r| r.get::<_, bool>(0))? {
+            if open && tx.query_row(&unfinished, [&id], |r| r.get::<_, bool>(0))? {
                 continue;
             }
             // A thread that is not open just takes note of the newer filing.

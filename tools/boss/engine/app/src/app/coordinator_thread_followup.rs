@@ -157,7 +157,7 @@ impl Tracker {
         upserted: &[CoordinatorThreadSummary],
         now: i64,
     ) -> Work {
-        if !enabled(state) {
+        if !coordinator_threads::enabled(state) {
             return Work::default();
         }
         let mut work = Work {
@@ -169,17 +169,19 @@ impl Tracker {
         {
             let mut titles = self.titles.lock().unwrap();
             for thread in upserted {
-                // A batch of filed work starts with a placeholder name too.
-                if matches!(
-                    thread.creation_trigger,
-                    CoordinatorThreadCreationTrigger::Subagent | CoordinatorThreadCreationTrigger::WorkItem
-                ) && thread.title_source == "seed"
+                // Every newly created thread starts as a `seed` and stays
+                // hidden until the detached naming pass settles it as
+                // `utility_refined` or `work_item`.
+                if thread.title_source == "seed"
                     && !titles.done.contains(&thread.id)
                     && titles.inflight.insert(thread.id.clone())
                 {
                     work.titles.push(thread.id.clone());
                 }
             }
+        }
+        if !enabled(state) {
+            return work;
         }
         let grouping = coordinator_threads::topic_grouping_enabled(state);
         let per_request = coordinator_threads::filing_resolution_enabled(state);
@@ -628,17 +630,10 @@ fn finish(
     })
 }
 
-async fn refine_title(state: &Arc<ServerState>, thread_id: &str) -> TitlePolish {
-    let call = match state.utility_model.resolve(UtilityTask::CoordinatorThread) {
-        Ok(call) => call,
-        Err(err) => {
-            tracing::debug!(%err, thread = %thread_id, "coordinator title polish: no utility-model credential; keeping seed title");
-            return TitlePolish::Deferred;
-        }
-    };
+async fn seed_title_inputs(state: &ServerState, thread_id: &str) -> Option<(String, Vec<TurnExcerpt>)> {
     let db = state.work_db.clone();
     let id = thread_id.to_owned();
-    let seed = tokio::task::spawn_blocking(move || -> Result<Option<(String, Vec<TurnExcerpt>)>> {
+    match tokio::task::spawn_blocking(move || -> Result<Option<(String, Vec<TurnExcerpt>)>> {
         let Some(thread) = db.get_coordinator_thread(&id)? else {
             return Ok(None);
         };
@@ -652,37 +647,78 @@ async fn refine_title(state: &Arc<ServerState>, thread_id: &str) -> TitlePolish 
             .collect();
         Ok(Some((thread.title, excerpts)))
     })
-    .await;
-    let Ok(Ok(Some((title, excerpts)))) = seed else {
+    .await
+    {
+        Ok(Ok(value)) => value,
+        Ok(Err(err)) => {
+            tracing::warn!(?err, thread = %thread_id, "could not read seed thread title");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(?err, thread = %thread_id, "seed thread title read task failed");
+            None
+        }
+    }
+}
+
+async fn store_seed_title(
+    state: &ServerState,
+    thread_id: &str,
+    title: String,
+    source: &str,
+) -> Result<Option<CoordinatorThreadSummary>> {
+    let db = state.work_db.clone();
+    let id = thread_id.to_owned();
+    let source = source.to_owned();
+    match tokio::task::spawn_blocking(move || {
+        db.settle_coordinator_thread_seed_title(&id, &title, &source, coordinator_threads::now_ms())
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(err) => Err(anyhow::Error::new(err)),
+    }
+}
+
+/// Settle a `seed` title once off the publish/archival path and publish the
+/// freshly stored row so clients never see a placeholder name first. Without a
+/// credential, with the classifier flag off, or on a failed model call, the
+/// fallback title is settled as `work_item` so the thread does not stay hidden.
+async fn refine_title(state: &Arc<ServerState>, thread_id: &str) -> TitlePolish {
+    let Some((current, excerpts)) = seed_title_inputs(state, thread_id).await else {
         return TitlePolish::Consumed;
     };
     if excerpts.is_empty() {
         return TitlePolish::Deferred;
     }
-    let refined = match classifier::refine_title(&call, &UtilityAttribution::unattributed(), &title, &excerpts).await {
-        Ok(refined) => refined,
-        Err(err) => {
-            tracing::warn!(%err, thread = %thread_id, "coordinator title polish failed; keeping seed title");
-            return TitlePolish::Consumed;
+    let mut named = None;
+    if enabled(state) {
+        match state.utility_model.resolve(UtilityTask::CoordinatorThread) {
+            Ok(call) => {
+                match classifier::refine_title(&call, &UtilityAttribution::unattributed(), &current, &excerpts).await {
+                    Ok(title) => named = Some(title),
+                    Err(err) => {
+                        tracing::warn!(%err, thread = %thread_id, "coordinator title polish failed; using fallback")
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::debug!(%err, thread = %thread_id, "coordinator title polish: no utility-model credential; using fallback")
+            }
         }
-    };
-    if !enabled(state) {
-        return TitlePolish::Deferred;
     }
-    let db = state.work_db.clone();
-    let id = thread_id.to_owned();
-    match tokio::task::spawn_blocking(move || {
-        db.refine_coordinator_thread_seed_title(&id, &refined, coordinator_threads::now_ms())
-    })
-    .await
-    {
-        Ok(Ok(Some(thread))) => {
+    let (title, source) = match named {
+        Some(title) if !title.trim().is_empty() => (title, "utility_refined"),
+        _ => (current, "work_item"),
+    };
+    match store_seed_title(state, thread_id, title, source).await {
+        Ok(Some(thread)) => {
             coordinator_threads::publish(state, vec![thread], Vec::new()).await;
             TitlePolish::Consumed
         }
-        Ok(Ok(None)) => TitlePolish::Consumed,
-        result => {
-            tracing::warn!(?result, thread = %thread_id, "could not store refined thread title");
+        Ok(None) => TitlePolish::Consumed,
+        Err(err) => {
+            tracing::warn!(?err, thread = %thread_id, "could not store settled thread title");
             TitlePolish::Deferred
         }
     }

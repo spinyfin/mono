@@ -11,13 +11,14 @@ pub(super) struct Entity {
 }
 
 impl Entity {
-    pub fn seed(&self, id: &str, trigger: Trigger, now: i64) -> Thread {
+    pub fn seed(&self, id: &str, trigger: Trigger, now: i64, owner: &str) -> Thread {
+        let (title, title_source) = super::topic::named(owner, &self.name);
         Thread::builder()
             .id(id)
             .primary_product_id(&self.product)
             .product_source("work_item")
-            .title(self.name.chars().take(48).collect::<String>())
-            .title_source("work_item")
+            .title(title)
+            .title_source(title_source)
             .creation_trigger(trigger)
             .maybe_primary_project_id(self.project.clone())
             .links(vec![self.link.clone()])

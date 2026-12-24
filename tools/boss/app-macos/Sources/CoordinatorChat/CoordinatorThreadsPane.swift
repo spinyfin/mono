@@ -4,8 +4,9 @@ import SwiftUI
 ///
 /// Collapses to nothing when the selected product has no threads (or the
 /// engine's `coordinator_threads` kill switch is off). Open threads list
-/// active threads above reported threads, newest-activity first within each
-/// group; the list shows at most three whole rows and scrolls to the rest.
+/// those waiting for a chat reply first, then running threads, then finished
+/// threads with an unread result, newest-activity first within each group;
+/// the list shows at most three whole rows and scrolls to the rest.
 /// When only closed threads exist, a slim
 /// bar keeps the "Closed" popover reachable.
 struct CoordinatorThreadsPane: View {
@@ -187,6 +188,7 @@ struct CoordinatorThreadRow: View {
                     Text(thread.title)
                         .font(.system(size: 12, weight: thread.hasUnreadReport ? .semibold : .medium))
                         .lineLimit(1)
+                        .truncationMode(.tail)
                     ForEach(Array(otherProducts.prefix(Self.maxProductPills)), id: \.self) { slug in
                         productPill("+ \(slug)")
                     }
@@ -241,11 +243,16 @@ struct CoordinatorThreadRow: View {
         .accessibilityIdentifier("coordinator-thread-row-\(thread.id)")
     }
 
-    /// Needs attention beats everything; then unread reports, running work,
+    /// A chat reply the owner owes beats everything; board question cards
+    /// stay on their work items. Then running work, unread reports,
     /// project-scale efforts, and read reports.
     @ViewBuilder
     private var glyph: some View {
-        if thread.needsAttention {
+        if thread.awaitingOwnerReply {
+            Image(systemName: "questionmark.circle.fill")
+                .foregroundStyle(.orange)
+                .help("Waiting for a reply")
+        } else if thread.needsAttention {
             Image(systemName: "exclamationmark.circle.fill")
                 .foregroundStyle(.orange)
                 .help("Needs attention")
