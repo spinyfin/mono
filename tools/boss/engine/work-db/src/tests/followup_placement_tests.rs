@@ -841,3 +841,47 @@ fn conflicting_placement_overrides_are_refused() {
         );
     }
 }
+
+fn open_db_with_origin_project_rule_off() -> (tempfile::TempDir, WorkDb) {
+    let (dir, db) = open_db();
+    db.set_metadata(boss_feature_flags::FOLLOWUP_KEEP_ORIGIN_PROJECT_FLAG, "false")
+        .unwrap();
+    (dir, db)
+}
+
+#[test]
+fn kill_switch_off_lets_a_chore_leave_the_project_on_every_accept_path() {
+    // Human follow-up accept.
+    let (_dir, db) = open_db_with_origin_project_rule_off();
+    let product = create_test_product(&db);
+    let project = create_project(&db, &product.id, "Origin project");
+    let origin = create_project_task(&db, &product.id, &project.id, "Origin task");
+    let (task, _) = human_accept_followup(&db, &origin.id, "Small cleanup", Some("chore"), Default::default());
+    assert_eq!(task.kind, TaskKind::Chore);
+    assert_eq!(task.project_id, None);
+
+    // Candidate accept.
+    let cid = candidate_id(
+        db.intake_candidate(&candidate_input(&origin, "off-cand", "Small tidy", Some("chore")))
+            .unwrap(),
+    );
+    let task = db.accept_candidate(&cid, "human", true).unwrap();
+    assert_eq!(task.kind, TaskKind::Chore);
+    assert_eq!(task.project_id, None);
+
+    // Background coordinator accept, which normalizes the shape first.
+    let (binding, proposal_id) = stage_bg_followup(&db, &origin.id, "Small polish", Some("chore"), "off-bg");
+    let result = db
+        .triage_followup_proposal(
+            &binding,
+            &proposal_id,
+            boss_protocol::GatekeeperFollowupAction::Accept {
+                overrides: Default::default(),
+                reason: None,
+                shape: crate::tests::small_followup_shape(),
+            },
+        )
+        .unwrap();
+    let created = load_task(&db, &result.created_task_id.unwrap());
+    assert_eq!(created.project_id, None);
+}

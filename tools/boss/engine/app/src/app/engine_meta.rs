@@ -766,6 +766,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 || name == boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG
                 || name == boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG
                 || name == boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG
+                || name == boss_feature_flags::FOLLOWUP_KEEP_ORIGIN_PROJECT_FLAG
                 || name == boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)
                 && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
             {
@@ -1259,6 +1260,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 || name == boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG
                 || name == boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG
                 || name == boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG
+                || name == boss_feature_flags::FOLLOWUP_KEEP_ORIGIN_PROJECT_FLAG
                 || name == boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)
                 && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
             {

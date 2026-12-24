@@ -405,8 +405,9 @@ pub fn compose_turn_prompt(
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FollowupProposals {
         "Triage every pending worker follow-up proposal in this batch using `boss gatekeeper followup accept|reject|forward`, \
          verifying each proposal against current source and existing work items first. Before accept or forward, \
-         assess PR and changed-file counts using product guidance, reshape multi-PR or oversized work as a project \
-         and single-PR projects as chores, and supply the required shape assessment flags. \
+         assess PR and changed-file counts using product guidance, reshape multi-PR or oversized work as a project, \
+         make a single-PR project a task in the origin's project (a chore only when the origin has no active \
+         project; pass `--no-project` only to deliberately leave the project), and supply the required shape assessment flags. \
          Include each shape check in the outcome reason, then close the event with \
          `boss gatekeeper resolve <event-id> --outcome answer --summary-file scratch/outcome.json`."
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::EffortEscalation
