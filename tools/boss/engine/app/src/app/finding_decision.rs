@@ -7,7 +7,6 @@ use boss_engine_propose_agent::{
     ObservedModelCall, ProposeAgentRequest, RunPidRegistry, execute_propose_run, resolve_boss_binary,
 };
 use boss_engine_utility_model::UtilityTask;
-use boss_engine_utility_usage::ReportedUsage;
 use boss_feature_flags::FINDING_DECISION_PROPOSE_AGENT_FLAG;
 use boss_protocol::{FindingDecisionProposalPayload, ProposalErrorCode, ProposalKind, ProposalSubmissionError};
 
@@ -117,21 +116,6 @@ impl RunPidRegistry for WorkerRegistryPidAdapter {
     }
 }
 
-fn observed_call_to_reported_usage(call: &ObservedModelCall) -> ReportedUsage {
-    let usage = call.usage.as_ref();
-    let split_known = usage.is_some_and(|u| u.cache_creation_ttl_split_known);
-    ReportedUsage {
-        response_id: Some(call.call_id.clone()),
-        model: call.resolved_model.clone(),
-        input_tokens: usage.map(|u| u.input_tokens),
-        output_tokens: usage.map(|u| u.output_tokens),
-        cache_read_tokens: usage.map(|u| u.cache_read_tokens),
-        cache_creation_tokens: usage.and_then(|u| u.cache_creation_tokens),
-        cache_creation_5m_tokens: split_known.then(|| usage.unwrap().cache_creation_5m_tokens),
-        cache_creation_1h_tokens: split_known.then(|| usage.unwrap().cache_creation_1h_tokens),
-    }
-}
-
 async fn explain_via_propose_agent(
     state: &Arc<ServerState>,
     pending: &boss_work_db::finding_decision::PendingDecision,
@@ -194,7 +178,7 @@ async fn explain_via_propose_agent(
     let pid_registry = WorkerRegistryPidAdapter(state.worker_registry.clone());
     let run = execute_propose_run(&pid_registry, ticket, request).await;
 
-    let reported_calls: Vec<ReportedUsage> = run.calls.iter().map(observed_call_to_reported_usage).collect();
+    let reported_calls: Vec<_> = run.calls.iter().map(ObservedModelCall::to_reported_usage).collect();
     boss_engine_utility_usage::record_propose_agent_usage(
         &state.work_db,
         &state.feature_flags,

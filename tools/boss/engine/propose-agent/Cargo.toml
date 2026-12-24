@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 bon = { workspace = true }
+boss-claude-client = { path = "../../claude_client" }
 boss-command-runner = { path = "../../command-runner" }
 boss-engine-driver = { path = "../driver" }
 boss-engine-shell-guard = { path = "../shell-guard" }

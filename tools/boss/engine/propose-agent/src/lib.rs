@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use boss_claude_client::ReportedUsage;
 use boss_protocol::{
     ProposalDecider, ProposalErrorCode, ProposalKind, ProposalState, ProposalSubmissionError, WorkerProposal,
 };
@@ -215,6 +216,25 @@ pub struct ObservedModelCall {
     pub call_id: String,
     pub resolved_model: Option<String>,
     pub usage: Option<MessageUsage>,
+}
+
+impl ObservedModelCall {
+    /// This call in the shape the usage ledger records. The cache TTL split is
+    /// reported only when the provider gave both halves.
+    pub fn to_reported_usage(&self) -> ReportedUsage {
+        let usage = self.usage.as_ref();
+        let split = usage.filter(|u| u.cache_creation_ttl_split_known);
+        ReportedUsage {
+            response_id: Some(self.call_id.clone()),
+            model: self.resolved_model.clone(),
+            input_tokens: usage.map(|u| u.input_tokens),
+            output_tokens: usage.map(|u| u.output_tokens),
+            cache_read_tokens: usage.map(|u| u.cache_read_tokens),
+            cache_creation_tokens: usage.and_then(|u| u.cache_creation_tokens),
+            cache_creation_5m_tokens: split.map(|u| u.cache_creation_5m_tokens),
+            cache_creation_1h_tokens: split.map(|u| u.cache_creation_1h_tokens),
+        }
+    }
 }
 
 /// Outcome of executing one short propose-agent subprocess.
@@ -673,6 +693,9 @@ where
         Err(err) => Err(anyhow::Error::new(err).context("spawning short propose-agent subprocess")),
     }
 }
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {

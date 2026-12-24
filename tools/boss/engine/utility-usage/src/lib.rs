@@ -67,15 +67,30 @@ impl std::fmt::Debug for LedgerUsageSink {
     }
 }
 
-/// Whose spend a call is, resolved as far as the database allows. Recorded on
-/// the row, so later retries and retention sweeps cannot move it.
-struct Resolved {
+/// Whether usage is being recorded. The one gate for every write to the ledger.
+fn recording_enabled(flags: &FeatureFlagsStore) -> bool {
+    flags.is_enabled(UTILITY_CALL_USAGE_RECORDING_FLAG)
+}
+
+/// Whose spend a call is. Recorded on the row, so later retries and retention
+/// sweeps cannot move it.
+#[derive(Clone, Default)]
+struct RowAttribution {
     owner_task_id: Option<String>,
+    source_execution_id: Option<String>,
     experiment_arms: Option<String>,
 }
 
+/// What identifies one ledger row, besides its task and token counts.
+struct UsageRow<'a> {
+    provider: &'a str,
+    call_id: String,
+    model: String,
+    attribution: RowAttribution,
+}
+
 impl LedgerUsageSink {
-    fn resolve(&self, work_db: &WorkDb, attribution: &UtilityAttribution) -> Resolved {
+    fn resolve(&self, work_db: &WorkDb, attribution: &UtilityAttribution) -> RowAttribution {
         let mut owner = attribution.owner_task_id.clone();
         let mut arms = attribution.experiment_arms.clone();
         if let Some(execution_id) = attribution.source_execution_id.as_deref() {
@@ -107,8 +122,9 @@ impl LedgerUsageSink {
                 Err(error) => tracing::warn!(pr_url, ?error, "utility usage: no owning task for PR"),
             }
         }
-        Resolved {
+        RowAttribution {
             owner_task_id: owner,
+            source_execution_id: attribution.source_execution_id.clone(),
             experiment_arms: arms,
         }
     }
@@ -117,7 +133,7 @@ impl LedgerUsageSink {
         let Some(work_db) = self.work_db.upgrade() else {
             return Ok(());
         };
-        let resolved = self.resolve(&work_db, call.attribution);
+        let attribution = self.resolve(&work_db, call.attribution);
         // A response without an id cannot be deduplicated; it is still one
         // billed response, so it gets an id of its own.
         let call_id = usage
@@ -130,37 +146,22 @@ impl LedgerUsageSink {
             .clone()
             .filter(|model| !model.is_empty())
             .unwrap_or_else(|| call.requested_model.to_owned());
-        write_usage_row(
-            &work_db,
-            call.task,
-            call.provider,
+        let row = UsageRow {
+            provider: call.provider,
             call_id,
             model,
-            usage,
-            resolved.owner_task_id,
-            call.attribution.source_execution_id.clone(),
-            resolved.experiment_arms,
-        )
+            attribution,
+        };
+        write_usage_row(&work_db, call.task, usage, row)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_usage_row(
-    work_db: &WorkDb,
-    task: UtilityTask,
-    provider: &str,
-    call_id: String,
-    model: String,
-    usage: &ReportedUsage,
-    owner_task_id: Option<String>,
-    source_execution_id: Option<String>,
-    experiment_arms: Option<String>,
-) -> Result<()> {
+fn write_usage_row(work_db: &WorkDb, task: UtilityTask, usage: &ReportedUsage, row: UsageRow<'_>) -> Result<()> {
     let input = UtilityCallUsageInput::builder()
-        .call_id(call_id)
+        .call_id(row.call_id)
         .utility_task(task.slug())
-        .provider(provider)
-        .model(model)
+        .provider(row.provider)
+        .model(row.model)
         .created_at_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
         .maybe_input_tokens(usage.input_tokens)
         .maybe_output_tokens(usage.output_tokens)
@@ -168,9 +169,9 @@ fn write_usage_row(
         .maybe_cache_creation_tokens(usage.cache_creation_tokens)
         .maybe_cache_creation_5m_tokens(usage.cache_creation_5m_tokens)
         .maybe_cache_creation_1h_tokens(usage.cache_creation_1h_tokens)
-        .maybe_owner_task_id(owner_task_id)
-        .maybe_source_execution_id(source_execution_id)
-        .maybe_experiment_arms(experiment_arms)
+        .maybe_owner_task_id(row.attribution.owner_task_id)
+        .maybe_source_execution_id(row.attribution.source_execution_id)
+        .maybe_experiment_arms(row.attribution.experiment_arms)
         .build();
     work_db.record_utility_call_usage(&input)?;
     Ok(())
@@ -185,10 +186,13 @@ pub fn record_propose_agent_usage(
     owner_task_id: Option<&str>,
     calls: &[ReportedUsage],
 ) {
-    if !flags.is_enabled(UTILITY_CALL_USAGE_RECORDING_FLAG) {
+    if !recording_enabled(flags) {
         return;
     }
-    let owner = owner_task_id.filter(|id| !id.is_empty()).map(str::to_owned);
+    let attribution = RowAttribution {
+        owner_task_id: owner_task_id.filter(|id| !id.is_empty()).map(str::to_owned),
+        ..RowAttribution::default()
+    };
     for usage in calls {
         let Some(call_id) = usage.response_id.as_deref().filter(|id| !id.is_empty()) else {
             continue;
@@ -201,17 +205,13 @@ pub fn record_propose_agent_usage(
             );
             continue;
         };
-        if let Err(error) = write_usage_row(
-            work_db,
-            task,
-            "anthropic",
-            call_id.to_owned(),
-            resolved_model.to_owned(),
-            usage,
-            owner.clone(),
-            None,
-            None,
-        ) {
+        let row = UsageRow {
+            provider: "anthropic",
+            call_id: call_id.to_owned(),
+            model: resolved_model.to_owned(),
+            attribution: attribution.clone(),
+        };
+        if let Err(error) = write_usage_row(work_db, task, usage, row) {
             tracing::warn!(
                 utility_task = task.slug(),
                 call_id,
@@ -224,7 +224,7 @@ pub fn record_propose_agent_usage(
 
 impl UtilityUsageSink for LedgerUsageSink {
     fn record(&self, call: MeteredCall<'_>, usage: &ReportedUsage) {
-        if !self.flags.is_enabled(UTILITY_CALL_USAGE_RECORDING_FLAG) {
+        if !recording_enabled(&self.flags) {
             return;
         }
         if let Err(error) = self.try_record(call, usage) {
