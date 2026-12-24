@@ -234,10 +234,81 @@ fn get_by_source_key(tx: &Connection, source_key: &str) -> Result<Option<OriginG
         .optional()?)
 }
 
-fn get_by_question(tx: &Connection, question_id: &str) -> Result<Option<OriginGap>> {
+pub(crate) fn gap_for_question(tx: &Connection, question_id: &str) -> Result<Option<OriginGap>> {
     Ok(tx
         .query_row(&format!("{SELECT} WHERE question_id = ?1"), [question_id], map_gap)
         .optional()?)
+}
+
+/// The owner question the run `execution_id` recorded against its own item:
+/// the one still waiting for an answer, else one answered during the run.
+pub(crate) fn gap_for_run(conn: &Connection, origin_task_id: &str, execution_id: &str) -> Result<Option<OriginGap>> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "{SELECT} WHERE origin_task_id = ?1 AND execution_id = ?2 AND blocker_kind = 'owner_decision'
+                   AND question_json IS NOT NULL AND state IN ('open', 'pending', 'answered')
+                 ORDER BY CASE state WHEN 'open' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, created_at, id LIMIT 1"
+            ),
+            [origin_task_id, execution_id],
+            map_gap,
+        )
+        .optional()?)
+}
+
+/// Whether the item still has another question waiting besides `gap_id`.
+pub(crate) fn has_other_unanswered(conn: &Connection, origin_task_id: &str, gap_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM origin_gaps
+         WHERE origin_task_id = ?1 AND id != ?2 AND state IN ('open', 'pending'))",
+        [origin_task_id, gap_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Move `gap`'s question onto the stop card `card_id`: its own card is
+/// withdrawn, so the owner sees the decision once.
+pub(crate) fn adopt_card_in_tx(tx: &Connection, gap: &OriginGap, card_id: &str, now: &str) -> Result<()> {
+    if let Some(own) = gap.question_id.as_deref() {
+        tx.execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'merged_into_stop_decision'
+             WHERE id = ?1 AND status = 'open' AND COALESCE(question_kind, 'worker') = ?2",
+            params![own, QUESTION_KIND_ORIGIN_GAP],
+        )?;
+    }
+    tx.execute(
+        "UPDATE origin_gaps SET question_id = ?2,
+             state = CASE WHEN state = 'pending' THEN 'open' ELSE state END, updated_at = ?3
+         WHERE id = ?1",
+        params![gap.id, card_id, now],
+    )?;
+    Ok(())
+}
+
+/// A stop card can be withdrawn without its question being decided (a status
+/// edit, for one). Give each such question its own card again, and return the
+/// items that changed.
+pub(crate) fn restore_orphaned_questions_in_tx(tx: &Connection) -> Result<Vec<String>> {
+    let orphans: Vec<OriginGap> = tx
+        .prepare(&format!(
+            "{SELECT} WHERE state = 'open' AND question_json IS NOT NULL AND EXISTS(
+                 SELECT 1 FROM operator_questions q WHERE q.id = origin_gaps.question_id
+                   AND q.status = 'withdrawn' AND COALESCE(q.question_kind, 'worker') != ?1)
+             ORDER BY created_at, id"
+        ))?
+        .query_map([QUESTION_KIND_ORIGIN_GAP], map_gap)?
+        .collect::<rusqlite::Result<_>>()?;
+    let now = now_string();
+    let mut touched = Vec::with_capacity(orphans.len());
+    for gap in orphans {
+        tx.execute(
+            "UPDATE origin_gaps SET state = 'pending', question_id = NULL, updated_at = ?2 WHERE id = ?1",
+            params![gap.id, now],
+        )?;
+        promote_next_pending(tx, &gap.origin_task_id, &now)?;
+        touched.push(gap.origin_task_id);
+    }
+    Ok(touched)
 }
 
 /// Gaps across one chain, newest first. Shared by [`WorkDb::origin_gaps_for_chain`]
@@ -288,8 +359,9 @@ pub(crate) fn retire_origin_gap_in_transaction(
         tx.execute(
             "UPDATE operator_questions
              SET status = 'withdrawn', withdrawn_reason = 'scope_disposition_rejected'
-             WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')",
-            [qid],
+             WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')
+               AND COALESCE(question_kind, 'worker') = ?2",
+            params![qid, QUESTION_KIND_ORIGIN_GAP],
         )?;
     }
     append_history(tx, &gap.origin_task_id, &closed_line(&gap, reason), &now)?;
@@ -442,7 +514,7 @@ pub(crate) fn answer_question_in_tx(
     actor: &str,
     now: &str,
 ) -> Result<bool> {
-    let Some(gap) = get_by_question(tx, question_id)? else {
+    let Some(gap) = gap_for_question(tx, question_id)? else {
         return Ok(false);
     };
     if gap.state != "open" {
@@ -450,7 +522,7 @@ pub(crate) fn answer_question_in_tx(
     }
     let decision = match answer {
         OperatorAnswer::YesNo { value } => if *value { "Yes" } else { "No" }.to_owned(),
-        OperatorAnswer::MultipleChoice { value } => value.clone(),
+        OperatorAnswer::MultipleChoice { value } | OperatorAnswer::Text { value } => value.clone(),
         _ => return Ok(false),
     };
     let decision_json = serde_json::to_string(answer)?;
@@ -481,7 +553,7 @@ pub(crate) fn dismiss_question_in_tx(
     actor: &str,
     now: &str,
 ) -> Result<bool> {
-    let Some(gap) = get_by_question(tx, question_id)? else {
+    let Some(gap) = gap_for_question(tx, question_id)? else {
         return Ok(false);
     };
     if gap.state != "open" {

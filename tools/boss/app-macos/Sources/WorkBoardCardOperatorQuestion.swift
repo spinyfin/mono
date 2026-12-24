@@ -326,11 +326,20 @@ struct OperatorQuestionContent: View {
                     dismissButton
                 }
                 ForEach(Array(question.choices.enumerated()), id: \.offset) { index, choice in
+                    let typed = choice == question.replyChoice
+                    if typed {
+                        replyField
+                    }
                     Button {
-                        onAnswer?(.multipleChoice(choice))
+                        if typed {
+                            itemAnswers.sendReply(question, onAnswer: onAnswer)
+                        } else {
+                            onAnswer?(.multipleChoice(choice))
+                        }
                     } label: {
                         FindingRecommendationLabel(choice: choice, recommendedChoice: recommendedChoice)
                     }
+                    .disabled(typed && itemAnswers.reply(to: question).isEmpty)
                     .help(choice)
                     .accessibilityIdentifier("operator-question-choice-\(index)")
                 }
@@ -338,6 +347,22 @@ struct OperatorQuestionContent: View {
             .controlSize(.small)
             .disabled(question.answerInFlight)
         }
+    }
+
+    /// Where the owner types the answer the `replyChoice` button sends. Return
+    /// adds a line: only the button answers.
+    private var replyField: some View {
+        TextField(
+            "Type your answer",
+            text: Binding(
+                get: { itemAnswers.replyDrafts[question.questionID] ?? "" },
+                set: { itemAnswers.replyDrafts[question.questionID] = $0 }
+            ),
+            axis: .vertical
+        )
+        .lineLimit(2...6)
+        .textFieldStyle(.roundedBorder)
+        .accessibilityIdentifier("operator-question-reply-field")
     }
 
     /// Card-level prompt: the one-line question with no markdown syntax showing.

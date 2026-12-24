@@ -882,6 +882,7 @@ pub(super) fn apply_item_answer_in_tx(
     } = target;
     // An origin-gap decision is durable storage only: it never restarts,
     // dispatches, archives, or runs bound actions on the origin.
+    // A stop card carrying that decision goes on to perform the card's action.
     if ctx.is_canonical
         && crate::origin_gaps::answer_question_in_tx(
             pending,
@@ -891,6 +892,7 @@ pub(super) fn apply_item_answer_in_tx(
             ctx.actor,
             ctx.now,
         )?
+        && !crate::declared_incomplete::is_decision(&question.question)
     {
         return Ok(ItemAnswerEffect::default());
     }
@@ -977,34 +979,27 @@ pub(super) fn apply_item_answer_in_tx(
         _ => false,
     };
     match (ctx.chosen, &question.question.answer_type) {
-        (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
-            if crate::declared_incomplete::is_decision(&question.question) =>
-        {
-            anyhow::ensure!(
-                ctx.actor == LAST_STATUS_ACTOR_HUMAN,
-                "Use the declared-incomplete coordinator resolution actions."
-            );
-            match question.question.answer_type.choice_disposition(value) {
-                Some(ChoiceDisposition::Restart) => {
-                    let restarted = crate::declared_incomplete::restart_in_tx(
-                        pending,
-                        tx,
-                        task,
-                        &question.question,
-                        ctx.actor,
-                        false,
-                    )?;
-                    effect.minted_execution = restarted.minted;
-                    effect.dispatch_work_item_id = restarted.dispatch_work_item_id;
-                }
-                Some(ChoiceDisposition::Resume) => {
-                    crate::declared_incomplete::begin_edit(tx, task, &question.question, ctx.actor)?
-                }
-                Some(ChoiceDisposition::Park) => {
-                    effect.touched_work_item_ids = answered.with_choice(value).park_in_tx(tx, pending)?;
-                }
-                _ => anyhow::bail!("Invalid declared-incomplete decision"),
-            }
+        (
+            OperatorAnswer::MultipleChoice { .. } | OperatorAnswer::Text { .. },
+            OperatorAnswerType::MultipleChoice { .. },
+        ) if crate::declared_incomplete::is_decision(&question.question) => {
+            let applied = crate::stop_card_pairing::apply_in_tx(
+                pending,
+                tx,
+                crate::stop_card_pairing::StopAnswer::builder()
+                    .work_item_id(&task.id)
+                    .question(&question.question)
+                    .answer(ctx.chosen)
+                    .actor(ctx.actor)
+                    .now(ctx.now)
+                    .answered_at(ctx.answered_at)
+                    .background_admission(ctx.background_admission)
+                    .build(),
+            )?;
+            effect.minted_execution = applied.restart.minted;
+            effect.dispatch_work_item_id = applied.restart.dispatch_work_item_id;
+            effect.touched_work_item_ids = applied.touched_work_item_ids;
+            archive_reason = applied.archive_reason;
         }
         // The owner's answer to a held deferred-scope item decides it directly;
         // it never takes the generic restart path.
@@ -1589,7 +1584,7 @@ pub(super) fn apply_item_answer_in_tx(
 
     if let Some(reason) = archive_reason {
         anyhow::ensure!(
-            ctx.actor == LAST_STATUS_ACTOR_HUMAN,
+            crate::stop_card_pairing::answers_as_owner(tx, &question.question, ctx.actor)?,
             "only the owner can choose to archive an item"
         );
         db.update_task_in_tx(

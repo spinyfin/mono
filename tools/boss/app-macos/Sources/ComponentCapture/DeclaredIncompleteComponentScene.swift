@@ -56,13 +56,14 @@ enum DeclaredIncompleteComponentScene {
             let reason = state == "no-reason" ? "" : state.hasPrefix("long") ? String(repeating: summary + "\n", count: 5) : summary
             let recommendation = state == "assessment"
                 ? "A re-run with the same brief is likely to stop again. Clarify the intended audience before retrying."
-                : "Review the worker's explanation before choosing whether the brief needs to change."
+                : "Review the worker's explanation before choosing."
             task.operatorQuestion = OperatorQuestion(
-                id: "oq_incomplete_capture", text: "The worker could not finish. What should happen next?",
+                id: "oq_incomplete_capture",
+                text: "The worker could not finish. What should the next run do differently?",
                 answerType: .multipleChoice,
-                explanation: "Context:\nRe-run as is queues a run with the current brief. Edit brief and re-run opens the editor; saving a changed brief queues the run. Park keeps the row without starting more work.\nRecommendation:\n\(recommendation)\nDetails:\nWorker explanation (verbatim):\n" + reason,
+                explanation: "Context:\nThe worker stopped before finishing and did not ask a specific question. Running it again unchanged would stop at the same point.\nSend answer:\nWhat you type is added to this item's brief and a new run is queued.\nPark:\nThe item is parked and no new run starts.\nRecommendation:\n\(recommendation)\nDetails:\nWorker explanation (verbatim):\n" + reason,
                 askedAt: "1797460000", executionID: "capture-worker", runSummary: reason,
-                choices: ["Re-run as is", "Edit brief and re-run", "Park"])
+                choices: ["Send answer", "Park"], replyChoice: "Send answer")
         }
         if state == "assessment" {
             task.operatorQuestion?.provenance = OperatorQuestionProvenance(

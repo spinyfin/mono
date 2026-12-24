@@ -462,7 +462,7 @@ pub fn compose_turn_prompt(
         // `forwarded_card_decision`, not the rewrite switch, decides whether
         // the submitted prose replaces this card.
         instruction.push_str(if forwarded_card_decision_enabled {
-            "\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send a rewritten card that states the real decision, your recommendation, and what each existing button will do: send your --question and --explanation-file to the owner as the card headline and body. The worker's raw report is shown collapsed. Never forward the generic worker-stop card (Re-run as is / Edit brief and re-run / Park) unchanged. If a more specific question is already open, point to it with --outcome answer without --answer; do not stack a second generic card. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. When forwarding, write --question as one plain-language line and --explanation-file with Context, one labelled section per button, Recommendation, optional Details, with the same-brief assessment (why the worker stopped and whether retrying the same brief is likely to fail again) inside Recommendation. The structured outcome is the coordinator audit, not the card the owner reads. An unchanged-brief repeat after your rerun goes directly to the owner."
+            "\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send a rewritten card that states the real decision, your own recommendation on it (benefit to users against cost), and what each existing button will do: send your --question and --explanation-file to the owner as the card headline and body. The worker's raw report is shown collapsed. Never forward the generic worker-stop card unchanged, and never leave the owner a brief to edit or a second card for one decision: on a card that asks for typed direction, add --brief-change when you can work out the change, and report any such owner busywork on the Boss defect path. If a more specific question is already open, point to it with --outcome answer without --answer; do not stack a second generic card. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. When forwarding, write --question as one plain-language line and --explanation-file with Context, one labelled section per button, Recommendation, optional Details, with the same-brief assessment (why the worker stopped and whether retrying the same brief is likely to fail again) inside Recommendation. The structured outcome is the coordinator audit, not the card the owner reads. An unchanged-brief repeat after your rerun goes directly to the owner."
         } else {
             "\nOVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE: your --question and --explanation-file do not replace this card. \
              This is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send the unchanged decision and verbatim explanation to the owner. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. When forwarding, use the outcome reason to assess why the worker stopped and whether retrying the same brief is likely to fail again; it becomes the card recommendation. An unchanged-brief repeat after your rerun goes directly to the owner."
@@ -1291,9 +1291,11 @@ mod card_writing_tests {
             "Archive this card: the wording fix is live, and a Boss bug left the",
             "Do not hide these cards, auto-dismiss",
             "Put the reason first",
-            "Never pass a generic \"worker could not finish",
-            "The doc-link follow-up stopped until you decide about storing where",
-            "Store where each doc link came from (new column and migration, about",
+            "Never pass a generic \"worker could not finish\" card through",
+            "Remove a doc link once its pull request gains code (new column and",
+            "One decision gets one card",
+            "give your own recommendation on the decision itself",
+            "When a card would make the owner do work Boss could do",
             "Never stack a second, generic card beside it",
         ] {
             assert!(
@@ -1306,7 +1308,7 @@ mod card_writing_tests {
             "close-versus-continue guidance must not ask if finished work is done: {prompt}"
         );
         assert!(
-            prompt.contains("Never forward the generic \"worker could not finish"),
+            prompt.contains("Never forward the generic \"worker could not finish\" card unchanged"),
             "system prompt must forbid forwarding the generic worker-stop card unchanged: {prompt}"
         );
         assert!(
@@ -1383,7 +1385,10 @@ mod card_writing_tests {
             .find(|card| card.reason == "forwarded_decision")
             .expect("forwarded decision fixture");
         assert!(
-            forwarded.question.text.contains("Store where each doc link came from"),
+            forwarded
+                .question
+                .text
+                .contains("Remove a doc link once its pull request gains code"),
             "{}",
             forwarded.question.text
         );
@@ -1392,7 +1397,7 @@ mod card_writing_tests {
             "forwarded stop card must state the decision, not ask what next: {}",
             forwarded.question.text
         );
-        for heading in ["Re-run as is:", "Edit brief and re-run:", "Park:", "Recommendation:"] {
+        for heading in ["Fix it:", "Leave it:", "Recommendation:"] {
             assert!(
                 forwarded.question.explanation.contains(heading),
                 "forwarded stop card must say what {heading} does: {}",
@@ -1400,10 +1405,7 @@ mod card_writing_tests {
             );
         }
         assert!(
-            forwarded
-                .question
-                .explanation
-                .contains("I recommend Edit brief and re-run"),
+            forwarded.question.explanation.contains("I recommend Leave it because"),
             "{}",
             forwarded.question.explanation
         );
@@ -1445,6 +1447,9 @@ mod card_writing_tests {
         );
         assert!(before_fence.contains("point to it with --outcome answer without --answer;"));
         assert!(!before_fence.contains("replace both with one card"));
+        assert!(before_fence.contains("your own recommendation on it (benefit to users against cost)"));
+        assert!(before_fence.contains("never leave the owner a brief to edit or a second card"));
+        assert!(before_fence.contains("--brief-change"));
         assert!(!before_fence.contains("OVERRIDE OF SYSTEM_PROMPT FORWARDED-CARD GUIDANCE"));
         db.set_forwarded_card_decision(false).unwrap();
         let prompt_off = super::compose_turn_prompt(&db, &event, None, None).unwrap();

@@ -2617,9 +2617,10 @@ pub(crate) fn answer_for_questions(
 pub(crate) fn answer_request(args: TaskAnswerArgs, no_autostart: bool) -> FrontendRequest {
     FrontendRequest::AnswerOperatorQuestion {
         id: args.id,
-        answer: match args.choice {
-            Some(value) => boss_protocol::OperatorAnswer::MultipleChoice { value },
-            None => boss_protocol::OperatorAnswer::YesNo { value: args.yes },
+        answer: match (args.text, args.choice) {
+            (Some(value), _) => boss_protocol::OperatorAnswer::Text { value },
+            (None, Some(value)) => boss_protocol::OperatorAnswer::MultipleChoice { value },
+            (None, None) => boss_protocol::OperatorAnswer::YesNo { value: args.yes },
         },
         suppress_start: no_autostart,
     }
@@ -2739,6 +2740,7 @@ mod scope_choice_tests {
 
     fn choice_args(id: &str, choice: &str) -> TaskAnswerArgs {
         TaskAnswerArgs {
+            text: None,
             id: id.into(),
             yes: false,
             no: false,

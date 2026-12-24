@@ -306,7 +306,7 @@ pub(crate) fn park_answer_in_tx(
     attribution: crate::task_status_audit::WriteAttribution<'_>,
 ) -> Result<Vec<String>> {
     anyhow::ensure!(
-        attribution.actor == LAST_STATUS_ACTOR_HUMAN,
+        crate::stop_card_pairing::answers_as_owner(tx, question, attribution.actor)?,
         "only the owner can choose to park an item"
     );
     crate::pr_flow::restart_after_answer_from(
@@ -321,7 +321,7 @@ pub(crate) fn park_answer_in_tx(
             provenance: Some(attribution.provenance.unwrap_or("operator_question_park")),
         },
     )?;
-    park_chain_root_in_tx(tx, pending, task, attribution.actor, now)
+    park_root_in_tx(tx, pending, task, attribution.actor, now)
 }
 
 /// Park the item's chain root as the owner and return every work item the
@@ -339,6 +339,17 @@ pub(crate) fn park_chain_root_in_tx(
         actor == LAST_STATUS_ACTOR_HUMAN,
         "only the owner can choose to park an item"
     );
+    park_root_in_tx(tx, pending, task, actor, now)
+}
+
+/// The park itself, for a caller that has already checked who is answering.
+fn park_root_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    pending: &mut PendingEvents,
+    task: &Task,
+    actor: &str,
+    now: &str,
+) -> Result<Vec<String>> {
     let root = get_chain_root_task(tx, &task.id)?.unwrap_or_else(|| task.clone());
     crate::parking::set_task_parked(
         tx,
@@ -462,7 +473,7 @@ pub(crate) fn apply_executable_choice_in_tx(
         );
     } else {
         anyhow::ensure!(
-            attribution.actor == LAST_STATUS_ACTOR_HUMAN,
+            crate::stop_card_pairing::answers_as_owner(tx, question, attribution.actor)?,
             "only the owner can choose an executable item disposition"
         );
     }
@@ -628,4 +639,14 @@ fn legacy_label_disposition(label: &str, is_ladder: bool, is_mismatch: bool) -> 
         }
         _ => ChoiceDisposition::Resume,
     }
+}
+
+/// The option of `answer_type` that could no longer be performed on `item`.
+pub(crate) fn refused_card_option(
+    conn: &Connection,
+    item: &str,
+    answer_type: &OperatorAnswerType,
+) -> Result<Option<String>> {
+    let task = query_task(conn, item)?.context("asking item missing")?;
+    crate::operator_disposition::first_refused_option(conn, &task, answer_type, |_| true)
 }

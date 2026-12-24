@@ -256,6 +256,14 @@ pub enum GatekeeperResolution {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retry_ci_on_yes: Option<super::proposal::CiRerunOnYes>,
     },
+    /// [`Self::Forward`] for a stopped worker when the coordinator has worked
+    /// out what the next run should do. The card offers "Fix it", which adds
+    /// `brief_change` to the item's brief and queues a run, and "Leave it".
+    ForwardBriefChange {
+        text: String,
+        explanation: String,
+        brief_change: String,
+    },
     RaiseCard {
         on_item: String,
         question: Box<super::proposal::OperatorQuestion>,

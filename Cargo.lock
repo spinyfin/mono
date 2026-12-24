@@ -3137,6 +3137,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-stop-card"
+version = "0.1.0"
+dependencies = [
+ "boss-protocol",
+]
+
+[[package]]
 name = "boss-task-scope"
 version = "0.1.0"
 dependencies = [
@@ -3279,6 +3286,7 @@ dependencies = [
  "boss-protocol-spoke",
  "boss-review-guide",
  "boss-shell-quote",
+ "boss-stop-card",
  "boss-task-scope",
  "boss-usage-report",
  "boss-work-db-fixtures",

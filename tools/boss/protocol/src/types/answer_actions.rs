@@ -160,8 +160,8 @@ impl AnswerAction {
         match answer {
             OperatorAnswer::YesNo { value } => self.answer.eq_ignore_ascii_case(if *value { "yes" } else { "no" }),
             OperatorAnswer::MultipleChoice { value } => &self.answer == value,
-            // Per-item decisions are the engine's own scope gate; no bound change rides on them.
-            OperatorAnswer::PerItemChoice { .. } => false,
+            // Neither a per-item scope decision nor a typed answer carries a bound change.
+            OperatorAnswer::PerItemChoice { .. } | OperatorAnswer::Text { .. } => false,
         }
     }
 }

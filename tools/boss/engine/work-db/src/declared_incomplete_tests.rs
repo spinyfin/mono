@@ -86,9 +86,23 @@ fn reconcile_dependency(db: &WorkDb, id: &str) {
 
 fn decision_rewrite() -> (String, String) {
     (
-        "Store where each doc link came from (new column and migration, about 10-15 files) so that a link added for a doc-only PR is withdrawn when code is added?".into(),
+        LEGACY_HEADLINE.into(),
+        "Context:\nThe follow-up stopped because adding that column needs your decision.\nSend answer:\nSay whether to add the column, the migration, and withdrawal; it is added to the brief and the work runs again.\nPark:\nLeave the follow-up parked without adding the column.\nRecommendation:\nI recommend Park because a stale doc link is rare and the new column has to be maintained.".into(),
+    )
+}
+
+const LEGACY_HEADLINE: &str = "Store where each doc link came from (new column and migration, about 10-15 files) so that a link added for a doc-only PR is withdrawn when code is added?";
+
+/// A rewrite of the three-button card raised with the single-card switch off.
+fn legacy_rewrite() -> (String, String) {
+    (
+        LEGACY_HEADLINE.into(),
         "Context:\nThe follow-up stopped because adding that column needs your decision.\nRe-run as is:\nStart another run with the current brief, which does not add the column.\nEdit brief and re-run:\nAdd the column, the migration, and withdrawal when a later revision has code, then run again.\nPark:\nLeave the follow-up parked without adding the column.\nRecommendation:\nI recommend Edit brief and re-run because the column is how a doc-only link is withdrawn when code is added.".into(),
     )
+}
+
+fn single_card_off(db: &WorkDb) {
+    db.set_metadata(crate::stop_card_pairing::FLAG_KEY, "false").unwrap();
 }
 
 fn resolve(db: &WorkDb, id: &str, resolution: GatekeeperResolution) -> boss_protocol::GatekeeperEventDetail {
@@ -180,12 +194,13 @@ fn coordinator_rerun_records_outcome_and_repeated_unchanged_brief_escalates() {
 fn forwarding_preserves_explanation_owner_can_rerun_or_edit_then_save() {
     for edit in [false, true] {
         let (_dir, db) = open_db();
+        single_card_off(&db);
         let product = create_test_product(&db);
         let original = work(&db, product.id, "Clarify import requirements");
         let exec = create_ready_chore_execution(&db, original.id.clone());
         let summary = "Need a scope decision\n  Keep this indentation and punctuation: `value`.\n";
         fail(&db, &original, &exec.id, summary);
-        let (text, explanation) = decision_rewrite();
+        let (text, explanation) = legacy_rewrite();
         resolve(
             &db,
             &original.id,
@@ -414,11 +429,12 @@ fn recovery_leaves_human_driven_rows_alone() {
 #[test]
 fn saving_the_brief_unchanged_reopens_the_decision() {
     let (_dir, db) = open_db();
+    single_card_off(&db);
     let product = create_test_product(&db);
     let original = work(&db, product.id, "Cancel the brief edit");
     let exec = create_ready_chore_execution(&db, original.id.clone());
     fail(&db, &original, &exec.id, "The requirement is unclear");
-    let (text, explanation) = decision_rewrite();
+    let (text, explanation) = legacy_rewrite();
     resolve(
         &db,
         &original.id,
@@ -715,12 +731,13 @@ fn forwarding_the_generic_stop_card_is_refused() {
 #[test]
 fn forwarding_the_generic_stop_card_is_restored_when_the_flag_is_off() {
     let (_dir, db) = open_db();
+    single_card_off(&db);
     db.set_forwarded_card_decision(false).unwrap();
     let (original, binding) = blocked_under_review(&db, "Doc-link follow-up");
     db.resolve_structured_gatekeeper_event(
         &binding,
         &outcome(),
-        forward_resolution(decision_rewrite().0, decision_rewrite().1),
+        forward_resolution(legacy_rewrite().0, legacy_rewrite().1),
     )
     .unwrap();
     let question = task(&db, &original.id).operator_question.unwrap();

@@ -1,6 +1,8 @@
 //! Resolution, immutable card bindings, digest and background-only notes.
 use super::*;
 use crate::gatekeeper_guard::{ACTOR, GatekeeperBinding, check_autostart, refuse, scoped_task};
+use crate::operator_disposition::refused_card_option;
+use crate::stop_card_pairing::pending_question;
 use boss_protocol::{
     Attention, AttentionGroup, ChoiceDisposition, ChoiceDispositionEffect, GatekeeperActionKind as Kind,
     GatekeeperDigest, GatekeeperDisposition as Disposition, GatekeeperEventDetail, GatekeeperFollowupAction,
@@ -264,40 +266,6 @@ fn followup_event_group_id(event: &boss_protocol::GatekeeperEvent) -> Result<Str
                 "Event payload is missing its followup group_id.",
             )
         })
-}
-
-fn pending_question(
-    conn: &Connection,
-    event: &boss_protocol::GatekeeperEvent,
-) -> Result<boss_protocol::OperatorQuestionRecord> {
-    let id = event
-        .operator_question_id
-        .as_deref()
-        .ok_or_else(|| refuse(Refusal::InvalidResolution, "This event has no pending question."))?;
-    let record = conn.query_row(
-        &format!("{} WHERE id = ?1", crate::mappers::OPERATOR_QUESTION_RECORD_SELECT),
-        [id],
-        crate::mappers::map_question,
-    )?;
-    if record.status != OperatorQuestionStatus::PendingGatekeeper
-        || record.gatekeeper_event_id.as_deref() != Some(&event.id)
-    {
-        return Err(refuse(
-            Refusal::HumanOnly,
-            "Only this event's pending question may be resolved.",
-        ));
-    }
-    let record = crate::finding_confirmation::refresh_scope_question_record(conn, record)?;
-    let question = OperatorQuestion {
-        text: record.question.text.clone(),
-        explanation: record.question.explanation.clone(),
-        answer_type: record.question.answer_type.clone(),
-    };
-    conn.execute(
-        "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
-        params![id, serde_json::to_string(&question)?],
-    )?;
-    Ok(record)
 }
 
 /// The coordinator's CLI sends one string. On a per-finding card read it as
@@ -711,11 +679,6 @@ pub(crate) fn ensure_human_gate_can_close_question(
     replaceable_question(conn, event, false, true).map(drop)
 }
 
-fn refused_card_option(conn: &Connection, item: &str, answer_type: &OperatorAnswerType) -> Result<Option<String>> {
-    let task = query_task(conn, item)?.context("asking item missing")?;
-    crate::operator_disposition::first_refused_option(conn, &task, answer_type, |_| true)
-}
-
 /// The event's pending question, if a prerequisite may replace it. A
 /// `yes_no_wait` question declares the same wait a human gate enforces, so it
 /// is replaceable when `human_gate` is set; raise-card replacement and
@@ -736,7 +699,8 @@ fn replaceable_question(
         OperatorAnswerType::YesNo => true,
         OperatorAnswerType::YesNoWait { .. } if human_gate => true,
         _ => {
-            crate::declared_incomplete::is_decision(&record.question)
+            (crate::declared_incomplete::is_decision(&record.question)
+                && !crate::stop_card_pairing::is_paired(conn, &record.question.id)?)
                 || (replacing
                     && crate::operator_disposition::card_effect_guard_enabled(conn)?
                     && refused_card_option(conn, &event.work_item_id, &record.question.answer_type)?.is_some())
@@ -811,7 +775,9 @@ fn withdraw_question_after_ci_retry(conn: &Connection, event: &boss_protocol::Ga
         ));
     }
     let withdrawable = match &record.question.answer_type {
-        _ if crate::declared_incomplete::is_decision(&record.question) => true,
+        _ if crate::declared_incomplete::is_decision(&record.question) => {
+            !crate::stop_card_pairing::is_paired(conn, &record.question.id)?
+        }
         OperatorAnswerType::YesNo => true,
         OperatorAnswerType::MultipleChoice { options, .. } => options
             .iter()
@@ -1609,7 +1575,12 @@ impl WorkDb {
             if autonomous && !is_split {
                 crate::gatekeeper_guard::ensure_autonomous_resolution_allowed(tx, event)?;
             }
-            if matches!(resolution, GatekeeperResolution::Forward { .. } | GatekeeperResolution::RaiseCard { .. })
+            if matches!(
+                resolution,
+                GatekeeperResolution::Forward { .. }
+                    | GatekeeperResolution::ForwardBriefChange { .. }
+                    | GatekeeperResolution::RaiseCard { .. }
+            )
                 && crate::gatekeeper_human_gate::question_guard_enabled(tx)?
                 && crate::gatekeeper_human_gate::has_human_gate_in_tx(tx, event)?
             {
@@ -1665,9 +1636,13 @@ impl WorkDb {
                 };
                 (disposition, raised_question_id, Kind::ResolveEvent, event.work_item_id.clone())
             } else {
+                let (resolution, prepared_buttons) = crate::stop_card_pairing::prepare_forward(tx, event, resolution)?;
                 match resolution {
                 GatekeeperResolution::Forward { text, explanation, retry_ci_on_yes } => {
-                    let record = pending_question(tx, event)?;
+                    let mut record = pending_question(tx, event)?;
+                    if let Some(buttons) = prepared_buttons {
+                        record.question.answer_type = buttons;
+                    }
                     let submitted_text = text.clone();
                     let submitted_explanation = explanation.clone();
                     let (text, mut explanation, immutable) = crate::declared_incomplete::apply_forward_text(
@@ -1777,6 +1752,8 @@ impl WorkDb {
                     // its stored prose when the submitted prose was not validated (switch off)
                     // or never replaces it (declared-incomplete). Per-item cards forwarded with
                     // the switch on project the coordinator's rewrite.
+                    // A prepared brief change is read back as a forward too.
+                    resolution_detail["outcome"] = "forward".into();
                     if immutable && (!rewrites_enabled || crate::declared_incomplete::is_decision(&record.question)) {
                         resolution_detail["text"] = text.clone().into();
                         resolution_detail["explanation"] = explanation.clone().into();
@@ -2108,6 +2085,7 @@ impl WorkDb {
                     (Disposition::Answered, None, Kind::ResolveEvent, event.work_item_id.clone())
                     }
                 }
+                GatekeeperResolution::ForwardBriefChange { .. } => unreachable!("rewritten to Forward above"),
                 GatekeeperResolution::Rerun | GatekeeperResolution::Park => {
                     let record = pending_question(tx, event)?;
                     let rerun = matches!(resolution, GatekeeperResolution::Rerun);

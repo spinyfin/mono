@@ -313,6 +313,10 @@ pub(crate) struct ResolveArgs {
     /// Optional PR reference (`<repo#n>`, `<owner/repo#n>`, or PR URL) for `--retry-ci-job`.
     #[arg(long)]
     retry_ci_pr: Option<String>,
+    /// With `--outcome forward` on a stop card that asks for typed direction:
+    /// the change "Fix it" adds to the brief, in one line of plain words.
+    #[arg(long)]
+    brief_change: Option<String>,
     /// A JSON OperatorAnswerType for a new card; defaults to yes/no.
     /// Forwarded cards always retain their stored answer type and bindings.
     #[arg(long)]
@@ -394,6 +398,9 @@ impl ResolveArgs {
             return Err(CliError::usage(
                 "--retry-ci-job, --retry-ci-head, and --retry-ci-pr are only valid with --outcome raise-card or --outcome forward.",
             ));
+        }
+        if self.brief_change.is_some() && !matches!(self.outcome, Outcome::Forward) {
+            return Err(CliError::usage("--brief-change is only valid with --outcome forward."));
         }
         let resolution = match self.outcome {
             Outcome::FleetEpisode => GatekeeperResolution::FleetEpisode {
@@ -582,10 +589,22 @@ impl ResolveArgs {
                             "Forward rewrites only the question and explanation; existing answer bindings are immutable.",
                         ));
                     }
-                    GatekeeperResolution::Forward {
-                        text,
-                        explanation,
-                        retry_ci_on_yes,
+                    match self.brief_change {
+                        Some(_) if retry_ci_on_yes.is_some() => {
+                            return Err(CliError::usage(
+                                "--brief-change cannot be combined with --retry-ci-job.",
+                            ));
+                        }
+                        Some(brief_change) => GatekeeperResolution::ForwardBriefChange {
+                            text,
+                            explanation,
+                            brief_change,
+                        },
+                        None => GatekeeperResolution::Forward {
+                            text,
+                            explanation,
+                            retry_ci_on_yes,
+                        },
                     }
                 } else {
                     let answer_type = self

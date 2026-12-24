@@ -336,7 +336,8 @@ pub(super) fn apply_owner_disposition_in_tx(
         // answered through their own handler, never on a worker question.
         boss_protocol::ChoiceDisposition::Resume
         | boss_protocol::ChoiceDisposition::ForceMerge
-        | boss_protocol::ChoiceDisposition::RewriteOntoBase => Ok(None),
+        | boss_protocol::ChoiceDisposition::RewriteOntoBase
+        | boss_protocol::ChoiceDisposition::Reply => Ok(None),
     }
 }
 

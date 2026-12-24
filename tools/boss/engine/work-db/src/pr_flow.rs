@@ -1098,6 +1098,7 @@ impl WorkDb {
             && question.is_none()
             && matches!(basis, WorkerFailureBasis::DeclaredBlocked)
             && crate::declared_incomplete::raise_in_tx(
+                self,
                 &tx,
                 execution_id,
                 route_bare_blocked_to_gatekeeper,
