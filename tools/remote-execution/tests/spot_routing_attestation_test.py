@@ -18,7 +18,26 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PRODUCER_PATH = REPO_ROOT / "tools/remote-execution/nativelink/spot_routing_attestation.py"
-REAL_HUB_JSON5 = REPO_ROOT / "tools/remote-execution/nativelink/hub.json5"
+HUB_JSON5 = """
+{
+  data: "${NL_HUB_DATA}",
+  schedulers: [{
+    name: "MAIN_SCHEDULER",
+    simple: {
+      supported_platform_properties: {
+        OSFamily: "exact", local_only: "exact",
+        worker_tier: "exact", "worker-host": "exact",
+      },
+      spot_spillover: {
+        enabled: false,
+        spot_hosts: ["horza", "balveda"],
+        quarantine_on_connect: true,
+      },
+    },
+  }],
+}
+"""
+
 
 _SPEC = importlib.util.spec_from_file_location("spot_routing_attestation", PRODUCER_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
@@ -136,7 +155,7 @@ class SpotRoutingAttestationTest(unittest.TestCase):
         self.worker_cfg.write_text(_worker_json5(), encoding="utf-8")
 
         self.hub_cfg = self.tmp / "hub.json5"
-        self.hub_cfg.write_bytes(REAL_HUB_JSON5.read_bytes())
+        self.hub_cfg.write_bytes(HUB_JSON5.encode("utf-8"))
 
         self.hub_binary = self.tmp / "nativelink"
         self._write_fake_binary(self.hub_binary, VALID_VERSION)
@@ -215,7 +234,7 @@ class SpotRoutingAttestationTest(unittest.TestCase):
         kwargs.update(overrides)
         return sra.attest(**kwargs)
 
-    def test_valid_attestation_against_real_hub_json5_and_isolated_hub(self) -> None:
+    def test_valid_attestation_against_synthetic_config_and_isolated_hub(self) -> None:
         result = self._run_attest()
         self.assertEqual(result["schema"], "nativelink-spot-routing/v1")
         self.assertEqual(result["mono_commit"], VALID_COMMIT)
@@ -245,6 +264,24 @@ class SpotRoutingAttestationTest(unittest.TestCase):
         )
         # Strictly read-only: only GET /workers was issued.
         self.assertEqual(self.hub.requests, [("GET", "/admin/scheduler/MAIN_SCHEDULER/workers")])
+
+    def test_real_hub_config_smoke(self) -> None:
+        raw = (REPO_ROOT / "tools/remote-execution/nativelink/hub.json5").read_bytes()
+        parsed = sra.resolve_env_refs(
+            sra.parse_json5(raw.decode()),
+            sra.parse_hub_env(self.hub_env_path.read_text()),
+        )
+        scheduler = next(s for s in parsed["schedulers"] if s["name"] == sra.SCHEDULER)
+        while "property_modifier" in scheduler:
+            scheduler = scheduler["property_modifier"]["scheduler"]
+        spot = scheduler["simple"]["spot_spillover"]
+        host = spot["spot_hosts"][0]
+        self.hub_cfg.write_bytes(raw)
+        self.worker_cfg.write_text(_worker_json5(host=host))
+        result = self._run_attest(host=host)
+        self.assertEqual(result["spot_spillover"], {
+            **spot, "quarantined_hosts": spot.get("quarantined_hosts", []),
+        })
 
     def test_valid_when_target_spot_connected_and_quarantined_plus_peer_spot(self) -> None:
         self.hub.workers = [
@@ -301,7 +338,7 @@ class SpotRoutingAttestationTest(unittest.TestCase):
             self._run_attest(worker_config=sym)
 
     def test_hub_config_and_env_failures(self) -> None:
-        base_text = REAL_HUB_JSON5.read_text(encoding="utf-8")
+        base_text = HUB_JSON5
         # Duplicate / missing exact property types, missing/bad spot_spillover.
         for old, new, msg in (
             ('"worker-host": "exact"', '"worker-host": "priority"', "exact"),
@@ -355,7 +392,7 @@ class SpotRoutingAttestationTest(unittest.TestCase):
             self._run_attest()
 
         # Non-loopback admin listen must fail closed.
-        self.hub_cfg.write_bytes(REAL_HUB_JSON5.read_bytes())
+        self.hub_cfg.write_bytes(HUB_JSON5.encode("utf-8"))
         self.hub_env_path.write_text(_hub_env_text("0.0.0.0:50071"), encoding="utf-8")
         with self.assertRaisesRegex(sra.AttestationError, "loopback"):
             self._run_attest()
@@ -409,6 +446,15 @@ class SpotRoutingAttestationTest(unittest.TestCase):
             env={**sra.parse_hub_env(self.hub_env_path.read_text(encoding="utf-8")), "NL_LOG": "json"},
             start_epoch_s=int(self.hub_cfg.stat().st_mtime) - 60,
         )
+        with self.assertRaisesRegex(sra.AttestationError, "modified after"):
+            self._run_attest()
+
+        # Replacing a config with preserved old mtime must still fail via ctime.
+        replacement = self.tmp / "replacement.json5"
+        replacement.write_bytes(self.hub_cfg.read_bytes())
+        old_time = int(time.time()) - 120
+        os.utime(replacement, (old_time, old_time))
+        replacement.replace(self.hub_cfg)
         with self.assertRaisesRegex(sra.AttestationError, "modified after"):
             self._run_attest()
 
@@ -523,8 +569,14 @@ class SpotRoutingAttestationTest(unittest.TestCase):
         (repo / "README.md").write_text("ok\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+        with self.assertRaisesRegex(sra.AttestationError, "origin/main"):
+            sra.get_clean_mono_commit(repo)
+        subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
         commit = sra.get_clean_mono_commit(repo)
         self.assertRegex(commit, r"^[0-9a-f]{40}$")
+        subprocess.run(["git", "-C", str(repo), "commit", "--allow-empty", "-q", "-m", "off main"], check=True)
+        with self.assertRaisesRegex(sra.AttestationError, "not contained"):
+            sra.get_clean_mono_commit(repo)
         (repo / "dirty.txt").write_text("untracked\n", encoding="utf-8")
         with self.assertRaisesRegex(sra.AttestationError, "not clean"):
             sra.get_clean_mono_commit(repo)

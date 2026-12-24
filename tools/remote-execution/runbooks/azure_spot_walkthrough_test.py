@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -222,6 +223,39 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
         self.assertNotIn("systemctl", log.read_text())
         self.assertIn("SCHEDULER=", log.read_text())
 
+    def test_routing_attestation_targets_selected_host_after_refreshing_producer(self) -> None:
+        step = self._step_by_marker('scp "$tmp/test-only-routing.json"')
+        code = step_code_texts(step)[0].replace("<host>", "balveda")
+        log = self.tmp / "calls.log"
+        # macOS mktemp ignores TMPDIR, which the test sandbox does not allow.
+        self._fake_command("mktemp", 'os.mkdir(os.environ["HOME"] + "/work"); print(os.environ["HOME"] + "/work")')
+        for name in ("ssh", "scp"):
+            self._fake_command(name, f"""
+with open(os.environ["CALL_LOG"], "a") as f:
+    f.write(json.dumps([{name!r}, *sys.argv[1:]]) + "\\n")
+if "pull" in " ".join(sys.argv[1:]):
+    sys.exit(int(os.environ.get("PULL_EXIT", "0")))
+""")
+
+        def run(**env: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+            log.write_text("")
+            shutil.rmtree(self.tmp / "work", ignore_errors=True)
+            result = self._run_bash(code, CALL_LOG=str(log), **env)
+            return result, [" ".join(json.loads(line)) for line in log.read_text().splitlines()]
+
+        ok, calls = run()
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertNotIn("horza", "\n".join(calls))
+        self.assertTrue(calls[-1].endswith("balveda:nativelink/test-only-routing.json"), calls)
+        pull = next(i for i, call in enumerate(calls) if "git -C ~/mono-re pull --ff-only" in call)
+        producer = next(i for i, call in enumerate(calls) if "spot_routing_attestation.py" in call)
+        self.assertLess(pull, producer)
+
+        failed, calls = run(PULL_EXIT="1")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertNotIn("spot_routing_attestation.py", "\n".join(calls))
+        self.assertNotIn("balveda:nativelink/test-only-routing.json", "\n".join(calls))
+
     def test_gate_shutdown_failure_prevents_unmount(self) -> None:
         code = step_code_texts(self._step_by_marker("sudo umount /mnt/ephemeral"))[0]
         checkout = self.tmp / "mono-re"
@@ -298,7 +332,9 @@ sys.exit(int(os.environ.get("BAZEL_EXIT", "0")))
         self.assertEqual(refused.returncode, 0, refused.stdout + refused.stderr)
         self.assertIn("SPOT_COMPILE_REFUSED_OK", refused.stdout)
         self.assertIn("--spawn_strategy=remote", compile_argv)
-        self.assertNotEqual(run("refuse-compile", BAZEL_EXIT="0", BAZEL_OUT=refusal)[0].returncode, 0)
+        unexpected_success, _ = run("refuse-compile", BAZEL_EXIT="0", BAZEL_OUT="compile completed")
+        self.assertNotEqual(unexpected_success.returncode, 0)
+        self.assertIn("compile completed", unexpected_success.stderr)
         self.assertNotEqual(run("refuse-compile", BAZEL_EXIT="1", BAZEL_OUT="connection refused")[0].returncode, 0)
         # Out-of-bounds or invalid refusal timeout fails closed without invoking bazel.
         for bad_timeout in ("0", "901", "abc"):
@@ -312,10 +348,11 @@ sys.exit(int(os.environ.get("BAZEL_EXIT", "0")))
             self.assertEqual(log.read_text(), "", bad_timeout)
             self.assertIn("NL_SPOT_REFUSAL_TIMEOUT_S", bad.stderr)
         # Hanging bazel is stopped when the bounded wait expires.
-        self._fake_command("bazel", "import time; time.sleep(5)\n")
+        self._fake_command("bazel", "import time; print(\"waiting for scheduler\", flush=True); time.sleep(5)\n")
         timed_out = self._run_bash('"$HOME/nativelink/spot-probe.sh" refuse-compile', NL_SPOT_REFUSAL_TIMEOUT_S="1")
         self.assertNotEqual(timed_out.returncode, 0)
         self.assertIn("timed out waiting for the hub to refuse the compile", timed_out.stderr)
+        self.assertIn("waiting for scheduler", timed_out.stderr)
 
         for argv in (probe_argv, compile_argv):
             self.assertIn("--remote_default_exec_properties=worker-host=horza", argv)
@@ -891,7 +928,7 @@ print("horza-1")
             admit_mod.verify(home1, vm1)
         upload_path.write_text(json.dumps({"received_mbps": 180, "required_mbps": 155.19}))
         att_path.write_text("{}")
-        with self.assertRaisesRegex(RuntimeError, "command does not exist yet"):
+        with self.assertRaisesRegex(RuntimeError, "producer is missing from ~/mono-re"):
             admit_mod.verify(home1, vm1)
         producer = home1 / admit_mod.PRODUCER
         producer.parent.mkdir(parents=True)

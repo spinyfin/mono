@@ -6,6 +6,14 @@ Read-only tool implementing the J24 contract in
 from a clean checkout of ``main``. Never enables Spot spillover, never releases
 quarantine, and accepts no override flags.
 
+This producer intentionally stays self-contained: producer_sha256 covers this
+entire file, while the admission verifier does not hash imported local modules.
+Importing release.config, release.health, or release.hub_install would allow
+unattested helper changes to alter validation. The JSON5/env parsing, worker
+registration checks, proxy-free workers GET, and process inspection therefore
+remain here despite their release-helper counterparts. Sharing them requires
+a versioned attestation contract that covers every imported source file.
+
 On success: prints one ``nativelink-spot-routing/v1`` JSON object on stdout
 and exits 0. On any failure: prints an error on stderr, nothing on stdout, and
 exits non-zero.
@@ -414,10 +422,11 @@ def check_running_hub(
     )
 
     start_ns = _read_proc_start_ns(proc_root, pid)
-    cfg_mtime_ns = hub_config.stat().st_mtime_ns
+    cfg_stat = hub_config.stat()
+    cfg_changed_ns = max(cfg_stat.st_mtime_ns, cfg_stat.st_ctime_ns)
     # Allow 2s slack for /proc/stat btime integer-second truncation.
     _need(
-        cfg_mtime_ns <= start_ns + 2_000_000_000,
+        cfg_changed_ns <= start_ns + 2_000_000_000,
         f"hub config {hub_config} was modified after the running hub (PID {pid}) started; restart or roll out the hub first",
     )
 
@@ -540,6 +549,22 @@ def get_clean_mono_commit(repo_root: Path) -> str:
     )
     commit = head_proc.stdout.strip()
     _need(bool(HEX40_RE.fullmatch(commit)), f"HEAD commit {commit!r} is not a 40-hex SHA")
+    try:
+        ancestor_proc = subprocess.run(
+            ["git", "-C", str(repo_root), "merge-base", "--is-ancestor",
+             commit, "refs/remotes/origin/main"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise AttestationError(f"failed to verify origin/main ancestry: {exc}") from exc
+    _need(
+        ancestor_proc.returncode == 0,
+        "HEAD is not contained in origin/main or origin/main is unavailable; "
+        "fetch origin and run from a clean checkout of main",
+    )
     return commit
 
 

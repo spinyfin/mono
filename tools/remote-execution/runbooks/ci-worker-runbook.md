@@ -3090,14 +3090,26 @@ Slots: start at the value for the host's class and raise only after a day of rea
   - _Output:_ on success, one JSON object on stdout with the fields below, and exit `0`. On any failure, an error on stderr, **nothing** on stdout, and a non-zero exit. Install the output unmodified as `<host>:~/nativelink/test-only-routing.json`.
 
   ```sh
-  # On headcrash, from a clean checkout of main (with <host>'s worker.json5 copied to /tmp/<host>-worker.json5):
-  python3 tools/remote-execution/nativelink/spot_routing_attestation.py \
-    --host <host> \
-    --worker-config /tmp/<host>-worker.json5 \
-    --hub-config "$HOME/nativelink-macos-hub/hub.json5" \
-    --hub-env "$HOME/nativelink-macos-hub/hub.env" \
-    --hub-binary "$HOME/nativelink-macos-hub/nativelink" \
-    > /tmp/<host>-test-only-routing.json
+  # Run on the laptop. headcrash's clean main checkout is ~/mono-re.
+  (
+    set -euo pipefail
+    host='<host>'
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    scp "$host:nativelink/worker.json5" "$tmp/worker.json5"
+    scp "$tmp/worker.json5" "headcrash:/tmp/$host-worker.json5"
+    # A stale checkout runs an older producer, which admission then rejects.
+    ssh headcrash 'git -C ~/mono-re pull --ff-only'
+    ssh headcrash "python3 \"\$HOME/mono-re/tools/remote-execution/nativelink/spot_routing_attestation.py\" \
+      --host $host \
+      --worker-config /tmp/$host-worker.json5 \
+      --hub-config \"\$HOME/nativelink-macos-hub/hub.json5\" \
+      --hub-env \"\$HOME/nativelink-macos-hub/hub.env\" \
+      --hub-binary \"\$HOME/nativelink-macos-hub/nativelink\"" \
+      > "$tmp/test-only-routing.json"
+    # set -e prevents installing partial output if ssh or the producer fails.
+    scp "$tmp/test-only-routing.json" "$host:nativelink/test-only-routing.json"
+  )
   ```
 
   | Field                  | Value                                                                                                         |
@@ -3209,7 +3221,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
       base = home / "nativelink"
       uri = check_worker(_parse_json5((base / "worker.json5").read_text()), host)
       check_upload(json.loads((base / "upload-gate.json").read_text()))
-      need((home / PRODUCER).is_file(), "the reviewed routing attestation command does not exist yet; Spot admission stays blocked")
+      need((home / PRODUCER).is_file(), "routing attestation producer is missing from ~/mono-re; pull that checkout to the attesting commit before admission")
       need((base / "test-only-routing.json").is_file(), "missing routing attestation; Spot admission stays blocked")
       check_attestation(
           json.loads((base / "test-only-routing.json").read_text()), host, uri, base / "worker.json5",
@@ -3369,6 +3381,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
     # Bound the wait so a stalled hub or larger unsatisfiable_action_timeout_s cannot hang.
     python3 -c '
   import subprocess, sys
+  from collections import deque
   log_path = sys.argv[1]
   try:
       timeout_s = int(sys.argv[2])
@@ -3380,8 +3393,12 @@ Slots: start at the value for the host's class and raise only after a day of rea
       with open(log_path, "w") as log:
           proc = subprocess.run(["bazel", *sys.argv[3:]], stdout=log, stderr=subprocess.STDOUT, timeout=timeout_s, check=False)
   except subprocess.TimeoutExpired:
+      with open(log_path) as log:
+          sys.stderr.writelines(deque(log, maxlen=40))
       sys.exit(f"ERROR: timed out waiting for the hub to refuse the compile after {timeout_s}s")
   if proc.returncode == 0:
+      with open(log_path) as log:
+          sys.stderr.writelines(deque(log, maxlen=40))
       sys.exit("ERROR: a compile pinned to the Spot host succeeded")
   ' "$tmp/log" "${NL_SPOT_REFUSAL_TIMEOUT_S:-420}" "${startup[@]}" build "${flags[@]}" \
       --spawn_strategy=remote \
