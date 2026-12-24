@@ -42,6 +42,9 @@ def ephemeral_workers_enabled(env=None, hub=None):
 # come from hosts.json; the template's literals are not part of the contract.
 _LINUX_SLOT_TASKS = re.compile(r"max_inflight_tasks: \d+")
 _LINUX_SLOT_CPU = re.compile(r'cpu_count: \{ values: \["\d+"\] \}')
+# The template declares a static worker's tier; a Spot worker replaces these two.
+_LINUX_TIER_LINE = re.compile(r'^([ \t]*worker_tier: \{ values: \[)"local"(\] \},)$', re.M)
+_LINUX_LOCAL_ONLY_LINE = re.compile(r'^[ \t]*local_only: \{ values: \["1"\] \},\n', re.M)
 
 
 def _replace_linux_slots(text, slots):
@@ -161,9 +164,28 @@ def _replace_in_strings(value, token, replacement):
     return value
 
 
+def _worker_tier(host):
+    tier = host.get("tier", "local")
+    if tier not in VALID_WORKER_TIERS:
+        raise ValueError(f"{host['name']}: unknown worker tier {tier!r}")
+    if tier == "spot" and not host["platform"].startswith("linux"):
+        raise ValueError(f"{host['name']}: only a Linux worker can have tier 'spot'")
+    return tier
+
+
+def _make_linux_spot(text):
+    """Replace the static template's tier labels with a Spot worker's."""
+    text, n_tier = _LINUX_TIER_LINE.subn(r'\1"spot"\2', text)
+    text, n_local_only = _LINUX_LOCAL_ONLY_LINE.subn("", text)
+    if n_tier != 1 or n_local_only != 1:
+        raise ValueError("Linux worker template must declare worker_tier=local and local_only=1 once each")
+    return text
+
+
 def render(host, source):
-    """Return destination-relative files. Config settings come only from hosts.json."""
+    """Return destination-relative files. Config settings come only from the host entry."""
     home = host["home"]
+    tier = _worker_tier(host)
     if host["platform"].startswith("darwin"):
         # Parse first, then set per-host fields on the dict. Blind XML substring
         # replace rewrites keys such as NL_WORKER_NAME when the token is WORKER_NAME.
@@ -193,6 +215,8 @@ def render(host, source):
     text = text.replace("/mnt/ssd/nativelink-linux-worker/v1.8", host["data"])
     text = text.replace("headcrash", host["name"])
     text = _replace_linux_slots(text, host["slots"])
+    if tier == "spot":
+        text = _make_linux_spot(text)
     text = text.replace("max_bytes: 150000000000", f"max_bytes: {host['store_cap']}")
     text = text.replace("127.0.0.1", host["hub_host"])
     compression = "true" if host["remote_cache_compression"] else "false"
