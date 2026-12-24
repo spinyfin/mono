@@ -298,7 +298,9 @@ sys.exit(int(os.environ.get("BAZEL_EXIT", "0")))
         self.assertEqual(refused.returncode, 0, refused.stdout + refused.stderr)
         self.assertIn("SPOT_COMPILE_REFUSED_OK", refused.stdout)
         self.assertIn("--spawn_strategy=remote", compile_argv)
-        self.assertNotEqual(run("refuse-compile", BAZEL_EXIT="0", BAZEL_OUT=refusal)[0].returncode, 0)
+        unexpected_success, _ = run("refuse-compile", BAZEL_EXIT="0", BAZEL_OUT="compile completed")
+        self.assertNotEqual(unexpected_success.returncode, 0)
+        self.assertIn("compile completed", unexpected_success.stderr)
         self.assertNotEqual(run("refuse-compile", BAZEL_EXIT="1", BAZEL_OUT="connection refused")[0].returncode, 0)
         # Out-of-bounds or invalid refusal timeout fails closed without invoking bazel.
         for bad_timeout in ("0", "901", "abc"):
@@ -312,10 +314,11 @@ sys.exit(int(os.environ.get("BAZEL_EXIT", "0")))
             self.assertEqual(log.read_text(), "", bad_timeout)
             self.assertIn("NL_SPOT_REFUSAL_TIMEOUT_S", bad.stderr)
         # Hanging bazel is stopped when the bounded wait expires.
-        self._fake_command("bazel", "import time; time.sleep(5)\n")
+        self._fake_command("bazel", "import time; print(\"waiting for scheduler\", flush=True); time.sleep(5)\n")
         timed_out = self._run_bash('"$HOME/nativelink/spot-probe.sh" refuse-compile', NL_SPOT_REFUSAL_TIMEOUT_S="1")
         self.assertNotEqual(timed_out.returncode, 0)
         self.assertIn("timed out waiting for the hub to refuse the compile", timed_out.stderr)
+        self.assertIn("waiting for scheduler", timed_out.stderr)
 
         for argv in (probe_argv, compile_argv):
             self.assertIn("--remote_default_exec_properties=worker-host=horza", argv)
@@ -891,7 +894,7 @@ print("horza-1")
             admit_mod.verify(home1, vm1)
         upload_path.write_text(json.dumps({"received_mbps": 180, "required_mbps": 155.19}))
         att_path.write_text("{}")
-        with self.assertRaisesRegex(RuntimeError, "command does not exist yet"):
+        with self.assertRaisesRegex(RuntimeError, "producer is missing from ~/mono-re"):
             admit_mod.verify(home1, vm1)
         producer = home1 / admit_mod.PRODUCER
         producer.parent.mkdir(parents=True)
