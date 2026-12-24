@@ -25,6 +25,9 @@ pub(crate) mod review_section_reason;
 pub(crate) mod review_skip_policy;
 pub(crate) mod review_verdict_apply;
 pub(crate) mod review_verdicts;
+pub(crate) mod review_waiting;
+#[cfg(test)]
+mod review_waiting_tests;
 pub(crate) mod review_yield_db;
 pub(crate) mod single_review_pass;
 

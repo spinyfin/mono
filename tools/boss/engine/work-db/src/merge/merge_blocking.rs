@@ -399,6 +399,13 @@ pub(crate) struct MergeBlockingSignals {
     /// standing merge request is the engine's to resolve.
     #[builder(default)]
     pub engine_owns_conflicts: bool,
+    /// The `review_waiting_on_person_in_ready` kill switch is off.
+    #[builder(default)]
+    pub review_waiting_switched_off: bool,
+    /// `task.operator_question` was projected from scope decisions that all
+    /// have `holds_merge_intent = 0`, so it does not hold the merge request.
+    #[builder(default)]
+    pub non_holding_projected_question: bool,
     /// The unsettled conflict a queue or a refused merge reported for the
     /// standing request.
     pub owed_conflict_fix: Option<crate::merge_conflict_handoff::OwedConflictFix>,
@@ -551,6 +558,11 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
         }
     }
     attach_conflict_ownership(conn, &candidate_ids, &mut signals, caller);
+    if !crate::review_waiting::enabled_or_default(conn) {
+        for id in &candidate_ids {
+            signals.entry(id.clone()).or_default().review_waiting_switched_off = true;
+        }
+    }
 
     let ending_ids: Vec<&str> = tasks
         .iter()
@@ -593,6 +605,28 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
             for (id, name) in rows {
                 signals.entry(id).or_default().ending_revision.get_or_insert(name);
             }
+        }
+    }
+
+    let question_ids: Vec<&str> = tasks
+        .iter()
+        .chain(chores.iter())
+        .filter(|task| {
+            task.kind != TaskKind::Revision
+                && !task.status.is_terminal()
+                && task.pr_url.is_some()
+                && task.operator_question.is_some()
+        })
+        .map(|task| task.id.as_str())
+        .collect();
+    if !question_ids.is_empty() {
+        match crate::review_waiting::non_holding_projected_question_ids(conn, &question_ids) {
+            Ok(non_holding) => {
+                for id in non_holding {
+                    signals.entry(id).or_default().non_holding_projected_question = true;
+                }
+            }
+            Err(error) => tracing::warn!(?error, "{caller}: failed to classify projected scope questions"),
         }
     }
 
@@ -1336,7 +1370,7 @@ fn engine_owned_next_step(task: &Task, signals: &MergeBlockingSignals) -> Option
         return None;
     }
     if !signals.engine_owns_conflicts {
-        return review_fix_owner_hold(task, false);
+        return review_fix_owner_hold(task, false, signals.non_holding_projected_question);
     }
     let trunk_state = trunk.and_then(|i| i.last_trunk_state.as_deref());
     let live_github_submission = task
@@ -1393,11 +1427,16 @@ fn engine_owned_next_step(task: &Task, signals: &MergeBlockingSignals) -> Option
     if !stopped && (owed_by_queue || (checks_failing && under_repair)) {
         return Some(repairing_checks(owed_by_queue || queue_eviction));
     }
-    review_fix_owner_hold(task, !stopped)
+    review_fix_owner_hold(task, !stopped, signals.non_holding_projected_question)
 }
 
 /// Card holds remain visible even when automatic repair ownership is disabled.
-fn review_fix_owner_hold(task: &Task, engine_can_repair: bool) -> Option<MergeBlockingState> {
+fn review_fix_owner_hold(
+    task: &Task,
+    engine_can_repair: bool,
+    non_holding_projected_question: bool,
+) -> Option<MergeBlockingState> {
+    let question_holds = task.operator_question.is_some() && !non_holding_projected_question;
     if task.merge_intent.as_ref().is_some_and(|intent| {
         intent.is_active()
             && matches!(
@@ -1410,10 +1449,10 @@ fn review_fix_owner_hold(task: &Task, engine_can_repair: bool) -> Option<MergeBl
     }) {
         let repairable =
             engine_can_repair && matches!(task.blocked_reason.as_deref(), Some("ci_failure" | "merge_conflict"));
-        if repairable && task.operator_question.is_none() {
+        if repairable && !question_holds {
             return Some(repairing_checks(false));
         }
-        let (detail, action) = if task.operator_question.is_some() {
+        let (detail, action) = if question_holds {
             (
                 "An open question on this card needs your answer before Boss can check the review fix and continue the merge request.",
                 "Answer the question on the card, or open the pull request to inspect it.",
@@ -1572,6 +1611,7 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
             return Some(waiting_after_conflict(
                 task,
                 signals.is_some_and(|s| s.review_admission_pending),
+                !signals.is_some_and(|s| s.review_waiting_switched_off),
             ));
         }
         let standing_request = has_active_trunk_intent
@@ -2213,7 +2253,7 @@ fn annotate_older_head_detail(detail: &str, decided: &str, current: &str) -> Str
     format!("For older head {decided_short} (current head {current_short}): {detail}")
 }
 
-fn waiting_after_conflict(task: &Task, admission_pending: bool) -> MergeBlockingState {
+fn waiting_after_conflict(task: &Task, admission_pending: bool, waiting_in_ready: bool) -> MergeBlockingState {
     let revision_in_flight = task.has_in_progress_revision && !task.in_revision_blocked_only;
     let review_in_flight =
         task.ai_reviewing || matches!(task.ai_review_state.as_deref(), Some("reviewing" | "review_queued"));
@@ -2237,7 +2277,7 @@ fn waiting_after_conflict(task: &Task, admission_pending: bool) -> MergeBlocking
     } else if task.status == TaskStatus::Blocked
         || task.blocked_reason.is_some()
         || (!matches!(task.ci_required_state.as_deref(), None | Some("in_progress"))
-            && !crate::review_section::would_be_ready_without_queue_rejection(task))
+            && !crate::review_section::would_be_ready_without_queue_rejection(task, waiting_in_ready))
     {
         Some((
             "pull request needs attention",

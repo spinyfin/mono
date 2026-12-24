@@ -1621,6 +1621,7 @@ fn attach_task_projections_with_merge_presentation(
     trace: &mut boss_metrics::population_timing::PopulationTrace,
     present_merging: bool,
 ) -> Result<()> {
+    crate::review_waiting::project_scope_questions(conn, std::iter::once(&mut *task));
     let (mut tasks, mut chores) = load_chain_slices_for_projection(conn, task)?;
     trace.set_items(tasks.len() + chores.len());
     tasks = attach_revision_projections(tasks, &chores);
@@ -1639,17 +1640,10 @@ fn attach_task_projections_with_merge_presentation(
     }
     let mut rev_runtimes = Vec::with_capacity(open_rev_ids.len());
     if !open_rev_ids.is_empty() {
-        let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let mut queries = 0u64;
         for rev_id in &open_rev_ids {
-            if let Ok(computed) = super::dispatch_helpers::compute_task_runtime(
-                conn,
-                rev_id,
-                &mut queries,
-                now,
-                super::queued_wait::ReviewNaming::Inline,
-            ) {
-                rev_runtimes.push(computed.runtime);
+            if let Ok(runtime) = super::dispatch_helpers::query_task_runtime(conn, rev_id, &mut queries) {
+                rev_runtimes.push(runtime);
             }
         }
     }
@@ -1706,7 +1700,7 @@ fn attach_task_projections_with_merge_presentation(
     crate::merge_popover::attach(conn, &mut tasks, &mut chores, &rev_runtime_index);
     // Reads `ai_review_state`, so it must follow attach_ai_review_state.
     // merge_popover::attach must run first: the card summary reads merge_popover_status.
-    attach_review_section(conn, &mut tasks, &mut chores);
+    attach_review_section(conn, &mut tasks, &mut chores, &rev_runtime_index);
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, &mut chores) {
         tracing::warn!(?err, task_id = %task.id, "attach_task_derived_projections: pr_updated_at failed; ignoring");
     }

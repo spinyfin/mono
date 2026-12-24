@@ -161,6 +161,9 @@ pub(super) fn attach_board_derivations(
     review_cache: Option<&BoardReviewCache>,
     runtimes: &HashMap<&str, &TaskRuntime>,
 ) -> Vec<Task> {
+    let mut tasks = tasks;
+    // Before status_reason and the Review sections, which both read the question.
+    crate::review_waiting::project_scope_questions(conn, tasks.iter_mut().chain(chores.iter_mut()));
     // Compute revision projections (revision_seq, revision_parent_pr_url)
     // for every `kind = 'revision'` task. These are derived fields —
     // not stored columns — so they are calculated fresh here. On subset
@@ -242,7 +245,7 @@ pub(super) fn attach_board_derivations(
     // under. Reads ready_for_review, has_in_progress_revision and
     // ai_review_state, so it must run after all three attaches above.
     // merge_popover::attach must run first: the card summary reads merge_popover_status.
-    attach_review_section(conn, &mut tasks, chores);
+    attach_review_section(conn, &mut tasks, chores, runtimes);
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, chores) {
         tracing::warn!(?err, "{caller}: failed to attach pr_updated_at; ignoring");
     }

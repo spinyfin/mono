@@ -321,6 +321,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: schema_automation_provenance::migrate,
         },
         Migration {
+            id: review_scope_gate::BACKFILL_MISSING_SCOPE_DECISIONS_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: review_scope_gate::migrate_backfill_missing_scope_decisions,
+        },
+        Migration {
             id: "20261118_1200_backfill_progression_launch_failed".into(),
             legacy_version: None,
             apply: |conn| {
@@ -1472,6 +1477,11 @@ pub(super) fn all() -> Vec<Migration> {
                 }
                 Ok(())
             },
+        },
+        Migration {
+            id: "20261223_1700_scope_decision_board_invalidation".into(),
+            legacy_version: None,
+            apply: crate::review_waiting::migrate_scope_decision_invalidation,
         },
         Migration {
             id: "20261030_0900_sol_default_full_share".into(),

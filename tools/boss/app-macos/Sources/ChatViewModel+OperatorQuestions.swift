@@ -93,6 +93,25 @@ extension ChatViewModel {
         return true
     }
 
+    /// Settle answers whose question a board apply removed. A PR card can show
+    /// a question another work item owns, so the engine's `work_item_updated`
+    /// reply names that owner and this card only changes through the board.
+    func reconcileOperatorAnswers(from tasks: [WorkTask]) {
+        for task in tasks {
+            let questionID = task.operatorQuestion?.id
+            let answered = operatorAnswerTimingByTaskID[task.id]?.questionID
+            if operatorAnswerInFlightByTaskID[task.id] != nil,
+               questionID == nil || (answered != nil && answered != questionID) {
+                operatorAnswerInFlightByTaskID.removeValue(forKey: task.id)
+            }
+            if let failed = operatorAnswerErrorQuestionIDByTaskID[task.id], failed != questionID {
+                operatorAnswerErrorByTaskID.removeValue(forKey: task.id)
+                operatorAnswerErrorQuestionIDByTaskID.removeValue(forKey: task.id)
+            }
+            recordOperatorAnswerReplyApplied(taskID: task.id)
+        }
+    }
+
     private func taskIDForOperatorAnswer(requestId: String?) -> String? {
         guard let requestId else { return nil }
         return operatorAnswerInFlightByTaskID.first { $0.value == requestId }?.key
