@@ -34,7 +34,7 @@ const RECENT_THREAD_WINDOW_MS: i64 = 24 * HOUR_MS;
 /// live generation's turns, and this keeps that replay from spending a model
 /// call on every old unthreaded turn.
 const FRESH_TURN_WINDOW_MS: i64 = 10 * 60 * 1000;
-const MAX_THREADS: u32 = 12;
+pub(super) const MAX_THREADS: u32 = 12;
 const MAX_PRIOR_TURNS: u32 = 8;
 /// Bound on model calls started by one reconciliation pass.
 const MAX_TURNS_PER_PASS: usize = 3;
@@ -305,26 +305,8 @@ fn build_context(db: &WorkDb, turn: &PendingTurn, per_request: bool) -> Result<O
     } else {
         RECENT_THREAD_WINDOW_MS
     };
-    // Open threads first, so the cap below drops closed ones before them.
-    let (mut candidates, closed): (Vec<_>, Vec<_>) = db
-        .list_coordinator_threads(Some(&turn.product_id), true, None, MAX_THREADS)?
-        .into_iter()
-        .partition(|thread| {
-            !matches!(
-                thread.status,
-                CoordinatorThreadStatus::Resolved | CoordinatorThreadStatus::Closed | CoordinatorThreadStatus::Expired
-            )
-        });
-    candidates.extend(closed.into_iter().filter(|thread| {
-        matches!(
-            thread.status,
-            CoordinatorThreadStatus::Resolved | CoordinatorThreadStatus::Expired
-        ) && match thread.status {
-            // Expiry follows inactivity, so its conversation is already old.
-            CoordinatorThreadStatus::Expired => thread.updated_at,
-            _ => thread.last_activity_at,
-        } >= turn.started_at_ms.saturating_sub(resolved_window)
-    }));
+    let since_ms = turn.started_at_ms.saturating_sub(resolved_window);
+    let mut candidates = db.list_coordinator_followup_candidates(&turn.product_id, since_ms, MAX_THREADS)?;
     // The turn's own thread is what is being placed, not a place to put it.
     let own = db.coordinator_turn_threads(&turn.turn_uid)?;
     candidates.retain(|thread| !own.iter().any(|t| t.id == thread.id));

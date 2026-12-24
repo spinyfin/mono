@@ -757,6 +757,10 @@ const NOT_UPKEEP: &[(&str, &str)] = &[
         "list_short_id_candidates",
         "read-only short-id lookup for chat/UI reveal disambiguation (must include parked rows so they stay revealable); mints no execution or upkeep",
     ),
+    (
+        "list_coordinator_followup_candidates",
+        "read-only coordinator chat thread lookup for the follow-up classifier; queries coordinator_threads, not parked work items, and mints no execution or upkeep",
+    ),
 ];
 
 const LISTING_KEYWORDS: &[&str] = &[

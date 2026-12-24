@@ -528,6 +528,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: coordinator_threads::merge::migrate,
         },
         Migration {
+            id: coordinator_threads::lifecycle::FINISHED_AT_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: coordinator_threads::lifecycle::migrate_finished_at,
+        },
+        Migration {
             id: schema_coordinator_threads::OVERRIDES_MIGRATION_ID.into(),
             legacy_version: None,
             apply: schema_coordinator_threads::migrate_overrides,

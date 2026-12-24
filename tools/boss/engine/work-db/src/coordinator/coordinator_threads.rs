@@ -155,6 +155,45 @@ impl WorkDb {
         Ok(threads)
     }
 
+    /// Candidate threads for the follow-up classifier under `product_id`:
+    /// open threads first, then resolved or expired threads whose window
+    /// (`last_activity_at` for resolved, `finished_at` for expired) reaches
+    /// `since_ms`. Status and time-window filtering happen in SQL before `limit`.
+    pub fn list_coordinator_followup_candidates(
+        &self,
+        product_id: &str,
+        since_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<CoordinatorThreadSummary>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut stmt = tx.prepare(
+            "SELECT t.id FROM coordinator_threads t
+             WHERE EXISTS(SELECT 1 FROM coordinator_thread_products p
+                 WHERE p.thread_id=t.id AND p.product_id=?1)
+             AND (
+                 t.status NOT IN ('resolved','closed','expired')
+                 OR (t.status='resolved' AND t.last_activity_at >= ?2)
+                 OR (t.status='expired' AND t.finished_at >= ?2)
+             )
+             ORDER BY
+                 (t.status IN ('resolved','closed','expired')) ASC,
+                 CASE WHEN t.status='expired' THEN t.finished_at ELSE t.last_activity_at END DESC,
+                 t.id DESC
+             LIMIT ?3",
+        )?;
+        let ids = stmt
+            .query_map(params![product_id, since_ms, limit.clamp(1, 500)], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut threads = Vec::with_capacity(ids.len());
+        for id in ids {
+            threads.push(read_thread(&tx, &id)?.context("candidate thread missing")?);
+        }
+        Ok(threads)
+    }
+
     /// Resolve a thread by exact id, case-insensitive exact title, or unique
     /// case-insensitive title substring.
     pub fn resolve_coordinator_thread(&self, selector: &str) -> Result<CoordinatorThreadSummary> {
