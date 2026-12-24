@@ -288,6 +288,7 @@ fn incremental(
                  SELECT value FROM json_each(?1)
                  UNION SELECT t.parent_task_id FROM tasks t JOIN affected a ON t.id = a.id WHERE t.parent_task_id IS NOT NULL
                  UNION SELECT t.id FROM tasks t JOIN affected a ON t.parent_task_id = a.id
+                 UNION SELECT d.dependent_id FROM work_item_dependencies d JOIN affected a ON d.prerequisite_id = a.id WHERE d.relation = 'blocks'
                  LIMIT ?2
              ) SELECT id FROM affected")?;
         let current: BTreeSet<String> = collect_rows(

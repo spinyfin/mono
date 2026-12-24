@@ -1296,4 +1296,185 @@ enum BossCardStatusCapture {
             }
         }
     }
+
+    /// Quiet, isolated fixture for `--capture-reveal-state=unmet-prerequisites --capture-to`:
+    /// renders every card status variant (backlog with 1 and 2 unmet prerequisites,
+    /// parked, queued, blocked, and all prerequisites done) plus the unmet-prerequisites
+    /// popover in a single app launch.
+    static func startUnmetPrerequisites(path: String) {
+        guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
+
+        let prereqInReview = WaitBlockerRef(
+            workItemID: "task_prereq_1", productID: "fixture", shortID: 488,
+            kind: "task", title: "Add schema migration", status: "in_review",
+            prURL: "https://github.com/spinyfin/mono/pull/4120",
+            prLabel: "mono#4120", stateLabel: "in review"
+        )
+        let prereqInProgress = WaitBlockerRef(
+            workItemID: "task_prereq_2", productID: "fixture", shortID: 492,
+            kind: "task", title: "Backfill storage indexes", status: "active",
+            stateLabel: "in progress"
+        )
+
+        func makeCard(
+            id: String, name: String, kind: String = "chore", status: String = "todo",
+            autostart: Bool = false, effort: String? = "small", shortID: Int,
+            blockedReason: String? = nil, lastStatusActor: String = "human",
+            projectID: String? = nil, unmetPrerequisites: [WaitBlockerRef] = []
+        ) -> WorkTask {
+            var task = WorkTask(
+                id: id, productID: "fixture", projectID: projectID, kind: kind,
+                name: name, description: "", status: status, priority: "medium",
+                ordinal: shortID, prURL: nil, deletedAt: nil,
+                createdAt: "2026-12-14T12:00:00Z", updatedAt: "2026-12-14T12:00:00Z"
+            )
+            task.lastStatusActor = lastStatusActor
+            task.autostart = autostart
+            task.blockedReason = blockedReason
+            task.effortLevel = effort
+            task.shortID = shortID
+            task.unmetPrerequisites = unmetPrerequisites
+            return task
+        }
+
+        let backlogOne = WorkCardSnapshot.build(
+            task: makeCard(
+                id: "dep-backlog-1", name: "Migrate legacy audit rows", shortID: 501,
+                unmetPrerequisites: [prereqInReview]
+            ),
+            context: WorkCardSnapshotContext(column: .backlog)
+        )
+        let backlogTwo = WorkCardSnapshot.build(
+            task: makeCard(
+                id: "dep-backlog-2", name: "Remove compatibility shim", effort: "medium", shortID: 502,
+                unmetPrerequisites: [prereqInReview, prereqInProgress]
+            ),
+            context: WorkCardSnapshotContext(column: .backlog)
+        )
+        var parkedTask = makeCard(
+            id: "dep-parked", name: "Backfill search telemetry", shortID: 503,
+            unmetPrerequisites: [prereqInReview]
+        )
+        parkedTask.parkedAt = "1765700000"
+        parkedTask.parkedBy = "human"
+        parkedTask.parkedReason = "waiting for Q1 rollout"
+        parkedTask.parkedVia = "direct"
+        let parked = WorkCardSnapshot.build(
+            task: parkedTask,
+            context: WorkCardSnapshotContext(
+                column: .backlog,
+                parked: ParkedChipPresentation(
+                    text: "Parked · 2 hr. ago · waiting for Q1 rollout",
+                    tooltip: "Parked · 2 hr. ago · waiting for Q1 rollout",
+                    finishingCurrentRun: false
+                )
+            )
+        )
+        let queued = WorkCardSnapshot.build(
+            task: makeCard(
+                id: "dep-queued", name: "Enable strict schema checks",
+                kind: "project_task", status: "todo", autostart: true, shortID: 504, projectID: "proj-1",
+                unmetPrerequisites: [prereqInReview]
+            ),
+            context: WorkCardSnapshotContext(
+                column: .doing,
+                projectName: "Storage",
+                liveStatus: "Queued"
+            )
+        )
+        var blockedTask = makeCard(
+            id: "dep-blocked", name: "Deploy worker cutover",
+            kind: "project_task", status: "blocked", autostart: true, shortID: 505,
+            blockedReason: "dependency", lastStatusActor: "engine", projectID: "proj-1",
+            unmetPrerequisites: [prereqInReview]
+        )
+        blockedTask.reviewCardSummary = "Waiting on prerequisites"
+        blockedTask.blockedStatusSummary = StatusReasonSummary(
+            tone: "pending",
+            summary: "Waiting for Add schema migration — mono#4120 (in review, dependency)",
+            detail: "Add schema migration — mono#4120 (in review)",
+            blockers: [prereqInReview]
+        )
+        let blocked = WorkCardSnapshot.build(
+            task: blockedTask,
+            context: WorkCardSnapshotContext(
+                column: .backlog,
+                projectName: "Storage",
+                blockedBy: "Add schema migration",
+                isAutoBlocked: true,
+                gatingPrereqs: [
+                    WorkDependencyRow(id: "task_prereq_1", title: "Add schema migration", status: "in_review", kind: .chore)
+                ]
+            )
+        )
+        let satisfied = WorkCardSnapshot.build(
+            task: makeCard(id: "dep-done", name: "Clean up old migration flag", shortID: 506),
+            context: WorkCardSnapshotContext(column: .backlog)
+        )
+
+        func popoverBox(_ prereqs: [WaitBlockerRef]) -> some View {
+            UnmetPrerequisitesPopover(prerequisites: prereqs)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                        )
+                )
+        }
+
+        let cards: [(String, WorkCardSnapshot)] = [
+            ("1. Backlog (1 unmet prereq — in review)", backlogOne),
+            ("2. Backlog (2 unmet prereqs)", backlogTwo),
+            ("3. Parked (1 unmet prereq)", parked),
+            ("4. Queued (1 unmet prereq)", queued),
+            ("5. Blocked (unchanged)", blocked),
+            ("6. Backlog (all prereqs done)", satisfied),
+        ]
+        let view = VStack(alignment: .leading, spacing: 18) {
+            Text("Kanban cards — unmet prerequisite indicator variants").font(.title2.bold())
+            ForEach(0..<2) { row in
+                HStack(alignment: .top, spacing: 20) {
+                    ForEach(0..<3) { col in
+                        let (heading, snap) = cards[row * 3 + col]
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(heading).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            WorkBoardCardView(snapshot: snap)
+                                .frame(width: 310)
+                        }
+                    }
+                }
+            }
+            HStack(alignment: .top, spacing: 24) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Popover (1 unmet prerequisite)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    popoverBox([prereqInReview])
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Popover (2 unmet prerequisites)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    popoverBox([prereqInReview, prereqInProgress])
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(24)
+        .frame(width: 1020, height: 740, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+        let captureWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1020, height: 740),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        captureWindow.contentView = NSHostingView(rootView: view)
+        window = captureWindow
+        DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
+            do {
+                try BossWindowCapture.captureWindow(captureWindow, to: path)
+                NSApp.terminate(nil)
+            } catch {
+                fputs("Unmet prerequisites capture failed: \(error)\n", stderr)
+                exit(1)
+            }
+        }
+    }
 }
