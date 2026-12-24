@@ -2860,7 +2860,7 @@ fn active_driver_quota_exhaustion_signal_distinguishes_exhausted_from_available_
         "requeueing from an existing QuotaRead hold must preserve the 29h deadline"
     );
     assert!(
-        matches!(entry.source, DriverExhaustionSource::QuotaRead { .. }),
+        matches!(entry.source, DriverExhaustionSource::QuotaRead),
         "requeueing from an existing QuotaRead hold must keep source as QuotaRead, got {:?}",
         entry.source
     );

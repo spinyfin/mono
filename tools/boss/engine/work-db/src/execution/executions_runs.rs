@@ -634,7 +634,19 @@ impl WorkDb {
         now: i64,
         reason: &str,
     ) -> Result<ProviderLimitRequeue> {
-        self.requeue_provider_limit_inner(execution_id, driver, signal, now, reason, true, true)
+        self.resume_execution_with_limit(
+            execution_id,
+            0,
+            now,
+            reason,
+            Some(ProviderLimitResume {
+                driver,
+                signal,
+                now,
+                observe_kiro_concurrency: true,
+                record_driver_exhaustion: true,
+            }),
+        )
     }
 
     /// Same as [`Self::requeue_provider_limit`], but the Kiro cap for this
@@ -647,7 +659,19 @@ impl WorkDb {
         now: i64,
         reason: &str,
     ) -> Result<ProviderLimitRequeue> {
-        self.requeue_provider_limit_inner(execution_id, driver, signal, now, reason, false, true)
+        self.resume_execution_with_limit(
+            execution_id,
+            0,
+            now,
+            reason,
+            Some(ProviderLimitResume {
+                driver,
+                signal,
+                now,
+                observe_kiro_concurrency: false,
+                record_driver_exhaustion: true,
+            }),
+        )
     }
 
     /// Requeue a run stopped because an existing quota hold already excludes
@@ -662,19 +686,6 @@ impl WorkDb {
         now: i64,
         reason: &str,
     ) -> Result<ProviderLimitRequeue> {
-        self.requeue_provider_limit_inner(execution_id, driver, signal, now, reason, false, false)
-    }
-
-    fn requeue_provider_limit_inner(
-        &self,
-        execution_id: &str,
-        driver: &str,
-        signal: &boss_engine_driver::ProviderLimitSignal,
-        now: i64,
-        reason: &str,
-        observe_kiro_concurrency: bool,
-        record_driver_exhaustion: bool,
-    ) -> Result<ProviderLimitRequeue> {
         self.resume_execution_with_limit(
             execution_id,
             0,
@@ -684,8 +695,8 @@ impl WorkDb {
                 driver,
                 signal,
                 now,
-                observe_kiro_concurrency,
-                record_driver_exhaustion,
+                observe_kiro_concurrency: false,
+                record_driver_exhaustion: false,
             }),
         )
     }
