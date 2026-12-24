@@ -1,6 +1,7 @@
 //! Detached follow-up classification and seed-title polish, against a loopback
 //! model endpoint so the real prompt, transport and reply handling run.
-use super::super::coordinator_thread_followup::{PendingTurn, Tracker, Work, name_before_publish, run};
+use super::super::coordinator_thread_followup::{PendingTurn, Tracker, Work, run};
+use super::super::coordinator_threads;
 use super::*;
 use boss_engine_coordinator_chat::{AttributionSnapshot, ImportedHistoryItem, ImportedHistoryTurn, TurnKind, TurnSpan};
 use boss_engine_utility_model::{CallMeter, UtilityCall, UtilityModel, UtilityModelError, UtilityTask};
@@ -527,27 +528,56 @@ async fn keyless_provider_degrades_without_changing_anything() {
 }
 
 #[tokio::test]
-async fn new_seed_titles_are_named_from_the_conversation_before_publish() {
-    let server = replying(r#"{"title":"Option B retry policy"}"#).await;
-    let (state, _dir) = state_for(&server);
+async fn seed_titles_are_hidden_from_list_while_naming_is_in_flight() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    let (entered_tx, release_rx) = (entered.clone(), release.clone());
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let _body = read_request(&mut stream).await;
+            entered_tx.notify_one();
+            release_rx.notified().await;
+            let payload =
+                json!({"content":[{"type":"text","text":r#"{"title":"Option B retry policy"}"#}]}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    let (state, _dir) = state_with(Arc::new(LoopbackModel { endpoint }));
     let product = product(&state);
     let turn = SeedTurn::new(1, "Yes, go with option B", "I will use option B.");
     seed_history(&state, &product, std::slice::from_ref(&turn));
-    let thread = save_thread(&state, &product, "thr_seed", "Retry uploads", Trigger::WorkItem);
+    save_thread(&state, &product, "thr_seed", "Retry uploads", Trigger::WorkItem);
     state
         .work_db
         .tag_coordinator_thread_turn("thr_seed", &turn_uid(1), "engine_turn", BASE_MS)
         .unwrap();
 
-    let named = name_before_publish(&state, thread).await;
+    let state_for_run = state.clone();
+    let naming = tokio::spawn(async move {
+        run(&state_for_run, titles(&["thr_seed"])).await;
+    });
+    entered.notified().await;
 
-    assert_eq!(named.title, "Option B retry policy");
-    assert_eq!(named.title_source, "utility_refined");
-    let stored = state.work_db.get_coordinator_thread("thr_seed").unwrap().unwrap();
-    assert_eq!(stored.title, "Option B retry policy");
-    assert_eq!(stored.title_source, "utility_refined");
-    assert_eq!(server.calls(), 1);
-    assert!(server.prompt(0).contains("Yes, go with option B"));
+    let during = coordinator_threads::list(&state.work_db, Some(&product), true, None).unwrap();
+    assert!(
+        during.is_empty(),
+        "unsettled seed thread must not be listed while naming is in flight: {during:?}"
+    );
+
+    release.notify_one();
+    naming.await.unwrap();
+
+    let after = coordinator_threads::list(&state.work_db, Some(&product), true, None).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].title, "Option B retry policy");
+    assert_eq!(after[0].title_source, "utility_refined");
 }
 
 #[tokio::test]
@@ -556,19 +586,20 @@ async fn new_seed_titles_fall_back_to_the_work_item_name_without_a_model_credent
     let product = product(&state);
     let turn = SeedTurn::new(1, "Sounds good, go ahead", "Starting.");
     seed_history(&state, &product, std::slice::from_ref(&turn));
-    let thread = save_thread(&state, &product, "thr_seed", "Retry uploads", Trigger::WorkItem);
+    save_thread(&state, &product, "thr_seed", "Retry uploads", Trigger::WorkItem);
     state
         .work_db
         .tag_coordinator_thread_turn("thr_seed", &turn_uid(1), "engine_turn", BASE_MS)
         .unwrap();
 
-    let named = name_before_publish(&state, thread).await;
+    run(&state, titles(&["thr_seed"])).await;
 
-    assert_eq!(named.title, "Retry uploads");
-    assert_eq!(named.title_source, "work_item");
     let stored = state.work_db.get_coordinator_thread("thr_seed").unwrap().unwrap();
     assert_eq!(stored.title, "Retry uploads");
     assert_eq!(stored.title_source, "work_item");
+    let listed = coordinator_threads::list(&state.work_db, Some(&product), true, None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].title, "Retry uploads");
 }
 
 #[tokio::test]
@@ -626,7 +657,7 @@ async fn seed_titles_are_polished_once_and_settled_titles_are_kept() {
     assert!(
         state
             .work_db
-            .refine_coordinator_thread_seed_title("thr_manual", "Overwritten", BASE_MS)
+            .settle_coordinator_thread_seed_title("thr_manual", "Overwritten", "utility_refined", BASE_MS)
             .unwrap()
             .is_none()
     );
@@ -726,7 +757,12 @@ async fn tracker_selects_each_fresh_unthreaded_completed_owner_turn_once() {
         .set(boss_feature_flags::COORDINATOR_THREAD_FOLLOWUP_CLASSIFIER_FLAG, false)
         .unwrap();
     let off = Tracker::default().collect(&state, &attribution, &history, &upserted, now);
-    assert!(off.is_empty(), "the kill switch stops selection");
+    assert!(off.turns.is_empty(), "the kill switch stops turn classification");
+    assert_eq!(
+        off.titles,
+        vec!["thr_agent".to_owned()],
+        "seed threads still settle to their fallback name when classification is off"
+    );
 }
 
 #[tokio::test]

@@ -123,19 +123,6 @@ impl WorkDb {
         .map_err(Into::into)
     }
 
-    /// Replace a generic `seed` title exactly once. Returns the updated thread,
-    /// or `None` when the thread no longer carries a seed title (already
-    /// refined, named from work, renamed by hand, or deleted), so a settled
-    /// title is never overwritten.
-    pub fn refine_coordinator_thread_seed_title(
-        &self,
-        id: &str,
-        title: &str,
-        now_ms: i64,
-    ) -> Result<Option<CoordinatorThreadSummary>> {
-        self.settle_coordinator_thread_seed_title(id, title, "utility_refined", now_ms)
-    }
-
     /// Settle a generic `seed` title exactly once, either with the model's
     /// noun phrase (`utility_refined`) or with the fallback work-item/agent
     /// name (`work_item`). Returns `None` when the thread no longer carries a

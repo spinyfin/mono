@@ -748,11 +748,7 @@ fn pane_group(thread: &CoordinatorThreadSummary) -> u8 {
     } else if thread.status == CoordinatorThreadStatus::Active {
         1
     } else if thread.status == CoordinatorThreadStatus::Reported {
-        let unread = match (thread.last_seen_at, thread.reported_at) {
-            (Some(seen), Some(reported)) => seen < reported,
-            (seen, _) => seen.is_none(),
-        };
-        if unread { 2 } else { 3 }
+        if merge::is_unread(thread) { 2 } else { 3 }
     } else {
         4
     }

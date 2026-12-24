@@ -337,7 +337,7 @@ impl WorkDb {
     }
 }
 
-fn is_unread(thread: &CoordinatorThreadSummary) -> bool {
+pub(super) fn is_unread(thread: &CoordinatorThreadSummary) -> bool {
     thread.status == CoordinatorThreadStatus::Reported
         && match (thread.last_seen_at, thread.reported_at) {
             (Some(seen), Some(reported)) => seen < reported,

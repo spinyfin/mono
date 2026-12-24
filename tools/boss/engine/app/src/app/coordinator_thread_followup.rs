@@ -157,7 +157,7 @@ impl Tracker {
         upserted: &[CoordinatorThreadSummary],
         now: i64,
     ) -> Work {
-        if !enabled(state) {
+        if !coordinator_threads::enabled(state) {
             return Work::default();
         }
         let mut work = Work {
@@ -169,17 +169,19 @@ impl Tracker {
         {
             let mut titles = self.titles.lock().unwrap();
             for thread in upserted {
-                // A batch of filed work starts with a placeholder name too.
-                if matches!(
-                    thread.creation_trigger,
-                    CoordinatorThreadCreationTrigger::Subagent | CoordinatorThreadCreationTrigger::WorkItem
-                ) && thread.title_source == "seed"
+                // Every newly created thread starts as a `seed` and stays
+                // hidden until the detached naming pass settles it as
+                // `utility_refined` or `work_item`.
+                if thread.title_source == "seed"
                     && !titles.done.contains(&thread.id)
                     && titles.inflight.insert(thread.id.clone())
                 {
                     work.titles.push(thread.id.clone());
                 }
             }
+        }
+        if !enabled(state) {
+            return work;
         }
         let grouping = coordinator_threads::topic_grouping_enabled(state);
         let per_request = coordinator_threads::filing_resolution_enabled(state);
@@ -678,35 +680,30 @@ async fn store_seed_title(
     }
 }
 
-/// Resolve a newly-created thread's name before it is first published. A
-/// non-model topic name is already settled; a `seed` carries the fallback
-/// work-item or agent name. The model writes a short noun phrase from the
-/// thread's exchanges; without a credential, with no exchanges, or on a failed
-/// call, the fallback is settled as `work_item` so a placeholder is never
-/// shown as a permanent name.
-pub(super) async fn name_before_publish(
-    state: &ServerState,
-    thread: CoordinatorThreadSummary,
-) -> CoordinatorThreadSummary {
-    if thread.title_source != "seed" {
-        return thread;
-    }
-    let Some((current, excerpts)) = seed_title_inputs(state, &thread.id).await else {
-        return thread;
+/// Settle a `seed` title once off the publish/archival path and publish the
+/// freshly stored row so clients never see a placeholder name first. Without a
+/// credential, with the classifier flag off, or on a failed model call, the
+/// fallback title is settled as `work_item` so the thread does not stay hidden.
+async fn refine_title(state: &Arc<ServerState>, thread_id: &str) -> TitlePolish {
+    let Some((current, excerpts)) = seed_title_inputs(state, thread_id).await else {
+        return TitlePolish::Consumed;
     };
+    if excerpts.is_empty() {
+        return TitlePolish::Deferred;
+    }
     let mut named = None;
-    if !excerpts.is_empty() && enabled(state) {
+    if enabled(state) {
         match state.utility_model.resolve(UtilityTask::CoordinatorThread) {
             Ok(call) => {
                 match classifier::refine_title(&call, &UtilityAttribution::unattributed(), &current, &excerpts).await {
                     Ok(title) => named = Some(title),
                     Err(err) => {
-                        tracing::warn!(%err, thread = %thread.id, "pre-publish thread naming failed; using fallback")
+                        tracing::warn!(%err, thread = %thread_id, "coordinator title polish failed; using fallback")
                     }
                 }
             }
             Err(err) => {
-                tracing::debug!(%err, thread = %thread.id, "pre-publish thread naming: no utility-model credential; using fallback")
+                tracing::debug!(%err, thread = %thread_id, "coordinator title polish: no utility-model credential; using fallback")
             }
         }
     }
@@ -714,44 +711,14 @@ pub(super) async fn name_before_publish(
         Some(title) if !title.trim().is_empty() => (title, "utility_refined"),
         _ => (current, "work_item"),
     };
-    match store_seed_title(state, &thread.id, title, source).await {
-        Ok(Some(updated)) => updated,
-        _ => thread,
-    }
-}
-
-async fn refine_title(state: &Arc<ServerState>, thread_id: &str) -> TitlePolish {
-    let Some((title, excerpts)) = seed_title_inputs(state, thread_id).await else {
-        return TitlePolish::Consumed;
-    };
-    if excerpts.is_empty() {
-        return TitlePolish::Deferred;
-    }
-    let call = match state.utility_model.resolve(UtilityTask::CoordinatorThread) {
-        Ok(call) => call,
-        Err(err) => {
-            tracing::debug!(%err, thread = %thread_id, "coordinator title polish: no utility-model credential; keeping seed title");
-            return TitlePolish::Deferred;
-        }
-    };
-    let refined = match classifier::refine_title(&call, &UtilityAttribution::unattributed(), &title, &excerpts).await {
-        Ok(refined) => refined,
-        Err(err) => {
-            tracing::warn!(%err, thread = %thread_id, "coordinator title polish failed; keeping seed title");
-            return TitlePolish::Consumed;
-        }
-    };
-    if !enabled(state) {
-        return TitlePolish::Deferred;
-    }
-    match store_seed_title(state, thread_id, refined, "utility_refined").await {
+    match store_seed_title(state, thread_id, title, source).await {
         Ok(Some(thread)) => {
             coordinator_threads::publish(state, vec![thread], Vec::new()).await;
             TitlePolish::Consumed
         }
         Ok(None) => TitlePolish::Consumed,
         Err(err) => {
-            tracing::warn!(?err, thread = %thread_id, "could not store refined thread title");
+            tracing::warn!(?err, thread = %thread_id, "could not store settled thread title");
             TitlePolish::Deferred
         }
     }

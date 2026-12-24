@@ -372,10 +372,8 @@ fn a_human_question_promotes_a_latent_filing_but_gatekeeper_questions_do_not() {
         .unwrap();
     let changed = reconcile_work(&db, std::slice::from_ref(&task.id), 301).unwrap();
     assert_eq!(changed.threads[0].creation_trigger, Trigger::Followup);
-    // The filing turn's owner excerpt names the thread; the work item is only
-    // the fallback.
-    assert_eq!(changed.threads[0].title, "investigation");
-    assert_eq!(changed.threads[0].title_source, "topic");
+    assert_eq!(changed.threads[0].title, "Queued investigation");
+    assert_eq!(changed.threads[0].title_source, "seed");
     assert!(changed.threads[0].status_line.starts_with("Needs attention"));
     assert_eq!(changed.tags[0].thread_ids, vec![changed.threads[0].id.clone()]);
     assert_eq!(db.pending_coordinator_thread_notices().unwrap().len(), 1);
@@ -1173,7 +1171,7 @@ fn a_work_item_question_falls_back_to_the_item_name_when_the_anchor_has_no_topic
 }
 
 #[test]
-fn work_item_question_names_use_the_full_anchor_operator_line() {
+fn work_item_question_names_start_as_a_seed_with_the_item_name() {
     let (_dir, db, p) = fixture();
     let task = chore(&db, &p, "Queued investigation");
     let (turns, mut snapshot) = history(
@@ -1186,12 +1184,12 @@ fn work_item_question_names_use_the_full_anchor_operator_line() {
     reconcile(&db, "filing", &snapshot, &turns, 200).unwrap();
     open_question(&db, &task);
     let changed = reconcile_work(&db, std::slice::from_ref(&task.id), 300).unwrap();
-    assert_eq!(changed.threads[0].title, "cache");
-    assert_eq!(changed.threads[0].title_source, "topic");
+    assert_eq!(changed.threads[0].title, "Queued investigation");
+    assert_eq!(changed.threads[0].title_source, "seed");
 }
 
 #[test]
-fn work_item_question_names_are_not_cut_at_the_owner_excerpt_cap() {
+fn work_item_question_names_keep_the_full_item_name_regardless_of_excerpt_length() {
     let (_dir, db, p) = fixture();
     let task = chore(&db, &p, "Queued investigation");
     let owner = format!("Cache\n{}", "x".repeat(500));
@@ -1201,6 +1199,6 @@ fn work_item_question_names_are_not_cut_at_the_owner_excerpt_cap() {
     reconcile(&db, "filing", &snapshot, &turns, 200).unwrap();
     open_question(&db, &task);
     let changed = reconcile_work(&db, std::slice::from_ref(&task.id), 300).unwrap();
-    assert_eq!(changed.threads[0].title, "Cache");
-    assert_eq!(changed.threads[0].title_source, "topic");
+    assert_eq!(changed.threads[0].title, "Queued investigation");
+    assert_eq!(changed.threads[0].title_source, "seed");
 }

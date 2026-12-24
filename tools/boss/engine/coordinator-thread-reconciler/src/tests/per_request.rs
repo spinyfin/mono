@@ -230,8 +230,8 @@ fn a_request_filed_in_the_same_turn_is_resolved_and_never_listed() {
     let closed = chat.closed();
     assert_eq!(closed.len(), 1, "{closed:?}");
     assert_eq!(closed[0].status, Status::Resolved);
-    assert_eq!(closed[0].title, "retry to uploads");
-    assert_eq!(closed[0].title_source, "topic");
+    assert_eq!(closed[0].title, "Retry uploads");
+    assert_eq!(closed[0].title_source, "seed");
     assert!(closed[0].links.iter().any(|l| l.target_id == task.id));
     // Nothing published to the app shows it as open.
     assert!(!changes.threads.is_empty());
@@ -323,7 +323,7 @@ fn a_filing_waits_for_an_unanswered_coordinator_question() {
 }
 
 #[test]
-fn a_background_agent_thread_is_named_from_the_owners_words() {
+fn a_background_agent_thread_starts_as_a_seed_for_naming() {
     let mut chat = Chat::new();
     let turn = chat.say(
         "Look into NativeLink worker rollout: skip only when a newer build is healthy",
@@ -333,8 +333,8 @@ fn a_background_agent_thread_is_named_from_the_owners_words() {
     chat.pass();
     let active = chat.active();
     assert_eq!(active.len(), 1, "{active:?}");
-    assert_eq!(active[0].title, "NativeLink worker rollout");
-    assert_eq!(active[0].title_source, "topic");
+    assert_eq!(active[0].title, "Investigate cache");
+    assert_eq!(active[0].title_source, "seed");
 }
 
 #[test]
