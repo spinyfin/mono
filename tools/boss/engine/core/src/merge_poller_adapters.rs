@@ -771,6 +771,23 @@ impl PopulationRequests for CoreSweepHost {
 
 #[async_trait]
 impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
+    async fn reconcile_ci_continuations(
+        &self,
+        work_db: &WorkDb,
+        publisher: &dyn ExecutionPublisher,
+        probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+    ) -> Vec<crate::work::CiContinuation> {
+        let report = DraftPrPublisher::new(work_db, self.merge.draft_github.as_ref())
+            .reconcile_ci_continuations(probes, boss_engine_utils::epoch_time::now_epoch_secs())
+            .await;
+        for (product_id, work_item_id) in report.changed_items {
+            publisher
+                .publish_work_item_changed(&product_id, &work_item_id, "pr_ci_continuation")
+                .await;
+        }
+        report.review_due
+    }
+
     async fn publish_ready_drafts(
         &self,
         work_db: &WorkDb,

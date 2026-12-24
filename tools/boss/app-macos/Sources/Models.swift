@@ -189,6 +189,9 @@ struct WorkTask: Identifiable, Hashable {
     /// (`ci-fix:*` or human-filed). Unrelated review or conflict revisions
     /// leave this `false`. Mirrors `has_in_progress_ci_fix_revision` on the wire.
     var hasInProgressCiFixRevision: Bool = false
+    /// `waiting` or `failed` while a PR delivered ahead of its CI is held for
+    /// required checks. Mirrors `ci_continuation` on the wire.
+    var ciContinuation: String? = nil
     /// `true` when this row's own attachments (or, for a chain-root task, a
     /// direct revision child's own attachments) are non-empty. Derived
     /// projection, not stored. Gates the kanban card's screenshot-viewer

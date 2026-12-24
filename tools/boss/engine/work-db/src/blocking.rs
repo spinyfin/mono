@@ -586,7 +586,8 @@ impl WorkDb {
                     last_status_actor = 'engine',
                     updated_at        = ?3
               WHERE id = ?1
-                AND status = 'in_review'
+                AND (status = 'in_review'
+                     OR (status = 'active' AND id IN (SELECT work_item_id FROM pr_ci_continuations WHERE state != 'released')))
                 AND pr_url = ?2
                 AND deleted_at IS NULL",
             params![work_item_id, pr_url, now],
@@ -962,6 +963,7 @@ impl WorkDb {
                 AND deleted_at IS NULL
                 AND (
                        status = 'in_review'
+                    OR (status = 'active' AND id IN (SELECT work_item_id FROM pr_ci_continuations WHERE state != 'released'))
                     OR (status = 'blocked' AND blocked_reason = 'ci_failure')
                 )",
             params![work_item_id, pr_url, now],
@@ -1000,7 +1002,8 @@ impl WorkDb {
                     last_status_actor  = 'engine',
                     updated_at         = ?5
               WHERE id = ?1
-                AND status = 'in_review'
+                AND (status = 'in_review'
+                     OR (status = 'active' AND id IN (SELECT work_item_id FROM pr_ci_continuations WHERE state != 'released')))
                 AND pr_url = ?2
                 AND deleted_at IS NULL",
             params![work_item_id, pr_url, attempt_id, reason, now],

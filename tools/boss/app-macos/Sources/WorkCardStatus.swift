@@ -325,6 +325,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             case "fail":
                 let repair = resolveCiRepair(task, context: context)
                 let needsAttention = repair.exhausted || repair.stopped
+                let fixStarting = task.ciContinuation == "failed" && task.status == "active"
                 result = Self(
                     id: .ci,
                     tone: needsAttention ? .attention : .pending,
@@ -332,6 +333,7 @@ struct WorkCardStatus: Equatable, Identifiable {
                     summary: repair.repairing ? "CI: failed, repair in progress"
                         : repair.stopped ? "CI: failed, automatic repair stopped"
                         : repair.exhausted ? "CI: failed, automatic repair exhausted"
+                        : fixStarting ? "CI: failed, fix starting"
                         : "CI: failed, repair eligibility unknown; awaiting diagnosis"
                 )
                 if let badge = context.ciFailureBadge {
@@ -726,7 +728,9 @@ struct WorkCardStatus: Equatable, Identifiable {
                 unknown.workerRunID = context.runtime?.executionID
                 return unknown
             }
-            return Self(id: .worker, tone: .neutral, symbol: "person.crop.circle", summary: "Worker: none running")
+            let delivered = task.ciContinuation != nil && task.status == "active"
+            return Self(id: .worker, tone: .neutral, symbol: "person.crop.circle",
+                        summary: delivered ? "Worker: finished; PR delivered" : "Worker: none running")
         }
         let resolving = context.column == .doing
             && task.status == "blocked"

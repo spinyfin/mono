@@ -1,0 +1,187 @@
+//! Carries PRs delivered ahead of their CI to the point where the work may
+//! move on.
+//!
+//! Like draft publication this takes observations a caller already holds and
+//! starts no loop. It only decides what the current head shows; fixing a
+//! failure stays with the CI watch, and admitting the owed review with the
+//! caller.
+
+use std::collections::HashMap;
+
+use anyhow::Result;
+use boss_engine_storage_values::attention_kinds::PR_CI_CONTINUATION_STALLED;
+use boss_observation_contracts::{OpenPrMergeability, PrLifecycleProbe, PrLifecycleState};
+use boss_work_db::{CiContinuation, CiContinuationState};
+
+use crate::github::publication_target;
+use crate::{DraftPrPublisher, RequiredChecks, RequiredContexts, TARGET_READ_TIMEOUT, required_checks};
+
+/// How long a head may sit unsettled, with no run working on it, before a
+/// person is told.
+pub const CI_STALL_SECS: i64 = 2 * 60 * 60;
+
+/// What a pass established.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ContinuationReport {
+    /// Holds whose checks passed and whose review the caller must now admit,
+    /// then mark finished.
+    pub review_due: Vec<CiContinuation>,
+    /// `(product_id, work_item_id)` of items whose card changed.
+    pub changed_items: Vec<(String, String)>,
+}
+
+impl ContinuationReport {
+    fn changed(&mut self, row: &CiContinuation) {
+        self.changed_items
+            .push((row.product_id.clone(), row.work_item_id.clone()));
+    }
+}
+
+impl DraftPrPublisher<'_> {
+    pub async fn reconcile_ci_continuations(
+        &self,
+        probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+        now: i64,
+    ) -> ContinuationReport {
+        let mut report = ContinuationReport::default();
+        match self.db.retire_finished_ci_continuations() {
+            Ok(retired) => {
+                for row in retired {
+                    self.clear_stall(&row, &mut report);
+                    report.changed(&row);
+                }
+            }
+            Err(error) => tracing::warn!(?error, "could not retire finished CI continuations"),
+        }
+        let rows = match self.db.open_ci_continuations() {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(?error, "could not read CI continuations");
+                return report;
+            }
+        };
+        for row in rows {
+            // A parked card gets no reactions; the next pass after an un-park
+            // judges whatever its head shows then.
+            if self.db.is_parked_or_assume_not(&row.work_item_id, "ci continuation") {
+                continue;
+            }
+            let probe = probes.get(&row.pr_url).and_then(|probe| probe.as_ref().ok());
+            if let Err(error) = self.advance_continuation(&row, probe, now, &mut report).await {
+                tracing::warn!(pr_url = %row.pr_url, ?error, "could not advance CI continuation");
+            }
+        }
+        report
+    }
+
+    async fn advance_continuation(
+        &self,
+        row: &CiContinuation,
+        probe: Option<&PrLifecycleProbe>,
+        now: i64,
+        report: &mut ContinuationReport,
+    ) -> Result<()> {
+        if let Some(probe) = probe
+            && let PrLifecycleState::Open(open) = &probe.state
+            && let Some(head) = probe.head_ref_oid.as_deref().filter(|head| !head.is_empty())
+        {
+            let conflicted = open.mergeability == OpenPrMergeability::Conflict;
+            let verdict = self.head_verdict(probe, head, conflicted).await;
+            let observed = match verdict {
+                RequiredChecks::NoneRequired | RequiredChecks::Passed if !conflicted => {
+                    if let Some(released) = self.db.satisfy_ci_continuation(&row.pr_url, head)? {
+                        self.clear_stall(row, report);
+                        report.changed(row);
+                        if released.review_pending {
+                            report.review_due.push(released);
+                        }
+                        return Ok(());
+                    }
+                    Some(CiContinuationState::Waiting)
+                }
+                RequiredChecks::Failed => Some(CiContinuationState::Failed),
+                RequiredChecks::Pending => Some(CiContinuationState::Waiting),
+                // Nothing was learned about an unchanged head.
+                _ => (head != row.head).then_some(CiContinuationState::Waiting),
+            };
+            if let Some(state) = observed
+                && self.db.observe_ci_continuation(&row.pr_url, head, state)?
+            {
+                self.clear_stall(row, report);
+                report.changed(row);
+                return Ok(());
+            }
+        }
+        if row.state != CiContinuationState::Satisfied
+            && now.saturating_sub(row.state_changed_at) >= CI_STALL_SECS
+            && self.db.is_ci_continuation_idle(&row.pr_url)?
+        {
+            self.report_stall(row, report)?;
+        } else {
+            self.clear_stall(row, report);
+        }
+        Ok(())
+    }
+
+    /// What `head` shows. The base branch's rules are read only when the
+    /// observation alone cannot settle it.
+    async fn head_verdict(&self, probe: &PrLifecycleProbe, head: &str, conflicted: bool) -> RequiredChecks {
+        let listed = required_checks(probe.ci_checks.as_ref(), &RequiredContexts::Unknown);
+        if conflicted || listed != RequiredChecks::Unknown {
+            return listed;
+        }
+        let Some(node_id) = probe.node_id.as_deref() else {
+            return RequiredChecks::Unknown;
+        };
+        match tokio::time::timeout(TARGET_READ_TIMEOUT, publication_target(self.github, node_id)).await {
+            Ok(Ok(target)) if target.head == head => required_checks(probe.ci_checks.as_ref(), &target.required),
+            Ok(Ok(_)) => RequiredChecks::Unknown,
+            Ok(Err(error)) => {
+                tracing::warn!(pr_url = %probe.url, ?error, "could not read the required checks");
+                RequiredChecks::Unknown
+            }
+            Err(_) => RequiredChecks::Unknown,
+        }
+    }
+
+    fn report_stall(&self, row: &CiContinuation, report: &mut ContinuationReport) -> Result<()> {
+        if self.has_stall(row)? {
+            return Ok(());
+        }
+        let what = if row.state == CiContinuationState::Failed {
+            "required checks failed and no run is working on a fix"
+        } else {
+            "required checks have not passed and may never have started"
+        };
+        self.db.upsert_refreshing_work_item_attention(
+            &row.work_item_id,
+            PR_CI_CONTINUATION_STALLED,
+            "CI has not finished",
+            &format!(
+                "{}: {what}. Check the pull request's checks on GitHub and rerun them if needed.",
+                row.pr_url
+            ),
+        )?;
+        report.changed(row);
+        Ok(())
+    }
+
+    fn has_stall(&self, row: &CiContinuation) -> Result<bool> {
+        Ok(self
+            .db
+            .list_attention_items_for_work_item(&row.work_item_id)?
+            .iter()
+            .any(|item| item.kind == PR_CI_CONTINUATION_STALLED && item.status == "open"))
+    }
+
+    fn clear_stall(&self, row: &CiContinuation, report: &mut ContinuationReport) {
+        match self
+            .db
+            .resolve_work_item_attention_kind(&row.work_item_id, PR_CI_CONTINUATION_STALLED)
+        {
+            Ok(0) => {}
+            Ok(_) => report.changed(row),
+            Err(error) => tracing::warn!(?error, "could not clear a CI stall attention item"),
+        }
+    }
+}

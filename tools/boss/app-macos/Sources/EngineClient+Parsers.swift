@@ -268,6 +268,7 @@ extension EngineClient {
             inProgressRevisionStatus: StatusReasonSummary.parse(payload["in_progress_revision_status"]),
             blockedStatusSummary: StatusReasonSummary.parse(payload["blocked_status_summary"]),
             hasInProgressCiFixRevision: (payload["has_in_progress_ci_fix_revision"] as? Bool) ?? false,
+            ciContinuation: payload["ci_continuation"] as? String,
             hasAttachments: (payload["has_attachments"] as? Bool) ?? false,
             effortLevel: EffortChipMapping.normalized(payload["effort_level"] as? String),
             reasoning: (payload["reasoning"] as? String)

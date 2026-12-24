@@ -20,10 +20,12 @@ use boss_observation_contracts::{PrLifecycleProbe, PrLifecycleState};
 use boss_work_db::{DraftAttemptFailure, DraftBlocker, DraftClaim, WorkDb};
 
 mod checks;
+mod continuation;
 mod github;
 mod pass;
 
 pub use checks::{RequiredChecks, RequiredContexts, required_checks};
+pub use continuation::{CI_STALL_SECS, ContinuationReport};
 use github::CallError;
 pub use github::{MARK_READY_MUTATION, PR_TARGET_QUERY};
 pub use pass::PassReport;

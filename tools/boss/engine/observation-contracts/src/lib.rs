@@ -10,7 +10,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use boss_github::RequiredCheckFailure;
 use boss_protocol::{Attention, AttentionGroup, ExecutionStatus, WorkExecution};
-use boss_work_db::{LatePrCandidate, PendingMergeCheck, ReviewBatchDispatch, WorkDb};
+use boss_work_db::{CiContinuation, LatePrCandidate, PendingMergeCheck, ReviewBatchDispatch, WorkDb};
 
 /// One slice of GitHub-reported PR lifecycle state, captured by a
 /// single `gh pr view` round-trip. Carries everything the poller's
@@ -924,6 +924,9 @@ pub trait CompletionRequests: Send + Sync {
     /// guide is generated. The default does nothing, so hosts that do not
     /// generate guides need not implement it.
     fn review_guide_ready_from_probe(&self, _root_task_id: &str, _pr_url: &str, _head_sha: &str) {}
+    /// A delivery that was waiting on CI passed it: admit what the completion
+    /// deferred. The default does nothing, leaving the hold for a later pass.
+    async fn release_ci_continuation(&self, _row: &CiContinuation) {}
     /// Whether ready-triggered review-guide generation is enabled for
     /// conflicting PRs whose conflict resolution waits on a human
     /// (`review_guide_conflicting_ready` kill switch).
@@ -1138,6 +1141,10 @@ impl<T: CompletionRequests + ?Sized> CompletionRequests for std::sync::Arc<T> {
 
     fn review_guide_ready_from_probe(&self, root_task_id: &str, pr_url: &str, head_sha: &str) {
         T::review_guide_ready_from_probe(self.as_ref(), root_task_id, pr_url, head_sha);
+    }
+
+    async fn release_ci_continuation(&self, row: &CiContinuation) {
+        T::release_ci_continuation(self.as_ref(), row).await;
     }
 
     fn review_guide_conflicting_ready_enabled(&self) -> bool {

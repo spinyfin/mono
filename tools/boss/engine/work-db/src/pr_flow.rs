@@ -242,6 +242,9 @@ pub struct WorkerPrCompletionExtras<'a> {
     pub review_verdict: Option<ReviewVerdictInput>,
     pub superseded_by_pr: Option<&'a str>,
     pub completion_source: Option<&'a str>,
+    /// Accept the delivery ahead of CI. A PR that is already held is
+    /// re-accepted without it.
+    pub ci_acceptance: Option<crate::CiAcceptance<'a>>,
 }
 
 /// Optional trailing inputs for a worker no-op completion write, grouped
@@ -344,6 +347,7 @@ impl WorkDb {
             review_verdict,
             superseded_by_pr,
             completion_source,
+            ci_acceptance,
         } = extras;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -489,6 +493,25 @@ impl WorkDb {
             merge_evidence::record_in_tx(&tx, &task.id, pr_url, &now)?;
             driver_allocation::sol_selection::record_merge(&tx, &task.id, &now)?;
             family_outcomes::record_merge(&tx, &task.id, &now)?;
+        }
+
+        let ci_acceptance = match ci_acceptance {
+            None if matches!(
+                target,
+                WorkerPrCompletionTarget::PendingReview | WorkerPrCompletionTarget::InReview
+            ) =>
+            {
+                crate::ci_continuation::acceptance_for_held_pr(
+                    &tx,
+                    pr_url,
+                    pr_head_after,
+                    matches!(target, WorkerPrCompletionTarget::PendingReview),
+                )?
+            }
+            explicit => explicit,
+        };
+        if !stale_merge && let Some(acceptance) = ci_acceptance {
+            crate::ci_continuation::accept_in_tx(&tx, &task, execution_id, pr_url, acceptance)?;
         }
 
         let mut pending = PendingEvents::new();
@@ -1554,6 +1577,8 @@ impl WorkDb {
             )
         };
         let upkeep = super::parking::upkeep_eligible_task_sql("t");
+        let held_for_ci = crate::ci_continuation::held_sql("t.id");
+        let root_held_for_ci = crate::ci_continuation::held_sql("roots.cycle_root_id");
         let walk = super::cycle_root_walk_cte(&format!(
             "{status} IN ('active', 'in_review')
                  {seed}
@@ -1586,6 +1611,8 @@ impl WorkDb {
              CROSS JOIN tasks t ON t.id = roots.task_id
              CROSS JOIN products p ON p.id = t.product_id
              WHERE t.dispatch_failed_reason IS NULL
+               AND NOT {held_for_ci}
+               AND NOT {root_held_for_ci}
                AND NOT EXISTS (SELECT 1 FROM tasks stamped_root
                    WHERE stamped_root.id = roots.cycle_root_id
                      AND stamped_root.dispatch_failed_reason IS NOT NULL)

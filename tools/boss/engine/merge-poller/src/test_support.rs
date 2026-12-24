@@ -84,3 +84,38 @@ pub fn open_db_arc() -> (TempDir, Arc<WorkDb>) {
     let (dir, db) = open_db();
     (dir, Arc::new(db))
 }
+
+/// Turn a card into one whose worker delivered `head` of `pr_url` before its CI
+/// finished.
+pub fn hold_for_ci(db: &WorkDb, work_item_id: &str, pr_url: &str, head: &str) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'active', last_status_actor = 'engine' WHERE id = ?1",
+            [work_item_id],
+        )
+        .unwrap();
+    let execution = db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(work_item_id.to_owned())
+                .kind(boss_protocol::ExecutionKind::ChoreImplementation)
+                .status(boss_protocol::ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    db.record_worker_pr_completion_with_extras(
+        &execution.id,
+        pr_url,
+        boss_work_db::WorkerPrCompletionTarget::InReview,
+        boss_work_db::WorkerPrCompletionExtras::builder()
+            .pr_head_after(head)
+            .ci_acceptance(boss_work_db::CiAcceptance {
+                head,
+                review_pending: false,
+            })
+            .build(),
+    )
+    .unwrap()
+    .unwrap();
+}

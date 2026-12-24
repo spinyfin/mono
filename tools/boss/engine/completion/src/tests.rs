@@ -2424,6 +2424,8 @@ impl MergeProbe for FixedMergeabilityProbe {
 #[cfg(test)]
 mod binding_mismatch;
 #[cfg(test)]
+mod ci_continuation;
+#[cfg(test)]
 mod ci_repair_outcomes_tests;
 #[cfg(test)]
 mod conflict_delivery;

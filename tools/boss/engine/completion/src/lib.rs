@@ -150,6 +150,7 @@ pub(crate) use boss_execution_contracts::stub_host_adapter;
 // methods to the same type; the handler struct, shared types, traits, and free
 // helpers stay in this parent module and reach the submodules via `use super`.
 mod attention;
+mod ci_continuation;
 mod conflict_delivery_gate;
 mod contribution_gate;
 mod execution_started;

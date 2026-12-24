@@ -38,6 +38,7 @@ final class WorkCardSnapshotFieldCoverageTests: XCTestCase {
         "inProgressRevisionStatus",
         "blockedStatusSummary",
         "hasInProgressCiFixRevision",
+        "ciContinuation",
         "hasAttachments",
         "sourceAutomationId",
         "autostart",
@@ -586,6 +587,16 @@ final class WorkCardSnapshotFieldCoverageTests: XCTestCase {
                 },
                 mutate: {
                     var t = $0; t.hasInProgressCiFixRevision = true; return t
+                }
+            ),
+            Case(
+                name: "ciContinuation",
+                context: backlog,
+                base: {
+                    Self.makeTask(id: "task_1")
+                },
+                mutate: {
+                    var t = $0; t.ciContinuation = "waiting"; return t
                 }
             ),
             Case(

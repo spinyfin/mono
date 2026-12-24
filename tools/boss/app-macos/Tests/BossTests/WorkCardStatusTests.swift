@@ -411,6 +411,34 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(client.parseTask(payload)?.hasInProgressCiFixRevision, true)
     }
 
+    func testCardHeldForCIReadsAsFinishedWorkerThroughTheWire() throws {
+        let client = EngineClient(socketPath: "/tmp/work-card-status-test.sock")
+        var task = try XCTUnwrap(client.parseTask([
+            "id": "task_ci_wait", "product_id": "prod_1", "kind": "chore", "name": "Card",
+            "description": "", "status": "active", "priority": "medium",
+            "created_at": "2026-12-03", "updated_at": "2026-12-03", "ci_continuation": "waiting",
+            "pr_url": "https://github.com/example/repo/pull/42",
+        ]))
+        let doing = WorkCardSnapshotContext(column: .doing)
+        func caption(_ task: WorkTask, repair: String? = nil) -> String? {
+            WorkCardLiveStatus.resolve(
+                task: task, column: .doing, runtime: nil, liveState: nil, ciRepairStatus: repair)
+        }
+        XCTAssertEqual(caption(task), "Worker finished, CI running")
+        XCTAssertEqual(status(task, .worker, context: doing).summary, "Worker: finished; PR delivered")
+
+        task.ciContinuation = "failed"
+        task.ciRequiredState = "fail"
+        XCTAssertEqual(caption(task), "CI failed, fix starting")
+        XCTAssertEqual(status(task, .ci, context: doing).summary, "CI: failed, fix starting")
+        XCTAssertEqual(caption(task, repair: "abandoned"), "CI failed, automatic repair stopped")
+        task.hasInProgressCiFixRevision = true
+        XCTAssertEqual(caption(task), "CI failed, fix in progress")
+
+        task.status = "blocked"
+        XCTAssertNil(WorkCardLiveStatus.ciContinuationCaption(task: task))
+    }
+
     func testQueuePositionAndCIRejectionBuildsFollowTheEngineStatus() {
         var task = task()
         task.ciRequiredState = "success"

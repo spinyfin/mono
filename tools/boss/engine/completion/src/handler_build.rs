@@ -426,6 +426,10 @@ impl WorkerCompletionHandler {
         pr_url: &str,
         trigger: crate::work::PrSourceCaptureTrigger,
     ) -> Option<tokio::task::JoinHandle<()>> {
+        let waiting_root = self.work_db.review_guide_source_root_for_execution(execution_id);
+        if waiting_root.is_ok_and(|root| self.guide_waits_for_ci(&root)) {
+            return None;
+        }
         let capture = crate::review_guide_capture::reconcile_review_guide_source_for_execution_with_collector(
             self.work_db.clone(),
             self.feature_flags.clone(),
@@ -457,6 +461,13 @@ impl WorkerCompletionHandler {
         }))
     }
 
+    /// A PR waiting on CI is not ready for a review guide.
+    fn guide_waits_for_ci(&self, root_task_id: &str) -> bool {
+        self.work_db
+            .ci_continuation_blocks_review(root_task_id)
+            .unwrap_or(false)
+    }
+
     /// Queue a source capture from the merge poller's successful, already
     /// current probe without issuing a second endpoint observation.
     pub(crate) fn reconcile_review_guide_source_from_probe(
@@ -466,6 +477,9 @@ impl WorkerCompletionHandler {
         observed: boss_pr_review_sources::PinnedComparison,
         observation_sequence: i64,
     ) {
+        if self.guide_waits_for_ci(root_task_id) {
+            return;
+        }
         let capture = crate::review_guide_capture::reconcile_review_guide_source_with_collector(
             self.work_db.clone(),
             self.feature_flags.clone(),
@@ -496,6 +510,9 @@ impl WorkerCompletionHandler {
     /// is generated (see
     /// [`crate::review_guide_capture::enqueue_review_guide_when_ready`]).
     pub(crate) fn review_guide_ready_from_probe(&self, root_task_id: &str, pr_url: &str, head_sha: &str) {
+        if self.guide_waits_for_ci(root_task_id) {
+            return;
+        }
         let admitted = crate::review_guide_capture::enqueue_review_guide_when_ready(
             &self.work_db,
             &self.feature_flags,
@@ -782,6 +799,10 @@ impl CompletionRequests for WorkerCompletionHandler {
         observed_generation: Option<i64>,
     ) {
         WorkerCompletionHandler::reconcile_observed_head_review(self, root, pr_url, head, observed_generation).await;
+    }
+
+    async fn release_ci_continuation(&self, row: &crate::work::CiContinuation) {
+        WorkerCompletionHandler::release_ci_continuation(self, row).await;
     }
 
     fn speculative_conflict_prediction_enabled(&self) -> bool {
