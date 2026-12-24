@@ -1133,6 +1133,7 @@ impl HostAdapter for SshHostAdapter {
         cube_change_id: Option<&str>,
     ) -> Result<RunOutcome> {
         let host = self.transport.host_id.clone();
+        let mut never_reached = crate::work::ProviderNeverReachedOnDrop::new(&self.work_db, &execution.id);
 
         // 1. Verify the wrapper before any other work — drifted versions
         //    turn into `host_wrapper_push_failed` early so we don't try
@@ -1185,6 +1186,7 @@ impl HostAdapter for SshHostAdapter {
         )
         .await?;
         if let Some(reason) = review_deferral {
+            never_reached.disarm();
             return Ok(self.deferred_review_outcome(execution, reason));
         }
         let remote_socket = remote_events_socket_path(&run_id);
@@ -1315,6 +1317,7 @@ impl HostAdapter for SshHostAdapter {
         // substitute.
         let driver_env = render_remote_driver_env(&driver_spawn_plan.env, &self.feature_flags);
         let remote_events_socket = remote_socket.clone();
+        never_reached.disarm();
         let launch = |command: String| {
             let plan = RemoteSpawnPlan::builder()
                 .run_id(run_id.clone())

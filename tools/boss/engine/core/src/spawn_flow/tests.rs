@@ -138,6 +138,8 @@ impl TmuxSpawnStore for RecordingTmuxStore {
 struct TmuxResponseOverrides {
     fail_command: Option<String>,
     pane_pid_stdout: String,
+    fail_list_sessions: bool,
+    sessions_stdout: String,
 }
 
 #[derive(Default)]
@@ -159,6 +161,8 @@ impl RecordingTmuxRunner {
             response: TmuxResponseOverrides {
                 fail_command: None,
                 pane_pid_stdout: "4242\n".into(),
+                fail_list_sessions: false,
+                sessions_stdout: String::new(),
             },
         }
     }
@@ -187,7 +191,10 @@ impl CommandRunner for RecordingTmuxRunner {
             .iter()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        if self.response.fail_command.as_deref() == args.get(2).map(String::as_str) {
+        let command = args.get(2).map(String::as_str);
+        if self.response.fail_command.as_deref() == command
+            || (self.response.fail_list_sessions && command == Some("list-sessions"))
+        {
             self.calls.lock().unwrap().push(args);
             return Ok(CommandOutput {
                 success: false,
@@ -221,6 +228,7 @@ impl CommandRunner for RecordingTmuxRunner {
                 other => panic!("unexpected tmux set-option: {other:?}, args={args:?}"),
             },
             Some("display-message") => ("pane-pid", self.response.pane_pid_stdout.as_str()),
+            Some("list-sessions") => ("list-sessions", self.response.sessions_stdout.as_str()),
             other => panic!("unexpected tmux command: {other:?}, args={args:?}"),
         };
         self.steps.steps.lock().unwrap().push(step);
@@ -1692,6 +1700,7 @@ async fn extra_env_drops_non_allowlisted_keys() {
 struct DbSpawner {
     inner: StubSpawner,
     db: Arc<crate::work::WorkDb>,
+    abort_err: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -1710,6 +1719,13 @@ impl WorkerSpawner for DbSpawner {
 
     fn work_db(&self) -> Option<&crate::work::WorkDb> {
         Some(&self.db)
+    }
+
+    async fn abort_worker_spawn(&self, _run_id: &str) -> Result<(), String> {
+        match &self.abort_err {
+            Some(reason) => Err(reason.clone()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1735,6 +1751,7 @@ async fn assert_progression_spawn(driver_name: &str) {
         let spawner = DbSpawner {
             inner: ok_spawner_capturing(),
             db: db.clone(),
+            abort_err: None,
         };
         let mut input = sample_input(&workspace, spawner.inner.tmux_runner.clone());
         if driver_name == "codex" {
@@ -1848,7 +1865,7 @@ async fn local_spawn_requires_successfully_persisted_identity() {
 
         let result = start_worker(&spawner, input, StdDuration::from_secs(1)).await;
 
-        assert!(matches!(result, Err(StartWorkerError::Tmux(_))), "{result:?}");
+        assert!(matches!(result, Err(StartWorkerError::TmuxNotStarted(_))), "{result:?}");
         assert_eq!(store.steps(), ["intent"]);
         assert!(
             spawner.tmux_runner.calls().is_empty(),
@@ -1971,7 +1988,7 @@ fn a_late_spawn_does_not_create_a_session_after_the_execution_is_orphaned() {
         .unwrap();
     gate.release();
     let result = spawn_thread.join().expect("spawn thread");
-    assert!(matches!(result, Err(StartWorkerError::Tmux(_))), "{result:?}");
+    assert!(matches!(result, Err(StartWorkerError::TmuxNotStarted(_))), "{result:?}");
     assert!(
         !tmux_runner
             .calls()
@@ -1994,7 +2011,7 @@ async fn tmux_failure_is_an_explicit_local_failure_without_app_fallback() {
         StdDuration::from_secs(1),
     )
     .await;
-    assert!(matches!(result, Err(StartWorkerError::Tmux(_))), "{result:?}");
+    assert!(matches!(result, Err(StartWorkerError::TmuxNotStarted(_))), "{result:?}");
     assert_eq!(
         spawner.spawn_calls.load(Ordering::SeqCst),
         0,
@@ -2304,4 +2321,164 @@ async fn acp_worker_spawn_failure_with_unconfirmed_abort_surfaces_abort_failed_e
     ));
     assert_eq!(err.class(), "acp_worker_abort_failed");
     assert!(spawner.inner.last_request.lock().unwrap().is_none());
+}
+
+fn seed_started_run(db: &crate::work::WorkDb, workspace: &TempDir) -> (String, String) {
+    let product = crate::test_support::create_test_product(db);
+    let chore = crate::test_support::create_test_chore(db, product.id, "never reached");
+    let execution_id = crate::test_support::create_old_execution(db, &chore.id);
+    let (_execution, run) = db
+        .start_execution_run(
+            &execution_id,
+            "worker-1",
+            "repo",
+            "lease",
+            "workspace",
+            workspace.path().to_str().unwrap(),
+        )
+        .unwrap();
+    (execution_id, run.id)
+}
+
+fn finish_failed_run(db: &crate::work::WorkDb, execution_id: &str, run_id: &str) {
+    db.finish_execution_run(
+        boss_protocol::FinishExecutionRunInput::builder()
+            .execution_id(execution_id)
+            .run_id(run_id)
+            .execution_status(boss_protocol::ExecutionStatus::Failed)
+            .run_status("failed")
+            .error_text("spawn failed")
+            .build(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn progress_fidelity_refusal_marks_the_unfinished_run_through_finalization() {
+    use crate::driver::test_support::{StubDriver, stub_descriptor};
+    use crate::driver::{Capability, CapabilitySet};
+
+    let workspace = TempDir::new().unwrap();
+    let db_dir = TempDir::new().unwrap();
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(db_dir.path().join("boss.db")).unwrap());
+    let (execution_id, run_id) = seed_started_run(&db, &workspace);
+    let mut inner = ok_spawner_capturing();
+    let tmux_runner = inner.tmux_runner.clone();
+    inner.canned_response = Err(SendToAppError::NotRegistered);
+    let spawner = DbSpawner {
+        inner,
+        db: db.clone(),
+        abort_err: None,
+    };
+    let mut input = sample_input(&workspace, tmux_runner);
+    input.run_id = execution_id.clone();
+    input.driver = Arc::new(StubDriver::new(
+        stub_descriptor(),
+        CapabilitySet::new([Capability::Spawn]),
+    ));
+
+    let result = start_worker(&spawner, input, StdDuration::from_secs(1)).await;
+    assert!(
+        matches!(
+            result,
+            Err(StartWorkerError::ProgressFidelity(ProgressFidelity::Minimal))
+        ),
+        "got {result:?}"
+    );
+    assert!(
+        db.run_provider_never_reached(&run_id).unwrap(),
+        "progress fidelity is confirmed pre-launch evidence"
+    );
+    finish_failed_run(&db, &execution_id, &run_id);
+    assert!(
+        db.run_provider_never_reached(&run_id).unwrap(),
+        "finish_execution_run must preserve the mark"
+    );
+}
+
+#[tokio::test]
+async fn failed_new_session_with_absent_session_marks_the_unfinished_run() {
+    let workspace = TempDir::new().unwrap();
+    let db_dir = TempDir::new().unwrap();
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(db_dir.path().join("boss.db")).unwrap());
+    let (execution_id, run_id) = seed_started_run(&db, &workspace);
+    let mut inner = ok_spawner_capturing();
+    Arc::get_mut(&mut inner.tmux_runner).unwrap().response.fail_command = Some("new-session".into());
+    let tmux_runner = inner.tmux_runner.clone();
+    let spawner = DbSpawner {
+        inner,
+        db: db.clone(),
+        abort_err: None,
+    };
+    let mut input = sample_input(&workspace, tmux_runner);
+    input.run_id = execution_id.clone();
+
+    let result = start_worker(&spawner, input, StdDuration::from_secs(1)).await;
+    assert!(matches!(result, Err(StartWorkerError::TmuxNotStarted(_))), "{result:?}");
+    finish_failed_run(&db, &execution_id, &run_id);
+    assert!(db.run_provider_never_reached(&run_id).unwrap());
+}
+
+#[tokio::test]
+async fn failed_new_session_that_may_be_live_leaves_the_run_unmarked() {
+    for list_fails in [false, true] {
+        let workspace = TempDir::new().unwrap();
+        let db_dir = TempDir::new().unwrap();
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(db_dir.path().join("boss.db")).unwrap());
+        let (execution_id, run_id) = seed_started_run(&db, &workspace);
+        let mut inner = ok_spawner_capturing();
+        let response = &mut Arc::get_mut(&mut inner.tmux_runner).unwrap().response;
+        response.fail_command = Some("new-session".into());
+        response.fail_list_sessions = list_fails;
+        response.sessions_stdout = "boss-3-run-test\t\n".into();
+        let tmux_runner = inner.tmux_runner.clone();
+        let spawner = DbSpawner {
+            inner,
+            db: db.clone(),
+            abort_err: None,
+        };
+        let mut input = sample_input(&workspace, tmux_runner);
+        input.run_id = execution_id.clone();
+
+        let result = start_worker(&spawner, input, StdDuration::from_secs(1)).await;
+        assert!(matches!(result, Err(StartWorkerError::Tmux(_))), "{result:?}");
+        finish_failed_run(&db, &execution_id, &run_id);
+        assert!(
+            !db.run_provider_never_reached(&run_id).unwrap(),
+            "list_fails={list_fails}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unconfirmed_viewer_abort_does_not_mark_the_run() {
+    let workspace = TempDir::new().unwrap();
+    let db_dir = TempDir::new().unwrap();
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(db_dir.path().join("boss.db")).unwrap());
+    let (execution_id, run_id) = seed_started_run(&db, &workspace);
+    let mut inner = ok_spawner_capturing();
+    inner.canned_response = Ok(EngineToAppResponse::AttachWorkerPane {
+        result: Err(EngineToAppError::SlotBusy {
+            occupying_run_id: Some("live-occupant".into()),
+        }),
+    });
+    let tmux_runner = inner.tmux_runner.clone();
+    let spawner = DbSpawner {
+        inner,
+        db: db.clone(),
+        abort_err: Some("injected tmux teardown failure".into()),
+    };
+    let mut input = sample_input(&workspace, tmux_runner);
+    input.run_id = execution_id.clone();
+
+    let result = start_worker(&spawner, input, StdDuration::from_secs(1)).await;
+    assert!(
+        matches!(result, Err(StartWorkerError::ViewerAbortFailed { .. })),
+        "{result:?}"
+    );
+    finish_failed_run(&db, &execution_id, &run_id);
+    assert!(
+        !db.run_provider_never_reached(&run_id).unwrap(),
+        "an unconfirmed worker abort must stay unmarked"
+    );
 }

@@ -302,6 +302,12 @@ pub enum InputCleanup {
     MayBeLive,
 }
 
+/// Context on a [`perform_remote_launch`] error raised before the wrapper was
+/// run, so no worker can exist. An error without it is ambiguous.
+#[derive(Debug, thiserror::Error)]
+#[error("remote launch failed before the wrapper ran")]
+pub struct BeforeWrapper;
+
 /// Result of [`perform_remote_launch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteLaunchOutcome {
@@ -340,12 +346,16 @@ pub async fn perform_remote_launch(
     engine_events_socket: &str,
 ) -> Result<RemoteLaunchOutcome> {
     // 1. Clear any stale remote socket from a previous run / crash.
-    let _ = exec.run(&["rm", "-f", plan.events_socket_path.as_str()]).await?;
+    let _ = exec
+        .run(&["rm", "-f", plan.events_socket_path.as_str()])
+        .await
+        .map_err(|error| error.context(BeforeWrapper))?;
 
     // 2. Establish the events forward over the master.
     let fwd = exec
         .add_reverse_unix_forward(&plan.events_socket_path, engine_events_socket)
-        .await?;
+        .await
+        .map_err(|error| error.context(BeforeWrapper))?;
     if !fwd.success() {
         return Ok(RemoteLaunchOutcome {
             input_cleanup: InputCleanup::NoProcess,
@@ -838,6 +848,7 @@ mod tests {
         wrapper_exit: i32,
         wrapper_stderr: String,
         fail_forward: bool,
+        forward_transport_error: bool,
         liveness: LivenessStub,
         worker_log: WorkerLogStub,
         /// Contents of `<workspace>/.boss/worker.pid` for pid-less reap.
@@ -856,6 +867,7 @@ mod tests {
                 wrapper_exit,
                 wrapper_stderr: wrapper_stderr.to_owned(),
                 fail_forward: false,
+                forward_transport_error: false,
                 // Default: a spawned worker is alive, so the happy path
                 // exercises the real "alive" branch of the liveness ack.
                 liveness: LivenessStub::Alive,
@@ -864,6 +876,10 @@ mod tests {
                 environ_scan_pids: Vec::new(),
                 cleanup_status: 0,
             }
+        }
+        fn with_forward_transport_error(mut self) -> Self {
+            self.forward_transport_error = true;
+            self
         }
         fn with_failing_cleanup(mut self) -> Self {
             self.cleanup_status = 1;
@@ -1026,6 +1042,9 @@ mod tests {
                 remote: remote_socket.to_owned(),
                 local: local_socket.to_owned(),
             });
+            if self.forward_transport_error {
+                return Err(anyhow!("ssh forward transport failure"));
+            }
             Ok(SshOutput {
                 status: if self.fail_forward { 255 } else { 0 },
                 stdout: String::new(),
@@ -1369,6 +1388,88 @@ mod tests {
             assert!(removed_run_dirs(&exec).is_empty(), "status {status}");
             assert_eq!(db.pending_remote_input_cleanups().unwrap().len(), 1);
         }
+    }
+
+    /// Runs the input lifecycle against a started run, finishes that run as the
+    /// dispatcher does, and reports whether it is marked never-reached.
+    async fn lifecycle_marks_run(exec: FakeExec, fail_stage: bool, interrupt_launch: bool) -> bool {
+        let db = boss_work_db::test_support::open_with_cached_schema(":memory:".into()).unwrap();
+        let product = crate::test_support::create_test_product(&db);
+        let chore = crate::test_support::create_test_chore(&db, product.id, "never reached");
+        let execution_id = crate::test_support::create_old_execution(&db, &chore.id);
+        let (_execution, run) = db
+            .start_execution_run(&execution_id, "worker-1", "repo", "lease", "ws", "/ws")
+            .unwrap();
+        let _ = crate::remote_input_lifecycle::with_input_lifecycle(
+            &exec,
+            &db,
+            "/ws",
+            "input-1",
+            &execution_id,
+            lifecycle_stage(&exec, fail_stage),
+            |command: String| {
+                let mut plan = sample_plan();
+                plan.driver_command = command;
+                let exec = &exec;
+                async move {
+                    if interrupt_launch {
+                        return Err(anyhow!("ssh connection dropped"));
+                    }
+                    perform_remote_launch(exec, &plan, "/tmp/engine.sock").await
+                }
+            },
+        )
+        .await;
+        db.finish_execution_run(
+            boss_protocol::FinishExecutionRunInput::builder()
+                .execution_id(&execution_id)
+                .run_id(&run.id)
+                .execution_status(boss_protocol::ExecutionStatus::Failed)
+                .run_status("failed")
+                .build(),
+        )
+        .unwrap();
+        db.run_provider_never_reached(&run.id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn confirmed_pre_launch_failures_mark_the_run() {
+        assert!(
+            lifecycle_marks_run(FakeExec::new(0, ""), true, false).await,
+            "stage failure"
+        );
+        let mut refused_forward = FakeExec::new(0, "");
+        refused_forward.fail_forward = true;
+        assert!(
+            lifecycle_marks_run(refused_forward, false, false).await,
+            "refused forward"
+        );
+        let forward_error = FakeExec::new(0, "").with_forward_transport_error();
+        assert!(
+            lifecycle_marks_run(forward_error, false, false).await,
+            "forward transport error"
+        );
+        for status in 78..=82 {
+            assert!(
+                lifecycle_marks_run(FakeExec::new(status, ""), false, false).await,
+                "wrapper preflight exit {status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn possibly_launched_workers_leave_the_run_unmarked() {
+        assert!(
+            !lifecycle_marks_run(FakeExec::new(0, ""), false, true).await,
+            "interrupted launch"
+        );
+        assert!(
+            !lifecycle_marks_run(FakeExec::new(255, ""), false, false).await,
+            "may be live"
+        );
+        let died = FakeExec::new(0, "boss-remote-run: starting run_id=run-1 version=eng-x pid=4242\n")
+            .with_liveness(LivenessStub::Dead);
+        assert!(!lifecycle_marks_run(died, false, false).await, "confirmed dead");
     }
 
     #[tokio::test]

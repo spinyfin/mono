@@ -1110,6 +1110,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         // "pane spawned for execution", so a slow spawn names its step.
         let spawn_began = std::time::Instant::now();
         let mut pre_pane = PrePaneTimings::default();
+        let mut never_reached = crate::work::ProviderNeverReachedOnDrop::new(&self.work_db, &execution.id);
         let factory = self
             .server_state
             .get()
@@ -1249,6 +1250,7 @@ impl ExecutionRunner for PaneSpawnRunner {
                 reason = %reason,
                 "pr_review execution deferred before spawn"
             );
+            never_reached.disarm();
             return Ok(RunOutcome {
                 wait_state: RunWaitState::Deferred,
                 result_summary: Some(format!("Review deferred: {reason}")),
@@ -1723,6 +1725,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         )?;
         self.work_db.begin_prompt_confirmation(&execution.id)?;
         let pane_start_began = std::time::Instant::now();
+        never_reached.disarm();
         let started = spawner
             .start_worker(
                 StartWorkerInput::builder()

@@ -1291,6 +1291,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::schema_provider_credits::migrate,
         },
         Migration {
+            id: crate::schema_provider_never_reached::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::schema_provider_never_reached::migrate,
+        },
+        Migration {
             id: "20261127_2230_quota_token_captures".into(),
             legacy_version: None,
             apply: quota_token_captures::migrate,

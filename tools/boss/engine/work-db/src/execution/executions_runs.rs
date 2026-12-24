@@ -2250,8 +2250,8 @@ impl WorkDb {
         tx.execute(
             "INSERT INTO work_runs (
                 id, execution_id, agent_id, status, error_text, result_summary, transcript_path,
-                artifacts_path, created_at, started_at, finished_at
-             ) VALUES (?1, ?2, ?3, 'failed', ?4, NULL, NULL, NULL, ?5, ?5, ?5)",
+                artifacts_path, created_at, started_at, finished_at, provider_never_reached
+             ) VALUES (?1, ?2, ?3, 'failed', ?4, NULL, NULL, NULL, ?5, ?5, ?5, 1)",
             params![run_id, execution_id, agent_id, normalized_error, now],
         )?;
 
