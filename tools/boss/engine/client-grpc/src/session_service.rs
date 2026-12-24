@@ -12,6 +12,7 @@ use tonic::{Request, Response, Status};
 use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerClass};
 use crate::coordinator_service::CoordinatorRuntime;
 use crate::pairing_invite::{self, RemoteEndpoint};
+use crate::stream_gate::RemoteStreamGate;
 
 #[derive(Clone, bon::Builder)]
 #[builder(on(String, into))]
@@ -243,12 +244,7 @@ impl session_service_server::SessionService for Sessions {
             .auth
             .authorize(&mut request, false, false)
             .map_err(|error| *error)?;
-        let mut network = if matches!(caller, CallerIdentity::RemotePairedDevice(_)) {
-            Some(self.auth.network_watch().map_err(|error| *error)?)
-        } else {
-            None
-        };
-        let generation = network.as_ref().map(|rx| rx.borrow().1);
+        let mut gate = RemoteStreamGate::open(&self.auth, caller.clone()).map_err(|error| *error)?;
         self.touch(&caller, None).await.map_err(|error| *error)?;
         let mut status = self.status.clone();
         let mut shutdown = self.shutdown.clone();
@@ -258,16 +254,7 @@ impl session_service_server::SessionService for Sessions {
             let mut first = true;
             loop {
                 if *shutdown.borrow() { break; }
-                if let Some(rx) = &network {
-                    let current = *rx.borrow();
-                    if !current.0 || Some(current.1) != generation {
-                        Err(Status::unavailable("remote client API disabled"))?;
-                    }
-                }
-                if let CallerIdentity::RemotePairedDevice(device) = &caller
-                    && (*device.revocation_rx.borrow() || device.revocation_rx.has_changed().is_err()) {
-                    Err(Status::unauthenticated("device revoked"))?;
-                }
+                gate.check().map_err(|error| *error)?;
                 if first || status.has_changed().unwrap_or(false) {
                     first = false;
                     let snapshot = status.borrow_and_update().clone();
@@ -277,8 +264,7 @@ impl session_service_server::SessionService for Sessions {
                 tokio::select! {
                     biased;
                     _ = shutdown.changed() => break,
-                    _ = async { match &mut network { Some(rx) => { let _ = rx.changed().await; }, None => std::future::pending().await } } => {},
-                    _ = async { match &caller { CallerIdentity::RemotePairedDevice(device) => { let mut rx = device.revocation_rx.clone(); let _ = rx.changed().await; }, _ => std::future::pending().await } } => {},
+                    _ = gate.interrupted() => {},
                     changed = status.changed() => { if changed.is_err() { break; } first = true; },
                 }
             }

@@ -153,36 +153,102 @@ impl BoardRuntime for AppBoardRuntime {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_client_event_forwarder(
-    state: Arc<ServerState>,
-    session_id: String,
+/// Pause before replacing a lost forwarder session, so a session that keeps
+/// being closed cannot spin the loop.
+const FORWARDER_REREGISTER_DELAY: Duration = Duration::from_millis(100);
+
+/// The topic-broker session the forwarder reads engine events from.
+struct ForwarderSession {
+    id: String,
     sink: Arc<SessionSink>,
-    mut closed_rx: tokio::sync::oneshot::Receiver<()>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-    mut watchers: tokio::sync::watch::Receiver<usize>,
-    status_tx: tokio::sync::watch::Sender<EngineStatus>,
-    board_changes_tx: tokio::sync::broadcast::Sender<BoardChange>,
-    mut board_watch_rx: tokio::sync::mpsc::UnboundedReceiver<(String, bool)>,
-) -> tokio::task::JoinHandle<()> {
+    closed_rx: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl ForwarderSession {
+    async fn register(state: &ServerState) -> Self {
+        let id = state.allocate_session_id();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let sink = Arc::new(SessionSink::new(closed_tx, state.metrics.clone()));
+        state.topic_broker.register_session(&id, sink.clone()).await;
+        Self { id, sink, closed_rx }
+    }
+}
+
+/// Feeds `WatchEngineStatus`: how many streams are open, and where to publish.
+struct StatusChannels {
+    watchers: tokio::sync::watch::Receiver<usize>,
+    tx: tokio::sync::watch::Sender<EngineStatus>,
+}
+
+/// Feeds `WatchNavigator`: which products are watched, and where to report changes.
+struct BoardChannels {
+    changes_tx: tokio::sync::broadcast::Sender<BoardChange>,
+    watch_rx: tokio::sync::mpsc::UnboundedReceiver<(String, bool)>,
+}
+
+#[derive(bon::Builder)]
+struct ClientEventForwarder {
+    state: Arc<ServerState>,
+    session: ForwarderSession,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    status: StatusChannels,
+    board: BoardChannels,
+}
+
+fn spawn_client_event_forwarder(forwarder: ClientEventForwarder) -> tokio::task::JoinHandle<()> {
+    let ClientEventForwarder {
+        state,
+        mut session,
+        mut shutdown,
+        status: StatusChannels {
+            mut watchers,
+            tx: status_tx,
+        },
+        board:
+            BoardChannels {
+                changes_tx: board_changes_tx,
+                watch_rx: mut board_watch_rx,
+            },
+    } = forwarder;
     let topics = [TOPIC_ENGINE_HEALTH.to_owned(), TOPIC_WORK_PRODUCTS.to_owned()];
     boss_task_scope::spawn(async move {
         let mut subscribed_status = false;
         let mut watched_products = std::collections::BTreeSet::<String>::new();
+        let mut session_lost = false;
         loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            // The broker can close the session underneath us (for example as a
+            // slow consumer). Open streams outlive it, so replace it.
+            if session_lost {
+                tracing::warn!(session_id = %session.id, "client event forwarder session closed; registering a new one");
+                state.topic_broker.remove_session(&session.id).await;
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(FORWARDER_REREGISTER_DELAY) => {}
+                }
+                session = ForwarderSession::register(&state).await;
+                session_lost = false;
+                // Resubscribed (and the status republished) just below.
+                subscribed_status = false;
+                for product_id in &watched_products {
+                    subscribe_product(&state, &session.id, product_id, &board_changes_tx).await;
+                }
+            }
             let active_status = *watchers.borrow_and_update() > 0;
             if active_status && !subscribed_status {
-                state.topic_broker.subscribe(&session_id, &topics).await;
+                state.topic_broker.subscribe(&session.id, &topics).await;
                 subscribed_status = true;
                 publish_snapshot(&state, &status_tx).await;
             } else if !active_status && subscribed_status {
-                state.topic_broker.unsubscribe(&session_id, &topics).await;
+                state.topic_broker.unsubscribe(&session.id, &topics).await;
                 subscribed_status = false;
             }
             let any_subscribed = subscribed_status || !watched_products.is_empty();
             tokio::select! {
                 _ = shutdown.changed() => break,
-                _ = &mut closed_rx => break,
+                _ = &mut session.closed_rx => session_lost = true,
                 changed = watchers.changed() => {
                     if changed.is_err() { break; }
                 }
@@ -190,24 +256,19 @@ fn spawn_client_event_forwarder(
                     let Some((product_id, active)) = watch_update else {
                         break;
                     };
-                    let topic = [work_product_topic(&product_id)];
                     if active {
                         if watched_products.insert(product_id.clone()) {
-                            state.topic_broker.subscribe(&session_id, &topic).await;
-                            // Emit a catch-up change immediately after subscribing so
-                            // writes landing between the initial snapshot load and
-                            // broker subscription activation are reloaded.
-                            let _ = board_changes_tx.send(BoardChange {
-                                product_id,
-                                revision: state.work_revision.load(Ordering::SeqCst),
-                            });
+                            subscribe_product(&state, &session.id, &product_id, &board_changes_tx).await;
                         }
                     } else if watched_products.remove(&product_id) {
-                        state.topic_broker.unsubscribe(&session_id, &topic).await;
+                        state.topic_broker.unsubscribe(&session.id, &[work_product_topic(&product_id)]).await;
                     }
                 }
-                next = sink.next_laned(), if any_subscribed => {
-                    let Some((_, envelope)) = next else { break; };
+                next = session.sink.next_laned(), if any_subscribed => {
+                    let Some((_, envelope)) = next else {
+                        session_lost = true;
+                        continue;
+                    };
                     match envelope.payload {
                         FrontendEvent::TopicEvent {
                             topic,
@@ -249,8 +310,26 @@ fn spawn_client_event_forwarder(
                 }
             }
         }
-        state.topic_broker.remove_session(&session_id).await;
+        state.topic_broker.remove_session(&session.id).await;
     })
+}
+
+/// Subscribe to a watched product, then report a change so writes landing
+/// between the last snapshot load and the subscription are reloaded.
+async fn subscribe_product(
+    state: &ServerState,
+    session_id: &str,
+    product_id: &str,
+    board_changes_tx: &tokio::sync::broadcast::Sender<BoardChange>,
+) {
+    state
+        .topic_broker
+        .subscribe(session_id, &[work_product_topic(product_id)])
+        .await;
+    let _ = board_changes_tx.send(BoardChange {
+        product_id: product_id.to_owned(),
+        revision: state.work_revision.load(Ordering::SeqCst),
+    });
 }
 
 pub(super) async fn start(
@@ -303,23 +382,20 @@ pub(super) async fn start(
             .build(),
     )
     .await?;
-    let session_id = state.allocate_session_id();
-    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
-    let sink = Arc::new(SessionSink::new(closed_tx, state.metrics.clone()));
-    state.topic_broker.register_session(&session_id, sink.clone()).await;
-    let shutdown = server.subscribe_shutdown();
-    let watchers = server.subscribe_status_watchers();
-    drop(spawn_client_event_forwarder(
-        state,
-        session_id,
-        sink,
-        closed_rx,
-        shutdown,
-        watchers,
-        status_tx,
-        board_changes_tx,
-        board_watch_rx,
-    ));
+    let forwarder = ClientEventForwarder::builder()
+        .session(ForwarderSession::register(&state).await)
+        .shutdown(server.subscribe_shutdown())
+        .status(StatusChannels {
+            watchers: server.subscribe_status_watchers(),
+            tx: status_tx,
+        })
+        .board(BoardChannels {
+            changes_tx: board_changes_tx,
+            watch_rx: board_watch_rx,
+        })
+        .state(state)
+        .build();
+    drop(spawn_client_event_forwarder(forwarder));
     Ok(server)
 }
 
@@ -1114,23 +1190,22 @@ mod board_runtime_tests {
         let (runtime, changes_tx, watch_rx) = test_runtime(&state);
         let mut rx = runtime.subscribe_board_changes();
 
-        let session_id = state.allocate_session_id();
-        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
-        let sink = Arc::new(SessionSink::new(closed_tx, state.metrics.clone()));
-        state.topic_broker.register_session(&session_id, sink.clone()).await;
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let (_watchers_tx, watchers_rx) = tokio::sync::watch::channel(0usize);
         let (status_tx, _status_rx) = tokio::sync::watch::channel(snapshot(&state).await);
+        let session = ForwarderSession::register(&state).await;
+        let sink = session.sink.clone();
         let handle = spawn_client_event_forwarder(
-            state.clone(),
-            session_id,
-            sink,
-            closed_rx,
-            shutdown_rx,
-            watchers_rx,
-            status_tx,
-            changes_tx,
-            watch_rx,
+            ClientEventForwarder::builder()
+                .state(state.clone())
+                .session(session)
+                .shutdown(shutdown_rx)
+                .status(StatusChannels {
+                    watchers: watchers_rx,
+                    tx: status_tx,
+                })
+                .board(BoardChannels { changes_tx, watch_rx })
+                .build(),
         );
 
         // Initial snapshot succeeds for the real product.
@@ -1179,6 +1254,21 @@ mod board_runtime_tests {
             .expect("expected live BoardChange after rewatch")
             .unwrap();
         assert_eq!(rewatch_live.revision, 44);
+
+        // Losing the session registers a new one, resubscribes the watched
+        // product and emits a catch-up change, after which forwarding resumes.
+        sink.shutdown_with_reason(boss_rpc_session_queue::session_end::SessionEndReason::SlowConsumer);
+        let recovered = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("expected catch-up BoardChange after the session was lost")
+            .unwrap();
+        assert_eq!(recovered.product_id, product_id);
+        publish_product_invalidation(&state, &product_id, 45).await;
+        let recovered_live = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("expected live BoardChange on the new session")
+            .unwrap();
+        assert_eq!(recovered_live.revision, 45);
 
         let _ = shutdown_tx.send(true);
         let _ = handle.await;

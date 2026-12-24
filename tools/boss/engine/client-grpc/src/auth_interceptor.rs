@@ -5,6 +5,7 @@ use std::sync::Arc;
 use boss_client_auth::{ClientAuthStore, VerifiedDevice};
 use boss_engine_utils::host::UnixPeerCred;
 use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, FeatureFlagsStore};
+use boss_protocol_client::Validate;
 use boss_protocol_client::negotiate::{WIRE_EPOCH, WIRE_EPOCH_METADATA};
 use tokio::sync::watch;
 use tonic::{Request, Status};
@@ -95,6 +96,21 @@ impl ClientAuthInterceptor {
             return Err(Status::failed_precondition("negotiate and send x-boss-wire-epoch").into());
         }
         request.extensions_mut().insert(caller.clone());
+        Ok(caller)
+    }
+
+    /// Entry check for operator RPCs: authenticate, require operator access,
+    /// validate the request and, for remote callers, require the network API.
+    pub fn authorize_operator<T: Validate>(&self, request: &mut Request<T>) -> Result<CallerIdentity, Box<Status>> {
+        let caller = self.authorize(request, false, false)?;
+        caller.require_operator()?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if matches!(caller, CallerIdentity::RemotePairedDevice(_)) {
+            self.network_watch()?;
+        }
         Ok(caller)
     }
 
