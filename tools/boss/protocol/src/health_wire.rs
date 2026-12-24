@@ -204,6 +204,35 @@ pub struct EngineCondition {
     pub evidence: String,
     /// Recommended handling for coordinators while this condition is active.
     pub recommended_handling: String,
+    /// Whether the engine has decided this condition meets the bar for an
+    /// owner-facing notice (the macOS banner / notification surfaces).
+    ///
+    /// `false` means context only: the condition is rendered on the affected
+    /// work items and in health views the owner opens deliberately, but it
+    /// must not interrupt the owner. The engine owns this decision so the app
+    /// never infers it from prose.
+    #[serde(default)]
+    #[builder(default)]
+    pub owner_action_required: bool,
+    /// Short, engine-authored plain-language handling summary for compact
+    /// surfaces, e.g. `"No action needed — retrying"`.
+    #[serde(default)]
+    #[builder(default)]
+    pub handling_summary: String,
+    /// Affected check names (CI conditions), for the compact one-line notice.
+    #[serde(default)]
+    #[builder(default)]
+    pub checks: Vec<String>,
+    /// Number of distinct PRs affected (CI conditions), for the compact
+    /// one-line notice.
+    #[serde(default)]
+    #[builder(default)]
+    pub affected_pr_count: u32,
+    /// Background coordinator explanation when a coordinator judgement is
+    /// part of the backing evidence. Kept separate from `evidence` so the app
+    /// can put it behind the same disclosure as the detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_explanation: Option<String>,
     /// Engine observations for the closed list of fleet-review conditions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet_evidence: Option<FleetConditionEvidence>,

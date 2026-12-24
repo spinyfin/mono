@@ -140,6 +140,14 @@ struct WorkNavigatorRow: View {
     var model: ChatViewModel? = nil
     @Environment(\.dynamicTypeSize) private var textSize
 
+    private var ciInfraClassifications: [WorkCiFailureClassification] {
+        Self.activeInfrastructure(for: row.task)
+    }
+
+    static func activeInfrastructure(for task: WorkTask) -> [WorkCiFailureClassification] {
+        task.activeCIInfraClassifications
+    }
+
     var body: some View {
         let resolvedAttention = attentionStatuses
         let presentation = NavigatorRowPresentation(
@@ -166,6 +174,10 @@ struct WorkNavigatorRow: View {
                     .lineLimit(1)
                 if textSize.isAccessibilitySize {
                     Text(row.projection.reasonLabel).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                if !ciInfraClassifications.isEmpty {
+                    WorkBoardCardCIInfraRow(classifications: ciInfraClassifications)
+                        .equatable()
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

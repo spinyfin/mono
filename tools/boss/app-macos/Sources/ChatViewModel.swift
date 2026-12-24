@@ -922,6 +922,9 @@ final class ChatViewModel: ObservableObject {
     var gatekeeperDigestPendingGenerationByRequestID: [String: UInt64] = [:]
     var gatekeeperEventPendingByRequestID: [String: String] = [:]
     var pendingGatekeeperDigestRefetchTask: Task<Void, Never>? = nil
+    /// Debounced health re-read after work/CI invalidations so engine-owned
+    /// conditions appear and clear on the banner without a manual refresh.
+    var engineHealthRefreshTask: Task<Void, Never>?
 
     /// Source-specific records requested by selected Activity rows, keyed by
     /// their shared-list attempt id.

@@ -371,6 +371,8 @@ fn ci_stalled_condition(stall: &CiStallState) -> EngineCondition {
     );
     EngineCondition::builder()
         .kind(ConditionKind::CiStalled)
+        .owner_action_required(true)
+        .handling_summary("CI has stopped moving across multiple PRs — inspect provider and runner health")
         .fleet_evidence(boss_protocol::FleetConditionEvidence::CiStalled {
             waiting_pr_urls: stall.waiting_pr_urls.clone(),
             auto_retried_prs: stall.auto_retried_prs,
@@ -810,9 +812,32 @@ pub(super) fn aggregate_conditions(
             .map(|row| format!("{}: {}", row.job_id, row.decision))
             .collect::<Vec<_>>()
             .join(", ");
-        let retry_exhausted = rows
+        let retry_exhausted = rows.iter().any(|row| row.automatic_remedies_exhausted);
+        let fallback_in_progress = rows
             .iter()
             .any(|row| matches!(row.decision.as_str(), "fallback_retry_failed" | "fallback_retry_limit"));
+        // Human-attention design §2, admission rule 2: automatic remedies
+        // must be recorded as exhausted. A retry API failure still permits
+        // automatic CI repair; it is context until that repair is exhausted.
+        let owner_action_required = retry_exhausted;
+        let handling_summary = if retry_exhausted {
+            "Automatic CI repair exhausted — manual intervention required"
+        } else if fallback_in_progress {
+            "No action needed — automatic CI repair fallback in progress"
+        } else {
+            "No action needed — retrying"
+        };
+        let mut coordinator_explanations = Vec::new();
+        for row in &rows {
+            if row.is_coordinator_judgement()
+                && let Some(label) = row.signal_label.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && !coordinator_explanations.iter().any(|existing| existing == label)
+            {
+                coordinator_explanations.push(label.to_owned());
+            }
+        }
+        let coordinator_explanation =
+            (!coordinator_explanations.is_empty()).then(|| coordinator_explanations.join("; "));
         let evidence = format!(
             "{} across {} open PR(s) ({pr_list}) on check(s) {}; decisions: {decisions}{same_host_suffix}{excerpt_suffix}",
             signals.join(", "),
@@ -827,13 +852,20 @@ pub(super) fn aggregate_conditions(
                 .last_seen_epoch_s(last_seen.max(since))
                 .evidence(evidence)
                 .recommended_handling(if retry_exhausted {
-                    "The automatic infrastructure retry failed or its limit is exhausted; no further automatic retry is promised. Inspect the latest job result and allow the engine CI-fix fallback to proceed where appropriate. A manual retry is allowed; escalate for host repair when needed."
+                    "The engine recorded that automatic CI repair exhausted its budget. Inspect the failing checks and repair the host or retry manually."
+                } else if fallback_in_progress {
+                    "The infrastructure retry failed or reached its lineage limit. Allow the automatic CI-fix fallback to proceed; no owner action is needed while repair remains available."
                 } else {
                     "CI failure was classified as infrastructure rather than a code defect. Retry or wait \
                      for the Buildkite job retry — do not fix code, do not dispatch a CI-fix revision for \
                      this check, and do not escalate a retry request to the human unless retries fail \
                      across hosts and host-level repair is required."
                 })
+                .owner_action_required(owner_action_required)
+                .handling_summary(handling_summary)
+                .checks(checks)
+                .affected_pr_count(prs.len() as u32)
+                .maybe_coordinator_explanation(coordinator_explanation)
                 .build(),
         );
     }

@@ -553,6 +553,11 @@ async fn ci_infra_condition_aggregates_by_host_and_honours_kill_switch_flag() {
     assert!(cond.evidence.contains("2 open PR(s)"));
     assert!(cond.evidence.contains("No space left on device"));
     assert!(cond.recommended_handling.contains("do not escalate"));
+    assert!(!cond.owner_action_required);
+    assert_eq!(cond.handling_summary, "No action needed — retrying");
+    assert_eq!(cond.affected_pr_count, 2);
+    assert_eq!(cond.checks, vec!["buildkite/mono/bazel-build-test".to_owned()]);
+    assert_eq!(cond.coordinator_explanation, None);
 
     for decision in ["fallback_retry_failed", "fallback_retry_limit"] {
         state
@@ -570,11 +575,25 @@ async fn ci_infra_condition_aggregates_by_host_and_honours_kill_switch_flag() {
         let conditions = build_current_conditions(&state);
         assert_eq!(conditions.len(), 1);
         assert!(conditions[0].evidence.contains(decision));
-        assert!(conditions[0].recommended_handling.contains("manual retry is allowed"));
-        assert!(conditions[0].recommended_handling.contains("escalate for host repair"));
         assert!(conditions[0].recommended_handling.contains("CI-fix fallback"));
-        assert!(!conditions[0].recommended_handling.contains("do not escalate"));
+        assert!(!conditions[0].owner_action_required);
+        assert_eq!(
+            conditions[0].handling_summary,
+            "No action needed — automatic CI repair fallback in progress"
+        );
     }
+
+    // Only a recorded end to automatic CI repair raises the owner banner.
+    state.work_db.connect().unwrap().execute(
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'ci_failure_exhausted', ci_attempts_used = 3 WHERE id = ?1",
+        rusqlite::params![chore_a.id],
+    ).unwrap();
+    let exhausted = build_current_conditions(&state);
+    assert!(exhausted[0].owner_action_required);
+    assert_eq!(
+        exhausted[0].handling_summary,
+        "Automatic CI repair exhausted — manual intervention required"
+    );
 
     // Kill switch disables both build_current_conditions and EngineHealthReport.conditions.
     state.feature_flags.set(CURRENT_CONDITIONS_FEED_FLAG, false).unwrap();
@@ -600,6 +619,99 @@ async fn ci_infra_condition_aggregates_by_host_and_honours_kill_switch_flag() {
             .unwrap();
     }
     assert!(build_current_conditions(&state).is_empty());
+}
+
+#[test]
+fn old_ci_infra_classifications_do_not_prove_a_fleet_stall() {
+    let tracker = ConditionSinceTracker::default();
+    let now = 1_796_590_000 + 3_600;
+    let created_at = (now - 46 * 60).to_string();
+    let rows: Vec<CiFailureClassification> = (0..3)
+        .map(|index| {
+            CiFailureClassification::builder()
+                .id(format!("cls_{index}"))
+                .work_item_id(format!("wi_{index}"))
+                .pr_url(format!("https://github.com/spinyfin/mono/pull/{}", 4400 + index))
+                .head_sha("sha_live")
+                .check_name("buildkite/mono/bazel-build-test")
+                .job_id(format!("job_{index}"))
+                .host("rascal")
+                .verdict("infra")
+                .decision("retried")
+                .matched_signature("disk_full")
+                .signal_label("disk full")
+                .created_at(created_at.clone())
+                .build()
+        })
+        .collect();
+    let conditions = aggregate_conditions(
+        ConditionInputs {
+            agy_credit_aware: false,
+            claude_credit_aware: false,
+            codex_credit_aware: false,
+            cli_refusals: &BTreeMap::new(),
+            availability: None,
+            exhaustion_entries: &BTreeMap::new(),
+            quota_snapshot: &DriverQuotaSnapshot::default(),
+            spawn_streaks: &[],
+            active_ci_infra: &rows,
+            ci_stall: None,
+            bedrock_throttle: None,
+        },
+        &tracker,
+        now,
+    );
+    assert_eq!(conditions.len(), 1);
+    let cond = &conditions[0];
+    assert_eq!(cond.scope, ConditionScope::Host("rascal".into()));
+    assert_eq!(cond.affected_pr_count, 3);
+    assert!(
+        !cond.owner_action_required,
+        "old classifications do not establish that checks stopped moving after retries"
+    );
+    assert_eq!(cond.handling_summary, "No action needed — retrying");
+}
+
+#[test]
+fn ci_infra_condition_carries_background_coordinator_explanation() {
+    let tracker = ConditionSinceTracker::default();
+    let now = 1_796_590_000;
+    let rows = [CiFailureClassification::builder()
+        .id("cls_bg")
+        .work_item_id("wi_bg")
+        .pr_url("https://github.com/spinyfin/mono/pull/4600")
+        .head_sha("sha_live")
+        .check_name("buildkite/mono/bazel-build-test")
+        .job_id("job_bg")
+        .host("rascal")
+        .verdict("infra")
+        .decision("retried")
+        .matched_signature("bg_coordinator")
+        .signal_label("the host ran out of disk during the Bazel build")
+        .created_at((now - 60).to_string())
+        .build()];
+    let conditions = aggregate_conditions(
+        ConditionInputs {
+            agy_credit_aware: false,
+            claude_credit_aware: false,
+            codex_credit_aware: false,
+            cli_refusals: &BTreeMap::new(),
+            availability: None,
+            exhaustion_entries: &BTreeMap::new(),
+            quota_snapshot: &DriverQuotaSnapshot::default(),
+            spawn_streaks: &[],
+            active_ci_infra: &rows,
+            ci_stall: None,
+            bedrock_throttle: None,
+        },
+        &tracker,
+        now,
+    );
+    assert_eq!(conditions.len(), 1);
+    assert_eq!(
+        conditions[0].coordinator_explanation.as_deref(),
+        Some("the host ran out of disk during the Bazel build")
+    );
 }
 
 #[tokio::test]
@@ -1028,6 +1140,12 @@ async fn ci_stalled_condition_honours_flag_priority_and_clears_when_signal_drops
     let conditions = build_current_conditions(&state);
     assert_eq!(conditions.len(), 2);
     assert_eq!(conditions[0].kind, ConditionKind::CiStalled);
+    assert!(conditions[0].owner_action_required);
+    assert!(
+        conditions[0]
+            .handling_summary
+            .contains("inspect provider and runner health")
+    );
     assert_eq!(conditions[0].scope, ConditionScope::Queue("ci".into()));
     assert_eq!(conditions[0].since_epoch_s, 1_796_590_000);
     assert_eq!(conditions[0].last_seen_epoch_s, 1_796_591_800);

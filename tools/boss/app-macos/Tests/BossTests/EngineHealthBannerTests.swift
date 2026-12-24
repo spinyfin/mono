@@ -11,6 +11,74 @@ import XCTest
 @MainActor
 final class EngineHealthBannerTests: XCTestCase {
 
+    private func infra(decision: String = "retried", host: String? = "build-1",
+                       exhausted: Bool = false) -> WorkCiFailureClassification {
+        WorkCiFailureClassification(id: "infra", checkName: "build", buildId: nil,
+            jobId: "job", host: host, verdict: "infra", decision: decision,
+            matchedSignature: nil, signalLabel: nil, sameHostRetry: false,
+            automaticRemediesExhausted: exhausted, refundedAttemptId: nil, displaySummary: nil)
+    }
+
+    func testInfrastructureRowDistinguishesRetryFallbackAndRepairExhaustion() {
+        XCTAssertEqual(WorkBoardCardCIInfraRow.line(for: infra()),
+            "CI infrastructure on build-1 · build — No action needed — retrying")
+        for decision in ["fallback_retry_failed", "fallback_retry_limit"] {
+            let fallback = infra(decision: decision, host: nil)
+            XCTAssertFalse(fallback.isRetryExhausted)
+            XCTAssertEqual(WorkBoardCardCIInfraRow.line(for: fallback),
+                "CI infrastructure · build — No action needed — automatic CI repair fallback in progress")
+            let exhausted = infra(decision: decision, exhausted: true)
+            XCTAssertTrue(exhausted.isRetryExhausted)
+            XCTAssertEqual(exhausted.handlingLabel, "Automatic CI repair exhausted")
+            XCTAssertEqual(WorkBoardCardCIInfraRow.line(for: exhausted),
+                "CI infrastructure on build-1 · build — Automatic CI repair exhausted")
+        }
+    }
+
+    func testCardAndNavigatorUseActiveProjectionDuringPendingAndClearWithEngine() {
+        var task = WorkTask(id: "item", productID: "product", projectID: nil, kind: "chore",
+            name: "PR", description: "", status: "in_review", priority: "medium", ordinal: nil,
+            prURL: "https://github.com/spinyfin/mono/pull/1", deletedAt: nil, createdAt: "", updatedAt: "")
+        task.ciFailureClassifications = [infra()]
+        task.ciRequiredState = "fail"
+        let context = WorkCardSnapshotContext(column: .review)
+        XCTAssertTrue(WorkCardSnapshot.build(task: task, context: context).ciInfraClassifications.isEmpty)
+        XCTAssertTrue(WorkNavigatorRow.activeInfrastructure(for: task).isEmpty)
+        task.ciRequiredState = "pending"
+        task.activeCIInfraClassifications = [infra()]
+        XCTAssertEqual(WorkCardSnapshot.build(task: task, context: context).ciInfraClassifications, [infra()])
+        XCTAssertEqual(WorkNavigatorRow.activeInfrastructure(for: task), [infra()])
+        task.activeCIInfraClassifications = []
+        XCTAssertTrue(WorkCardSnapshot.build(task: task, context: context).ciInfraClassifications.isEmpty)
+        XCTAssertTrue(WorkNavigatorRow.activeInfrastructure(for: task).isEmpty)
+    }
+
+    func testHealthGroupsHostsInOrderBeforeOtherConditions() {
+        func condition(_ kind: String, _ host: String) -> EngineCondition {
+            EngineCondition(kind: kind, scopeKind: "host", scopeTarget: host,
+                sinceEpochS: 0, lastSeenEpochS: 0, evidence: "", recommendedHandling: "")
+        }
+        let first = condition("ci_infrastructure_failure", "alpha")
+        let second = condition("ci_infrastructure_failure", "beta")
+        let other = condition("ci_stalled", "fleet")
+        let groups = CIHealthView.groups(for: [second, other, first])
+        XCTAssertEqual(groups.map(\.title), [first.scopeBadge, second.scopeBadge, "Other conditions"])
+        XCTAssertEqual(groups.map(\.conditions), [[first], [second], [other]])
+        XCTAssertTrue(CIHealthView.groups(for: []).isEmpty)
+    }
+
+    func testContinuousHealthRefreshRequestsDoNotPostponeFirstRefresh() async throws {
+        let model = makeModel()
+        let recorder = PayloadRecorder()
+        model.outboundRecorder = { recorder.value.append($0) }
+        for _ in 0..<8 {
+            model.scheduleEngineHealthRefresh()
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertTrue(recorder.value.contains { $0["type"] as? String == "get_engine_health" })
+        model.engineHealthRefreshTask?.cancel()
+    }
+
     func testConditionsFeedEnabledStateUpdatesIndependentlyOfEmptyConditions() {
         let model = makeModel()
         XCTAssertFalse(model.engineConditionsEnabled)
@@ -363,6 +431,22 @@ final class EngineHealthBannerTests: XCTestCase {
         XCTAssertTrue(expanded.contains("standard refusal"))
     }
 
+    func testExpandedLabelLocalizesInstantsInIssuesAndConditions() {
+        let issue = Self.streakIssue(title: "stalled", body: "Latest error at 2026-12-14T17:00:00Z")
+        let condition = EngineCondition(
+            kind: "ci_stalled", scopeKind: "fleet", scopeTarget: "ci",
+            sinceEpochS: 0, lastSeenEpochS: 0,
+            evidence: "no change since 2026-12-14T16:00:00Z",
+            recommendedHandling: "last retry 2026-12-14T15:00:00Z",
+            ownerActionRequired: true,
+            coordinatorExplanation: "queue idle since 2026-12-14T14:00:00Z")
+
+        let label = EngineHealthBanner.accessibilityLabel(for: [issue], conditions: [condition])
+
+        XCTAssertFalse(label.contains("2026-12-14T"), label)
+        XCTAssertTrue(label.contains("no change since"), label)
+    }
+
     func testEngineConditionsDecodeAppearAndExpireWithHealthReport() {
         let raw: [String: Any] = [
             "kind": "ci_infrastructure_failure",
@@ -371,6 +455,11 @@ final class EngineHealthBannerTests: XCTestCase {
             "last_seen_epoch_s": 1_796_590_300,
             "evidence": "disk full (disk_full) across 2 open PR(s); latest log: No space left on device",
             "recommended_handling": "Retry or wait for the Buildkite job retry — do not escalate.",
+            "owner_action_required": false,
+            "handling_summary": "No action needed — retrying",
+            "checks": ["buildkite/mono/bazel-build-test"],
+            "affected_pr_count": 2,
+            "coordinator_explanation": "disk full",
         ]
         guard let decoded = EngineCondition.decode(raw) else {
             return XCTFail("expected EngineCondition to decode")
@@ -378,6 +467,11 @@ final class EngineHealthBannerTests: XCTestCase {
         XCTAssertEqual(decoded.kindTitle, "CI Infrastructure Failure")
         XCTAssertEqual(decoded.scopeBadge, "host:rascal")
         XCTAssertTrue(decoded.isErrorSeverity)
+        XCTAssertFalse(decoded.ownerActionRequired)
+        XCTAssertEqual(decoded.handlingSummary, "No action needed — retrying")
+        XCTAssertEqual(decoded.checks, ["buildkite/mono/bazel-build-test"])
+        XCTAssertEqual(decoded.affectedPRCount, 2)
+        XCTAssertEqual(decoded.coordinatorExplanation, "disk full")
 
         let model = makeModel()
         model.applyEventForTest(.engineHealthResult(
@@ -386,13 +480,12 @@ final class EngineHealthBannerTests: XCTestCase {
             conditions: [decoded]
         ))
         XCTAssertEqual(model.engineConditions, [decoded])
+        XCTAssertTrue(model.bannerConditions.isEmpty, "context-only conditions must not interrupt the owner")
 
-        let timing = CurrentConditionsSection.timingPhrase(
-            for: decoded,
-            now: Date(timeIntervalSince1970: 1_796_590_600)
-        )
-        XCTAssertTrue(timing.contains("since"), timing)
-        XCTAssertTrue(timing.contains("last seen"), timing)
+        let compact = decoded.compactLine(now: Date(timeIntervalSince1970: 1_796_590_600))
+        XCTAssertTrue(compact.contains("host:rascal"), compact)
+        XCTAssertTrue(compact.contains("2 PRs"), compact)
+        XCTAssertTrue(compact.contains("since"), compact)
 
         model.applyEventForTest(.engineHealthResult(apiKeyPresent: true, issues: [], conditions: []))
         XCTAssertTrue(model.engineConditions.isEmpty)
@@ -419,12 +512,49 @@ final class EngineHealthBannerTests: XCTestCase {
         let model = makeModel()
         model.applyEventForTest(.engineHealthResult(apiKeyPresent: true, issues: [], conditions: [decoded]))
         XCTAssertEqual(model.engineConditions, [decoded])
-        XCTAssertTrue(model.bannerHealthIssues.isEmpty, "a storm is visible in Settings, not a banner")
+        XCTAssertTrue(model.bannerHealthIssues.isEmpty, "a storm is visible in the operational health view, not a banner")
 
         model.applyEventForTest(.engineHealthResult(apiKeyPresent: true, issues: [], conditions: []))
         XCTAssertTrue(model.engineConditions.isEmpty)
     }
 
+    func testOwnerActionConditionReachesBannerAndClearsWithEngine() {
+        let condition = EngineCondition(
+            kind: "ci_infrastructure_failure",
+            scopeKind: "host",
+            scopeTarget: "gravitas-3",
+            sinceEpochS: 1_796_590_000,
+            lastSeenEpochS: 1_796_590_300,
+            evidence: "disk full across 2 open PRs",
+            recommendedHandling: "Inspect the host.",
+            ownerActionRequired: true,
+            handlingSummary: "Automatic retries exhausted — manual retry or host repair may be needed",
+            checks: ["buildkite/mono/bazel-build-test"],
+            affectedPRCount: 2,
+            coordinatorExplanation: "the host ran out of disk"
+        )
+        let model = makeModel()
+        model.applyEventForTest(.engineHealthResult(
+            apiKeyPresent: true,
+            issues: [],
+            conditions: [condition]
+        ))
+        XCTAssertEqual(model.bannerConditions, [condition])
+        let headline = EngineHealthBanner.headline(for: [], conditions: model.bannerConditions)
+        XCTAssertTrue(headline.contains("host:gravitas-3"), headline)
+        XCTAssertTrue(headline.contains("buildkite/mono/bazel-build-test"), headline)
+        XCTAssertTrue(headline.contains("2 PRs"), headline)
+        XCTAssertTrue(headline.contains("since"), headline)
+        let accessibility = EngineHealthBanner.accessibilityLabel(
+            for: [],
+            conditions: model.bannerConditions
+        )
+        XCTAssertTrue(accessibility.contains("Background coordinator: the host ran out of disk"))
+        XCTAssertTrue(accessibility.contains("Automatic retries exhausted"))
+
+        model.applyEventForTest(.engineHealthResult(apiKeyPresent: true, issues: [], conditions: []))
+        XCTAssertTrue(model.bannerConditions.isEmpty)
+    }
     func testOptionalBoolRejectsNonBoolValues() {
         XCTAssertNil(EngineClient.optionalBool(from: [:], key: "flag"))
         XCTAssertNil(EngineClient.optionalBool(from: ["flag": NSNull()], key: "flag"))

@@ -1599,6 +1599,11 @@ pub struct Task {
     #[builder(default)]
     pub ci_failure_classifications: Vec<CiFailureClassification>,
 
+    /// Active infrastructure context, sharing the conditions feed lifetime rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub active_ci_infra_classifications: Vec<CiFailureClassification>,
+
     /// Engine's current structured view of this work item's PR CI state
     /// (overall state, per-check breakdown, observed head SHA, and
     /// observation timestamp). Derived on single-item reads from existing

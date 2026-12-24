@@ -237,6 +237,8 @@ _BOSS_TESTS_PRINCIPAL_SRCS = [
     # Shard1 and InvalidationRefetchCoalescingTests is in the catch-all.
     "Tests/BossTests/ManualRefetchClock.swift",
     "Tests/BossTests/RevisionBriefCaptureFixture.swift",
+    # WorkCardSnapshotTests and WorkCardLiveStatusTests can be sharded apart.
+    "Tests/BossTests/WorkCardTestFixtures.swift",
 ]
 
 _BOSS_TESTS_INFOPLISTS = ["Tests/BossTests/Info.plist"]

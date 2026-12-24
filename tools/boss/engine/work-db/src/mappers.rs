@@ -394,6 +394,7 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         review_blocked_category: None,
         // Derived; populated after mapping by ci_failure_classifications::attach.
         ci_failure_classifications: Vec::new(),
+        active_ci_infra_classifications: Vec::new(),
         ci_state: None,
         merge_blocking_state: None,
         merge_popover_status: None,

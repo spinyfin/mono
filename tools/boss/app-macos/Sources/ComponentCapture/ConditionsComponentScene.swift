@@ -1,12 +1,12 @@
 import SwiftUI
 
-/// Renders the real Settings `CurrentConditionsSection` with driver credit
-/// conditions shaped like the ones the engine reports.
+/// Renders the real operational health `OperationalConditionRow` with driver
+/// credit conditions shaped like the ones the engine reports.
 @MainActor
 enum ConditionsComponentScene {
     static let scene = ComponentCaptureScene(
         name: "conditions",
-        summary: "Settings current conditions: driver credit state",
+        summary: "Operational health current conditions: driver credit state",
         defaultSize: CGSize(width: 880, height: 480),
         states: ["claude-credits", "agy-credits", "codex-credits", "codex-exhausted"],
         makeView: { context in
@@ -14,7 +14,9 @@ enum ConditionsComponentScene {
                 if context.state?.hasPrefix("codex") == true {
                     codexQuotaRow(funded: context.state == "codex-credits")
                 }
-                CurrentConditionsSection(conditions: [condition(state: context.state)], enabled: true)
+                Section("Current conditions") {
+                    OperationalConditionRow(condition: condition(state: context.state), detailsExpanded: true)
+                }
             }
             .formStyle(.grouped)
             .frame(width: context.size.width, height: context.size.height))

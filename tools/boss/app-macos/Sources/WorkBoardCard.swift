@@ -665,6 +665,10 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 mergeActions: mergeActions
             )
             .equatable()
+            if !snap.ciInfraClassifications.isEmpty {
+                WorkBoardCardCIInfraRow(classifications: snap.ciInfraClassifications)
+                    .equatable()
+            }
             if let skipReason = snap.reviewGuideSkipReason {
                 Text(skipReason)
                     .font(.caption2)
