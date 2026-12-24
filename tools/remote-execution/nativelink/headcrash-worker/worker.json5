@@ -49,7 +49,21 @@
         // Prefixes the worker id, so the hub\'s worker listing and its log say
         // which host a line is about.
         name: "headcrash-",
-        worker_api_endpoint: { uri: "grpc://127.0.0.1:50061" },
+        worker_api_endpoint: {
+          uri: "grpc://127.0.0.1:50061",
+          // The worker sends the hub a keepalive every half of this, and the
+          // hub evicts a worker it has not heard from for worker_timeout_s
+          // (30 s in hub.json5). NativeLink's default; do not raise it
+          // without raising that.
+          timeout: 5,
+          // How the worker notices a connection to the hub that has stopped
+          // answering without closing: a PING every 10 s, and a reconnect
+          // when one goes unanswered for 20 s. The defaults are 30 s and
+          // 20 s, which leaves a worker running actions for up to 50 s for a
+          // hub that evicted it and gave them to someone else after 30.
+          http2_keepalive_interval_s: 10,
+          http2_keepalive_timeout_s: 20,
+        },
         cas_fast_slow_store: "WORKER_FAST_SLOW_STORE",
         upload_action_result: { ac_store: "SHARED_AC" },
         work_directory: "/mnt/ssd/nativelink-linux-worker/v1.8/work",

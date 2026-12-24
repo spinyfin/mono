@@ -14,6 +14,7 @@ workspace="${TEST_SRCDIR:?}/${TEST_WORKSPACE:?}"
 dir="${workspace}/tools/remote-execution"
 hub="${dir}/nativelink/hub.json5"
 worker="${dir}/nativelink/worker-macos.json5"
+linux_worker="${dir}/nativelink/headcrash-worker/worker.json5"
 plist="${dir}/nativelink/com.brianduff.nativelink.plist"
 hub_unit="${dir}/nativelink/nativelink-macos-hub.service"
 health_unit="${dir}/nativelink/nativelink-macos-hub-health.service"
@@ -130,20 +131,35 @@ fi
 # A worker notices a connection that has stopped answering no later than the
 # scheduler evicts a worker it has not heard from. Otherwise it goes on running
 # actions for a scheduler that has already given them to another worker.
-notice=$(($(setting "$worker" http2_keepalive_interval_s) + $(setting "$worker" http2_keepalive_timeout_s)))
 evict="$(setting "$hub" worker_timeout_s)"
-if ((notice > evict)); then
-  fail "the worker notices a dead connection after ${notice}s, later than the hub's worker_timeout_s (${evict}s)"
-fi
+for worker_cfg in "$worker" "$linux_worker"; do
+  worker_name="${worker_cfg#"${dir}/nativelink/"}"
+  interval="$(settings "$worker_cfg" | sed -n -E 's/^http2_keepalive_interval_s: ([0-9]+),$/\1/p')"
+  if [[ ! "$interval" =~ ^[0-9]+$ ]]; then
+    fail "${worker_name} must set http2_keepalive_interval_s exactly once, to a number (found: '${interval}')"
+    interval=""
+  fi
+  ka_timeout="$(settings "$worker_cfg" | sed -n -E 's/^http2_keepalive_timeout_s: ([0-9]+),$/\1/p')"
+  if [[ ! "$ka_timeout" =~ ^[0-9]+$ ]]; then
+    fail "${worker_name} must set http2_keepalive_timeout_s exactly once, to a number (found: '${ka_timeout}')"
+    ka_timeout=""
+  fi
+  if [[ -n "$interval" && -n "$ka_timeout" ]]; then
+    notice=$((interval + ka_timeout))
+    if ((notice > evict)); then
+      fail "${worker_name} notices a dead connection after ${notice}s, later than the hub's worker_timeout_s (${evict}s)"
+    fi
+  fi
 
-# The scheduler waits for several keepalives before it calls a worker silent.
-# The worker sends one every half of worker_api_endpoint.timeout.
-keepalive_timeout="$(settings "$worker" | sed -n -E 's/^timeout: ([0-9]+),$/\1/p')"
-if [[ ! "$keepalive_timeout" =~ ^[0-9]+$ ]]; then
-  fail "worker-macos.json5 must set worker_api_endpoint.timeout to a whole number"
-elif ((evict < 4 * keepalive_timeout)); then
-  fail "worker_timeout_s (${evict}s) is under eight keepalive intervals (timeout ${keepalive_timeout}s, a keepalive every half of it)"
-fi
+  # The scheduler waits for several keepalives before it calls a worker silent.
+  # The worker sends one every half of worker_api_endpoint.timeout.
+  keepalive_timeout="$(settings "$worker_cfg" | sed -n -E 's/^timeout: ([0-9]+),$/\1/p')"
+  if [[ ! "$keepalive_timeout" =~ ^[0-9]+$ ]]; then
+    fail "${worker_name} must set worker_api_endpoint.timeout exactly once, to a number (found: '${keepalive_timeout}')"
+  elif ((evict < 4 * keepalive_timeout)); then
+    fail "worker_timeout_s (${evict}s) is under eight keepalive intervals for ${worker_name} (timeout ${keepalive_timeout}s, a keepalive every half of it)"
+  fi
+done
 
 # ---------------------------------------------------------------------------
 # Every variable a config expands is set by the unit that starts it.
