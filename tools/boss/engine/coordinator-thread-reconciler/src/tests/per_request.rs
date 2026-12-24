@@ -350,7 +350,7 @@ fn a_thread_falls_back_to_the_full_work_item_name() {
         active[0].title,
         "NativeLink worker rollout: skip only when a newer build is healthy"
     );
-    assert_eq!(active[0].title_source, "work_item");
+    assert_eq!(active[0].title_source, "seed");
     assert!(active[0].title.chars().count() > 48);
 }
 

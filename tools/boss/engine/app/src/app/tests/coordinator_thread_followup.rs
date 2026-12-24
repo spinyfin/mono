@@ -1,6 +1,6 @@
 //! Detached follow-up classification and seed-title polish, against a loopback
 //! model endpoint so the real prompt, transport and reply handling run.
-use super::super::coordinator_thread_followup::{PendingTurn, Tracker, Work, run};
+use super::super::coordinator_thread_followup::{PendingTurn, Tracker, Work, name_before_publish, run};
 use super::*;
 use boss_engine_coordinator_chat::{AttributionSnapshot, ImportedHistoryItem, ImportedHistoryTurn, TurnKind, TurnSpan};
 use boss_engine_utility_model::{CallMeter, UtilityCall, UtilityModel, UtilityModelError, UtilityTask};
@@ -524,6 +524,51 @@ async fn keyless_provider_degrades_without_changing_anything() {
         (threads[0].title.as_str(), threads[0].title_source.as_str()),
         ("Explore", "seed")
     );
+}
+
+#[tokio::test]
+async fn new_seed_titles_are_named_from_the_conversation_before_publish() {
+    let server = replying(r#"{"title":"Option B retry policy"}"#).await;
+    let (state, _dir) = state_for(&server);
+    let product = product(&state);
+    let turn = SeedTurn::new(1, "Yes, go with option B", "I will use option B.");
+    seed_history(&state, &product, std::slice::from_ref(&turn));
+    let thread = save_thread(&state, &product, "thr_seed", "Retry uploads", Trigger::WorkItem);
+    state
+        .work_db
+        .tag_coordinator_thread_turn("thr_seed", &turn_uid(1), "engine_turn", BASE_MS)
+        .unwrap();
+
+    let named = name_before_publish(&state, thread).await;
+
+    assert_eq!(named.title, "Option B retry policy");
+    assert_eq!(named.title_source, "utility_refined");
+    let stored = state.work_db.get_coordinator_thread("thr_seed").unwrap().unwrap();
+    assert_eq!(stored.title, "Option B retry policy");
+    assert_eq!(stored.title_source, "utility_refined");
+    assert_eq!(server.calls(), 1);
+    assert!(server.prompt(0).contains("Yes, go with option B"));
+}
+
+#[tokio::test]
+async fn new_seed_titles_fall_back_to_the_work_item_name_without_a_model_credential() {
+    let (state, _dir) = state_with(Arc::new(KeylessModel));
+    let product = product(&state);
+    let turn = SeedTurn::new(1, "Sounds good, go ahead", "Starting.");
+    seed_history(&state, &product, std::slice::from_ref(&turn));
+    let thread = save_thread(&state, &product, "thr_seed", "Retry uploads", Trigger::WorkItem);
+    state
+        .work_db
+        .tag_coordinator_thread_turn("thr_seed", &turn_uid(1), "engine_turn", BASE_MS)
+        .unwrap();
+
+    let named = name_before_publish(&state, thread).await;
+
+    assert_eq!(named.title, "Retry uploads");
+    assert_eq!(named.title_source, "work_item");
+    let stored = state.work_db.get_coordinator_thread("thr_seed").unwrap().unwrap();
+    assert_eq!(stored.title, "Retry uploads");
+    assert_eq!(stored.title_source, "work_item");
 }
 
 #[tokio::test]

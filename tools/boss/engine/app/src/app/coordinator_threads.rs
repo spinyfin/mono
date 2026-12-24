@@ -48,8 +48,17 @@ pub(super) async fn publish_changes(state: &ServerState, changes: Changes) {
 }
 
 /// An empty push still tells clients whether threads are enabled.
-async fn push(state: &ServerState, changes: Changes) {
+async fn push(state: &ServerState, mut changes: Changes) {
     let threads_enabled = enabled(state);
+    if threads_enabled {
+        // A new thread is named before it is first shown, so the app never
+        // displays a placeholder it would immediately replace.
+        for thread in &mut changes.threads {
+            if thread.title_source == "seed" {
+                *thread = coordinator_thread_followup::name_before_publish(state, thread.clone()).await;
+            }
+        }
+    }
     let generation = state
         .coordinator
         .chat

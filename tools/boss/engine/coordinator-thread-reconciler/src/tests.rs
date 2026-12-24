@@ -1169,5 +1169,38 @@ fn a_work_item_question_falls_back_to_the_item_name_when_the_anchor_has_no_topic
     open_question(&db, &task);
     let changed = reconcile_work(&db, std::slice::from_ref(&task.id), 300).unwrap();
     assert_eq!(changed.threads[0].title, "Queued investigation");
-    assert_eq!(changed.threads[0].title_source, "work_item");
+    assert_eq!(changed.threads[0].title_source, "seed");
+}
+
+#[test]
+fn work_item_question_names_use_the_full_anchor_operator_line() {
+    let (_dir, db, p) = fixture();
+    let task = chore(&db, &p, "Queued investigation");
+    let (turns, mut snapshot) = history(
+        &db,
+        "filing",
+        &p,
+        "Investigate the cache\nA second line that must not join the name",
+    );
+    rpc(&db, "filing", &mut snapshot, &task, false, true);
+    reconcile(&db, "filing", &snapshot, &turns, 200).unwrap();
+    open_question(&db, &task);
+    let changed = reconcile_work(&db, std::slice::from_ref(&task.id), 300).unwrap();
+    assert_eq!(changed.threads[0].title, "cache");
+    assert_eq!(changed.threads[0].title_source, "topic");
+}
+
+#[test]
+fn work_item_question_names_are_not_cut_at_the_owner_excerpt_cap() {
+    let (_dir, db, p) = fixture();
+    let task = chore(&db, &p, "Queued investigation");
+    let owner = format!("Cache\n{}", "x".repeat(500));
+    let (turns, mut snapshot) = history(&db, "filing", &p, &owner);
+    assert!(turns[0].owner_excerpt.chars().count() <= 400);
+    rpc(&db, "filing", &mut snapshot, &task, false, true);
+    reconcile(&db, "filing", &snapshot, &turns, 200).unwrap();
+    open_question(&db, &task);
+    let changed = reconcile_work(&db, std::slice::from_ref(&task.id), 300).unwrap();
+    assert_eq!(changed.threads[0].title, "Cache");
+    assert_eq!(changed.threads[0].title_source, "topic");
 }

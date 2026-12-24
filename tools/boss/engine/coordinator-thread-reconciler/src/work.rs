@@ -34,11 +34,12 @@ pub fn reconcile_work_with_notice_policy(
             if !anchors.is_empty() {
                 // The question may only be visible after the work item was
                 // filed. Name the thread from the owner turn that filed it,
-                // keeping the work-item name as the fallback.
+                // keeping the work-item name as the fallback. Use the full
+                // stored operator message: `owner_excerpt` has collapsed line
+                // breaks and may be clipped at the history cap.
                 let owner = anchors
                     .first()
-                    .and_then(|turn| db.coordinator_turn_excerpt(turn).ok().flatten())
-                    .map(|turn| turn.owner_excerpt)
+                    .and_then(|turn| db.coordinator_turn_owner_text(turn).ok())
                     .unwrap_or_default();
                 let seed = entity.seed(
                     &format!("thr_followup_{}", entity.link.target_id),

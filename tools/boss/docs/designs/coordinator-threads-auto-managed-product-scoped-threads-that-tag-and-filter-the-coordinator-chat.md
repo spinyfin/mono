@@ -216,7 +216,7 @@ CREATE TABLE coordinator_threads (
     primary_product_id  TEXT NOT NULL REFERENCES products(id),
     product_source      TEXT NOT NULL,                 -- 'explicit' | 'ambient_selection'
     title               TEXT NOT NULL,
-    title_source        TEXT NOT NULL,                 -- 'seed' | 'topic' | 'work_item' | 'utility_refined' | 'manual'
+    title_source        TEXT NOT NULL,                 -- 'seed' (pending) | 'topic' | 'work_item' | 'utility_refined' | 'manual'
     status_line         TEXT NOT NULL DEFAULT '',
     status              TEXT NOT NULL,                 -- 'active' | 'reported' | 'resolved' | 'closed' | 'expired'
     creation_trigger    TEXT NOT NULL,                 -- 'subagent' | 'work_item' | 'followup' | 'ongoing_effort' | 'manual'
@@ -310,7 +310,7 @@ When a human-initiated root turn completes with no thread attached by Tier 1 (an
 - `attach_existing { thread_ids }` (`confidence >= 0.75`) — attaches natural-language continuations without explicit IDs (for instance, _"Yes, go with option B"_).
 - `promote_followup { prior_turn_uids, linked_work_item_ids, product_id, title, status_line }` (`confidence >= 0.75`, **Trigger 2**) — promotes a follow-up on an earlier one-shot question or batch-filed chore (`creation_trigger = 'followup'`), retroactively tagging `prior_turn_uids` + the current turn. A promoted thread with no filing of its own stays open even if the item it discusses was filed earlier.
 - `promote_ongoing_effort { prior_turn_uids, product_id, title, status_line }` (`confidence >= 0.80`, **Trigger 3b**, sequenced in the ongoing-effort slice) — promotes a sustained pre-project or unlinked technical effort when the current turn + $\ge 2$ prior substantive turns ($\ge 3$ turns total spanning $\ge 30$ minutes or $\ge 2$ sessions) coordinate on the same specific topic.
-- **One-time title refinement:** Polishes leftover generic `'seed'` labels (`"Agent"`, `"Explore"`) once into a short noun phrase from the owner's words (`title_source = 'utility_refined'`), never renaming settled `'topic'`, `'work_item'`, `'utility_refined'`, or `'manual'` titles and degrading cleanly if API credentials are absent. New threads are named from the owner's words (or the full work-item/agent fallback) when they are first shown.
+- **One-time title refinement:** Resolves a pending `'seed'` name before the new thread is first shown, writing a short noun phrase from the owner's words (`title_source = 'utility_refined'`). When there is no credential, no usable exchange, or no noun phrase, it settles the full work-item/agent fallback (`title_source = 'work_item'`). It never renames settled `'topic'`, `'work_item'`, `'utility_refined'`, or `'manual'` titles. New threads are named from the owner's words (or the full work-item/agent fallback) when they are first shown.
 
 #### One topic, one thread
 

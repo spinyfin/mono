@@ -4,6 +4,8 @@
 //! They hold no policy: the engine decides which turns to classify and what to
 //! do with the answer.
 use super::*;
+use anyhow::Context;
+use boss_protocol::{CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageRole};
 
 /// A redacted owner/coordinator exchange from `coordinator_history_turns`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +79,30 @@ impl WorkDb {
             .map_err(Into::into)
     }
 
+    /// The owner's full stored message text for a turn, with line breaks
+    /// intact. `owner_excerpt` is whitespace-collapsed and capped for history
+    /// display, so naming must read the operator message items instead.
+    pub fn coordinator_turn_owner_text(&self, turn_uid: &str) -> Result<String> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT item_json FROM coordinator_history_items
+             WHERE turn_uid = ?1 ORDER BY item_seq ASC, item_uid ASC",
+        )?;
+        let rows = stmt.query_map([turn_uid], |row| row.get::<_, String>(0))?;
+        let mut messages = Vec::new();
+        for row in rows {
+            let json = row?;
+            let item: CoordinatorChatItem = serde_json::from_str(&json)
+                .with_context(|| format!("decoding coordinator_history_items.item_json for turn {turn_uid}"))?;
+            if let CoordinatorChatItemKind::Message(message) = item.kind
+                && message.role == CoordinatorChatMessageRole::Operator
+            {
+                messages.push(message.text);
+            }
+        }
+        Ok(messages.join("\n"))
+    }
+
     /// Exchanges already tagged to a thread, ignoring notices. Newest first
     /// when `newest_first`, oldest first otherwise.
     pub fn coordinator_thread_turn_excerpts(
@@ -107,17 +133,35 @@ impl WorkDb {
         title: &str,
         now_ms: i64,
     ) -> Result<Option<CoordinatorThreadSummary>> {
-        anyhow::ensure!(!title.trim().is_empty(), "refined thread title is required");
+        self.settle_coordinator_thread_seed_title(id, title, "utility_refined", now_ms)
+    }
+
+    /// Settle a generic `seed` title exactly once, either with the model's
+    /// noun phrase (`utility_refined`) or with the fallback work-item/agent
+    /// name (`work_item`). Returns `None` when the thread no longer carries a
+    /// seed title, so a settled title is never overwritten.
+    pub fn settle_coordinator_thread_seed_title(
+        &self,
+        id: &str,
+        title: &str,
+        title_source: &str,
+        now_ms: i64,
+    ) -> Result<Option<CoordinatorThreadSummary>> {
+        anyhow::ensure!(!title.trim().is_empty(), "settled thread title is required");
+        anyhow::ensure!(
+            matches!(title_source, "utility_refined" | "work_item"),
+            "seed title must settle as utility_refined or work_item"
+        );
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = canonical_id(&tx, id)?;
         let changed = tx.execute(
-            "UPDATE coordinator_threads SET title=?2, title_source='utility_refined', updated_at=MAX(updated_at,?3)
+            "UPDATE coordinator_threads SET title=?2, title_source=?3, updated_at=MAX(updated_at,?4)
              WHERE id=?1 AND title_source='seed'",
-            params![id, title, now_ms],
+            params![id, title, title_source, now_ms],
         )?;
-        let refined = if changed > 0 { read_thread(&tx, &id)? } else { None };
+        let settled = if changed > 0 { read_thread(&tx, &id)? } else { None };
         tx.commit()?;
-        Ok(refined)
+        Ok(settled)
     }
 }

@@ -743,17 +743,6 @@ fn turning_per_request_off_lets_running_work_hold_a_tracked_thread() {
     assert_eq!(kept.status, Status::Active);
 }
 
-fn record_exchange(db: &WorkDb, turn: &str, operator: bool, asks: bool) {
-    db.connect()
-        .unwrap()
-        .execute(
-            "INSERT INTO coordinator_turn_exchanges VALUES (?1,?2,?3)
-             ON CONFLICT(turn_uid) DO UPDATE SET operator=excluded.operator,asks=excluded.asks",
-            params![turn, operator, asks],
-        )
-        .unwrap();
-}
-
 fn move_turn_to(db: &WorkDb, turn: &str, started_at: i64) {
     db.connect()
         .unwrap()
@@ -801,12 +790,14 @@ fn listing_orders_waiting_running_unread_read_and_closed_threads() {
 
     history_of(&db, "question", 2);
     move_turn_to(&db, "question:turn", 150);
-    record_exchange(&db, "question:turn", false, true);
+    db.record_coordinator_turn_exchange("question:turn", false, true)
+        .unwrap();
     db.tag_coordinator_thread_turn("waiting", "question:turn", "engine_turn", 160)
         .unwrap();
     history_of(&db, "notice_only", 2);
     move_turn_to(&db, "notice_only:turn", 175);
-    record_exchange(&db, "notice_only:turn", false, true);
+    db.record_coordinator_turn_exchange("notice_only:turn", false, true)
+        .unwrap();
     db.tag_coordinator_thread_turn("notice", "notice_only:turn", "engine_notice", 180)
         .unwrap();
 
@@ -856,7 +847,8 @@ fn an_incomplete_owner_turn_clears_waiting_without_resolving_the_thread() {
     db.save_coordinator_thread(&thread("thr", &product.id)).unwrap();
     history_of(&db, "question", 2);
     move_turn_to(&db, "question:turn", 100);
-    record_exchange(&db, "question:turn", false, true);
+    db.record_coordinator_turn_exchange("question:turn", false, true)
+        .unwrap();
     db.tag_coordinator_thread_turn("thr", "question:turn", "engine_turn", 110)
         .unwrap();
     assert!(db.get_coordinator_thread("thr").unwrap().unwrap().awaiting_owner_reply);
