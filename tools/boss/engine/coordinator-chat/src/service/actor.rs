@@ -45,6 +45,15 @@ use crate::retention::Generation;
 use crate::snapshot::save_snapshot;
 use crate::turns::{ActiveThreadFilter, AttributionSnapshot, ThreadBindings};
 
+/// Identity and payload for one operator send. Routing flags stay as
+/// separate arguments so this stays under the giant-struct field limit.
+pub(super) struct OperatorSend {
+    pub text: String,
+    pub client_message_id: String,
+    pub device_id: String,
+    pub attachments: Vec<crate::ImageSource>,
+}
+
 /// What a handle asks the task to do. Each carries the channel the answer
 /// goes back on.
 pub(super) enum Command {
@@ -73,10 +82,11 @@ pub(super) enum Command {
         queue_only: bool,
         thread_filter: Option<ActiveThreadFilter>,
         on_accept: Box<dyn FnOnce() + Send>,
-        attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
+        attachments: Vec<crate::ImageSource>,
         text: String,
         client_message_id: String,
-        reply: oneshot::Sender<Result<(), ChatError>>,
+        device_id: String,
+        reply: oneshot::Sender<Result<crate::accepted_sends::AcceptedSend, ChatError>>,
     },
     QueueEngine {
         text: String,
@@ -97,6 +107,9 @@ pub(super) enum Command {
         reply: oneshot::Sender<EnginePromptWaitReason>,
     },
     Cancel {
+        reply: oneshot::Sender<Result<CancelOutcome, ChatError>>,
+    },
+    CancelTurn {
         reply: oneshot::Sender<Result<CancelOutcome, ChatError>>,
     },
     AnswerPermission {
@@ -173,6 +186,11 @@ struct PromptWatcher {
 }
 
 /// The conversation and what is needed to extend it.
+struct PermissionWrite {
+    epoch: u64,
+    selected: bool,
+}
+
 #[derive(bon::Builder)]
 struct Conversation {
     #[builder(default)]
@@ -183,11 +201,14 @@ struct Conversation {
     /// retried send is answered, not queued twice.
     client_message_ids: HashSet<String>,
     cancelled_client_message_ids: HashSet<String>,
+    /// Device-scoped accepted sends, including receipts that survive recreation.
+    #[builder(default)]
+    accepted_sends: HashMap<(String, String), crate::accepted_sends::AcceptedSend>,
     /// Permission requests this service has already written an answer for
     /// whose echo has not yet cleared them from the reducer, tagged with the
     /// connection epoch that wrote the answer.
     #[builder(default)]
-    answered_permissions: HashMap<String, u64>,
+    answered_permissions: HashMap<String, PermissionWrite>,
     /// Tracked engine prompts awaiting wire dispatch and/or prompt response.
     #[builder(default)]
     prompt_watchers: HashMap<u64, PromptWatcher>,
@@ -284,6 +305,7 @@ pub(super) struct ActorInit {
     pub(super) intent: IntentLog,
     pub(super) client_message_ids: HashSet<String>,
     pub(super) cancelled_client_message_ids: HashSet<String>,
+    pub(super) accepted_sends: HashMap<(String, String), crate::accepted_sends::AcceptedSend>,
     pub(super) commands: mpsc::Receiver<Command>,
     pub(super) pushes: broadcast::Sender<ChatPush>,
     pub(super) status: watch::Sender<ConnectionStatus>,
@@ -307,6 +329,7 @@ impl Actor {
                 .intent(init.intent)
                 .client_message_ids(init.client_message_ids)
                 .cancelled_client_message_ids(init.cancelled_client_message_ids)
+                .accepted_sends(init.accepted_sends)
                 .build(),
             publish: Publishing {
                 pushes: init.pushes,
@@ -442,13 +465,17 @@ impl Actor {
                 attachments,
                 text,
                 client_message_id,
+                device_id,
                 reply,
             } => {
                 let _ = reply.send(
                     self.send_operator(
-                        text,
-                        client_message_id,
-                        attachments,
+                        OperatorSend {
+                            text,
+                            client_message_id,
+                            device_id,
+                            attachments,
+                        },
                         thread_filter,
                         queue_only,
                         on_accept,
@@ -493,6 +520,9 @@ impl Actor {
                         let _ = reply.send(result);
                     }
                 }
+            }
+            Command::CancelTurn { reply } => {
+                let _ = reply.send(self.cancel_turn().await);
             }
             Command::AnswerPermission {
                 request_id,
@@ -550,13 +580,17 @@ impl Actor {
     /// is what survives a restart, before the caller hears it was accepted.
     async fn send_operator(
         &mut self,
-        text: String,
-        client_message_id: String,
-        attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
+        send: OperatorSend,
         thread_filter: Option<ActiveThreadFilter>,
         queue_only: bool,
         on_accept: Box<dyn FnOnce() + Send>,
-    ) -> Result<(), ChatError> {
+    ) -> Result<crate::accepted_sends::AcceptedSend, ChatError> {
+        let OperatorSend {
+            text,
+            client_message_id,
+            device_id,
+            attachments,
+        } = send;
         if self.upkeep.frozen_for_upgrade {
             return Err(ChatError::Rejected(
                 "the coordinator is upgrading; please retry in a moment".to_owned(),
@@ -568,15 +602,33 @@ impl Actor {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(ChatError::Rejected("the message is empty".to_owned()));
         }
-        // A retry of a send that was already accepted.
-        if self.convo.client_message_ids.contains(&client_message_id) {
-            return Ok(());
+        let digest =
+            crate::accepted_sends::payload_digest(&text, &attachments, &self.wiring.generation).unwrap_or_default();
+        let key = (device_id.clone(), client_message_id.clone());
+        if let Some(existing) = self.convo.accepted_sends.get(&key)
+            && (self.wiring.tuning.strict_send_idempotency.enabled()
+                || existing.generation_id == self.wiring.generation.id())
+        {
+            if self.wiring.tuning.strict_send_idempotency.enabled()
+                && !existing.digest.is_empty()
+                && !digest.is_empty()
+                && existing.digest != digest
+            {
+                return Err(ChatError::AlreadyExists(
+                    "client_message_id already used with different content".to_owned(),
+                ));
+            }
+            let accepted = existing.clone();
+            if let Some(path) = crate::accepted_sends::store_path(&self.wiring.generation) {
+                let _ = crate::accepted_sends::append(&path, existing);
+            }
+            return Ok(accepted);
         }
         let generation = self.wiring.generation.clone();
         let intent_id = self.convo.intent.next_intent_id();
         let image_text = text.clone();
         let images = tokio::task::spawn_blocking(move || {
-            crate::images::store(&generation, intent_id, &attachments, &image_text)
+            crate::images::store_sources(&generation, intent_id, &attachments, &image_text)
         })
         .await
         .map_err(|error| ChatError::Storage(error.to_string()))?
@@ -592,14 +644,55 @@ impl Actor {
                 queue_only,
             )
             .map_err(|error| {
-                crate::images::remove(&self.wiring.generation, &images);
+                crate::images::remove_intent_images(&self.wiring.generation, intent_id);
                 self.storage_failed(&error)
             })?;
+        let message_id = match &record.kind {
+            crate::intent::IntentRecordKind::Queued {
+                message_id: Some(id), ..
+            } => id.clone(),
+            _ => {
+                return Err(ChatError::Storage(
+                    "queued operator record missing message_id".to_owned(),
+                ));
+            }
+        };
+        let accepted = crate::accepted_sends::AcceptedSend {
+            device_id,
+            generation_id: self.wiring.generation.id().to_owned(),
+            client_message_id: client_message_id.clone(),
+            digest,
+            message_id,
+        };
+        if let Some(path) = crate::accepted_sends::store_path(&self.wiring.generation)
+            && let Err(error) = crate::accepted_sends::append(&path, &accepted)
+        {
+            tracing::warn!(%error, "could not persist accepted send receipt");
+        }
+        self.convo.accepted_sends.insert(key, accepted.clone());
         self.convo.client_message_ids.insert(client_message_id);
         on_accept();
         self.convo.reducer.apply_intent_record(&record);
         self.dispatch().await;
-        Ok(())
+        Ok(accepted)
+    }
+
+    fn release_accepted_sends(&mut self, client_message_id: &str) {
+        let keys: Vec<_> = self
+            .convo
+            .accepted_sends
+            .keys()
+            .filter(|(_, id)| id == client_message_id)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(mut existing) = self.convo.accepted_sends.remove(&key) {
+                existing.message_id.clear();
+                if let Some(path) = crate::accepted_sends::store_path(&self.wiring.generation) {
+                    let _ = crate::accepted_sends::append(&path, &existing);
+                }
+            }
+        }
     }
 
     async fn queue_engine(&mut self, text: String) -> Result<u64, ChatError> {
@@ -770,6 +863,27 @@ impl Actor {
         })
     }
 
+    async fn cancel_turn(&mut self) -> Result<CancelOutcome, ChatError> {
+        let plan = self.convo.reducer.queue().plan_stop();
+        if !plan.returned_operator_prompts.is_empty() {
+            return Err(ChatError::FailedPrecondition(
+                "queued operator messages would be withdrawn; call StopTurn".to_owned(),
+            ));
+        }
+        self.cancel(Initiator::ClientStop).await
+    }
+
+    fn permission_was_answered(&self, request_id: &str) -> bool {
+        self.convo.reducer.items().iter().rev().any(|item| {
+            matches!(
+                &item.kind,
+                CoordinatorChatItemKind::PermissionRequest(request)
+                    if request.request_id == request_id
+                        && matches!(request.resolution, CoordinatorChatPermissionResolution::Selected { .. })
+            )
+        })
+    }
+
     fn withdraw_operator_prompts_for_stop(
         &mut self,
         prompts: &[crate::queue::QueuedPrompt],
@@ -792,6 +906,7 @@ impl Actor {
                     .any(|pending| pending == id)
                 {
                     self.convo.client_message_ids.remove(id);
+                    self.release_accepted_sends(id);
                 }
             }
             returned.push(ReturnedDraft {
@@ -876,9 +991,13 @@ impl Actor {
             return Ok(false);
         }
         self.write(&lines::permission_response_line(id, answer)).await?;
-        self.convo
-            .answered_permissions
-            .insert(key, self.link_state.connection_epoch);
+        self.convo.answered_permissions.insert(
+            key,
+            PermissionWrite {
+                epoch: self.link_state.connection_epoch,
+                selected: matches!(answer, PermissionAnswer::Selected(_)),
+            },
+        );
         Ok(true)
     }
 
@@ -924,14 +1043,26 @@ impl Actor {
             .answered_permissions
             .retain(|answered, _| pending.iter().any(|id| id.to_string() == *answered));
         let Some(id) = pending.into_iter().find(|id| id.to_string() == request_id) else {
-            return Err(ChatError::Rejected(format!(
-                "there is no permission request {} waiting for an answer; it may already have been answered or withdrawn",
+            if self.permission_was_answered(request_id) {
+                return Err(ChatError::AlreadyExists(format!(
+                    "permission request {} was already answered",
+                    self.wiring.redactor.redact_str(request_id)
+                )));
+            }
+            return Err(ChatError::FailedPrecondition(format!(
+                "there is no permission request {} waiting for an answer; it may have been cancelled",
                 self.wiring.redactor.redact_str(request_id)
             )));
         };
-        if self.convo.answered_permissions.contains_key(request_id) {
-            return Err(ChatError::Rejected(format!(
-                "permission request {} was already answered",
+        if let Some(write) = self.convo.answered_permissions.get(request_id) {
+            if write.selected {
+                return Err(ChatError::AlreadyExists(format!(
+                    "permission request {} was already answered",
+                    self.wiring.redactor.redact_str(request_id)
+                )));
+            }
+            return Err(ChatError::FailedPrecondition(format!(
+                "there is no permission request {} waiting for an answer; it may have been cancelled",
                 self.wiring.redactor.redact_str(request_id)
             )));
         }
@@ -1088,6 +1219,7 @@ impl Actor {
                     self.convo.reducer.apply_intent_record(&record);
                     if let Some(id) = &prompt.client_message_id {
                         self.convo.client_message_ids.remove(id);
+                        self.release_accepted_sends(id);
                     }
                     returned_to_composer.push(ReturnedDraft {
                         images: crate::images::project(prompt.images(), &self.wiring.redactor),
@@ -1215,6 +1347,19 @@ impl Actor {
                 pending.observe(&record);
             }
             let delta = self.convo.reducer.apply_record(&record);
+            if self.link_state.catch_up.caught_up
+                && let Some(intent_id) = delta.rejected_steering_intent_id
+            {
+                match self.convo.intent.append_requeued(intent_id) {
+                    Ok(requeued) => {
+                        self.convo.reducer.apply_intent_record(&requeued);
+                    }
+                    Err(error) => {
+                        self.storage_failed(&error);
+                        return;
+                    }
+                }
+            }
             if let Some(usage) = self.convo.reducer.state().usage.as_ref() {
                 self.convo.peak_context_tokens = self.convo.peak_context_tokens.max(usage.used);
             }
@@ -1315,7 +1460,7 @@ impl Actor {
         let current_epoch = self.link_state.connection_epoch;
         self.convo
             .answered_permissions
-            .retain(|_, epoch| *epoch >= current_epoch);
+            .retain(|_, write| write.epoch >= current_epoch);
         if let Some(pending) = self.link_state.cancel_pending.take() {
             if self.wiring.tuning.cancellation_gate.enabled() && !pending.may_retry(&self.convo.reducer) {
                 pending.target.log(

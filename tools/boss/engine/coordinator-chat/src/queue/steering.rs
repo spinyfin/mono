@@ -125,7 +125,17 @@ impl TurnQueue {
     }
 
     /// Only the host's takeover fence proves a write never reached the adapter.
-    pub(crate) fn recover_unwritten_steering(&mut self) {
-        self.steering.retain(|attempt| attempt.wire_seq.is_some());
+    pub(crate) fn recover_unwritten_steering(&mut self) -> Vec<QueuedPrompt> {
+        let mut recovered = Vec::new();
+        let mut remaining = Vec::with_capacity(self.steering.len());
+        for attempt in std::mem::take(&mut self.steering) {
+            if attempt.wire_seq.is_some() {
+                remaining.push(attempt);
+            } else {
+                recovered.push(attempt.prompt);
+            }
+        }
+        self.steering = remaining;
+        recovered
     }
 }

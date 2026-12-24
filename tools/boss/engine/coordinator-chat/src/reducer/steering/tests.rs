@@ -49,6 +49,7 @@ impl Scenario {
 
     fn queue(&mut self, id: u64, origin: PromptOrigin) {
         self.intent(IntentRecordKind::Queued {
+            message_id: None,
             intent_id: id,
             origin,
             text: format!("input {id}"),

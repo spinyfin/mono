@@ -189,3 +189,74 @@ async fn withdrawal_racing_turn_completion_never_interrupts_delivery() {
     );
     service.shutdown().await;
 }
+
+#[tokio::test]
+async fn cancelled_prompt_is_not_redelivered_on_retry_after_recreate() {
+    let mut script = session_setup();
+    script.extend([
+        expects(prompt_request(3, "busy")),
+        says(permission_request(0, "tool", "wait")),
+        expects(prompt_request(999, "never sent")),
+    ]);
+    let mut harness = Harness::start(&script, &[]).await;
+    harness.establish_session().await;
+    let mut config = harness.config();
+    config.tuning.strict_send_idempotency = boss_engine_coordinator_chat::turns::RuntimeGate::new(|| true);
+    let service = ChatService::start(config).await.unwrap();
+    wait_live(&service).await;
+    service
+        .send_operator_message("busy".into(), "busy-id".into())
+        .await
+        .unwrap();
+    wait_fetch(&service, "permission", |f| pending_permission(f).is_some()).await;
+    let cancelled = service
+        .send_operator_accepted("cancel me".into(), "cancel-id".into(), vec![], String::new())
+        .await
+        .unwrap();
+    assert_eq!(withdraw(&service, "cancel-id").await.unwrap(), Withdrawal::Withdrawn);
+    service.shutdown().await;
+    let _ = harness.host.kill().await;
+
+    let mut next_script = session_setup();
+    next_script.push(expects(prompt_request(999, "never sent")));
+    let (next_generation, mut next_host, next_socket) = Harness::start_generation_in(
+        harness.dir.path(),
+        "h2.sock",
+        "script2.jsonl",
+        &next_script,
+        &[],
+        "BOSS_AGENT_HOST_TEST_CHILD",
+    )
+    .await;
+    let mut raw = RawClient::connect(&next_socket, 1).await;
+    raw.send(&initialize_request()).await;
+    raw.wait_for_response(1).await;
+    raw.send(&session_new_request()).await;
+    raw.wait_for_response(2).await;
+    drop(raw);
+
+    let mut next_config = ServiceConfig {
+        generation: next_generation,
+        endpoint: HostEndpoint {
+            socket_path: next_socket,
+            peer_pid: i32::try_from(next_host.id().expect("next host running")).unwrap(),
+        },
+        redactor: CredentialRedactor::new(CREDENTIAL),
+        tuning: tuning(),
+    };
+    next_config.tuning.strict_send_idempotency = boss_engine_coordinator_chat::turns::RuntimeGate::new(|| true);
+    let next_service = ChatService::start(next_config).await.unwrap();
+    wait_live(&next_service).await;
+
+    let retry = next_service
+        .send_operator_accepted("cancel me".into(), "cancel-id".into(), vec![], String::new())
+        .await
+        .unwrap();
+    assert_eq!(retry.generation_id, cancelled.generation_id);
+    assert_eq!(retry.message_id, cancelled.message_id);
+    let fetched = next_service.fetch(0).await.unwrap();
+    assert!(messages(&fetched, CoordinatorChatMessageRole::Operator).is_empty());
+
+    next_service.shutdown().await;
+    let _ = next_host.kill().await;
+}

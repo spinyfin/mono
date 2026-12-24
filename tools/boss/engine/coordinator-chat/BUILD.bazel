@@ -17,6 +17,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/client-grpc:__pkg__",
         "//tools/boss/engine/coordinator-thread-reconciler:__pkg__",
         "//tools/boss/engine/coordinator-threads-cli:__pkg__",
         "//tools/boss/engine/coordinator-usage:__pkg__",
@@ -52,6 +53,7 @@ rust_library(
     proc_macro_deps = ["@mono_crates_rs//bon"],
     visibility = [
         "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/client-grpc:__pkg__",
         "//tools/boss/engine/core:__pkg__",
     ],
     deps = [

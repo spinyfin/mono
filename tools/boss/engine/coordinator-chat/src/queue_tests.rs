@@ -5,6 +5,7 @@ use crate::queue::{PromptContent, PromptImageRef, PromptOrigin, QueuedPrompt, Tu
 
 fn prompt(intent_id: u64, origin: PromptOrigin, text: &str) -> QueuedPrompt {
     QueuedPrompt {
+        message_id: None,
         intent_id,
         origin,
         content: PromptContent {

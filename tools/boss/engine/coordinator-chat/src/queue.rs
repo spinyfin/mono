@@ -111,6 +111,9 @@ pub struct PromptContent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct QueuedPrompt {
+    /// Stable projected item id recorded at acceptance.
+    #[serde(default)]
+    pub message_id: Option<String>,
     /// Unique, monotonic identifier assigned when the prompt was recorded in
     /// the generation's intent log.
     pub intent_id: u64,
@@ -636,19 +639,20 @@ impl TurnQueue {
     /// `intent_id` order within their origin group (engine ahead of operator)
     /// so original FIFO order is preserved relative to prompts queued later.
     pub fn recover_unsent_dispatches(&mut self) -> Vec<QueuedPrompt> {
-        self.recover_unwritten_steering();
-        if self.dispatched_awaiting_wire.is_empty() {
-            return Vec::new();
-        }
-        let mut recovered: Vec<QueuedPrompt> = self
-            .dispatched_awaiting_wire
-            .drain(..)
-            .filter(|entry| !entry.withdrawn)
-            .map(|entry| entry.prompt)
-            .collect();
-        recovered.sort_by_key(|prompt| prompt.intent_id);
-        for prompt in &recovered {
-            self.insert_preserving_origin_intent_order(prompt.clone());
+        let mut recovered = self.recover_unwritten_steering();
+        if !self.dispatched_awaiting_wire.is_empty() {
+            let mut sent_recovered: Vec<QueuedPrompt> = self
+                .dispatched_awaiting_wire
+                .drain(..)
+                .filter(|entry| !entry.withdrawn)
+                .map(|entry| entry.prompt)
+                .collect();
+            sent_recovered.sort_by_key(|prompt| prompt.intent_id);
+            for prompt in &sent_recovered {
+                self.insert_preserving_origin_intent_order(prompt.clone());
+            }
+            recovered.extend(sent_recovered);
+            recovered.sort_by_key(|prompt| prompt.intent_id);
         }
         recovered
     }

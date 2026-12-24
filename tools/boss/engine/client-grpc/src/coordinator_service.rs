@@ -1,0 +1,936 @@
+//! Coordinator chat RPCs over a process-local [`CoordinatorRuntime`].
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use boss_engine_coordinator_chat::{
+    ChatPush, ChatService, ConnectionStatus, ImageSource, PromptImageRef, is_safe_image_id,
+};
+use boss_protocol::{CoordinatorChatConnectionState, CoordinatorChatHistoryPage, CoordinatorChatTopicUpdate};
+use boss_protocol_client::{Validate, v1::*};
+use boss_work_db::{CoordinatorHistoryCursor, MAIN_COORDINATOR_INSTANCE_ID};
+use futures::stream::BoxStream;
+use tokio::sync::broadcast;
+use tonic::{Request, Response, Status};
+
+use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerClass};
+use crate::coordinator_mapping::{self as map, prompt_chat_image};
+
+/// One live or listed coordinator instance, as the gRPC layer projects it.
+#[derive(Debug, Clone)]
+pub struct InstanceSnapshot {
+    pub instance_id: String,
+    pub generation_id: String,
+    pub display_name: String,
+    pub state: CoordinatorChatConnectionState,
+}
+
+/// Process-local coordinator registry and history, implemented by the engine app
+/// (and by in-process test doubles). `client-grpc` does not depend on `engine/app`.
+/// Errors are `Box<Status>` so helper/`async_trait` methods stay under clippy's
+/// `result_large_err` limit; tonic handlers unbox at the wire boundary.
+#[async_trait::async_trait]
+pub trait CoordinatorRuntime: Send + Sync {
+    async fn list_instances(&self) -> Result<Vec<InstanceSnapshot>, Box<Status>>;
+    async fn ensure_instance(&self, instance_id: &str) -> Result<InstanceSnapshot, Box<Status>>;
+    async fn live_or_ensure(&self, instance_id: &str) -> Result<ChatService, Box<Status>>;
+    async fn live(&self, instance_id: &str) -> Result<Option<ChatService>, Box<Status>>;
+    /// Read an image from a generation directory without starting a session.
+    async fn read_generation_image(
+        &self,
+        instance_id: &str,
+        generation_id: &str,
+        image_id: &str,
+    ) -> Result<(Vec<u8>, PromptImageRef), Box<Status>>;
+    /// When false, remote `device:<id>` requests route to `main`.
+    fn remote_instances_enabled(&self) -> bool {
+        true
+    }
+    fn route_remote_instance(&self, requested: &str) -> String {
+        requested.to_owned()
+    }
+    async fn recreate(&self, instance_id: &str, expected_generation_id: &str) -> Result<InstanceSnapshot, Box<Status>>;
+    async fn stop_instance(&self, instance_id: &str) -> Result<(), Box<Status>>;
+    async fn list_history(
+        &self,
+        instance_id: Option<&str>,
+        product_id: Option<&str>,
+        page_size: u32,
+        before: Option<&CoordinatorHistoryCursor>,
+    ) -> Result<CoordinatorChatHistoryPage, Box<Status>>;
+}
+
+#[derive(Clone)]
+pub struct Coordinators {
+    pub auth: ClientAuthInterceptor,
+    pub runtime: Option<Arc<dyn CoordinatorRuntime>>,
+    pub shutdown: tokio::sync::watch::Receiver<bool>,
+}
+
+const IMAGE_CHUNK: usize = 64 * 1024;
+const DEVICE_PREFIX: &str = "device:";
+
+enum WatchEvent {
+    Shutdown,
+    Interrupt,
+    Status(Result<(), tokio::sync::watch::error::RecvError>),
+    Push(Result<Box<ChatPush>, broadcast::error::RecvError>),
+}
+
+impl Coordinators {
+    fn runtime(&self) -> Result<&Arc<dyn CoordinatorRuntime>, Box<Status>> {
+        self.runtime
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("coordinator runtime is not configured").into())
+    }
+
+    async fn authorize(&self, request: &mut Request<impl Validate>) -> Result<CallerIdentity, Box<Status>> {
+        let caller = self.auth.authorize(request, false, false)?;
+        caller.require_operator()?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if matches!(caller, CallerIdentity::RemotePairedDevice(_)) {
+            self.auth.network_watch()?;
+        }
+        Ok(caller)
+    }
+
+    async fn live_for(&self, caller: &CallerIdentity, instance_id: &str) -> Result<ChatService, Box<Status>> {
+        let instance_id = self.authorized_instance(caller, instance_id)?;
+        self.runtime()?.live_or_ensure(&instance_id).await
+    }
+
+    async fn require_live(&self, caller: &CallerIdentity, instance_id: &str) -> Result<ChatService, Box<Status>> {
+        let instance_id = self.authorized_instance(caller, instance_id)?;
+        self.runtime()?
+            .live(&instance_id)
+            .await?
+            .ok_or_else(|| Status::failed_precondition("the chat backend is not running").into())
+    }
+
+    fn authorized_instance(&self, caller: &CallerIdentity, requested: &str) -> Result<String, Box<Status>> {
+        let instance_id = resolve_instance_id(caller, requested)?;
+        if matches!(caller, CallerIdentity::RemotePairedDevice(_)) {
+            Ok(self.runtime()?.route_remote_instance(&instance_id))
+        } else {
+            Ok(instance_id)
+        }
+    }
+
+    fn caller_device_id(caller: &CallerIdentity) -> &str {
+        match caller {
+            CallerIdentity::RemotePairedDevice(device) => device.device_id.as_str(),
+            _ => "",
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl coordinator_service_server::CoordinatorService for Coordinators {
+    async fn list_instances(
+        &self,
+        mut request: Request<ListInstancesRequest>,
+    ) -> Result<Response<ListInstancesResponse>, Status> {
+        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let mut instances = self
+            .runtime()
+            .map_err(|error| *error)?
+            .list_instances()
+            .await
+            .map_err(|error| *error)?;
+        if let CallerIdentity::RemotePairedDevice(device) = &caller {
+            let own = format!("{DEVICE_PREFIX}{}", device.device_id);
+            let remote_instances = self.runtime().map_err(|error| *error)?.remote_instances_enabled();
+            if remote_instances {
+                instances.retain(|instance| {
+                    instance.instance_id == MAIN_COORDINATOR_INSTANCE_ID || instance.instance_id == own
+                });
+                if !instances.iter().any(|instance| instance.instance_id == own) {
+                    instances.push(InstanceSnapshot {
+                        instance_id: own.clone(),
+                        generation_id: String::new(),
+                        display_name: own,
+                        state: CoordinatorChatConnectionState::default(),
+                    });
+                }
+            } else {
+                instances.retain(|instance| instance.instance_id == MAIN_COORDINATOR_INSTANCE_ID);
+            }
+        }
+        Ok(Response::new(ListInstancesResponse {
+            instances: instances.into_iter().map(proto_instance).collect(),
+        }))
+    }
+
+    async fn ensure_instance(
+        &self,
+        mut request: Request<EnsureInstanceRequest>,
+    ) -> Result<Response<CoordinatorInstance>, Status> {
+        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let instance_id = self
+            .authorized_instance(&caller, &request.into_inner().instance_id)
+            .map_err(|error| *error)?;
+        let snapshot = self
+            .runtime()
+            .map_err(|error| *error)?
+            .ensure_instance(&instance_id)
+            .await
+            .map_err(|error| *error)?;
+        Ok(Response::new(proto_instance(snapshot)))
+    }
+
+    type WatchConversationStream = BoxStream<'static, Result<ConversationFrame, Status>>;
+
+    async fn watch_conversation(
+        &self,
+        mut request: Request<WatchConversationRequest>,
+    ) -> Result<Response<Self::WatchConversationStream>, Status> {
+        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let mut network = if matches!(caller, CallerIdentity::RemotePairedDevice(_)) {
+            Some(self.auth.network_watch().map_err(|error| *error)?)
+        } else {
+            None
+        };
+        let generation = network.as_ref().map(|rx| rx.borrow().1);
+        let input = request.into_inner();
+        let service = self
+            .live_for(&caller, &input.instance_id)
+            .await
+            .map_err(|error| *error)?;
+        let mut pushes = service.subscribe();
+        let mut status = service.status();
+        let catch_up = catch_up_frames(&service, input.resume_cursor)
+            .await
+            .map_err(|error| *error)?;
+        let mut shutdown = self.shutdown.clone();
+        let stream = async_stream::try_stream! {
+            let mut dedupe = LiveDedupe::default();
+            for frame in catch_up {
+                dedupe.observe_frame(&frame);
+                yield frame;
+            }
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                if matches!(*status.borrow(), ConnectionStatus::Stopped { .. }) {
+                    Err(Status::unavailable("the coordinator chat service is no longer running"))?;
+                }
+                if let Some(rx) = &network {
+                    let current = *rx.borrow();
+                    if !current.0 || Some(current.1) != generation {
+                        Err(Status::unavailable("remote client API disabled"))?;
+                    }
+                }
+                if let CallerIdentity::RemotePairedDevice(device) = &caller
+                    && (*device.revocation_rx.borrow() || device.revocation_rx.has_changed().is_err())
+                {
+                    Err(Status::unauthenticated("device revoked"))?;
+                }
+                let event = tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => WatchEvent::Shutdown,
+                    result = status.changed() => WatchEvent::Status(result),
+                    _ = async {
+                        match &mut network {
+                            Some(rx) => { let _ = rx.changed().await; }
+                            None => std::future::pending().await,
+                        }
+                    } => WatchEvent::Interrupt,
+                    _ = async {
+                        match &caller {
+                            CallerIdentity::RemotePairedDevice(device) => {
+                                let mut rx = device.revocation_rx.clone();
+                                let _ = rx.changed().await;
+                            }
+                            _ => std::future::pending().await,
+                        }
+                    } => WatchEvent::Interrupt,
+                    push = pushes.recv() => WatchEvent::Push(push.map(Box::new)),
+                };
+                match event {
+                    WatchEvent::Shutdown => break,
+                    WatchEvent::Interrupt => {}
+                    WatchEvent::Status(Ok(())) => {}
+                    WatchEvent::Status(Err(_)) => {
+                        Err(Status::unavailable("the coordinator chat service terminated"))?;
+                    }
+                    WatchEvent::Push(Ok(push)) => {
+                        if let Some(frame) = live_frame(service.generation_id(), *push, &mut dedupe) {
+                            yield frame;
+                        }
+                    }
+                    WatchEvent::Push(Err(broadcast::error::RecvError::Lagged(_))) => {
+                        let frames = catch_up_snapshot(&service, ResetReason::CursorExpired)
+                            .await
+                            .map_err(|error| *error)?;
+                        dedupe = LiveDedupe::default();
+                        for frame in frames {
+                            dedupe.observe_frame(&frame);
+                            yield frame;
+                        }
+                    }
+                    WatchEvent::Push(Err(broadcast::error::RecvError::Closed)) => {
+                        Err(Status::unavailable("the coordinator chat service is no longer running"))?;
+                    }
+                }
+            }
+        };
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn send_message(
+        &self,
+        mut request: Request<SendMessageRequest>,
+    ) -> Result<Response<SendMessageResponse>, Status> {
+        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let input = request.into_inner();
+        let service = self
+            .live_for(&caller, &input.instance_id)
+            .await
+            .map_err(|error| *error)?;
+        let sources = image_sources(input.images).map_err(|error| *error)?;
+        let accepted = service
+            .send_operator_accepted(
+                input.text,
+                input.client_message_id.clone(),
+                sources,
+                Self::caller_device_id(&caller).to_owned(),
+            )
+            .await
+            .map_err(map::map_chat_error)?;
+        Ok(Response::new(SendMessageResponse {
+            client_message_id: input.client_message_id,
+            message_id: accepted.message_id,
+            generation_id: accepted.generation_id,
+        }))
+    }
+
+    async fn upload_chat_image(
+        &self,
+        mut request: Request<UploadChatImageRequest>,
+    ) -> Result<Response<ChatImage>, Status> {
+        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let input = request.into_inner();
+        let service = self
+            .live_for(&caller, &input.instance_id)
+            .await
+            .map_err(|error| *error)?;
+        let image = input.image.ok_or_else(|| Status::invalid_argument("missing image"))?;
+        let stored = service
+            .upload_chat_image_for_device(
+                Self::caller_device_id(&caller).to_owned(),
+                input.client_upload_id,
+                image.data,
+                image.filename,
+            )
+            .await
+            .map_err(map::map_chat_error)?;
+        Ok(Response::new(prompt_chat_image(&stored)))
+    }
+
+    type GetChatImageStream = BoxStream<'static, Result<ChatImageChunk, Status>>;
+
+    async fn get_chat_image(
+        &self,
+        mut request: Request<GetChatImageRequest>,
+    ) -> Result<Response<Self::GetChatImageStream>, Status> {
+        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let input = request.into_inner();
+        if !is_safe_image_id(&input.image_id) {
+            return Err(Status::invalid_argument("invalid image_id"));
+        }
+        if input.generation_id.trim().is_empty() {
+            return Err(Status::invalid_argument("generation_id is required"));
+        }
+        let instance_id = self
+            .authorized_instance(&caller, &input.instance_id)
+            .map_err(|error| *error)?;
+        let (bytes, image) = self
+            .runtime()
+            .map_err(|error| *error)?
+            .read_generation_image(&instance_id, &input.generation_id, &input.image_id)
+            .await
+            .map_err(|error| *error)?;
+        let meta = prompt_chat_image(&image);
+        let stream = async_stream::try_stream! {
+            if bytes.is_empty() {
+                yield ChatImageChunk {
+                    image: Some(meta),
+                    offset: 0,
+                    data: Vec::new(),
+                    eof: true,
+                };
+            } else {
+                let mut offset = 0usize;
+                while offset < bytes.len() {
+                    let end = (offset + IMAGE_CHUNK).min(bytes.len());
+                    yield ChatImageChunk {
+                        image: if offset == 0 { Some(meta.clone()) } else { None },
+                        offset: offset as u64,
+                        data: bytes[offset..end].to_vec(),
+                        eof: end == bytes.len(),
+                    };
+                    offset = end;
+                }
+            }
+        };
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn answer_permission(
+        &self,
+        mut request: Request<AnswerPermissionRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let input = request.into_inner();
+        let service = self
+            .require_live(&caller, &input.instance_id)
+            .await
+            .map_err(|error| *error)?;
+        require_generation(&service, &input.generation_id).map_err(|error| *error)?;
+        service
+            .answer_permission(&input.request_id, &input.option_id)
+            .await
+            .map_err(map::map_chat_error)?;
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn cancel_turn(&self, mut request: Request<CancelTurnRequest>) -> Result<Response<Empty>, Status> {
+        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let input = request.into_inner();
+        let service = self
+            .require_live(&caller, &input.instance_id)
+            .await
+            .map_err(|error| *error)?;
+        require_generation(&service, &input.generation_id).map_err(|error| *error)?;
+        service.cancel_turn().await.map_err(map::map_chat_error)?;
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn stop_turn(&self, mut request: Request<StopTurnRequest>) -> Result<Response<StopTurnResponse>, Status> {
+        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let input = request.into_inner();
+        let service = self
+            .require_live(&caller, &input.instance_id)
+            .await
+            .map_err(|error| *error)?;
+        require_generation(&service, &input.generation_id).map_err(|error| *error)?;
+        let outcome = service.cancel().await.map_err(map::map_chat_error)?;
+        Ok(Response::new(StopTurnResponse {
+            cancelled_turn: outcome.cancelled_turn,
+            returned_to_composer: outcome
+                .returned_to_composer
+                .into_iter()
+                .map(map::returned_draft)
+                .collect(),
+        }))
+    }
+
+    async fn recreate_instance(
+        &self,
+        mut request: Request<RecreateInstanceRequest>,
+    ) -> Result<Response<CoordinatorInstance>, Status> {
+        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let input = request.into_inner();
+        let instance_id = self
+            .authorized_instance(&caller, &input.instance_id)
+            .map_err(|error| *error)?;
+        let snapshot = self
+            .runtime()
+            .map_err(|error| *error)?
+            .recreate(&instance_id, &input.expected_generation_id)
+            .await
+            .map_err(|error| *error)?;
+        Ok(Response::new(proto_instance(snapshot)))
+    }
+
+    async fn list_history(
+        &self,
+        mut request: Request<ListHistoryRequest>,
+    ) -> Result<Response<ListHistoryResponse>, Status> {
+        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let input = request.into_inner();
+        let instance_filter = if input.instance_id.is_empty() {
+            None
+        } else {
+            Some(
+                self.authorized_instance(&caller, &input.instance_id)
+                    .map_err(|error| *error)?,
+            )
+        };
+        let product = input.product_id.clone();
+        let device_id = Self::caller_device_id(&caller);
+        let before = decode_history_token(
+            &input.page_token,
+            instance_filter.as_deref().unwrap_or(""),
+            product.as_deref().unwrap_or(""),
+            device_id,
+        )
+        .map_err(|error| *error)?;
+        let page = self
+            .runtime()
+            .map_err(|error| *error)?
+            .list_history(
+                instance_filter.as_deref(),
+                product.as_deref(),
+                input.page_size,
+                before.as_ref(),
+            )
+            .await
+            .map_err(|error| *error)?;
+        let (entries, next_cursor) = map::history_entries(page);
+        let next_page_token = if next_cursor.is_empty() {
+            String::new()
+        } else {
+            encode_history_token(
+                instance_filter.as_deref().unwrap_or(""),
+                product.as_deref().unwrap_or(""),
+                device_id,
+                &next_cursor,
+            )
+        };
+        Ok(Response::new(ListHistoryResponse {
+            entries,
+            next_page_token,
+        }))
+    }
+}
+
+fn proto_instance(snapshot: InstanceSnapshot) -> CoordinatorInstance {
+    CoordinatorInstance {
+        instance_id: snapshot.instance_id,
+        generation_id: snapshot.generation_id,
+        display_name: snapshot.display_name,
+        state: Some(map::conversation_state(&snapshot.state)),
+    }
+}
+
+fn require_generation(service: &ChatService, generation_id: &str) -> Result<(), Box<Status>> {
+    if service.generation_id() == generation_id {
+        Ok(())
+    } else {
+        Err(Status::failed_precondition("generation_id does not match the live coordinator instance").into())
+    }
+}
+
+fn resolve_instance_id(caller: &CallerIdentity, requested: &str) -> Result<String, Box<Status>> {
+    let instance_id = parse_instance_id(requested)?;
+    match caller {
+        CallerIdentity::LocalUnix {
+            peer_class: LocalPeerClass::Operator,
+            ..
+        } => Ok(instance_id),
+        CallerIdentity::RemotePairedDevice(device) => {
+            let own = format!("{DEVICE_PREFIX}{}", device.device_id);
+            if instance_id == MAIN_COORDINATOR_INSTANCE_ID || instance_id == own {
+                Ok(instance_id)
+            } else {
+                Err(Status::permission_denied("this device cannot use that coordinator instance").into())
+            }
+        }
+        _ => Err(Status::permission_denied("operator access required").into()),
+    }
+}
+
+fn parse_instance_id(raw: &str) -> Result<String, Box<Status>> {
+    if raw == MAIN_COORDINATOR_INSTANCE_ID {
+        return Ok(raw.to_owned());
+    }
+    let Some(device_id) = raw.strip_prefix(DEVICE_PREFIX) else {
+        return Err(Status::invalid_argument("instance_id must be main or device:<paired-device-id>").into());
+    };
+    if device_id.is_empty() || device_id.len() > 128 || device_id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Status::invalid_argument("invalid device instance_id").into());
+    }
+    Ok(raw.to_owned())
+}
+
+fn image_sources(images: Vec<ChatImageInput>) -> Result<Vec<ImageSource>, Box<Status>> {
+    images
+        .into_iter()
+        .map(|input| match input.source {
+            Some(chat_image_input::Source::InlineImage(image)) => Ok(ImageSource::Bytes {
+                data: image.data,
+                mime_type: image.mime_type,
+                filename: image.filename,
+            }),
+            Some(chat_image_input::Source::UploadedImageId(id)) => {
+                if !is_safe_image_id(&id) {
+                    return Err(Status::invalid_argument("invalid uploaded_image_id").into());
+                }
+                Ok(ImageSource::Stored { image_id: id })
+            }
+            None => Err(Status::invalid_argument("missing image.source").into()),
+        })
+        .collect()
+}
+
+async fn catch_up_frames(service: &ChatService, resume: Option<Cursor>) -> Result<Vec<ConversationFrame>, Box<Status>> {
+    match resume {
+        None => catch_up_snapshot(service, ResetReason::Unspecified).await,
+        Some(cursor) if cursor.epoch_id == service.generation_id() => replay_frames(service, cursor.seq).await,
+        Some(_) => catch_up_snapshot(service, ResetReason::EpochChanged).await,
+    }
+}
+
+async fn catch_up_snapshot(
+    service: &ChatService,
+    reset_reason: ResetReason,
+) -> Result<Vec<ConversationFrame>, Box<Status>> {
+    let fetch = service.fetch(0).await.map_err(map::map_chat_error)?;
+    let epoch = service.generation_id().to_owned();
+    let (snapshot, watermark) = map::snapshot(*fetch, reset_reason);
+    Ok(vec![
+        frame(&epoch, watermark, conversation_frame::Body::Snapshot(snapshot)),
+        frame(&epoch, watermark, conversation_frame::Body::CaughtUp(CaughtUp {})),
+    ])
+}
+
+async fn replay_frames(service: &ChatService, after_seq: u64) -> Result<Vec<ConversationFrame>, Box<Status>> {
+    // Resume from seq N must still emit sibling frames that share N, so fetch
+    // includes items at N (`updated_seq > N-1`). Clients upsert by item id.
+    let fetch = service
+        .fetch(after_seq.saturating_sub(1))
+        .await
+        .map_err(map::map_chat_error)?;
+    let epoch = service.generation_id().to_owned();
+    let mut watermark = after_seq.max(fetch.last_seq);
+    let mut frames = Vec::new();
+    let state = fetch.state.clone();
+    let in_progress = fetch.in_progress.clone();
+    for item in fetch.items {
+        watermark = watermark.max(item.updated_seq);
+        if let Some(chat_item) = map::chat_item(item) {
+            frames.push(frame(
+                &epoch,
+                chat_item.updated_seq,
+                conversation_frame::Body::Item(chat_item),
+            ));
+        }
+    }
+    frames.push(frame(
+        &epoch,
+        watermark,
+        conversation_frame::Body::State(map::conversation_state(&state)),
+    ));
+    if let Some(in_progress) = in_progress {
+        watermark = watermark.max(in_progress.updated_seq);
+        frames.push(frame(
+            &epoch,
+            in_progress.updated_seq,
+            conversation_frame::Body::InProgress(map::in_progress(&in_progress)),
+        ));
+    }
+    frames.push(frame(
+        &epoch,
+        watermark,
+        conversation_frame::Body::CaughtUp(CaughtUp {}),
+    ));
+    Ok(frames)
+}
+
+#[derive(Default)]
+struct LiveDedupe {
+    seen_items: HashSet<(String, u64)>,
+    delivered: HashMap<String, usize>,
+    last_seq: u64,
+}
+
+impl LiveDedupe {
+    fn observe_frame(&mut self, frame: &ConversationFrame) {
+        if let Some(cursor) = &frame.cursor {
+            self.last_seq = self.last_seq.max(cursor.seq);
+        }
+        match &frame.body {
+            Some(conversation_frame::Body::Snapshot(snapshot)) => {
+                for item in &snapshot.items {
+                    self.mark_item(item);
+                }
+                if let Some(in_progress) = &snapshot.in_progress {
+                    self.delivered
+                        .insert(in_progress.item_id.clone(), in_progress.text.len());
+                }
+            }
+            Some(conversation_frame::Body::Item(item)) => self.mark_item(item),
+            Some(conversation_frame::Body::InProgress(in_progress)) => {
+                self.delivered
+                    .insert(in_progress.item_id.clone(), in_progress.text.len());
+            }
+            Some(conversation_frame::Body::Delta(delta)) => {
+                let end = delta.offset as usize + delta.text.len();
+                self.delivered
+                    .entry(delta.item_id.clone())
+                    .and_modify(|n| *n = (*n).max(end))
+                    .or_insert(end);
+            }
+            _ => {}
+        }
+    }
+
+    fn mark_item(&mut self, item: &ChatItem) {
+        self.seen_items.insert((item.id.clone(), item.updated_seq));
+        if let Some(chat_item::Body::Message(message)) = &item.body {
+            self.delivered.insert(item.id.clone(), message.text.len());
+        }
+    }
+}
+
+fn live_frame(epoch: &str, push: ChatPush, dedupe: &mut LiveDedupe) -> Option<ConversationFrame> {
+    if push.generation != epoch {
+        return None;
+    }
+    match push.update {
+        CoordinatorChatTopicUpdate::Item { item } => {
+            let seq = item.updated_seq;
+            if !dedupe.seen_items.insert((item.id.clone(), seq)) {
+                return None;
+            }
+            let chat_item = map::chat_item(item)?;
+            if let Some(chat_item::Body::Message(message)) = &chat_item.body {
+                dedupe.delivered.insert(chat_item.id.clone(), message.text.len());
+            }
+            dedupe.last_seq = dedupe.last_seq.max(seq);
+            Some(frame(epoch, seq, conversation_frame::Body::Item(chat_item)))
+        }
+        CoordinatorChatTopicUpdate::Delta { mut delta } => {
+            let delivered = dedupe.delivered.get(&delta.item_id).copied().unwrap_or(0);
+            let start = delta.offset;
+            let end = start + delta.text.len();
+            if end <= delivered {
+                return None;
+            }
+            if start < delivered {
+                let skip = utf8_skip(&delta.text, delivered - start);
+                if skip >= delta.text.len() {
+                    return None;
+                }
+                delta.offset += skip;
+                delta.text = delta.text[skip..].to_string();
+            }
+            let new_end = delta.offset + delta.text.len();
+            dedupe.delivered.insert(delta.item_id.clone(), new_end);
+            dedupe.last_seq = dedupe.last_seq.max(delta.seq);
+            Some(frame(
+                epoch,
+                delta.seq,
+                conversation_frame::Body::Delta(map::delta(&delta)),
+            ))
+        }
+        CoordinatorChatTopicUpdate::State { state } => Some(frame(
+            epoch,
+            dedupe.last_seq,
+            conversation_frame::Body::State(map::conversation_state(&state)),
+        )),
+        CoordinatorChatTopicUpdate::Threads { .. } => None,
+    }
+}
+
+fn utf8_skip(text: &str, skip: usize) -> usize {
+    if skip == 0 {
+        return 0;
+    }
+    if skip >= text.len() {
+        return text.len();
+    }
+    (skip..=text.len())
+        .find(|index| text.is_char_boundary(*index))
+        .unwrap_or(text.len())
+}
+
+fn frame(epoch_id: &str, seq: u64, body: conversation_frame::Body) -> ConversationFrame {
+    ConversationFrame {
+        cursor: Some(Cursor {
+            epoch_id: epoch_id.to_owned(),
+            seq,
+        }),
+        body: Some(body),
+    }
+}
+
+fn encode_token_field(value: &str) -> String {
+    value.replace('%', "%25").replace(':', "%3A")
+}
+
+fn decode_token_field(value: &str) -> String {
+    value.replace("%3A", ":").replace("%25", "%")
+}
+
+pub(crate) fn encode_history_token(instance_id: &str, product_id: &str, device_id: &str, cursor: &str) -> String {
+    format!(
+        "v2:{}:{}:{}:{cursor}",
+        encode_token_field(instance_id),
+        encode_token_field(product_id),
+        encode_token_field(device_id)
+    )
+}
+
+fn decode_history_token(
+    token: &str,
+    instance_id: &str,
+    product_id: &str,
+    device_id: &str,
+) -> Result<Option<CoordinatorHistoryCursor>, Box<Status>> {
+    if token.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = token.splitn(5, ':');
+    let (Some("v2"), Some(enc_instance), Some(enc_product), Some(enc_device), Some(cursor)) =
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(Status::invalid_argument("invalid history page token").into());
+    };
+    if decode_token_field(enc_instance) != instance_id
+        || decode_token_field(enc_product) != product_id
+        || decode_token_field(enc_device) != device_id
+    {
+        return Err(Status::invalid_argument("page token does not match these history filters").into());
+    }
+    CoordinatorHistoryCursor::parse(cursor)
+        .map(Some)
+        .map_err(Status::invalid_argument)
+        .map_err(Box::new)
+}
+
+pub(crate) async fn stop_revoked_device(runtime: &Arc<dyn CoordinatorRuntime>, device_id: &str) {
+    let instance_id = format!("{DEVICE_PREFIX}{device_id}");
+    if let Err(error) = runtime.stop_instance(&instance_id).await {
+        tracing::warn!(device_id, %error, "revoked device coordinator teardown failed");
+    }
+}
+
+#[cfg(test)]
+mod live_frame_tests {
+    use super::*;
+    use boss_protocol::{
+        CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageDelta, CoordinatorChatMessageItem,
+        CoordinatorChatMessageRole, CoordinatorChatToolCallItem,
+    };
+
+    fn message_item(id: &str, seq: u64, text: &str) -> CoordinatorChatItem {
+        CoordinatorChatItem {
+            id: id.to_owned(),
+            seq,
+            updated_seq: seq,
+            ts_ms: 0,
+            kind: CoordinatorChatItemKind::Message(
+                CoordinatorChatMessageItem::builder()
+                    .role(CoordinatorChatMessageRole::Coordinator)
+                    .text(text)
+                    .build(),
+            ),
+        }
+    }
+
+    fn tool_item(id: &str, seq: u64) -> CoordinatorChatItem {
+        CoordinatorChatItem {
+            id: id.to_owned(),
+            seq,
+            updated_seq: seq,
+            ts_ms: 0,
+            kind: CoordinatorChatItemKind::ToolCall(
+                CoordinatorChatToolCallItem::builder()
+                    .tool_call_id(id)
+                    .title("run")
+                    .build(),
+            ),
+        }
+    }
+
+    fn item_push(item: CoordinatorChatItem) -> ChatPush {
+        ChatPush {
+            generation: "gen".into(),
+            update: CoordinatorChatTopicUpdate::Item { item },
+        }
+    }
+
+    #[test]
+    fn live_frame_keeps_sibling_items_that_share_a_seq() {
+        let mut dedupe = LiveDedupe::default();
+        let first = live_frame("gen", item_push(message_item("msg-7", 7, "hello")), &mut dedupe);
+        let second = live_frame("gen", item_push(tool_item("tool-7", 7)), &mut dedupe);
+        assert!(matches!(
+            first.as_ref().and_then(|frame| frame.body.as_ref()),
+            Some(conversation_frame::Body::Item(item)) if item.id == "msg-7"
+        ));
+        assert!(matches!(
+            second.as_ref().and_then(|frame| frame.body.as_ref()),
+            Some(conversation_frame::Body::Item(item)) if item.id == "tool-7"
+        ));
+        let again = live_frame("gen", item_push(message_item("msg-7", 7, "hello")), &mut dedupe);
+        assert!(again.is_none());
+    }
+
+    #[test]
+    fn live_frame_trims_delta_prefix_already_delivered_in_catch_up() {
+        let mut dedupe = LiveDedupe::default();
+        let snapshot = frame(
+            "gen",
+            3,
+            conversation_frame::Body::Snapshot(ConversationSnapshot {
+                items: vec![],
+                state: None,
+                in_progress: Some(InProgressMessage {
+                    item_id: "msg-1".into(),
+                    started_seq: 1,
+                    updated_seq: 3,
+                    role: MessageRole::Coordinator as i32,
+                    text: "Hel".into(),
+                }),
+                reset_reason: ResetReason::Unspecified as i32,
+            }),
+        );
+        dedupe.observe_frame(&snapshot);
+        let overlapping = live_frame(
+            "gen",
+            ChatPush {
+                generation: "gen".into(),
+                update: CoordinatorChatTopicUpdate::Delta {
+                    delta: CoordinatorChatMessageDelta {
+                        item_id: "msg-1".into(),
+                        seq: 4,
+                        offset: 0,
+                        text: "Hello".into(),
+                    },
+                },
+            },
+            &mut dedupe,
+        );
+        match overlapping.and_then(|frame| frame.body) {
+            Some(conversation_frame::Body::Delta(delta)) => {
+                assert_eq!(delta.item_id, "msg-1");
+                assert_eq!(delta.offset, 3);
+                assert_eq!(delta.text, "lo");
+            }
+            other => panic!("expected trimmed delta, got {other:?}"),
+        }
+        let duplicate = live_frame(
+            "gen",
+            ChatPush {
+                generation: "gen".into(),
+                update: CoordinatorChatTopicUpdate::Delta {
+                    delta: CoordinatorChatMessageDelta {
+                        item_id: "msg-1".into(),
+                        seq: 4,
+                        offset: 0,
+                        text: "Hello".into(),
+                    },
+                },
+            },
+            &mut dedupe,
+        );
+        assert!(duplicate.is_none());
+    }
+
+    #[test]
+    fn history_page_tokens_are_bound_to_the_authenticated_device() {
+        let token = encode_history_token("main", "", "phone", "1000:1:uid");
+        assert!(token.starts_with("v2:"));
+        let decoded = decode_history_token(&token, "main", "", "phone").unwrap();
+        assert!(decoded.is_some());
+        assert!(decode_history_token(&token, "main", "", "tablet").is_err());
+        assert!(decode_history_token(&token, "main", "", "").is_err());
+    }
+}

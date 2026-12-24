@@ -31,7 +31,7 @@ pub(super) async fn start(
     });
     let initial = snapshot(&state).await;
     let (status_tx, status_rx) = tokio::sync::watch::channel(initial);
-    let server = ClientServer::start(
+    let server = ClientServer::start_with_coordinator(
         path,
         config,
         isolation.is_test_fixture,
@@ -39,6 +39,7 @@ pub(super) async fn start(
         state.feature_flags.clone(),
         classify,
         status_rx,
+        Arc::new(super::super::coordinator_chat::AppCoordinatorRuntime { state: state.clone() }),
     )
     .await?;
     let session_id = state.allocate_session_id();

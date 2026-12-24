@@ -94,7 +94,10 @@ impl ConversationReducer {
         if inserted {
             self.flush_streams(record.seq, delta);
             let prompt = attempt.prompt;
-            let item_id = format!("steer-{}", record.seq);
+            let item_id = prompt
+                .message_id
+                .clone()
+                .unwrap_or_else(|| format!("steer-{}", record.seq));
             let item = CoordinatorChatItem {
                 id: item_id.clone(),
                 seq: record.seq,
@@ -116,6 +119,8 @@ impl ConversationReducer {
             }
             self.insert_item(item);
             delta.upserted_item_ids.push(item_id);
+        } else {
+            delta.rejected_steering_intent_id = Some(attempt.prompt.intent_id);
         }
         self.recompute_phase();
     }

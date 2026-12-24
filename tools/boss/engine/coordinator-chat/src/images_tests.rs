@@ -209,3 +209,126 @@ fn truncated_stored_image_is_rejected_at_dispatch() {
     std::fs::write(generation.dir().join(&stored[0].path), b"broken").unwrap();
     assert!(content_blocks(&generation, &stored).is_err());
 }
+
+#[test]
+fn byte_sources_store_and_round_trip_without_a_caller_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let bytes = png(2880, 1800);
+    let stored = store_sources(
+        &generation,
+        7,
+        &[ImageSource::Bytes {
+            data: bytes.clone(),
+            mime_type: "image/png".into(),
+            filename: Some("shot.png".into()),
+        }],
+        "",
+    )
+    .unwrap();
+    assert_eq!(stored[0].mime_type, "image/png");
+    assert_eq!(stored[0].filename.as_deref(), Some("shot.png"));
+    assert_eq!(opaque_image_id(&stored[0].path), "7-0.image");
+    let (read, image) = read_stored(&generation, "7-0.image").unwrap();
+    assert_eq!(read, bytes);
+    assert_eq!(image.mime_type, "image/png");
+    assert!(std::fs::read(dir.path().join("shot.png")).is_err());
+}
+
+#[test]
+fn upload_is_idempotent_for_identical_bytes_and_rejects_reuse_with_different_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let first = png(10, 10);
+    let stored = store_upload_for_device(&generation, "", "chip-1", first.clone(), Some("a.png".into())).unwrap();
+    assert_eq!(opaque_image_id(&stored.path), "upload-chip-1.image");
+    assert_eq!(stored.filename.as_deref(), Some("a.png"));
+    let again = store_upload_for_device(&generation, "", "chip-1", first.clone(), None).unwrap();
+    assert_eq!(again.path, stored.path);
+    assert_eq!(again.filename.as_deref(), Some("a.png"));
+    let (bytes, read) = read_stored(&generation, "upload-chip-1.image").unwrap();
+    assert_eq!(bytes, first);
+    assert_eq!(read.filename.as_deref(), Some("a.png"));
+    assert_eq!(
+        store_upload_for_device(&generation, "", "chip-1", png(11, 11), None).unwrap_err(),
+        StoreUploadError::ContentConflict
+    );
+    assert!(matches!(
+        store_upload_for_device(&generation, "", "../escape", png(1, 1), None),
+        Err(StoreUploadError::Rejected(_))
+    ));
+}
+
+#[test]
+fn stored_source_reuses_the_uploaded_file_without_copying() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let bytes = png(8, 8);
+    store_upload_for_device(&generation, "", "pre", bytes.clone(), None).unwrap();
+    let stored = store_sources(
+        &generation,
+        3,
+        &[ImageSource::Stored {
+            image_id: "upload-pre.image".into(),
+        }],
+        "",
+    )
+    .unwrap();
+    assert_eq!(stored[0].path, "images/upload-pre.image");
+    assert!(!generation.images_dir().join("3-0.image").exists());
+    assert_eq!(read_stored(&generation, "upload-pre.image").unwrap().0, bytes);
+}
+
+#[test]
+fn upload_is_device_scoped_and_failure_does_not_delete_reused_uploads() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let bytes = png(4, 4);
+    let phone = store_upload_for_device(&generation, "phone", "chip-1", bytes.clone(), Some("a.png".into())).unwrap();
+    let tablet = store_upload_for_device(&generation, "tablet", "chip-1", png(5, 5), None).unwrap();
+    assert_eq!(opaque_image_id(&phone.path), "upload-phone-chip-1.image");
+    assert_eq!(opaque_image_id(&tablet.path), "upload-tablet-chip-1.image");
+    assert_ne!(phone.path, tablet.path);
+
+    let source = dir.path().join("picture.png");
+    std::fs::write(&source, png(6, 6)).unwrap();
+    std::fs::create_dir_all(generation.images_dir().join("9-1.image")).unwrap();
+    let rejected = store(
+        &generation,
+        9,
+        &[
+            CoordinatorChatSendAttachment {
+                path: source.to_string_lossy().into_owned(),
+            },
+            CoordinatorChatSendAttachment {
+                path: source.to_string_lossy().into_owned(),
+            },
+        ],
+        "",
+    )
+    .unwrap_err();
+    assert_eq!(rejected[0].attachment_index, 1);
+    assert!(generation.images_dir().join("upload-phone-chip-1.image").exists());
+    assert!(!generation.images_dir().join("9-0.image").exists());
+}
+
+#[test]
+fn longest_upload_identity_produces_a_readable_image_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let bytes = png(3, 3);
+    let image = store_upload_for_device(&generation, &"d".repeat(128), &"u".repeat(128), bytes.clone(), None).unwrap();
+    let id = opaque_image_id(&image.path);
+    assert!(is_safe_image_id(&id));
+    assert_eq!(read_stored(&generation, &id).unwrap().0, bytes);
+}

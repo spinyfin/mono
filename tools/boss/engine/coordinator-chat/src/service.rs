@@ -43,7 +43,7 @@ use async_trait::async_trait;
 use boss_protocol::{CoordinatorChatFetchOutcome, CoordinatorChatOperation, CoordinatorChatOutcome};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-use self::actor::{Actor, ActorInit, Command};
+use self::actor::{Actor, ActorInit, Command, OperatorSend};
 pub use self::push::{ChatPush, DELTA_PUBLISH_INTERVAL};
 use crate::intent::{IntentRecordKind, WithdrawReason, read_intent_file_if_exists};
 use crate::queue::{PromptOrigin, QueuedPrompt};
@@ -94,6 +94,10 @@ pub struct ServiceTuning {
     /// Whether queued thread filters are shown to the agent at dispatch.
     #[builder(default)]
     pub thread_filter_gate: ThreadFilterGate,
+    /// Refuse a reused `client_message_id` when the retry payload differs.
+    /// Default on; disable to restore accept-duplicate behaviour.
+    #[builder(default)]
+    pub strict_send_idempotency: crate::turns::RuntimeGate,
     /// Unattended sessions cannot wait for or accept human permission grants.
     #[builder(default)]
     pub deny_permissions: bool,
@@ -367,6 +371,14 @@ pub enum ChatError {
     /// attachment, a permission request that is not waiting).
     #[error("{0}")]
     Rejected(String),
+    /// The same idempotency key was already consumed with a different payload,
+    /// or a permission request was already answered.
+    #[error("{0}")]
+    AlreadyExists(String),
+    /// The call is well-formed but cannot run in the current generation state
+    /// (stale generation, cancelled permission, CancelTurn would withdraw a queue).
+    #[error("{0}")]
+    FailedPrecondition(String),
     /// The agent host is not connected right now. Nothing was changed; the
     /// operation can be tried again.
     #[error("the agent host is not connected right now")]
@@ -442,6 +454,7 @@ pub trait ChatBackend: Send + Sync {
 #[derive(Clone)]
 pub struct ChatService {
     generation_id: std::sync::Arc<str>,
+    generation: Generation,
     commands: mpsc::Sender<Command>,
     pushes: broadcast::Sender<ChatPush>,
     status: watch::Receiver<ConnectionStatus>,
@@ -472,12 +485,14 @@ impl ChatService {
             intent,
             client_message_ids,
             cancelled_client_message_ids,
+            accepted_sends,
         } = load.await.map_err(io::Error::other)??;
 
         let (commands_tx, commands_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (pushes, _) = broadcast::channel(PUSH_CHANNEL_CAPACITY);
         let (status_tx, status_rx) = watch::channel(ConnectionStatus::Connecting);
         let generation_id: std::sync::Arc<str> = generation.id().into();
+        let generation_for_handle = generation.clone();
         let actor = Actor::new(
             ActorInit::builder()
                 .generation(generation)
@@ -488,6 +503,7 @@ impl ChatService {
                 .intent(intent)
                 .client_message_ids(client_message_ids)
                 .cancelled_client_message_ids(cancelled_client_message_ids)
+                .accepted_sends(accepted_sends)
                 .commands(commands_rx)
                 .pushes(pushes.clone())
                 .status(status_tx)
@@ -496,6 +512,7 @@ impl ChatService {
         tokio::spawn(actor.run());
         Ok(Self {
             generation_id,
+            generation: generation_for_handle,
             commands: commands_tx,
             pushes,
             status: status_rx,
@@ -505,6 +522,11 @@ impl ChatService {
     /// The generation this service serves.
     pub fn generation_id(&self) -> &str {
         &self.generation_id
+    }
+
+    /// Directory and files for this generation. Remote image fetch reads here.
+    pub fn generation(&self) -> &Generation {
+        &self.generation
     }
 
     /// Where the connection to the host stands.
@@ -535,26 +557,90 @@ impl ChatService {
         client_message_id: String,
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
     ) -> Result<(), ChatError> {
-        self.send_with_acceptance(text, client_message_id, attachments, None, false, Box::new(|| {}))
+        self.send_operator_message_with_image_sources(
+            text,
+            client_message_id,
+            attachments.into_iter().map(crate::ImageSource::from).collect(),
+        )
+        .await
+    }
+
+    /// Accepts text and path, byte, or already-stored images as one send.
+    pub async fn send_operator_message_with_image_sources(
+        &self,
+        text: String,
+        client_message_id: String,
+        sources: Vec<crate::ImageSource>,
+    ) -> Result<(), ChatError> {
+        self.send_operator_accepted(text, client_message_id, sources, String::new())
             .await
+            .map(|_| ())
+    }
+
+    /// Accepts a send scoped to `device_id` and returns its original message and generation ids.
+    pub async fn send_operator_accepted(
+        &self,
+        text: String,
+        client_message_id: String,
+        sources: Vec<crate::ImageSource>,
+        device_id: String,
+    ) -> Result<crate::accepted_sends::AcceptedSend, ChatError> {
+        self.send_with_acceptance(
+            OperatorSend {
+                text,
+                client_message_id,
+                device_id,
+                attachments: sources,
+            },
+            None,
+            false,
+            Box::new(|| {}),
+        )
+        .await
+    }
+
+    /// Store one image scoped to the authenticated device.
+    pub async fn upload_chat_image_for_device(
+        &self,
+        device_id: String,
+        client_upload_id: String,
+        data: Vec<u8>,
+        filename: Option<String>,
+    ) -> Result<crate::PromptImageRef, ChatError> {
+        let generation = self.generation.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::images::store_upload_for_device(&generation, &device_id, &client_upload_id, data, filename)
+        })
+        .await
+        .map_err(|error| ChatError::Storage(error.to_string()))?
+        .map_err(|error| match error {
+            crate::StoreUploadError::ContentConflict => {
+                ChatError::AlreadyExists("uploaded image id already used with different content".to_owned())
+            }
+            crate::StoreUploadError::Rejected(reason) => {
+                ChatError::AttachmentsRejected(vec![boss_protocol::CoordinatorChatAttachmentRejection {
+                    attachment_index: 0,
+                    reason,
+                }])
+            }
+        })
     }
 
     async fn send_with_acceptance(
         &self,
-        text: String,
-        client_message_id: String,
-        attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
+        send: OperatorSend,
         thread_filter: Option<ActiveThreadFilter>,
         queue_only: bool,
         on_accept: Box<dyn FnOnce() + Send>,
-    ) -> Result<(), ChatError> {
+    ) -> Result<crate::accepted_sends::AcceptedSend, ChatError> {
         self.ask(|reply| Command::SendOperator {
             queue_only,
             thread_filter,
             on_accept,
-            attachments,
-            text,
-            client_message_id,
+            attachments: send.attachments,
+            text: send.text,
+            client_message_id: send.client_message_id,
+            device_id: send.device_id,
             reply,
         })
         .await?
@@ -632,6 +718,12 @@ impl ChatService {
     /// Stop: see [`CancelOutcome`].
     pub async fn cancel(&self) -> Result<CancelOutcome, ChatError> {
         self.ask(|reply| Command::Cancel { reply }).await?
+    }
+
+    /// Cancel the running turn only when Stop would withdraw no queued operator
+    /// message. Otherwise fails [`ChatError::FailedPrecondition`] and changes nothing.
+    pub async fn cancel_turn(&self) -> Result<CancelOutcome, ChatError> {
+        self.ask(|reply| Command::CancelTurn { reply }).await?
     }
 
     /// Idle includes queued intents and writes awaiting their journal echo.
@@ -795,16 +887,19 @@ impl ChatBackend for ChatService {
         };
         match self
             .send_with_acceptance(
-                text,
-                client_message_id.clone(),
-                attachments,
+                OperatorSend {
+                    text,
+                    client_message_id: client_message_id.clone(),
+                    device_id: String::new(),
+                    attachments: attachments.into_iter().map(crate::ImageSource::from).collect(),
+                },
                 thread_filter,
                 queue_only,
                 on_accept,
             )
             .await
         {
-            Ok(()) => Ok(CoordinatorChatOutcome::Sent { client_message_id }),
+            Ok(_) => Ok(CoordinatorChatOutcome::Sent { client_message_id }),
             Err(ChatError::AttachmentsRejected(rejections)) => Ok(CoordinatorChatOutcome::AttachmentsRejected {
                 client_message_id,
                 rejections,
@@ -869,6 +964,7 @@ struct Loaded {
     intent: crate::intent::IntentLog,
     client_message_ids: HashSet<String>,
     cancelled_client_message_ids: HashSet<String>,
+    accepted_sends: HashMap<(String, String), crate::accepted_sends::AcceptedSend>,
 }
 
 fn load_generation(generation: &Generation, redactor: CredentialRedactor) -> io::Result<Loaded> {
@@ -906,11 +1002,24 @@ fn load_generation(generation: &Generation, redactor: CredentialRedactor) -> io:
         boss_protocol::CoordinatorChatItemKind::Message(message) => message.client_message_id.clone(),
         _ => None,
     }));
+    let mut accepted_sends = crate::accepted_sends::load_for_generation(generation)?;
+    for client_message_id in &client_message_ids {
+        accepted_sends
+            .entry((String::new(), client_message_id.clone()))
+            .or_insert_with(|| crate::accepted_sends::AcceptedSend {
+                device_id: String::new(),
+                generation_id: generation.id().to_owned(),
+                client_message_id: client_message_id.clone(),
+                digest: String::new(),
+                message_id: format!("queued:{client_message_id}"),
+            });
+    }
     Ok(Loaded {
         reducer: recovery.reducer,
         intent,
         client_message_ids,
         cancelled_client_message_ids,
+        accepted_sends,
     })
 }
 

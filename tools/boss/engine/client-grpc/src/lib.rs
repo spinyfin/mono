@@ -1,6 +1,8 @@
 //! Client session gRPC router, independent of the legacy frontend socket.
 
 pub mod auth_interceptor;
+mod coordinator_mapping;
+pub mod coordinator_service;
 mod pairing_invite;
 pub mod session_service;
 pub mod tailscale;
@@ -13,7 +15,9 @@ use boss_client_auth::{
     load_or_create_tls_identity, load_override_tls_identity,
 };
 use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, FeatureFlagsStore};
+use boss_protocol_client::v1::coordinator_service_server::CoordinatorServiceServer;
 use boss_protocol_client::v1::session_service_server::SessionServiceServer;
+use coordinator_service::Coordinators;
 use futures::{StreamExt, stream};
 use pairing_invite::RemoteEndpoint;
 use session_service::Sessions;
@@ -30,6 +34,8 @@ use tonic::transport::Server;
 
 pub use boss_client_auth::ClientApiConfig as ApiConfig;
 pub use boss_protocol_client::v1::{EngineHealth, EngineStatus, ProductSummary};
+pub use coordinator_service::{CoordinatorRuntime, InstanceSnapshot};
+pub use tonic::Status;
 
 /// Keeps startup arguments independent of the app crate's private state.
 pub struct ClientServer;
@@ -66,6 +72,19 @@ impl RunningServer {
     }
 }
 
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+struct ClientServerStart {
+    path: PathBuf,
+    config: ClientApiConfig,
+    fixture: bool,
+    auth: ClientAuthStore,
+    flags: Arc<FeatureFlagsStore>,
+    classify: Arc<dyn Fn(i32) -> LocalPeerClass + Send + Sync>,
+    status: watch::Receiver<EngineStatus>,
+    coordinator: Option<Arc<dyn CoordinatorRuntime>>,
+}
+
 impl ClientServer {
     pub async fn start(
         path: PathBuf,
@@ -76,6 +95,57 @@ impl ClientServer {
         classify: Arc<dyn Fn(i32) -> LocalPeerClass + Send + Sync>,
         status: watch::Receiver<EngineStatus>,
     ) -> Result<RunningServer> {
+        Self::serve(
+            ClientServerStart::builder()
+                .path(path)
+                .config(config)
+                .fixture(fixture)
+                .auth(auth)
+                .flags(flags)
+                .classify(classify)
+                .status(status)
+                .build(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with_coordinator(
+        path: PathBuf,
+        config: ClientApiConfig,
+        fixture: bool,
+        auth: ClientAuthStore,
+        flags: Arc<FeatureFlagsStore>,
+        classify: Arc<dyn Fn(i32) -> LocalPeerClass + Send + Sync>,
+        status: watch::Receiver<EngineStatus>,
+        coordinator: Arc<dyn CoordinatorRuntime>,
+    ) -> Result<RunningServer> {
+        Self::serve(
+            ClientServerStart::builder()
+                .path(path)
+                .config(config)
+                .fixture(fixture)
+                .auth(auth)
+                .flags(flags)
+                .classify(classify)
+                .status(status)
+                .coordinator(coordinator)
+                .build(),
+        )
+        .await
+    }
+
+    async fn serve(start: ClientServerStart) -> Result<RunningServer> {
+        let ClientServerStart {
+            path,
+            config,
+            fixture,
+            auth,
+            flags,
+            classify,
+            status,
+            coordinator,
+        } = start;
         if !fixture {
             let parent = path.parent().context("client socket has no parent directory")?;
             ensure_private_parent(parent)?;
@@ -117,17 +187,39 @@ impl ClientServer {
         let local_incoming = transport::local(local, classify);
         let (shutdown, mut shutdown_rx) = watch::channel(false);
         let (status_watchers_tx, status_watchers_rx) = watch::channel(0usize);
-        let service = Sessions {
-            auth: ClientAuthInterceptor { store: auth, flags },
-            status,
-            status_watchers: status_watchers_tx,
+        if let Some(runtime) = coordinator.clone() {
+            let mut revocations = auth.subscribe_revocations();
+            tokio::spawn(async move {
+                loop {
+                    match revocations.recv().await {
+                        Ok(device_id) => {
+                            coordinator_service::stop_revoked_device(&runtime, &device_id).await;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
+        let auth_interceptor = ClientAuthInterceptor { store: auth, flags };
+        let sessions = Sessions::builder()
+            .auth(auth_interceptor.clone())
+            .status(status)
+            .status_watchers(status_watchers_tx)
+            .shutdown(shutdown_rx.clone())
+            .endpoint(endpoint_rx)
+            .maybe_coordinator(coordinator.clone())
+            .build();
+        let coordinators = Coordinators {
+            auth: auth_interceptor,
+            runtime: coordinator,
             shutdown: shutdown_rx.clone(),
-            endpoint: endpoint_rx,
         };
         let cleanup = path.clone();
         let task = tokio::spawn(async move {
             let result = Server::builder()
-                .add_service(SessionServiceServer::new(service))
+                .add_service(SessionServiceServer::new(sessions))
+                .add_service(CoordinatorServiceServer::new(coordinators))
                 .serve_with_incoming_shutdown(stream::select(local_incoming, remote_incoming), async move {
                     if !*shutdown_rx.borrow() {
                         let _ = shutdown_rx.changed().await;

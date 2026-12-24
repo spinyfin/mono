@@ -5,9 +5,11 @@ exports_files(["Cargo.toml"])
 
 DEPS = [
     "//tools/boss/engine/client-auth",
+    "//tools/boss/engine/coordinator-chat",
     "//tools/boss/engine/feature-flags",
     "//tools/boss/engine/utils",
     "//tools/boss/engine/work-db",
+    "//tools/boss/protocol",
     "//tools/boss/protocol-client",
 ]
 
@@ -41,6 +43,21 @@ rust_test(
     srcs = ["tests/session_and_revocation_test.rs"],
     edition = "2024",
     deps = [":client-grpc"] + DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "coordinator_stream_test",
+    size = "small",
+    srcs = ["tests/coordinator_stream_test.rs"],
+    edition = "2024",
+    deps = [
+        ":client-grpc",
+        "//tools/boss/engine/coordinator-chat:mock_host",
+    ] + DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,

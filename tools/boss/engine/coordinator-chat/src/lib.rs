@@ -18,9 +18,14 @@
 //! fetches, and reconnects with replay. [`retention`] creates and prunes the
 //! per-generation directories the files live in.
 
+mod accepted_sends;
 pub mod conversation;
 pub mod history_import;
 mod images;
+pub use images::{
+    ImageSource, StoreUploadError, is_safe_image_id, opaque_image_id, read_stored, store_sources,
+    store_upload_for_device, upload_image_id,
+};
 pub mod intent;
 pub mod queue;
 pub mod redact;
