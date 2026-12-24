@@ -1,20 +1,20 @@
 import Foundation
 
-/// Sole user-facing date and time formatter for the Boss macOS app.
+/// Sole user-facing date and time formatter for the Boss macOS and iOS apps.
 ///
 /// Every user-visible timestamp renders in the user's local calendar and time
 /// zone, omits the current year, and pairs with ``absolute(_:calendar:)`` in a
 /// `.help(...)` tooltip so the exact local instant (seconds + UTC offset) is
 /// always one hover away. See `tools/boss/app-macos/AGENTS.md`.
-enum FriendlyDate {
+public enum FriendlyDate {
     // MARK: - Parsing
 
-    static func parse(epochSeconds: Int) -> Date? {
+    public static func parse(epochSeconds: Int) -> Date? {
         guard epochSeconds > 0 else { return nil }
         return Date(timeIntervalSince1970: TimeInterval(epochSeconds))
     }
 
-    static func parse(epochSeconds: Int64) -> Date? {
+    public static func parse(epochSeconds: Int64) -> Date? {
         guard epochSeconds > 0 else { return nil }
         return Date(timeIntervalSince1970: TimeInterval(epochSeconds))
     }
@@ -22,7 +22,7 @@ enum FriendlyDate {
     /// Parses decimal epoch seconds (integer or fractional) or ISO-8601 / RFC 3339
     /// strings (with or without fractional seconds), as well as SQLite UTC
     /// `"YYYY-MM-DD HH:MM:SS"` strings.
-    static func parse(_ raw: String) -> Date? {
+    public static func parse(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
@@ -52,7 +52,7 @@ enum FriendlyDate {
 
     /// RFC 3339 form of an instant, for app-composed prose that
     /// `FriendlyDateProse.engine` localizes when it is rendered.
-    static func rfc3339(_ date: Date) -> String {
+    public static func rfc3339(_ date: Date) -> String {
         plainISOParser.string(from: date)
     }
 
@@ -66,7 +66,7 @@ enum FriendlyDate {
     /// - Different calendar year: `"Jan 2, 2027, 2 PM"`
     ///
     /// Calendar-day buckets remain stable across daylight-saving transitions.
-    static func format(
+    public static func format(
         _ date: Date,
         now: Date = Date(),
         calendar: Calendar = .current,
@@ -100,7 +100,7 @@ enum FriendlyDate {
         return formatter.string(from: date)
     }
 
-    static func format(
+    public static func format(
         epochSeconds: Int?,
         now: Date = Date(),
         calendar: Calendar = .current,
@@ -110,7 +110,7 @@ enum FriendlyDate {
         return format(date, now: now, calendar: calendar, includeTodayLabel: includeTodayLabel)
     }
 
-    static func format(
+    public static func format(
         epochSeconds: Int64?,
         now: Date = Date(),
         calendar: Calendar = .current,
@@ -120,7 +120,7 @@ enum FriendlyDate {
         return format(date, now: now, calendar: calendar, includeTodayLabel: includeTodayLabel)
     }
 
-    static func format(
+    public static func format(
         _ raw: String?,
         now: Date = Date(),
         calendar: Calendar = .current,
@@ -132,7 +132,7 @@ enum FriendlyDate {
 
     /// Formats a raw timestamp string for display, falling back to `raw` only if
     /// the input cannot be parsed as an instant.
-    static func display(
+    public static func display(
         _ raw: String,
         now: Date = Date(),
         calendar: Calendar = .current,
@@ -145,7 +145,7 @@ enum FriendlyDate {
 
     /// Short local date omitting the current year (`"Dec 28"`), adding the year
     /// only when it differs from `now`'s year (`"Jan 2, 2027"`).
-    static func dateOnly(
+    public static func dateOnly(
         _ date: Date,
         now: Date = Date(),
         calendar: Calendar = .current
@@ -159,7 +159,7 @@ enum FriendlyDate {
     /// Day-section header omitting the current year: `"Today"`, `"Yesterday"`,
     /// `"Tomorrow"`, `"December 10"` (same year), or `"December 10, 2025"`
     /// (different year).
-    static func dayHeader(
+    public static func dayHeader(
         _ date: Date,
         now: Date = Date(),
         calendar: Calendar = .current
@@ -180,7 +180,7 @@ enum FriendlyDate {
 
     /// Local clock time without a date prefix (`"7:16 PM"`). Pair with
     /// ``absolute(_:calendar:)`` in `.help(...)`.
-    static func timeOnly(
+    public static func timeOnly(
         _ date: Date,
         calendar: Calendar = .current
     ) -> String {
@@ -192,7 +192,7 @@ enum FriendlyDate {
     /// Millisecond-precision clock time for diagnostic timelines (engine log,
     /// activity log, UI stalls): `"7:16:05.123 PM"` today, `"Dec 9, 7:16:05.123 PM"`
     /// otherwise. Pair with ``absolute(_:calendar:)`` in `.help(...)`.
-    static func logTime(
+    public static func logTime(
         _ date: Date,
         now: Date = Date(),
         calendar: Calendar = .current
@@ -205,13 +205,13 @@ enum FriendlyDate {
     }
 
     /// Full weekday name (`"Thursday"`) for day-section headers.
-    static func weekdayName(_ date: Date, calendar: Calendar = .current) -> String {
+    public static func weekdayName(_ date: Date, calendar: Calendar = .current) -> String {
         let formatter = makeFormatter(calendar: calendar)
         formatter.dateFormat = "EEEE"
         return formatter.string(from: date)
     }
 
-    static func dateOnly(
+    public static func dateOnly(
         epochSeconds: Int?,
         now: Date = Date(),
         calendar: Calendar = .current
@@ -220,7 +220,7 @@ enum FriendlyDate {
         return dateOnly(date, now: now, calendar: calendar)
     }
 
-    static func dateOnly(
+    public static func dateOnly(
         epochSeconds: Int64?,
         now: Date = Date(),
         calendar: Calendar = .current
@@ -229,7 +229,7 @@ enum FriendlyDate {
         return dateOnly(date, now: now, calendar: calendar)
     }
 
-    static func dateOnly(
+    public static func dateOnly(
         _ raw: String?,
         now: Date = Date(),
         calendar: Calendar = .current
@@ -241,7 +241,7 @@ enum FriendlyDate {
     /// Formats a calendar-date string (`"YYYY-MM-DD"`) without time-zone day
     /// shifting, omitting the current year (`"Nov 27"`) and showing different
     /// years (`"Nov 27, 2025"`).
-    static func dateOnly(
+    public static func dateOnly(
         calendarDate raw: String?,
         now: Date = Date(),
         calendar: Calendar = .current
@@ -256,7 +256,7 @@ enum FriendlyDate {
     }
 
     /// Exact calendar date for prose hover detail, without inventing an instant.
-    static func calendarDateDetail(_ raw: String, calendar: Calendar = .current) -> String? {
+    public static func calendarDateDetail(_ raw: String, calendar: Calendar = .current) -> String? {
         let formatter = makeFormatter(calendar: calendar)
         formatter.dateFormat = "yyyy-MM-dd"
         formatter.isLenient = false
@@ -268,7 +268,7 @@ enum FriendlyDate {
     /// Formats a local month label, omitting the current year (`"November"` or
     /// `"Nov"`) and showing the year only when it differs (`"November 2027"` or
     /// `"Nov 2027"`).
-    static func monthYear(
+    public static func monthYear(
         _ date: Date,
         now: Date = Date(),
         calendar: Calendar = .current,
@@ -289,13 +289,13 @@ enum FriendlyDate {
     /// Relative phrasing for recency (`"just now"`, `"4 min ago"`, `"2h ago"`,
     /// `"3d ago"`) and countdowns (`"in 30s"`, `"in 15 min"`, `"in 3 hours"`,
     /// `"in 2 days"`).
-    static func relative(_ date: Date, now: Date = Date()) -> String {
+    public static func relative(_ date: Date, now: Date = Date()) -> String {
         relative(elapsedSeconds: Int(now.timeIntervalSince(date)))
     }
 
     /// Formats an elapsed-seconds delta (`now - date`): positive for past
     /// instants, negative for future instants.
-    static func relative(elapsedSeconds seconds: Int) -> String {
+    public static func relative(elapsedSeconds seconds: Int) -> String {
         if abs(seconds) < 5 { return "just now" }
         if seconds > 0 {
             if seconds < 90 { return "\(seconds)s ago" }
@@ -317,23 +317,23 @@ enum FriendlyDate {
         return days == 1 ? "in 1 day" : "in \(days) days"
     }
 
-    static func relative(epochSeconds: Int?, now: Date = Date()) -> String? {
+    public static func relative(epochSeconds: Int?, now: Date = Date()) -> String? {
         guard let epochSeconds, let date = parse(epochSeconds: epochSeconds) else { return nil }
         return relative(date, now: now)
     }
 
-    static func relative(epochSeconds: Int64?, now: Date = Date()) -> String? {
+    public static func relative(epochSeconds: Int64?, now: Date = Date()) -> String? {
         guard let epochSeconds, let date = parse(epochSeconds: epochSeconds) else { return nil }
         return relative(date, now: now)
     }
 
-    static func relative(_ raw: String?, now: Date = Date()) -> String? {
+    public static func relative(_ raw: String?, now: Date = Date()) -> String? {
         guard let raw, let date = parse(raw) else { return nil }
         return relative(date, now: now)
     }
 
     /// A scheduled action stays truthful even while the engine is still retrying.
-    static func scheduledAction(
+    public static func scheduledAction(
         reason: String, epochSeconds: Int64?, action: String,
         now: Date = Date(), calendar: Calendar = .current
     ) -> String {
@@ -352,23 +352,23 @@ enum FriendlyDate {
 
     /// Exact local timestamp for `.help(...)` tooltips, including year, seconds,
     /// and UTC offset: `"Dec 17, 2026 at 2:05:37 PM GMT-06:00"`.
-    static func absolute(_ date: Date, calendar: Calendar = .current) -> String {
+    public static func absolute(_ date: Date, calendar: Calendar = .current) -> String {
         let formatter = makeFormatter(calendar: calendar)
         formatter.dateFormat = "MMM d, yyyy 'at' h:mm:ss a OOOO"
         return formatter.string(from: date)
     }
 
-    static func absolute(epochSeconds: Int?, calendar: Calendar = .current) -> String? {
+    public static func absolute(epochSeconds: Int?, calendar: Calendar = .current) -> String? {
         guard let epochSeconds, let date = parse(epochSeconds: epochSeconds) else { return nil }
         return absolute(date, calendar: calendar)
     }
 
-    static func absolute(epochSeconds: Int64?, calendar: Calendar = .current) -> String? {
+    public static func absolute(epochSeconds: Int64?, calendar: Calendar = .current) -> String? {
         guard let epochSeconds, let date = parse(epochSeconds: epochSeconds) else { return nil }
         return absolute(date, calendar: calendar)
     }
 
-    static func absolute(_ raw: String?, calendar: Calendar = .current) -> String? {
+    public static func absolute(_ raw: String?, calendar: Calendar = .current) -> String? {
         guard let raw, let date = parse(raw) else { return nil }
         return absolute(date, calendar: calendar)
     }

@@ -1,0 +1,53 @@
+load("@build_bazel_rules_apple//apple:macos.bzl", "macos_unit_test")
+load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
+load("//tools/test-sandbox:defs.bzl", "XCODE_TEST_ENV")
+
+package(
+    default_visibility = ["//visibility:private"],
+    features = ["swift.treat_warnings_as_errors"],
+)
+
+# The one user-facing date and time formatter, shared by the Boss macOS and
+# iOS apps so both render an instant the same way.
+swift_library(
+    name = "friendly-date",
+    srcs = glob(["Sources/**/*.swift"]),
+    copts = [
+        "-swift-version",
+        "6",
+        "-strict-concurrency=complete",
+    ],
+    module_name = "BossFriendlyDate",
+    target_compatible_with = select({
+        "@platforms//os:ios": [],
+        "@platforms//os:macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = [
+        "//tools/boss/app-ios:__pkg__",
+        "//tools/boss/app-macos:__pkg__",
+    ],
+)
+
+swift_library(
+    name = "friendly_date_tests_lib",
+    testonly = True,
+    srcs = glob(["Tests/**/*.swift"]),
+    copts = [
+        "-swift-version",
+        "6",
+    ],
+    module_name = "BossFriendlyDateTests",
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [":friendly-date"],
+)
+
+macos_unit_test(
+    name = "friendly_date_tests",
+    size = "small",
+    env = XCODE_TEST_ENV,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [":friendly_date_tests_lib"],
+)

@@ -9,6 +9,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/gonzalezreal/textual", from: "0.3.1"),
+        .package(path: "../friendly-date"),
     ],
     targets: [
         .binaryTarget(
@@ -33,6 +34,7 @@ let package = Package(
             name: "Boss",
             dependencies: [
                 .product(name: "Textual", package: "textual"),
+                .product(name: "BossFriendlyDate", package: "friendly-date"),
                 "GhosttyKit",
                 "UpdateCore",
                 "DiagnosticIO",

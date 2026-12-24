@@ -7,6 +7,25 @@ import XCTest
 
 @MainActor
 final class SimulatorCaptureTests: XCTestCase {
+    func testTheFixtureConversationReachesTheTimeline() async throws {
+        let capture = SimulatorCapture(scene: .tabsChat)
+        let model = capture.makeModel()
+        model.start()
+        let chat = try XCTUnwrap(model.chat)
+        chat.activate()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while chat.store.status != .live, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(chat.store.status, .live)
+        XCTAssertFalse(chat.rows.contains { $0.content == .unsupported })
+        XCTAssertTrue(
+            chat.rows.contains {
+                if case .permission = $0.content { $0.isLive } else { false }
+            })
+        chat.stop()
+    }
+
     func testParseReadsSceneAndAppearance() {
         let capture = SimulatorCapture.parse([
             "Boss", "--capture-scene", "pairing-expired", "--capture-appearance", "dark",
@@ -14,6 +33,17 @@ final class SimulatorCaptureTests: XCTestCase {
         XCTAssertEqual(capture?.scene, .pairingExpired)
         XCTAssertEqual(capture?.flags.colorScheme, .dark)
         XCTAssertNil(SimulatorCapture.parse(["Boss"]))
+    }
+
+    func testAttachmentSceneLeavesOneSendableAndOneRefusedImage() async throws {
+        let capture = SimulatorCapture(scene: .chatAttachments)
+        let model = capture.makeModel()
+        model.start()
+        await capture.finishSetup(model)
+        let chat = try XCTUnwrap(model.chat)
+        XCTAssertEqual(chat.attachments.count, 2)
+        XCTAssertEqual(Array(chat.attachmentProblems.values), ["Larger than 8000 px"])
+        XCTAssertFalse(chat.canSend)
     }
 
     func testPairingFreshShowsTheEmptyForm() async {

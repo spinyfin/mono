@@ -151,6 +151,7 @@ swift_library(
         "//tools/boss/app-macos/Sources/DiagnosticIO",
         "//tools/boss/app-macos/Sources/PaneLayout",
         "//tools/boss/app-macos/Sources/UpdateCore",
+        "//tools/boss/friendly-date",
         "@ghostty_kit//:GhosttyKit",
         "@swiftpkg_textual//:Textual",
     ],

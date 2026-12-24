@@ -123,7 +123,7 @@ checks:
   # their local time zone (app-macos/AGENTS.md, "Friendly local dates and
   # times"). `FriendlyDate` is the only formatter for it.
   #
-  # Excluded: `FriendlyDate*.swift` (the formatter itself), `*Log.swift` file
+  # Excluded: `FriendlyDate*.swift` (the app's alias and prose layer for it), `*Log.swift` file
   # writers and `UpdateCore` (machine-readable stamps on disk, never shown;
   # `LogViewer` / `ActivityLogView` do not match the glob), and the
   # `Boss*Capture.swift` screenshot fixtures (they build engine-shaped input).
@@ -147,7 +147,7 @@ checks:
       patterns:
         - name: ad-hoc-date-formatter
           pattern: '(^|[^A-Za-z0-9_])(DateFormatter\(|RelativeDateTimeFormatter)'
-          message: "Format user-visible dates and times with FriendlyDate (tools/boss/app-macos/Sources/FriendlyDate.swift); extend it if a new shape is needed."
+          message: "Format user-visible dates and times with FriendlyDate (tools/boss/friendly-date/Sources/FriendlyDate.swift); extend it if a new shape is needed."
           severity: error
         - name: swift-date-format-style
           pattern: '(\.formatted\(\s*(date:|\.dateTime|\.relative|\.iso8601)|(^|[^:A-Za-z0-9_])(format:\s*\.(dateTime|relative|iso8601)|style:\s*\.(date|time|relative|offset|timer)\b))'
