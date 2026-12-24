@@ -160,9 +160,7 @@ fn three_level_chain_ending_at_mergeable_pr_is_your_move() {
     assert_eq!(rt.dispatch_wait_reason.as_deref(), Some("revision_pending"));
     assert_eq!(
         rt.dispatch_wait_label.as_deref(),
-        Some(
-            "Waiting on mono#4339 'Check design_investigation_model in effort compatibility test': ready to merge (your move)"
-        )
+        Some("Waiting for mono#4339 to merge")
     );
     assert_eq!(rt.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     let blocker = rt.dispatch_wait_blocker.as_ref().expect("root blocker");
@@ -185,10 +183,12 @@ fn three_level_chain_ending_at_mergeable_pr_is_your_move() {
         .in_progress_revision_status
         .as_ref()
         .expect("parent carries revision status");
+    assert_eq!(rev_status.summary, "Waiting for mono#4339 to merge");
     assert_eq!(
-        rev_status.summary,
-        "Waiting on mono#4339 'Check design_investigation_model in effort compatibility test': ready to merge (your move)"
+        rev_status.next_step.as_deref(),
+        Some("Your move, on that card: press Merge.")
     );
+    assert_eq!(rev_status.detail.as_deref(), Some("Via: Fix review findings"));
     assert_eq!(rev_status.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
 }
 
@@ -226,7 +226,7 @@ fn chain_ending_at_running_run_is_boss() {
     assert_eq!(rt.dispatch_wait_reason.as_deref(), Some("revision_pending"));
     assert_eq!(
         rt.dispatch_wait_label.as_deref(),
-        Some("Waiting on 'Fix review findings': running (Boss)")
+        Some("Waiting for 'Fix review findings'")
     );
     assert_eq!(rt.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
     assert_eq!(
@@ -271,11 +271,11 @@ fn multiple_roots_are_listed() {
     };
     assert_eq!(resolved.roots.len(), 2, "roots={:?}", resolved.roots);
     let caption = resolved.caption();
-    assert!(
-        caption.contains("mono#4339") && caption.contains("mono#4340"),
-        "caption={caption}"
+    assert_eq!(caption, "Waiting for mono#4339 and mono#4340 to merge");
+    assert_eq!(
+        resolved.next_step().as_deref(),
+        Some("Your move on those cards: review each item below.")
     );
-    assert!(caption.contains("also"), "caption={caption}");
     assert!(
         resolved
             .roots
@@ -523,11 +523,11 @@ fn prerequisite_with_running_ci_fix_is_boss() {
         resolved.roots.first().and_then(|hop| hop.next_actor.as_deref()),
         Some(NEXT_ACTOR_BOSS)
     );
-    assert!(
-        resolved.caption().contains("running (Boss)"),
-        "caption={}",
-        resolved.caption()
+    assert_eq!(
+        resolved.roots.first().map(|hop| hop.state_label.as_str()),
+        Some("running")
     );
+    assert_eq!(resolved.next_step().as_deref(), Some("Nothing is needed from you."));
 }
 
 /// A provider rate-limit hold on a ready run is external, not Boss progress.
@@ -1054,6 +1054,247 @@ fn active_project_root_does_not_claim_to_be_awaiting_dispatch() {
     let root = resolved.roots.first().unwrap();
     assert_eq!(root.state_label, "active");
     assert_eq!(root.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+}
+
+#[test]
+fn extra_change_outside_scope_uses_short_headline_and_shared_merge_popover_copy() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root extra change");
+    let title = "Gatekeeper cannot bind an owner-approved CI re-run to a worker multiple-choice card that offers a retry_ci option";
+    let dep = chore(&db, &product_id, title);
+    let dep_pr = "https://github.com/spinyfin/mono/pull/5436";
+    set_in_review(&db, &dep.id, dep_pr, "success", "mergeable");
+    {
+        let conn = db.connect().unwrap();
+        let detail = "Merge request ended: an automatic fix also changed 1 file outside this PR’s scope — review and merge again";
+        conn.execute(
+            "INSERT INTO merge_intents (id, work_item_id, pr_url, status, reason, detail, created_at)
+             VALUES ('intent_5436', ?1, ?2, 'invalidated', 'repair_outside_scope', ?3, '1')",
+            rusqlite::params![dep.id, dep_pr, detail],
+        )
+        .unwrap();
+    }
+
+    let parent = chore(&db, &product_id, "Waiting parent PR");
+    set_in_review(
+        &db,
+        &parent.id,
+        "https://github.com/spinyfin/mono/pull/5480",
+        "success",
+        "mergeable",
+    );
+    let rev = revision(&db, &parent.id, "Fix review findings");
+    block_on(&db, &rev.id, &dep.id);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET blocked_detail = ?2 WHERE id = ?1",
+            rusqlite::params![rev.id, format!("Answered · waits for {title}")],
+        )
+        .unwrap();
+
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let parent_card = card(&tree, &parent.id);
+    let rev_status = parent_card.in_progress_revision_status.as_ref().expect("rev status");
+    assert_eq!(rev_status.summary, "Waiting for mono#5436 to merge");
+    assert_eq!(
+        rev_status.next_step.as_deref(),
+        Some("Your move, on that card: review its extra change and press Merge again.")
+    );
+    assert_eq!(rev_status.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+    assert_eq!(rev_status.detail.as_deref(), Some("Via: Fix review findings"));
+    assert!(
+        !rev_status
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Answered · waits for")
+    );
+    assert_eq!(rev_status.blockers.len(), 1);
+    let blocker = &rev_status.blockers[0];
+    assert_eq!(blocker.title, title);
+    assert_eq!(
+        blocker.state_label.as_deref(),
+        Some("its merge request ended: an automatic fix also changed 1 file outside its scope")
+    );
+    assert!(
+        !blocker.state_label.as_deref().unwrap_or_default().contains("this PR"),
+        "{:?}",
+        blocker.state_label
+    );
+
+    let merge_popover = parent_card.merge_popover_status.as_ref().expect("merge popover");
+    assert_eq!(
+        merge_popover.detail,
+        "Waiting for mono#5436 to merge\nYour move, on that card: review its extra change and press Merge again.\nVia: Fix review findings"
+    );
+    assert!(!merge_popover.detail.contains("Answered · waits for"));
+    assert!(!merge_popover.detail.contains("this PR"));
+}
+
+#[test]
+fn waiting_on_ci_running_and_merge_queue_say_nothing_needed_from_you() {
+    for (ci_state, mq_state, mq_detail, expected_state) in [
+        ("in_progress", None, None, "CI running"),
+        (
+            "success",
+            Some("queued"),
+            Some(r#"{"position": 3}"#),
+            "in merge queue, position 3",
+        ),
+    ] {
+        let db = WorkDb::open_in_memory().unwrap();
+        let product_id = product(&db, expected_state);
+        let dep = chore(&db, &product_id, "Upstream PR");
+        set_in_review(
+            &db,
+            &dep.id,
+            "https://github.com/spinyfin/mono/pull/5437",
+            ci_state,
+            "mergeable",
+        );
+        if let Some(mq) = mq_state {
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET merge_queue_state = ?2, merge_queue_detail = ?3 WHERE id = ?1",
+                    rusqlite::params![dep.id, mq, mq_detail],
+                )
+                .unwrap();
+        }
+        let parent = chore(&db, &product_id, "Downstream PR");
+        set_in_review(
+            &db,
+            &parent.id,
+            "https://github.com/spinyfin/mono/pull/5481",
+            "success",
+            "mergeable",
+        );
+        let rev = revision(&db, &parent.id, "Follow-up");
+        block_on(&db, &rev.id, &dep.id);
+
+        let tree = db.get_work_tree(&product_id).unwrap();
+        let rev_status = card(&tree, &parent.id)
+            .in_progress_revision_status
+            .as_ref()
+            .expect("rev status");
+        assert_eq!(rev_status.summary, "Waiting for mono#5437 to merge");
+        assert_eq!(rev_status.next_step.as_deref(), Some("Nothing is needed from you."));
+        assert_eq!(rev_status.blockers[0].state_label.as_deref(), Some(expected_state));
+        let merge_popover = card(&tree, &parent.id)
+            .merge_popover_status
+            .as_ref()
+            .expect("merge popover");
+        assert_eq!(merge_popover.detail, "Waiting for mono#5437 to merge\nVia: Follow-up");
+    }
+}
+
+#[test]
+fn waiting_on_previous_revision_uses_short_headline_and_nothing_needed() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root prev revision");
+    let parent = chore(&db, &product_id, "Parent PR");
+    set_in_review(
+        &db,
+        &parent.id,
+        "https://github.com/spinyfin/mono/pull/5482",
+        "success",
+        "mergeable",
+    );
+    let first = revision(&db, &parent.id, "First revision");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&first.id])
+        .unwrap();
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&first.id)
+            .kind(ExecutionKind::RevisionImplementation)
+            .status(ExecutionStatus::Running)
+            .build(),
+    )
+    .unwrap();
+    let second = revision(&db, &parent.id, "Second revision");
+    block_on(&db, &second.id, &first.id);
+
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let blocked = card(&tree, &second.id)
+        .blocked_status_summary
+        .as_ref()
+        .expect("blocked summary");
+    assert_eq!(blocked.summary, "Waiting for 'First revision'");
+    assert_eq!(blocked.next_step.as_deref(), Some("Nothing is needed from you."));
+    assert!(blocked.detail.is_none(), "detail={:?}", blocked.detail);
+}
+
+#[test]
+fn two_prerequisites_with_one_needing_you_names_that_card() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root mixed multi");
+    let waiting = chore(&db, &product_id, "Needs two PRs");
+    let ready = chore(&db, &product_id, "Add parser support");
+    let running = chore(&db, &product_id, "Add type checker");
+    set_in_review(
+        &db,
+        &ready.id,
+        "https://github.com/spinyfin/mono/pull/4339",
+        "success",
+        "mergeable",
+    );
+    set_in_review(
+        &db,
+        &running.id,
+        "https://github.com/spinyfin/mono/pull/4340",
+        "in_progress",
+        "mergeable",
+    );
+    block_on(&db, &waiting.id, &ready.id);
+    db.add_dependency(AddDependencyInput {
+        dependent: waiting.id.clone(),
+        prerequisite: running.id.clone(),
+        relation: Some("blocks".to_owned()),
+    })
+    .unwrap();
+
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let blocked = card(&tree, &waiting.id)
+        .blocked_status_summary
+        .as_ref()
+        .expect("blocked summary");
+    assert_eq!(blocked.summary, "Waiting for mono#4339 and mono#4340 to merge");
+    assert_eq!(
+        blocked.next_step.as_deref(),
+        Some("Your move, on mono#4339: press Merge.")
+    );
+    assert!(blocked.detail.is_none(), "detail={:?}", blocked.detail);
+    assert_eq!(blocked.blockers.len(), 2);
+}
+
+#[test]
+fn answered_waiting_detail_is_kept_when_it_is_the_only_explanation() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root answered only");
+    let waiting = chore(&db, &product_id, "Orphaned answered wait");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'dependency',
+                    blocked_detail = 'Answered · waits for Old gate'
+             WHERE id = ?1",
+            [&waiting.id],
+        )
+        .unwrap();
+
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let blocked = card(&tree, &waiting.id)
+        .blocked_status_summary
+        .as_ref()
+        .expect("blocked summary");
+    assert!(
+        blocked.summary.contains("Answered · waits for Old gate"),
+        "summary={}",
+        blocked.summary
+    );
 }
 
 #[path = "wait_root_actor_tests.rs"]

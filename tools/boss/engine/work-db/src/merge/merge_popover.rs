@@ -923,12 +923,26 @@ fn resolve_with_admission_and_note(
             MergeStep::Boss
         };
         let detail = if task.in_revision_blocked_only {
-            with_action(
-                summary
-                    .map(|reason| reason.detail.as_deref().unwrap_or(&reason.summary))
-                    .unwrap_or("Work on the requested changes is blocked."),
-                "Open the blocked revision and read its question or failure explanation. Resolve that issue so the repair can continue.",
-            )
+            match summary.filter(|s| !s.blockers.is_empty()) {
+                Some(s) => {
+                    let mut parts = vec![s.summary.clone()];
+                    if actor == Some(NEXT_ACTOR_HUMAN)
+                        && let Some(step) = s.next_step.as_deref().filter(|s| !s.is_empty())
+                    {
+                        parts.push(step.to_owned());
+                    }
+                    if let Some(d) = s.detail.as_deref().filter(|d| !d.is_empty() && *d != s.summary) {
+                        parts.push(d.to_owned());
+                    }
+                    parts.join("\n")
+                }
+                None => with_action(
+                    summary
+                        .map(|reason| reason.detail.as_deref().unwrap_or(&reason.summary))
+                        .unwrap_or("Work on the requested changes is blocked."),
+                    "Open the blocked revision and read its question or failure explanation. Resolve that issue so the repair can continue.",
+                ),
+            }
         } else if held_for_review_fix {
             "Boss is addressing automatic review findings. Your merge request is held and will continue automatically if the fix is minor.".to_owned()
         } else {

@@ -2028,6 +2028,9 @@ pub struct StatusReasonSummary {
     pub tone: String,
     /// Concrete single-line summary owned by the engine.
     pub summary: String,
+    /// Optional single-line sentence naming who acts next and where.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
     /// Optional multi-line supporting details (dependency title/state,
     /// `blocked_detail`, multiple revisions, wait chain, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]

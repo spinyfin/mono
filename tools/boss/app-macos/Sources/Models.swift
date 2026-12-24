@@ -439,8 +439,18 @@ enum WorkBlockedBadge {
     static func badgeText(for task: WorkTask) -> String? {
         guard task.status == "blocked" else { return nil }
         guard let reason = task.blockedReason else { return "Blocked" }
-        if isAnsweredAndWaiting(task), let detail = task.blockedDetail { return detail }
+        if isAnsweredAndWaiting(task), let detail = task.blockedDetail,
+           !summaryAlreadyNamesWait(task.blockedStatusSummary) {
+            return detail
+        }
         return label(forReason: reason)
+    }
+
+    private static func summaryAlreadyNamesWait(_ summary: StatusReasonSummary?) -> Bool {
+        guard let summary else { return false }
+        return !summary.blockers.isEmpty
+            || summary.summary.hasPrefix("Waiting for ")
+            || summary.summary.hasPrefix("Wait cycle:")
     }
 
     /// Prefix stored in `blockedDetail` after a question is answered while

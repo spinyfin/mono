@@ -70,11 +70,15 @@ impl WaitHop {
             .build()
     }
 
-    fn display_name(&self) -> String {
+    fn short_target(&self) -> String {
         match self.pr_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(pr) => format!("{pr} '{}'", self.title),
+            Some(pr) => pr.to_owned(),
             None => format!("'{}'", self.title),
         }
+    }
+
+    fn is_pr_in_review(&self) -> bool {
+        self.status == "in_review" && self.pr_label.as_deref().is_some_and(|s| !s.trim().is_empty())
     }
 }
 
@@ -110,56 +114,118 @@ impl WaitRoot {
 
     pub(super) fn caption(&self) -> String {
         if let Some(cycle) = &self.cycle {
-            let names: Vec<String> = cycle.iter().map(WaitHop::display_name).collect();
+            let names: Vec<String> = cycle.iter().map(WaitHop::short_target).collect();
             return format!("Wait cycle: {}", names.join(" → "));
         }
         match self.roots.as_slice() {
             [] => String::new(),
-            [first] => hop_caption(first),
-            [first, rest @ ..] => {
-                let mut text = hop_caption(first);
-                for hop in rest {
-                    text.push_str("; also ");
-                    text.push_str(&hop_clause(hop));
+            [only] => {
+                let target = only.short_target();
+                if only.is_pr_in_review() {
+                    format!("Waiting for {target} to merge")
+                } else {
+                    format!("Waiting for {target}")
                 }
-                text
             }
+            [first, second] => {
+                let suffix = if first.is_pr_in_review() && second.is_pr_in_review() {
+                    " to merge"
+                } else {
+                    ""
+                };
+                format!(
+                    "Waiting for {} and {}{suffix}",
+                    first.short_target(),
+                    second.short_target()
+                )
+            }
+            [first, rest @ ..] => format!("Waiting for {} and {} more", first.short_target(), rest.len()),
         }
     }
 
-    pub(super) fn chain_caption(&self) -> Option<String> {
-        if self.chain.len() < 2 {
+    pub(super) fn next_step(&self) -> Option<String> {
+        if self.cycle.is_some() {
+            return Some("Break the dependency cycle on one of those cards.".to_owned());
+        }
+        if self.roots.is_empty() {
             return None;
         }
-        Some(
-            self.chain
-                .iter()
-                .map(WaitHop::display_name)
-                .collect::<Vec<_>>()
-                .join(" waits on "),
-        )
+        let human_roots: Vec<&WaitHop> = self
+            .roots
+            .iter()
+            .filter(|hop| hop.next_actor.as_deref() == Some(NEXT_ACTOR_HUMAN))
+            .collect();
+        match (self.roots.len(), human_roots.as_slice()) {
+            (_, []) => Some("Nothing is needed from you.".to_owned()),
+            (1, [only]) => Some(human_next_step(only, "that card")),
+            (_, [only]) => {
+                let target = only.short_target();
+                Some(human_next_step(only, &target))
+            }
+            _ => Some("Your move on those cards: review each item below.".to_owned()),
+        }
     }
 }
 
-fn hop_caption(hop: &WaitHop) -> String {
-    format!("Waiting on {}", hop_clause(hop))
+fn human_next_step(hop: &WaitHop, place: &str) -> String {
+    let state = hop.state_label.to_ascii_lowercase();
+    let action = if state.starts_with("its merge request ended:") {
+        if state.contains("outside its scope") {
+            "review its extra change and press Merge again."
+        } else if state.contains("reverse your recorded decision") {
+            "review the decision change and press Merge again."
+        } else if state.contains("rebased pr could not be checked") {
+            "review the rebased changes and press Merge again."
+        } else {
+            "review the change and press Merge again."
+        }
+    } else if state == "ready to merge" {
+        "press Merge."
+    } else if state.contains("conflict") {
+        "resolve the merge conflict."
+    } else if state == "ci failed" || state.contains("ci auto-fix exhausted") {
+        "fix the failing checks or retry."
+    } else if state == "changes requested" {
+        "address the requested changes."
+    } else if state.contains("human review") {
+        "review and approve it."
+    } else if state == "awaiting your answer" {
+        "answer its question."
+    } else if state == "awaiting gatekeeper decision" {
+        "review the gatekeeper decision."
+    } else if state == "awaiting your brief edit" {
+        "edit its brief."
+    } else if state == "waiting for you to start" {
+        "start it."
+    } else if state == "dispatch paused" {
+        "resume dispatch."
+    } else if state == "in review" {
+        "review and merge it."
+    } else {
+        "check its status."
+    };
+    format!("Your move, on {place}: {action}")
 }
 
-fn hop_clause(hop: &WaitHop) -> String {
-    let target = hop.display_name();
-    match hop.next_actor.as_deref().map(actor_phrase) {
-        Some(actor) => format!("{target}: {} ({actor})", hop.state_label),
-        None => format!("{target}: {}", hop.state_label),
-    }
-}
-
-fn actor_phrase(actor: &str) -> &'static str {
-    match actor {
-        NEXT_ACTOR_HUMAN => "your move",
-        NEXT_ACTOR_BOSS => "Boss",
-        NEXT_ACTOR_EXTERNAL => "external",
-        _ => "unknown",
-    }
+/// Rewrite phrases written from the other card's own point of view so they
+/// read clearly when shown on a card waiting for it.
+fn other_item_state_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let text = if let Some(rest) = trimmed.strip_prefix("Merge request ended: ") {
+        let body = rest
+            .strip_suffix(" — review and merge again")
+            .or_else(|| rest.strip_suffix(" - review and merge again"))
+            .unwrap_or(rest);
+        format!("its merge request ended: {body}")
+    } else {
+        trimmed.to_owned()
+    };
+    text.replace("this PR’s", "its")
+        .replace("this PR's", "its")
+        .replace("this PR", "that PR")
+        .replace("this item’s", "its")
+        .replace("this item's", "its")
+        .replace("this item", "that item")
 }
 
 /// Walk from one waiting item. No statements when the caller has nothing to
@@ -599,7 +665,7 @@ fn is_external_review_wait(node: &NodeRow) -> bool {
 fn classified_hop(node: &NodeRow, live: Option<&LiveExec>) -> WaitHop {
     let (state, actor) = classify_state(node, live);
     let mut hop = node.hop.clone();
-    hop.state_label = state;
+    hop.state_label = other_item_state_label(&state);
     hop.next_actor = (!actor.is_empty()).then(|| actor.to_owned());
     hop
 }

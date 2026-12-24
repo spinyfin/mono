@@ -201,6 +201,33 @@ final class WorkBlockedBadgeTests: XCTestCase {
         XCTAssertFalse(WorkBlockedBadge.isAnsweredAndWaiting(task))
     }
 
+    /// When the engine summary already says what is awaited, drop the redundant
+    /// "Answered · waits for ..." badge text.
+    func testAnsweredWaitingHiddenWhenSummaryAlreadyNamesWait() {
+        var task = makeTask(
+            status: "blocked",
+            blockedReason: "dependency",
+            blockedDetail: "Answered · waits for Gate"
+        )
+        task.blockedStatusSummary = StatusReasonSummary(
+            tone: "pending",
+            summary: "Waiting for mono#5436 to merge",
+            nextStep: "Your move, on that card: review its extra change and press Merge again.",
+            blockers: [
+                WaitBlockerRef(
+                    workItemID: "task_5436",
+                    productID: "fixture",
+                    shortID: 5436,
+                    title: "Gate",
+                    status: "in_review",
+                    prLabel: "mono#5436"
+                ),
+            ],
+            nextActor: "human"
+        )
+        XCTAssertEqual(WorkBlockedBadge.badgeText(for: task), "Dependency")
+    }
+
     // MARK: - Helpers
 
     private func makeTask(
