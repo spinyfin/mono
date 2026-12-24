@@ -3,6 +3,7 @@
 //! Rows are keyed by PR URL, so later fixing runs on the same PR find the
 //! ownership recorded when it was created. Every gate that depends on stored
 //! state is re-evaluated inside the transaction that claims an attempt.
+use super::draft_publication_watch::producer_hold;
 use super::*;
 
 /// Audit property recorded once when the engine takes ownership of a draft.
@@ -70,6 +71,8 @@ pub enum DraftBlocker {
     /// A newer head has been observed since this observation was requested.
     StaleObservation,
     ProducerActive,
+    /// A run newer than the delivering one stopped without delivering.
+    Superseded,
     Stopped,
     BackingOff,
 }
@@ -90,6 +93,8 @@ pub enum DraftClaim {
 pub enum DraftAttemptFailure {
     /// No request was sent, so the attempt is handed back.
     NotSent,
+    /// No request was sent, but asking again before this time is pointless.
+    Defer(i64),
     RetryAt(i64),
     Stop,
 }
@@ -137,33 +142,6 @@ pub(super) fn pushes_commits(kind: &ExecutionKind) -> bool {
     !kind.never_writes_pr_branch() && !matches!(kind, ExecutionKind::AnswerAgent | ExecutionKind::AutomationTriage)
 }
 
-/// Whether a producer other than the delivering execution is at work on the
-/// owning item, on another item bound to the PR, or on any of their revisions.
-fn other_producer_active(conn: &Connection, row: &DraftPublication) -> Result<bool> {
-    let mut statement = conn.prepare(
-        "WITH RECURSIVE family(id) AS (
-             SELECT ?1
-             UNION SELECT id FROM tasks WHERE pr_url = ?2
-             UNION SELECT t.id FROM tasks t JOIN family f ON t.parent_task_id = f.id WHERE t.kind = 'revision'
-         )
-         SELECT e.id, e.kind FROM work_executions e JOIN family f ON e.work_item_id = f.id
-         WHERE e.status IN ('claimed', 'running', 'waiting_human')",
-    )?;
-    let active = statement
-        .query_map(params![row.work_item_id, row.pr_url], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, kind) in active {
-        if row.delivered_execution_id.as_deref() != Some(id.as_str())
-            && pushes_commits(&kind.parse().map_err(anyhow::Error::msg)?)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Whether the head-observation generation shows `head` was superseded: the
 /// owning item's head was written after `generation` was read, and differs.
 /// A stored head that merely lags does not count.
@@ -189,7 +167,9 @@ fn blocker(
     head: &str,
     generation: i64,
     now: i64,
+    declarations_required: bool,
 ) -> Result<Option<DraftBlocker>> {
+    let producer_hold = producer_hold(conn, row, declarations_required)?;
     Ok(if row.published_at.is_some() {
         Some(DraftBlocker::AlreadyPublished)
     } else if row.manual {
@@ -200,8 +180,8 @@ fn blocker(
         Some(DraftBlocker::StaleHead)
     } else if observation_superseded(conn, row, head, generation)? {
         Some(DraftBlocker::StaleObservation)
-    } else if other_producer_active(conn, row)? {
-        Some(DraftBlocker::ProducerActive)
+    } else if producer_hold.is_some() {
+        producer_hold
     } else if row.stopped {
         Some(DraftBlocker::Stopped)
     } else if row.next_attempt_at.is_some_and(|at| at > now) {
@@ -251,9 +231,10 @@ impl WorkDb {
         )? == 1)
     }
 
-    /// Accept `head` as delivered by `execution_id`. A new head starts a fresh
-    /// retry budget; replaying the current head changes nothing. Returns
-    /// whether the PR is owned.
+    /// Accept `head` as delivered by `execution_id`, or by a person's Merge
+    /// press when there is none. A new head starts a fresh retry budget;
+    /// replaying the current head changes nothing, except that a Merge press
+    /// replaces a run's authority over it. Returns whether the PR is owned.
     pub fn accept_draft_pr_delivery(&self, pr_url: &str, head: &str, execution_id: Option<&str>) -> Result<bool> {
         anyhow::ensure!(!head.is_empty(), "a delivery must name the PR head");
         let mut conn = self.connect()?;
@@ -266,7 +247,8 @@ impl WorkDb {
              SET delivered_head = ?2, delivered_execution_id = ?3, delivered_at = ?4,
                  attempts = 0, claim_token = claim_token + 1, next_attempt_at = NULL, stopped = 0,
                  reason = NULL, updated_at = ?4
-             WHERE pr_url = ?1 AND delivered_head IS NOT ?2",
+             WHERE pr_url = ?1
+               AND (delivered_head IS NOT ?2 OR (?3 IS NULL AND delivered_execution_id IS NOT NULL))",
             params![pr_url, head, execution_id, now_string()],
         )?;
         tx.commit()?;
@@ -280,12 +262,13 @@ impl WorkDb {
         head: &str,
         head_generation: i64,
         now: i64,
+        declarations_required: bool,
     ) -> Result<Option<DraftBlocker>> {
         let conn = self.connect()?;
         let Some(row) = load(&conn, pr_url)? else {
             return Ok(Some(DraftBlocker::NotOwned));
         };
-        blocker(&conn, &row, head, head_generation, now)
+        blocker(&conn, &row, head, head_generation, now, declarations_required)
     }
 
     /// Start one publication attempt for `head` if stored state allows it.
@@ -299,13 +282,14 @@ impl WorkDb {
         head_generation: i64,
         now: i64,
         lease_until: i64,
+        declarations_required: bool,
     ) -> Result<DraftClaim> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let Some(row) = load(&tx, pr_url)? else {
             return Ok(DraftClaim::Blocked(DraftBlocker::NotOwned));
         };
-        if let Some(blocker) = blocker(&tx, &row, head, head_generation, now)? {
+        if let Some(blocker) = blocker(&tx, &row, head, head_generation, now, declarations_required)? {
             return Ok(DraftClaim::Blocked(blocker));
         }
         let attempt = row.attempts.saturating_add(1);
@@ -331,6 +315,7 @@ impl WorkDb {
     ) -> Result<bool> {
         let (refund, next, stopped) = match failure {
             DraftAttemptFailure::NotSent => (1, None, false),
+            DraftAttemptFailure::Defer(at) => (1, Some(at), false),
             DraftAttemptFailure::RetryAt(at) => (0, Some(at), false),
             DraftAttemptFailure::Stop => (0, None, true),
         };

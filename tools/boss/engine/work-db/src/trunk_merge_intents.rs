@@ -22,8 +22,6 @@ use super::*;
 pub const TRUNK_INTENT_AWAITING_RESUBMIT: &str = "boss:awaiting_resubmit";
 pub const TRUNK_INTENT_SUPERSEDED_BY_CONFLICT: &str = "boss:superseded_by_conflict";
 pub const TRUNK_INTENT_SUBMIT_FAILED: &str = "boss:submit_failed";
-/// Merge requested while the PR was a draft the engine has yet to publish.
-pub const TRUNK_INTENT_AWAITING_PUBLICATION: &str = "boss:awaiting_publication";
 /// Merge-click CI rebase whose rebased head is still red: the poller must
 /// `cancelPullRequest` and only then retire the intent, so Trunk does not
 /// keep a PR Boss has already stopped tracking.

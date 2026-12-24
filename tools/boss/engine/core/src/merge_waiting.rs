@@ -350,6 +350,14 @@ async fn resume_for_signoff(
                 )
             }
         }
+        // A draft the engine has just published can still read as a draft to
+        // the merge, which reports it this way: the request keeps waiting.
+        Err(err)
+            if err.is::<WaitingForChecks>()
+                && db.draft_publication_holds_merge(&candidate.pr_url, boss_engine_utils::epoch_time::now_epoch_secs())? =>
+        {
+            resume_after_stale_retry(db, &intent.id)
+        }
         // The poller saw checks pass and a ready merge state, but GitHub's
         // merge command still reported pending required checks.
         Err(err) if err.is::<WaitingForChecks>() => pause(

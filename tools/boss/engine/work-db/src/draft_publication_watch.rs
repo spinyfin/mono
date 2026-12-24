@@ -5,10 +5,14 @@
 //! open one as a draft. It lets ownership be recorded later even if the run
 //! stopped before reporting the PR it opened. A draft the engine never asked
 //! for is never adopted.
-use super::draft_publication::{load, pushes_commits};
+use super::draft_publication::{DraftBlocker, DraftPublication, load, pushes_commits};
 use super::*;
 
 pub(crate) const MIGRATION_ID: &str = "20261223_1827_pr_draft_intents";
+
+/// Trunk intent state: merge requested while the PR was a draft the engine has
+/// yet to publish.
+pub const TRUNK_INTENT_AWAITING_PUBLICATION: &str = "boss:awaiting_publication";
 
 /// How long after publication an observation may still say "draft".
 const STALE_OBSERVATION_SECS: i64 = 600;
@@ -19,6 +23,15 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             work_item_id TEXT PRIMARY KEY NOT NULL,
             manual INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL
+        );",
+    )?;
+    // The head each run published, as GitHub confirmed it to that run.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pr_draft_published_heads (
+            pr_url TEXT NOT NULL,
+            execution_id TEXT NOT NULL,
+            head TEXT NOT NULL,
+            PRIMARY KEY (pr_url, execution_id)
         );",
     )?;
     Ok(())
@@ -46,6 +59,9 @@ pub struct DraftProducers {
     pub pending: bool,
     /// The newest started one, when it finished with its work delivered.
     pub delivered_by: Option<String>,
+    /// The head that delivery covers, recorded when the run published it.
+    /// `None` when no published head was ever recorded.
+    pub delivered_head: Option<String>,
 }
 
 struct Producer {
@@ -90,6 +106,62 @@ fn producers(conn: &Connection, work_item_id: &str, pr_url: &str) -> Result<Vec<
     Ok(producers)
 }
 
+impl Producer {
+    /// Queued, starting, running or waiting on a person.
+    fn pending(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "queued" | "ready" | "waiting_dependency" | "claimed" | "running" | "waiting_human"
+        )
+    }
+
+    fn delivered(&self, declarations_required: bool) -> bool {
+        self.status == "completed" && (!declarations_required || self.outcome.as_deref() == Some("delivered"))
+    }
+}
+
+/// The run whose result says whether the PR's head is delivered: the newest
+/// started one. A run that had nothing to change says nothing either way.
+fn newest_applicable(producers: &[Producer]) -> Option<&Producer> {
+    producers
+        .iter()
+        .find(|p| p.started && p.outcome.as_deref() != Some("no_changes_needed"))
+}
+
+/// Why execution history forbids publishing `row`'s stored delivery. A delivery
+/// with no execution was accepted by a person, so only unfinished runs hold it.
+pub(super) fn producer_hold(
+    conn: &Connection,
+    row: &DraftPublication,
+    declarations_required: bool,
+) -> Result<Option<DraftBlocker>> {
+    let producers = producers(conn, &row.work_item_id, &row.pr_url)?;
+    let delivering = row.delivered_execution_id.as_deref();
+    if producers
+        .iter()
+        .any(|p| p.pending() && Some(p.id.as_str()) != delivering)
+    {
+        return Ok(Some(DraftBlocker::ProducerActive));
+    }
+    let superseded = delivering.is_some_and(|delivering| {
+        newest_applicable(&producers).is_some_and(|p| p.id != delivering && !p.delivered(declarations_required))
+    });
+    Ok(superseded.then_some(DraftBlocker::Superseded))
+}
+
+/// The head `execution_id` delivered: the one it published, else the one its
+/// completion verified, else the last one any run published.
+fn delivered_head(conn: &Connection, pr_url: &str, execution_id: &str) -> Result<Option<String>> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(
+             (SELECT head FROM pr_draft_published_heads WHERE pr_url = ?1 AND execution_id = ?2),
+             (SELECT NULLIF(pr_head_after, '') FROM work_executions WHERE id = ?2),
+             (SELECT head FROM pr_draft_published_heads WHERE pr_url = ?1 ORDER BY rowid DESC LIMIT 1))",
+        params![pr_url, execution_id],
+        |r| r.get(0),
+    )?)
+}
+
 fn producer_state(
     conn: &Connection,
     work_item_id: &str,
@@ -97,20 +169,19 @@ fn producer_state(
     declarations_required: bool,
 ) -> Result<DraftProducers> {
     let producers = producers(conn, work_item_id, pr_url)?;
-    let pending = producers.iter().any(|p| {
-        matches!(
-            p.status.as_str(),
-            "queued" | "ready" | "waiting_dependency" | "claimed" | "running" | "waiting_human"
-        )
-    });
-    // A run that had nothing to change says nothing about the head either way.
-    let delivered_by = producers
-        .into_iter()
-        .find(|p| p.started && p.outcome.as_deref() != Some("no_changes_needed"))
-        .filter(|p| p.status == "completed")
-        .filter(|p| !declarations_required || p.outcome.as_deref() == Some("delivered"))
-        .map(|p| p.id);
-    Ok(DraftProducers { pending, delivered_by })
+    let pending = producers.iter().any(Producer::pending);
+    let delivered_by = newest_applicable(&producers)
+        .filter(|p| p.delivered(declarations_required))
+        .map(|p| p.id.clone());
+    let delivered_head = match delivered_by.as_deref() {
+        Some(id) => delivered_head(conn, pr_url, id)?,
+        None => None,
+    };
+    Ok(DraftProducers {
+        pending,
+        delivered_by,
+        delivered_head,
+    })
 }
 
 /// The intent of the item bound to `pr_url`, if one was recorded.
@@ -155,6 +226,15 @@ impl WorkDb {
         self.connect()?.execute(
             "DELETE FROM pr_draft_intents WHERE work_item_id = ?1",
             params![work_item_id],
+        )?;
+        Ok(())
+    }
+
+    /// Record the head GitHub confirmed `execution_id` published to `pr_url`.
+    pub fn record_draft_pr_published_head(&self, pr_url: &str, execution_id: &str, head: &str) -> Result<()> {
+        self.connect()?.execute(
+            "INSERT OR REPLACE INTO pr_draft_published_heads (pr_url, execution_id, head) VALUES (?1, ?2, ?3)",
+            params![pr_url, execution_id, head],
         )?;
         Ok(())
     }

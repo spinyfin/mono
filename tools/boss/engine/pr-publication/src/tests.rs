@@ -21,13 +21,15 @@ const NOW: i64 = 1_000_000;
 const LATER: i64 = NOW + 100_000;
 
 /// Records each mutation and answers it with the queued failures, then
-/// successes. Reads report `head` and the configured branch rules.
+/// successes (a queued `None` never answers). Reads report `head` and the configured branch rules.
 struct FakeGitHub {
-    failures: Mutex<VecDeque<GhRunnerError>>,
+    failures: Mutex<VecDeque<Option<GhRunnerError>>>,
     calls: Mutex<Vec<String>>,
     head: Mutex<String>,
     base: FakeBase,
-    hang: std::sync::atomic::AtomicBool,
+    /// Reads that fail, or never answer when there is no error, by the path or
+    /// query they ask for.
+    broken_read: Mutex<Option<(&'static str, Option<&'static str>)>>,
 }
 
 /// The base branch reads of a [`FakeGitHub`].
@@ -56,14 +58,29 @@ impl Default for FakeGitHub {
                 failure: Mutex::default(),
                 reads: Default::default(),
             },
-            hang: Default::default(),
+            broken_read: Default::default(),
         }
     }
 }
 
 impl FakeGitHub {
     fn fail(&self, error: GhRunnerError) {
-        self.failures.lock().unwrap().push_back(error);
+        self.failures.lock().unwrap().push_back(Some(error));
+    }
+
+    fn hang_once(&self) {
+        self.failures.lock().unwrap().push_back(None);
+    }
+
+    async fn read(&self, what: &str) -> Result<(), GhRunnerError> {
+        let broken = *self.broken_read.lock().unwrap();
+        match broken {
+            Some((broken, error)) if what.contains(broken) => match error {
+                Some(message) => Err(GhRunnerError::transient(message)),
+                None => std::future::pending().await,
+            },
+            _ => Ok(()),
+        }
     }
 
     fn fail_read(&self, path_part: &'static str, error: GhRunnerError) {
@@ -84,22 +101,23 @@ impl GhRunner for FakeGitHub {
     async fn graphql(&self, query: &str, vars: &[(&str, &str)], _: Option<&str>) -> Result<Value, GhRunnerError> {
         if query == PR_TARGET_QUERY {
             self.base.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.read("target").await?;
             let head = self.head.lock().unwrap().clone();
             return Ok(json!({"data": {"node": {"headRefOid": head, "baseRefName": "main",
                 "baseRepository": {"nameWithOwner": "test/repo"}}}}));
         }
         self.calls.lock().unwrap().push(vars[0].1.to_owned());
-        if self.hang.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            std::future::pending::<()>().await;
-        }
-        match self.failures.lock().unwrap().pop_front() {
-            Some(error) => Err(error),
+        let next = self.failures.lock().unwrap().pop_front();
+        match next {
+            Some(Some(error)) => Err(error),
+            Some(None) => std::future::pending().await,
             None => Ok(json!({"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": false}}}})),
         }
     }
 
     async fn rest_get(&self, path: &str, _: Option<&str>) -> Result<GhResponse, GhRunnerError> {
         self.base.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.read(path).await?;
         let mut failure = self.base.failure.lock().unwrap();
         if let Some((_, error)) = failure.take_if(|(part, _)| path.contains(*part)) {
             return Err(error);
@@ -196,6 +214,18 @@ impl Fixture {
         id
     }
 
+    /// Cube confirmed to `execution_id` that it published `head`.
+    fn pushed(&self, execution_id: &str, head: &str) {
+        self.db.record_draft_pr_published_head(URL, execution_id, head).unwrap();
+    }
+
+    /// A run that published `head` and declared it delivered.
+    fn delivered_run(&self, head: &str) -> String {
+        let id = self.ran(ExecutionStatus::Completed, Some("delivered"));
+        self.pushed(&id, head);
+        id
+    }
+
     fn deliver_run(&self, execution_id: &str) {
         self.db
             .connect()
@@ -205,6 +235,19 @@ impl Fixture {
                 [execution_id],
             )
             .unwrap();
+    }
+
+    /// Reconcile a green observation of the run that delivered "a".
+    async fn run_delivered(&self, now: i64) -> PublicationOutcome {
+        let execution = self
+            .db
+            .draft_pr_producers(URL, &self.task_id, true)
+            .unwrap()
+            .delivered_by;
+        self.db
+            .accept_draft_pr_delivery(URL, "a", execution.as_deref())
+            .unwrap();
+        self.run(&green("a"), now).await
     }
 
     /// One publication pass over whatever the database says to watch.
@@ -372,8 +415,9 @@ async fn nothing_is_mutated_without_positive_evidence() {
         ),
     );
     let empty = probe_with("a", checks(CiCompleteness::Missing, Vec::new()));
-    for probe in [unknown_draft, no_node, no_checks, incomplete, empty] {
-        assert!(matches!(f.run(&probe, NOW).await, PublicationOutcome::Waiting(_)));
+    for (at, probe) in (0..).zip([unknown_draft, no_node, no_checks, incomplete, empty]) {
+        let now = NOW + at * UNPROVEN_RETRY_SECS;
+        assert!(matches!(f.run(&probe, now).await, PublicationOutcome::Waiting(_)));
     }
     assert_eq!(f.github.calls(), 0);
 
@@ -425,7 +469,7 @@ async fn publication_needs_proof_of_what_the_base_branch_requires() {
     f.github.base.responses.lock().unwrap().1 = json!([{"type": "required_status_checks",
         "parameters": {"required_status_checks": [{"context": "lint"}]}}]);
     assert_eq!(
-        f.run(&green("a"), NOW).await,
+        f.run(&green("a"), NOW + UNPROVEN_RETRY_SECS).await,
         waiting("Required checks are still running")
     );
     assert_eq!(f.github.calls(), 0);
@@ -477,7 +521,7 @@ async fn a_late_failure_from_an_earlier_claim_changes_nothing() {
     f.deliver("a");
     let claim = |now: i64| match f
         .db
-        .claim_draft_publication(URL, "a", f.generation(), now, now + 300)
+        .claim_draft_publication(URL, "a", f.generation(), now, now + 300, true)
         .unwrap()
     {
         DraftClaim::Claimed { token, .. } => token,
@@ -521,7 +565,7 @@ async fn waiting_does_not_replace_the_reason_for_stopping_or_backing_off() {
 async fn a_hung_mutation_times_out_and_is_retried() {
     let f = fixture();
     f.deliver("a");
-    f.github.hang.store(true, std::sync::atomic::Ordering::SeqCst);
+    f.github.hang_once();
     assert!(matches!(
         f.run(&green("a"), NOW).await,
         PublicationOutcome::RetryLater(reason) if reason.contains("timed out")
@@ -571,6 +615,9 @@ async fn manual_drafts_are_never_published_and_later_runs_cannot_undo_that() {
 #[tokio::test]
 async fn another_active_producer_holds_publication_until_it_stops() {
     for status in [
+        ExecutionStatus::Queued,
+        ExecutionStatus::Ready,
+        ExecutionStatus::WaitingDependency,
         ExecutionStatus::Claimed,
         ExecutionStatus::Running,
         ExecutionStatus::WaitingHuman,
@@ -611,7 +658,7 @@ async fn a_claimed_attempt_is_not_duplicated_and_a_crashed_one_is_retried() {
     let f = fixture();
     f.deliver("a");
     // Another pass claimed the attempt and then never finished.
-    f.db.claim_draft_publication(URL, "a", f.generation(), NOW, NOW + 300)
+    f.db.claim_draft_publication(URL, "a", f.generation(), NOW, NOW + 300, true)
         .unwrap();
     assert!(matches!(
         f.run(&green("a"), NOW).await,
@@ -766,7 +813,7 @@ async fn a_persistently_refused_read_stops() {
 #[tokio::test]
 async fn a_delivery_declared_before_checks_finish_publishes_after_a_restart() {
     let mut f = fixture();
-    f.ran(ExecutionStatus::Completed, Some("delivered"));
+    f.delivered_run("a");
     // A later run with nothing to change does not undo the delivery.
     f.ran(ExecutionStatus::Completed, Some("no_changes_needed"));
     assert_eq!(f.pass(&probe("a", LeafVerdict::InFlight)).await, PassReport::default());
@@ -783,7 +830,8 @@ async fn a_delivery_declared_before_checks_finish_publishes_after_a_restart() {
 #[tokio::test]
 async fn without_declarations_a_completed_run_is_the_delivery() {
     let f = fixture();
-    f.ran(ExecutionStatus::Completed, None);
+    let run = f.ran(ExecutionStatus::Completed, None);
+    f.pushed(&run, "a");
     assert!(f.pass(&green("a")).await.published.is_empty());
     assert_eq!(f.pass_with(&green("a"), false, NOW).await.published, [URL]);
 }
@@ -810,6 +858,7 @@ async fn a_run_that_stopped_early_strands_the_draft_until_a_later_one_delivers()
     f.pass(&green("a")).await;
     assert_eq!(f.stranded(), None);
     assert_eq!(f.github.calls(), 0);
+    f.pushed(&retry, "a");
     f.deliver_run(&retry);
     assert_eq!(f.pass(&green("a")).await.published, [URL]);
     assert_eq!(f.stranded(), None);
@@ -818,7 +867,7 @@ async fn a_run_that_stopped_early_strands_the_draft_until_a_later_one_delivers()
 #[tokio::test]
 async fn failed_checks_strand_a_draft_only_once_no_run_picks_them_up() {
     let f = fixture();
-    f.ran(ExecutionStatus::Completed, Some("delivered"));
+    f.delivered_run("a");
     let failed = probe("a", failed_check());
     // The pass that first sees a failure is the one that starts a fix.
     f.pass(&failed).await;
@@ -833,6 +882,7 @@ async fn failed_checks_strand_a_draft_only_once_no_run_picks_them_up() {
     let fix = f.ran(ExecutionStatus::Running, None);
     f.pass(&failed).await;
     assert_eq!(f.stranded(), None);
+    f.pushed(&fix, "b");
     f.deliver_run(&fix);
     assert_eq!(f.pass(&green("b")).await.published, [URL]);
 }
@@ -840,7 +890,7 @@ async fn failed_checks_strand_a_draft_only_once_no_run_picks_them_up() {
 #[tokio::test]
 async fn a_refused_publication_says_so_on_the_item() {
     let f = fixture();
-    f.ran(ExecutionStatus::Completed, Some("delivered"));
+    f.delivered_run("a");
     for attempt in 0..3 {
         f.github
             .fail(GhRunnerError::transient("Resource not accessible by integration"));
@@ -891,4 +941,110 @@ async fn asking_to_merge_a_stranded_draft_publishes_it() {
     // Observations may still say "draft" for a while, but not for ever.
     assert!(f.db.draft_publication_holds_merge(URL, NOW).unwrap());
     assert!(!f.db.draft_publication_holds_merge(URL, i64::MAX).unwrap());
+}
+
+#[tokio::test]
+async fn a_head_the_delivering_run_did_not_publish_stays_a_draft() {
+    let f = fixture();
+    f.delivered_run("a");
+    // "a" is delivered but its checks are still running when "b" arrives.
+    f.pass(&probe("a", LeafVerdict::InFlight)).await;
+    f.pass(&green("b")).await;
+    assert_eq!(f.stranded(), None);
+    f.pass(&green("b")).await;
+    assert!(f.stranded().unwrap().contains("was not delivered by a run"));
+    assert_eq!(f.github.calls(), 0);
+    let row = f.db.draft_publication(URL).unwrap().unwrap();
+    assert_eq!(row.delivered_head.as_deref(), Some("a"));
+
+    // Asking to merge accepts "b", and later passes keep that acceptance.
+    assert!(f.db.accept_draft_pr_for_merge(URL, "b", NOW).unwrap());
+    assert_eq!(f.pass(&green("b")).await.published, [URL]);
+}
+
+#[tokio::test]
+async fn a_head_that_moved_before_the_first_pass_is_never_adopted() {
+    let f = fixture();
+    f.delivered_run("a");
+    assert!(f.pass(&green("b")).await.published.is_empty());
+    assert_eq!(f.db.draft_publication(URL).unwrap().unwrap().delivered_head, None);
+    assert_eq!(f.github.calls(), 0);
+}
+
+#[tokio::test]
+async fn a_queued_revision_holds_publication() {
+    let f = fixture();
+    f.delivered_run("a");
+    let revision = f.execution(ExecutionKind::RevisionImplementation, ExecutionStatus::Queued);
+    assert!(f.pass(&green("a")).await.published.is_empty());
+    assert_eq!(f.stranded(), None);
+    assert_eq!(f.github.calls(), 0);
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'cancelled' WHERE id = ?1",
+            [&revision],
+        )
+        .unwrap();
+    assert_eq!(f.pass(&green("a")).await.published, [URL]);
+}
+
+#[tokio::test]
+async fn a_newer_run_that_did_not_deliver_withdraws_the_earlier_delivery() {
+    for status in [ExecutionStatus::Failed, ExecutionStatus::Cancelled] {
+        let f = fixture();
+        f.delivered_run("a");
+        f.pass(&probe("a", LeafVerdict::InFlight)).await;
+        f.ran(status, None);
+        assert!(f.pass(&green("a")).await.published.is_empty());
+        assert!(
+            f.stranded()
+                .unwrap()
+                .contains("stopped before it was declared delivered")
+        );
+        assert_eq!(f.github.calls(), 0);
+        // A person's acceptance does not depend on the run.
+        assert!(f.db.accept_draft_pr_for_merge(URL, "a", NOW).unwrap());
+        assert_eq!(f.pass(&green("a")).await.published, [URL]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failing_reads_back_off_and_a_refusal_is_reported() {
+    for read in ["target", "repos/test/repo/branches/", "/rules/"] {
+        let f = fixture();
+        f.delivered_run("a");
+        let fail = |error: Option<&'static str>| *f.github.broken_read.lock().unwrap() = Some((read, error));
+
+        fail(Some("API rate limit exceeded"));
+        let limited = f.run_delivered(NOW).await;
+        assert!(matches!(&limited, PublicationOutcome::RetryLater(reason) if reason.contains("rate limiting")));
+        // Backing off: nothing is asked again yet.
+        fail(None);
+        assert_eq!(f.run_delivered(NOW + 1).await, limited);
+        // A read that hangs is bounded and recorded.
+        assert!(matches!(
+            f.run_delivered(LATER).await,
+            PublicationOutcome::RetryLater(reason) if reason.contains("timed out")
+        ));
+
+        fail(Some("Resource not accessible by integration"));
+        for attempt in 1..3 {
+            f.pass_with(&green("a"), true, LATER + attempt * 10_000).await;
+        }
+        assert!(f.stranded().unwrap().contains("Gave up publishing"), "{read}");
+        assert_eq!(f.github.calls(), 0);
+    }
+}
+
+#[tokio::test]
+async fn unprovable_required_checks_are_reported_on_the_second_sighting() {
+    let f = fixture();
+    f.delivered_run("a");
+    f.github.base.responses.lock().unwrap().1 = json!([{"type": "workflows"}]);
+    f.pass(&green("a")).await;
+    assert_eq!(f.stranded(), None);
+    f.pass(&green("a")).await;
+    assert!(f.stranded().unwrap().contains("every required check passed"));
+    assert_eq!(f.github.calls(), 0);
 }

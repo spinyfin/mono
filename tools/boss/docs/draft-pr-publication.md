@@ -16,21 +16,23 @@ With the `default_pr_draft_mode` setting on, the draft is recorded as manual: a 
 
 Each merge poller pass publishes every watched draft whose conditions hold, using the observations the pass already made. No separate loop runs. A draft is published when all of these are true:
 
-- The newest run that could push to the PR completed with its work delivered, and no such run is queued or running. If runs are not asked to declare delivery, a completed run counts.
+- The newest run that could push to the PR completed with its work delivered, and no such run is queued, waiting on a dependency or running. A newer run that failed or was cancelled withdraws an earlier delivery. If runs are not asked to declare delivery, a completed run counts.
 - The PR head is the head that delivery was accepted for.
 - Every required check on that head passed, or the base branch requires none.
 
+The delivered head is the one Cube reported to that run when it published, or failing that the head recorded on the run. A head that arrives any other way, whether pushed by hand or moved by the engine itself, is never adopted: the draft stays, the item says so, and pressing Merge accepts that head.
+
 The order does not matter: a delivery declared before checks finish is published when they pass. State is stored in the database, so an engine restart changes nothing.
 
-Publishing one PR costs one GraphQL query (head and base), two REST reads (branch rules and protection) and one `markPullRequestReadyForReview` mutation. A draft that is waiting costs nothing beyond its normal probe.
+Publishing one PR costs one GraphQL query (head and base), two REST reads (branch rules and protection) and one `markPullRequestReadyForReview` mutation. A draft waiting on a run or a check costs nothing beyond its normal probe. When the required checks cannot be proven, the reads are repeated at most every 5 minutes. The reads are bounded to 60 seconds and the mutation to 120.
 
 Repeating a publication is safe. A PR observed as not a draft is recorded as published without any call.
 
 ## Failures
 
-A rate limit, timeout or other transient error is retried with backoff, up to 8 attempts per delivered head. A refusal from GitHub is retried up to 3 attempts. After that the engine stops until a new head is delivered, or until a person presses Merge again.
+Failed reads and failed mutations are handled alike. A rate limit, timeout or other transient error is retried with backoff, up to 8 attempts per delivered head. A refusal from GitHub is retried up to 3 attempts. After that the engine stops until a new head is delivered, or until a person presses Merge again.
 
-When nothing will publish a draft without something else happening, the work item shows **Pull request is still a draft** with the reason: the run stopped before declaring delivery, required checks failed with no run working on a fix, or GitHub kept refusing. The item clears once that changes.
+When nothing will publish a draft without something else happening, the work item shows **Pull request is still a draft** with the reason: the run stopped before declaring delivery, the latest commit was not delivered by a run, required checks failed with no run working on a fix, GitHub does not show that every required check passed, GitHub did not describe the PR well enough to publish it, or GitHub kept refusing. The item clears once that changes.
 
 ## Merging a draft
 

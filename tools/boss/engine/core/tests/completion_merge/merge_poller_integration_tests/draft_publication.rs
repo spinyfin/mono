@@ -252,3 +252,26 @@ async fn publication_hands_a_parked_trunk_merge_request_to_the_queue_poller() {
         .unwrap();
     assert_eq!(intent.last_trunk_state.as_deref(), Some(TRUNK_INTENT_AWAITING_RESUBMIT));
 }
+
+#[tokio::test]
+async fn a_merge_that_still_reads_a_draft_just_after_publication_keeps_waiting() {
+    let draft = Draft::open(false);
+    // Production wraps the poller's executor as it does the merge button's.
+    let host = draft.host().with_merge_executor(Arc::new(draft.merge_button()));
+    draft
+        .db
+        .record_confirmed_waiting_merge_intent(&draft.work_item_id, PR, HEAD, "press")
+        .unwrap();
+    draft
+        .db
+        .record_draft_pr_published(PR, Some(HEAD), "draft_publication_marked_ready")
+        .unwrap();
+
+    // The poll shows the PR published, but the merge's own read does not yet.
+    draft.poll(&host, false).await;
+    assert!(draft.merged().is_empty());
+
+    draft.github.marked_ready.lock().unwrap().push("PR_node".to_owned());
+    draft.poll(&host, false).await;
+    assert_eq!(draft.merged(), [HEAD], "the request was not paused");
+}

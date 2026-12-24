@@ -13,7 +13,9 @@ use boss_engine_storage_values::attention_kinds::PR_DRAFT_UNPUBLISHED;
 use boss_observation_contracts::{PrLifecycleProbe, PrLifecycleState};
 use boss_work_db::{DraftProducers, DraftWatch};
 
-use crate::{CHECKS_FAILED, DraftPrPublisher, PublicationOutcome};
+use crate::{
+    CHECKS_FAILED, CHECKS_UNPROVEN, DraftBlocker, DraftPrPublisher, PublicationOutcome, UNIDENTIFIED, blocker_reason,
+};
 
 /// What a pass changed, for the caller to announce.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -86,7 +88,10 @@ impl DraftPrPublisher<'_> {
             .db
             .draft_pr_producers(url, &watch.work_item_id, declarations_required)?;
         let head = probe.head_ref_oid.as_deref().filter(|head| !head.is_empty());
+        // Only the head the run itself delivered is accepted; one that arrived
+        // any other way is compared against it, never adopted.
         if let (Some(head), Some(execution)) = (head, producers.delivered_by.as_deref())
+            && producers.delivered_head.as_deref() == Some(head)
             && open
             && !watch.manual
             && probe.is_draft == Some(true)
@@ -94,7 +99,9 @@ impl DraftPrPublisher<'_> {
             self.db.accept_draft_pr_delivery(url, head, Some(execution))?;
         }
         let previous = self.db.draft_publication(url)?.and_then(|row| row.reason);
-        let outcome = self.reconcile(probe, watch.head_generation, now).await?;
+        let outcome = self
+            .reconcile_for(probe, watch.head_generation, declarations_required, now)
+            .await?;
         if outcome == PublicationOutcome::Published {
             report.published.push(url.to_owned());
         }
@@ -127,21 +134,37 @@ impl DraftPrPublisher<'_> {
         if let PublicationOutcome::Stopped(reason) = outcome {
             return Ok(Some(reason.clone()));
         }
-        if producers.delivered_by.is_none() && row.delivered_head.as_deref() != probe.head_ref_oid.as_deref() {
+        if producers.delivered_by.is_none()
+            && (row.delivered_execution_id.is_some() || row.delivered_head.as_deref() != probe.head_ref_oid.as_deref())
+        {
             return Ok(Some(
                 "The work stopped before it was declared delivered, and no run is working on it".to_owned(),
             ));
         }
-        // A run to fix failed checks is started after this in the pass that
-        // first sees the failure, so only one seen before counts.
-        if previous == Some(CHECKS_FAILED)
-            && matches!(outcome, PublicationOutcome::Waiting(why) if why == CHECKS_FAILED)
-        {
-            return Ok(Some(
-                "Required checks failed, and no run is working on a fix".to_owned(),
-            ));
+        // The rest may clear by itself, so only a second sighting is reported.
+        // For failed checks this also leaves time for the run that fixes them,
+        // which is started after this in the pass that first sees the failure.
+        let (PublicationOutcome::Waiting(why) | PublicationOutcome::RetryLater(why)) = outcome else {
+            return Ok(None);
+        };
+        if previous != Some(why.as_str()) {
+            return Ok(None);
         }
-        Ok(None)
+        let undelivered =
+            why == blocker_reason(DraftBlocker::NotDelivered) || why == blocker_reason(DraftBlocker::StaleHead);
+        let reason = match why.as_str() {
+            CHECKS_FAILED => "Required checks failed, and no run is working on a fix",
+            CHECKS_UNPROVEN => {
+                "GitHub does not show that every required check passed. Mark it ready for review on GitHub once you \
+                 are satisfied"
+            }
+            UNIDENTIFIED => UNIDENTIFIED,
+            _ if undelivered && producers.delivered_by.is_some() => {
+                "The latest commit was not delivered by a run. Press Merge to accept it and publish"
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(reason.to_owned()))
     }
 
     fn report_stranded(&self, watch: &DraftWatch, reason: Option<String>, report: &mut PassReport) -> Result<()> {

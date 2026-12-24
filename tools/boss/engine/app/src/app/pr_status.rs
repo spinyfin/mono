@@ -222,7 +222,8 @@ fn draft_creation_policy(server_state: &ServerState, work_db: &WorkDb, effective
     create_draft
 }
 
-/// Take ownership of a draft Cube says it just opened. `candidate_urls` are the
+/// Record the head Cube says this run published, and take ownership of a draft
+/// it says it just opened. `candidate_urls` are the
 /// command's PR URLs that passed the product-repository gate.
 pub fn record_draft_creation(
     work_db: &WorkDb,
@@ -231,15 +232,22 @@ pub fn record_draft_creation(
     output: &str,
     candidate_urls: &[String],
 ) {
-    if !boss_engine_completion::pr_url_capture::is_pr_url_finalization_command_str(command) || !opened_draft(output) {
+    if !boss_engine_completion::pr_url_capture::is_pr_url_finalization_command_str(command) {
         return;
     }
-    let Some(url) = parse_published_announcement(output)
-        .and_then(|published| published.pr_url)
-        .filter(|url| candidate_urls.contains(url))
-    else {
+    let Some(published) = parse_published_announcement(output) else {
         return;
     };
+    let Some(url) = published.pr_url.filter(|url| candidate_urls.contains(url)) else {
+        return;
+    };
+    // The head this run delivered to the PR, should its delivery be accepted.
+    if let Err(err) = work_db.record_draft_pr_published_head(&url, execution_id, &published.sha) {
+        tracing::warn!(execution_id, pr_url = %url, ?err, "failed to record the published PR head");
+    }
+    if !opened_draft(output) {
+        return;
+    }
     let record = || -> anyhow::Result<()> {
         let work_item_id = work_db.get_execution(execution_id)?.work_item_id;
         let manual = work_db.draft_pr_intent(&work_item_id)?.unwrap_or(false);

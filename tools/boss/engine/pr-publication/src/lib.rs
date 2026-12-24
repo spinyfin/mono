@@ -3,7 +3,7 @@
 //!
 //! [`DraftPrPublisher::reconcile`] takes a PR observation a caller already
 //! holds and does at most one `markPullRequestReadyForReview` mutation. Before
-//! mutating it reads the PR's current head and the base branch's required
+//! mutating it claims an attempt, then reads the PR's current head and the base branch's required
 //! checks. It starts no loop: retries happen when a caller next reconciles.
 //! Ownership, delivery, manual mode and retry state live in
 //! [`WorkDb`], which callers update as PRs are created and delivered.
@@ -15,7 +15,7 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use boss_github::gh_runner::GhRunner;
+use boss_github::gh_runner::{GhRunner, GhRunnerError};
 use boss_observation_contracts::{PrLifecycleProbe, PrLifecycleState};
 use boss_work_db::{DraftAttemptFailure, DraftBlocker, DraftClaim, WorkDb};
 
@@ -32,6 +32,10 @@ pub use pass::PassReport;
 const CLAIM_LEASE_SECS: i64 = 300;
 /// How long the mutation may take, well inside the claim's lease.
 const MARK_READY_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the reads before it may take, also inside the lease.
+const TARGET_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long before asking again after the required checks could not be proven.
+const UNPROVEN_RETRY_SECS: i64 = 300;
 const FIRST_RETRY_SECS: i64 = 60;
 const RATE_LIMIT_RETRY_SECS: i64 = 900;
 /// First delay after GitHub refuses a read. A missing permission does not clear
@@ -44,6 +48,9 @@ const MAX_TRANSIENT_ATTEMPTS: u32 = 8;
 const MAX_REFUSED_ATTEMPTS: u32 = 3;
 /// Why a draft with a failed required check is waiting.
 const CHECKS_FAILED: &str = "Required checks failed";
+const CHECKS_PENDING: &str = "Required checks are still running";
+const CHECKS_UNPROVEN: &str = "The full check results are not known yet";
+const UNIDENTIFIED: &str = "GitHub did not identify the pull request and its latest commit";
 
 /// What one reconcile pass established. The text is plain language, fit to show
 /// a person.
@@ -84,11 +91,22 @@ impl<'a> DraftPrPublisher<'a> {
     /// Reconcile the PR `probe` describes with its stored publication state.
     /// `head_generation` is the owning item's
     /// [`WorkDb::pr_head_observation_generation`], read before `probe` was
-    /// requested. `now` is in epoch seconds.
+    /// requested. `now` is in epoch seconds. A newer run must declare its
+    /// delivery not to supersede an earlier one.
     pub async fn reconcile(
         &self,
         probe: &PrLifecycleProbe,
         head_generation: i64,
+        now: i64,
+    ) -> Result<PublicationOutcome> {
+        self.reconcile_for(probe, head_generation, true, now).await
+    }
+
+    async fn reconcile_for(
+        &self,
+        probe: &PrLifecycleProbe,
+        head_generation: i64,
+        declarations_required: bool,
         now: i64,
     ) -> Result<PublicationOutcome> {
         let url = probe.url.as_str();
@@ -116,49 +134,46 @@ impl<'a> DraftPrPublisher<'a> {
             return self.waiting(url, now, blocker_reason(DraftBlocker::Manual));
         }
         let (Some(node_id), Some(head)) = (probe.node_id.as_deref(), head) else {
-            return self.waiting(
-                url,
-                now,
-                "GitHub did not identify the pull request and its latest commit",
-            );
+            return self.waiting(url, now, UNIDENTIFIED);
         };
         // What the observation alone rules out costs nothing to answer.
         match required_checks(probe.ci_checks.as_ref(), &RequiredContexts::Unknown) {
-            RequiredChecks::Pending => return self.waiting(url, now, "Required checks are still running"),
+            RequiredChecks::Pending => return self.waiting(url, now, CHECKS_PENDING),
             RequiredChecks::Failed => return self.waiting(url, now, CHECKS_FAILED),
             _ => {}
         }
-        if let Some(blocker) = self.db.draft_publication_blocker(url, head, head_generation, now)? {
+        if let Some(blocker) =
+            self.db
+                .draft_publication_blocker(url, head, head_generation, now, declarations_required)?
+        {
             return self.blocked(url, now, blocker);
         }
-        let target = match github::publication_target(self.github, node_id).await {
-            Ok(target) => target,
-            Err(error) => {
-                tracing::warn!(pr_url = url, %error, "could not read the draft's publication target");
-                // A failed read uses the same retry budget as a failed
-                // mutation, so it is bounded and backed off too.
-                return match self.claim(url, head, head_generation, now)? {
-                    DraftClaim::Claimed { attempt, token } => {
-                        self.failed(url, token, attempt, now, Call::ReadTarget, github::classify(error))
-                    }
-                    DraftClaim::Blocked(blocker) => self.blocked(url, now, blocker),
-                };
-            }
-        };
-        if target.head != head {
-            return self.waiting(url, now, blocker_reason(DraftBlocker::StaleObservation));
-        }
-        match required_checks(probe.ci_checks.as_ref(), &target.required) {
-            RequiredChecks::NoneRequired | RequiredChecks::Passed => {}
-            RequiredChecks::Pending => return self.waiting(url, now, "Required checks are still running"),
-            RequiredChecks::Failed => return self.waiting(url, now, CHECKS_FAILED),
-            RequiredChecks::Unknown => return self.waiting(url, now, "The full check results are not known yet"),
-        }
-
-        let (attempt, token) = match self.claim(url, head, head_generation, now)? {
+        // Claimed before the reads, so that a failing or hung read is recorded
+        // and backs off just as a failing mutation does.
+        let (attempt, token) = match self.claim(url, head, head_generation, declarations_required, now)? {
             DraftClaim::Claimed { attempt, token } => (attempt, token),
             DraftClaim::Blocked(blocker) => return self.blocked(url, now, blocker),
         };
+        let target = tokio::time::timeout(TARGET_READ_TIMEOUT, github::publication_target(self.github, node_id))
+            .await
+            .unwrap_or_else(|_| Err(GhRunnerError::transient("the request timed out")));
+        let target = match target {
+            Ok(target) => target,
+            Err(error) => return self.failed(url, token, attempt, now, Call::ReadTarget, github::classify(error)),
+        };
+        if target.head != head {
+            let reason = blocker_reason(DraftBlocker::StaleObservation);
+            return self.release(url, token, DraftAttemptFailure::NotSent, reason);
+        }
+        let held = match required_checks(probe.ci_checks.as_ref(), &target.required) {
+            RequiredChecks::NoneRequired | RequiredChecks::Passed => None,
+            RequiredChecks::Pending => Some((DraftAttemptFailure::NotSent, CHECKS_PENDING)),
+            RequiredChecks::Failed => Some((DraftAttemptFailure::NotSent, CHECKS_FAILED)),
+            RequiredChecks::Unknown => Some((DraftAttemptFailure::Defer(now + UNPROVEN_RETRY_SECS), CHECKS_UNPROVEN)),
+        };
+        if let Some((failure, reason)) = held {
+            return self.release(url, token, failure, reason);
+        }
         let marked = tokio::time::timeout(MARK_READY_TIMEOUT, github::mark_ready(self.github, node_id))
             .await
             .unwrap_or_else(|_| Err(CallError::Transient("the request timed out".to_owned())));
@@ -174,9 +189,28 @@ impl<'a> DraftPrPublisher<'a> {
         }
     }
 
-    fn claim(&self, url: &str, head: &str, head_generation: i64, now: i64) -> Result<DraftClaim> {
-        self.db
-            .claim_draft_publication(url, head, head_generation, now, now + CLAIM_LEASE_SECS)
+    fn claim(
+        &self,
+        url: &str,
+        head: &str,
+        head_generation: i64,
+        declarations_required: bool,
+        now: i64,
+    ) -> Result<DraftClaim> {
+        self.db.claim_draft_publication(
+            url,
+            head,
+            head_generation,
+            now,
+            now + CLAIM_LEASE_SECS,
+            declarations_required,
+        )
+    }
+
+    /// Give back a claim that sent no mutation.
+    fn release(&self, url: &str, token: i64, failure: DraftAttemptFailure, reason: &str) -> Result<PublicationOutcome> {
+        self.db.record_draft_publication_failure(url, token, failure, reason)?;
+        Ok(PublicationOutcome::Waiting(reason.to_owned()))
     }
 
     fn waiting(&self, url: &str, now: i64, reason: &str) -> Result<PublicationOutcome> {
@@ -259,7 +293,7 @@ impl<'a> DraftPrPublisher<'a> {
         }
         Ok(match failure {
             DraftAttemptFailure::Stop => PublicationOutcome::Stopped(reason),
-            DraftAttemptFailure::RetryAt(_) | DraftAttemptFailure::NotSent => PublicationOutcome::RetryLater(reason),
+            _ => PublicationOutcome::RetryLater(reason),
         })
     }
 }
@@ -273,6 +307,7 @@ fn blocker_reason(blocker: DraftBlocker) -> &'static str {
         DraftBlocker::StaleHead => "The latest commit has not been delivered",
         DraftBlocker::StaleObservation => "The pull request has newer commits than this observation",
         DraftBlocker::ProducerActive => "Another run is still working on this pull request",
+        DraftBlocker::Superseded => "A newer run stopped without delivering its work",
         DraftBlocker::Stopped => "Publishing has stopped until new work is delivered",
         DraftBlocker::BackingOff => "Waiting before trying to publish again",
     }

@@ -63,6 +63,9 @@ pub mod pr_status {
         crate::app::pr_status::handle_recheck_pr_checks(ctx, req).await
     }
 }
+wrap_rpc!(review {
+    handle_merge_when_ready
+});
 wrap_rpc!(review_guide {
     handle_generate_review_guide,
     handle_get_review_guide_summary,

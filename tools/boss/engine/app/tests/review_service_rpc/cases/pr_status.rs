@@ -23,7 +23,7 @@ use boss_protocol::{
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use super::super::pr_status;
+use super::super::{pr_status, review};
 use boss_engine_merge_poller::{
     MergeProbe, OpenPrCiStatus, OpenPrMergeability, OpenPrStatus, PrLifecycleProbe, PrLifecycleState, PrReviewState,
 };
@@ -342,6 +342,16 @@ async fn a_draft_cube_announces_is_adopted_as_the_status_call_asked_for_it() {
         db.draft_publication(url).unwrap()
     };
     assert!(announce(&output).is_none(), "a normal PR is not adopted");
+    let published: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT head FROM pr_draft_published_heads WHERE pr_url = ?1 AND execution_id = ?2",
+            [url, execution.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(published, CHECKS_HEAD, "the head the run published is kept either way");
 
     let adopted = announce(&format!("{output}draft true")).expect("the draft is adopted");
     assert_eq!(adopted.work_item_id, task.id);
@@ -2486,7 +2496,6 @@ async fn recheck_pr_checks_returns_stored_patch_when_throttled() {
         "throttled recheck still returns the stored card patch, got {response:?}"
     );
 }
-
 fn bedrock_ci_wait_cap_secs() -> u64 {
     boss_engine_driver::prompt_cache_ci_wait_secs(
         WAIT_MAX_DURATION_SECS,
@@ -2637,4 +2646,46 @@ async fn checks_wait_on_bedrock_kill_switch_restores_uncapped_wait() {
     publish_settled_ci(&fx, OpenPrCiStatus::Clean, LeafVerdict::Pass);
     let view = checks_view(waiter.await.expect("wait"));
     assert_eq!(view.outcome, PrChecksOutcome::Pass);
+}
+
+#[tokio::test]
+async fn each_merge_click_on_an_owned_draft_records_the_request_without_an_error() {
+    let fx = PrFixture::new();
+    let db = &fx.server_state.work_db;
+    let product_id = match db.get_work_item(&fx.task_id).unwrap() {
+        WorkItem::Chore(task) | WorkItem::Task(task) => task.product_id,
+        other => panic!("fixture task is not a task row: {other:?}"),
+    };
+    db.set_product_merge_mechanism(&product_id, Some("trunk_queue"))
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&fx.task_id])
+        .unwrap();
+    db.record_draft_pr_created(&fx.pr_url, &fx.task_id, false).unwrap();
+
+    for click in ["first", "second"] {
+        let sink = make_session_sink();
+        let ctx = dispatch_with_peer(&fx.server_state, &sink, None);
+        review::handle_merge_when_ready(
+            ctx,
+            FrontendRequest::MergeWhenReady {
+                work_item_id: fx.task_id.clone(),
+                confirmed_revisions: Vec::new(),
+                design_plan_consent: None,
+            },
+        )
+        .await;
+        match sole_response(&sink).await {
+            FrontendEvent::MergeWhenReadyAccepted { action, .. } => {
+                assert_eq!(action, "merge_request_recorded", "{click} click")
+            }
+            other => panic!("{click} click: expected the request to be recorded, got {other:?}"),
+        }
+    }
+    let intent = db.get_active_trunk_merge_intent(&fx.task_id).unwrap().unwrap();
+    assert_eq!(
+        intent.last_trunk_state.as_deref(),
+        Some(boss_work_db::TRUNK_INTENT_AWAITING_PUBLICATION)
+    );
 }

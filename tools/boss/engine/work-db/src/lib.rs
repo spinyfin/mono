@@ -1045,7 +1045,7 @@ pub use doc_only_doc_link::is_doc_only_path;
 pub use draft_publication::{
     DRAFT_CREATED_PROPERTY, DRAFT_PUBLISHED_PROPERTY, DraftAttemptFailure, DraftBlocker, DraftClaim, DraftPublication,
 };
-pub use draft_publication_watch::{DraftProducers, DraftWatch};
+pub use draft_publication_watch::{DraftProducers, DraftWatch, TRUNK_INTENT_AWAITING_PUBLICATION};
 pub use driver::*;
 pub use effort_escalation_release::EffortEscalationRelease;
 pub use engine_rebase_hold::{EngineRebaseBlocker, EngineRebaseHold};
@@ -1195,8 +1195,8 @@ pub use task_status_audit::ReviewGuideViewedObservation;
 pub use task_targets::*;
 pub use trunk_merge_intents::{ActiveTrunkMergeIntent, TrunkMergeIntent, TrunkMergeIntentInsertInput};
 pub use trunk_merge_intents::{
-    TRUNK_INTENT_AWAITING_PUBLICATION, TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_SUBMIT_FAILED,
-    TRUNK_INTENT_SUPERSEDED_BY_CONFLICT, TRUNK_INTENT_WITHDRAW,
+    TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_SUBMIT_FAILED, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
+    TRUNK_INTENT_WITHDRAW,
 };
 pub use turn_timing::{
     RunTurnTimingCapture, RunTurnTimingRecord, StoredRunTurnTiming, TURN_TIMING_SINCE_METADATA_KEY, TurnDurationSource,
