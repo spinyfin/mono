@@ -206,10 +206,9 @@ Task kind: project_task
 
 Major deliverables:
 
-1. Four existing helper scripts moved from ci-worker-runbook.md into tools/remote-execution/nativelink/spot/ plus drain/undrain in spot-admin.py, with runbook J24-J27, L7-L9, N9 and azure_spot_walkthrough_test.py updated to use the repository files
+1. Four existing helper scripts moved from ci-worker-runbook.md into tools/remote-execution/nativelink/spot/ plus drain/undrain in spot-admin.py, with runbook J24-J27, L7-L9, N9, azure_spot_walkthrough_test.py, and runbook steps for the limited Azure role, mode 0600 secret file, refused-write check, bduff@headcrash SSH access, and spotctl commands updated to use the repository files
 2. spotctl.py implementing start, clear, pause and status with a private AZURE_CONFIG_DIR using az vm get-instance-view, config.json for horza, and quarantine-then-pause on any failed check
 3. Unit tests against a fake admin API, fake az and fake ssh covering start+clear, clear-only, worker ID mismatch, failed probe/compile refusal leaving the worker quarantined then deallocated, and pause never stopping while running_actions > 0
-4. Runbook steps documenting the limited Azure role, service principal secret file (mode 0600), refused-write check, bduff@headcrash SSH access, and spotctl commands
 
 Likely changed files:
 
@@ -245,9 +244,8 @@ Task kind: project_task
 Major deliverables:
 
 1. tick.py, nativelink-spot-timer.service, nativelink-spot-timer.timer and copy-only install.py calling spotctl.py without any per-VM job runner, watchdog, lease or staged mode machinery
-2. Monthly spending ledger (counting disks and non-deallocated VMs), cap enforcement, atomic off marker (spotctl off / spotctl auto) and extended spotctl status
-3. Rollout fence (hub and worker), hub-restart re-clear, fixed 15-minute eviction/capacity retry, and no-loop hold on failed checks
-4. tick_test.py with fake Prometheus, admin API, az and spotctl actions covering all rules and failure boundaries, plus runbook steps for install/enable, spotctl off and the Azure daily auto-shutdown backstop
+2. Monthly spending ledger (counting disks and non-deallocated VMs), cap enforcement, atomic off marker (spotctl off / spotctl auto), extended spotctl status, rollout fence (hub and worker), hub-restart re-clear, fixed 15-minute eviction/capacity retry, and no-loop hold on failed checks
+3. tick_test.py with fake Prometheus, admin API, az and spotctl actions covering all rules and failure boundaries, plus runbook steps for install/enable, spotctl off and the Azure daily auto-shutdown backstop
 
 Likely changed files:
 
