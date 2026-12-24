@@ -13,6 +13,7 @@ import time
 
 FAKE_CONTRACT_SECRET = "FAKE_CONTRACT_SECRET"
 BRIDGE_STATUS_FILE = "bridge-status.json"
+BRIDGE_STATUS_WAIT_S = 2.0
 DIAG_TAIL_CHARS = 6000
 
 
@@ -37,19 +38,29 @@ def read_tail(path, limit=DIAG_TAIL_CHARS):
         text = path.read_text(errors="replace")
     except OSError as exc:
         return f"<unreadable: {type(exc).__name__}>"
-    return scrub_secret(text[-limit:])
+    return scrub_secret(text)[-limit:]
+
+
+def read_bridge_status(root):
+    status_path = root / BRIDGE_STATUS_FILE
+    if not status_path.exists():
+        return {}
+    try:
+        loaded = json.loads(status_path.read_text(errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
 
 
 def emit_failure_diagnostics(root, probe_exit, elapsed_s, stage):
-    status = {}
-    status_path = root / BRIDGE_STATUS_FILE
-    if status_path.exists():
-        try:
-            loaded = json.loads(status_path.read_text(errors="replace"))
-            if isinstance(loaded, dict):
-                status = loaded
-        except (OSError, json.JSONDecodeError):
-            status = {}
+    status = read_bridge_status(root)
+    if status.get("exit_reason") == "running":
+        deadline = time.monotonic() + BRIDGE_STATUS_WAIT_S
+        while time.monotonic() < deadline:
+            time.sleep(0.02)
+            status = read_bridge_status(root)
+            if status.get("exit_reason") != "running":
+                break
     raw_reason = status.get("exit_reason", "unknown")
     reason = scrub_secret(str(raw_reason)).replace("\n", " ").replace("\r", " ")
     host_exit = status.get("host_exit_code")
@@ -233,6 +244,7 @@ else:
     contract_started = time.monotonic()
     stage = "probe_start"
     result = None
+    probe_exit = None
     failed = False
     try:
         with (root / "probe.log").open("w") as output:
@@ -257,14 +269,15 @@ else:
                 result.stdin.close()
                 result.wait()
             finally:
-                if result.poll() is None:
+                probe_exit = result.poll()
+                if probe_exit is None:
                     result.terminate()
                     result.wait()
         stage = "assertions"
         # Preserve the wire without flooding test logs with intentionally long output.
         for line in (root / "probe.log").read_text().splitlines():
-            print(line[:1200])
-        print((root / "agent.log").read_text())
+            print(scrub_secret(line)[:1200])
+        print(scrub_secret((root / "agent.log").read_text()))
         print("mock requests:", len(mock.requests))
         assert result.returncode == 0, result.returncode
         wire = [json.loads(r["line"]) for r in lines(root / "wire.jsonl")]
@@ -275,51 +288,51 @@ else:
             return next(r for r in wire if r.get("id") == request["id"] and ("result" in r or "error" in r))
         truncated = prompt_response("MAX_TOKENS_CONTRACT")
         expired = prompt_response("EXPIRED_TOKEN_CONTRACT")
-        print("truncated response:", truncated)
-        print("expired response:", expired)
-        assert truncated.get("result", {}).get("stopReason") == "end_turn", truncated
+        print("truncated response:", scrub_secret(str(truncated)))
+        print("expired response:", scrub_secret(str(expired)))
+        assert truncated.get("result", {}).get("stopReason") == "end_turn", scrub_secret(str(truncated))
         assert expired.get("error") == {
             "code": -32603,
             "message": "Internal error: ExpiredTokenException: mock credential expired",
             "data": {"service": "session", "errorName": "APIError"},
-        }, expired
+        }, scrub_secret(str(expired))
         usage = lines(root / "usage.jsonl")
-        print("usage:", usage)
-        assert [u["finish_reason"] for u in usage].count("length") == 1, usage
+        print("usage:", scrub_secret(str(usage)))
+        assert [u["finish_reason"] for u in usage].count("length") == 1, scrub_secret(str(usage))
         successful = len(mock.requests) - 3  # 429, 403, and cancelled request have no tokens
         assert len(mock.requests) == 13, "unexpected title/auxiliary model request or missing conversation turn"
         assert all(r["inferenceConfig"]["maxTokens"] == 32000 for r in mock.requests)
-        assert len(usage) == successful, usage
+        assert len(usage) == successful, scrub_secret(str(usage))
         assert any(u["is_subagent"] for u in usage)
         assert any(u["is_compaction"] for u in usage)
         assert len({(u["session_id"], u["message_id"], u["part_id"]) for u in usage}) == len(usage)
         for field, per_step in {"input_tokens": 11, "output_tokens": 7,
                                 "cache_read_tokens": 13, "cache_write_tokens": 17}.items():
-            assert sum(u[field] for u in usage) == per_step * successful, (field, usage)
+            assert sum(u[field] for u in usage) == per_step * successful, scrub_secret(str((field, usage)))
         updates = [r["params"]["update"] for r in wire if r.get("method") == "session/update"]
         completed = [u for u in updates if u.get("status") == "completed" and "rawOutput" in u]
         bash = next(u["rawOutput"] for u in completed if u["rawOutput"].get("metadata", {}).get("exit") == 7)
-        assert bash["metadata"]["truncated"] is True, bash
+        assert bash["metadata"]["truncated"] is True, scrub_secret(str(bash))
         assert "TOKEN_SCRUBBED" in bash["output"]
         assert bash["output"].startswith("...output truncated...")
         tool_results = [part["toolResult"] for request in mock.requests
                         for message in request.get("messages", []) for part in message["content"]
                         if "toolResult" in part]
         assert any(r["content"] == [{"text": "SUB_TOKEN_SCRUBBED\n"}] for r in tool_results)
-        assert any(r.get("result", {}).get("stopReason") == "cancelled" for r in wire), wire[-10:]
+        assert any(r.get("result", {}).get("stopReason") == "cancelled" for r in wire), scrub_secret(str(wire[-10:]))
         close_id = next(r["id"] for r in wire if r.get("method") == "session/close")
         assert any(r.get("id") == close_id and r.get("result") == {} for r in wire)
         throttle = lines(root / "throttle-events.jsonl")
         # Every response is recorded (the engine's rolling 429 share needs first-try successes
         # as its denominator): one throttled attempt, then its retry succeeding.
-        assert [r["status"] for r in throttle if r["status"] == 429] == [429], throttle
-        assert throttle[0]["status"] == 429 and throttle[0]["streak"] == 1, throttle
+        assert [r["status"] for r in throttle if r["status"] == 429] == [429], scrub_secret(str(throttle))
+        assert throttle[0]["status"] == 429 and throttle[0]["streak"] == 1, scrub_secret(str(throttle))
         assert throttle[0]["x-amzn-requestid"] == "mock-throttle-1"
-        assert throttle[1]["status"] == 200 and throttle[1]["attempt"] == 1, throttle
-        assert all(r["status"] != 429 and r["streak"] == 0 for r in throttle[1:]), throttle
+        assert throttle[1]["status"] == 200 and throttle[1]["attempt"] == 1, scrub_secret(str(throttle))
+        assert all(r["status"] != 429 and r["streak"] == 0 for r in throttle[1:]), scrub_secret(str(throttle))
         calls = lines(work / "guard-calls.jsonl")
         denied = [c for c in calls if "DENIED_" in c["tool_input"].get("command", "")]
-        assert len(denied) == 2 and len({c["session_id"] for c in denied}) == 2, calls
+        assert len(denied) == 2 and len({c["session_id"] for c in denied}) == 2, scrub_secret(str(calls))
         assert not list(work.glob("DENIED_*"))
         for name in ["usage.jsonl", "throttle-events.jsonl"]:
             assert (root / name).stat().st_mode & 0o777 == 0o600
@@ -331,7 +344,7 @@ else:
             for path in (root / subdir).rglob("*"):
                 if path.is_file():
                     assert FAKE_CONTRACT_SECRET.encode() not in path.read_bytes(), path
-        assert not mock.errors, mock.errors
+        assert not mock.errors, scrub_secret(str(mock.errors))
     except BaseException:
         failed = True
         raise
@@ -339,7 +352,7 @@ else:
         if failed:
             emit_failure_diagnostics(
                 root,
-                probe_exit=result.returncode if result is not None else None,
+                probe_exit=probe_exit,
                 elapsed_s=time.monotonic() - contract_started,
                 stage=stage,
             )
