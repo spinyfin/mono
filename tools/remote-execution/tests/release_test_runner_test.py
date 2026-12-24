@@ -86,18 +86,33 @@ class RunnerTests(unittest.TestCase):
 if __name__ == "__main__":
     mode = sys.argv.pop() if len(sys.argv) > 1 else None
     if mode == "--stalled-fixture":
+        ready = threading.Event()
+
+        class ReadyTimer(threading.Timer):
+            def run(self):
+                # Gate the short regression timer on the actual blocked region,
+                # so slow imports or scheduling cannot trigger it during setup.
+                ready.wait()
+                super().run()
+
         class StalledFixture(unittest.TestCase):
             def test_waiting_for_input(self):
+                background_started = threading.Event()
+
                 def background_wait():
+                    background_started.set()
                     threading.Event().wait()
                 threading.Thread(target=background_wait, daemon=True).start()
+                background_started.wait()
                 # Redirected stderr and a frozen test clock must not hide the
                 # watchdog output or prevent it from firing.
                 with patch("sys.stderr", io.StringIO()), patch("time.monotonic", return_value=0):
+                    ready.set()
                     os.read(sys.stdin.fileno(), 1)
 
         sys.argv.append("StalledFixture")
-        runner.main(module=__name__, dump_after=0.1)
+        with patch.object(runner.threading, "Timer", ReadyTimer):
+            runner.main(module=__name__, dump_after=0.1)
     elif mode == "--failed-fixture":
         class FailedFixture(unittest.TestCase):
             def test_failure(self):
