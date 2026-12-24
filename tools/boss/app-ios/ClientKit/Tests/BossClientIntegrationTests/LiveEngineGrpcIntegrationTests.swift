@@ -5,7 +5,6 @@ import Foundation
 import GRPCCore
 import GRPCNIOTransportHTTP2Posix
 import GRPCProtobuf
-import SQLite3
 import Synchronization
 import XCTest
 
@@ -387,14 +386,11 @@ private struct SimpleStatusProjection: StreamProjection {
 /// Manages a private `engine_fixture_test` process with loopback TLS client API enabled.
 @MainActor
 private final class LiveEngineFixture {
-    let socketPath: String
     let grpcSocketPath: String
-    let dbPath: String
     let bossctlPath: String
-    private let logPath: String
-    private let process = Process()
-    private let log: FileHandle
-    private let stdout: FileHandle
+    private let engine: NavigatorEngineFixture
+
+    var socketPath: String { engine.socket }
 
     init() throws {
         let env = ProcessInfo.processInfo.environment
@@ -403,36 +399,19 @@ private final class LiveEngineFixture {
         let subdir = "\(root)/live-grpc-\(UUID().uuidString.prefix(8))"
         try FileManager.default.createDirectory(atPath: subdir, withIntermediateDirectories: true)
 
-        socketPath = "\(subdir)/live.sock"
         grpcSocketPath = "\(subdir)/live.grpc.sock"
-        dbPath = "\(subdir)/live.db"
-        logPath = "\(subdir)/engine.log"
         bossctlPath = "\(runfiles)/_main/tools/boss/bossctl/bossctl"
-        FileManager.default.createFile(atPath: logPath, contents: nil)
-        log = try FileHandle(forWritingTo: URL(fileURLWithPath: logPath))
-
-        let output = Pipe()
-        process.executableURL = URL(fileURLWithPath: "\(runfiles)/_main/tools/boss/engine/core/engine_fixture_test")
-        process.arguments = ["--socket-path", socketPath]
-        var environment = env
-        for key in ["BOSS_EVENTS_SOCKET", "BOSS_DB_PATH", "BOSS_PID_PATH", "BOSS_CONTROL_TOKEN_PATH"] {
-            environment.removeValue(forKey: key)
-        }
-        environment["BOSS_CLIENT_LISTEN"] = "127.0.0.1:0"
-        process.environment = environment
-        process.standardOutput = output
-        process.standardError = log
-        try process.run()
-        stdout = output.fileHandleForReading
-        try output.fileHandleForWriting.close()
-
+        engine = try NavigatorEngineFixture(
+            directory: subdir,
+            name: "live",
+            extraEnvironment: ["BOSS_CLIENT_LISTEN": "127.0.0.1:0"]
+        )
         do {
-            try EngineFixtureReadiness.waitForListening(socket: socketPath, output: stdout)
             // Confirm the local gRPC socket is accepting before returning.
             try Self.waitForFile(path: grpcSocketPath)
         } catch {
-            stop()
-            let logText = (try? String(contentsOfFile: logPath, encoding: .utf8)) ?? "engine log unavailable"
+            let logText = engine.recentLog()
+            engine.stop()
             throw NSError(domain: "LiveEngineFixture", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "\(error.localizedDescription)\n\(logText)",
             ])
@@ -440,17 +419,11 @@ private final class LiveEngineFixture {
     }
 
     func stop() {
-        if process.isRunning { process.terminate() }
-        process.waitUntilExit()
-        try? stdout.close()
-        try? log.close()
+        engine.stop()
     }
 
     func recentLog() -> String {
-        guard let text = try? String(contentsOfFile: logPath, encoding: .utf8) else {
-            return "[e2e] engine log unavailable"
-        }
-        return text.split(separator: "\n").suffix(40).joined(separator: "\n")
+        engine.recentLog()
     }
 
     func createPairingInvite(name: String) throws -> String {
@@ -528,7 +501,7 @@ private final class LiveEngineFixture {
     }
 
     func seedProduct(id: String, name: String, slug: String) throws {
-        try sql("""
+        try engine.sql("""
             INSERT INTO products(id,name,slug,status,created_at,updated_at,auto_pr_maintenance_enabled)
             VALUES ('\(id)','\(name)','\(slug)','active','100','100',0);
             """)
@@ -543,7 +516,7 @@ private final class LiveEngineFixture {
         runID: String
     ) throws {
         let now = Int64(Date().timeIntervalSince1970)
-        try sql("""
+        try engine.sql("""
             INSERT INTO tasks(id,product_id,kind,name,description,status,autostart,created_at,updated_at)
             VALUES ('\(id)','\(productID)','chore','\(name)','\(description)','active',0,'\(now)','\(now)');
             INSERT INTO work_executions(id,work_item_id,kind,status,repo_remote_url,created_at)
@@ -628,22 +601,6 @@ private final class LiveEngineFixture {
                 ])
             }
             pending.append(buffer, count: n)
-        }
-    }
-
-    private func sql(_ statements: String) throws {
-        var connection: OpaquePointer?
-        guard sqlite3_open_v2(dbPath, &connection, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let connection else {
-            throw NSError(domain: "LiveEngineFixtureSQL", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "failed to open \(dbPath)",
-            ])
-        }
-        defer { sqlite3_close(connection) }
-        sqlite3_busy_timeout(connection, 5000)
-        guard sqlite3_exec(connection, "BEGIN IMMEDIATE;\n\(statements)\n;COMMIT;", nil, nil, nil) == SQLITE_OK else {
-            throw NSError(domain: "LiveEngineFixtureSQL", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(connection)),
-            ])
         }
     }
 

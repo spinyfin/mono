@@ -37,7 +37,7 @@ struct WorkCardRowView: View {
                         if let ciBadge = WorkPresentation.ciBadge(card.ciStatus) {
                             StatusBadgeView(badge: ciBadge)
                         }
-                        if let mergeBadge = WorkPresentation.mergeBadge(card.mergeReadiness) {
+                        if let mergeBadge = WorkPresentation.mergeBadge(card.mergeReadiness, tone: card.mergeReadinessTone) {
                             StatusBadgeView(badge: mergeBadge)
                         }
                         if WorkPresentation.safeWebURL(card.prURL) != nil {
@@ -60,12 +60,21 @@ struct WorkCardRowView: View {
     private var hasMetadataRow: Bool {
         !card.activities.isEmpty
             || WorkPresentation.ciBadge(card.ciStatus) != nil
-            || WorkPresentation.mergeBadge(card.mergeReadiness) != nil
+            || WorkPresentation.mergeBadge(card.mergeReadiness, tone: card.mergeReadinessTone) != nil
             || WorkPresentation.safeWebURL(card.prURL) != nil
     }
 
     private func activityChip(_ activity: Boss_Client_V1_NavigatorActivity, extraCount: Int) -> some View {
-        let elapsed = WorkPresentation.elapsedLabel(startedAtMs: activity.startedAtMs)
+        ElapsedTimelineView(startedAtMs: activity.startedAtMs) { elapsed in
+            activityBadge(activity, elapsed: elapsed, extraCount: extraCount)
+        }
+    }
+
+    private func activityBadge(
+        _ activity: Boss_Client_V1_NavigatorActivity,
+        elapsed: String?,
+        extraCount: Int
+    ) -> some View {
         let suffix = extraCount > 0 ? " +\(extraCount)" : ""
         let label = [activity.label, elapsed].compactMap { value -> String? in
             guard let value, !value.isEmpty else { return nil }
@@ -78,6 +87,19 @@ struct WorkCardRowView: View {
                 tone: .info
             )
         )
+    }
+}
+
+/// Re-renders its content every second so an elapsed time keeps advancing
+/// while the board itself is idle.
+struct ElapsedTimelineView<Content: View>: View {
+    let startedAtMs: UInt64
+    @ViewBuilder let content: (String?) -> Content
+
+    var body: some View {
+        TimelineView(.periodic(from: Date(timeIntervalSince1970: Double(startedAtMs) / 1000), by: 1)) { context in
+            content(WorkPresentation.elapsedLabel(startedAtMs: startedAtMs, now: context.date))
+        }
     }
 }
 

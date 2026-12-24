@@ -845,6 +845,11 @@ pub fn navigator_card_from_task(task: &boss_protocol::Task, only_v1_sections: bo
         .map(|status| status.summary.clone())
         .or_else(|| task.pr_mergeable_state.clone())
         .unwrap_or_default();
+    let merge_readiness_tone = task
+        .merge_popover_status
+        .as_ref()
+        .map(|status| status.tone.clone())
+        .unwrap_or_default();
     Some(NavigatorCard {
         root_id: projection.root_task_id.clone(),
         product_id: task.product_id.clone(),
@@ -856,6 +861,7 @@ pub fn navigator_card_from_task(task: &boss_protocol::Task, only_v1_sections: bo
         pr_url: task.pr_url.clone(),
         ci_status,
         merge_readiness,
+        merge_readiness_tone,
         short_id: task.short_id.and_then(|id| u64::try_from(id).ok()),
     })
 }
@@ -904,6 +910,7 @@ mod tests {
             pr_url: None,
             ci_status: String::new(),
             merge_readiness: String::new(),
+            merge_readiness_tone: String::new(),
             short_id: None,
         }
     }
@@ -954,6 +961,14 @@ mod tests {
             .pr_url("https://github.com/spinyfin/mono/pull/99")
             .ci_state(TaskCiState::builder().state(TaskCiOverallState::Passing).build())
             .build();
+        task.merge_popover_status = Some(
+            boss_protocol::MergePopoverStatus::builder()
+                .request_merge(false)
+                .summary("Merge: GitHub unavailable")
+                .detail("Boss will retry.")
+                .tone("progress")
+                .build(),
+        );
         task.navigator = Some(Box::new(boss_protocol::NavigatorProjection {
             version: boss_protocol::NAVIGATOR_PROJECTION_VERSION,
             root_task_id: "task-1".into(),
@@ -990,6 +1005,8 @@ mod tests {
         assert_eq!(card.section, NavigatorSection::Working as i32);
         assert_eq!(card.sort_key, "1-0001");
         assert_eq!(card.ci_status, "passing");
+        assert_eq!(card.merge_readiness, "Merge: GitHub unavailable");
+        assert_eq!(card.merge_readiness_tone, "progress");
         assert_eq!(card.short_id, Some(42));
         assert_eq!(card.activities.len(), 2);
         assert_eq!(card.activities[0].label, "Implementing");
