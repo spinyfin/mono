@@ -1732,6 +1732,12 @@ impl ServerState {
                 .to_string(),
         )?;
         work_db.set_metadata(
+            boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG)
+                .to_string(),
+        )?;
+        work_db.set_metadata(
             boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG)

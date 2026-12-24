@@ -204,7 +204,8 @@ impl ExecutionCoordinator {
     ///
     /// The execution's resolved agent driver is a hard placement
     /// constraint: only hosts whose auto-discovered capabilities include
-    /// `driver=<slug>` are candidates. There is no silent fall-back to a
+    /// `driver=<slug>` are candidates, and a driver that cannot launch
+    /// remotely is placed only on `local`. There is no silent fall-back to a
     /// different driver or to `local`.
     ///
     /// Returns the selected [`Host`] or an error describing why nothing was
@@ -235,8 +236,13 @@ impl ExecutionCoordinator {
         // Resolved driver is a hard requirement, when the caller has one to
         // enforce — see [`Self::select_host_for_execution`] for how it is
         // resolved.
+        let mut driver_requires_local_host = false;
         if let Some(ref driver) = required_driver {
             required_capabilities.insert(driver_capability(driver));
+            driver_requires_local_host = self
+                .work_db
+                .driver_requires_local_host(driver)
+                .context("host-selection: driver remote support")?;
         }
 
         let hosts = self.work_db.list_hosts().context("host-selection: list hosts")?;
@@ -275,6 +281,7 @@ impl ExecutionCoordinator {
             required_capabilities,
             pinned_host_id,
             requested_host_id,
+            driver_requires_local_host,
         };
         let (picked, report) = select_host(&requirements, &slots);
         // Prefer the host that already holds restorable work when it is

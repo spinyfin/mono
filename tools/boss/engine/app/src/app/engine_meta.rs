@@ -778,6 +778,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
                 || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
                 || name == boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG
+                || name == boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG
                 || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
                 || name == boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG
             {
@@ -1271,6 +1272,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
                 || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
                 || name == boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG
+                || name == boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG
                 || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
                 || name == boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG
             {
