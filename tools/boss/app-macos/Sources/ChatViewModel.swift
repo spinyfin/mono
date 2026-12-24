@@ -557,6 +557,7 @@ final class ChatViewModel: ObservableObject {
     @Published var editorialEvaluationState: EditorialEvaluationState = .idle
     @Published var workSearchText: String = "" {
         didSet {
+            guard oldValue != workSearchText else { return }
             if !suppressWorkCacheInvalidation {
                 invalidateWorkCache(.boardLayout)
             }
@@ -1632,16 +1633,20 @@ final class ChatViewModel: ObservableObject {
     /// Default entry point for published work-input changes: drop every
     /// derived cache. Prefer `invalidateWorkCache(_:)` from paths that know
     /// which subsets are affected.
-    func invalidateWorkCache() {
-        invalidateWorkCache(.all)
+    func invalidateWorkCache(file: StaticString = #fileID, line: UInt = #line, function: StaticString = #function) {
+        invalidateWorkCache(.all, file: file, line: line, function: function)
     }
 
     /// Drop only the selected derived caches. Used by keyed single-item
     /// updates so a status flip does not rebuild the dependency graph or
     /// the full id index when bucket membership is unchanged.
-    func invalidateWorkCache(_ keys: WorkCacheInvalidation) {
+    func invalidateWorkCache(
+        _ keys: WorkCacheInvalidation,
+        file: StaticString = #fileID, line: UInt = #line, function: StaticString = #function
+    ) {
         presentationUpdateStore?.workDataChanged()
-        boardDiagnostics.record("invalidate", ["keys": String(keys.rawValue)])
+        boardDiagnostics.recordInvalidation(keys: String(keys.rawValue),
+            source: "\(file):\(line):\(function)", affectsLayout: keys.contains(.boardLayout))
         if keys.contains(.boardLayout) {
             cachedBoardLayout = nil
             cachedSidebarCounts = nil
@@ -1690,9 +1695,9 @@ final class ChatViewModel: ObservableObject {
 
     /// Published work-input `didSet` hook. Full invalidate unless a caller
     /// is mid-keyed mutation under `suppressWorkCacheInvalidation`.
-    func notePublishedWorkInputChanged() {
+    func notePublishedWorkInputChanged(file: StaticString = #fileID, line: UInt = #line, function: StaticString = #function) {
         guard !suppressWorkCacheInvalidation else { return }
-        invalidateWorkCache()
+        invalidateWorkCache(file: file, line: line, function: function)
     }
 
     /// Run `body` without the bucket `didSet` observers firing a full cache

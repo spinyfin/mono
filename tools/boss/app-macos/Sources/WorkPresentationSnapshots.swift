@@ -54,6 +54,9 @@ struct WorkBoardLayout: Equatable {
         }
         NavigatorWorkCounters.shared.record(.boardLayoutBuild)
         UIUpdateCounters.shared.recordBoardLayoutBuild()
+        model.boardDiagnostics.recordRebuild("layout-build", reason: model.cachedBoardLayout.map {
+            $0.revealTarget != model.revealScrollTarget ? "reveal-target-changed" : "reveal-generation-changed"
+        })
         columns = Dictionary(uniqueKeysWithValues: WorkBoardColumnKey.allCases.map {
             ($0, model.workSections(in: $0).map(WorkBoardSectionLayout.init))
         })

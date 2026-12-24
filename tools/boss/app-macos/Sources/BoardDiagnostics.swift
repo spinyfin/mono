@@ -17,11 +17,16 @@ final class BoardDiagnostics {
     private(set) var entries: [Entry] = []
     private var sequence = 0
     private var appliedRows: [Int: WorkTask] = [:]
-    private let capacity: Int
+    private var capacity: Int
+    private var lastLayoutInvalidation: Entry?
+    private var sectionInvalidations: [String: Entry] = [:]
     private let probes = NSMapTable<NSString, NSView>.strongToWeakObjects()
     private(set) var presented: [String: [[String: String]]] = [:]
 
     init(capacity: Int = 256) { self.capacity = max(1, capacity) }
+
+    /// A measured test stream can retain more events without a second recorder.
+    func retainEvents(upTo capacity: Int) { self.capacity = max(self.capacity, capacity) }
 
     // Session-local tokens preserve relationships without exporting identifiers.
     func token(_ id: String?) -> String {
@@ -47,6 +52,41 @@ final class BoardDiagnostics {
     func recordAppliedRow(_ task: WorkTask) {
         record("item-apply")
         appliedRows[sequence] = task
+    }
+
+    func recordInvalidation(
+        keys: String, source: String, affectsLayout: Bool,
+        columns: [WorkBoardColumnKey] = WorkBoardColumnKey.allCases
+    ) {
+        record("invalidate", ["keys": keys, "source": source])
+        if affectsLayout {
+            lastLayoutInvalidation = entries.last
+            for column in columns { sectionInvalidations[column.rawValue] = entries.last }
+        }
+    }
+
+    /// Keep the invalidation's identity with the actual cache miss, even if
+    /// row traffic has already evicted it from the bounded event history.
+    func recordRebuild(_ event: String, _ fields: [String: String] = [:], reason: String? = nil) {
+        var fields = fields
+        let cause: Entry?
+        if let column = fields["column"] {
+            cause = sectionInvalidations.removeValue(forKey: column)
+        } else {
+            cause = lastLayoutInvalidation
+            lastLayoutInvalidation = nil
+        }
+        if let reason {
+            fields["trigger"] = reason
+        } else if let cause {
+            fields["trigger"] = cause.fields["source"]
+            fields["trigger_sequence"] = String(cause.sequence)
+            fields["trigger_uptime"] = String(cause.uptime)
+            fields["keys"] = cause.fields["keys"]
+        } else {
+            fields["trigger"] = "initial-cache-miss"
+        }
+        record(event, fields)
     }
 
     func exportEntries() -> [Entry] {
