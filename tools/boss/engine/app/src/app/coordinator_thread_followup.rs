@@ -355,13 +355,17 @@ fn build_context(db: &WorkDb, turn: &PendingTurn, per_request: bool) -> Result<O
         turn.started_at_ms,
         MAX_PRIOR_TURNS,
     )?;
-    let ongoing_prior = db.coordinator_unthreaded_turns(
+    let mut ongoing_prior = db.coordinator_unthreaded_turns(
         &turn.product_id,
         &turn.turn_uid,
         turn.started_at_ms - ONGOING_PRIOR_TURN_WINDOW_MS,
         turn.started_at_ms,
         MAX_ONGOING_TURNS,
     )?;
+    // Offer a turn once. Recent turns remain valid for both promotions in
+    // the classifier, using the union of the two candidate lists.
+    ongoing_prior.retain(|candidate| !prior.iter().any(|recent| recent.turn_uid == candidate.turn_uid));
+    ongoing_prior.extend(prior.iter().cloned());
     let allow_open_request = per_request && own.is_empty();
     if threads.is_empty() && prior.is_empty() && ongoing_prior.is_empty() && !allow_open_request {
         return Ok(None);
@@ -394,7 +398,17 @@ async fn classify_turn(state: &Arc<ServerState>, turn: &PendingTurn) {
     let db = state.work_db.clone();
     let pending = turn.clone();
     let per_request = coordinator_threads::filing_resolution_enabled(state);
-    let context = match tokio::task::spawn_blocking(move || build_context(&db, &pending, per_request)).await {
+    let ongoing_enabled = super::ongoing_effort_threads::enabled(state);
+    let context = match tokio::task::spawn_blocking(move || {
+        let mut context = build_context(&db, &pending, per_request)?;
+        if !ongoing_enabled && let Some(context) = &mut context {
+            context.ongoing_prior.clear();
+            context.input.ongoing_turns.clear();
+        }
+        Ok::<_, anyhow::Error>(context)
+    })
+    .await
+    {
         Ok(Ok(Some(context))) => context,
         Ok(Ok(None)) => return,
         result => {
@@ -410,7 +424,11 @@ async fn classify_turn(state: &Arc<ServerState>, turn: &PendingTurn) {
             return;
         }
     };
-    if matches!(decision, FollowupDecision::None) || !enabled(state) {
+    if matches!(decision, FollowupDecision::None)
+        || !enabled(state)
+        || (matches!(decision, FollowupDecision::PromoteOngoingEffort { .. })
+            && !super::ongoing_effort_threads::enabled(state))
+    {
         return;
     }
     let db = state.work_db.clone();
@@ -569,19 +587,23 @@ fn apply(
                     latent.push(id.clone());
                 }
             }
-            let mut seed = new_thread(turn, "thr_ongoing", title, status_line, earliest, now);
-            seed.creation_trigger = CoordinatorThreadCreationTrigger::OngoingEffort;
             let mut all_turns: Vec<String> = chosen.iter().map(|t| t.turn_uid.clone()).collect();
             all_turns.push(turn.turn_uid.clone());
-            let mut project_ids = db.coordinator_turn_project_references(&all_turns)?;
-            project_ids.sort();
+            for uid in &all_turns {
+                if !db.coordinator_turn_threads(uid)?.is_empty() {
+                    return Ok(Changes::default());
+                }
+            }
+            let mut seed = new_thread(turn, "thr_ongoing", title, status_line, earliest, now);
+            seed.creation_trigger = CoordinatorThreadCreationTrigger::OngoingEffort;
+            let project_ids = db.coordinator_turn_project_references(&all_turns)?;
             let mut links = work_item_links(&latent);
             links.extend(project_ids.iter().map(|id| CoordinatorThreadLink {
                 target_kind: CoordinatorThreadLinkKind::Project,
                 target_id: id.clone(),
                 product_id: None,
             }));
-            seed.primary_project_id = project_ids.first().cloned();
+            seed.primary_project_id = (project_ids.len() == 1).then(|| project_ids[0].clone());
             seed.links = links;
             let mut thread = save_tagged(
                 db,
@@ -662,7 +684,8 @@ fn save_tagged(
                 ?err,
                 "linking a follow-up thread to its work items failed; saving it without them"
             );
-            seed.links.clear();
+            seed.links
+                .retain(|link| link.target_kind != CoordinatorThreadLinkKind::WorkItem);
             db.reconcile_coordinator_thread(&seed, turns, tag_source, reactivate)
         })?;
     if linked && !thread.links.is_empty() {

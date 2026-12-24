@@ -1,5 +1,7 @@
 use super::coordinator_threads_tests::{link, project as make_project, thread};
 use super::*;
+
+mod regressions;
 use boss_protocol::{
     CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageItem, CoordinatorChatMessageRole,
     CoordinatorThreadCreationTrigger as Trigger, CoordinatorThreadLinkKind as LinkKind,
@@ -135,7 +137,15 @@ fn cross_session_promotion_and_multi_project_roundup_exclusion() {
     let project = make_project(&db, &product.id);
     let refs = vec![format!("project:{}", project.id)];
     for (seq, session) in [(1, "a"), (2, "b"), (3, "c")] {
-        persist_turn(&db, session, seq, &product.id, BASE + seq * MINUTE, "Coordinate", &refs);
+        persist_turn(
+            &db,
+            session,
+            seq,
+            &product.id,
+            BASE + seq * MINUTE,
+            "Coordinate cache",
+            &refs,
+        );
     }
     let promoted = db.promote_ongoing_effort_threads(BASE + 10 * MINUTE).unwrap();
     assert_eq!(promoted.len(), 1, "two sessions satisfy the threshold");
@@ -258,13 +268,21 @@ fn promotion_upgrades_open_project_thread_and_backfills_lineage_references() {
     existing.links = vec![link(LinkKind::Project, &project.id)];
     db.save_coordinator_thread(&existing).unwrap();
 
-    let refs = vec![
+    let lineage = [
         format!("task:{}", child.id),
         "pr:42".into(),
         "doc:tools/boss/docs/designs/cache.md".into(),
     ];
-    for (seq, session) in [(1, "a"), (2, "b"), (3, "c")] {
-        persist_turn(&db, session, seq, &product.id, BASE + seq * MINUTE, "Cache work", &refs);
+    for ((seq, session), reference) in [(1, "a"), (2, "b"), (3, "c")].into_iter().zip(lineage) {
+        persist_turn(
+            &db,
+            session,
+            seq,
+            &product.id,
+            BASE + seq * MINUTE,
+            "Cache work",
+            &[reference],
+        );
     }
     let promoted = db.promote_ongoing_effort_threads(BASE + 10 * MINUTE).unwrap();
     assert_eq!(promoted.len(), 1);
@@ -308,7 +326,7 @@ fn backfill_finds_legacy_turns_by_design_doc_and_project_slug_fts() {
     let turns = db
         .backfill_coordinator_thread_effort(&saved.id, &[], BASE + 2 * MINUTE)
         .unwrap();
-    assert_eq!(turns, vec!["legacy:turn:1".to_owned(), "legacy:turn:2".to_owned()]);
+    assert_eq!(turns, vec!["legacy:turn:1".to_owned()]);
 }
 
 #[test]
@@ -326,9 +344,10 @@ fn ongoing_threads_keep_mn_links_and_adopt_their_canonical_project() {
     existing.links = vec![link(LinkKind::Project, &project.id)];
     db.save_coordinator_thread(&existing).unwrap();
 
-    let (survivor, retired) = db
+    let (survivor, retired, moved) = db
         .adopt_ongoing_effort_project("thr_semantic", &project.id, BASE)
         .unwrap();
+    assert!(moved.is_empty());
     assert_eq!(survivor.id, "thr_work_project");
     assert_eq!(retired.as_deref(), Some("thr_semantic"));
     assert_eq!(survivor.creation_trigger, Trigger::OngoingEffort);

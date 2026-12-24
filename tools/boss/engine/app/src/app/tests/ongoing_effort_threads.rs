@@ -2,102 +2,18 @@
 //! effort classification, threshold enforcement, and engine_backfill tags.
 use super::super::coordinator_thread_followup::{PendingTurn, Work, run};
 use super::*;
-use boss_engine_utility_model::{CallMeter, UtilityCall, UtilityModel, UtilityModelError, UtilityTask};
 use boss_protocol::{
     CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageItem, CoordinatorChatMessageRole,
     CoordinatorThreadCreationTrigger as Trigger, CreateProductInput,
 };
+use boss_work_db::WorkDbTestCreators;
 use boss_work_db::{CoordinatorHistoryItemInput, CoordinatorHistorySessionInput, CoordinatorHistoryTurnInput};
 use serde_json::json;
-use std::sync::Mutex;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const BASE_MS: i64 = 1_800_000_000_000;
 const MINUTE: i64 = 60_000;
 
-struct Loopback {
-    endpoint: String,
-    bodies: Arc<Mutex<Vec<String>>>,
-}
-
-impl Loopback {
-    fn calls(&self) -> usize {
-        self.bodies.lock().unwrap().len()
-    }
-}
-
-async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = stream.read(&mut chunk).await.unwrap_or(0);
-        if n == 0 {
-            return String::new();
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
-            let len = head
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            if buf.len() >= end + 4 + len {
-                return String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).into_owned();
-            }
-        }
-    }
-}
-
-async fn loopback(reply: impl Fn(usize, &str) -> String + Send + Sync + 'static) -> Loopback {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
-    let bodies = Arc::new(Mutex::new(Vec::new()));
-    let seen = bodies.clone();
-    let reply = Arc::new(reply);
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let (seen, reply) = (seen.clone(), reply.clone());
-            tokio::spawn(async move {
-                let body = read_request(&mut stream).await;
-                let call = {
-                    let mut seen = seen.lock().unwrap();
-                    seen.push(body.clone());
-                    seen.len()
-                };
-                let payload = json!({"content":[{"type":"text","text":reply(call, &body)}]}).to_string();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                    payload.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            });
-        }
-    });
-    Loopback { endpoint, bodies }
-}
-
-#[derive(Debug)]
-struct LoopbackModel {
-    endpoint: String,
-}
-
-impl UtilityModel for LoopbackModel {
-    fn provider_id(&self) -> &str {
-        "loopback"
-    }
-
-    fn resolve(&self, task: UtilityTask) -> Result<UtilityCall, UtilityModelError> {
-        Ok(UtilityCall {
-            provider: "loopback".to_owned(),
-            endpoint: self.endpoint.clone(),
-            model: task.default_model().to_owned(),
-            api_key: "loopback-key".to_owned(),
-            meter: CallMeter::unmetered(task),
-        })
-    }
-}
+use super::coordinator_model_loopback::{Loopback, LoopbackModel, loopback};
 
 fn state_for(server: &Loopback) -> (Arc<ServerState>, tempfile::TempDir) {
     test_server_state_with_overrides(ServerStateOverrides {
@@ -317,4 +233,264 @@ async fn semantic_promotion_rejects_short_span_and_low_confidence() {
             "confidence={confidence} span={seq2_at}"
         );
     }
+}
+
+#[test]
+fn archive_reconciliation_promotes_once_and_obeys_the_runtime_switch() {
+    let (state, _dir) = test_server_state();
+    let product = product(&state);
+    let project = state
+        .work_db
+        .create_project(
+            boss_protocol::CreateProjectInput::builder()
+                .product_id(&product)
+                .name("Cache rollout")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    for (seq, session) in [(1, "a"), (2, "b"), (3, "c")] {
+        seed_turn(
+            &state,
+            session,
+            seq,
+            &product,
+            BASE_MS + seq * MINUTE,
+            "Coordinate cache rollout",
+            &[format!("project:{}", project.id)],
+        );
+    }
+    let flag = boss_feature_flags::COORDINATOR_ONGOING_EFFORT_THREADS_FLAG;
+    state.feature_flags.set(flag, false).unwrap();
+    let reconcile = || {
+        super::super::ongoing_effort_threads::reconcile_after_archive(
+            &state,
+            &["c:turn:3".into()],
+            &[],
+            BASE_MS + 5 * MINUTE,
+        )
+        .unwrap()
+    };
+    assert!(reconcile().threads.is_empty());
+    state.feature_flags.set(flag, true).unwrap();
+    let changed = reconcile();
+    assert_eq!(changed.threads.len(), 1);
+    assert_eq!(changed.tags.len(), 6);
+    assert_eq!(
+        changed.threads[0].primary_project_id.as_deref(),
+        Some(project.id.as_str())
+    );
+    assert!(reconcile().threads.is_empty());
+    state
+        .work_db
+        .set_coordinator_thread_closed(&changed.threads[0].id, true, BASE_MS + 6 * MINUTE)
+        .unwrap();
+    assert!(reconcile().threads.is_empty());
+}
+
+#[tokio::test]
+async fn semantic_action_is_disabled_without_disabling_other_followups() {
+    let server = loopback(|_, body| {
+        assert!(!body.contains("promote_ongoing_effort"));
+        json!({"action":"none"}).to_string()
+    })
+    .await;
+    let (state, _dir) = state_for(&server);
+    let product = product(&state);
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_ONGOING_EFFORT_THREADS_FLAG, false)
+        .unwrap();
+    for seq in 1..=3 {
+        seed_turn(
+            &state,
+            "a",
+            seq,
+            &product,
+            BASE_MS + seq * 31 * MINUTE,
+            "Investigate cache corruption",
+            &[],
+        );
+    }
+    run(
+        &state,
+        Work::from_turns(vec![pending(
+            "a:turn:3",
+            &product,
+            "Investigate cache corruption",
+            BASE_MS + 93 * MINUTE,
+        )]),
+    )
+    .await;
+    assert_eq!(server.calls(), 1);
+}
+
+#[tokio::test]
+async fn semantic_promotion_links_owner_focus_and_ignores_reply_only_projects() {
+    let server = loopback(|_, _| {
+        json!({"action":"promote_ongoing_effort", "confidence":0.95,
+        "prior_turn_uids":["a:turn:1","a:turn:2"],
+        "new_thread":{"title":"Cache investigation", "status_line":"Tracing"}})
+        .to_string()
+    })
+    .await;
+    let (state, _dir) = state_for(&server);
+    let product = product(&state);
+    let create = |name| {
+        state
+            .work_db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(&product)
+                    .name(name)
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap()
+    };
+    let passing = create("Zebra rollout");
+    let focus = create("Cache investigation");
+    let refs = vec![format!("project:{}", passing.id), format!("project:{}", focus.id)];
+    for seq in 1..=3 {
+        seed_turn(
+            &state,
+            "a",
+            seq,
+            &product,
+            BASE_MS + seq * 31 * MINUTE,
+            "Continue Cache investigation",
+            &refs,
+        );
+    }
+    run(
+        &state,
+        Work::from_turns(vec![pending(
+            "a:turn:3",
+            &product,
+            "Continue Cache investigation",
+            BASE_MS + 93 * MINUTE,
+        )]),
+    )
+    .await;
+    let threads = state
+        .work_db
+        .list_coordinator_threads(Some(&product), true, None, 10)
+        .unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].primary_project_id.as_deref(), Some(focus.id.as_str()));
+    assert!(!threads[0].links.iter().any(|link| link.target_id == passing.id));
+}
+
+#[tokio::test]
+async fn semantic_promotion_rechecks_ownership_after_the_model_call() {
+    let state_slot = Arc::new(std::sync::Mutex::new(None::<Arc<ServerState>>));
+    let on_request = state_slot.clone();
+    let server = loopback(move |_, _| {
+        let state = on_request.lock().unwrap().clone().unwrap();
+        let product: String = state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT primary_product_id FROM coordinator_history_turns WHERE turn_uid='a:turn:1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let existing = boss_protocol::CoordinatorThreadSummary::builder()
+            .id("concurrent")
+            .primary_product_id(product)
+            .title("Concurrent request")
+            .creation_trigger(Trigger::Followup)
+            .created_at(BASE_MS)
+            .updated_at(BASE_MS)
+            .last_activity_at(BASE_MS)
+            .build();
+        state.work_db.save_coordinator_thread(&existing).unwrap();
+        state
+            .work_db
+            .tag_coordinator_thread_turn(&existing.id, "a:turn:1", "utility_followup", BASE_MS)
+            .unwrap();
+        json!({"action":"promote_ongoing_effort", "confidence":0.95,
+            "prior_turn_uids":["a:turn:1","a:turn:2"],
+            "new_thread":{"title":"Cache investigation", "status_line":"Tracing"}})
+        .to_string()
+    })
+    .await;
+    let (state, _dir) = state_for(&server);
+    *state_slot.lock().unwrap() = Some(state.clone());
+    let product = product(&state);
+    for seq in 1..=3 {
+        seed_turn(
+            &state,
+            "a",
+            seq,
+            &product,
+            BASE_MS + seq * 31 * MINUTE,
+            "Investigate recurring cache corruption",
+            &[],
+        );
+    }
+    run(
+        &state,
+        Work::from_turns(vec![pending(
+            "a:turn:3",
+            &product,
+            "Investigate recurring cache corruption",
+            BASE_MS + 93 * MINUTE,
+        )]),
+    )
+    .await;
+    let threads = state
+        .work_db
+        .list_coordinator_threads(Some(&product), true, None, 10)
+        .unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].id, "concurrent");
+    assert!(state.work_db.coordinator_turn_threads("a:turn:3").unwrap().is_empty());
+}
+
+#[test]
+fn archive_adoption_keeps_ambiguous_multi_project_efforts_without_a_primary() {
+    let (state, _dir) = test_server_state();
+    let product = product(&state);
+    let create = |name| {
+        state
+            .work_db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(&product)
+                    .name(name)
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap()
+    };
+    let a = create("Cache");
+    let b = create("Rollout");
+    let topic = boss_protocol::CoordinatorThreadSummary::builder()
+        .id("multi_project")
+        .primary_product_id(&product)
+        .title("Cache rollout")
+        .creation_trigger(Trigger::OngoingEffort)
+        .links(
+            [a, b]
+                .iter()
+                .map(|project| boss_protocol::CoordinatorThreadLink {
+                    target_kind: boss_protocol::CoordinatorThreadLinkKind::Project,
+                    target_id: project.id.clone(),
+                    product_id: None,
+                })
+                .collect(),
+        )
+        .created_at(BASE_MS)
+        .updated_at(BASE_MS)
+        .last_activity_at(BASE_MS)
+        .build();
+    let topic = state.work_db.save_coordinator_thread(&topic).unwrap();
+    let changed =
+        super::super::ongoing_effort_threads::reconcile_after_archive(&state, &[], &[topic], BASE_MS + MINUTE).unwrap();
+    assert_eq!(changed.threads.len(), 1);
+    assert!(changed.threads[0].primary_project_id.is_none());
+    assert!(changed.removed.is_empty());
 }

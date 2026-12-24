@@ -84,19 +84,7 @@ WITH open AS (
         t.creation_trigger='ongoing_effort' AS ongoing_effort,
         EXISTS(SELECT 1 FROM coordinator_thread_links l WHERE l.thread_id=t.id
                AND l.target_kind IN ('project','work_item')) AS effort_linked,
-        EXISTS(
-            SELECT 1 FROM coordinator_thread_links l JOIN projects p ON p.id=l.target_id
-            WHERE l.thread_id=t.id AND l.target_kind='project'
-              AND p.status NOT IN ('done','archived')
-            UNION ALL
-            SELECT 1 FROM coordinator_thread_links l JOIN tasks c ON c.id=l.target_id
-            WHERE l.thread_id=t.id AND l.target_kind='work_item'
-              AND c.deleted_at IS NULL AND c.status NOT IN ('done','archived')
-            UNION ALL
-            SELECT 1 FROM coordinator_thread_links l JOIN tasks c ON c.project_id=l.target_id
-            WHERE l.thread_id=t.id AND l.target_kind='project'
-              AND c.deleted_at IS NULL AND c.status NOT IN ('done','archived')
-        ) AS effort_open
+        {effort_open} AS effort_open
     FROM coordinator_threads t
     LEFT JOIN coordinator_thread_requests r ON r.thread_id=t.id
     WHERE t.status IN ('active','reported') AND t.creation_trigger != 'manual'
@@ -121,27 +109,54 @@ SELECT o.id, o.status='reported', o.running, o.active_at, o.reported_at, o.last_
     o.ongoing_effort, o.effort_linked, o.effort_open
 FROM open o ORDER BY o.id";
 
+pub(super) fn effort_open_sql(thread_id: &str) -> String {
+    format!(
+        "EXISTS(
+            SELECT 1 FROM coordinator_thread_links l JOIN projects p ON p.id=l.target_id
+            WHERE l.thread_id={thread_id} AND l.target_kind='project'
+              AND p.status NOT IN ('done','archived')
+            UNION ALL
+            SELECT 1 FROM coordinator_thread_links l JOIN tasks c ON c.id=l.target_id
+            WHERE l.thread_id={thread_id} AND l.target_kind='work_item'
+              AND c.deleted_at IS NULL AND c.status NOT IN ('done','archived')
+            UNION ALL
+            SELECT 1 FROM coordinator_thread_links l JOIN tasks c ON c.project_id=l.target_id
+            WHERE l.thread_id={thread_id} AND l.target_kind='project'
+              AND c.deleted_at IS NULL AND c.status NOT IN ('done','archived')
+        )"
+    )
+}
+
+pub(super) fn has_open_effort(conn: &Connection, thread_id: &str) -> Result<bool> {
+    conn.query_row(&format!("SELECT {}", effort_open_sql("?1")), [thread_id], |r| r.get(0))
+        .map_err(Into::into)
+}
+
 fn facts(conn: &Connection) -> Result<Vec<CoordinatorThreadLifecycleFacts>> {
     let awaiting_owner = requests::unanswered_question_sql("o.id", "i", "t", "e.operator");
-    conn.prepare(&FACTS.replace("{awaiting_owner}", &awaiting_owner))?
-        .query_map([], |r| {
-            Ok(CoordinatorThreadLifecycleFacts {
-                id: r.get(0)?,
-                reported: r.get(1)?,
-                running: r.get(2)?,
-                active_at: r.get(3)?,
-                reported_at: r.get(4)?,
-                seen_at: r.get(5)?,
-                owner_followed_up: r.get(6)?,
-                unrelated_owner_turns: r.get(7)?,
-                awaiting_owner: r.get(8)?,
-                ongoing_effort: r.get(9)?,
-                effort_linked: r.get(10)?,
-                effort_open: r.get(11)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
+    conn.prepare(
+        &FACTS
+            .replace("{awaiting_owner}", &awaiting_owner)
+            .replace("{effort_open}", &effort_open_sql("t.id")),
+    )?
+    .query_map([], |r| {
+        Ok(CoordinatorThreadLifecycleFacts {
+            id: r.get(0)?,
+            reported: r.get(1)?,
+            running: r.get(2)?,
+            active_at: r.get(3)?,
+            reported_at: r.get(4)?,
+            seen_at: r.get(5)?,
+            owner_followed_up: r.get(6)?,
+            unrelated_owner_turns: r.get(7)?,
+            awaiting_owner: r.get(8)?,
+            ongoing_effort: r.get(9)?,
+            effort_linked: r.get(10)?,
+            effort_open: r.get(11)?,
+        })
+    })?
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .map_err(Into::into)
 }
 
 /// `reported_at` becomes the last activity, so only a later turn reopens the

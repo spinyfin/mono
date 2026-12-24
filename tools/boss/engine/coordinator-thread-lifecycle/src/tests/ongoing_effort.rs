@@ -146,3 +146,20 @@ fn an_open_chore_keeps_a_cross_project_effort_active() {
     chat.move_item(&chore, "done");
     assert_eq!(chat.sweep(START + 100 * DAY + HOUR)[0].status, Status::Reported);
 }
+
+#[test]
+fn ongoing_nondefault_inactivity_and_kill_switch_are_honored() {
+    let mut chat = Chat::new();
+    ongoing(&mut chat, "topic", START);
+    let config = PassConfig::new(true, true, 72, 0).with_ongoing_effort_inactivity_days(3);
+    assert!(run_pass(&chat.db, START + 2 * DAY, config).unwrap().finished.is_empty());
+    assert!(
+        run_pass(&chat.db, START + 4 * DAY, config.with_ongoing_efforts_enabled(false))
+            .unwrap()
+            .finished
+            .is_empty()
+    );
+    assert_eq!(chat.status("topic"), Status::Active);
+    let finished = run_pass(&chat.db, START + 3 * DAY, config).unwrap().finished;
+    assert_eq!(finished[0].status, Status::Expired);
+}

@@ -4,7 +4,7 @@ use super::super::coordinator_thread_followup::{PendingTurn, Tracker, Work, run}
 use super::super::coordinator_threads;
 use super::*;
 use boss_engine_coordinator_chat::{AttributionSnapshot, ImportedHistoryItem, ImportedHistoryTurn, TurnKind, TurnSpan};
-use boss_engine_utility_model::{CallMeter, UtilityCall, UtilityModel, UtilityModelError, UtilityTask};
+use boss_engine_utility_model::{UtilityCall, UtilityModel, UtilityModelError, UtilityTask};
 use boss_protocol::{
     CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageItem, CoordinatorChatMessageRole,
     CoordinatorThreadCreationTrigger as Trigger, CoordinatorThreadLinkKind, CoordinatorThreadStatus,
@@ -13,8 +13,7 @@ use boss_protocol::{
 use boss_work_db::WorkDbTestCreators;
 use boss_work_db::{CoordinatorHistoryItemInput, CoordinatorHistorySessionInput, CoordinatorHistoryTurnInput};
 use serde_json::json;
-use std::sync::Mutex;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 mod expiry;
 mod grouping;
@@ -22,102 +21,7 @@ mod per_request;
 
 const BASE_MS: i64 = 1_800_000_000_000;
 
-/// Serves Anthropic-shaped message replies on loopback and records each request
-/// body. `reply` receives the 1-based call number and the request body.
-struct Loopback {
-    endpoint: String,
-    bodies: Arc<Mutex<Vec<String>>>,
-}
-
-impl Loopback {
-    fn calls(&self) -> usize {
-        self.bodies.lock().unwrap().len()
-    }
-
-    fn prompt(&self, call: usize) -> String {
-        let body: serde_json::Value = serde_json::from_str(&self.bodies.lock().unwrap()[call]).unwrap();
-        body["messages"][0]["content"].as_str().unwrap().to_owned()
-    }
-}
-
-async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = stream.read(&mut chunk).await.unwrap_or(0);
-        if n == 0 {
-            return String::new();
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
-            let len = head
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            if buf.len() >= end + 4 + len {
-                return String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).into_owned();
-            }
-        }
-    }
-}
-
-async fn loopback(reply: impl Fn(usize, &str) -> String + Send + Sync + 'static) -> Loopback {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
-    let bodies = Arc::new(Mutex::new(Vec::new()));
-    let seen = bodies.clone();
-    let reply = Arc::new(reply);
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let (seen, reply) = (seen.clone(), reply.clone());
-            tokio::spawn(async move {
-                let body = read_request(&mut stream).await;
-                let call = {
-                    let mut seen = seen.lock().unwrap();
-                    seen.push(body.clone());
-                    seen.len()
-                };
-                let payload = json!({"content":[{"type":"text","text":reply(call, &body)}]}).to_string();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                    payload.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            });
-        }
-    });
-    Loopback { endpoint, bodies }
-}
-
-/// Always answers with the same text.
-async fn replying(text: impl Into<String>) -> Loopback {
-    let text = text.into();
-    loopback(move |_, _| text.clone()).await
-}
-
-#[derive(Debug)]
-struct LoopbackModel {
-    endpoint: String,
-}
-
-impl UtilityModel for LoopbackModel {
-    fn provider_id(&self) -> &str {
-        "loopback"
-    }
-
-    fn resolve(&self, task: UtilityTask) -> Result<UtilityCall, UtilityModelError> {
-        Ok(UtilityCall {
-            provider: "loopback".to_owned(),
-            endpoint: self.endpoint.clone(),
-            model: task.default_model().to_owned(),
-            api_key: "loopback-key".to_owned(),
-            meter: CallMeter::unmetered(task),
-        })
-    }
-}
+use super::coordinator_model_loopback::{Loopback, LoopbackModel, loopback, read_request, replying};
 
 /// A provider with no credential, as on a machine without an API key.
 #[derive(Debug)]

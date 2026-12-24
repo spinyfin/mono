@@ -387,17 +387,26 @@ impl LiveHistoryArchiver {
                                                 .retain(|thread| !settled.iter().any(|done| done.id == thread.id));
                                             changes.threads.extend(settled);
                                         }
-                                        let turn_uids: Vec<String> =
-                                            progress.turns.iter().map(|turn| turn.turn_uid.clone()).collect();
-                                        let ongoing = super::ongoing_effort_threads::reconcile_after_archive(
+                                        match super::ongoing_effort_threads::reconcile_after_archive(
                                             &state,
-                                            &turn_uids,
+                                            &progress.ongoing_changed_turns,
                                             &changes.threads,
                                             super::coordinator_threads::now_ms(),
-                                        )?;
-                                        changes.threads.extend(ongoing.threads);
-                                        changes.tags.extend(ongoing.tags);
-                                        changes.removed.extend(ongoing.removed);
+                                        ) {
+                                            Ok(ongoing) => {
+                                                changes.threads.retain(|thread| {
+                                                    !ongoing.removed.contains(&thread.id)
+                                                        && !ongoing.threads.iter().any(|new| new.id == thread.id)
+                                                });
+                                                changes.threads.extend(ongoing.threads);
+                                                changes.tags.extend(ongoing.tags);
+                                                changes.removed.extend(ongoing.removed);
+                                            }
+                                            Err(err) => tracing::warn!(?err, "ongoing-effort reconciliation failed"),
+                                        }
+                                        changes.removed.sort();
+                                        changes.removed.dedup();
+                                        changes.threads.retain(|thread| !changes.removed.contains(&thread.id));
                                         Ok(changes)
                                     }) {
                                     Ok(changes) => {
@@ -554,6 +563,8 @@ struct ArchiveProgress {
     /// Follow-up work from the latest reconciliation, taken by the worker.
     pending_followups: super::coordinator_thread_followup::Work,
     turns: Vec<ImportedHistoryTurn>,
+    /// Only persisted new or changed turns are offered to effort promotion.
+    ongoing_changed_turns: Vec<String>,
     thread_bindings: BTreeMap<String, String>,
     redaction: RedactionState,
     session: Option<CoordinatorHistorySessionInput>,
@@ -581,6 +592,7 @@ impl ArchiveSnapshot {
             .map(CredentialRedactor::new)
             .unwrap_or_else(CredentialRedactor::none);
         let cache = &mut progress.redaction.items;
+        progress.ongoing_changed_turns.clear();
         let previous = &progress.turns;
         let mut turns = boss_engine_coordinator_chat::history_import::build_archived_turns_with_redaction(
             &self.session.session_id,
@@ -671,6 +683,7 @@ impl ArchiveSnapshot {
         )?;
         if enabled() {
             work_db.persist_coordinator_history_session(&self.session, &inputs)?;
+            progress.ongoing_changed_turns = inputs.iter().map(|turn| turn.turn_uid.clone()).collect();
             progress.turns = turns;
             progress.session = Some(self.session.clone());
             progress.thread_bindings = self.thread_bindings.clone();

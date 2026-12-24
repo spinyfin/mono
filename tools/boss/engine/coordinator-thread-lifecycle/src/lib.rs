@@ -1,9 +1,9 @@
 //! Take finished and inactive coordinator threads off the list, and enforce
 //! history retention. Every rule reads an explicit clock.
 //!
-//! Only conversation and background agents count as activity. Work items never
-//! appear here: a thread resolves when its item is filed, and nothing that
-//! happens to the item afterwards brings it back.
+//! Conversation and background agents count as activity. Request threads
+//! resolve on filing. Ongoing efforts additionally follow linked projects,
+//! child tasks and chores until their finished result is viewed.
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -69,8 +69,8 @@ pub fn decide(
 /// Ongoing efforts follow their linked work. While any project or task is
 /// open they stay active, whatever the clock says. Once all linked work has
 /// finished, the result must be viewed before the thread resolves. Unlinked
-/// threads and finished-but-dormant efforts use the longer ongoing-effort
-/// inactivity window.
+/// threads use the longer ongoing-effort inactivity window. Finished linked
+/// results stay reported until viewed, even beyond that window.
 fn decide_ongoing(
     facts: &CoordinatorThreadLifecycleFacts,
     now_ms: i64,
@@ -102,6 +102,7 @@ pub struct PassConfig {
     inactivity_ms: Option<i64>,
     /// Ongoing-effort dormancy window; only used when thread clearing is on.
     ongoing_inactivity_ms: i64,
+    ongoing_enabled: bool,
     /// `None` keeps history forever.
     retention_ms: Option<i64>,
 }
@@ -114,8 +115,15 @@ impl PassConfig {
         Self {
             inactivity_ms: (lifecycle_enabled && threads_enabled).then(|| inactivity_hours.saturating_mul(HOUR_MS)),
             ongoing_inactivity_ms: DEFAULT_ONGOING_EFFORT_INACTIVITY_DAYS.saturating_mul(DAY_MS),
+            ongoing_enabled: true,
             retention_ms: (lifecycle_enabled && retention_days > 0).then(|| retention_days.saturating_mul(DAY_MS)),
         }
+    }
+
+    /// Emergency switch: leave existing effort threads unchanged when off.
+    pub fn with_ongoing_efforts_enabled(mut self, enabled: bool) -> Self {
+        self.ongoing_enabled = enabled;
+        self
     }
 
     /// Set the ongoing-effort dormancy window in days. Thread clearing still
@@ -137,6 +145,9 @@ pub fn run_pass(db: &WorkDb, now_ms: i64, config: PassConfig) -> Result<Pass> {
     let mut pass = Pass::default();
     if let Some(inactivity_ms) = config.inactivity_ms {
         pass.finished = db.finish_coordinator_threads(now_ms, &|facts| {
+            if facts.ongoing_effort && !config.ongoing_enabled {
+                return None;
+            }
             decide(facts, now_ms, inactivity_ms, config.ongoing_inactivity_ms)
         })?;
     }

@@ -453,3 +453,16 @@ async fn classify_followup_reports_usage_through_the_call_config() {
     let tasks = sink.tasks.lock().unwrap().clone();
     assert_eq!(tasks, [UtilityTask::CoordinatorThread]);
 }
+
+#[test]
+fn ongoing_prompt_only_offers_available_actions_and_prints_each_turn_once() {
+    let mut context = input();
+    assert!(!build_followup_prompt(&context, "nonce").contains("promote_ongoing_effort"));
+    context.ongoing_turns = vec![
+        context.prior_turns[0].clone(),
+        turn("older", "Continue concrete cache investigation", "Investigating"),
+    ];
+    let prompt = build_followup_prompt(&context, "nonce");
+    assert!(prompt.contains("promote_ongoing_effort"));
+    assert_eq!(prompt.matches("File three cleanup chores").count(), 1);
+}

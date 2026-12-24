@@ -121,7 +121,13 @@ pub(super) async fn handle_coordinator_threads(ctx: Dispatch, req: FrontendReque
     );
     let now_ms = coordinator_threads::now_ms();
     let result = tokio::task::spawn_blocking(move || {
-        execute_operation(
+        let original = match &operation {
+            CoordinatorThreadsOperation::Tag {
+                thread_id: Some(id), ..
+            } => Some(db.resolve_coordinator_thread(id)?.id),
+            _ => None,
+        };
+        let (outcome, payload) = execute_operation(
             &db,
             redactor.as_ref(),
             operation,
@@ -129,14 +135,27 @@ pub(super) async fn handle_coordinator_threads(ctx: Dispatch, req: FrontendReque
             live_turn,
             threads_enabled,
             now_ms,
-        )
+        )?;
+        let removed = match (&outcome, original) {
+            (CoordinatorThreadsOutcome::Updated { thread, .. }, Some(id)) if thread.id != id => vec![id],
+            _ => Vec::new(),
+        };
+        Ok::<_, anyhow::Error>((outcome, payload, removed))
     })
     .await;
 
     match result {
-        Ok(Ok((outcome, publish_payload))) => {
+        Ok(Ok((outcome, publish_payload, removed))) => {
             if is_mutation && let Some((threads, item_threads)) = publish_payload {
-                coordinator_threads::publish(&server_state, threads, item_threads).await;
+                coordinator_threads::publish_changes(
+                    &server_state,
+                    boss_coordinator_thread_reconciler::Changes {
+                        threads,
+                        tags: item_threads,
+                        removed,
+                    },
+                )
+                .await;
             }
             send_response(&sink, &request_id, FrontendEvent::CoordinatorThreadsResult { outcome });
         }

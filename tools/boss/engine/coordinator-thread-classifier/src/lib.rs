@@ -215,6 +215,9 @@ Open or recently active threads:\n"
     if !input.ongoing_turns.is_empty() {
         out.push_str("\nSustained-effort candidate turns (unthreaded, possibly older), newest first:\n");
         for turn in &input.ongoing_turns {
+            if input.prior_turns.iter().any(|prior| prior.turn_uid == turn.turn_uid) {
+                continue;
+            }
             out.push_str(&format!("[ongoing turn id={}]\n", turn.turn_uid));
             fence_turn(&mut out, nonce, "ONGOING_OWNER", "ONGOING_REPLY", turn);
         }
@@ -222,7 +225,12 @@ Open or recently active threads:\n"
     out.push_str("\nNewest turn, the one to classify:\n");
     fence_turn(&mut out, nonce, "NEWEST_OWNER", "NEWEST_REPLY", &input.current);
     let ongoing_action = if input.ongoing_turns.len() >= 2 {
-        "- \"promote_ongoing_effort\": the newest turn and at least two of the sustained-effort candidate turns coordinate on one specific engineering effort that has no project yet, or spans several projects/chores. Use this only for substantive coordination on the same concrete technical topic, never for passing mentions, status summaries, or loose theme similarity. Put at least two of those turn ids in \"prior_turn_uids\" and give \"new_thread\" with a \"title\" (a short noun phrase using the owner's own words where possible) and a \"status_line\" (at most 80 characters).\n"
+        "- \"promote_ongoing_effort\": the newest turn and at least two of the prior or sustained-effort candidate turns coordinate on one specific engineering effort that has no project yet, or spans several projects/chores. Use this only for substantive coordination on the same concrete technical topic, never for passing mentions, status summaries, or loose theme similarity. Put at least two of those turn ids in \"prior_turn_uids\" and give \"new_thread\" with a \"title\" (a short noun phrase using the owner's own words where possible) and a \"status_line\" (at most 80 characters).\n"
+    } else {
+        ""
+    };
+    let ongoing_schema = if input.ongoing_turns.len() >= 2 {
+        "|\"promote_ongoing_effort\""
     } else {
         ""
     };
@@ -256,7 +264,7 @@ example asking how a batch of chores filed earlier is going. Put those turn ids 
 Reject loose theme similarity and passing mentions. Use only ids listed above.\n\
 \n\
 Respond with ONLY a JSON object, no explanation and no markdown fences, of the shape \
-{{\"action\": \"none\"|\"attach_existing\"|\"promote_prior_turns\"|\"promote_ongoing_effort\"{open_action}, \"confidence\": <number from 0.0 to 1.0>, \
+{{\"action\": \"none\"|\"attach_existing\"|\"promote_prior_turns\"{ongoing_schema}{open_action}, \"confidence\": <number from 0.0 to 1.0>, \
 \"thread_ids\": [...], \"prior_turn_uids\": [...], \"new_thread\": {{\"title\": \"...\", \"status_line\": \"...\"}}}}."
     ));
     out
