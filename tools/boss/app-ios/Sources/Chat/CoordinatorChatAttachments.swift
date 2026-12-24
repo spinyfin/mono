@@ -1,16 +1,5 @@
-import CoreGraphics
+import BossChatImage
 import Foundation
-import ImageIO
-import UniformTypeIdentifiers
-
-/// The engine's image limits. It rejects rather than resizes, so the composer
-/// says so before anything is uploaded.
-enum ChatImageLimits {
-    static let maxBytes = 3_750_000
-    static let maxTotalBytes = 15_000_000
-    static let maxCount = 8
-    static let maxDimension = 8_000
-}
 
 struct ChatAttachment: Identifiable, Equatable, Sendable {
     let id: UUID
@@ -22,10 +11,13 @@ struct ChatAttachment: Identifiable, Equatable, Sendable {
 }
 
 enum ChatAttachmentPreparer {
+    /// Lower than the converter's default: an oversize photo is refused here,
+    /// not resized.
     private static let jpegQuality = 0.85
 
-    /// The engine takes only PNG and JPEG, so anything else (HEIC, mostly) is
-    /// converted to JPEG.
+    /// The engine takes only PNG and JPEG, so anything else is converted. The
+    /// engine rejects rather than resizes, so the composer says so before
+    /// anything is uploaded.
     static func prepare(_ data: Data, id: UUID = UUID()) -> ChatAttachment {
         let stem = "image-\(id.uuidString.prefix(8).lowercased())"
         func unreadable() -> ChatAttachment {
@@ -33,41 +25,28 @@ enum ChatAttachmentPreparer {
                 id: id, data: data, mimeType: "image/jpeg", filename: "\(stem).jpg",
                 problem: "Unsupported image")
         }
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-            let identifier = CGImageSourceGetType(source),
-            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-            let width = properties[kCGImagePropertyPixelWidth] as? Int,
-            let height = properties[kCGImagePropertyPixelHeight] as? Int
-        else { return unreadable() }
+        guard let header = ChatImageHeader(data: data) else { return unreadable() }
 
         var attachment: ChatAttachment
-        switch UTType(identifier as String) {
-        case .png?:
+        switch header.type {
+        case .png:
             attachment = ChatAttachment(id: id, data: data, mimeType: "image/png", filename: "\(stem).png")
-        case .jpeg?:
+        case .jpeg:
             attachment = ChatAttachment(id: id, data: data, mimeType: "image/jpeg", filename: "\(stem).jpg")
         default:
-            guard let jpeg = jpeg(from: source) else { return unreadable() }
-            attachment = ChatAttachment(id: id, data: jpeg, mimeType: "image/jpeg", filename: "\(stem).jpg")
+            guard let converted = ChatImageConverter.convert(data, quality: jpegQuality) else {
+                return unreadable()
+            }
+            attachment = ChatAttachment(
+                id: id, data: converted.data, mimeType: converted.mimeType,
+                filename: "\(stem).\(converted.extensionName)")
         }
         if attachment.data.count > ChatImageLimits.maxBytes {
             attachment.problem = "Larger than 3.75 MB"
-        } else if max(width, height) > ChatImageLimits.maxDimension {
+        } else if header.longEdge > ChatImageLimits.maxDimension {
             attachment.problem = "Larger than 8000 px"
         }
         return attachment
-    }
-
-    /// Carries the source's orientation across.
-    private static func jpeg(from source: CGImageSource) -> Data? {
-        let output = NSMutableData()
-        guard
-            let destination = CGImageDestinationCreateWithData(
-                output, UTType.jpeg.identifier as CFString, 1, nil)
-        else { return nil }
-        let options = [kCGImageDestinationLossyCompressionQuality: jpegQuality] as CFDictionary
-        CGImageDestinationAddImageFromSource(destination, source, 0, options)
-        return CGImageDestinationFinalize(destination) ? output as Data : nil
     }
 
     /// Problems by attachment id, counting the limits on a message as a whole.

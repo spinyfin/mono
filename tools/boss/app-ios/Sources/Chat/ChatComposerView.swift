@@ -1,3 +1,4 @@
+import BossChatImage
 import Foundation
 import PhotosUI
 import SwiftUI
@@ -49,13 +50,8 @@ struct ChatComposerView: View {
             guard !items.isEmpty else { return }
             picked = []
             Task {
-                for item in items {
-                    if let data = try? await item.loadTransferable(type: Data.self) {
-                        await chat.addAttachment(data)
-                    } else {
-                        chat.reportUnreadablePhoto()
-                    }
-                }
+                await chat.addAttachments(
+                    items.map { item in { try? await item.loadTransferable(type: Data.self) } })
             }
         }
     }

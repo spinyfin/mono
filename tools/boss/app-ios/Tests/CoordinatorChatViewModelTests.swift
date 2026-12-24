@@ -21,6 +21,8 @@ private final class FakeChatTransport: CoordinatorChatTransport, Sendable {
         var instances = ["main", "device:device-1"]
         var sendErrors: [RPCError] = []
         var uploadError: RPCError?
+        /// When set, uploads wait for it to finish.
+        var uploadGate: AsyncStream<Void>?
         var answerError: RPCError?
         var pages: [Boss_Client_V1_ListHistoryResponse] = []
 
@@ -67,6 +69,9 @@ private final class FakeChatTransport: CoordinatorChatTransport, Sendable {
         let (error, count) = script.withLock { script -> (RPCError?, Int) in
             script.uploads.append(request)
             return (script.uploadError, script.uploads.count)
+        }
+        if let gate = script.withLock({ $0.uploadGate }) {
+            for await _ in gate {}
         }
         if let error { throw error }
         var image = Boss_Client_V1_ChatImage()
@@ -218,6 +223,120 @@ final class CoordinatorChatViewModelTests: XCTestCase {
 
         chat.removeAttachment(chat.attachments[0].id)
         XCTAssertTrue(chat.canSend)
+    }
+
+    /// Makes uploads wait until the returned continuation finishes.
+    private func holdUploads() -> AsyncStream<Void>.Continuation {
+        let (gate, release) = AsyncStream.makeStream(of: Void.self)
+        transport.script.withLock { $0.uploadGate = gate }
+        return release
+    }
+
+    /// Sends a photo whose upload is held, then a text follow-up.
+    private func sendPhotoThenText(
+        _ chat: CoordinatorChatViewModel
+    ) async -> (photo: Task<Void, Never>?, text: Task<Void, Never>?) {
+        chat.draft = "photo"
+        await chat.addAttachment(png)
+        let photo = chat.send()
+        await wait { transport.script.withLock { $0.uploads.count } == 1 }
+        chat.draft = "follow-up"
+        return (photo, chat.send())
+    }
+
+    func testAFollowUpWaitsForTheMessageStillUploading() async {
+        let release = holdUploads()
+        let chat = model()
+        let sends = await sendPhotoThenText(chat)
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(transport.script.withLock { $0.sent }.isEmpty)
+
+        release.finish()
+        await sends.photo?.value
+        await sends.text?.value
+
+        XCTAssertEqual(transport.script.withLock { $0.sent }.map(\.text), ["photo", "follow-up"])
+    }
+
+    func testAFollowUpIsHeldWhenTheMessageBeforeItFails() async throws {
+        let release = holdUploads()
+        transport.script.withLock { $0.sendErrors = [RPCError(code: .unavailable, message: "down")] }
+        let chat = model()
+        let sends = await sendPhotoThenText(chat)
+        release.finish()
+        await sends.photo?.value
+        await sends.text?.value
+
+        XCTAssertEqual(transport.script.withLock { $0.sent }.map(\.text), ["photo"])
+        XCTAssertEqual(chat.outbox.count, 2)
+        for message in chat.outbox {
+            guard case .failed = message.state else { return XCTFail("not failed: \(message.text)") }
+        }
+
+        for message in chat.outbox { await chat.retry(message.id)?.value }
+        XCTAssertEqual(transport.script.withLock { $0.sent }.map(\.text), ["photo", "photo", "follow-up"])
+    }
+
+    func testStoppingCancelsSendsStillInFlight() async {
+        let release = holdUploads()
+        let chat = model()
+        let sends = await sendPhotoThenText(chat)
+
+        chat.stop()
+        await sends.photo?.value
+        await sends.text?.value
+        release.finish()
+
+        XCTAssertTrue(transport.script.withLock { $0.sent }.isEmpty)
+    }
+
+    func testARefusalAfterSwitchingReturnsToTheCoordinatorItWasSentTo() async {
+        let release = holdUploads()
+        transport.script.withLock {
+            $0.uploadError = RPCError(code: .invalidArgument, message: "image attachments rejected: 0:TooLarge")
+        }
+        let chat = model()
+        chat.draft = "for mobile"
+        await chat.addAttachment(png)
+        let send = chat.send()
+        await wait { transport.script.withLock { $0.uploads.count } == 1 }
+
+        chat.select(.main)
+        chat.draft = "for main"
+        release.finish()
+        await send?.value
+
+        XCTAssertEqual(chat.draft, "for main")
+        XCTAssertTrue(chat.attachments.isEmpty)
+        XCTAssertNil(chat.composerError)
+        chat.select(.mobile)
+        XCTAssertEqual(chat.draft, "for mobile")
+        XCTAssertEqual(chat.attachments.count, 1)
+        XCTAssertEqual(Array(chat.attachmentProblems.values), ["Larger than 3.75 MB"])
+    }
+
+    func testAnUnreadablePhotoIsStillReportedAfterLaterOnesLoad() async {
+        let chat = model()
+        let data = png
+        await chat.addAttachments([{ nil }, { data }])
+
+        XCTAssertEqual(chat.attachments.count, 1)
+        XCTAssertEqual(chat.composerError, "Could not read that photo.")
+    }
+
+    func testAnImageStreamMustAddUpToItsDeclaredLength() throws {
+        var chunk = Boss_Client_V1_ChatImageChunk()
+        chunk.image.byteLen = 3
+        chunk.data = Data([1, 2])
+        chunk.eof = true
+        var short = ChatImageAssembly()
+        try short.append(chunk)
+        XCTAssertThrowsError(try short.image())
+
+        chunk.image.byteLen = 2
+        var whole = ChatImageAssembly()
+        try whole.append(chunk)
+        XCTAssertEqual(try whole.image(), Data([1, 2]))
     }
 
     func testASentMessageStopsBeingPendingOnceTheConversationHasIt() async throws {

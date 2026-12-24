@@ -165,6 +165,7 @@ private struct ChatImageThumbnail: View {
             }
         }
         .frame(maxWidth: 220, maxHeight: 220)
-        .onAppear { chat.loadImage(key) }
+        // Keyed, because a recreated generation can reuse this view for a new image.
+        .task(id: key) { _ = chat.loadImage(key) }
     }
 }

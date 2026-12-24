@@ -15,8 +15,28 @@ protocol CoordinatorChatTransport: Sendable {
     func history(_ request: Boss_Client_V1_ListHistoryRequest) async throws -> Boss_Client_V1_ListHistoryResponse
 }
 
-/// The image stream ended early or skipped bytes.
+/// The image stream ended early, skipped bytes or did not add up to the image's size.
 struct IncompleteChatImage: Error {}
+
+/// Joins a `GetChatImage` stream, refusing anything but the whole image.
+struct ChatImageAssembly {
+    private var data = Data()
+    private var byteLength: UInt64?
+    private var reachedEnd = false
+
+    mutating func append(_ chunk: Boss_Client_V1_ChatImageChunk) throws {
+        guard chunk.offset == UInt64(data.count) else { throw IncompleteChatImage() }
+        // The metadata comes on the first chunk.
+        if byteLength == nil, chunk.hasImage { byteLength = chunk.image.byteLen }
+        data.append(chunk.data)
+        reachedEnd = chunk.eof
+    }
+
+    func image() throws -> Data {
+        guard reachedEnd, byteLength == UInt64(data.count) else { throw IncompleteChatImage() }
+        return data
+    }
+}
 
 struct LiveCoordinatorChatTransport: CoordinatorChatTransport {
     let channel: BossChannelManager
@@ -55,15 +75,11 @@ struct LiveCoordinatorChatTransport: CoordinatorChatTransport {
         return try await channel.call(retry: .interactive) { [request] client in
             try await Boss_Client_V1_CoordinatorService.Client(wrapping: client)
                 .getChatImage(request) { response in
-                    var data = Data()
-                    var finished = false
+                    var assembly = ChatImageAssembly()
                     for try await chunk in response.messages {
-                        guard chunk.offset == UInt64(data.count) else { throw IncompleteChatImage() }
-                        data.append(chunk.data)
-                        finished = chunk.eof
+                        try assembly.append(chunk)
                     }
-                    guard finished else { throw IncompleteChatImage() }
-                    return data
+                    return try assembly.image()
                 }
         }
     }

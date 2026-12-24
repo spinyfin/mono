@@ -144,6 +144,7 @@ swift_library(
     module_name = "Boss",
     deps = [
         ":mermaid_resources",
+        "//lib/swift/chat-image",
         "//lib/swift/diff-viewer/Sources/DiffHighlighting",
         "//lib/swift/diff-viewer/Sources/DiffModel",
         "//lib/swift/diff-viewer/Sources/DiffViewer",

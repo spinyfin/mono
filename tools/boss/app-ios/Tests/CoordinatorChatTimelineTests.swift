@@ -128,12 +128,15 @@ final class CoordinatorChatTimelineTests: XCTestCase {
         XCTAssertEqual(Array(ninth.values), ["Only 8 images per message"])
     }
 
-    func testOtherImageFormatsBecomeJPEG() throws {
-        let converted = ChatAttachmentPreparer.prepare(try image(width: 20, height: 20, as: .tiff))
-        XCTAssertEqual(converted.mimeType, "image/jpeg")
-        XCTAssertNil(converted.problem)
-        let source = try XCTUnwrap(CGImageSourceCreateWithData(converted.data as CFData, nil))
-        XCTAssertEqual(CGImageSourceGetType(source) as String?, UTType.jpeg.identifier)
+    func testOtherImageFormatsBecomeOnesTheEngineTakes() throws {
+        for (alpha, expected) in [(false, UTType.jpeg), (true, .png)] {
+            let converted = ChatAttachmentPreparer.prepare(
+                try image(width: 20, height: 20, as: .tiff, alpha: alpha))
+            XCTAssertEqual(converted.mimeType, expected.preferredMIMEType)
+            XCTAssertNil(converted.problem)
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(converted.data as CFData, nil))
+            XCTAssertEqual(CGImageSourceGetType(source) as String?, expected.identifier)
+        }
     }
 
     func testEngineRejectionsAreReadByImageIndex() {
@@ -144,11 +147,12 @@ final class CoordinatorChatTimelineTests: XCTestCase {
         XCTAssertNil(ChatAttachmentPreparer.rejections(in: "message text is too long"))
     }
 
-    private func image(width: Int, height: Int, as type: UTType) throws -> Data {
+    private func image(width: Int, height: Int, as type: UTType, alpha: Bool = true) throws -> Data {
         let context = try XCTUnwrap(
             CGContext(
                 data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: (alpha ? CGImageAlphaInfo.premultipliedLast : .noneSkipLast).rawValue))
         let output = NSMutableData()
         let destination = try XCTUnwrap(
             CGImageDestinationCreateWithData(output, type.identifier as CFString, 1, nil))

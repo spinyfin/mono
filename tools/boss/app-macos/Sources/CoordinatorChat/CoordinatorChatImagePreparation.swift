@@ -1,3 +1,4 @@
+import BossChatImage
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -5,16 +6,11 @@ import UniformTypeIdentifiers
 
 /// Shrinks staged images so a message fits the engine's limits instead of
 /// being refused. Only file IO and ImageIO, so it runs off the main thread.
-///
-/// The byte and dimension limits are the engine's
-/// (`engine/coordinator-chat/src/images.rs`), which derive from the model API.
-/// The engine still enforces them; this only gets images under them.
+/// The limits are `ChatImageLimits`; this only gets images under them.
 struct CoordinatorChatImagePreparer: Sendable {
-    /// Raw bytes of one image (5 MB once base64 encoded).
-    var maxImageBytes = 3_750_000
-    /// Raw bytes of all images in one message.
-    var maxTotalBytes = 15_000_000
-    var maxDimension = 8000
+    var maxImageBytes = ChatImageLimits.maxBytes
+    var maxTotalBytes = ChatImageLimits.maxTotalBytes
+    var maxDimension = ChatImageLimits.maxDimension
     /// Long edge of a resized image. Above the 1568 px that standard-resolution
     /// models downscale to, and close to what high-resolution models keep of a
     /// 4:3 photo, so resizing costs little legibility. A 4032 px phone photo
@@ -94,14 +90,10 @@ struct CoordinatorChatImagePreparer: Sendable {
     /// A missing or unreadable file is left for the engine to report.
     private func measure(_ url: URL) -> Measurement {
         let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let identifier = CGImageSourceGetType(source) as String?,
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int
-        else { return Measurement(bytes: bytes, longEdge: 0, isAcceptedFormat: true) }
-        let accepted = identifier == UTType.jpeg.identifier || identifier == UTType.png.identifier
-        return Measurement(bytes: bytes, longEdge: max(width, height), isAcceptedFormat: accepted)
+        guard let header = ChatImageHeader(url: url) else {
+            return Measurement(bytes: bytes, longEdge: 0, isAcceptedFormat: true)
+        }
+        return Measurement(bytes: bytes, longEdge: header.longEdge, isAcceptedFormat: header.isAcceptedFormat)
     }
 
     /// Writes an upright, metadata-free JPEG copy no longer than

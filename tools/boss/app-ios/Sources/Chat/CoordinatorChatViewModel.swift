@@ -48,6 +48,14 @@ final class CoordinatorChatViewModel {
         case failed
     }
 
+    /// What one coordinator's composer holds.
+    private struct Composer {
+        var draft = ""
+        var attachments: [ChatAttachment] = []
+        var error: String?
+        var refusedAttachments: [UUID: String] = [:]
+    }
+
     static let historyPageSize: UInt32 = 50
     /// Pages one "load earlier" reads while looking for something new to show.
     private static let historyPagesPerLoad = 5
@@ -56,11 +64,8 @@ final class CoordinatorChatViewModel {
     private(set) var availableInstances: [Instance] = [.mobile, .main]
     private(set) var store: CoordinatorStreamStore
 
-    var draft = ""
-    private(set) var attachments: [ChatAttachment] = []
-    private(set) var composerError: String?
+    private var composers: [Instance: Composer] = [:]
     private(set) var outbox: [OutboxMessage] = []
-    private var refusedAttachments: [UUID: String] = [:]
     private var permissionAnswers: [String: PermissionAnswer] = [:]
     private var images: [ImageKey: ImageState] = [:]
 
@@ -74,6 +79,10 @@ final class CoordinatorChatViewModel {
     @ObservationIgnored private var stores: [Instance: CoordinatorStreamStore] = [:]
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var instanceTask: Task<Void, Never>?
+    /// Unfinished sends by message id. Each yields whether the engine took it.
+    @ObservationIgnored private var deliveries: [String: Task<Bool, Never>] = [:]
+    /// The message last handed to delivery, by instance id.
+    @ObservationIgnored private var lastSubmitted: [String: String] = [:]
     @ObservationIgnored private var isActive = false
     /// Bumped when the history being read changes, so late pages are dropped.
     @ObservationIgnored private var historyGeneration = 0
@@ -118,6 +127,8 @@ final class CoordinatorChatViewModel {
         isActive = false
         streamTask?.cancel()
         instanceTask?.cancel()
+        // Otherwise a send could redial with the credentials just given up.
+        for delivery in deliveries.values { delivery.cancel() }
     }
 
     private func run() {
@@ -136,7 +147,10 @@ final class CoordinatorChatViewModel {
             guard let instances = try? await transport.listInstances(), !Task.isCancelled else { return }
             let hasMobile = instances.contains { $0.instanceID == instanceID(for: .mobile) }
             availableInstances = hasMobile ? [.mobile, .main] : [.main]
-            if !hasMobile { select(.main) }
+            if !hasMobile {
+                moveMobileComposerToMain()
+                select(.main)
+            }
         }
         instanceTask = task
         return task
@@ -149,7 +163,6 @@ final class CoordinatorChatViewModel {
         let next = stores[instance] ?? transport.conversation(instanceID: instanceID)
         stores[instance] = next
         store = next
-        composerError = nil
         resetHistory()
         if isActive { run() }
     }
@@ -182,34 +195,79 @@ final class CoordinatorChatViewModel {
 
     // MARK: - Composer
 
+    var draft: String {
+        get { composers[selected]?.draft ?? "" }
+        set { composers[selected, default: Composer()].draft = newValue }
+    }
+
+    var attachments: [ChatAttachment] { composers[selected]?.attachments ?? [] }
+
+    var composerError: String? { composers[selected]?.error }
+
     private var trimmedDraft: String {
         draft.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// What is wrong with each attachment, shown on its chip.
     var attachmentProblems: [UUID: String] {
-        ChatAttachmentPreparer.problems(attachments).merging(refusedAttachments) { local, _ in local }
+        ChatAttachmentPreparer.problems(attachments)
+            .merging(composers[selected]?.refusedAttachments ?? [:]) { local, _ in local }
     }
 
     var canSend: Bool {
         (!trimmedDraft.isEmpty || !attachments.isEmpty) && attachmentProblems.isEmpty
     }
 
+    /// `instance` while the engine still offers it, otherwise `main`, which
+    /// answers for whatever is missing.
+    private func offered(_ instance: Instance) -> Instance {
+        availableInstances.contains(instance) ? instance : .main
+    }
+
     func addAttachment(_ data: Data) async {
+        let instance = selected
+        composers[instance, default: Composer()].error = nil
+        await attach(data, to: instance)
+    }
+
+    /// Adds one picker batch, reporting what could not be read once it is done.
+    /// The photos stay with the coordinator selected when they were picked.
+    func addAttachments(_ loads: [@MainActor () async -> Data?]) async {
+        let instance = selected
+        composers[instance, default: Composer()].error = nil
+        var unreadable = 0
+        for load in loads {
+            if let data = await load() {
+                await attach(data, to: instance)
+            } else {
+                unreadable += 1
+            }
+        }
+        guard unreadable > 0 else { return }
+        composers[offered(instance), default: Composer()].error =
+            unreadable == 1 ? "Could not read that photo." : "Could not read \(unreadable) photos."
+    }
+
+    private func attach(_ data: Data, to instance: Instance) async {
         // Converting a large photo takes long enough to stall scrolling.
         let attachment = await Task.detached { ChatAttachmentPreparer.prepare(data) }.value
-        composerError = nil
-        attachments.append(attachment)
+        composers[offered(instance), default: Composer()].attachments.append(attachment)
     }
 
     func removeAttachment(_ id: UUID) {
-        attachments.removeAll { $0.id == id }
+        composers[selected]?.attachments.removeAll { $0.id == id }
         // The engine checks again on the next send.
-        refusedAttachments = [:]
+        composers[selected]?.refusedAttachments = [:]
     }
 
-    func reportUnreadablePhoto() {
-        composerError = "Could not read that photo."
+    private func moveMobileComposerToMain() {
+        guard let mobile = composers.removeValue(forKey: .mobile) else { return }
+        var main = composers[.main] ?? Composer()
+        main.draft = [main.draft, mobile.draft].filter { !$0.isEmpty }.joined(separator: "\n")
+        main.attachments += mobile.attachments
+        main.refusedAttachments.merge(mobile.refusedAttachments) { current, _ in current }
+        main.error = main.error ?? mobile.error
+        composers[.main] = main
     }
 
     @discardableResult
@@ -222,11 +280,8 @@ final class CoordinatorChatViewModel {
             attachments: attachments)
         pruneOutbox()
         outbox.append(message)
-        draft = ""
-        attachments = []
-        refusedAttachments = [:]
-        composerError = nil
-        return Task { await deliver(message) }
+        composers[selected] = nil
+        return submit(message)
     }
 
     @discardableResult
@@ -234,15 +289,32 @@ final class CoordinatorChatViewModel {
         guard let index = outbox.firstIndex(where: { $0.id == id }), case .failed = outbox[index].state
         else { return nil }
         outbox[index].state = .sending
-        let message = outbox[index]
-        return Task { await deliver(message) }
+        return submit(outbox[index])
     }
 
     func discard(_ id: String) {
         outbox.removeAll { $0.id == id }
     }
 
-    private func deliver(_ message: OutboxMessage) async {
+    /// Delivers after the message submitted before it to the same instance, so
+    /// a short follow-up cannot overtake one still uploading. If that one does
+    /// not go through, this one is held for the person to retry in order.
+    private func submit(_ message: OutboxMessage) -> Task<Void, Never> {
+        let previous = lastSubmitted[message.instanceID].flatMap { deliveries[$0] }
+        lastSubmitted[message.instanceID] = message.id
+        let delivery = Task {
+            defer { deliveries[message.id] = nil }
+            if let previous, await !previous.value {
+                setState(.failed("Not sent: the message before it did not go through."), of: message.id)
+                return false
+            }
+            return await deliver(message)
+        }
+        deliveries[message.id] = delivery
+        return Task { _ = await delivery.value }
+    }
+
+    private func deliver(_ message: OutboxMessage) async -> Bool {
         var request = Boss_Client_V1_SendMessageRequest()
         request.instanceID = message.instanceID
         request.clientMessageID = message.id
@@ -258,17 +330,21 @@ final class CoordinatorChatViewModel {
                 upload.image.mimeType = attachment.mimeType
                 upload.image.filename = attachment.filename
                 var input = Boss_Client_V1_ChatImageInput()
+                try Task.checkCancellation()
                 input.uploadedImageID = try await transport.uploadImage(upload).imageID
                 request.images.append(input)
             }
             uploading = nil
+            try Task.checkCancellation()
             try await transport.sendMessage(request)
             setState(.sent, of: message.id)
+            return true
         } catch let error as RPCError where error.code == .invalidArgument {
             restore(message, refused: error, uploading: uploading)
         } catch {
             setState(.failed(Self.describe(error)), of: message.id)
         }
+        return false
     }
 
     private func setState(_ state: OutboxMessage.State, of id: String) {
@@ -281,19 +357,23 @@ final class CoordinatorChatViewModel {
     private func restore(_ message: OutboxMessage, refused error: RPCError, uploading: Int?) {
         guard outbox.contains(where: { $0.id == message.id }) else { return }
         discard(message.id)
-        draft = [message.text, draft].filter { !$0.isEmpty }.joined(separator: "\n")
-        attachments = message.attachments + attachments
+        // Back to the composer it was sent from, whichever is showing now.
+        let instance = offered(message.instanceID == instanceID(for: .main) ? .main : .mobile)
+        var composer = composers[instance] ?? Composer()
+        defer { composers[instance] = composer }
+        composer.draft = [message.text, composer.draft].filter { !$0.isEmpty }.joined(separator: "\n")
+        composer.attachments = message.attachments + composer.attachments
         guard let reasons = ChatAttachmentPreparer.rejections(in: error.message) else {
-            composerError = Self.describe(error)
+            composer.error = Self.describe(error)
             return
         }
         for (index, reason) in reasons {
             // An upload carries one image, so the engine always calls it 0.
             let position = uploading ?? index
             if message.attachments.indices.contains(position) {
-                refusedAttachments[message.attachments[position].id] = reason
+                composer.refusedAttachments[message.attachments[position].id] = reason
             } else {
-                composerError = reason
+                composer.error = reason
             }
         }
     }
