@@ -163,6 +163,7 @@ mod pending_finalize;
 mod pr_metadata_followup;
 pub mod review_guide_single_call;
 mod review_guide_wait;
+pub use review_guide_wait::ReviewGuideWaitObservation;
 mod review_size_gate;
 mod review_skip;
 mod single_review_pass;

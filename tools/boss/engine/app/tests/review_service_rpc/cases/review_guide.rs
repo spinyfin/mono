@@ -1205,6 +1205,31 @@ async fn opening_a_failed_guide_counts_once_without_retrying() {
 #[tokio::test]
 async fn coalesced_opens_observe_wait_only_for_their_published_attempt_and_comparison() {
     let f = Fixture::new(false);
+    let t0 = std::time::Instant::now();
+    f.state
+        .completion_handler
+        .set_review_guide_wait_clock(Arc::new(move || t0));
+    f.state.completion_handler.enable_review_guide_wait_observations();
+    let format_diag = || {
+        let obs = f.state.completion_handler.review_guide_wait_observations();
+        let items: Vec<String> = obs
+            .iter()
+            .map(|o| {
+                format!(
+                    "(attempt={},comparison={},bucket={},elapsed_ms={})",
+                    o.attempt_id,
+                    o.comparison_id,
+                    o.bucket,
+                    o.elapsed.as_millis()
+                )
+            })
+            .collect();
+        format!(
+            "REVIEW_OPEN_WAIT_DIAG count={} observations=[{}]",
+            obs.len(),
+            items.join(", ")
+        )
+    };
     let reply = f.request_with(&f.root, "first-open", true).await;
     let FrontendEvent::ReviewGuideRetryQueued { attempt, .. } = reply else {
         panic!("expected attempt")
@@ -1225,24 +1250,56 @@ async fn coalesced_opens_observe_wait_only_for_their_published_attempt_and_compa
         .get_pr_review_guide_attempt(&attempt.id)
         .unwrap()
         .unwrap();
-    let opened = std::time::Instant::now() - std::time::Duration::from_secs(5);
+    let opened = t0 - std::time::Duration::from_secs(5);
     f.state.completion_handler.record_review_guide_wait(&stored, opened);
     f.state.completion_handler.record_review_guide_wait(&stored, opened);
     let mut wrong = stored.clone();
     wrong.comparison_id = "different-comparison".to_owned();
     f.state.completion_handler.finish_review_guide_wait(&wrong, true);
-    assert_eq!(metric(&f, "review_guide.open_to_guide.count"), None);
+    assert_eq!(
+        metric(&f, "review_guide.open_to_guide.count"),
+        None,
+        "{}",
+        format_diag()
+    );
     f.state
         .work_db
         .publish_pr_review_guide_version(&attempt.id, "# Guide", "raw")
         .unwrap();
+    // Simulate wall-clock delay past the 1s histogram bucket boundary; with
+    // the controlled clock frozen at t0, the two real opens stay in <=1s.
+    tokio::time::sleep(std::time::Duration::from_millis(1_150)).await;
     f.state.completion_handler.finish_review_guide_wait(&stored, true);
-    assert_eq!(metric(&f, "review_guide.open_to_guide.count"), Some(4));
-    assert!(metric(&f, "review_guide.open_to_guide.sum_ms").unwrap() >= 10_000);
-    assert_eq!(metric(&f, "review_guide.open_to_guide.seconds_le_1"), Some(2));
-    assert_eq!(metric(&f, "review_guide.open_to_guide.seconds_le_inf"), Some(4));
+    assert_eq!(
+        metric(&f, "review_guide.open_to_guide.count"),
+        Some(4),
+        "{}",
+        format_diag()
+    );
+    assert!(
+        metric(&f, "review_guide.open_to_guide.sum_ms").unwrap() >= 10_000,
+        "{}",
+        format_diag()
+    );
+    assert_eq!(
+        metric(&f, "review_guide.open_to_guide.seconds_le_1"),
+        Some(2),
+        "{}",
+        format_diag()
+    );
+    assert_eq!(
+        metric(&f, "review_guide.open_to_guide.seconds_le_inf"),
+        Some(4),
+        "{}",
+        format_diag()
+    );
     f.state.completion_handler.finish_review_guide_wait(&stored, true);
-    assert_eq!(metric(&f, "review_guide.open_to_guide.count"), Some(4));
+    assert_eq!(
+        metric(&f, "review_guide.open_to_guide.count"),
+        Some(4),
+        "{}",
+        format_diag()
+    );
     let sink = make_session_sink();
     let ctx = f.state.dispatch_ctx(&sink, "session", "metrics");
     metrics::handle_metrics_list_live(ctx, FrontendRequest::MetricsListLive).await;
@@ -1254,8 +1311,8 @@ async fn coalesced_opens_observe_wait_only_for_their_published_attempt_and_compa
         .iter()
         .find(|entry| entry.name == "review_guide.open_to_guide.count")
         .unwrap();
-    assert_eq!(entry.value, 4);
-    assert!(!entry.stale);
+    assert_eq!(entry.value, 4, "{}", format_diag());
+    assert!(!entry.stale, "{}", format_diag());
     let failed = f.generate("failed", false).await;
     let stored = f
         .state
@@ -1270,7 +1327,12 @@ async fn coalesced_opens_observe_wait_only_for_their_published_attempt_and_compa
         .unwrap();
     f.state.completion_handler.finish_review_guide_wait(&stored, false);
     f.state.completion_handler.finish_review_guide_wait(&stored, true);
-    assert_eq!(metric(&f, "review_guide.open_to_guide.count"), Some(4));
+    assert_eq!(
+        metric(&f, "review_guide.open_to_guide.count"),
+        Some(4),
+        "{}",
+        format_diag()
+    );
 }
 
 #[tokio::test]

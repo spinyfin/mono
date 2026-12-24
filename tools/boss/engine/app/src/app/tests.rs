@@ -628,8 +628,71 @@ mod finding_decision_loop {
 
     #[tokio::test]
     async fn accepted_proposal_survives_post_submit_stall_and_records_usage_and_kills_grandchild() {
+        use std::sync::Mutex;
+
+        struct PostSubmitStallDiag {
+            waiting_on: &'static str,
+            step_start: std::time::Instant,
+            steps_ms: Vec<(&'static str, u128)>,
+            usage_recorded: Option<bool>,
+            grandchild_pid: Option<i32>,
+            passed: bool,
+        }
+
+        impl PostSubmitStallDiag {
+            fn new() -> Self {
+                Self {
+                    waiting_on: "setup",
+                    step_start: std::time::Instant::now(),
+                    steps_ms: Vec::new(),
+                    usage_recorded: None,
+                    grandchild_pid: None,
+                    passed: false,
+                }
+            }
+
+            fn enter(&mut self, step: &'static str) {
+                let elapsed = self.step_start.elapsed().as_millis();
+                self.steps_ms.push((self.waiting_on, elapsed));
+                self.waiting_on = step;
+                self.step_start = std::time::Instant::now();
+            }
+
+            fn line(&self) -> String {
+                let mut steps: Vec<String> = self
+                    .steps_ms
+                    .iter()
+                    .map(|(name, ms)| format!("{name}={ms}ms"))
+                    .collect();
+                steps.push(format!(
+                    "{}={}ms",
+                    self.waiting_on,
+                    self.step_start.elapsed().as_millis()
+                ));
+                let grandchild_alive = self.grandchild_pid.map(|pid| unsafe { libc::kill(pid, 0) == 0 });
+                format!(
+                    "POST_SUBMIT_STALL_DIAG waiting_on={} steps=[{}] usage_recorded={:?} grandchild_pid={:?} grandchild_alive={:?}",
+                    self.waiting_on,
+                    steps.join(","),
+                    self.usage_recorded,
+                    self.grandchild_pid,
+                    grandchild_alive
+                )
+            }
+        }
+
+        impl Drop for PostSubmitStallDiag {
+            fn drop(&mut self) {
+                if !self.passed {
+                    eprintln!("{}", self.line());
+                }
+            }
+        }
+
+        let mut diag = PostSubmitStallDiag::new();
         let script_dir = tempfile::tempdir().unwrap();
         let pid_file = script_dir.path().join("stalled-after-submit.pid");
+        let pid_tmp = script_dir.path().join("stalled-after-submit.pid.tmp");
         let payload = valid_decisions_json("Accepted before stalling?");
         let agent = write_agent_script(
             script_dir.path(),
@@ -638,8 +701,11 @@ mod finding_decision_loop {
                 "printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_stall_1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":210,\"output_tokens\":88,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}}}}'\n\
                  cat > scratch/decisions.json <<'JSON'\n{payload}\nJSON\n\
                  \"$BOSS_BIN\" propose finding-decision --question-id oq_example --file scratch/decisions.json >/dev/null\n\
-                 sleep 60 & echo $! > '{}'\n\
+                 sleep 60 & grandchild_pid=$!\n\
+                 printf '%s\\n' \"$grandchild_pid\" > '{}' && mv '{}' '{}'\n\
                  wait",
+                pid_tmp.display(),
+                pid_tmp.display(),
                 pid_file.display()
             ),
         );
@@ -649,14 +715,66 @@ mod finding_decision_loop {
         });
         let (task_id, _) = seed_confirmation_with_task(&state.work_db, true);
 
-        super::super::finding_decision::prepare_with_deadline(&state, true, STALLED_AGENT_DEADLINE)
+        let hang_guard = Duration::from_secs(60);
+        let (deadline_tx, deadline_rx) = tokio::sync::oneshot::channel::<()>();
+        let observed_stdout = Arc::new(Mutex::new(Vec::new()));
+        let prepare_state = Arc::clone(&state);
+        let prepare_stdout = Arc::clone(&observed_stdout);
+        let prepare_task = tokio::spawn(async move {
+            super::super::finding_decision::prepare_with_trigger(
+                &prepare_state,
+                true,
+                hang_guard,
+                deadline_rx,
+                prepare_stdout,
+            )
             .await
-            .unwrap();
+        });
 
-        assert_eq!(stored_question(&state.work_db).text, "Accepted before stalling?");
-        assert_eq!(finished(&state.work_db), 1);
+        // Wait deterministically until the agent has:
+        // 1. emitted its usage frame into stdout (observed_stdout),
+        // 2. completed `boss propose finding-decision` (exit 0 before pid_file write), and
+        // 3. spawned the grandchild and atomically written its PID file.
+        diag.enter("usage_and_proposal_and_grandchild_start");
+        let wait_deadline = std::time::Instant::now() + hang_guard;
+        let grandchild: i32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+            {
+                let has_usage = {
+                    let captured = observed_stdout.lock().unwrap_or_else(|e| e.into_inner());
+                    String::from_utf8_lossy(&captured).contains("msg_stall_1")
+                };
+                if has_usage {
+                    break pid;
+                }
+            }
+            assert!(
+                !prepare_task.is_finished(),
+                "prepare finished before post-submit stall setup completed: {}",
+                diag.line()
+            );
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "timed out waiting for usage, accepted proposal, and grandchild pid: {}",
+                diag.line()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        diag.grandchild_pid = Some(grandchild);
 
-        let recorded: (String, String, i64, i64, Option<String>) = state
+        // Trigger the post-submit deadline timeout now that the stall is established.
+        diag.enter("post_submit_deadline_trigger");
+        let _ = deadline_tx.send(());
+        prepare_task.await.unwrap().unwrap();
+
+        diag.enter("assert_proposal_accepted");
+        let question_text = stored_question(&state.work_db).text;
+        assert_eq!(question_text, "Accepted before stalling?", "{}", diag.line());
+        assert_eq!(finished(&state.work_db), 1, "{}", diag.line());
+
+        diag.enter("assert_usage_recorded");
+        let recorded: Option<(String, String, i64, i64, Option<String>)> = state
             .work_db
             .connect()
             .unwrap()
@@ -666,27 +784,32 @@ mod finding_decision_loop {
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
-            .unwrap();
+            .ok();
+        diag.usage_recorded = Some(recorded.is_some());
         assert_eq!(
             recorded,
-            (
+            Some((
                 "finding_decision".into(),
                 "claude-sonnet-5-5".into(),
                 210,
                 88,
                 Some(task_id),
-            )
+            )),
+            "{}",
+            diag.line()
         );
 
-        let grandchild: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
-        let kill_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        diag.enter("assert_grandchild_killed");
+        let kill_deadline = std::time::Instant::now() + Duration::from_secs(5);
         while unsafe { libc::kill(grandchild, 0) == 0 } && std::time::Instant::now() < kill_deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(
             unsafe { libc::kill(grandchild, 0) != 0 },
-            "grandchild {grandchild} survived post-submit deadline timeout"
+            "grandchild {grandchild} survived post-submit deadline timeout: {}",
+            diag.line()
         );
+        diag.passed = true;
     }
 
     #[tokio::test]

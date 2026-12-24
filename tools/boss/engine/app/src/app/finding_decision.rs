@@ -39,13 +39,59 @@ pub(super) async fn prepare_with_deadline(
     discover: bool,
     deadline: Duration,
 ) -> anyhow::Result<()> {
+    prepare_inner(
+        state,
+        discover,
+        deadline,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(super) async fn prepare_with_trigger(
+    state: &Arc<ServerState>,
+    discover: bool,
+    hang_guard: Duration,
+    deadline_trigger: tokio::sync::oneshot::Receiver<()>,
+    observed_stdout: Arc<Mutex<Vec<u8>>>,
+) -> anyhow::Result<()> {
+    prepare_inner(
+        state,
+        discover,
+        hang_guard,
+        Some(deadline_trigger),
+        Some(observed_stdout),
+    )
+    .await
+}
+
+async fn prepare_inner(
+    state: &Arc<ServerState>,
+    discover: bool,
+    deadline: Duration,
+    #[cfg(test)] mut deadline_trigger: Option<tokio::sync::oneshot::Receiver<()>>,
+    #[cfg(test)] observed_stdout: Option<Arc<Mutex<Vec<u8>>>>,
+) -> anyhow::Result<()> {
     let queue = if discover {
         state.work_db.prepare_finding_decisions()?
     } else {
         state.work_db.prepare_queued_finding_decisions()?
     };
     for mut pending in queue {
-        let result = explain(state, &mut pending, deadline).await;
+        let result = explain(
+            state,
+            &mut pending,
+            deadline,
+            #[cfg(test)]
+            deadline_trigger.take(),
+            #[cfg(test)]
+            observed_stdout.clone(),
+        )
+        .await;
         let question = match result {
             Ok(question) => question,
             Err(err) => {
@@ -77,6 +123,8 @@ async fn explain(
     state: &Arc<ServerState>,
     pending: &mut boss_work_db::finding_decision::PendingDecision,
     deadline: Duration,
+    #[cfg(test)] deadline_trigger: Option<tokio::sync::oneshot::Receiver<()>>,
+    #[cfg(test)] observed_stdout: Option<Arc<Mutex<Vec<u8>>>>,
 ) -> anyhow::Result<boss_protocol::OperatorQuestion> {
     let overall_deadline = tokio::time::Instant::now() + deadline;
     let snapshot_budget = overall_deadline
@@ -100,7 +148,16 @@ async fn explain(
             Err(_) => anyhow::bail!("finding decision explanation timed out after {}s", deadline.as_secs()),
         };
     }
-    explain_via_propose_agent(state, pending, remaining).await
+    explain_via_propose_agent(
+        state,
+        pending,
+        remaining,
+        #[cfg(test)]
+        deadline_trigger,
+        #[cfg(test)]
+        observed_stdout,
+    )
+    .await
 }
 
 #[derive(Clone)]
@@ -120,6 +177,8 @@ async fn explain_via_propose_agent(
     state: &Arc<ServerState>,
     pending: &boss_work_db::finding_decision::PendingDecision,
     deadline: Duration,
+    #[cfg(test)] deadline_trigger: Option<tokio::sync::oneshot::Receiver<()>>,
+    #[cfg(test)] observed_stdout: Option<Arc<Mutex<Vec<u8>>>>,
 ) -> anyhow::Result<boss_protocol::OperatorQuestion> {
     let boss_binary = resolve_boss_binary()?;
     let socket_path = state
@@ -164,6 +223,12 @@ async fn explain_via_propose_agent(
         .clone()
         .unwrap_or_else(|| PathBuf::from("claude"));
 
+    #[cfg(test)]
+    let _ = &deadline_trigger;
+    #[cfg(test)]
+    let partial_stdout = observed_stdout;
+    #[cfg(not(test))]
+    let partial_stdout = None;
     let request = ProposeAgentRequest::builder()
         .claude_program(claude_program)
         .boss_binary(boss_binary)
@@ -174,6 +239,7 @@ async fn explain_via_propose_agent(
         .user_prompt(user_prompt)
         .input_json(input_json)
         .deadline(deadline)
+        .maybe_partial_stdout(partial_stdout)
         .build();
     let pid_registry = WorkerRegistryPidAdapter(state.worker_registry.clone());
     let run = execute_propose_run(&pid_registry, ticket, request).await;

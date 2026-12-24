@@ -173,7 +173,7 @@ async fn generate_review_guide(
     idempotency_token: Option<&str>,
     on_open: bool,
 ) -> anyhow::Result<(String, boss_work_db::RetryReviewGuideOutcome)> {
-    let opened_at = std::time::Instant::now();
+    let opened_at = ctx.server_state.completion_handler.review_guide_wait_now();
     let db = &ctx.work_db;
     let root_id = {
         let conn = db.connect()?;
