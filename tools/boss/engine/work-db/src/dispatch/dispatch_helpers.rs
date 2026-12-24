@@ -1786,10 +1786,12 @@ fn request_execution_in_tx_with_pr_checker_inner<F: FnOnce(&str) -> bool>(
         conn,
         input,
         is_live,
-        actor,
-        false,
-        pr_checker,
-        allow_bound_pr_design_restart,
+        RequestExecutionOptions {
+            actor,
+            defer_start_effects: false,
+            pr_checker,
+            allow_bound_pr_design_restart,
+        },
     )?;
     if explicit_start && actor != boss_protocol::LAST_STATUS_ACTOR_PROGRESSION {
         // An owner or board start labels only rows with no provenance or a
@@ -1866,16 +1868,26 @@ fn clear_ci_failure_block_on_start(conn: &Connection, work_item_id: &str, actor:
     Ok(())
 }
 
+pub(crate) struct RequestExecutionOptions<'a> {
+    pub(crate) actor: &'a str,
+    pub(crate) defer_start_effects: bool,
+    pub(crate) pr_checker: &'a dyn PrStateChecker,
+    pub(crate) allow_bound_pr_design_restart: bool,
+}
+
 pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     pending: &mut PendingEvents,
     conn: &Connection,
     input: RequestExecutionInput,
     is_live: F,
-    actor: &str,
-    defer_start_effects: bool,
-    pr_checker: &dyn PrStateChecker,
-    allow_bound_pr_design_restart: bool,
+    options: RequestExecutionOptions<'_>,
 ) -> Result<WorkExecution> {
+    let RequestExecutionOptions {
+        actor,
+        defer_start_effects,
+        pr_checker,
+        allow_bound_pr_design_restart,
+    } = options;
     let RequestExecutionInput {
         restore_review: _,
         work_item_id,

@@ -197,10 +197,12 @@ impl WorkDb {
                 tx,
                 input,
                 is_live,
-                &actor,
-                true,
-                self.pr_state_checker.as_ref(),
-                false,
+                RequestExecutionOptions {
+                    actor: &actor,
+                    defer_start_effects: true,
+                    pr_checker: self.pr_state_checker.as_ref(),
+                    allow_bound_pr_design_restart: false,
+                },
             )?;
             // Keep a reused progression stamp: the redispatch bound and churn
             // guard count by it. Overwrite only unattributed or reconcile rows.
