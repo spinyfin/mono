@@ -1225,6 +1225,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::draft_publication::migrate,
         },
         Migration {
+            id: crate::pr_draft_state::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::pr_draft_state::migrate,
+        },
+        Migration {
             id: family_outcomes::MIGRATION_ID.into(),
             legacy_version: None,
             apply: family_outcomes::migrate,

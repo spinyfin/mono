@@ -407,7 +407,7 @@ pub(super) fn migrate_deferred(conn: &Connection) -> Result<()> {
 
 /// Owner deferral, PR/history observations, and guide views do not change the
 /// report's task-state age.
-pub(crate) const REPORT_IGNORED_PROPERTIES: &str = "('deferred','pr_mergeable_state','ci_required_state','pr_url','pr_head_sha','deleted_at','review_guide_viewed','pr_draft_created','pr_draft_published')";
+pub(crate) const REPORT_IGNORED_PROPERTIES: &str = "('deferred','pr_mergeable_state','ci_required_state','pr_url','pr_head_sha','deleted_at','review_guide_viewed','pr_draft_created','pr_draft_published','pr_draft_returned')";
 
 /// Record PR binding, PR head updates, and soft-delete/restore transitions for
 /// unified work-item history. Does not backfill legacy rows with synthetic

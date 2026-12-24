@@ -508,9 +508,26 @@ impl DraftWatches {
         publisher: &dyn ExecutionPublisher,
         probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
     ) {
+        // Before publishing, so no observation is older than a publication.
+        record_draft_states(work_db, probes);
         if let (Some(host), Some(watches)) = (host, &self.0) {
             host.publish_ready_drafts(work_db, publisher, watches, probes).await;
         }
+    }
+}
+
+/// Keep the history's record of which PRs are drafts.
+fn record_draft_states(work_db: &WorkDb, probes: &HashMap<String, Result<PrLifecycleProbe, String>>) {
+    let observed: Vec<(&str, bool)> = probes
+        .iter()
+        .filter_map(|(url, probe)| Some((url.as_str(), probe.as_ref().ok()?.is_draft?)))
+        .collect();
+    if observed.is_empty() {
+        return;
+    }
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if let Err(err) = work_db.observe_pr_draft_states(&observed, now) {
+        tracing::warn!(?err, "merge poller: failed to record PR draft states");
     }
 }
 

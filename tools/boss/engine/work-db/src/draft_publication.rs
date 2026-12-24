@@ -4,12 +4,20 @@
 //! ownership recorded when it was created. Every gate that depends on stored
 //! state is re-evaluated inside the transaction that claims an attempt.
 use super::draft_publication_watch::producer_hold;
+use super::pr_draft_state;
 use super::*;
 
 /// Audit property recorded once when the engine takes ownership of a draft.
 pub const DRAFT_CREATED_PROPERTY: &str = "pr_draft_created";
-/// Audit property recorded once when an owned draft is first seen published.
+/// Audit property recorded when an owned draft is first seen published, and
+/// again each time a PR returned to draft is published.
 pub const DRAFT_PUBLISHED_PROPERTY: &str = "pr_draft_published";
+/// Audit property recorded when a ready PR is seen as a draft again.
+pub const DRAFT_RETURNED_PROPERTY: &str = "pr_draft_returned";
+/// Audit basis of a publication the engine asked GitHub for.
+pub const MARKED_READY_BASIS: &str = "draft_publication_marked_ready";
+/// Audit basis of a change first seen on GitHub, made by someone else.
+pub const OBSERVED_BASIS: &str = "draft_publication_observed";
 
 pub(crate) const MIGRATION_ID: &str = "20261223_1238_pr_draft_publications";
 
@@ -126,7 +134,7 @@ pub(super) fn load(conn: &Connection, pr_url: &str) -> Result<Option<DraftPublic
         .optional()?)
 }
 
-fn audit(conn: &Connection, work_item_id: &str, property: &str, pr_url: &str, basis: &str) -> Result<()> {
+pub(super) fn audit(conn: &Connection, work_item_id: &str, property: &str, pr_url: &str, basis: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO task_status_audit (work_item_id, property, new_value, actor, changed_at, basis)
          VALUES (?1, ?2, ?3, 'engine', strftime('%s','now'), ?4)",
@@ -214,6 +222,7 @@ impl WorkDb {
         )? == 1;
         if created {
             audit(&tx, work_item_id, DRAFT_CREATED_PROPERTY, pr_url, "draft_pr_created")?;
+            pr_draft_state::set(&tx, pr_url, work_item_id, true)?;
         } else if manual {
             tx.execute(
                 "UPDATE pr_draft_publications SET manual = 1, updated_at = ?2 WHERE pr_url = ?1",
@@ -471,7 +480,14 @@ impl WorkDb {
             params![pr_url, now_string(), head],
         )? == 1;
         if first {
+            // The answer to the engine's own request may have been lost.
+            let basis = if pr_draft_state::mark_ready_sent(&tx, pr_url)? {
+                MARKED_READY_BASIS
+            } else {
+                basis
+            };
             audit(&tx, &row.work_item_id, DRAFT_PUBLISHED_PROPERTY, pr_url, basis)?;
+            pr_draft_state::set(&tx, pr_url, &row.work_item_id, false)?;
             // A Trunk merge request held for the draft is now ready to submit.
             tx.execute(
                 "UPDATE trunk_merge_intents SET last_trunk_state = ?2, last_trunk_state_at = ?3

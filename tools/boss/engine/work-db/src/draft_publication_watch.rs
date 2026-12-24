@@ -17,7 +17,7 @@ pub(crate) const INTENT_EXECUTION_MIGRATION_ID: &str = "20261224_2335_pr_draft_i
 pub const TRUNK_INTENT_AWAITING_PUBLICATION: &str = "boss:awaiting_publication";
 
 /// How long after publication an observation may still say "draft".
-const STALE_OBSERVATION_SECS: i64 = 600;
+pub(super) const STALE_OBSERVATION_SECS: i64 = 600;
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(

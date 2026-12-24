@@ -475,7 +475,7 @@ const ROLLUP_CONTEXT_MAX_EXTRA_PAGES: u32 = 5;
 /// the next pass can promote it to the full tier.
 pub(crate) const PR_SHALLOW_FIELDS: &str = concat!(
     "repository { defaultBranchRef { name } } ",
-    "state mergedAt closedAt baseRefOid headRefOid headRefName baseRefName ",
+    "state isDraft mergedAt closedAt baseRefOid headRefOid headRefName baseRefName ",
     "mergeQueueEntry { state } autoMergeRequest { enabledAt } ",
     "mergeCommit { oid } updatedAt",
 );

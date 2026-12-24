@@ -10,7 +10,10 @@ use boss_observation_contracts::{
     OpenPrCiStatus, OpenPrMergeability, OpenPrStatus, PrLifecycleProbe, PrLifecycleState, PrReviewState,
 };
 use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus};
-use boss_work_db::{DRAFT_CREATED_PROPERTY, DRAFT_PUBLISHED_PROPERTY, DraftAttemptFailure, DraftClaim, WorkDb};
+use boss_work_db::{
+    DRAFT_CREATED_PROPERTY, DRAFT_PUBLISHED_PROPERTY, DRAFT_RETURNED_PROPERTY, DraftAttemptFailure, DraftClaim,
+    MARKED_READY_BASIS, OBSERVED_BASIS, WorkDb,
+};
 use boss_work_db_test_support::{create_test_chore_manual, create_test_product, open_db};
 use serde_json::{Value, json};
 
@@ -1146,4 +1149,85 @@ async fn unprovable_required_checks_are_reported_on_the_second_sighting() {
     f.pass(&green("a")).await;
     assert!(f.stranded().unwrap().contains("every required check passed"));
     assert_eq!(f.github.calls(), 0);
+}
+
+/// The draft lifecycle rows recorded for the item, as (property, basis).
+fn draft_ledger(f: &Fixture) -> Vec<(String, String)> {
+    let conn = f.db.connect().unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT property, basis FROM task_status_audit
+             WHERE work_item_id = ?1 AND property LIKE 'pr_draft_%' ORDER BY id",
+        )
+        .unwrap();
+    statement
+        .query_map([&f.task_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn row(property: &str, basis: &str) -> (String, String) {
+    (property.to_owned(), basis.to_owned())
+}
+
+fn observe(f: &Fixture, is_draft: bool, now: i64) {
+    f.db.observe_pr_draft_states(&[(URL, is_draft)], now).unwrap();
+}
+
+#[test]
+fn a_pr_created_ready_records_no_draft_history() {
+    let f = bound_task();
+    observe(&f, false, NOW);
+    observe(&f, false, LATER);
+    assert_eq!(draft_ledger(&f), []);
+}
+
+#[test]
+fn a_person_publishing_and_returning_to_draft_is_recorded_each_time() {
+    let f = bound_task();
+    observe(&f, true, NOW);
+    assert_eq!(draft_ledger(&f), [], "the first sighting is only a baseline");
+    for is_draft in [false, false, true, true, false] {
+        observe(&f, is_draft, LATER);
+    }
+    assert_eq!(
+        draft_ledger(&f),
+        [
+            row(DRAFT_PUBLISHED_PROPERTY, OBSERVED_BASIS),
+            row(DRAFT_RETURNED_PROPERTY, OBSERVED_BASIS),
+            row(DRAFT_PUBLISHED_PROPERTY, OBSERVED_BASIS),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_stale_draft_reading_after_publication_is_not_a_return_to_draft() {
+    let f = fixture();
+    f.deliver("a");
+    f.run(&green("a"), NOW).await;
+    // The record is stamped with the database clock.
+    let since_epoch = std::time::UNIX_EPOCH.elapsed().unwrap();
+    let published = i64::try_from(since_epoch.as_secs()).unwrap();
+    observe(&f, true, published);
+    let ledger = [
+        row(DRAFT_CREATED_PROPERTY, "draft_pr_created"),
+        row(DRAFT_PUBLISHED_PROPERTY, MARKED_READY_BASIS),
+    ];
+    assert_eq!(draft_ledger(&f), ledger);
+    // Still a draft long afterwards: someone put it back.
+    observe(&f, true, published + 100_000);
+    assert_eq!(draft_ledger(&f)[2], row(DRAFT_RETURNED_PROPERTY, OBSERVED_BASIS));
+}
+
+#[tokio::test]
+async fn a_publication_whose_answer_was_lost_is_not_attributed_to_a_person() {
+    let f = fixture();
+    f.deliver("a");
+    f.github.fail(GhRunnerError::transient("connection reset"));
+    f.run(&green("a"), NOW).await;
+    let mut ready = green("a");
+    ready.is_draft = Some(false);
+    f.run(&ready, LATER).await;
+    assert_eq!(draft_ledger(&f)[1], row(DRAFT_PUBLISHED_PROPERTY, MARKED_READY_BASIS));
 }

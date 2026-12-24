@@ -188,6 +188,7 @@ impl<'a> DraftPrPublisher<'a> {
         if let Some((failure, reason)) = held {
             return self.release(url, token, failure, reason);
         }
+        self.note_mark_ready(url, true);
         let marked = tokio::time::timeout(MARK_READY_TIMEOUT, github::mark_ready(self.github, node_id))
             .await
             .unwrap_or_else(|_| Err(CallError::Transient("the request timed out".to_owned())));
@@ -199,7 +200,13 @@ impl<'a> DraftPrPublisher<'a> {
                     .record_draft_pr_published(url, Some(head), "draft_publication_marked_ready")?;
                 Ok(PublicationOutcome::Published)
             }
-            Err(error) => self.failed(url, token, attempt, now, Call::MarkReady, error),
+            Err(error) => {
+                // A timeout or lost connection may still have published it.
+                if !matches!(error, CallError::Transient(_)) {
+                    self.note_mark_ready(url, false);
+                }
+                self.failed(url, token, attempt, now, Call::MarkReady, error)
+            }
         }
     }
 
@@ -249,6 +256,13 @@ impl<'a> DraftPrPublisher<'a> {
                 })
             }
             _ => self.waiting(url, now, blocker_reason(blocker)),
+        }
+    }
+
+    /// Attribution for the history only, so a failure never stops publication.
+    fn note_mark_ready(&self, url: &str, sent: bool) {
+        if let Err(err) = self.db.note_draft_mark_ready(url, sent) {
+            tracing::warn!(%url, ?err, "failed to note the publication request");
         }
     }
 

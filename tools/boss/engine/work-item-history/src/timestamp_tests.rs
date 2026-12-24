@@ -63,6 +63,19 @@ fn scenario(kind: WorkItemHistoryEventKind) -> WorkItemHistorySnapshot {
         PrOpened => s
             .audit_rows
             .push(audit("pr_url", "", "https://github.com/spinyfin/mono/pull/1")),
+        PrDrafted => s
+            .audit_rows
+            .push(audit("pr_draft_created", "", "https://github.com/spinyfin/mono/pull/1")),
+        PrPublished => s.audit_rows.push(audit(
+            "pr_draft_published",
+            "",
+            "https://github.com/spinyfin/mono/pull/1",
+        )),
+        PrReturnedToDraft => s.audit_rows.push(audit(
+            "pr_draft_returned",
+            "",
+            "https://github.com/spinyfin/mono/pull/1",
+        )),
         ParkScheduleChanged => s.audit_rows.push(audit("park_schedule", "", r#"{"event":"woken"}"#)),
         PrHeadUpdated => s.audit_rows.push(audit("pr_head_sha", "before", "after")),
         CiResult => s.audit_rows.push(audit("ci_required_state", "pending", "passed")),
