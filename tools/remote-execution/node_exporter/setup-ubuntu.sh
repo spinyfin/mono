@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Idempotently install and configure prometheus-node-exporter on Ubuntu.
 #   --mode hub     Bind to 127.0.0.1:9100 (for headcrash where Prometheus runs)
-#   --mode worker  Bind to the host's Tailscale IPv4 on port 9100
+#   --mode worker  Bind to the host's Tailscale IPv4 on port 9100 and report
+#                  filesystems mounted under /mnt
 set -euo pipefail
 
 mode=""
@@ -40,8 +41,16 @@ if ! dpkg -s prometheus-node-exporter >/dev/null 2>&1; then
   sudo apt-get install -y prometheus-node-exporter
 fi
 
-desired="ARGS=\"--web.listen-address=${listen_ip}:9100\""
-defaults_file="/etc/default/prometheus-node-exporter"
+args="--web.listen-address=${listen_ip}:9100"
+if [[ "${mode}" == "worker" ]]; then
+  # Ubuntu's package also excludes /mnt, which hides worker data disks such as
+  # /mnt/ephemeral. This is its exclusion list without "mnt".
+  args+=' --collector.filesystem.mount-points-exclude=^/(dev|proc|run|sys|media|var/lib/docker/.+|var/lib/containers/storage/.+)($|/)'
+fi
+desired="ARGS=\"${args}\""
+# Tests point this at a scratch directory; sudo strips it from real runs.
+root="${NODE_EXPORTER_SETUP_ROOT:-}"
+defaults_file="${root}/etc/default/prometheus-node-exporter"
 changed=0
 if [[ ! -f "${defaults_file}" ]] || [[ "$(cat "${defaults_file}")" != "${desired}" ]]; then
   printf '%s\n' "${desired}" | sudo tee "${defaults_file}" >/dev/null
@@ -49,7 +58,7 @@ if [[ ! -f "${defaults_file}" ]] || [[ "$(cat "${defaults_file}")" != "${desired
 fi
 
 if [[ "${mode}" == "worker" ]]; then
-  dropin_dir="/etc/systemd/system/prometheus-node-exporter.service.d"
+  dropin_dir="${root}/etc/systemd/system/prometheus-node-exporter.service.d"
   dropin_file="${dropin_dir}/tailscale.conf"
   desired_dropin="[Unit]
 After=tailscaled.service

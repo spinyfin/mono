@@ -326,6 +326,48 @@ class NodeExporterSetupTest(unittest.TestCase):
         self.assertIn("systemctl --user disable --now node-exporter.service", setup)
         self.assertIn("prometheus-node-exporter.service", setup)
 
+    def run_ubuntu_setup(self, mode, root):
+        """Run setup-ubuntu.sh against fake host commands, rooted in a scratch directory."""
+        bin_dir = root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        for name, body in {
+            "tailscale": "echo 100.64.0.7",
+            "dpkg": "exit 0",
+            "systemctl": "exit 0",
+            "sudo": 'exec "$@"',
+        }.items():
+            (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n")
+            (bin_dir / name).chmod(0o755)
+        (root / "etc/default").mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["bash", str(NODE_EXPORTER_DIR / "setup-ubuntu.sh"), "--mode", mode],
+            env={
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "NODE_EXPORTER_SETUP_ROOT": str(root),
+            },
+            check=True,
+            capture_output=True,
+        )
+        return (root / "etc/default/prometheus-node-exporter").read_text()
+
+    def test_ubuntu_worker_reports_filesystems_under_mnt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = self.run_ubuntu_setup("worker", Path(tmp))
+            second = self.run_ubuntu_setup("worker", Path(tmp))
+        self.assertEqual(
+            first,
+            'ARGS="--web.listen-address=100.64.0.7:9100 '
+            "--collector.filesystem.mount-points-exclude="
+            '^/(dev|proc|run|sys|media|var/lib/docker/.+|var/lib/containers/storage/.+)($|/)"\n',
+        )
+        self.assertEqual(second, first)
+
+    def test_ubuntu_hub_keeps_the_packaged_mount_exclusions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rendered = self.run_ubuntu_setup("hub", Path(tmp))
+        self.assertEqual(rendered, 'ARGS="--web.listen-address=127.0.0.1:9100"\n')
+
 
 if __name__ == "__main__":
     unittest.main()
