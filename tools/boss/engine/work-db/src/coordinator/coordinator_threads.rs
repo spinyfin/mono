@@ -719,14 +719,21 @@ fn normalize_link(conn: &Connection, link: &CoordinatorThreadLink) -> Result<(Co
     Ok((link, project))
 }
 
-/// The coordinator asked in this open thread after the owner's last message in it.
-const AWAITS_OWNER: &str =
-    "status IN ('active','reported') AND COALESCE((SELECT MAX(CASE WHEN e.asks THEN h.started_at END)
-                 >= COALESCE(MAX(CASE WHEN e.operator THEN h.started_at END),0)
-             FROM coordinator_thread_items i
-             JOIN coordinator_history_turns h ON h.turn_uid=i.turn_uid
-             JOIN coordinator_turn_exchanges e ON e.turn_uid=i.turn_uid
-             WHERE i.thread_id=coordinator_threads.id AND i.tag_source!='engine_notice'),0)";
+/// The coordinator asked in this open thread after the owner's last message in
+/// it. An owner turn clears the flag as soon as it is tagged, even while the
+/// turn is still running; the settle rule keeps its stricter recorded-exchange
+/// test so a filed thread does not resolve before that turn ends.
+fn awaits_owner_sql() -> String {
+    format!(
+        "status IN ('active','reported') AND {}",
+        requests::unanswered_question_sql(
+            "coordinator_threads.id",
+            "i",
+            "h",
+            "(e.operator OR h.owner_excerpt!='')"
+        )
+    )
+}
 
 /// Pane rank: awaiting a chat reply, then running, then an unread result.
 fn pane_group(thread: &CoordinatorThreadSummary) -> u8 {
@@ -754,7 +761,10 @@ fn pane_group(thread: &CoordinatorThreadSummary) -> u8 {
 fn read_thread(conn: &Connection, id: &str) -> Result<Option<CoordinatorThreadSummary>> {
     let mut thread = conn
         .query_row(
-            &format!("SELECT {COLUMNS}, ({AWAITS_OWNER}) FROM coordinator_threads WHERE id=?1"),
+            &format!(
+                "SELECT {COLUMNS}, ({}) FROM coordinator_threads WHERE id=?1",
+                awaits_owner_sql()
+            ),
             [id],
             |r| {
                 Ok(CoordinatorThreadSummary {

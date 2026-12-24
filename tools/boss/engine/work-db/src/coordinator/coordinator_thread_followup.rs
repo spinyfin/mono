@@ -65,6 +65,18 @@ impl WorkDb {
         .map_err(Into::into)
     }
 
+    /// One stored turn, for naming a thread from the conversation that opened
+    /// it. `None` when the turn is not archived.
+    pub fn coordinator_turn_excerpt(&self, turn_uid: &str) -> Result<Option<CoordinatorTurnExcerpt>> {
+        self.connect()?
+            .prepare(&format!(
+                "SELECT {TURN_COLUMNS} FROM coordinator_history_turns t WHERE t.turn_uid = ?1"
+            ))?
+            .query_row([turn_uid], map_turn)
+            .optional()
+            .map_err(Into::into)
+    }
+
     /// Exchanges already tagged to a thread, ignoring notices. Newest first
     /// when `newest_first`, oldest first otherwise.
     pub fn coordinator_thread_turn_excerpts(

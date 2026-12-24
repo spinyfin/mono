@@ -263,6 +263,25 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
         )
         XCTAssertEqual(model.visibleThreads.map(\.id), ["run", "ask", "unread", "read"])
 
+        // The coordinator asks again on the older thread: waiting overtakes a
+        // newer thread that is still running.
+        model.applyUpdate(
+            upserted: [thread("ask", status: .active, activity: 200, awaitingOwnerReply: true)],
+            removedIds: [],
+            itemThreads: [],
+            threadsEnabled: true
+        )
+        XCTAssertEqual(model.visibleThreads.map(\.id), ["ask", "run", "unread", "read"])
+
+        // The owner answers, so both threads are running again.
+        model.applyUpdate(
+            upserted: [thread("ask", status: .active, activity: 200)],
+            removedIds: [],
+            itemThreads: [],
+            threadsEnabled: true
+        )
+        XCTAssertEqual(model.visibleThreads.map(\.id), ["run", "ask", "unread", "read"])
+
         // Running finishes with an unread result.
         model.applyUpdate(
             upserted: [thread("run", status: .reported, activity: 400, reportedAt: 400)],
@@ -589,6 +608,23 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
             model.visibleThreads.first { $0.id == "r" }?.hasUnreadReport == false,
             "the unread mark clears before the engine confirms"
         )
+    }
+
+    func testMarkingAnUnreadResultReadMovesItBehindOtherReadResults() {
+        let (model, recorder) = makeModel()
+        let running = thread("run", status: .active, activity: 300)
+        let unread = thread("unread", status: .reported, activity: 100, reportedAt: 400)
+        let read = thread("read", status: .reported, activity: 200, reportedAt: 200, lastSeenAt: 200)
+        model.setSelectedProduct("prod_a")
+        model.applyUpdate(
+            upserted: [running, unread, read], removedIds: [], itemThreads: [], threadsEnabled: true
+        )
+        XCTAssertEqual(model.visibleThreads.map(\.id), ["run", "unread", "read"])
+
+        model.markSeen(unread)
+        XCTAssertEqual(recorder.seen.map(\.0), ["unread"])
+        XCTAssertEqual(model.visibleThreads.map(\.id), ["run", "read", "unread"])
+        XCTAssertFalse(model.visibleThreads.first { $0.id == "unread" }?.hasUnreadReport == true)
     }
 
     func testRefusedRequestsSurfaceInlineAndClear() {

@@ -108,6 +108,8 @@ fn persist(db: &WorkDb, generation: &str, product: &Product, turns: &[ImportedHi
                 .product_ids(vec![product.id.clone()])
                 .started_at_ms(turn.started_at_ms as i64)
                 .ended_at_ms(turn.ended_at_ms as i64)
+                .owner_excerpt(&turn.owner_excerpt)
+                .reply_excerpt(&turn.reply_excerpt)
                 .items(
                     turn.items
                         .iter()
@@ -370,6 +372,10 @@ fn a_human_question_promotes_a_latent_filing_but_gatekeeper_questions_do_not() {
         .unwrap();
     let changed = reconcile_work(&db, std::slice::from_ref(&task.id), 301).unwrap();
     assert_eq!(changed.threads[0].creation_trigger, Trigger::Followup);
+    // The filing turn's owner excerpt names the thread; the work item is only
+    // the fallback.
+    assert_eq!(changed.threads[0].title, "investigation");
+    assert_eq!(changed.threads[0].title_source, "topic");
     assert!(changed.threads[0].status_line.starts_with("Needs attention"));
     assert_eq!(changed.tags[0].thread_ids, vec![changed.threads[0].id.clone()]);
     assert_eq!(db.pending_coordinator_thread_notices().unwrap().len(), 1);
@@ -1151,4 +1157,17 @@ fn ended_generation_keeps_a_reported_caption() {
             .is_empty()
     );
     assert_eq!(caption(&db), "Result reported in chat");
+}
+
+#[test]
+fn a_work_item_question_falls_back_to_the_item_name_when_the_anchor_has_no_topic() {
+    let (_dir, db, p) = fixture();
+    let task = chore(&db, &p, "Queued investigation");
+    let (turns, mut snapshot) = history(&db, "filing", &p, "ok");
+    rpc(&db, "filing", &mut snapshot, &task, false, true);
+    reconcile(&db, "filing", &snapshot, &turns, 200).unwrap();
+    open_question(&db, &task);
+    let changed = reconcile_work(&db, std::slice::from_ref(&task.id), 300).unwrap();
+    assert_eq!(changed.threads[0].title, "Queued investigation");
+    assert_eq!(changed.threads[0].title_source, "work_item");
 }

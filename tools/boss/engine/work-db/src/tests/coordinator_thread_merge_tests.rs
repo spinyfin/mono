@@ -253,3 +253,27 @@ fn status_counts_every_item_and_a_running_one_is_never_hidden() {
         Status::Active
     );
 }
+
+#[test]
+fn merging_keeps_the_survivors_name_unless_the_retired_one_is_manual() {
+    for (retired_source, expected_title, expected_source) in [
+        ("topic", "Work item", "work_item"),
+        ("utility_refined", "Work item", "work_item"),
+        ("manual", "Owner name", "manual"),
+    ] {
+        let (_dir, db) = crate::test_support::open_db();
+        let product = create_test_product(&db);
+        let mut keep = thread("keep", &product.id);
+        keep.title = "Work item".into();
+        keep.title_source = "work_item".into();
+        db.save_coordinator_thread(&keep).unwrap();
+        let mut gone = thread("gone", &product.id);
+        gone.title = "Owner name".into();
+        gone.title_source = retired_source.into();
+        db.save_coordinator_thread(&gone).unwrap();
+
+        let merged = db.merge_coordinator_threads("keep", "gone", 200).unwrap().unwrap();
+        assert_eq!(merged.thread.title, expected_title, "{retired_source}");
+        assert_eq!(merged.thread.title_source, expected_source, "{retired_source}");
+    }
+}
