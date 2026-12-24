@@ -841,6 +841,16 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG {
+                if let Err(err) = server_state.work_db.set_metadata(
+                    boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG,
+                    &enabled.to_string(),
+                ) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.publish_driver_availability_if_changed().await;
+            }
             if name == boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG {
                 if let Err(err) = server_state.work_db.set_bedrock_adaptive_concurrency(enabled) {
                     send_work_error(&sink, &request_id, &err);
@@ -1339,6 +1349,16 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
+            }
+            if name == boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG {
+                if let Err(err) = server_state.work_db.set_metadata(
+                    boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG,
+                    &enabled.to_string(),
+                ) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.publish_driver_availability_if_changed().await;
             }
             if name == boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG {
                 if let Err(err) = server_state.work_db.set_bedrock_adaptive_concurrency(enabled) {

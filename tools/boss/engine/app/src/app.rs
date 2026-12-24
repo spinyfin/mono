@@ -1695,6 +1695,12 @@ impl ServerState {
             feature_flags.is_enabled(boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG),
         )?;
         work_db.set_metadata(
+            boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG)
+                .to_string(),
+        )?;
+        work_db.set_metadata(
             boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG)

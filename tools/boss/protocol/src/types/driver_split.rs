@@ -99,6 +99,11 @@ pub struct BedrockConcurrencyLimit {
     /// Limit after the next successful window, clamped to the maximum.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_limit: Option<u32>,
+    /// Step-up progress as the engine words it, for every surface to show
+    /// verbatim. Absent at the maximum, with adaptive concurrency off, and
+    /// from older engines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_line: Option<String>,
     /// Unix epoch seconds of the last throttling storm or terminal 429.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_signal_epoch_s: Option<i64>,
@@ -1260,5 +1265,18 @@ mod tests {
             shares_over(&split, &[DRIVER_SLUG_CODEX, DRIVER_SLUG_AGY]).unwrap(),
             vec![(DRIVER_SLUG_CODEX, 42), (DRIVER_SLUG_AGY, 58)]
         );
+    }
+
+    #[test]
+    fn bedrock_concurrency_limit_decodes_old_payloads_and_round_trips_progress() {
+        let mut cap: BedrockConcurrencyLimit = serde_json::from_value(serde_json::json!({
+            "limit": 1, "max_limit": 3, "occupancy": 1, "adaptive_enabled": true
+        }))
+        .unwrap();
+        assert!(cap.progress_line.is_none());
+        assert!(cap.probe_active_secs.is_none());
+        cap.progress_line = Some("Next increase, to 2: 1 more request.".into());
+        let decoded: BedrockConcurrencyLimit = serde_json::from_value(serde_json::to_value(&cap).unwrap()).unwrap();
+        assert_eq!(decoded, cap);
     }
 }

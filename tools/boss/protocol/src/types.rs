@@ -28,7 +28,6 @@ mod attachment;
 mod attention;
 mod attention_report;
 mod automation;
-mod bedrock_progress;
 mod board;
 mod cancel_provenance;
 mod candidate;
