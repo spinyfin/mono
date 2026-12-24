@@ -247,11 +247,29 @@ impl Harness {
         // The service refuses a socket in a directory others can enter, and a
         // temporary directory is not necessarily private.
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let store = GenerationStore::new(dir.path().join("chat"));
+        let (generation, host, socket) =
+            Self::start_generation_in(dir.path(), "h.sock", "script.jsonl", script, child_args, child_var).await;
+        Self {
+            dir,
+            generation,
+            host,
+            socket,
+        }
+    }
+
+    async fn start_generation_in(
+        dir: &std::path::Path,
+        socket_name: &str,
+        script_name: &str,
+        script: &[String],
+        child_args: &[&str],
+        child_var: &str,
+    ) -> (Generation, Child, PathBuf) {
+        let store = GenerationStore::new(dir.join("chat"));
         let generation = store.create().unwrap();
-        let script_path = dir.path().join("script.jsonl");
+        let script_path = dir.join(script_name);
         std::fs::write(&script_path, script.join("\n") + "\n").unwrap();
-        let socket = dir.path().join("h.sock");
+        let socket = dir.join(socket_name);
         let host = Command::new(helper("BOSS_AGENT_HOST_TEST_BIN"))
             .arg("--socket")
             .arg(&socket)
@@ -273,12 +291,7 @@ impl Harness {
         })
         .await
         .expect("the host starts listening");
-        Self {
-            dir,
-            generation,
-            host,
-            socket,
-        }
+        (generation, host, socket)
     }
 
     fn host_pid(&self) -> i32 {

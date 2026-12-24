@@ -119,6 +119,8 @@ impl ConversationReducer {
             }
             self.insert_item(item);
             delta.upserted_item_ids.push(item_id);
+        } else {
+            delta.rejected_steering_intent_id = Some(attempt.prompt.intent_id);
         }
         self.recompute_phase();
     }

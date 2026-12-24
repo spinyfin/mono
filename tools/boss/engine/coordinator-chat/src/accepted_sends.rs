@@ -77,22 +77,51 @@ pub fn load_for_generation(generation: &Generation) -> io::Result<HashMap<(Strin
             continue;
         }
         let messages = match store.open(&receipt.generation_id) {
-            Ok(retired) => undispatched_messages(&crate::intent::read_intent_file_if_exists(&retired.intent_path())?),
+            Ok(retired) => match crate::intent::read_intent_file_if_exists(&retired.intent_path()) {
+                Ok(records) => undispatched_messages(&records),
+                Err(error) => {
+                    tracing::warn!(
+                        generation_id = %receipt.generation_id,
+                        %error,
+                        "could not read retired intent log; keeping accepted send receipts"
+                    );
+                    Default::default()
+                }
+            },
             Err(error) if error.kind() == io::ErrorKind::NotFound => Default::default(),
-            Err(error) => return Err(error),
+            Err(error) => {
+                tracing::warn!(
+                    generation_id = %receipt.generation_id,
+                    %error,
+                    "could not open retired generation; keeping accepted send receipts"
+                );
+                Default::default()
+            }
         };
         abandoned.insert(receipt.generation_id.clone(), messages);
     }
+    let mut released = Vec::new();
     receipts.retain(|_, receipt| {
-        !abandoned
+        let should_release = abandoned
             .get(&receipt.generation_id)
-            .is_some_and(|ids| ids.contains(&receipt.message_id))
+            .is_some_and(|ids| ids.contains(&receipt.message_id));
+        if should_release {
+            let mut tombstone = receipt.clone();
+            tombstone.message_id.clear();
+            released.push(tombstone);
+        }
+        !should_release
     });
+    for tombstone in released {
+        if let Err(error) = append(&path, &tombstone) {
+            tracing::warn!(%error, "could not persist released accepted send receipt");
+        }
+    }
     Ok(receipts)
 }
 
 fn undispatched_messages(records: &[crate::intent::IntentRecord]) -> std::collections::HashSet<String> {
-    use crate::intent::IntentRecordKind;
+    use crate::intent::{IntentRecordKind, WithdrawReason};
     let mut prompts = HashMap::new();
     for record in records {
         match &record.kind {
@@ -112,6 +141,12 @@ fn undispatched_messages(records: &[crate::intent::IntentRecord]) -> std::collec
                 if let Some((_, dispatched)) = prompts.get_mut(intent_id) {
                     *dispatched = false;
                 }
+            }
+            IntentRecordKind::Withdrawn {
+                intent_id,
+                reason: WithdrawReason::OperatorCancelled,
+            } => {
+                prompts.remove(intent_id);
             }
             _ => {}
         }
@@ -229,5 +264,137 @@ mod tests {
         append(&path, &released).unwrap();
         let loaded = load(&path).unwrap();
         assert!(!loaded.contains_key(&(String::new(), "cm-1".into())));
+    }
+
+    #[test]
+    fn rejected_steering_requeued_is_released_and_persisted_across_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::retention::GenerationStore::new(dir.path().join("chat"));
+        let retired = store.create().unwrap();
+        let mut log = crate::intent::IntentLog::open(&retired.intent_path()).unwrap();
+        let queued = log
+            .append_queued_operator("steer me", "cm-steer".into(), vec![], None, false)
+            .unwrap();
+        let message_id = match &queued.kind {
+            crate::intent::IntentRecordKind::Queued {
+                message_id: Some(id), ..
+            } => id.clone(),
+            _ => panic!("expected queued message_id"),
+        };
+        log.append_steering(
+            queued.intent_id(),
+            boss_acp_client::schema::RequestId::Number(4),
+            "turn-1".into(),
+        )
+        .unwrap();
+        log.append_requeued(queued.intent_id()).unwrap();
+
+        let receipt = AcceptedSend {
+            device_id: String::new(),
+            client_message_id: "cm-steer".into(),
+            digest: "aaa".into(),
+            generation_id: retired.id().to_owned(),
+            message_id,
+        };
+        append(&store_path(&retired).unwrap(), &receipt).unwrap();
+
+        let next = store.create().unwrap();
+        let loaded = load_for_generation(&next).unwrap();
+        assert!(!loaded.contains_key(&(String::new(), "cm-steer".into())));
+
+        // Once retention prunes the retired generation, the persisted tombstone
+        // keeps the receipt released.
+        std::fs::remove_dir_all(retired.dir()).unwrap();
+        let after_prune = load_for_generation(&next).unwrap();
+        assert!(!after_prune.contains_key(&(String::new(), "cm-steer".into())));
+    }
+
+    #[test]
+    fn uncertain_steering_without_requeued_keeps_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::retention::GenerationStore::new(dir.path().join("chat"));
+        let retired = store.create().unwrap();
+        let mut log = crate::intent::IntentLog::open(&retired.intent_path()).unwrap();
+        let queued = log
+            .append_queued_operator("uncertain steer", "cm-uncertain".into(), vec![], None, false)
+            .unwrap();
+        let message_id = match &queued.kind {
+            crate::intent::IntentRecordKind::Queued {
+                message_id: Some(id), ..
+            } => id.clone(),
+            _ => panic!("expected queued message_id"),
+        };
+        log.append_steering(
+            queued.intent_id(),
+            boss_acp_client::schema::RequestId::Number(4),
+            "turn-1".into(),
+        )
+        .unwrap();
+
+        let receipt = AcceptedSend {
+            device_id: String::new(),
+            client_message_id: "cm-uncertain".into(),
+            digest: "aaa".into(),
+            generation_id: retired.id().to_owned(),
+            message_id,
+        };
+        append(&store_path(&retired).unwrap(), &receipt).unwrap();
+
+        let next = store.create().unwrap();
+        let loaded = load_for_generation(&next).unwrap();
+        assert!(loaded.contains_key(&(String::new(), "cm-uncertain".into())));
+    }
+
+    #[test]
+    fn operator_cancelled_prompt_keeps_receipt_on_recreate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::retention::GenerationStore::new(dir.path().join("chat"));
+        let retired = store.create().unwrap();
+        let mut log = crate::intent::IntentLog::open(&retired.intent_path()).unwrap();
+        let queued = log
+            .append_queued_operator("cancel me", "cm-cancel".into(), vec![], None, false)
+            .unwrap();
+        let message_id = match &queued.kind {
+            crate::intent::IntentRecordKind::Queued {
+                message_id: Some(id), ..
+            } => id.clone(),
+            _ => panic!("expected queued message_id"),
+        };
+        log.append_withdrawn(queued.intent_id(), crate::intent::WithdrawReason::OperatorCancelled)
+            .unwrap();
+
+        let receipt = AcceptedSend {
+            device_id: String::new(),
+            client_message_id: "cm-cancel".into(),
+            digest: "aaa".into(),
+            generation_id: retired.id().to_owned(),
+            message_id,
+        };
+        append(&store_path(&retired).unwrap(), &receipt).unwrap();
+
+        let next = store.create().unwrap();
+        let loaded = load_for_generation(&next).unwrap();
+        assert!(loaded.contains_key(&(String::new(), "cm-cancel".into())));
+    }
+
+    #[test]
+    fn corrupt_retired_intent_log_keeps_receipt_without_failing_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::retention::GenerationStore::new(dir.path().join("chat"));
+        let retired = store.create().unwrap();
+        std::fs::write(retired.intent_path(), b"{not json\n{}\n").unwrap();
+
+        let receipt = AcceptedSend {
+            device_id: String::new(),
+            client_message_id: "cm-corrupt".into(),
+            digest: "aaa".into(),
+            generation_id: retired.id().to_owned(),
+            message_id: format!("prompt-{}-1", retired.id()),
+        };
+        append(&store_path(&retired).unwrap(), &receipt).unwrap();
+
+        let next = store.create().unwrap();
+        let loaded = load_for_generation(&next).unwrap();
+        assert!(loaded.contains_key(&(String::new(), "cm-corrupt".into())));
     }
 }

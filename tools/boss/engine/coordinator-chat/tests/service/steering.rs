@@ -517,3 +517,101 @@ async fn withdrawal_cannot_cancel_steering_while_injection_is_unacknowledged() {
     );
     service.shutdown().await;
 }
+
+#[tokio::test]
+async fn rejected_steering_can_be_resent_after_recreate_and_is_delivered_once() {
+    let mut script = setup();
+    script.extend([
+        expects(prompt_request(3, "work")),
+        says(turn_started("copy-turn")),
+        says(tool_call("work", "still working")),
+        expects(steer(4, "question")),
+        says(receipt(4, false)),
+        expects(prompt_request(999, "never sent")),
+    ]);
+    let mut harness = Harness::start(&script, &[]).await;
+    harness.establish_session().await;
+    let mut config = harness.config();
+    config.tuning.strict_send_idempotency = boss_engine_coordinator_chat::turns::RuntimeGate::new(|| true);
+    let service = ChatService::start(config).await.unwrap();
+    wait_live(&service).await;
+    service
+        .send_operator_message("work".into(), "work".into())
+        .await
+        .unwrap();
+    wait_fetch(&service, "work", |f| f.items.len() >= 2).await;
+    let first = service
+        .send_operator_accepted("question".into(), "question".into(), vec![], String::new())
+        .await
+        .unwrap();
+    tokio::time::timeout(STEP_TIMEOUT, async {
+        loop {
+            if harness
+                .intent_log()
+                .iter()
+                .any(|record| matches!(record, IntentRecordKind::Requeued { .. }))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("rejected steering records Requeued in the intent log");
+    service.shutdown().await;
+    let _ = harness.host.kill().await;
+
+    let mut next_script = setup();
+    next_script.extend([
+        expects(prompt_request(3, "question")),
+        says(prompt_response(3, "end_turn")),
+        expects(prompt_request(999, "never sent")),
+    ]);
+    let (next_generation, mut next_host, next_socket) = Harness::start_generation_in(
+        harness.dir.path(),
+        "h2.sock",
+        "script2.jsonl",
+        &next_script,
+        &[],
+        "BOSS_AGENT_HOST_TEST_CHILD",
+    )
+    .await;
+    let mut raw = RawClient::connect(&next_socket, 1).await;
+    raw.send(&initialize_request()).await;
+    raw.wait_for_response(1).await;
+    raw.send(&session_new_request()).await;
+    raw.wait_for_response(2).await;
+    drop(raw);
+
+    let mut next_config = ServiceConfig {
+        generation: next_generation,
+        endpoint: HostEndpoint {
+            socket_path: next_socket,
+            peer_pid: i32::try_from(next_host.id().expect("next host running")).unwrap(),
+        },
+        redactor: CredentialRedactor::new(CREDENTIAL),
+        tuning: tuning(),
+    };
+    next_config.tuning.strict_send_idempotency = boss_engine_coordinator_chat::turns::RuntimeGate::new(|| true);
+    let next_service = ChatService::start(next_config).await.unwrap();
+    wait_live(&next_service).await;
+
+    let resent = next_service
+        .send_operator_accepted("question".into(), "question".into(), vec![], String::new())
+        .await
+        .unwrap();
+    assert_ne!(resent.generation_id, first.generation_id);
+    assert_ne!(resent.message_id, first.message_id);
+    let done = wait_fetch(&next_service, "resent question delivered once", |f| turns_ended(f) == 1).await;
+    assert_eq!(texts(&done, CoordinatorChatMessageRole::Operator), ["question"]);
+
+    let retry = next_service
+        .send_operator_accepted("question".into(), "question".into(), vec![], String::new())
+        .await
+        .unwrap();
+    assert_eq!(retry.message_id, resent.message_id);
+    assert_eq!(turns_ended(&next_service.fetch(0).await.unwrap()), 1);
+
+    next_service.shutdown().await;
+    let _ = next_host.kill().await;
+}

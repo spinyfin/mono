@@ -647,7 +647,16 @@ impl Actor {
                 crate::images::remove_intent_images(&self.wiring.generation, intent_id);
                 self.storage_failed(&error)
             })?;
-        let message_id = format!("prompt-{}-{intent_id}", self.wiring.generation.id());
+        let message_id = match &record.kind {
+            crate::intent::IntentRecordKind::Queued {
+                message_id: Some(id), ..
+            } => id.clone(),
+            _ => {
+                return Err(ChatError::Storage(
+                    "queued operator record missing message_id".to_owned(),
+                ));
+            }
+        };
         let accepted = crate::accepted_sends::AcceptedSend {
             device_id,
             generation_id: self.wiring.generation.id().to_owned(),
@@ -1338,6 +1347,19 @@ impl Actor {
                 pending.observe(&record);
             }
             let delta = self.convo.reducer.apply_record(&record);
+            if self.link_state.catch_up.caught_up
+                && let Some(intent_id) = delta.rejected_steering_intent_id
+            {
+                match self.convo.intent.append_requeued(intent_id) {
+                    Ok(requeued) => {
+                        self.convo.reducer.apply_intent_record(&requeued);
+                    }
+                    Err(error) => {
+                        self.storage_failed(&error);
+                        return;
+                    }
+                }
+            }
             if let Some(usage) = self.convo.reducer.state().usage.as_ref() {
                 self.convo.peak_context_tokens = self.convo.peak_context_tokens.max(usage.used);
             }

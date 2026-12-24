@@ -54,18 +54,23 @@ pub const DEFAULT_TOOL_TEXT_LIMIT: usize = 4_000;
 
 /// Summary of what a single [`ConversationReducer::apply_record`] or
 /// [`ConversationReducer::apply_intent_record`] call changed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct ReduceDelta {
     /// Item ids created or mutated by this step, in order.
+    #[builder(default)]
     pub upserted_item_ids: Vec<String>,
     /// Newly safe-to-display redacted delta for the in-progress message, if any.
     pub message_delta: Option<CoordinatorChatMessageDelta>,
     /// True when [`ConversationReducer::state`] changed during this step.
+    #[builder(default)]
     pub state_changed: bool,
     /// Intent id whose `session/prompt` wire echo was observed in this step.
     pub sent_intent_id: Option<u64>,
     /// Intent id whose `session/prompt` response completed in this step.
     pub finished_intent_id: Option<u64>,
+    /// Intent id whose steering attempt was definitively rejected in this step.
+    pub rejected_steering_intent_id: Option<u64>,
 }
 
 /// Pure, deterministic reducer from [`WireRecord`]s to coordinator chat state.
