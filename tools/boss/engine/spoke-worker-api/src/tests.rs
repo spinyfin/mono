@@ -1745,7 +1745,13 @@ async fn retryable_run_done_refusal_issues_fresh_attempt_and_accepted_retry_repl
         ))
         .unwrap();
 
-    // Repeating the exact same command emits a fresh attempt with `:retry:1`.
+    // The first repeat after the decision fails with the hub's refusal.
+    let refused = cli(&socket, "execution", &done).await;
+    assert!(!refused.status.success(), "the refusal must reach the worker");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("no applied pr-created proposal"), "{stderr}");
+
+    // Once shown, repeating the command emits a fresh attempt with `:retry:1`.
     let retry = success(cli(&socket, "execution", &done).await);
     let retry_id = retry["value"]["receipt"]["id"].as_str().unwrap().to_owned();
     assert_eq!(retry_id, format!("{base_id}:retry:1"));
@@ -1761,12 +1767,43 @@ async fn retryable_run_done_refusal_issues_fresh_attempt_and_accepted_retry_repl
         .collect();
     assert_eq!(proposal_ids, vec![base_id.clone(), retry_id.clone()]);
 
-    // Hub accepts the retry after pr-created is applied.
+    // A refusal the worker never read does not block a retry that follows a
+    // queued pr-created report.
     gateway
         .apply(&command(
             &identity(&execution),
             command::Body::ProposalDecision(v1::ProposalDecision {
                 proposal_id: retry_id.clone(),
+                code: v1::ResultCode::Rejected as i32,
+                reason: "still no applied pr-created proposal".into(),
+                result_json: serde_json::to_vec(&serde_json::json!({"retryable": true})).unwrap(),
+            }),
+        ))
+        .unwrap();
+    success(
+        cli(
+            &socket,
+            "execution",
+            &[
+                "propose",
+                "pr-created",
+                "--url",
+                "https://github.com/spinyfin/mono/pull/1",
+            ],
+        )
+        .await,
+    );
+    let reported = success(cli(&socket, "execution", &done).await);
+    assert_eq!(reported["status"], "queued");
+    let second_retry_id = reported["value"]["receipt"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(second_retry_id, format!("{base_id}:retry:2"));
+
+    // Hub accepts the retry after pr-created is applied.
+    gateway
+        .apply(&command(
+            &identity(&execution),
+            command::Body::ProposalDecision(v1::ProposalDecision {
+                proposal_id: second_retry_id.clone(),
                 code: v1::ResultCode::Ok as i32,
                 reason: String::new(),
                 result_json: serde_json::to_vec(&serde_json::json!({"state": "applied"})).unwrap(),
@@ -1777,7 +1814,7 @@ async fn retryable_run_done_refusal_issues_fresh_attempt_and_accepted_retry_repl
     // Repeating the exact same command again replays the accepted decision.
     let replayed = success(cli(&socket, "execution", &done).await);
     assert_eq!(replayed["status"], "hub_decision");
-    assert_eq!(replayed["value"]["receipt"]["id"], retry_id);
+    assert_eq!(replayed["value"]["receipt"]["id"], second_retry_id);
     assert_eq!(replayed["value"]["already_submitted"], true);
     assert_eq!(
         replayed["value"]["receipt"]["decision"]["code"],

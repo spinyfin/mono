@@ -714,6 +714,25 @@ pub fn derive_idempotency_key(execution_id: &str, kind: ProposalKind, canonical_
     format!("auto:{kind}:{hex}")
 }
 
+/// The key of attempt `generation` (1 or later) at re-submitting the derived
+/// key `base` after a retryable refusal. The spoke gateway mints these and the
+/// hub accepts them, so both sides use this pair.
+pub fn retry_idempotency_key(base: &str, generation: u64) -> String {
+    format!("{base}{RETRY_KEY_SEPARATOR}{generation}")
+}
+
+/// The generation of `key` if it is a retry of `base`, as
+/// [`retry_idempotency_key`] writes it.
+pub fn retry_key_generation(key: &str, base: &str) -> Option<u64> {
+    let digits = key.strip_prefix(base)?.strip_prefix(RETRY_KEY_SEPARATOR)?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|generation| *generation > 0)
+}
+
+const RETRY_KEY_SEPARATOR: &str = ":retry:";
+
 /// Choose the idempotency key for a submission: the one policy shared by the
 /// engine and any spoke-local gateway.
 ///

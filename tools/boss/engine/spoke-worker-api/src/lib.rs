@@ -1224,6 +1224,10 @@ struct Receipt {
     pub kind: String,
     pub digest: String,
     pub decision: Option<Value>,
+    /// A retryable refusal has been returned to the worker, so the next
+    /// identical submission starts a new attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refusal_shown: bool,
 }
 
 /// A validated submission, ready to become a durable record.
@@ -1273,9 +1277,11 @@ impl Gateway {
             }
         };
         let id = if kind == ProposalKind::RunDone && base_id.starts_with(validation::DERIVED_IDEMPOTENCY_KEY_PREFIX) {
-            let journal = lock(&self.journal)?;
-            let (_, state) = state(&journal, &identity(execution))?;
-            resolve_run_done_id(&journal, &identity(execution), &state, &base_id)?
+            let mut journal = lock(&self.journal)?;
+            match resolve_run_done(&mut journal, &identity(execution), &base_id)? {
+                RunDoneAttempt::Submit(id) => id,
+                RunDoneAttempt::Refused(receipt) => return Ok(receipt_event(&receipt, true)),
+            }
         } else {
             base_id
         };
@@ -1745,6 +1751,7 @@ impl Gateway {
             kind: queued.label,
             digest,
             decision: None,
+            refusal_shown: false,
         });
         observations.push((
             v1::Record {
@@ -1792,35 +1799,58 @@ fn is_retryable_rejection(decision: &Value) -> bool {
         && decision["result"]["retryable"].as_bool() == Some(true)
 }
 
-fn retry_generation(id: &str, base_id: &str) -> Option<u64> {
-    if id == base_id {
-        return Some(0);
-    }
-    let suffix = id.strip_prefix(base_id)?.strip_prefix(":retry:")?;
-    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    suffix.parse::<u64>().ok().filter(|n| *n > 0)
+/// What a `done` command with a derived key does next.
+enum RunDoneAttempt {
+    /// Submit, or replay, under this id.
+    Submit(String),
+    /// Return this retryable refusal to the worker before trying again.
+    Refused(Receipt),
 }
 
-fn resolve_run_done_id(journal: &Journal, run: &v1::Run, state: &State, base_id: &str) -> Result<String> {
+/// A retryable refusal is returned to the worker once before a new attempt is
+/// minted: the first `done` only reports `queued`, so repeating it is how the
+/// worker reads the hub's answer. A `pr_created` queued after the refused
+/// attempt shows the worker has already acted, so that mints at once.
+fn resolve_run_done(journal: &mut Journal, run: &v1::Run, base_id: &str) -> Result<RunDoneAttempt> {
+    let (old, mut state) = state(journal, run)?;
     let latest = state
         .proposals
         .iter()
-        .filter_map(|p| retry_generation(&p.id, base_id).map(|generation| (generation, p)))
-        .max_by_key(|(generation, _)| *generation);
-    let Some((generation, receipt)) = latest else {
-        return Ok(base_id.to_owned());
+        .enumerate()
+        .filter_map(|(index, p)| {
+            let generation = if p.id == base_id {
+                Some(0)
+            } else {
+                validation::retry_key_generation(&p.id, base_id)
+            };
+            generation.map(|generation| (generation, index))
+        })
+        .max();
+    let Some((generation, index)) = latest else {
+        return Ok(RunDoneAttempt::Submit(base_id.to_owned()));
     };
+    let receipt = &state.proposals[index];
     let Some(bytes) = journal.source(run, &decision_key(&receipt.id))? else {
-        return Ok(receipt.id.clone());
+        return Ok(RunDoneAttempt::Submit(receipt.id.clone()));
     };
     let decision: Value = serde_json::from_slice(&bytes)?;
-    if is_retryable_rejection(&decision) {
-        Ok(format!("{base_id}:retry:{}", generation + 1))
-    } else {
-        Ok(receipt.id.clone())
+    if !is_retryable_rejection(&decision) {
+        return Ok(RunDoneAttempt::Submit(receipt.id.clone()));
     }
+    let reported_since = state.proposals[index + 1..]
+        .iter()
+        .any(|p| p.kind == ProposalKind::PrCreated.as_str());
+    if receipt.refusal_shown || reported_since {
+        return Ok(RunDoneAttempt::Submit(validation::retry_idempotency_key(
+            base_id,
+            generation + 1,
+        )));
+    }
+    state.proposals[index].refusal_shown = true;
+    journal.commit_source(run, STATE, old.as_deref(), &serde_json::to_vec(&state)?, vec![])?;
+    let mut receipt = state.proposals.swap_remove(index);
+    receipt.decision = Some(decision);
+    Ok(RunDoneAttempt::Refused(receipt))
 }
 
 fn decision_key(id: &str) -> String {

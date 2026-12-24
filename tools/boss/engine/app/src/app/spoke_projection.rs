@@ -27,7 +27,7 @@
 use async_trait::async_trait;
 use boss_engine_driver::{AgentDriver, DriverRegistry};
 use boss_engine_live_worker_state::DriverSignalKind;
-use boss_engine_proposal_validation::{derive_idempotency_key, validate_caller_idempotency_key};
+use boss_engine_proposal_validation::{derive_idempotency_key, retry_key_generation, validate_caller_idempotency_key};
 use boss_engine_runtime::hub::{HubStream, projection};
 use boss_engine_runtime::live_status_loop::{LiveStatusBroadcaster, LiveStatusRun, TranscriptPathResolver};
 use boss_engine_runtime::worker_refresh_liveness::WorkerRefreshPermit;
@@ -544,18 +544,10 @@ impl ObservationApplier for ServerApplier {
 fn key_is_acceptable(execution_id: &str, kind: ProposalKind, canonical_json: &str, key: &str) -> bool {
     let derived = derive_idempotency_key(execution_id, kind, canonical_json);
     key == derived
-        || (kind == ProposalKind::RunDone && is_retry_key_of(key, &derived))
+        || (kind == ProposalKind::RunDone && retry_key_generation(key, &derived).is_some())
         || (matches!(kind, ProposalKind::Wait | ProposalKind::ProjectPlan)
             && key.starts_with(&format!("auto:{kind}:{execution_id}:")))
         || validate_caller_idempotency_key(key).is_ok()
-}
-
-fn is_retry_key_of(key: &str, base: &str) -> bool {
-    key.strip_prefix(base)
-        .and_then(|rest| rest.strip_prefix(":retry:"))
-        .is_some_and(|n| {
-            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u64>().is_ok_and(|v| v > 0)
-        })
 }
 
 /// The decision the worker's CLI shows for an accepted proposal. Bounded: the
