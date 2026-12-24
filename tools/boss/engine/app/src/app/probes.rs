@@ -295,6 +295,18 @@ impl ProbeQueuer for ServerStateProbeQueuer {
         server.clear_pending_probes(run_id, reason);
     }
 
+    fn drop_engine_probes_for_provider_limit(&self, run_id: &str, detail: &str) {
+        let Some(weak) = self.server.get() else {
+            tracing::warn!(run_id, "probe queuer called before server state was bound");
+            return;
+        };
+        let Some(server) = weak.upgrade() else {
+            tracing::debug!(run_id, "probe queuer: server state already dropped");
+            return;
+        };
+        server.drop_engine_probes_for_provider_limit(run_id, detail);
+    }
+
     /// Deliver parked workers through the ordinary immediate path. A nudge
     /// whose interrupting delivery task already owns it is left to that task
     /// rather than raced with a composer write. A nudge queued while the

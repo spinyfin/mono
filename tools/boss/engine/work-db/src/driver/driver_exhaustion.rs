@@ -1287,6 +1287,50 @@ impl WorkDb {
         let conn = self.connect()?;
         driver_availability(&conn)
     }
+
+    /// Active quota-exhaustion signal currently holding `driver` (excluding
+    /// credit-covered holds, post-reset probe owners, and Kiro credit-rate
+    /// pacing entries), or `None` when `driver` still has usable quota.
+    pub fn active_driver_quota_exhaustion_signal(
+        &self,
+        driver: &str,
+        execution_id: &str,
+        now: i64,
+    ) -> Result<Option<boss_engine_driver::ProviderLimitSignal>> {
+        let conn = self.connect()?;
+        let (mut entries, _) = reconcile_view_at(&conn, now)?;
+        credits::project(&conn, &mut entries)?;
+        let Some(entry) = active_hold(&entries, driver, Some(execution_id), now) else {
+            return Ok(None);
+        };
+        if crate::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry) {
+            return Ok(None);
+        }
+        // Keep `reset_epoch_s` unset on long `QuotaRead` windows so recording
+        // the run's stop preserves the existing `QuotaRead` deadline and window
+        // label for general allocation without stamping a multi-hour
+        // `refusal_until_epoch_s` that would hold review-pool pins.
+        let reset_epoch_s = if entry.active_refusal_until().is_some() {
+            entry
+                .refusal_reset_is_reported()
+                .then(|| entry.active_refusal_until())
+                .flatten()
+        } else if entry.reset_reported && entry.until_epoch_s <= now.saturating_add(DRIVER_REPROBE_SECS) {
+            Some(entry.until_epoch_s)
+        } else {
+            None
+        };
+        let signal = boss_engine_driver::ProviderLimitSignal {
+            kind: boss_engine_driver::ProviderLimitKind::QuotaExhausted,
+            provider_message: entry.provider_message.clone(),
+            reset_epoch_s,
+            retry_after_secs: None,
+        };
+        if self.provider_limit_suppressed(driver, &signal)? {
+            return Ok(None);
+        }
+        Ok(Some(signal))
+    }
     /// Final resolved driver gate, including synthetic work without a task row.
     /// Review-pool executions honor quota snapshots unless the reviewer quota
     /// hold kill switch is off; actual spawn/run-time refusals always apply.

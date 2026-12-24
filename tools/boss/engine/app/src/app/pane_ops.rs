@@ -1122,6 +1122,11 @@ impl ServerState {
             .tmux_for_pane_delivery(run_id)
             .and_then(|tmux| self.guard_pane_input(run_id, tmux))
             .map_err(InterruptPaneError::Tmux)?;
+        if let Ok(driver) = self.pane_input_driver(run_id) {
+            self.guard_pane_provider_limit(run_id, driver.as_ref(), &tmux, &session_name)
+                .await
+                .map_err(InterruptPaneError::Tmux)?;
+        }
         let result = tmux
             .send_key_if(&session_name, key, || {
                 budget.is_none_or(|budget| budget.permit_key(self))

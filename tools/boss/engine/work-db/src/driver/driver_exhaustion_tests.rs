@@ -2793,3 +2793,123 @@ fn bedrock_without_a_quota_probe_remains_available_and_renormalises_over_exhaust
     db.set_metadata("bedrock_traffic_allocation", "true").unwrap();
     assert_eq!(db.driver_availability().unwrap().effective.unwrap().bedrock, 100);
 }
+
+#[test]
+fn active_driver_quota_exhaustion_signal_distinguishes_exhausted_from_available_and_probe_owner() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    assert_eq!(
+        db.active_driver_quota_exhaustion_signal("grok", "exec_live", observed)
+            .unwrap(),
+        None
+    );
+
+    let reset = observed + 29 * 3600;
+    let grok_snapshot = |at: i64, used: f64| {
+        let limit = boss_protocol::DriverQuotaLimit::builder()
+            .id("billing-period")
+            .label("Billing period")
+            .applies_to_dispatch(true)
+            .used_percent(used)
+            .window(boss_protocol::DriverQuotaWindow::Weekly)
+            .resets_at_epoch_s(reset)
+            .source("grok-quota-probe")
+            .build();
+        boss_protocol::DriverQuotaSnapshot {
+            entries: vec![boss_protocol::DriverQuotaEntry {
+                driver: "grok".into(),
+                observed_at_epoch_s: at,
+                outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
+                    vec![limit],
+                    0,
+                )),
+            }],
+            generated_at_epoch_s: Some(at),
+            ..Default::default()
+        }
+    };
+    assert!(
+        db.record_quota_snapshot(&grok_snapshot(observed, 100.0), observed)
+            .unwrap()
+    );
+
+    let signal = db
+        .active_driver_quota_exhaustion_signal("grok", "exec_live", observed + 600)
+        .unwrap()
+        .expect("active quota read must hold grok");
+    assert_eq!(signal.kind, ProviderLimitKind::QuotaExhausted);
+    assert_eq!(
+        signal.reset_epoch_s, None,
+        "long QuotaRead windows stay unset so the QuotaRead deadline is preserved without stretching refusal_until_epoch_s"
+    );
+    assert!(
+        signal
+            .provider_message
+            .contains("Billing period quota exhausted (100% used)"),
+        "{}",
+        signal.provider_message
+    );
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, &product.id, "nudge requeue from quota read");
+    let exec = create_ready_chore_execution(&db, &task.id);
+    db.requeue_provider_limit_from_existing_hold(&exec.id, "grok", &signal, observed + 600, "quota read hold")
+        .unwrap();
+    let entry = &db.list_driver_exhaustion().unwrap()["grok"];
+    assert_eq!(
+        entry.until_epoch_s, reset,
+        "requeueing from an existing QuotaRead hold must preserve the 29h deadline"
+    );
+    assert!(
+        matches!(entry.source, DriverExhaustionSource::QuotaRead),
+        "requeueing from an existing QuotaRead hold must keep source as QuotaRead, got {:?}",
+        entry.source
+    );
+    assert_eq!(
+        entry.refusal_until_epoch_s, None,
+        "requeueing from an existing QuotaRead hold must not stamp refusal_until_epoch_s"
+    );
+    assert_eq!(
+        db.active_driver_quota_exhaustion_signal("claude", "exec_live", observed + 600)
+            .unwrap(),
+        None
+    );
+
+    // Once quota refreshes below 100%, the active signal clears without clear_driver_refusal.
+    assert!(
+        db.record_quota_snapshot(&grok_snapshot(observed + 700, 35.0), observed + 700)
+            .unwrap()
+    );
+    assert_eq!(
+        db.active_driver_quota_exhaustion_signal("grok", "exec_live", observed + 700)
+            .unwrap(),
+        None
+    );
+
+    // A reserved reprobe owner is not held by the expired hold it is probing,
+    // while every other execution still observes the active probe hold.
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 0, 0, 100))
+        .unwrap();
+    record_exhaustion(&db.connect().unwrap(), "agy", "failed", &quota(None), observed - 3600).unwrap();
+    let task = create_test_chore(&db, &product.id, "reprobe owner");
+    let probe_exec = create_ready_chore_execution(&db, &task.id);
+    assert_eq!(
+        db.claim_execution_for_dispatch(&probe_exec.id).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+    assert_eq!(
+        db.list_driver_exhaustion().unwrap()["agy"]
+            .probe_execution_id
+            .as_deref(),
+        Some(probe_exec.id.as_str())
+    );
+    assert_eq!(
+        db.active_driver_quota_exhaustion_signal("agy", &probe_exec.id, observed)
+            .unwrap(),
+        None
+    );
+    assert!(
+        db.active_driver_quota_exhaustion_signal("agy", "exec_other", observed)
+            .unwrap()
+            .is_some()
+    );
+}

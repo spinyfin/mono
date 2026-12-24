@@ -1150,6 +1150,20 @@ async fn inject_after_interrupt(
             .await
         }
         PaneInjectOutcome::SendFailed(super::pane_delivery::PaneSendFailure::Tmux(error))
+            if error.is::<super::pane_provider_limit::ProviderLimitDialogOnScreen>() =>
+        {
+            let detail = error.to_string();
+            let state = server_state
+                .settle_provider_limited_probe(run_id, &probe_id, detail.clone())
+                .await;
+            InterruptingDelivery {
+                state,
+                interrupt,
+                attempts,
+                detail: Some(detail),
+            }
+        }
+        PaneInjectOutcome::SendFailed(super::pane_delivery::PaneSendFailure::Tmux(error))
             if error.is::<boss_tmux::BlockingDialogOnScreen>() =>
         {
             let detail = error.to_string();
@@ -1316,6 +1330,17 @@ async fn settle_interrupt_failure(
     failure: InterruptFailure,
 ) -> InterruptingDelivery {
     let probe_id = probe.probe_id.clone();
+    if super::pane_provider_limit::ProviderLimitDialogOnScreen::is_provider_limit_detail(&failure.detail) {
+        let state = server_state
+            .settle_provider_limited_probe(run_id, &probe_id, failure.detail.clone())
+            .await;
+        return InterruptingDelivery {
+            state,
+            interrupt: failure.outcome,
+            attempts: failure.attempts,
+            detail: Some(failure.detail),
+        };
+    }
     // Drop the claim without re-queuing the same probe: it is settled
     // terminally, and leaving it in the pending queue would have a later
     // boundary deliver text the caller has already been told did not arrive.

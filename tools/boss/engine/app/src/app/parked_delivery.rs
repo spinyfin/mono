@@ -64,6 +64,15 @@ fn confirm_turn_start(
             let diagnostics = server
                 .capture_pane_delivery_diagnostics(&write.run_id, write.slot_id)
                 .await;
+            if let Some(pane_tail) = diagnostics.pane_tail.as_deref()
+                && let Ok(driver) = server.pane_input_driver(&write.run_id)
+                && server
+                    .requeue_for_pane_provider_limit(&write.run_id, driver.as_ref(), pane_tail)
+                    .await
+                    .is_some_and(|dialog| dialog.requeued)
+            {
+                return;
+            }
             if !server.probe_awaiting_turn_start(&write.run_id, &write.probe_id) {
                 return;
             }
@@ -487,6 +496,9 @@ impl ServerState {
             !self.work_db.get_execution(execution_id)?.status.is_terminal(),
             "execution is terminal"
         );
+        let driver = self.pane_input_driver(execution_id)?;
+        self.guard_pane_provider_limit(execution_id, driver.as_ref(), &tmux, &identity.session_name)
+            .await?;
         let tmux = self.guard_pane_input(execution_id, tmux)?;
         self.leave_pane_modes_before_keys(execution_id, &tmux, &identity.session_name)
             .await?;
