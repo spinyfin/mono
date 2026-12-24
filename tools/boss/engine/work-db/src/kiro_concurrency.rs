@@ -16,7 +16,7 @@
 //!   uncapped and never steps up from idle wall-clock silence: stepping up
 //!   requires sustained active execution time at `occupancy == limit`
 //!   (`>= 30` active minutes covering `>= 100` admitted requests) with zero
-//!   storm events and `< 5%` HTTP 429 share. Active time is time with a prompt
+//!   storm events and `< 15%` HTTP 429 share. Active time is time with a prompt
 //!   in flight, waits on local commands and retries included (see the
 //!   `boss-bedrock-throttle` crate docs). A window that completes without
 //!   raising the limit is logged and starts again. Windows fill the same way at
@@ -79,9 +79,9 @@ pub const DEFAULT_BEDROCK_STEP_UP_ACTIVE_SECS: u64 = 30 * 60;
 /// Minimum admitted (HTTP 2xx) requests in the probe window before Bedrock
 /// may step up when `max_limit > 1`.
 pub const DEFAULT_BEDROCK_STEP_UP_MIN_ADMITTED: u64 = 100;
-/// Maximum HTTP 429 share (strictly less than, in basis points: 500 = 5.00%)
+/// Maximum HTTP 429 share (strictly less than, in basis points: 1500 = 15.00%)
 /// required for Bedrock step-up.
-pub const DEFAULT_BEDROCK_STEP_UP_MAX_THROTTLED_BPS: u32 = 500;
+pub const DEFAULT_BEDROCK_STEP_UP_MAX_THROTTLED_BPS: u32 = 1500;
 /// Default per-attempt cooldown after a terminal retry-exhausted Bedrock 429
 /// (full token-bucket refill).
 pub const DEFAULT_BEDROCK_RATE_LIMIT_COOLDOWN_SECS: i64 = 90;
@@ -145,7 +145,7 @@ pub struct BedrockConcurrencyConfig {
     pub step_up_min_active_secs: u64,
     #[builder(default = DEFAULT_BEDROCK_STEP_UP_MIN_ADMITTED)]
     pub step_up_min_admitted_requests: u64,
-    /// Strict upper bound on HTTP 429 share in basis points (`500` = `< 5%`).
+    /// Strict upper bound on HTTP 429 share in basis points (`1500` = `< 15%`).
     #[builder(default = DEFAULT_BEDROCK_STEP_UP_MAX_THROTTLED_BPS)]
     pub step_up_max_throttled_bps: u32,
 }
@@ -428,6 +428,36 @@ pub(crate) fn bedrock_max_workers_setting(conn: &Connection) -> Result<BedrockMa
         upper_bound: BEDROCK_MAX_WORKERS_UPPER_BOUND,
         cap_enabled: bedrock_concurrency_cap_enabled(conn)?,
     })
+}
+
+/// Move a stored `step_up_max_throttled_bps` equal to the former 5% default
+/// (`500`) to the new 15% default (`1500`) once. Any other stored value, or a
+/// row that omits the field (and already follows the built-in default), is
+/// left untouched. Existing probe-window progress in
+/// `metadata['bedrock_concurrency']` is untouched.
+pub(crate) fn migrate_bedrock_step_up_max_throttled_bps(conn: &Connection) -> Result<()> {
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM metadata WHERE key=?1", [BEDROCK_CONFIG_KEY], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let Ok(mut stored) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else {
+        return Ok(());
+    };
+    if stored.get("step_up_max_throttled_bps").and_then(|v| v.as_u64()) == Some(500) {
+        stored.insert(
+            "step_up_max_throttled_bps".to_owned(),
+            DEFAULT_BEDROCK_STEP_UP_MAX_THROTTLED_BPS.into(),
+        );
+        conn.execute(
+            "UPDATE metadata SET value=?1 WHERE key=?2",
+            params![serde_json::Value::Object(stored).to_string(), BEDROCK_CONFIG_KEY],
+        )?;
+    }
+    Ok(())
 }
 
 /// Set `max_limit` in the stored config and nothing else, so thresholds nobody

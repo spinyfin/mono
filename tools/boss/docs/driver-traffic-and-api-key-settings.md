@@ -379,7 +379,7 @@ Two numbers govern how many Bedrock workers run at once:
 - **Current limit** is what dispatch enforces. It starts at **1** and the
   default-on `bedrock_adaptive_concurrency` controller steps it up toward the
   maximum only after at least 30 active minutes at the limit covering at least
-  100 admitted requests with no throttling storm and under 5% of requests
+  100 admitted requests with no throttling storm and under 15% of requests
   throttled. A throttling storm or a terminal 429 steps it down.
 
 Active time is time with a prompt in flight to a Bedrock worker. Everything the
@@ -400,11 +400,15 @@ engine log then has a "Bedrock step-up window completed without raising the
 limit" line with the admitted and throttled requests, the throttled share and
 the reason.
 
-So the current limit is often below the maximum. When the limiter was
-designed, 9.4–14.5% of a single worker's requests were throttled, above the
-5% step-up threshold: at that rate the limit stays at 1 whatever the maximum
-is. The upper bound of 8 is the highest concurrency those measurements
-covered.
+So the current limit can stay below the maximum when throttling is heavy.
+When the limiter was designed, 9.4–14.5% of a single worker's requests were
+throttled, above the original 5% step-up threshold; on 2026-12-24 the
+threshold was raised to under 15% because ordinary healthy runs regularly
+throttled between 5% and 15%. Existing installs that had the former 500 bps
+default stored in `metadata['bedrock_concurrency_config']` are moved once to
+1500 bps by migration `20261224_1327_bedrock_step_up_max_throttled_15pct`;
+any other stored value and current probe-window progress are kept. The upper
+bound of 8 is the highest concurrency those measurements covered.
 
 Lowering the maximum below the number of running workers stops none of them;
 it only holds new admissions until enough finish. Raising it does not raise the

@@ -774,7 +774,7 @@ fn bedrock_never_steps_up_from_idle_silence_or_under_saturated_occupancy() {
 }
 
 #[test]
-fn bedrock_steps_up_only_after_30_active_minutes_100_admitted_and_under_5_percent_429() {
+fn bedrock_steps_up_only_after_30_active_minutes_100_admitted_and_under_15_percent_429() {
     let (_dir, db) = open_db();
     db.set_bedrock_concurrency_config(BedrockConcurrencyConfig {
         max_limit: 3,
@@ -848,7 +848,7 @@ fn bedrock_steps_up_only_after_30_active_minutes_100_admitted_and_under_5_percen
 }
 
 #[test]
-fn bedrock_does_not_step_up_at_or_above_5_percent_429_and_recovers_on_next_clean_window() {
+fn bedrock_does_not_step_up_at_or_above_15_percent_429_and_recovers_on_next_clean_window() {
     let (_dir, db) = open_db();
     db.set_bedrock_concurrency_config(BedrockConcurrencyConfig {
         max_limit: 3,
@@ -857,52 +857,125 @@ fn bedrock_does_not_step_up_at_or_above_5_percent_429_and_recovers_on_next_clean
     .unwrap();
     let t = now();
 
-    // Exactly 5.00% (10 / 200) is NOT strictly < 5%: stays at 1 and resets probe window.
-    let at_five = db
+    // Exactly 15.00% (30 / 200) is NOT strictly < 15%: stays at 1 and resets probe window.
+    let at_fifteen = db
         .observe_bedrock_throttle(
             &BedrockActivitySample::builder()
                 .active_occupancy(1)
                 .active_ms(30 * 60 * 1000)
-                .admitted_requests(190)
-                .throttled_attempts(10)
+                .admitted_requests(170)
+                .throttled_attempts(30)
                 .build(),
             t,
         )
         .unwrap();
-    assert!(!at_five.limit_changed);
-    assert_eq!(at_five.status.limit, 1);
-    assert_eq!(at_five.status.probe_active_secs, 0);
+    assert!(!at_fifteen.limit_changed);
+    assert_eq!(at_fifteen.status.limit, 1);
+    assert_eq!(at_fifteen.status.probe_active_secs, 0);
 
-    // Measured healthy solo baseline (~11.8% 429s): stays at 1 and resets probe window.
-    let baseline = db
+    // Just over 15% (31 / 200 = 15.5%): stays at 1 and resets probe window.
+    let over_fifteen = db
         .observe_bedrock_throttle(
             &BedrockActivitySample::builder()
                 .active_occupancy(1)
                 .active_ms(30 * 60 * 1000)
-                .admitted_requests(150)
-                .throttled_attempts(20)
+                .admitted_requests(169)
+                .throttled_attempts(31)
                 .build(),
             t + 2_000,
         )
         .unwrap();
-    assert!(!baseline.limit_changed);
-    assert_eq!(baseline.status.limit, 1);
-    assert_eq!(baseline.status.probe_active_secs, 0);
+    assert!(!over_fifteen.limit_changed);
+    assert_eq!(over_fifteen.status.limit, 1);
+    assert_eq!(over_fifteen.status.probe_active_secs, 0);
 
-    // Subsequent clean window (4 / 104 = 3.85% < 5%) qualifies and steps up 1 -> 2.
-    let clean = db
+    // Just under 15% (29 / 200 = 14.5% < 15%) qualifies and steps up 1 -> 2.
+    let under_fifteen = db
         .observe_bedrock_throttle(
             &BedrockActivitySample::builder()
                 .active_occupancy(1)
                 .active_ms(30 * 60 * 1000)
-                .admitted_requests(100)
-                .throttled_attempts(4)
+                .admitted_requests(171)
+                .throttled_attempts(29)
                 .build(),
             t + 4_000,
         )
         .unwrap();
-    assert!(clean.limit_changed);
-    assert_eq!(clean.status.limit, 2);
+    assert!(under_fifteen.limit_changed);
+    assert_eq!(under_fifteen.status.limit, 2);
+}
+
+#[test]
+fn migrate_bedrock_step_up_max_throttled_updates_old_default_and_preserves_custom_and_progress() {
+    // Install with the former 500 bps default stored moves to 1500 bps and keeps
+    // other config fields and current window progress intact.
+    let (_dir, db) = open_db();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![
+                BEDROCK_CONFIG_KEY,
+                r#"{"min_limit":1,"initial_limit":1,"max_limit":4,"step_up_max_throttled_bps":500}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![
+                BEDROCK_STATE_KEY,
+                r#"{"limit":1,"probe_active_ms":900000,"probe_admitted_requests":55,"probe_throttled_attempts":6}"#
+            ],
+        )
+        .unwrap();
+        migrate_bedrock_step_up_max_throttled_bps(&conn).unwrap();
+        let config = load_bedrock_config(&conn).unwrap();
+        assert_eq!(config.step_up_max_throttled_bps, 1500);
+        assert_eq!(config.max_limit, 4);
+        let state = load_bedrock_state(&conn, &config).unwrap();
+        assert_eq!(state.probe.probe_active_ms, 900_000);
+        assert_eq!(state.probe.probe_admitted_requests, 55);
+        assert_eq!(state.probe.probe_throttled_attempts, 6);
+    }
+
+    // Install with a custom value keeps that value untouched.
+    let (_dir, db) = open_db();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![
+                BEDROCK_CONFIG_KEY,
+                r#"{"min_limit":1,"initial_limit":1,"max_limit":3,"step_up_max_throttled_bps":800}"#
+            ],
+        )
+        .unwrap();
+        migrate_bedrock_step_up_max_throttled_bps(&conn).unwrap();
+        let config = load_bedrock_config(&conn).unwrap();
+        assert_eq!(config.step_up_max_throttled_bps, 800);
+        assert_eq!(config.max_limit, 3);
+    }
+
+    // Install with only max_limit stored stays minimal and uses the new 1500 bps default.
+    let (_dir, db) = open_db();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![BEDROCK_CONFIG_KEY, r#"{"max_limit":3}"#],
+        )
+        .unwrap();
+        migrate_bedrock_step_up_max_throttled_bps(&conn).unwrap();
+        let raw: String = conn
+            .query_row("SELECT value FROM metadata WHERE key=?1", [BEDROCK_CONFIG_KEY], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(raw, r#"{"max_limit":3}"#);
+        let config = load_bedrock_config(&conn).unwrap();
+        assert_eq!(config.step_up_max_throttled_bps, 1500);
+        assert_eq!(config.max_limit, 3);
+    }
 }
 
 #[test]
@@ -1385,13 +1458,14 @@ fn a_window_that_does_not_raise_the_limit_is_explained_in_the_log() {
         .unwrap()
     };
     // Counts no other test uses, because the captured log is shared.
-    assert!(!complete_window(191, 13).limit_changed);
+    assert!(!complete_window(191, 37).limit_changed);
     db.set_bedrock_max_workers(1).unwrap();
     assert!(!complete_window(193, 2).limit_changed);
     let log = String::from_utf8_lossy(&log.lock()).into_owned();
     let line = |counts: &str| log.lines().find(|line| line.contains(counts)).unwrap().to_owned();
-    let noisy = line("admitted_requests=191 throttled_attempts=13 throttled_percent=6.4");
+    let noisy = line("admitted_requests=191 throttled_attempts=37 throttled_percent=16.2");
     assert!(noisy.contains("INFO"), "{noisy}");
+    assert!(noisy.contains("required_below_percent=15.0"), "{noisy}");
     assert!(noisy.contains("too many requests throttled"), "{noisy}");
     let at_maximum = line("admitted_requests=193 throttled_attempts=2 throttled_percent=1.0");
     assert!(at_maximum.contains("already at the maximum"), "{at_maximum}");
