@@ -410,41 +410,22 @@ def hub_config(path, hub_json5_text=None, fleet=None):
             f"Invalid hub require_ext4_large_dir: {value.get('require_ext4_large_dir')!r}"
         )
 
-    static_workers = None
-    if "static_workers" in value:
-        static_workers = _validate_worker_name_list(value["static_workers"], "static_workers")
-        if len(static_workers) != expected_workers:
+    # Elastic identities come only from hosts.json and are rendered into
+    # hub.env; these former hub.json keys are no longer a second source.
+    for retired in ("static_workers", "ephemeral_workers"):
+        if retired in value:
             raise ValueError(
-                f"hub static_workers count ({len(static_workers)}) differs from "
-                f"expected_workers ({expected_workers})"
-            )
-
-    ephemeral_workers = None
-    if "ephemeral_workers" in value:
-        ephemeral_workers = _validate_worker_name_list(
-            value["ephemeral_workers"], "ephemeral_workers"
-        )
-        if value["host"] in ephemeral_workers:
-            raise ValueError(f"Hub host {value['host']!r} cannot be an ephemeral worker")
-        if static_workers is not None and (set(static_workers) & set(ephemeral_workers)):
-            raise ValueError("hub static_workers and ephemeral_workers must be disjoint")
-        if ephemeral_workers and not static_workers:
-            raise ValueError(
-                "hub ephemeral_workers requires a non-empty static_workers list"
+                f"hub {retired} is no longer supported; declare elastic workers "
+                "in hosts.json ephemeral_hosts"
             )
 
     if fleet is not None:
         fleet_static = [h["name"] for h in fleet["hosts"]]
-        fleet_ephemeral = [h["name"] for h in fleet.get("ephemeral_hosts", [])]
         if expected_workers != len(fleet_static):
             raise ValueError(
                 f"hub expected_workers ({expected_workers}) differs from "
                 f"hosts.json static host count ({len(fleet_static)})"
             )
-        if static_workers is not None and set(static_workers) != set(fleet_static):
-            raise ValueError("hub static_workers differs from hosts.json hosts")
-        if ephemeral_workers is not None and set(ephemeral_workers) != set(fleet_ephemeral):
-            raise ValueError("hub ephemeral_workers differs from hosts.json ephemeral_hosts")
 
     alerts_dest = value.get("alerts_dest")
     if alerts_dest is not None:
@@ -541,33 +522,12 @@ def render_hub_env(hub, hub_json5_text=None, fleet=None):
                 f"hub expected_workers ({expected_workers}) differs from "
                 f"hosts.json static host count ({len(fleet_static)})"
             )
-        if "static_workers" in hub and sorted(
-            _validate_worker_name_list(hub["static_workers"], "static_workers")
-        ) != fleet_static:
-            raise ValueError("hub static_workers differs from hosts.json hosts")
-        if "ephemeral_workers" in hub and sorted(
-            _validate_worker_name_list(hub["ephemeral_workers"], "ephemeral_workers")
-        ) != fleet_ephemeral:
-            raise ValueError("hub ephemeral_workers differs from hosts.json ephemeral_hosts")
         ephemeral_names = fleet_ephemeral
         ephemeral_spec_strs = [_format_ephemeral_spec(h) for h in fleet_ephemeral_hosts]
-        static_names = fleet_static if (ephemeral_names or "static_workers" in hub) else []
+        static_names = fleet_static if ephemeral_names else []
     else:
-        ephemeral_names = (
-            sorted(_validate_worker_name_list(hub["ephemeral_workers"], "ephemeral_workers"))
-            if "ephemeral_workers" in hub
-            else []
-        )
-        static_names = (
-            sorted(_validate_worker_name_list(hub["static_workers"], "static_workers"))
-            if "static_workers" in hub
-            else []
-        )
-        if static_names and len(static_names) != expected_workers:
-            raise ValueError(
-                f"hub static_workers count ({len(static_names)}) differs from "
-                f"expected_workers ({expected_workers})"
-            )
+        ephemeral_names = []
+        static_names = []
     if set(static_names) & set(ephemeral_names):
         raise ValueError("Static and ephemeral worker names must be disjoint")
     if ephemeral_names and not static_names:

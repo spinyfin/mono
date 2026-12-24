@@ -702,7 +702,7 @@ expect "ephemeral list without static list fails closed" 2 "requires a non-empty
 check_ephemeral NL_HEALTH_EPHEMERAL_WORKERS_ENABLED="maybe"
 expect "invalid rollback switch fails closed" 2 "NL_HEALTH_EPHEMERAL_WORKERS_ENABLED must be 0 or 1"
 
-# Wrong OSFamily / slot drift via hub.env-rendered NL_HEALTH_EPHEMERAL_SPECS (without NL_FLEET_HOSTS_JSON).
+# Wrong OSFamily / slot drift via hub.env-rendered NL_HEALTH_EPHEMERAL_SPECS.
 reset_hub
 write_fleet_fixture spot-wrong-os
 check_ephemeral NL_HEALTH_EPHEMERAL_SPECS="az-spot-1:linux-x86_64:16,az-spot-2:linux-x86_64:16"
@@ -716,25 +716,51 @@ write_fleet_fixture legacy-static
 check_ephemeral NL_HEALTH_EPHEMERAL_SPECS="az-spot-1:bad-platform:16"
 expect "invalid NL_HEALTH_EPHEMERAL_SPECS fails closed" 1 "invalid static/ephemeral worker configuration"
 
-# Wrong OSFamily / slot drift with hosts.json specs (same fixtures as fleet_ready).
-eph_hosts="${tmp}/hosts-ephemeral.json"
-python3 -c '
+add_unapproved_spot() {
+  python3 -c '
 import json, sys
-doc = json.load(open(sys.argv[1]))
-doc["ephemeral_hosts"] = [
-    {"name": "az-spot-1", "platform": "linux-x86_64", "tier": "spot", "slots": 16},
-    {"name": "az-spot-2", "platform": "linux-x86_64", "tier": "spot", "slots": 16},
-]
-json.dump(doc, open(sys.argv[2], "w"))
-' "$hosts_json" "$eph_hosts"
-reset_hub
-write_fleet_fixture spot-wrong-os
-check_ephemeral NL_FLEET_HOSTS_JSON="$eph_hosts"
-expect "wrong OSFamily spot worker fails closed" 1 "mismatched OSFamily"
-reset_hub
-write_fleet_fixture spot-slot-drift
-check_ephemeral NL_FLEET_HOSTS_JSON="$eph_hosts"
-expect "slot-drift spot worker fails closed" 1 "Slot drift on ephemeral worker az-spot-1"
+path = sys.argv[1]
+rows = json.load(open(path))
+rows.append({
+    "id": "az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280",
+    "running_actions": 0,
+    "max_inflight_tasks": 16,
+    "is_paused": False,
+    "is_draining": False,
+    "platform_properties": {
+        "cpu_count": "16",
+        "OSFamily": "linux",
+        "worker-host": "az-spot-1",
+        "worker_tier": "spot",
+    },
+    "available_platform_properties": {"cpu_count": "16", "OSFamily": "linux"},
+})
+json.dump(rows, open(path, "w"))
+' "${hub}/workers.body"
+}
+
+# With no ephemeral identities configured, elastic handling stays inert: the
+# prior aggregate path counts any connected worker and does not reject an
+# unapproved worker_tier. Production renders no identity lists; a static-only
+# list must not enable the new classification either.
+for case_name in unconfigured static-only; do
+  reset_hub
+  write_fleet_fixture legacy-static
+  add_unapproved_spot
+  status=0
+  if [[ "$case_name" == static-only ]]; then
+    line="$(env NL_HUB_ADMIN_LISTEN=127.0.0.1:50071 \
+      NL_HEALTH_EXPECTED_WORKERS="$static_count" \
+      NL_HEALTH_STATIC_WORKERS="$static_csv" \
+      NL_HEALTH_STATE_FILE="${tmp}/health.state" "$health" --log-file "$log" 2>&1)" || status=$?
+  else
+    line="$(env NL_HUB_ADMIN_LISTEN=127.0.0.1:50071 \
+      NL_HEALTH_EXPECTED_WORKERS="$static_count" \
+      NL_HEALTH_STATE_FILE="${tmp}/health.state" "$health" --log-file "$log" 2>&1)" || status=$?
+  fi
+  expect "$case_name elastic handling stays inert" 0 \
+    "healthy: $((static_count + 1))/${static_count} workers"
+done
 
 if [[ "$failures" -ne 0 ]]; then
   echo "${failures} assertion(s) failed" >&2

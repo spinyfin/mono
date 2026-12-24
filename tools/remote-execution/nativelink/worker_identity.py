@@ -54,17 +54,22 @@ def expected_os_family(platform):
     return "macos" if platform.startswith("darwin") else "linux"
 
 
-def parse_csv_hosts(raw):
-    """Parse a comma-separated worker-host list. Returns (names, ok)."""
+def parse_csv_hosts(raw, label="worker", with_reason=False):
+    """Parse a comma-separated worker-host list.
+
+    Returns (names, ok), or (names, ok, reason) when with_reason is true.
+    """
     raw = (raw or "").strip()
     if not raw:
-        return frozenset(), True
+        return (frozenset(), True, "") if with_reason else (frozenset(), True)
     seen = set()
     for token in raw.split(","):
         if not HOST_NAME_RE.fullmatch(token) or token in seen:
-            return frozenset(), False
+            reason = f"invalid or duplicate {label} entry: {token!r}"
+            return (frozenset(), False, reason) if with_reason else (frozenset(), False)
         seen.add(token)
-    return frozenset(seen), True
+    names = frozenset(seen)
+    return (names, True, "") if with_reason else (names, True)
 
 
 def specs_from_names(names):
@@ -112,88 +117,82 @@ def ephemeral_workers_state(env=None):
     return True, False
 
 
-def load_hosts_json_specs(path):
-    """Load static and ephemeral specs from a hosts.json document.
-
-    Returns (static_specs, ephemeral_specs) or raises ValueError.
-    """
-    with open(path, encoding="utf-8") as stream:
-        fleet = json.load(stream)
-    static_specs = {}
-    for host in fleet["hosts"]:
-        name = host["name"]
-        if not isinstance(name, str) or not HOST_NAME_RE.fullmatch(name) or name in static_specs:
-            raise ValueError(f"Invalid or duplicate static host: {name!r}")
-        static_specs[name] = host
-    ephemeral_specs = {}
-    for host in fleet.get("ephemeral_hosts", []):
-        name = host.get("name")
-        if (
-            not isinstance(name, str)
-            or not HOST_NAME_RE.fullmatch(name)
-            or name in static_specs
-            or name in ephemeral_specs
-            or host.get("tier") != "spot"
-        ):
-            raise ValueError(f"Invalid or duplicate ephemeral host: {name!r}")
-        ephemeral_specs[name] = host
-    return static_specs, ephemeral_specs
-
-
-def fleet_worker_config(env=None):
+def fleet_worker_config(env=None, with_reason=False):
     """Load configured static and approved ephemeral specs.
 
-    Returns (static_specs, ephemeral_specs, config_ok). An ephemeral list
-    without a static list is config_ok=False so unknown legacy workers cannot
-    be counted as required static capacity.
+    Returns (static_specs, ephemeral_specs, config_ok), or those three values
+    plus an error reason when with_reason is true. An ephemeral list without a
+    static list is config_ok=False so unknown legacy workers cannot be counted
+    as required static capacity.
     """
+    def result(static, ephemeral, ok, reason=""):
+        return (static, ephemeral, ok, reason) if with_reason else (static, ephemeral, ok)
+
     source = os.environ if env is None else env
     enabled, switch_ok = ephemeral_workers_state(source)
     if not enabled:
-        return {}, {}, True
+        return result({}, {}, True)
     if not switch_ok:
-        return {}, {}, False
+        return result({}, {}, False, "NL_HEALTH_EPHEMERAL_WORKERS_ENABLED must be 0 or 1")
 
-    static_names, static_ok = parse_csv_hosts(source.get("NL_HEALTH_STATIC_WORKERS", ""))
-    ephemeral_names, eph_ok = parse_csv_hosts(source.get("NL_HEALTH_EPHEMERAL_WORKERS", ""))
+    static_names, static_ok, static_reason = parse_csv_hosts(
+        source.get("NL_HEALTH_STATIC_WORKERS", ""),
+        label="NL_HEALTH_STATIC_WORKERS",
+        with_reason=True,
+    )
+    ephemeral_names, eph_ok, eph_reason = parse_csv_hosts(
+        source.get("NL_HEALTH_EPHEMERAL_WORKERS", ""),
+        label="NL_HEALTH_EPHEMERAL_WORKERS",
+        with_reason=True,
+    )
     parsed_eph_specs, eph_specs_ok = parse_ephemeral_specs(
         source.get("NL_HEALTH_EPHEMERAL_SPECS", "")
     )
-    if not static_ok or not eph_ok or not eph_specs_ok:
-        return {}, {}, False
+    if not static_ok:
+        return result({}, {}, False, static_reason)
+    if not eph_ok:
+        return result({}, {}, False, eph_reason)
+    if not eph_specs_ok:
+        return result({}, {}, False, "invalid NL_HEALTH_EPHEMERAL_SPECS")
 
     static_specs = specs_from_names(static_names)
     if parsed_eph_specs:
         if ephemeral_names and ephemeral_names != set(parsed_eph_specs):
-            return {}, {}, False
+            return result(
+                {}, {}, False,
+                "NL_HEALTH_EPHEMERAL_WORKERS and NL_HEALTH_EPHEMERAL_SPECS differ",
+            )
         ephemeral_specs = parsed_eph_specs
     else:
         ephemeral_specs = specs_from_names(ephemeral_names)
 
-    hosts_json_path = (source.get("NL_FLEET_HOSTS_JSON") or "").strip()
-    if hosts_json_path:
-        try:
-            file_static, file_ephemeral = load_hosts_json_specs(hosts_json_path)
-        except (OSError, ValueError, KeyError, TypeError):
-            return {}, {}, False
-        if static_names and static_names != set(file_static):
-            return {}, {}, False
-        if ephemeral_names and ephemeral_names != set(file_ephemeral):
-            return {}, {}, False
-        if parsed_eph_specs and set(parsed_eph_specs) != set(file_ephemeral):
-            return {}, {}, False
-        static_specs = file_static
-        ephemeral_specs = file_ephemeral
-
-    if set(static_specs) & set(ephemeral_specs):
-        return {}, {}, False
+    overlap = sorted(set(static_specs) & set(ephemeral_specs))
+    if overlap:
+        return result(
+            {}, {}, False,
+            "NL_HEALTH_STATIC_WORKERS and NL_HEALTH_EPHEMERAL_WORKERS "
+            f"overlap: {overlap}",
+        )
     if ephemeral_specs and not static_specs:
-        return {}, {}, False
+        return result(
+            {}, {}, False,
+            "NL_HEALTH_EPHEMERAL_WORKERS requires a non-empty "
+            "NL_HEALTH_STATIC_WORKERS list",
+        )
     raw_exp = (source.get("NL_HEALTH_EXPECTED_WORKERS") or "").strip()
     if raw_exp and static_specs:
-        if not raw_exp.isdigit() or int(raw_exp) != len(static_specs):
-            return static_specs, {}, False
-    return static_specs, ephemeral_specs, True
+        if not raw_exp.isdigit():
+            return result(
+                static_specs, {}, False,
+                f"invalid NL_HEALTH_EXPECTED_WORKERS: {raw_exp!r}",
+            )
+        if int(raw_exp) != len(static_specs):
+            return result(
+                static_specs, {}, False,
+                f"NL_HEALTH_EXPECTED_WORKERS ({raw_exp}) differs from "
+                f"NL_HEALTH_STATIC_WORKERS count ({len(static_specs)})",
+            )
+    return result(static_specs, ephemeral_specs, True)
 
 
 def extract_host_label(props, wid):

@@ -125,51 +125,40 @@ max_queue_age_s="${NL_HEALTH_MAX_QUEUE_AGE_S:-300}"
 expected_workers="${NL_HEALTH_EXPECTED_WORKERS:-}"
 static_workers_csv="${NL_HEALTH_STATIC_WORKERS:-}"
 ephemeral_workers_csv="${NL_HEALTH_EPHEMERAL_WORKERS:-}"
+ephemeral_specs="${NL_HEALTH_EPHEMERAL_SPECS:-}"
 ephemeral_enabled="${NL_HEALTH_EPHEMERAL_WORKERS_ENABLED:-1}"
 [[ "$ephemeral_enabled" == "0" || "$ephemeral_enabled" == "1" ]] ||
   die "NL_HEALTH_EPHEMERAL_WORKERS_ENABLED must be 0 or 1: '${ephemeral_enabled}'"
+# Elastic classification and property-aware scheduling stay inert until an
+# ephemeral identity is configured; static-only or empty configurations keep
+# the prior aggregate path.
+elastic_configured=0
+if [[ "$ephemeral_enabled" == "1" ]] &&
+  { [[ -n "$ephemeral_workers_csv" ]] || [[ -n "$ephemeral_specs" ]]; }; then
+  elastic_configured=1
+fi
 for value in "$window_s" "$max_forced_evictions" "$max_operation_timeouts" "$max_lost_results" "$max_queue_age_s" "${expected_workers:-0}"; do
   [[ "$value" =~ ^[0-9]+$ ]] || die "a limit is not a whole number: '$value'"
 done
 if [[ "$ephemeral_enabled" == "1" && ( -n "$static_workers_csv" || -n "$ephemeral_workers_csv" ) ]]; then
   derived_expected="$(
-    python3 -c '
-import re, sys
+    PYTHONPATH="$(dirname "${BASH_SOURCE[0]}"):${PYTHONPATH:-}" python3 -c '
+import os, sys
+from worker_identity import fleet_worker_config
 
-exp_raw, static_raw, eph_raw = sys.argv[1], sys.argv[2], sys.argv[3]
-pat = re.compile(r"[a-z][a-z0-9-]*")
-
-def parse_csv(raw, label):
-    if not raw:
-        return []
-    items = raw.split(",")
-    seen = set()
-    for item in items:
-        if not pat.fullmatch(item) or item in seen:
-            sys.stderr.write(f"invalid or duplicate {label} entry: {item!r}\n")
-            sys.exit(1)
-        seen.add(item)
-    return items
-
-static_list = parse_csv(static_raw, "NL_HEALTH_STATIC_WORKERS")
-eph_list = parse_csv(eph_raw, "NL_HEALTH_EPHEMERAL_WORKERS")
-overlap = sorted(set(static_list) & set(eph_list))
-if overlap:
-    sys.stderr.write(f"NL_HEALTH_STATIC_WORKERS and NL_HEALTH_EPHEMERAL_WORKERS overlap: {overlap}\n")
+env = dict(os.environ)
+# Ephemeral specs are validated by the main worker classification pass; the
+# expected-count derivation only needs the CSV identity lists.
+env.pop("NL_HEALTH_EPHEMERAL_SPECS", None)
+static_specs, _, config_ok, reason = fleet_worker_config(env=env, with_reason=True)
+if not config_ok:
+    sys.stderr.write(reason + "\n")
     sys.exit(1)
-if eph_list and not static_list:
-    sys.stderr.write("NL_HEALTH_EPHEMERAL_WORKERS requires a non-empty NL_HEALTH_STATIC_WORKERS list\n")
-    sys.exit(1)
-if static_list:
-    if exp_raw and int(exp_raw) != len(static_list):
-        sys.stderr.write(
-            f"NL_HEALTH_EXPECTED_WORKERS ({exp_raw}) differs from NL_HEALTH_STATIC_WORKERS count ({len(static_list)})\n"
-        )
-        sys.exit(1)
-    print(len(static_list))
+if static_specs:
+    print(len(static_specs))
 else:
-    print(exp_raw)
-' "$expected_workers" "$static_workers_csv" "$ephemeral_workers_csv" 2>&1
+    print(os.environ.get("NL_HEALTH_EXPECTED_WORKERS", ""))
+' 2>&1
   )" || die "$derived_expected"
   expected_workers="$derived_expected"
 fi
@@ -249,6 +238,7 @@ def as_int(value, default):
 workers = json.load(open(sys.argv[1]))
 demand = json.load(open(sys.argv[2]))
 ephemeral_enabled = sys.argv[3] == "1"
+elastic_configured = len(sys.argv) > 9 and sys.argv[9] == "1"
 expected_count = as_int(sys.argv[6], 0) if sys.argv[6] else None
 problems_out = open(sys.argv[7], "w")
 ids_path = sys.argv[8] if len(sys.argv) > 8 else ""
@@ -295,7 +285,7 @@ def capacity_of(worker):
     active = worker.get("is_paused") is False and worker.get("is_draining") is False
     return running, max_tasks, cap, active
 
-if not ephemeral_enabled:
+if not ephemeral_enabled or not elastic_configured:
     n = busy = total = free = 0
     caps = []
     for worker in workers:
@@ -380,7 +370,7 @@ for item in worker_problems:
     problems_out.write(item + "\n")
 
 print(n, busy, total, free, queued, oldest_ms, oldest_need, schedulable, schedulable_free, spot_n, spot_busy, spot_total)
-' "$scratch/workers" "$scratch/demand" "$ephemeral_enabled" "$static_workers_csv" "$ephemeral_workers_csv" "$expected_workers" "$scratch/worker-problems" "${state_file}.ephemeral-ids" > "$scratch/capacity"
+' "$scratch/workers" "$scratch/demand" "$ephemeral_enabled" "$static_workers_csv" "$ephemeral_workers_csv" "$expected_workers" "$scratch/worker-problems" "${state_file}.ephemeral-ids" "$elastic_configured" > "$scratch/capacity"
     then
       die "could not parse the hub's worker and queue listings"
     fi
@@ -421,7 +411,7 @@ since="$(date -u -d "@${since_s}" '+%Y-%m-%dT%H:%M:%S' 2> /dev/null || date -u -
 # needs a temporary file outside TMPDIR on the bash macOS ships, which the
 # sandbox the tests run in does not allow.
 validated_eph_ids=""
-if [[ "$ephemeral_enabled" == "1" && -s "${state_file}.ephemeral-ids" ]]; then
+if [[ "$elastic_configured" == "1" && -s "${state_file}.ephemeral-ids" ]]; then
   validated_eph_ids="$(tr '\n' ',' < "${state_file}.ephemeral-ids" | sed 's/,$//')"
 fi
 read -r raw_lines log_events log_lines forced_evictions spot_evictions operation_timeouts lost_results < <(

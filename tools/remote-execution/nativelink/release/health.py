@@ -10,9 +10,12 @@ import urllib.request
 
 from config import ephemeral_workers_enabled
 
-_IDENTITY_DIR = str(Path(__file__).resolve().parent.parent)
-if _IDENTITY_DIR not in sys.path:
-    sys.path.insert(0, _IDENTITY_DIR)
+_HERE = Path(__file__).resolve().parent
+for _candidate in (_HERE, _HERE.parent):
+    if (_candidate / "worker_identity.py").is_file():
+        _candidate_str = str(_candidate)
+        if _candidate_str not in sys.path:
+            sys.path.insert(0, _candidate_str)
 from worker_identity import (  # noqa: E402
     KIND_EPHEMERAL,
     KIND_STATIC,
