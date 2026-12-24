@@ -11,6 +11,17 @@ sh_test(
     ],
 )
 
+sh_test(
+    name = "spot_routing_attestation_test",
+    size = "small",
+    srcs = ["tests/spot_routing_attestation_test.sh"],
+    data = [
+        "nativelink/hub.json5",
+        "nativelink/spot_routing_attestation.py",
+        "tests/spot_routing_attestation_test.py",
+    ],
+)
+
 filegroup(
     name = "release_files",
     srcs = glob([
@@ -132,6 +143,11 @@ exports_files(
         "//.buildkite/steps/tests:__pkg__",
         "//tools/remote-execution/runbooks:__pkg__",
     ],
+)
+
+exports_files(
+    ["nativelink/spot_routing_attestation.py"],
+    visibility = ["//tools/remote-execution/runbooks:__pkg__"],
 )
 
 exports_files(

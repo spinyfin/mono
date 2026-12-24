@@ -300,6 +300,22 @@ sys.exit(int(os.environ.get("BAZEL_EXIT", "0")))
         self.assertIn("--spawn_strategy=remote", compile_argv)
         self.assertNotEqual(run("refuse-compile", BAZEL_EXIT="0", BAZEL_OUT=refusal)[0].returncode, 0)
         self.assertNotEqual(run("refuse-compile", BAZEL_EXIT="1", BAZEL_OUT="connection refused")[0].returncode, 0)
+        # Out-of-bounds or invalid refusal timeout fails closed without invoking bazel.
+        for bad_timeout in ("0", "901", "abc"):
+            log.write_text("")
+            bad = self._run_bash(
+                '"$HOME/nativelink/spot-probe.sh" refuse-compile',
+                BAZEL_LOG=str(log),
+                NL_SPOT_REFUSAL_TIMEOUT_S=bad_timeout,
+            )
+            self.assertNotEqual(bad.returncode, 0, bad_timeout)
+            self.assertEqual(log.read_text(), "", bad_timeout)
+            self.assertIn("NL_SPOT_REFUSAL_TIMEOUT_S", bad.stderr)
+        # Hanging bazel is stopped when the bounded wait expires.
+        self._fake_command("bazel", "import time; time.sleep(5)\n")
+        timed_out = self._run_bash('"$HOME/nativelink/spot-probe.sh" refuse-compile', NL_SPOT_REFUSAL_TIMEOUT_S="1")
+        self.assertNotEqual(timed_out.returncode, 0)
+        self.assertIn("timed out waiting for the hub to refuse the compile", timed_out.stderr)
 
         for argv in (probe_argv, compile_argv):
             self.assertIn("--remote_default_exec_properties=worker-host=horza", argv)
@@ -897,6 +913,65 @@ print("horza-1")
                 **changes,
             }))
 
+        attest()
+        admit_mod.verify(home1, vm1)
+        # End-to-end check: output of the real spot_routing_attestation.py satisfies check-spot-admission.py.
+        real_producer = NATIVELINK_DIR / "spot_routing_attestation.py"
+        producer.write_bytes(real_producer.read_bytes())
+        prod_spec = importlib.util.spec_from_file_location("spot_routing_attestation", real_producer)
+        assert prod_spec is not None and prod_spec.loader is not None
+        prod_mod = importlib.util.module_from_spec(prod_spec)
+        prod_spec.loader.exec_module(prod_mod)
+        hub_cfg_path = self.tmp / "hub.json5"
+        hub_cfg_path.write_bytes((NATIVELINK_DIR / "hub.json5").read_bytes())
+        hub_env_path = self.tmp / "hub.env"
+        hub_env_dict = {
+            "NL_HUB_DATA": "/mnt/cache/nativelink",
+            "NL_HUB_CAS_LARGE_MAX_BYTES": "3400000000000",
+            "NL_HUB_CLIENT_LISTEN": "0.0.0.0:50051",
+            "NL_HUB_WORKER_LISTEN": "0.0.0.0:50061",
+            "NL_HUB_ADMIN_LISTEN": "127.0.0.1:50071",
+            "NL_HEALTH_EXPECTED_WORKERS": "1",
+        }
+        hub_env_path.write_text("\n".join(f"{k}={v}" for k, v in hub_env_dict.items()) + "\n")
+        hub_bin = self.tmp / "fake-hub"
+        hub_version = "nativelink 1.8.6+spinyfin.8f78cbfd5660"
+        hub_bin.write_text(f"#!/bin/sh\necho '{hub_version}'\n")
+        hub_bin.chmod(0o755)
+        (home1 / "nativelink/release-state.json").write_text(json.dumps({"nativelink_version": hub_version}))
+        worker_path.write_text(spot_cfg)
+        proc_root = self.tmp / "proc"
+        pid_dir = proc_root / "101"
+        pid_dir.mkdir(parents=True)
+        (pid_dir / "exe").write_bytes(hub_bin.read_bytes())
+        (pid_dir / "cmdline").write_bytes(f"{hub_bin}\0{hub_cfg_path.resolve()}\0".encode())
+        (pid_dir / "environ").write_bytes(
+            b"\0".join(f"{k}={v}".encode() for k, v in hub_env_dict.items()) + b"\0"
+        )
+        stat_fields = ["S"] + ["0"] * 18 + ["0"] + ["0"] * 5
+        (pid_dir / "stat").write_text(f"101 (nativelink) {' '.join(stat_fields)}\n")
+        (proc_root / "stat").write_text(f"btime {int(hub_cfg_path.stat().st_mtime) + 10}\n")
+        real_att = prod_mod.attest(
+            host=vm1,
+            worker_config=worker_path,
+            hub_config=hub_cfg_path,
+            hub_env_path=hub_env_path,
+            hub_binary=hub_bin,
+            producer_path=producer,
+            mono_commit_fn=lambda: "a" * 40,
+            proc_root=proc_root,
+            systemctl_show_fn=lambda _svc: {"ActiveState": "active", "MainPID": "101"},
+            fetch_workers_fn=lambda _addr: [
+                {
+                    "id": "static-1",
+                    "platform_properties": {"worker-host": "static", "worker_tier": "local", "local_only": "1"},
+                }
+            ],
+        )
+        att_path.write_text(json.dumps(real_att))
+        admit_mod.verify(home1, vm1)
+        (home1 / "nativelink/release-state.json").write_text(json.dumps({"nativelink_version": "nativelink fixture"}))
+        producer.write_text("# fixture producer\n")
         attest()
         admit_mod.verify(home1, vm1)
         spot = json.loads(att_path.read_text())["spot_spillover"]
