@@ -407,7 +407,28 @@ async fn progression_and_description_only_followup_are_exempt_without_pr_report(
             None
         );
     }
-    // Flag off restores legacy behavior (not refused at submission).
+    // Dedicated refusal flag off restores legacy behavior while keeping
+    // `proposal_only_pr_reports` enabled.
+    {
+        let (fx, _verifier) = verified_fixture();
+        fx.server_state
+            .feature_flags
+            .set(boss_feature_flags::REFUSE_DELIVERED_WITHOUT_PR_REPORT_FLAG, false)
+            .unwrap();
+        assert!(
+            fx.server_state
+                .feature_flags
+                .worker_terminal_policy()
+                .proposal_only_pr_reports
+        );
+        assert_eq!(
+            fx.server_state
+                .completion_handler
+                .delivered_without_pr_report_refusal(&fx.execution_id, boss_protocol::RunDoneOutcome::Delivered),
+            None
+        );
+    }
+    // `proposal_only_pr_reports` off also disables the refusal.
     {
         let (fx, _verifier) = verified_fixture();
         fx.server_state

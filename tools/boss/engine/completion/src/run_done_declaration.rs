@@ -107,7 +107,8 @@ use boss_protocol::{OperatorAnswer, OperatorAnswerType, OperatorQuestionStatus};
 pub(crate) const DECLARED_DELIVERY_NETWORK_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Refusal returned synchronously when a live run submits `done --outcome delivered`
-/// under `proposal_only_pr_reports` without an applied `pr-created` proposal.
+/// under `proposal_only_pr_reports` and `refuse_delivered_without_pr_report`
+/// without an applied `pr-created` proposal.
 pub const MISSING_PR_CREATED_REPORT_REFUSAL: &str = "this execution has no applied pr-created proposal, so `done --outcome delivered` was refused and the run is still live. Publish and verify the PR, then run `boss propose pr-created --url <PR URL>`, then run the same `boss propose done --outcome delivered` command again.";
 
 /// What [`WorkerCompletionHandler::resolve_declared_pr_url`] concluded about
@@ -252,46 +253,11 @@ impl WorkerCompletionHandler {
         }
     }
 
-    /// Resolve the PR a `delivered` declaration binds to. Normal protocol mode
-    /// requires this execution's applied, association-verified PR proposal.
-    /// Non-publishing `ci_remediation` retrigger runs have no PR to report and
-    /// bind the parent work item's existing PR instead.
-    /// Runtime rollback retains the following fallback order:
-    ///
-    /// 1. The task/chore's own bound PR ([`Self::resolve_bound_pr_url`]:
-    ///    `task.pr_url`, or `execution.pr_url` / the chain-root lookup for a
-    ///    revision), with branch verification for primary executions.
-    /// 2. A **branch-verified** staged candidate: the hook-stream staging
-    ///    cache (a *publish-armed* `PostToolUse` `gh pr create` / `cube pr
-    ///    create|update` hit) plus the structured-output PR-URL artifact the
-    ///    worker wrote, passed through [`Self::verified_staged_pr_url`]. The
-    ///    capture-time verification the hook dispatcher spawns usually has
-    ///    already marked the entry verified, in which case this is an
-    ///    in-memory read; otherwise it is one bounded `gh` call per
-    ///    candidate.
-    /// 3. The branch-keyed detector ([`PrDetector::detect_pr`] on
-    ///    [`expected_branch_name`]) — the durable pointer the engine itself
-    ///    created. One bounded `gh` call.
-    ///
-    /// A staged or artifact URL is never trusted on its own. The post-hoc
-    /// audit ([`Self::spawn_declared_delivery_audit`]) cannot catch a wrong
-    /// URL: it returns early without a `pr_head_before` snapshot, stamped for
-    /// only a small fraction of primary implementations. A follow-up's origin
-    /// PR, echoed in the publish command's output ahead of the new PR's URL,
-    /// would bind unopposed and the real PR would never be reviewed (flunge,
-    /// 2026-10-05; mono, 2026-10-13).
-    ///
-    /// Every network step is wrapped in [`DECLARED_DELIVERY_NETWORK_BUDGET`].
-    /// A timeout or transient failure yields
-    /// [`DeclaredPrResolution::Transient`]: the declaration stays stamped,
-    /// the execution stays live, and the Stop boundary / merge-poller recheck
-    /// — both network-capable and both honouring the stamped declaration —
-    /// finalize it. That keeps the module's rule that a GitHub hang can never
-    /// hold a slot indefinitely, without binding anything unverified.
     /// Refuse `done --outcome delivered` at submission when a live run must
-    /// report a PR under `proposal_only_pr_reports` and has no applied
-    /// `pr-created` proposal. Returns `None` when the submission should
-    /// proceed, including when reading the run's proposals fails (leaving
+    /// report a PR under `proposal_only_pr_reports` (gated by
+    /// `refuse_delivered_without_pr_report`) and has no applied `pr-created`
+    /// proposal. Returns `None` when the submission should proceed, including
+    /// when reading the run's proposals fails (leaving
     /// [`Self::resolve_declared_pr_url`] to preserve its existing
     /// [`DeclaredPrResolution::Transient`] handling).
     pub fn delivered_without_pr_report_refusal(
@@ -301,6 +267,9 @@ impl WorkerCompletionHandler {
     ) -> Option<String> {
         if outcome != boss_protocol::RunDoneOutcome::Delivered
             || !self.feature_flags.worker_terminal_policy().proposal_only_pr_reports
+            || !self
+                .feature_flags
+                .is_enabled(boss_feature_flags::REFUSE_DELIVERED_WITHOUT_PR_REPORT_FLAG)
         {
             return None;
         }
@@ -345,6 +314,42 @@ impl WorkerCompletionHandler {
         Some(MISSING_PR_CREATED_REPORT_REFUSAL.to_owned())
     }
 
+    /// Resolve the PR a `delivered` declaration binds to. Normal protocol mode
+    /// requires this execution's applied, association-verified PR proposal.
+    /// Non-publishing `ci_remediation` retrigger runs have no PR to report and
+    /// bind the parent work item's existing PR instead.
+    /// Runtime rollback retains the following fallback order:
+    ///
+    /// 1. The task/chore's own bound PR ([`Self::resolve_bound_pr_url`]:
+    ///    `task.pr_url`, or `execution.pr_url` / the chain-root lookup for a
+    ///    revision), with branch verification for primary executions.
+    /// 2. A **branch-verified** staged candidate: the hook-stream staging
+    ///    cache (a *publish-armed* `PostToolUse` `gh pr create` / `cube pr
+    ///    create|update` hit) plus the structured-output PR-URL artifact the
+    ///    worker wrote, passed through [`Self::verified_staged_pr_url`]. The
+    ///    capture-time verification the hook dispatcher spawns usually has
+    ///    already marked the entry verified, in which case this is an
+    ///    in-memory read; otherwise it is one bounded `gh` call per
+    ///    candidate.
+    /// 3. The branch-keyed detector ([`PrDetector::detect_pr`] on
+    ///    [`expected_branch_name`]) — the durable pointer the engine itself
+    ///    created. One bounded `gh` call.
+    ///
+    /// A staged or artifact URL is never trusted on its own. The post-hoc
+    /// audit ([`Self::spawn_declared_delivery_audit`]) cannot catch a wrong
+    /// URL: it returns early without a `pr_head_before` snapshot, stamped for
+    /// only a small fraction of primary implementations. A follow-up's origin
+    /// PR, echoed in the publish command's output ahead of the new PR's URL,
+    /// would bind unopposed and the real PR would never be reviewed (flunge,
+    /// 2026-10-05; mono, 2026-10-13).
+    ///
+    /// Every network step is wrapped in [`DECLARED_DELIVERY_NETWORK_BUDGET`].
+    /// A timeout or transient failure yields
+    /// [`DeclaredPrResolution::Transient`]: the declaration stays stamped,
+    /// the execution stays live, and the Stop boundary / merge-poller recheck
+    /// — both network-capable and both honouring the stamped declaration —
+    /// finalize it. That keeps the module's rule that a GitHub hang can never
+    /// hold a slot indefinitely, without binding anything unverified.
     async fn resolve_declared_pr_url(
         &self,
         execution: &crate::work::WorkExecution,

@@ -1258,7 +1258,7 @@ impl Gateway {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let id = match validation::select_idempotency_key(
+        let base_id = match validation::select_idempotency_key(
             &execution.execution_id,
             kind,
             &validated.canonical_json,
@@ -1271,6 +1271,13 @@ impl Gateway {
                     error: ProposalSubmissionError::validation(vec![field]),
                 });
             }
+        };
+        let id = if kind == ProposalKind::RunDone && base_id.starts_with(validation::DERIVED_IDEMPOTENCY_KEY_PREFIX) {
+            let journal = lock(&self.journal)?;
+            let (_, state) = state(&journal, &identity(execution))?;
+            resolve_run_done_id(&journal, &identity(execution), &state, &base_id)?
+        } else {
+            base_id
         };
         // Preserve the exact validated frontend payload, including its kind;
         // the hub reuses the same validator and role authorization on replay.
@@ -1776,6 +1783,44 @@ fn late_method(journal: &Journal, run: &v1::Run, request_id: &str) -> Result<Opt
         }
     }
     Ok(None)
+}
+
+fn is_retryable_rejection(decision: &Value) -> bool {
+    decision["code"]
+        .as_i64()
+        .is_some_and(|code| code != v1::ResultCode::Ok as i64)
+        && decision["result"]["retryable"].as_bool() == Some(true)
+}
+
+fn retry_generation(id: &str, base_id: &str) -> Option<u64> {
+    if id == base_id {
+        return Some(0);
+    }
+    let suffix = id.strip_prefix(base_id)?.strip_prefix(":retry:")?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<u64>().ok().filter(|n| *n > 0)
+}
+
+fn resolve_run_done_id(journal: &Journal, run: &v1::Run, state: &State, base_id: &str) -> Result<String> {
+    let latest = state
+        .proposals
+        .iter()
+        .filter_map(|p| retry_generation(&p.id, base_id).map(|generation| (generation, p)))
+        .max_by_key(|(generation, _)| *generation);
+    let Some((generation, receipt)) = latest else {
+        return Ok(base_id.to_owned());
+    };
+    let Some(bytes) = journal.source(run, &decision_key(&receipt.id))? else {
+        return Ok(receipt.id.clone());
+    };
+    let decision: Value = serde_json::from_slice(&bytes)?;
+    if is_retryable_rejection(&decision) {
+        Ok(format!("{base_id}:retry:{}", generation + 1))
+    } else {
+        Ok(receipt.id.clone())
+    }
 }
 
 fn decision_key(id: &str) -> String {

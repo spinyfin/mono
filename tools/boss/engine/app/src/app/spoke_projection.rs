@@ -388,7 +388,7 @@ impl ObservationApplier for ServerApplier {
                 Proposed::Decided(decision)
             }
             Err(error) if error.code == ProposalErrorCode::Internal => Proposed::Retry(error.message),
-            Err(error) => Proposed::Decided(rejected(&error)),
+            Err(error) => Proposed::Decided(rejected_for_kind(kind, &error)),
         }
     }
 
@@ -542,10 +542,20 @@ impl ObservationApplier for ServerApplier {
 /// `auto:` namespace is reserved, so a worker cannot claim an engine-derived
 /// key for a different submission.
 fn key_is_acceptable(execution_id: &str, kind: ProposalKind, canonical_json: &str, key: &str) -> bool {
-    key == derive_idempotency_key(execution_id, kind, canonical_json)
+    let derived = derive_idempotency_key(execution_id, kind, canonical_json);
+    key == derived
+        || (kind == ProposalKind::RunDone && is_retry_key_of(key, &derived))
         || (matches!(kind, ProposalKind::Wait | ProposalKind::ProjectPlan)
             && key.starts_with(&format!("auto:{kind}:{execution_id}:")))
         || validate_caller_idempotency_key(key).is_ok()
+}
+
+fn is_retry_key_of(key: &str, base: &str) -> bool {
+    key.strip_prefix(base)
+        .and_then(|rest| rest.strip_prefix(":retry:"))
+        .is_some_and(|n| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u64>().is_ok_and(|v| v > 0)
+        })
 }
 
 /// The decision the worker's CLI shows for an accepted proposal. Bounded: the
@@ -574,6 +584,17 @@ fn rejected(error: &ProposalSubmissionError) -> Decision {
         reason: error.message.clone(),
         result: serde_json::to_value(error).unwrap_or_else(|_| json!({"message": error.message})),
     }
+}
+
+fn rejected_for_kind(kind: ProposalKind, error: &ProposalSubmissionError) -> Decision {
+    let mut decision = rejected(error);
+    if kind == ProposalKind::RunDone
+        && error.code == ProposalErrorCode::NotAccepted
+        && error.message == boss_engine_completion::MISSING_PR_CREATED_REPORT_REFUSAL
+    {
+        decision.result["retryable"] = json!(true);
+    }
+    decision
 }
 
 fn request_for_run_write(execution_id: &str, contract: &str, payload: &Value) -> Result<FrontendRequest, String> {

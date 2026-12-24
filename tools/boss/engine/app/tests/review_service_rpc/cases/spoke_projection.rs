@@ -2932,3 +2932,57 @@ async fn keyless_project_plan_from_the_gateway_is_applied_replayed_and_cycles_ar
         1
     );
 }
+
+#[tokio::test]
+async fn spoke_delivered_refusal_is_retryable_and_reaches_review_after_pr_created() {
+    let mut fx = delivered_with_a_resolvable_pr();
+    let payload = queued_done();
+    let validated = boss_engine_proposal_validation::validate_payload(ProposalKind::RunDone, &payload).unwrap();
+    let base_id = boss_engine_proposal_validation::derive_idempotency_key(
+        &fx.execution_id,
+        ProposalKind::RunDone,
+        &validated.canonical_json,
+    );
+
+    // First `done --outcome delivered` before `pr-created` is refused with `retryable: true`.
+    fx.receive_done(&base_id, payload.clone());
+    fx.projector().drain().await;
+    let first = fx.wire.decisions().pop().expect("refusal decision");
+    assert_eq!(first.proposal_id, base_id);
+    assert_eq!(first.code, ResultCode::Rejected as i32);
+    assert_eq!(first.reason, boss_engine_completion::MISSING_PR_CREATED_REPORT_REFUSAL);
+    let result: Value = serde_json::from_slice(&first.result_json).unwrap();
+    assert_eq!(result["retryable"], true, "{result}");
+    assert!(
+        fx.state
+            .work_db
+            .get_execution(&fx.execution_id)
+            .unwrap()
+            .status
+            .is_live()
+    );
+
+    // Report the PR, then submit the spoke gateway's retry id for the same payload.
+    boss_engine_completion::tests::report_pr_created(&fx.state.work_db, &fx.execution_id, PR_URL);
+    let retry_id = format!("{base_id}:retry:1");
+    fx.receive_done(&retry_id, payload);
+    fx.projector().drain().await;
+    let second = fx.wire.decisions().pop().expect("retry decision");
+    assert_eq!(second.proposal_id, retry_id);
+    assert_eq!(second.code, ResultCode::Ok as i32, "{second:?}");
+
+    eventually("the retried delivered declaration to reach review", || is_terminal(&fx)).await;
+    assert_eq!(
+        fx.state.work_db.get_execution(&fx.execution_id).unwrap().status,
+        boss_protocol::ExecutionStatus::Completed
+    );
+    assert_eq!(
+        fx.state.work_db.task_pr_url(&fx.work_item_id).unwrap().as_deref(),
+        Some(PR_URL)
+    );
+    assert_eq!(
+        task_status(&fx.state, &fx.work_item_id),
+        boss_protocol::TaskStatus::Active,
+        "item must enter review (active + bound PR) rather than blocking"
+    );
+}
