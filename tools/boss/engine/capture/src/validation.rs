@@ -76,20 +76,7 @@ pub(crate) struct RequestIdentity {
     pub output_dir: PathBuf,
 }
 
-pub fn canonical_slug(value: &str) -> Option<String> {
-    boss_github::pr_url::parse_product_slug(value).or_else(|| {
-        let value = value.trim().trim_end_matches(".git");
-        let (owner, repo) = value.split_once('/')?;
-        let valid = |s: &str| {
-            !s.is_empty()
-                && s != "."
-                && s != ".."
-                && !s.starts_with('-')
-                && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        };
-        (valid(owner) && valid(repo)).then(|| value.to_ascii_lowercase())
-    })
-}
+pub use git_utils::repo_slug::canonical_slug;
 
 pub(crate) fn uuid(id: &str) -> Result<String, CaptureRefusal> {
     capture_client::request_uuid(id).map_err(|_| invalid("request_id must be a UUID"))

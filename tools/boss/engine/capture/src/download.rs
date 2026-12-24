@@ -16,6 +16,12 @@ const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 type Key = (String, String);
 type Entry = Arc<tokio::sync::Mutex<Cached>>;
 
+/// Whether an artifact may be transferred. A truncated text log is still
+/// evidence and keeps its `complete: false` mark; anything else must be whole.
+pub(crate) fn transferable(artifact: &CaptureArtifact) -> bool {
+    artifact.complete || (artifact.media_type.as_deref() == Some("text/plain") && !artifact.name.ends_with(".png"))
+}
+
 struct Cached {
     downloaded: Option<(tempfile::TempDir, CaptureArtifact)>,
     touched: Instant,
@@ -108,7 +114,7 @@ impl Downloads {
                 .download(id, artifact, &partial)
                 .await
                 .map_err(|e| transport_refusal(e, id))?;
-            if metadata.name != artifact || !metadata.complete || metadata.size > MAX_ARTIFACT_BYTES {
+            if metadata.name != artifact || !transferable(&metadata) || metadata.size > MAX_ARTIFACT_BYTES {
                 return Err(invalid("capture artifact metadata is invalid"));
             }
             let mut file = tokio::fs::File::open(&partial).await.map_err(internal)?;
@@ -183,6 +189,32 @@ mod tests {
         let retry = cache.range(&*fake, ID, "board.png", 0, 4).await.unwrap();
         assert_eq!(first, retry);
         assert_eq!(fake.downloads.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn a_truncated_log_downloads_but_an_incomplete_image_does_not() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = FakeCapture::new();
+        let service = CaptureService::open(root.path(), Some(fake.clone()), true).unwrap();
+        service.handle(&caller(root.path()), request(ID)).await;
+        for (name, media_type) in [("capture.log", "text/plain"), ("board.png", "image/png")] {
+            let artifact = CaptureArtifact::builder()
+                .complete(false)
+                .name(name)
+                .media_type(media_type)
+                .sha256(capture_protocol::sha256_hex(b"tail"))
+                .size(4_u64)
+                .build();
+            fake.put_artifact(ID, artifact, b"tail".to_vec());
+        }
+        let cache = Downloads::open(&root.path().join("range-cache")).unwrap();
+        let chunk = cache.range(&*fake, ID, "capture.log", 0, 16).await.unwrap();
+        assert!(chunk.eof);
+        let refused = cache.range(&*fake, ID, "board.png", 0, 16).await.unwrap_err();
+        expect_refused(
+            boss_protocol::FrontendEvent::CaptureRefused { refusal: refused },
+            CaptureRefusalCode::Invalid,
+        );
     }
 
     #[tokio::test]

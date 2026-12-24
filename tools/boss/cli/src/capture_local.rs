@@ -44,6 +44,8 @@ struct Descriptor {
 #[derive(Debug)]
 pub(crate) struct Runner(Descriptor);
 
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub(crate) struct LocalJob<'a> {
     pub(crate) request_id: &'a str,
     pub(crate) revision: &'a str,
@@ -51,6 +53,8 @@ pub(crate) struct LocalJob<'a> {
     /// PNG names the plan declares.
     pub(crate) outputs: &'a [String],
     pub(crate) deadline: Duration,
+    /// Tighter bound on the build alone.
+    pub(crate) build_deadline: Duration,
 }
 
 /// The outcome in the same shape a remote job has. Artifacts are read from
@@ -58,6 +62,8 @@ pub(crate) struct LocalJob<'a> {
 pub(crate) struct LocalRun {
     pub(crate) job: CaptureJobView,
     pub(crate) files: tempfile::TempDir,
+    /// The runner's own directory for this job, which holds its record.
+    pub(crate) job_root: PathBuf,
 }
 
 /// A regular file only `owner` can change, in a directory only `owner` can change.
@@ -143,6 +149,10 @@ impl Runner {
             .arg("--plan")
             .arg(&plan)
             .args(["--deadline-seconds", &job.deadline.as_secs().clamp(1, 7200).to_string()])
+            .args([
+                "--build-deadline-seconds",
+                &job.build_deadline.as_secs().clamp(1, 7200).to_string(),
+            ])
             .arg("--cube")
             .arg(&descriptor.cube)
             .arg("--bazel")
@@ -180,6 +190,7 @@ impl Runner {
                 return Ok(LocalRun {
                     job: view(job, CaptureJobState::Cancelled, status.is_some()),
                     files,
+                    job_root,
                 });
             }
             let output = fs::read_to_string(files.path().join(RUNNER_LOG)).unwrap_or_default();
@@ -238,7 +249,11 @@ impl Runner {
         }
         let log = fs::read(files.path().join(RUNNER_LOG)).map_err(CliError::internal)?;
         result.artifacts.push(artifact(RUNNER_LOG, &log, true));
-        Ok(LocalRun { job: result, files })
+        Ok(LocalRun {
+            job: result,
+            files,
+            job_root,
+        })
     }
 }
 
@@ -352,13 +367,14 @@ printf '{"phase":"Complete","failure":null,"cleanup_failure":null,"timeline":[{"
         let (descriptor, owner) = install(temp.path(), FAKE_RUNNER, FAKE_RUNNER);
         let runner = Runner::installed(&descriptor, owner, "acme/widgets").unwrap();
         let outputs = ["default.png".to_owned()];
-        let job = LocalJob {
-            request_id: "job-1",
-            revision: "0000000000000000000000000000000000000000",
-            plan_json: b"{}",
-            outputs: &outputs,
-            deadline: Duration::from_secs(60),
-        };
+        let job = LocalJob::builder()
+            .request_id("job-1")
+            .revision("0000000000000000000000000000000000000000")
+            .plan_json(b"{}")
+            .outputs(&outputs)
+            .deadline(Duration::from_secs(60))
+            .build_deadline(Duration::from_secs(30))
+            .build();
         let mut interrupted = signal(SignalKind::interrupt()).unwrap();
         let run = runner.run(&job, &mut interrupted).await.unwrap();
         assert_eq!(run.job.state, CaptureJobState::Succeeded);

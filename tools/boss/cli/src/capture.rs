@@ -50,6 +50,10 @@ const MAX_CAPTURE_SECS: u64 = 10 * 60;
 const WATCH_MS: u64 = 30_000;
 const HEARTBEAT: Duration = Duration::from_secs(30);
 /// How long Ctrl-C waits for the service to confirm cancellation and cleanup.
+/// How long past a wait deadline an engine reply is still accepted.
+const REPLY_GRACE: Duration = Duration::from_secs(5);
+/// The least time a finished job's results get to download.
+const MIN_DOWNLOAD: Duration = Duration::from_secs(10);
 const CANCEL_ACK: Duration = Duration::from_secs(15);
 const MAX_WATCH_FAILURES: u32 = 3;
 const SERVICE_LOG: &str = "capture.log";
@@ -413,6 +417,45 @@ fn unexpected(event: FrontendEvent) -> CliError {
     fail(EXIT_INCOMPLETE, format!("unexpected engine response: {event:?}"))
 }
 
+/// Await `reply` no later than `until`; `None` once that has passed.
+async fn by<T>(until: Instant, reply: impl Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(until.saturating_duration_since(Instant::now()), reply)
+        .await
+        .ok()
+}
+
+/// The wait deadline passed with the job unfinished.
+fn stopped_waiting(state: CaptureJobState, id: &str) -> CliError {
+    let message = format!(
+        "stopped waiting while the job was {}. It was not cancelled: `boss capture wait {id}` or \
+         `boss capture cancel {id}`",
+        state_name(state)
+    );
+    if state == CaptureJobState::Accepted {
+        fail(
+            EXIT_UNAVAILABLE,
+            format!(
+                "{message}\nNo local app was launched, and this request is not eligible for a local fallback \
+                 while the job remains accepted."
+            ),
+        )
+    } else {
+        fail(EXIT_INCOMPLETE, message)
+    }
+}
+
+/// The engine never answered a submission.
+fn unanswered_submission(id: &str) -> CliError {
+    fail(
+        EXIT_INCOMPLETE,
+        format!(
+            "the engine did not answer within the wait timeout, so it cannot tell whether the request was \
+             accepted. Nothing was resubmitted or cancelled: check `boss capture status {id}`, then \
+             `boss capture wait {id}` or `boss capture cancel {id}`"
+        ),
+    )
+}
+
 /// One request about an existing job.
 async fn job_request(
     client: &mut WorkerClient,
@@ -600,7 +643,8 @@ enum Files<'a> {
         client: &'a mut WorkerClient,
         run_id: &'a str,
     },
-    Local(&'a Path),
+    /// The local runner's copied results and its job directory.
+    Local { files: &'a Path, job_root: &'a Path },
 }
 
 impl Files<'_> {
@@ -615,7 +659,7 @@ impl Files<'_> {
             Self::Engine { client, run_id } => {
                 capture_download::fetch(client, run_id, request_id, artifact, dir, save_as).await
             }
-            Self::Local(files) => {
+            Self::Local { files, .. } => {
                 let bytes = std::fs::read(files.join(&artifact.name)).map_err(CliError::internal)?;
                 let mut partial = Partial::begin(dir, save_as)?;
                 partial.write(&bytes)?;
@@ -625,7 +669,7 @@ impl Files<'_> {
     }
 }
 
-/// Save a finished job's complete artifacts and decide how the command ends.
+/// Save a finished job's complete artifacts and truncated logs and decide how the command ends.
 /// `outputs` are the images the plan declared, when known.
 async fn finish(
     session: &mut Session,
@@ -639,14 +683,30 @@ async fn finish(
     let mut records = Vec::new();
     let mut transfer_error = None;
     let phase = job.phase.as_deref().or(phase);
-    if matches!(job.state, CaptureJobState::Succeeded | CaptureJobState::Failed) {
+    let request_id = &job.request_id;
+    // Where to look next: the engine tracks only the jobs it submitted.
+    let (local, recheck) = match &files {
+        Files::Engine { .. } => (false, format!("Check `boss capture status {request_id}`")),
+        Files::Local { job_root, .. } => (
+            true,
+            format!(
+                "The engine does not track local runs; see the runner's job record {} and {}",
+                job_root.join("ownership.json").display(),
+                session.dir.join(capture_local::RUNNER_LOG).display()
+            ),
+        ),
+    };
+    let finished = matches!(job.state, CaptureJobState::Succeeded | CaptureJobState::Failed);
+    // A cancelled local run keeps its runner log, the only record of it here.
+    if finished || (local && job.state == CaptureJobState::Cancelled) {
         for artifact in &job.artifacts {
             let save_as = if artifact.name == SERVICE_LOG && phase == Some("building") {
                 "build.log"
             } else {
                 &artifact.name
             };
-            if !artifact.complete {
+            // A truncated log is still evidence; a partial image is not.
+            if !artifact.complete && artifact.media_type.as_deref() != Some("text/plain") {
                 records.push(json!({"name": save_as, "complete": false}));
                 continue;
             }
@@ -659,7 +719,7 @@ async fn finish(
                         "size": published.size,
                         "width": published.dimensions.map(|(width, _)| width),
                         "height": published.dimensions.map(|(_, height)| height),
-                        "complete": true,
+                        "complete": artifact.complete,
                     }));
                     saved.push((save_as.to_owned(), published.path));
                 }
@@ -672,7 +732,6 @@ async fn finish(
     }
     session.manifest["artifacts"] = json!(records);
 
-    let request_id = &job.request_id;
     let detail = job.original_failure.as_deref().unwrap_or("no detail was reported");
     let logs: Vec<_> = saved
         .iter()
@@ -688,7 +747,7 @@ async fn finish(
         fail(
             EXIT_INCOMPLETE,
             format!(
-                "cleanup is not verified: {}. Check `boss capture status {request_id}`",
+                "cleanup is not verified: {}. {recheck}",
                 job.cleanup_failure.as_deref().unwrap_or("no confirmation was received")
             ),
         )
@@ -728,7 +787,7 @@ async fn finish(
             if job.cleanup_verified {
                 "the capture was cancelled; cleanup complete".to_owned()
             } else {
-                format!("the capture was cancelled; cleanup pending: `boss capture status {request_id}`")
+                format!("the capture was cancelled; cleanup pending. {recheck}")
             },
         )),
         CaptureJobState::RemoteUnavailable | CaptureJobState::Disabled => Err(fail(
@@ -754,7 +813,7 @@ async fn finish(
         | CaptureJobState::OutcomeUnknown => Err(fail(
             EXIT_INCOMPLETE,
             format!(
-                "the job ended as {}: {detail}. Check `boss capture status {request_id}` before retrying",
+                "the job ended as {}: {detail}. {recheck} before retrying",
                 state_name(job.state)
             ),
         )),
@@ -790,19 +849,7 @@ impl Follow<'_> {
             }
             let remaining = self.deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                let code = if job.state == CaptureJobState::Accepted {
-                    EXIT_UNAVAILABLE
-                } else {
-                    EXIT_INCOMPLETE
-                };
-                return Err(fail(
-                    code,
-                    format!(
-                        "stopped waiting while the job was {}. It was not cancelled: `boss capture wait {id}` \
-                         or `boss capture cancel {id}`",
-                        state_name(job.state)
-                    ),
-                ));
+                return Err(stopped_waiting(job.state, &id));
             }
             let request = FrontendRequest::CaptureWatch {
                 run_id: self.run_id.to_owned(),
@@ -822,7 +869,9 @@ impl Follow<'_> {
                 next
             };
             let next = tokio::select! {
-                next = step => next,
+                next = by(self.deadline + REPLY_GRACE, step) => {
+                    next.ok_or_else(|| stopped_waiting(job.state, &id))?
+                }
                 _ = self.interrupted.recv() => {
                     return Err(cancel_after_interrupt(self.ctx, self.run_id, &id).await);
                 }
@@ -850,8 +899,15 @@ impl Follow<'_> {
             client: &mut self.client,
             run_id: self.run_id,
         };
+        // A job that finished right at the deadline still gets time to download.
+        let until = self.deadline.max(Instant::now() + MIN_DOWNLOAD);
         tokio::select! {
-            result = finish(session, files, &job, phase, outputs) => result,
+            result = by(until, finish(session, files, &job, phase, outputs)) => result.unwrap_or_else(|| {
+                Err(fail(
+                    EXIT_INCOMPLETE,
+                    format!("the capture finished but its results did not arrive in time; run `boss capture wait {id}`"),
+                ))
+            }),
             _ = self.interrupted.recv() => Err(fail(
                 EXIT_CANCELLED,
                 format!("download interrupted after the capture finished; run `boss capture wait {id}`"),
@@ -872,12 +928,26 @@ async fn wait(
     let workspace = Workspace::discover(&cwd)?;
     let ids = [id.as_str()];
     let dir = capture_download::output_dir(&workspace.root, &cwd, out_dir, &id, &ids)?;
-    let mut client = connect(ctx).await?;
-    let request = FrontendRequest::CaptureStatus {
-        run_id: run_id.to_owned(),
-        request_id: id.clone(),
-    };
-    let job = job_request(&mut client, request, &id).await?;
+    let deadline = Instant::now() + Duration::from_secs(wait_timeout.unwrap_or(MAX_WAIT_SECS).min(MAX_WAIT_SECS));
+    let (client, job) = by(deadline + REPLY_GRACE, async {
+        let mut client = connect(ctx).await?;
+        let request = FrontendRequest::CaptureStatus {
+            run_id: run_id.to_owned(),
+            request_id: id.clone(),
+        };
+        let job = job_request(&mut client, request, &id).await?;
+        Ok::<_, CliError>((client, job))
+    })
+    .await
+    .ok_or_else(|| {
+        fail(
+            EXIT_INCOMPLETE,
+            format!(
+                "the engine did not answer within the wait timeout. The job was not cancelled: \
+                 `boss capture wait {id}` or `boss capture cancel {id}`"
+            ),
+        )
+    })??;
     // Keep what the submitting command recorded about the request.
     let earlier = capture_download::read_manifest(&dir).unwrap_or_default();
     let requested = earlier["requested"].clone();
@@ -897,7 +967,7 @@ async fn wait(
         run_id,
         client,
         interrupted: interrupts()?,
-        deadline: Instant::now() + Duration::from_secs(wait_timeout.unwrap_or(MAX_WAIT_SECS).min(MAX_WAIT_SECS)),
+        deadline,
     };
     let result = follow
         .complete(&mut session, &mut progress, job, &states, &outputs)
@@ -989,6 +1059,13 @@ impl Submission {
             source: args.source.kind(),
             run_id,
         })?;
+        if !quiet {
+            let overlay = resolved
+                .overlay
+                .as_ref()
+                .map_or("none", |overlay| overlay.digest.as_str());
+            eprintln!("source: base {} overlay {overlay}", resolved.commit_sha);
+        }
         let source = if resolved.overlay.is_some() {
             CaptureSourceKind::Workspace
         } else {
@@ -1105,13 +1182,23 @@ async fn remote(
     progress: &mut Progress,
 ) -> Result<(), CliError> {
     let id = &submission.request_id;
-    let mut client = connect(ctx).await?;
+    let wait = Duration::from_secs(submission.timeouts.wait);
+    let unsent = || {
+        fail(
+            EXIT_INCOMPLETE,
+            "the engine did not answer within the wait timeout. Nothing was submitted",
+        )
+    };
+    let setup = Instant::now() + wait;
+    let mut client = by(setup, connect(ctx)).await.ok_or_else(unsent)??;
     let mut interrupted = interrupts()?;
     let upload_id = match &submission.resolved.overlay {
         Some(overlay) => {
             progress.phase("uploading");
             let uploaded = tokio::select! {
-                uploaded = upload(&mut client, run_id, id, overlay) => uploaded,
+                uploaded = by(setup, upload(&mut client, run_id, id, overlay)) => {
+                    uploaded.unwrap_or_else(|| Err(unsent()))
+                }
                 _ = interrupted.recv() => Err(fail(EXIT_CANCELLED, "cancelled; nothing was submitted")),
             };
             Some(uploaded?)
@@ -1120,15 +1207,18 @@ async fn remote(
     };
 
     progress.phase("waiting for host");
-    let deadline = Instant::now() + Duration::from_secs(submission.timeouts.wait);
+    let deadline = Instant::now() + wait;
     let request = submission.request(run_id, upload_id);
     let response = {
         let pending = client.send_request(&request);
         tokio::pin!(pending);
+        let expired = tokio::time::sleep((deadline + REPLY_GRACE).saturating_duration_since(Instant::now()));
+        tokio::pin!(expired);
         let mut heartbeat = tokio::time::interval(HEARTBEAT);
         loop {
             tokio::select! {
                 response = &mut pending => break response,
+                _ = &mut expired => return Err(unanswered_submission(id)),
                 _ = heartbeat.tick() => progress.phase("waiting for host"),
                 _ = interrupted.recv() => {
                     // Until the engine has recorded the request there is
@@ -1154,7 +1244,12 @@ async fn remote(
     let job = match response {
         FrontendEvent::CaptureJob { job } => job,
         FrontendEvent::CaptureRefused { refusal } => {
-            session.manifest["state"] = json!("not_accepted");
+            // The engine records an unavailable fleet against the request.
+            session.manifest["state"] = if refusal.code == CaptureRefusalCode::RemoteUnavailable {
+                json!(CaptureJobState::RemoteUnavailable)
+            } else {
+                json!("not_accepted")
+            };
             if refusal.code == CaptureRefusalCode::Invalid {
                 // The engine answers `invalid` both before and after it has
                 // recorded a request; only an unknown id proves the former.
@@ -1162,8 +1257,11 @@ async fn remote(
                     run_id: run_id.to_owned(),
                     request_id: id.clone(),
                 };
+                let answer = by(deadline + REPLY_GRACE, client.send_request(&status))
+                    .await
+                    .ok_or_else(|| unanswered_submission(id))?;
                 let known = !matches!(
-                    client.send_request(&status).await,
+                    answer,
                     Ok(FrontendEvent::CaptureRefused { refusal }) if refusal.code == CaptureRefusalCode::Unauthorized
                 );
                 if known {
@@ -1195,18 +1293,31 @@ async fn remote(
         .await
 }
 
+/// The plan with no state allowed longer than the capture timeout, which is
+/// how the local runner enforces it.
+fn clamp_state_timeouts(plan_json: &[u8], capture_secs: u64) -> Result<Vec<u8>, CliError> {
+    let mut plan = CapturePlan::decode(plan_json).map_err(CliError::internal)?;
+    for state in &mut plan.states {
+        state.timeout_ms = state.timeout_ms.min(capture_secs.saturating_mul(1000));
+    }
+    serde_json::to_vec(&plan).map_err(CliError::internal)
+}
+
 async fn local_fallback(ctx: &RunContext, run_id: &str, submission: Submission) -> Result<(), CliError> {
     let id = submission.request_id.clone();
-    let mut client = connect(ctx).await?;
-    let response = client
-        .send_request(&submission.request(run_id, None))
-        .await
-        .map_err(|error| {
-            fail(
-                EXIT_CONFIG,
-                format!("the engine must authorize a local capture: {error:#}"),
-            )
-        })?;
+    let until = Instant::now() + Duration::from_secs(submission.timeouts.wait) + REPLY_GRACE;
+    let response = by(until, async {
+        let mut client = connect(ctx).await?;
+        Ok::<_, CliError>(client.send_request(&submission.request(run_id, None)).await)
+    })
+    .await
+    .ok_or_else(|| unanswered_submission(&id))??
+    .map_err(|error| {
+        fail(
+            EXIT_CONFIG,
+            format!("the engine must authorize a local capture: {error:#}"),
+        )
+    })?;
     let authorization = match response {
         FrontendEvent::CaptureLocalFallbackAuthorized { authorization } => authorization,
         FrontendEvent::CaptureRefused { refusal } => return Err(refused(refusal, &id)),
@@ -1226,28 +1337,43 @@ async fn local_fallback(ctx: &RunContext, run_id: &str, submission: Submission) 
         )
     })?;
     let mut interrupted = interrupts()?;
+    let previous = submission
+        .after_unavailable
+        .as_deref()
+        .and_then(|after| capture_download::previous_attempt(&submission.dir, after));
+    let plan_json = clamp_state_timeouts(&submission.plan.effective_json, submission.timeouts.capture)?;
     let mut session = submission.open_session()?;
     session.manifest["runner_version"] = json!(runner.version());
     let mut progress = Progress::new(ctx.quiet, &id);
     progress.phase("running the local capture runner");
     let states = submission.plan.states.len() as u64;
-    let job = LocalJob {
-        request_id: &id,
-        revision: &submission.resolved.commit_sha,
-        plan_json: &submission.plan.effective_json,
-        outputs: &submission.plan.outputs,
-        deadline: Duration::from_secs(submission.timeouts.build + submission.timeouts.capture * states),
-    };
+    let job = LocalJob::builder()
+        .request_id(&id)
+        .revision(&submission.resolved.commit_sha)
+        .plan_json(&plan_json)
+        .outputs(&submission.plan.outputs)
+        .deadline(Duration::from_secs(
+            submission.timeouts.build + submission.timeouts.capture * states,
+        ))
+        .build_deadline(Duration::from_secs(submission.timeouts.build))
+        .build();
     let result = match runner.run(&job, &mut interrupted).await {
         Ok(run) => {
-            finish(
-                &mut session,
-                Files::Local(run.files.path()),
-                &run.job,
-                None,
-                &submission.plan.outputs,
-            )
-            .await
+            let mut names = submission.plan.outputs.clone();
+            names.push(capture_local::RUNNER_LOG.to_owned());
+            let aside = previous.map_or(Ok(()), |previous| {
+                capture_download::set_aside(&session.dir, &previous, &names)
+            });
+            match aside {
+                Ok(()) => {
+                    let files = Files::Local {
+                        files: run.files.path(),
+                        job_root: &run.job_root,
+                    };
+                    finish(&mut session, files, &run.job, None, &submission.plan.outputs).await
+                }
+                Err(error) => Err(error),
+            }
         }
         Err(error) => Err(error),
     };
@@ -1309,6 +1435,47 @@ mod tests {
         assert!(argv.ends_with(&["--capture-appearance=dark", "--capture-size=1600x900", "--x"]));
         assert_eq!(plan.states, ["default"]);
         assert_eq!(plan.outputs, ["default.png"]);
+    }
+
+    #[test]
+    fn local_runs_clamp_each_state_to_the_capture_timeout() {
+        let args = parse(&[]).unwrap();
+        let plan = build_plan(&args.submit, Path::new("/")).unwrap();
+        let clamped = clamp_state_timeouts(&plan.effective_json, 1).unwrap();
+        let decoded = CapturePlan::decode(&clamped).unwrap();
+        assert!(decoded.states.iter().all(|state| state.timeout_ms == 1000));
+    }
+
+    #[tokio::test]
+    async fn an_unclean_local_run_points_to_the_runner_record_not_the_engine() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(temp.path()).unwrap();
+        let dir = workspace.join("out");
+        let mut session = Session::open(&workspace, dir, &["job"], "job", Value::Null, Value::Null).unwrap();
+        for state in [CaptureJobState::Succeeded, CaptureJobState::Cancelled] {
+            let job = CaptureJobView::builder()
+                .cleanup_verified(false)
+                .cursor(0_u64)
+                .fallback_eligible(false)
+                .request_id("job")
+                .state(state)
+                .build();
+            let files = Files::Local {
+                files: &workspace,
+                job_root: Path::new("/service/jobs/job"),
+            };
+            let error = finish(&mut session, files, &job, None, &[]).await;
+            // Success without any PNG is reported before the cleanup state.
+            let message = match error {
+                Err(error) => error.to_string(),
+                Ok(()) => panic!("an unverified cleanup cannot succeed"),
+            };
+            assert!(!message.contains("boss capture status"), "{message}");
+            if state == CaptureJobState::Cancelled {
+                assert!(message.contains("/service/jobs/job/ownership.json"), "{message}");
+                assert!(message.contains("runner.log"), "{message}");
+            }
+        }
     }
 
     #[test]

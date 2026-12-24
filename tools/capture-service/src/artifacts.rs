@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use capture_protocol::plan::CapturePlan;
 use capture_protocol::sha256_hex;
 use capture_protocol::v1::Artifact;
-use capture_runner::build::{confined, png_dimensions};
+use capture_runner::build::confined;
 use capture_runner::ownership::durable_write;
 use serde::{Deserialize, Serialize};
 
@@ -51,8 +51,7 @@ fn image(output: &Path, name: &str, limit: u64) -> Result<(Vec<u8>, u32, u32)> {
     let mut bytes = Vec::new();
     File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= limit, "image exceeds the byte limit");
-    let (width, height) = png_dimensions(&bytes).context("not a PNG")?;
-    ensure!(width != 0 && height != 0, "PNG dimensions must be nonzero");
+    let (width, height) = capture_protocol::png_dimensions(&bytes).context("not a PNG with nonzero dimensions")?;
     Ok((bytes, width, height))
 }
 

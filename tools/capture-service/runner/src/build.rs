@@ -251,21 +251,10 @@ fn launch_spec(record: &Record, workspace: &Path, command: &Command) -> Result<S
     })
 }
 
-/// Width and height from a PNG's signature and leading header chunk.
-pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || &bytes[12..16] != b"IHDR" {
-        return None;
-    }
-    let field = |at: usize| bytes[at..at + 4].try_into().ok().map(u32::from_be_bytes);
-    Some((field(16)?, field(20)?))
-}
-
 /// The PNG's nonzero pixel width and height, from its header.
 pub(crate) fn validate_png(path: &Path) -> Result<(u32, u32)> {
     let bytes = fs::read(path)?;
-    let (width, height) = png_dimensions(&bytes).context("capture did not produce a PNG")?;
-    ensure!(width != 0 && height != 0, "empty PNG dimensions");
-    Ok((width, height))
+    capture_protocol::png_dimensions(&bytes).context("capture did not produce a PNG with nonzero dimensions")
 }
 impl Host for NativeHost {
     fn leases(&mut self, j: &Journal, r: &mut Record) -> Result<Vec<crate::ownership::Lease>> {

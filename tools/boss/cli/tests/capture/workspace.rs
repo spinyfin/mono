@@ -133,6 +133,37 @@ impl Fixture {
         JjRepo::run(&self.repo.worker, args)
     }
 
+    /// Move the working copy onto an unpushed commit that adds a submodule
+    /// entry, built in this fixture's own git store.
+    pub fn check_out_submodule(&self) -> Result<()> {
+        let store = std::fs::canonicalize(self.repo.repo.join(".jj/repo/store/git"))?;
+        let git = |args: &[&str], stdin: &str| -> Result<String> {
+            use std::io::Write as _;
+            let mut child = std::process::Command::new("git")
+                .arg("--git-dir")
+                .arg(&store)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Capture test")
+                .env("GIT_AUTHOR_EMAIL", "capture@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Capture test")
+                .env("GIT_COMMITTER_EMAIL", "capture@example.invalid")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            child.stdin.take().context("piped stdin")?.write_all(stdin.as_bytes())?;
+            let output = child.wait_with_output()?;
+            anyhow::ensure!(output.status.success(), "git {args:?} failed");
+            Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+        };
+        let files = git(&["ls-tree", &self.base], "")?;
+        let tree = git(&["mktree"], &format!("{files}\n160000 commit {}\tsub\n", self.base))?;
+        let commit = git(&["commit-tree", &tree, "-p", &self.base, "-m", "Submodule"], "")?;
+        git(&["update-ref", "refs/heads/submodule", &commit], "")?;
+        self.jj(&["git", "import"]);
+        self.jj(&["new", &commit]);
+        Ok(())
+    }
+
     /// Publish this run's branch at the base commit.
     pub fn push_run_branch(&self) {
         let branch = format!("boss/{}", self.run_id);

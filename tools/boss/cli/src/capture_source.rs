@@ -123,7 +123,8 @@ impl Workspace {
         let requested = request
             .repo
             .map(|repo| {
-                repository_slug(repo).ok_or_else(|| fail(EXIT_INVALID, format!("`{repo}` is not a GitHub repository")))
+                git_utils::repo_slug::canonical_slug(repo)
+                    .ok_or_else(|| fail(EXIT_INVALID, format!("`{repo}` is not a GitHub repository")))
             })
             .transpose()?;
         let remote = self.github_remote()?;
@@ -415,40 +416,5 @@ impl Workspace {
             manifest_json,
             bytes,
         }))
-    }
-}
-
-/// Lowercase `owner/repo` from a slug or a GitHub remote URL.
-fn repository_slug(value: &str) -> Option<String> {
-    if let Some(slug) = git_utils::repo_slug::parse_github_slug(value) {
-        return Some(slug.to_ascii_lowercase());
-    }
-    let (owner, repo) = value.trim().trim_end_matches(".git").split_once('/')?;
-    let valid = |part: &str| {
-        !part.is_empty()
-            && part != "."
-            && part != ".."
-            && !part.starts_with('-')
-            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    };
-    (valid(owner) && valid(repo)).then(|| format!("{owner}/{repo}").to_ascii_lowercase())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::repository_slug;
-
-    #[test]
-    fn repository_accepts_slugs_and_github_urls_only() {
-        for value in [
-            "Acme/Widgets",
-            "git@github.com:acme/widgets.git",
-            "https://github.com/acme/widgets",
-        ] {
-            assert_eq!(repository_slug(value).as_deref(), Some("acme/widgets"), "{value}");
-        }
-        for value in ["widgets", "../widgets", "a/b/c", "https://example.com/acme/widgets"] {
-            assert_eq!(repository_slug(value), None, "{value}");
-        }
     }
 }

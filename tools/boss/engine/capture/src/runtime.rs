@@ -319,7 +319,7 @@ impl CaptureRuntime for RouterRuntime {
             .find(|item| item.name == artifact)
             .cloned()
             .ok_or_else(|| CaptureTransportError::Invalid(format!("unknown artifact {artifact}")))?;
-        if !listed.complete || listed.size > 64 * 1024 * 1024 {
+        if !crate::download::transferable(&listed) || listed.size > 64 * 1024 * 1024 {
             return Err(CaptureTransportError::Invalid(
                 "capture artifact exceeds download bounds".into(),
             ));

@@ -97,6 +97,9 @@ async fn workspace_source_sends_exactly_the_working_copy_changes() -> Result<()>
     assert_eq!(manifest["resolved"]["commit_sha"], fixture.base.as_str());
     assert_eq!(manifest["resolved"]["tree_digest"].as_str().map(str::len), Some(64));
     assert!(run.stderr.contains("uploading"), "{run:?}");
+    let digest = manifest["resolved"]["tree_digest"].as_str().unwrap();
+    let source = format!("source: base {} overlay {digest}", fixture.base);
+    assert!(run.stderr.contains(&source), "{run:?}");
 
     let mut entries = fixture.runtime.last_submission().entries;
     entries.sort();
@@ -146,6 +149,14 @@ async fn unsafe_workspace_content_is_refused_before_submission() -> Result<()> {
     let run = fixture.boss(&["capture", "--source", "workspace"]).await?;
     assert_eq!(run.code, 3, "{run:?}");
     assert!(run.stderr.contains("conflict"), "{run:?}");
+
+    fixture.check_out_submodule()?;
+    let run = fixture.boss(&["capture", "--source", "workspace"]).await?;
+    assert_eq!(run.code, 3, "{run:?}");
+    assert!(
+        run.stderr.contains("`sub`") && run.stderr.contains("submodule"),
+        "{run:?}"
+    );
 
     let outside = fixture.boss(&["capture", "--out-dir", "../elsewhere"]).await?;
     assert_eq!(outside.code, 2, "{outside:?}");
@@ -262,5 +273,60 @@ async fn ctrl_c_cancels_the_job_and_reports_cleanup() -> Result<()> {
     assert!(run.stderr.contains("cleanup complete"), "{run:?}");
     assert!(run.stderr.contains("building"), "{run:?}");
     assert_eq!(fixture.runtime.cancel_count(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_truncated_log_is_saved_and_marked_incomplete() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.runtime.set_mode(Mode::TruncatedLog);
+    let run = fixture.boss(&["capture", "--commit", &fixture.base]).await?;
+    assert_eq!(run.code, 0, "{run:?}");
+    let manifest = run.manifest()?;
+    let log = manifest_path(&manifest, "capture.log").expect("log in manifest");
+    assert_eq!(std::fs::read(log)?, b"log\n");
+    let complete = |name: &str| {
+        manifest["artifacts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|artifact| artifact["name"] == name)
+            .map(|artifact| artifact["complete"].clone())
+    };
+    assert_eq!(complete("capture.log"), Some(Value::Bool(false)));
+    assert_eq!(complete("default.png"), Some(Value::Bool(true)));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_submission_is_recorded_as_the_engine_recorded_it() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.runtime.set_mode(Mode::Refused);
+    let run = fixture.boss(&["capture", "--commit", &fixture.base]).await?;
+    assert_eq!(run.code, 6, "{run:?}");
+    assert_eq!(run.manifest()?["state"], "remote_unavailable");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wait_timeout_bounds_every_reply() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let submit = ["capture", "--commit", &fixture.base, "--wait-timeout", "1s"];
+    for (mode, code, needle) in [
+        (Mode::Queued, 6, "No local app was launched"),
+        (Mode::SilentSubmit, 8, "did not answer"),
+        (Mode::SilentWatch, 8, "stopped waiting while the job was building"),
+    ] {
+        fixture.runtime.set_mode(mode);
+        let run = fixture.boss(&submit).await?;
+        assert_eq!(run.code, code, "{mode:?}: {run:?}");
+        assert!(run.stderr.contains(needle), "{mode:?}: {run:?}");
+        let id = run.manifest()?["request_id"].as_str().unwrap().to_owned();
+        assert!(
+            run.stderr.contains(&format!("boss capture wait {id}")),
+            "{mode:?}: {run:?}"
+        );
+    }
+    assert_eq!(fixture.runtime.cancel_count(), 0);
     Ok(())
 }

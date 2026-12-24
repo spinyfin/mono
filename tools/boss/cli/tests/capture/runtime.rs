@@ -27,6 +27,16 @@ pub enum Mode {
     Unavailable,
     NotConfigured,
     OutcomeUnknown,
+    /// Succeeds, but the fleet kept only the tail of its log.
+    TruncatedLog,
+    /// The submission itself is refused because no host is reachable.
+    Refused,
+    /// Accepted and never picked up by a host.
+    Queued,
+    /// The submission is never answered.
+    SilentSubmit,
+    /// The job builds, and watching it is never answered.
+    SilentWatch,
 }
 
 /// What the engine handed to the fleet.
@@ -72,6 +82,12 @@ fn artifact(name: &str, bytes: &[u8]) -> CaptureArtifact {
         .maybe_width(image.then_some(3))
         .maybe_height(image.then_some(2))
         .build()
+}
+
+fn listed(mode: Mode, name: &str, bytes: &[u8]) -> CaptureArtifact {
+    let mut listed = artifact(name, bytes);
+    listed.complete = !(mode == Mode::TruncatedLog && name.ends_with(".log"));
+    listed
 }
 
 fn uploaded(spec: &CaptureSubmitSpec) -> Vec<(String, String)> {
@@ -150,14 +166,23 @@ impl CaptureRuntime for ScriptedCapture {
         let id = spec.request.request_uuid.clone();
         let plan = CapturePlan::decode(&spec.request.plan_json).expect("engine sends a valid plan");
         let entries = uploaded(&spec);
+        let silent = self.lock().mode == Mode::SilentSubmit;
+        if silent {
+            std::future::pending::<()>().await;
+        }
         let mut state = self.lock();
         state.submissions.push(Submission {
             plan: String::from_utf8_lossy(&spec.request.plan_json).into_owned(),
             entries,
         });
         let (job_state, phase) = match state.mode {
-            Mode::Succeed | Mode::MissingImage | Mode::Unclean => (CaptureJobState::Succeeded, None),
-            Mode::Running => (CaptureJobState::Building, None),
+            Mode::Succeed | Mode::MissingImage | Mode::Unclean | Mode::TruncatedLog => {
+                (CaptureJobState::Succeeded, None)
+            }
+            Mode::Running | Mode::SilentWatch => (CaptureJobState::Building, None),
+            Mode::Queued => (CaptureJobState::Accepted, None),
+            Mode::Refused => return Err(CaptureTransportError::RemoteUnavailable),
+            Mode::SilentSubmit => unreachable!("never answered"),
             Mode::FailPreparing => (CaptureJobState::Failed, Some("preparing")),
             Mode::FailBuilding => (CaptureJobState::Failed, Some("building")),
             Mode::FailCapturing => (CaptureJobState::Failed, Some("capturing")),
@@ -167,18 +192,26 @@ impl CaptureRuntime for ScriptedCapture {
             Mode::OutcomeUnknown => return Err(CaptureTransportError::OutcomeUnknown { request_id: id }),
         };
         let mut files = HashMap::from([("capture.log".to_owned(), b"log\n".to_vec())]);
-        if matches!(state.mode, Mode::Succeed | Mode::Unclean) {
+        if matches!(state.mode, Mode::Succeed | Mode::Unclean | Mode::TruncatedLog) {
             files.extend(plan.states.iter().map(|state| (state.output_png.clone(), png())));
         }
         let job = CaptureJobView::builder()
-            .cleanup_verified(!matches!(state.mode, Mode::Unclean | Mode::Running))
+            .cleanup_verified(!matches!(
+                state.mode,
+                Mode::Unclean | Mode::Running | Mode::Queued | Mode::SilentWatch
+            ))
             .cursor(1)
             .fallback_eligible(state.mode == Mode::Unavailable)
             .request_id(id.clone())
             .state(job_state)
             .maybe_phase(phase)
             .maybe_original_failure(phase.map(|phase| format!("{phase} broke")))
-            .artifacts(files.iter().map(|(name, bytes)| artifact(name, bytes)).collect())
+            .artifacts(
+                files
+                    .iter()
+                    .map(|(name, bytes)| listed(state.mode, name, bytes))
+                    .collect(),
+            )
             .build();
         state.jobs.insert(id, (job.clone(), files));
         Ok(job)
@@ -208,6 +241,10 @@ impl CaptureRuntime for ScriptedCapture {
         timeout: Duration,
     ) -> Result<CaptureJobView, CaptureTransportError> {
         self.watched.notify_one();
+        let silent = self.lock().mode == Mode::SilentWatch;
+        if silent {
+            std::future::pending::<()>().await;
+        }
         if self.job(request_id)?.cursor == cursor {
             tokio::time::sleep(timeout.min(Duration::from_millis(100))).await;
         }
@@ -232,6 +269,6 @@ impl CaptureRuntime for ScriptedCapture {
             .and_then(|(_, files)| files.get(name))
             .ok_or(CaptureTransportError::RemoteUnavailable)?;
         std::fs::write(dest, bytes).expect("download");
-        Ok(artifact(name, bytes))
+        Ok(listed(state.mode, name, bytes))
     }
 }

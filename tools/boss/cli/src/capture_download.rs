@@ -1,16 +1,19 @@
 //! Writes capture results into a confined directory inside the workspace.
 //!
-//! Each file arrives as `<name>.partial` and takes its real name only once its
-//! size, digest and (for images) dimensions match, so a file under its real name
-//! is always complete. Publishing never replaces a file with different content.
+//! Each file arrives under a unique `.<random>.partial` name and takes its real
+//! name only once its size, digest and (for images) dimensions match what was
+//! reported, so a file under its real name is never cut short in transfer.
+//! Publishing never replaces a file with different content.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use boss_protocol::{CaptureArtifact, FrontendEvent, FrontendRequest, MAX_CAPTURE_CHUNK_BYTES};
 use serde_json::Value;
+use tempfile::NamedTempFile;
+use uuid::Uuid;
 
 use crate::CliError;
 use crate::capture::{EXIT_CAPTURE, EXIT_INCOMPLETE, EXIT_INVALID, fail};
@@ -102,9 +105,11 @@ fn check_reusable(dir: &Path, request_ids: &[&str]) -> Result<(), CliError> {
     let marked = fs::read_to_string(dir.join(IGNORE_FILE)).is_ok_and(|content| content == IGNORE_CONTENT);
     let ours = marked
         && match read_manifest(dir) {
-            Some(manifest) => manifest["request_id"]
-                .as_str()
-                .is_some_and(|id| request_ids.contains(&id)),
+            // A local retry reuses the directory of an earlier local attempt
+            // for the same unavailable request.
+            Some(manifest) => [&manifest["request_id"], &manifest["requested"]["after_unavailable"]]
+                .into_iter()
+                .any(|id| id.as_str().is_some_and(|id| request_ids.contains(&id))),
             None => names.iter().all(|name| name == IGNORE_FILE),
         };
     if ours {
@@ -145,27 +150,53 @@ pub(crate) fn prepare(workspace: &Path, dir: &Path, request_ids: &[&str]) -> Res
     replace(dir, IGNORE_FILE, IGNORE_CONTENT.as_bytes()).map_err(io_error)
 }
 
-fn create_new(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)
-}
-
-fn remove_if_present(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
+/// A new owner-only file in `dir` that no other transfer can share. Dropping it
+/// removes it, and nothing else.
+fn temporary(dir: &Path) -> io::Result<NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(".")
+        .suffix(PARTIAL_SUFFIX)
+        .tempfile_in(dir)
 }
 
 /// Atomically write one of the files this command owns outright.
 fn replace(dir: &Path, name: &str, content: &[u8]) -> io::Result<()> {
-    let partial = dir.join(format!("{name}{PARTIAL_SUFFIX}"));
-    remove_if_present(&partial)?;
-    create_new(&partial)?.write_all(content)?;
-    fs::rename(&partial, dir.join(name))
+    let mut file = temporary(dir)?;
+    file.write_all(content)?;
+    file.persist(dir.join(name)).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// The id of an earlier local attempt at `after_unavailable` recorded in `dir`.
+pub(crate) fn previous_attempt(dir: &Path, after_unavailable: &str) -> Option<String> {
+    let manifest = read_manifest(dir)?;
+    if manifest["requested"]["after_unavailable"].as_str() != Some(after_unavailable) {
+        return None;
+    }
+    // The id becomes part of a path, so it must be one this command wrote.
+    let id = Uuid::parse_str(manifest["request_id"].as_str()?).ok()?;
+    Some(id.to_string())
+}
+
+/// Move an earlier attempt's files among `names` into `previous-<id>/`, so the
+/// retry can publish its own without overwriting or losing them.
+pub(crate) fn set_aside(dir: &Path, id: &str, names: &[String]) -> Result<(), CliError> {
+    let aside = dir.join(format!("previous-{id}"));
+    for name in names {
+        let from = dir.join(name);
+        if !fs::symlink_metadata(&from).is_ok_and(|meta| meta.is_file()) {
+            continue;
+        }
+        fs::create_dir_all(&aside)
+            .and_then(|()| fs::rename(&from, aside.join(name)))
+            .map_err(|error| {
+                fail(
+                    EXIT_INCOMPLETE,
+                    format!("cannot move {} from an earlier attempt: {error}", from.display()),
+                )
+            })?;
+    }
+    Ok(())
 }
 
 pub(crate) fn read_manifest(dir: &Path) -> Option<Value> {
@@ -179,8 +210,7 @@ pub(crate) fn write_manifest(dir: &Path, manifest: &Value) -> Result<(), CliErro
 
 /// One file being received.
 pub(crate) struct Partial {
-    file: File,
-    partial: PathBuf,
+    file: NamedTempFile,
     target: PathBuf,
 }
 
@@ -195,31 +225,26 @@ impl Partial {
         if !plain {
             return Err(fail(EXIT_INCOMPLETE, format!("unsafe artifact name `{name}`")));
         }
-        let partial = dir.join(format!("{name}{PARTIAL_SUFFIX}"));
-        let file = remove_if_present(&partial)
-            .and_then(|()| create_new(&partial))
-            .map_err(|error| fail(EXIT_INCOMPLETE, format!("cannot create {}: {error}", partial.display())))?;
-        Ok(Self {
-            file,
-            partial,
-            target: dir.join(name),
-        })
+        let target = dir.join(name);
+        let file = temporary(dir)
+            .map_err(|error| fail(EXIT_INCOMPLETE, format!("cannot create {}: {error}", target.display())))?;
+        Ok(Self { file, target })
     }
 
     pub(crate) fn write(&mut self, bytes: &[u8]) -> Result<(), CliError> {
         self.file.write_all(bytes).map_err(|error| {
             fail(
                 EXIT_INCOMPLETE,
-                format!("cannot write {}: {error}", self.partial.display()),
+                format!("cannot write {}: {error}", self.file.path().display()),
             )
         })
     }
 
     /// Verify what reached disk against `expected`, then give it its name.
     pub(crate) fn publish(self, expected: &CaptureArtifact) -> Result<Published, CliError> {
-        let (partial, target) = (&self.partial, &self.target);
+        let (partial, target) = (self.file.path(), &self.target);
         let io_error = |error: io::Error| fail(EXIT_INCOMPLETE, format!("cannot save {}: {error}", target.display()));
-        self.file.sync_all().map_err(io_error)?;
+        self.file.as_file().sync_all().map_err(io_error)?;
         let bytes = fs::read(partial).map_err(io_error)?;
         let reject = |code: u8, why: &str| fail(code, format!("{}: {why}", expected.name));
         if bytes.len() as u64 != expected.size || capture_protocol::sha256_hex(&bytes) != expected.sha256 {
@@ -229,7 +254,7 @@ impl Partial {
             ));
         }
         let dimensions = if expected.name.ends_with(".png") || expected.media_type.as_deref() == Some("image/png") {
-            let Some((width, height)) = png_dimensions(&bytes) else {
+            let Some((width, height)) = capture_protocol::png_dimensions(&bytes) else {
                 return Err(reject(EXIT_CAPTURE, "not a PNG image"));
             };
             if expected.width.is_some_and(|w| w != width) || expected.height.is_some_and(|h| h != height) {
@@ -263,24 +288,7 @@ impl Partial {
     }
 }
 
-impl Drop for Partial {
-    /// Nothing resumes a transfer, so the partial file never outlives it.
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.partial);
-    }
-}
-
-fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    let header: &[u8; 24] = bytes.first_chunk()?;
-    if header[..8] != *b"\x89PNG\r\n\x1a\n" || header[12..16] != *b"IHDR" {
-        return None;
-    }
-    let number = |at: usize| u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]);
-    let (width, height) = (number(16), number(20));
-    (width > 0 && height > 0).then_some((width, height))
-}
-
-/// Download one complete artifact through the engine, saving it as `save_as`.
+/// Download one listed artifact through the engine, saving it as `save_as`.
 pub(crate) async fn fetch(
     client: &mut WorkerClient,
     run_id: &str,
@@ -371,12 +379,14 @@ mod tests {
         drop(partial);
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
         // A killed process leaves its partial file behind.
-        fs::write(temp.path().join("a.png.partial"), "half").unwrap();
+        let stale = temp.path().join("a.png.partial");
+        fs::write(&stale, "half").unwrap();
 
         let published = receive(temp.path(), &expected, &content).unwrap();
         assert_eq!(published.dimensions, Some((4, 3)));
         assert_eq!(fs::read(published.path).unwrap(), content);
-        assert!(!temp.path().join("a.png.partial").exists());
+        // It may not be ours, so it is left alone.
+        assert_eq!(fs::read_to_string(stale).unwrap(), "half");
     }
 
     #[test]
@@ -393,6 +403,47 @@ mod tests {
         assert!(receive(temp.path(), &wider, &content).is_err());
         assert!(receive(temp.path(), &artifact("b.png", b"text"), b"text").is_err());
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn overlapping_transfers_of_one_name_do_not_clobber_each_other() {
+        let temp = tempfile::tempdir().unwrap();
+        let content = png(4, 3);
+        let expected = artifact("a.png", &content);
+        let mut first = Partial::begin(temp.path(), "a.png").unwrap();
+        let mut second = Partial::begin(temp.path(), "a.png").unwrap();
+        first.write(&content[..10]).unwrap();
+        second.write(&content[..5]).unwrap();
+        first.write(&content[10..]).unwrap();
+        first.publish(&expected).unwrap();
+        second.write(&content[5..]).unwrap();
+        second.publish(&expected).unwrap();
+        assert_eq!(fs::read(temp.path().join("a.png")).unwrap(), content);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_local_retry_reuses_the_directory_and_keeps_the_earlier_attempt() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = fs::canonicalize(temp.path()).unwrap();
+        let dir = workspace.join("out");
+        let (unavailable, earlier) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+        prepare(&workspace, &dir, &[&earlier, &unavailable]).unwrap();
+        let manifest = serde_json::json!({
+            "request_id": earlier,
+            "requested": {"after_unavailable": unavailable},
+        });
+        write_manifest(&dir, &manifest).unwrap();
+        fs::write(dir.join("runner.log"), "first").unwrap();
+
+        let retry = Uuid::new_v4().to_string();
+        check_reusable(&dir, &[&retry, &unavailable]).unwrap();
+        assert!(check_reusable(&dir, &[&retry]).is_err());
+        let previous = previous_attempt(&dir, &unavailable).unwrap();
+        set_aside(&dir, &previous, &["runner.log".to_owned(), "default.png".to_owned()]).unwrap();
+        assert!(!dir.join("runner.log").exists());
+        let kept = dir.join(format!("previous-{earlier}")).join("runner.log");
+        assert_eq!(fs::read_to_string(kept).unwrap(), "first");
     }
 
     #[test]
