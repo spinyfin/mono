@@ -296,12 +296,10 @@ struct WorkCardStatusPopoverContent: View {
             if let showRunning = Self.showRunningRevisionAction(status: status, handlers: mergeActions) {
                 Button("Show running revision", action: showRunning)
             }
-            if status.id == .revision, !status.waitBlockers.isEmpty {
+            if !status.waitBlockers.isEmpty {
                 WorkCardWaitBlockersView(blockers: status.waitBlockers, onReveal: onRevealWaitBlocker)
             }
-            let waitBlockerURLs = status.id == .revision
-                ? Set(status.waitBlockers.compactMap(\.prURL))
-                : Set<String>()
+            let waitBlockerURLs = Set(status.waitBlockers.compactMap(\.prURL))
             ForEach(status.blockerLinks.filter { !waitBlockerURLs.contains($0.url.absoluteString) }, id: \.url) { blocker in
                 Link(blocker.name, destination: blocker.url)
             }

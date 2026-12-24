@@ -8,7 +8,7 @@ enum WaitBlockerComponentScene {
     static let scene = ComponentCaptureScene(
         name: "wait-blocker-popover",
         summary: "Revision and merge popovers waiting on another item's PR",
-        defaultSize: CGSize(width: 720, height: 340),
+        defaultSize: CGSize(width: 720, height: 460),
         states: ["extra-change", "ci-running", "merge-queue", "multiple", "chain"],
         makeView: { context in
             AnyView(makeView(state: context.state ?? "extra-change", size: context.size))
@@ -44,6 +44,7 @@ enum WaitBlockerComponentScene {
                     popoverBox {
                         WorkCardStatusPopoverContent(
                             status: mergeStatus,
+                            onRevealWaitBlocker: { _ in },
                             mergeActions: WorkMergeActionHandlers(openRevision: {})
                         )
                     }
@@ -99,13 +100,15 @@ enum WaitBlockerComponentScene {
                 tone: "pending",
                 summary: "Waiting for mono#5437 to merge",
                 nextStep: "Nothing is needed from you.",
+                detail: "Via: Fix review findings",
                 blockers: [blocker],
                 nextActor: "external"
             )
             task.mergePopoverStatus = WorkMergePopoverStatus(
-                summary: "Merge: changes need attention",
-                detail: "Waiting for mono#5437 to merge",
-                tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "open_revision"
+                summary: "Merge: waiting on another change",
+                detail: "Waiting for mono#5437 to merge\nVia: Fix review findings",
+                tone: "attention", nextActor: "human", nextStep: "Nothing is needed from you.", action: "open_revision",
+                blockers: [blocker]
             )
             return ("Waiting on another PR (CI running)", task)
 
@@ -121,13 +124,15 @@ enum WaitBlockerComponentScene {
                 tone: "pending",
                 summary: "Waiting for mono#5438 to merge",
                 nextStep: "Nothing is needed from you.",
+                detail: "Via: Fix review findings",
                 blockers: [blocker],
                 nextActor: "external"
             )
             task.mergePopoverStatus = WorkMergePopoverStatus(
-                summary: "Merge: changes need attention",
-                detail: "Waiting for mono#5438 to merge",
-                tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "open_revision"
+                summary: "Merge: waiting on another change",
+                detail: "Waiting for mono#5438 to merge\nVia: Fix review findings",
+                tone: "attention", nextActor: "human", nextStep: "Nothing is needed from you.", action: "open_revision",
+                blockers: [blocker]
             )
             return ("Waiting on another PR (in merge queue)", task)
 
@@ -149,13 +154,15 @@ enum WaitBlockerComponentScene {
                 tone: "pending",
                 summary: "Waiting for mono#4339 and mono#4340 to merge",
                 nextStep: "Your move, on mono#4339: press Merge.",
+                detail: "Via: Fix review findings",
                 blockers: [first, second],
                 nextActor: "human"
             )
             task.mergePopoverStatus = WorkMergePopoverStatus(
                 summary: "Merge: changes need attention",
-                detail: "Waiting for mono#4339 and mono#4340 to merge\nYour move, on mono#4339: press Merge.",
-                tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "open_revision"
+                detail: "Waiting for mono#4339 and mono#4340 to merge\nYour move, on mono#4339: press Merge.\nVia: Fix review findings",
+                tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "open_revision",
+                blockers: [first, second]
             )
             return ("Waiting on two prerequisites", task)
 
@@ -184,7 +191,8 @@ enum WaitBlockerComponentScene {
             task.mergePopoverStatus = WorkMergePopoverStatus(
                 summary: "Merge: changes need attention",
                 detail: "Waiting for mono#4339 to merge\nYour move, on that card: press Merge.\nVia: Fix review findings",
-                tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "open_revision"
+                tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "open_revision",
+                blockers: [root]
             )
             return ("Waiting on a chain of waits", task)
 
@@ -200,13 +208,15 @@ enum WaitBlockerComponentScene {
                 tone: "pending",
                 summary: "Waiting for mono#5436 to merge",
                 nextStep: "Your move, on that card: review its extra change and press Merge again.",
+                detail: "Via: Fix review findings",
                 blockers: [blocker],
                 nextActor: "human"
             )
             task.mergePopoverStatus = WorkMergePopoverStatus(
                 summary: "Merge: changes need attention",
-                detail: "Waiting for mono#5436 to merge\nYour move, on that card: review its extra change and press Merge again.",
-                tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "open_revision"
+                detail: "Waiting for mono#5436 to merge\nYour move, on that card: review its extra change and press Merge again.\nVia: Fix review findings",
+                tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "open_revision",
+                blockers: [blocker]
             )
             return ("Waiting on mono#5436 (extra change outside scope)", task)
         }

@@ -160,7 +160,7 @@ fn three_level_chain_ending_at_mergeable_pr_is_your_move() {
     assert_eq!(rt.dispatch_wait_reason.as_deref(), Some("revision_pending"));
     assert_eq!(
         rt.dispatch_wait_label.as_deref(),
-        Some("Waiting for mono#4339 to merge")
+        Some("Waiting for mono#4339 to merge. Your move, on that card: press Merge.")
     );
     assert_eq!(rt.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     let blocker = rt.dispatch_wait_blocker.as_ref().expect("root blocker");
@@ -1130,6 +1130,7 @@ fn extra_change_outside_scope_uses_short_headline_and_shared_merge_popover_copy(
     );
     assert!(!merge_popover.detail.contains("Answered · waits for"));
     assert!(!merge_popover.detail.contains("this PR"));
+    assert_eq!(merge_popover.blockers, rev_status.blockers);
 }
 
 #[test]
@@ -1186,6 +1187,9 @@ fn waiting_on_ci_running_and_merge_queue_say_nothing_needed_from_you() {
             .as_ref()
             .expect("merge popover");
         assert_eq!(merge_popover.detail, "Waiting for mono#5437 to merge\nVia: Follow-up");
+        assert_eq!(merge_popover.summary, "Merge: waiting on another change");
+        assert_eq!(merge_popover.next_step.as_deref(), Some("Nothing is needed from you."));
+        assert_eq!(merge_popover.blockers, rev_status.blockers);
     }
 }
 
@@ -1268,6 +1272,72 @@ fn two_prerequisites_with_one_needing_you_names_that_card() {
     );
     assert!(blocked.detail.is_none(), "detail={:?}", blocked.detail);
     assert_eq!(blocked.blockers.len(), 2);
+}
+
+#[test]
+fn merge_popover_with_two_prerequisites_needing_you_lists_both() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root two human");
+    let parent = chore(&db, &product_id, "Downstream PR");
+    set_in_review(
+        &db,
+        &parent.id,
+        "https://github.com/spinyfin/mono/pull/5490",
+        "success",
+        "mergeable",
+    );
+    let rev = revision(&db, &parent.id, "Follow-up");
+    for (title, number) in [("Add parser support", 4339), ("Add type checker", 4340)] {
+        let dep = chore(&db, &product_id, title);
+        let url = format!("https://github.com/spinyfin/mono/pull/{number}");
+        set_in_review(&db, &dep.id, &url, "success", "mergeable");
+        block_on(&db, &rev.id, &dep.id);
+    }
+
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let popover = card(&tree, &parent.id)
+        .merge_popover_status
+        .as_ref()
+        .expect("merge popover");
+    assert!(
+        popover
+            .detail
+            .contains("Your move on those cards: review each item below."),
+        "{}",
+        popover.detail
+    );
+    let mut titles: Vec<&str> = popover.blockers.iter().map(|b| b.title.as_str()).collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["Add parser support", "Add type checker"]);
+}
+
+#[test]
+fn a_parked_blocker_says_to_unpark_it() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let product_id = product(&db, "Wait root parked");
+    let dep = chore(&db, &product_id, "Parked PR");
+    let dep_pr = "https://github.com/spinyfin/mono/pull/5491";
+    set_in_review(&db, &dep.id, dep_pr, "success", "mergeable");
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO merge_intents (id, work_item_id, pr_url, status, reason, created_at)
+             VALUES ('intent_5491', ?1, ?2, 'invalidated', 'parked', '1')",
+            rusqlite::params![dep.id, dep_pr],
+        )
+        .unwrap();
+    let waiting = chore(&db, &product_id, "Waiting on parked PR");
+    block_on(&db, &waiting.id, &dep.id);
+
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let blocked = card(&tree, &waiting.id)
+        .blocked_status_summary
+        .as_ref()
+        .expect("blocked summary");
+    assert_eq!(
+        blocked.next_step.as_deref(),
+        Some("Your move, on that card: unpark it and merge again when it is ready.")
+    );
 }
 
 #[test]

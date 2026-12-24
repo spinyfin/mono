@@ -113,6 +113,13 @@ struct WaitBlockerRef: Hashable {
         )
     }
 
+    var titleWithState: String {
+        var line = title
+        if let prLabel, !prLabel.isEmpty { line = "\(prLabel) \(title)" }
+        guard let stateLabel, !stateLabel.isEmpty else { return line }
+        return "\(line) — \(stateLabel)"
+    }
+
     var shortTarget: String {
         if let pr = prLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !pr.isEmpty {
             return pr

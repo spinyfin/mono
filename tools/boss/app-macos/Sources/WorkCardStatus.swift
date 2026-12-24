@@ -686,6 +686,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         result.requestMerge = status.requestMerge
         result.nextStep = status.nextStep
         result.waitsOnPerson = status.nextActor == "human"
+        result.waitBlockers = status.blockers
         result.mergeAction = status.action.flatMap(WorkMergePopoverAction.init(rawValue:))
             ?? (status.requestMerge ? .requestMerge : nil)
         result.retryConflictFix = status.retryConflictFix
@@ -824,9 +825,6 @@ struct WorkCardStatus: Equatable, Identifiable {
                 RevisionPopoverDiagnostics.reportUnknownRevisionBlock(task: task, pr: pr, hasEngineSummary: true)
             }
             let summary = "Revision: \(engineStatus.summary)"
-            let suppressesAnswered = !engineStatus.blockers.isEmpty
-                || engineStatus.summary.hasPrefix("Waiting for ")
-                || engineStatus.summary.hasPrefix("Wait cycle:")
             let detailLines = (engineStatus.detail ?? "")
                 .split(separator: "\n")
                 .map(String.init)
@@ -834,7 +832,6 @@ struct WorkCardStatus: Equatable, Identifiable {
                     !line.isEmpty
                         && line != summary
                         && line != engineStatus.summary
-                        && !(suppressesAnswered && line.hasPrefix(WorkBlockedBadge.answeredWaitingPrefix))
                 }
             var result = Self(
                 id: .revision,

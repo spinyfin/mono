@@ -393,24 +393,7 @@ pub(crate) fn waiting_dependency_wait_label(blocker: &DispatchWaitBlocker) -> Op
     ))
 }
 
-/// One detail line. A blocker from another product already carries its slug and
-/// short id in the title, so it gets no second short-id prefix.
-fn format_blocker_line(blocker: &WaitBlockerRef, reader_product_id: &str) -> String {
-    let state = blocker.state_label.as_deref().unwrap_or(&blocker.status);
-    match blocker.pr_label.as_deref() {
-        Some(pr) => format!("{} — {pr} ({state})", blocker.title),
-        None => match blocker.short_id.filter(|_| blocker.product_id == reader_product_id) {
-            Some(n) => {
-                let prefix = if blocker.kind == "project" { 'P' } else { 'T' };
-                format!("{prefix}{n}: {} ({state})", blocker.title)
-            }
-            None => format!("{} ({state})", blocker.title),
-        },
-    }
-}
-
 fn format_dependency_summary(
-    reader_product_id: &str,
     blockers: Vec<WaitBlockerRef>,
     blocked_detail: Option<&str>,
     missing_ids: &[String],
@@ -506,22 +489,12 @@ fn format_dependency_summary(
         format!("Waiting for {first_name} and {rest} other {noun} (dependency)")
     };
 
-    let mut detail_lines: Vec<String> = blockers
-        .iter()
-        .map(|blocker| format_blocker_line(blocker, reader_product_id))
-        .collect();
-    if let Some(note) = detail_note
-        && !note.starts_with(crate::prerequisite_question::ANSWERED_WAITING_DETAIL_PREFIX)
-        && !detail_lines.iter().any(|line| line == note)
-        && note != summary
-    {
-        detail_lines.push(note.to_owned());
-    }
-    let detail = if detail_lines.is_empty() {
-        None
-    } else {
-        Some(detail_lines.join("\n"))
-    };
+    // Each blocker's title and state reach the reader through `blockers`, so
+    // detail carries only what they do not say.
+    let detail = detail_note
+        .filter(|note| !note.starts_with(crate::prerequisite_question::ANSWERED_WAITING_DETAIL_PREFIX))
+        .filter(|note| *note != summary)
+        .map(str::to_owned);
 
     StatusReasonSummary::builder()
         .tone("pending")
@@ -709,7 +682,6 @@ fn classify_blocked_task(
                 log_unknown_block_reason(task, runtime, "dependency_without_prereqs");
             }
             format_dependency_summary(
-                &task.product_id,
                 blockers,
                 detail.as_deref(),
                 &missing_ids,
@@ -905,7 +877,6 @@ fn summarize_open_revisions(
                     .cloned()
                     .collect();
                 return format_dependency_summary(
-                    &rev.product_id,
                     blockers,
                     None,
                     &missing,
@@ -945,12 +916,10 @@ fn summarize_open_revisions(
                 "progress"
             };
             let mut blockers = Vec::new();
-            let mut detail = None;
             if let Some(blocker) = rt.dispatch_wait_blocker.as_ref()
                 && let Some(row) = blocker_rows.get(blocker.work_item_id.as_str())
             {
                 let b_ref = row.to_ref(&rev.product_id);
-                detail = Some(format_blocker_line(&b_ref, &rev.product_id));
                 blockers.push(b_ref);
             }
             return StatusReasonSummary::builder()
@@ -962,7 +931,6 @@ fn summarize_open_revisions(
                         .unwrap_or_else(|| actor_for_wait_reason(reason).to_owned()),
                 )
                 .dispatch_wait_reason(reason)
-                .maybe_detail(detail)
                 .blockers(blockers)
                 .wait_chain(rt.wait_chain.clone())
                 .build();

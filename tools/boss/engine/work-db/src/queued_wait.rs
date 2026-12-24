@@ -100,7 +100,7 @@ impl DispatchWait {
         if resolved.is_empty() {
             return;
         }
-        let caption = resolved.caption();
+        let caption = resolved.caption_with_action();
         if caption.is_empty() {
             return;
         }

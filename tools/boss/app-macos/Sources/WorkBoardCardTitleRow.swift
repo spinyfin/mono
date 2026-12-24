@@ -37,7 +37,7 @@ struct WorkBoardCardTitleRowSlice: Equatable {
             // Keep titles, PR state, and the full engine explanation behind
             // the click; arbitrary prerequisite names can be paragraphs long.
             self.blockedBy = snapshot.reviewCardSummary ?? summary.summary
-            self.blockedByDetails = [summary.summary, summary.detail].compactMap { $0 }.joined(separator: "\n\n")
+            self.blockedByDetails = Self.explanation(of: summary)
             self.blockedByLinkURL = summary.parsedLinkURL
             self.blockedByLinkLabel = summary.linkLabel
         } else if let blockedBy = snapshot.blockedBy, !blockedBy.isEmpty {
@@ -53,6 +53,20 @@ struct WorkBoardCardTitleRowSlice: Equatable {
         }
         self.hasTagChips = snapshot.hasTagChips
         self.tags = snapshot.tags
+    }
+
+    /// Popover text for an engine summary: the next step, then every blocker
+    /// it can refer to, then the remaining detail.
+    private static func explanation(of summary: StatusReasonSummary) -> String {
+        // A summary that already names a blocker keeps its own wording.
+        let blockers = summary.blockers
+            .filter { !summary.summary.contains($0.title) }
+            .map(\.titleWithState)
+            .joined(separator: "\n")
+        return [summary.summary, summary.nextStep, blockers, summary.detail]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
     }
 }
 

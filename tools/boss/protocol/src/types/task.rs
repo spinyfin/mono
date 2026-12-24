@@ -124,6 +124,11 @@ pub struct MergePopoverStatus {
     pub repair_review: Option<super::MergeRepairReview>,
     pub summary: String,
     pub detail: String,
+    /// Cards the merge is waiting on, when `detail` or `next_step` refers to
+    /// them. Clients render each with its title, state and actions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub blockers: Vec<super::WaitBlockerRef>,
     /// Presentation tone: neutral, progress, pending (needs action), attention, or good.
     pub tone: String,
     /// Who moves the merge forward from here: one of the `NEXT_ACTOR_*`

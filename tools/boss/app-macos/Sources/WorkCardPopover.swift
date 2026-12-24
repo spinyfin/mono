@@ -309,6 +309,9 @@ struct WorkCardPopoverView: View {
         if task.status == "blocked" {
             if let summary = task.blockedStatusSummary {
                 metadataRow("Blocked reason", value: summary.summary)
+                if let nextStep = summary.nextStep, !nextStep.isEmpty {
+                    metadataRow("Next step", value: nextStep)
+                }
                 if let detail = summary.detail, !detail.isEmpty, detail != summary.summary {
                     metadataRow("Blocked detail", value: detail)
                 }
@@ -322,9 +325,7 @@ struct WorkCardPopoverView: View {
                     }
                 }
                 ForEach(summary.blockers, id: \.workItemID) { blocker in
-                    if let prURL = blocker.prURL, !prURL.isEmpty {
-                        metadataBlockerPRRow(blocker: blocker, prURL: prURL)
-                    }
+                    metadataBlockerRows(blocker)
                 }
             } else if let reason = task.blockedReason, !reason.isEmpty {
                 metadataRow(
@@ -398,10 +399,20 @@ struct WorkCardPopoverView: View {
                 }
             }
             ForEach(revStatus.blockers, id: \.workItemID) { blocker in
-                if let prURL = blocker.prURL, !prURL.isEmpty {
-                    metadataBlockerPRRow(blocker: blocker, prURL: prURL)
-                }
+                metadataBlockerRows(blocker)
             }
+        }
+    }
+
+    /// Names one blocker and its state; the state sits on the PR row when
+    /// there is a PR.
+    @ViewBuilder
+    private func metadataBlockerRows(_ blocker: WaitBlockerRef) -> some View {
+        if let prURL = blocker.prURL, !prURL.isEmpty {
+            metadataRow("Waiting on", value: blocker.title)
+            metadataBlockerPRRow(blocker: blocker, prURL: prURL)
+        } else {
+            metadataRow("Waiting on", value: blocker.titleWithState)
         }
     }
 
