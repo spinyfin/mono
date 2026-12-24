@@ -33,6 +33,9 @@ final class NavigatorPerformanceLayoutQueueTests: NavigatorPerformanceFixture {
         model.setNavigatorSection(.working, expanded: false)
         model.setNavigatorSection(.needsAttention, expanded: true)
         try await settle(model, host)
+        // Every limit below is an upper bound, so rows must be on screen.
+        let mounted = NavigatorWorkCounters.shared.drain()
+        XCTAssertGreaterThan(mounted[.rowBody, default: 0], 0, "Red-state rows must be mounted")
 
         let redRows = model.navigatorSections.first { $0.section == .needsAttention }?.rows ?? []
         XCTAssertGreaterThanOrEqual(redRows.count, 6)
@@ -41,6 +44,7 @@ final class NavigatorPerformanceLayoutQueueTests: NavigatorPerformanceFixture {
         })
         XCTAssertFalse(stall.hasLeaked, "The utility queue must stay stalled for the whole measurement")
         assertNothingRescanned(selection, "stalled_queue_select")
+        XCTAssertGreaterThan(selection[.rowComparison, default: 0], 0, "Rows must be compared with == while stalled")
         // One select changes the old and new row and the detail pane, nothing else.
         XCTAssertLessThanOrEqual(selection[.rowBody, default: 0], 2)
         XCTAssertLessThanOrEqual(selection[.detailBody, default: 0], 2)
