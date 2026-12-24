@@ -529,8 +529,10 @@ independent of `bedrock_concurrency_cap`:
     `<mixed>`, `<synthetic>`, or unknown model id)
   - A current-month launched run with no recorded tokens, incomplete token
     classes, or `usage_unavailable` set (in progress or finished)
-    Pre-start runs that never launched (`work_executions.started_at IS NULL`, no
-    transcript, failed/cancelled, and no tokens) count as `$0`.
+    A run recorded as never having reached its provider
+    (`work_runs.provider_never_reached`), with no transcript and no tokens,
+    counts as `$0`. A run without that record is treated as possibly launched,
+    including unmeasured runs from before the record existed.
 - **Live conditions and visibility.** Settings → Engine → Driver Traffic,
   `bossctl dispatch traffic-split`, and `bossctl dispatch bedrock-budget` show
   month-to-date spend, the limit, and held state. Live conditions emit

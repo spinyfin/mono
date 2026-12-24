@@ -1186,7 +1186,6 @@ impl HostAdapter for SshHostAdapter {
         )
         .await?;
         if let Some(reason) = review_deferral {
-            never_reached.disarm();
             return Ok(self.deferred_review_outcome(execution, reason));
         }
         let remote_socket = remote_events_socket_path(&run_id);

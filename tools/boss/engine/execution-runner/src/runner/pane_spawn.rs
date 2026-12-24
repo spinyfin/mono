@@ -1250,7 +1250,6 @@ impl ExecutionRunner for PaneSpawnRunner {
                 reason = %reason,
                 "pr_review execution deferred before spawn"
             );
-            never_reached.disarm();
             return Ok(RunOutcome {
                 wait_state: RunWaitState::Deferred,
                 result_summary: Some(format!("Review deferred: {reason}")),

@@ -12,8 +12,10 @@
 //!   timestamp errors, unpriced Bedrock models, partial token records,
 //!   `usage_unavailable`, or any current-month launched run with no recorded
 //!   tokens all hold new Bedrock launches with an explicit reason.
-//! - Pre-start runs that never launched (`work_executions.started_at IS NULL`,
-//!   no transcript, failed/cancelled, and no tokens) count as zero.
+//! - Runs recorded as never having reached their provider
+//!   (`work_runs.provider_never_reached`), with no transcript and no tokens,
+//!   count as zero. Nothing else does: an execution's `started_at` is set before
+//!   the worker launches and cleared by retries, so it is not evidence.
 //!
 //! Month-boundary attribution uses `bedrock_monthly_usage(run_id, month_key)`
 //! recorded on each `set_run_cost_snapshot` update in the host's local time
@@ -627,7 +629,7 @@ struct RunAuditRow {
     transcript_path: Option<String>,
     model: Option<String>,
     exec_model: Option<String>,
-    exec_started_at: Option<String>,
+    provider_never_reached: bool,
     created_at: String,
     started_at: Option<String>,
     finished_at: Option<String>,
@@ -744,7 +746,7 @@ fn evaluate_inner(
 
     let audit_rows: Vec<RunAuditRow> = {
         let mut stmt = conn.prepare(
-            "SELECT wr.id, wr.execution_id, wr.status, wr.transcript_path, wr.model, we.model, we.started_at,
+            "SELECT wr.id, wr.execution_id, wr.status, wr.transcript_path, wr.model, we.model, wr.provider_never_reached,
                     wr.created_at, wr.started_at, wr.finished_at, wr.usage_updated_at,
                     wr.usage_unavailable, wr.input_tokens, wr.output_tokens,
                     wr.cache_creation_tokens, wr.cache_read_tokens,
@@ -763,7 +765,7 @@ fn evaluate_inner(
                 transcript_path: r.get(3)?,
                 model: r.get(4)?,
                 exec_model: r.get(5)?,
-                exec_started_at: r.get(6)?,
+                provider_never_reached: r.get(6)?,
                 created_at: r.get(7)?,
                 started_at: r.get(8)?,
                 finished_at: r.get(9)?,
@@ -785,9 +787,8 @@ fn evaluate_inner(
         let has_any_tokens =
             row.input.is_some() || row.output.is_some() || row.cache_creation.is_some() || row.cache_read.is_some();
         let all_tokens = TokenCounts::from_options(row.input, row.output, row.cache_creation, row.cache_read);
-        let never_launched = row.exec_started_at.is_none()
+        let never_launched = row.provider_never_reached
             && non_empty(row.transcript_path.as_deref()).is_none()
-            && matches!(row.status.as_str(), "failed" | "cancelled")
             && !has_any_tokens
             && !row.has_monthly_rows;
         if never_launched {
@@ -1986,6 +1987,87 @@ mod tests {
             .cache_creation_tokens(0)
             .cache_read_tokens(0)
             .build()
+    }
+
+    #[test]
+    fn a_spawn_that_fails_before_launch_leaves_bedrock_eligible() {
+        let (_dir, db) = test_support::open_db();
+        let product = test_support::create_test_product(&db);
+        let execution_id = bedrock_exec(&db, &product.id, "spawn fails");
+        let run_id = start_bedrock_run(&db, &execution_id);
+        // The spawn path holds this guard; returning early drops it armed.
+        drop(crate::ProviderNeverReachedOnDrop::new(&db, &execution_id));
+        fail_run(&db, &execution_id, &run_id);
+
+        let status = db.bedrock_monthly_budget_status().unwrap();
+        assert_eq!(status.unmeasured_runs, 0);
+        assert!(!status.held, "{status:?}");
+        let next = bedrock_exec(&db, &product.id, "next");
+        assert!(db.refresh_execution_driver_decision(&next).is_ok());
+    }
+
+    #[test]
+    fn a_pre_start_failure_after_a_measured_session_leaves_bedrock_eligible() {
+        let (_dir, db) = test_support::open_db();
+        let product = test_support::create_test_product(&db);
+        let execution_id = bedrock_exec(&db, &product.id, "restarted");
+        let session = start_bedrock_run(&db, &execution_id);
+        db.set_run_cost_snapshot(&execution_id, snapshot(ERGO_GLOBAL, 1000))
+            .unwrap();
+        db.finish_execution_run(
+            boss_protocol::FinishExecutionRunInput::builder()
+                .execution_id(&execution_id)
+                .run_id(&session)
+                .execution_status(boss_protocol::ExecutionStatus::WaitingHuman)
+                .run_status("completed")
+                .build(),
+        )
+        .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'ready', finished_at = NULL WHERE id = ?1",
+                [&execution_id],
+            )
+            .unwrap();
+        db.record_pre_start_failure(&execution_id, "agent-bedrock", None, "cube lease failed", &[])
+            .unwrap();
+
+        let status = db.bedrock_monthly_budget_status().unwrap();
+        assert_eq!(status.unmeasured_runs, 0);
+        assert!(!status.held, "{status:?}");
+    }
+
+    #[test]
+    fn an_unmarked_unmeasured_run_still_holds_when_the_execution_start_time_is_cleared() {
+        let (_dir, db) = test_support::open_db();
+        let product = test_support::create_test_product(&db);
+        let execution_id = bedrock_exec(&db, &product.id, "worker may exist");
+        let run_id = start_bedrock_run(&db, &execution_id);
+        fail_run(&db, &execution_id, &run_id);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET started_at = NULL WHERE id = ?1",
+                [&execution_id],
+            )
+            .unwrap();
+
+        let status = db.bedrock_monthly_budget_status().unwrap();
+        assert_eq!(status.unmeasured_runs, 1);
+        assert!(status.held, "{status:?}");
+    }
+
+    fn fail_run(db: &WorkDb, execution_id: &str, run_id: &str) {
+        db.finish_execution_run(
+            boss_protocol::FinishExecutionRunInput::builder()
+                .execution_id(execution_id)
+                .run_id(run_id)
+                .execution_status(boss_protocol::ExecutionStatus::Failed)
+                .run_status("failed")
+                .build(),
+        )
+        .unwrap();
     }
 
     #[test]
