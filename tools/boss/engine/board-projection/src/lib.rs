@@ -7,6 +7,10 @@
 use boss_protocol::{Task, TaskKind, TaskRuntime, WorkTree};
 use std::collections::{BTreeSet, HashMap};
 
+mod navigator_ring;
+
+pub use navigator_ring::{CatchUpPlan, NavigatorDeltaEntry, NavigatorDeltaRing, NavigatorResetReason};
+
 pub const MAX_AFFECTED: usize = 256;
 pub const MAX_CARDS: usize = 16_384;
 

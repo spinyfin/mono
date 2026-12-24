@@ -262,6 +262,8 @@ pub struct NavigatorActivityRef {
     pub task_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
 }
 
 /// An actionable reference the row's detail view offers.
@@ -333,6 +335,7 @@ mod tests {
             execution_id: "exec_1".into(),
             task_id: "task_root".into(),
             run_id: Some("run_1".into()),
+            started_at: None,
         };
         let root = NavigatorRoot::builder()
             .actions(vec![

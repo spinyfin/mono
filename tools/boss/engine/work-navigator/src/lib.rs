@@ -73,6 +73,7 @@ pub struct ActivityRef {
     pub task_id: String,
     pub execution_id: String,
     pub run_id: Option<String>,
+    pub started_at: Timestamp,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
