@@ -96,6 +96,7 @@ boss-metrics = { path = "../../metrics" }
 boss-engine-planner-validation = { path = "../../planner-validation" }
 boss-pr-review = { path = "../../pr-review" }
 boss-pr-template = { path = "../../pr-template" }
+boss-engine-pr-publication = { path = "../../pr-publication" }
 boss-review-guide = { path = "../../review-guide" }
 boss-review-guide-workspace = { path = "../../review-guide-workspace" }
 boss-engine-recovery = { path = "../../recovery" }

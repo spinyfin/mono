@@ -926,6 +926,202 @@ async fn default_cube_pr_create_output_announces_the_published_head() {
     );
 }
 
+struct CompletionHeadVerifier {
+    head_ref: std::sync::Mutex<Option<String>>,
+    oid: std::sync::Mutex<String>,
+}
+
+impl CompletionHeadVerifier {
+    fn new(oid: &str) -> Self {
+        Self {
+            head_ref: std::sync::Mutex::new(None),
+            oid: std::sync::Mutex::new(oid.to_owned()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl boss_engine_completion::BranchVerifier for CompletionHeadVerifier {
+    async fn fetch_pr_head_ref(&self, _repo_slug: &str, _pr_number: u64) -> anyhow::Result<String> {
+        self.head_ref
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("head ref not configured"))
+    }
+    async fn fetch_pr_head_oid(&self, _: &str, _: u64) -> anyhow::Result<String> {
+        Ok(self.oid.lock().unwrap().clone())
+    }
+    async fn fetch_pr_head_oid_fresh(&self, _: &str, _: u64) -> anyhow::Result<String> {
+        Ok(self.oid.lock().unwrap().clone())
+    }
+    async fn fetch_diff_line_count(&self, _: &str, _: &str, _: &str) -> anyhow::Result<u64> {
+        Ok(999)
+    }
+    async fn fetch_pr_base_ref(&self, _: &str, _: u64) -> anyhow::Result<String> {
+        Ok("main".into())
+    }
+    async fn fetch_diff_signature(&self, _: &str, _: &str, _: &str) -> anyhow::Result<String> {
+        Ok("sig".into())
+    }
+    async fn fetch_pr_title_and_body(&self, _: &str, _: u64) -> anyhow::Result<(String, String)> {
+        Ok((String::new(), String::new()))
+    }
+}
+
+fn published_draft_head(db: &boss_work_db::WorkDb, execution_id: &str) -> Option<String> {
+    use rusqlite::OptionalExtension;
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT head FROM pr_draft_published_heads WHERE execution_id = ?1",
+            [execution_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+async fn primary_run_after_unreadable_command(
+    command: &str,
+    stdout: &str,
+    github_head: &str,
+) -> (String, Option<String>, Option<String>) {
+    let first = "a".repeat(40);
+    let verifier = Arc::new(CompletionHeadVerifier::new(github_head));
+    let (server_state, _dir) = test_server_state_with_fakes_branch_verifier_and_pr_state(
+        verifier.clone(),
+        Some(Arc::new(
+            boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open)
+                .with_base(boss_work_db::PrBaseVerdict::DefaultBranch),
+        )),
+    );
+    let (execution_id, chore_id) = spawned_source_capture_worker(&server_state);
+    *verifier.head_ref.lock().unwrap() = Some(boss_engine_completion::expected_branch_name(
+        &execution_id,
+        &boss_protocol::BranchNaming::BossExecPrefix,
+        None,
+    ));
+    let push = |command: &str, stdout: String| {
+        boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+            WorkerEvent::PostToolUse {
+                session_id: "claude-sess-1".into(),
+                tool_name: "Bash".into(),
+                tool_input: serde_json::json!({ "command": command }),
+                tool_response: serde_json::json!({ "stdout": stdout }),
+            },
+            Some(execution_id.clone()),
+            None,
+        )
+    };
+    dispatch_worker_event_fanout(
+        &server_state,
+        &push(
+            "cube pr create --branch b --title t --body-file f",
+            format!("{SOURCE_CAPTURE_PR_URL}\nhead {first}\n"),
+        ),
+    )
+    .await;
+    dispatch_worker_event_fanout(&server_state, &push(command, stdout.to_owned())).await;
+    let after_command = published_draft_head(&server_state.work_db, &execution_id);
+    boss_engine_completion::tests::report_pr_created(&server_state.work_db, &execution_id, SOURCE_CAPTURE_PR_URL);
+    boss_engine_completion::test_support::declare_delivered(&server_state.work_db, &execution_id);
+    let outcome = server_state
+        .completion_handler
+        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(
+        matches!(
+            &outcome,
+            boss_engine_completion::StopOutcome::ReviewerEnqueued { pr_url }
+                | boss_engine_completion::StopOutcome::PrDetected { pr_url } if pr_url == SOURCE_CAPTURE_PR_URL
+        ),
+        "got {outcome:?}"
+    );
+    let execution = server_state.work_db.get_execution(&execution_id).unwrap();
+    assert_eq!(
+        execution.pr_head_after.as_deref(),
+        Some(github_head),
+        "declared delivery must record the GitHub head; kind={:?} repo={} outcome={outcome:?}",
+        execution.kind,
+        execution.repo_remote_url
+    );
+    let producers = server_state
+        .work_db
+        .draft_pr_producers(SOURCE_CAPTURE_PR_URL, &chore_id, true)
+        .unwrap();
+    assert_eq!(
+        producers.delivered_by.as_deref(),
+        Some(execution_id.as_str()),
+        "declared delivery must mark the chore run as the producer; status={:?} outcome={:?}",
+        execution.status,
+        server_state.work_db.execution_run_done_outcome(&execution_id).unwrap()
+    );
+    (first, after_command, producers.delivered_head)
+}
+
+/// A push whose output loses the head must not leave the run's earlier
+/// published head standing as what it delivered. Declared delivery of a
+/// primary run records the head GitHub showed, which is what publication
+/// then accepts.
+#[tokio::test]
+async fn a_push_with_no_readable_head_delivers_the_head_verified_at_completion() {
+    let verified = "b".repeat(40);
+    let (first, after_command, delivered) =
+        primary_run_after_unreadable_command("cube pr update --branch b | tail -1", "done\n", &verified).await;
+    assert_ne!(after_command.as_deref(), Some(first.as_str()));
+    assert_eq!(delivered.as_deref(), Some(verified.as_str()));
+}
+
+/// The same unreadable push, when GitHub still shows the create-time head,
+/// delivers that head rather than leaving the draft with none.
+#[tokio::test]
+async fn an_unreadable_push_that_did_not_move_the_head_delivers_that_head() {
+    let first_expected = "a".repeat(40);
+    let (first, after_command, delivered) =
+        primary_run_after_unreadable_command("cube pr update --branch b | tail -1", "done\n", &first_expected).await;
+    assert_eq!(first, first_expected);
+    assert!(after_command.is_none());
+    assert_eq!(delivered.as_deref(), Some(first.as_str()));
+}
+
+/// A command that only names a push must not drop the head Cube already
+/// confirmed this run published.
+#[tokio::test]
+async fn a_command_that_only_names_a_push_keeps_the_published_head() {
+    let first_expected = "a".repeat(40);
+    let (first, after_command, delivered) = primary_run_after_unreadable_command(
+        r#"rg "cube pr update" docs/"#,
+        "tools/boss/docs/worker.md\n",
+        &first_expected,
+    )
+    .await;
+    assert_eq!(after_command.as_deref(), Some(first.as_str()));
+    assert_eq!(delivered.as_deref(), Some(first.as_str()));
+}
+
+#[test]
+fn searches_are_not_superseding_pushes() {
+    assert!(!super::pr_status::is_superseding_push_command(
+        r#"rg "cube pr update" docs/"#
+    ));
+    assert!(!super::pr_status::is_superseding_push_command(
+        r#"grep -c 'cube pr update' file"#
+    ));
+    assert!(!super::pr_status::is_superseding_push_command(
+        r#"jj describe -m "cube pr update fix""#
+    ));
+    assert!(super::pr_status::is_superseding_push_command(
+        "cube pr update --branch b | tail -1"
+    ));
+    assert!(super::pr_status::is_superseding_push_command(
+        r#""$CUBE_BIN" pr update --branch b"#
+    ));
+    assert!(super::pr_status::is_superseding_push_command(
+        "bash -lc 'cube pr update --branch b'"
+    ));
+}
+
 /// Follow-up create output cites the origin PR before the new URL. The
 /// deployed two-line `{url}\nhead {sha}` form must still announce the new
 /// PR's SHA before `boss propose pr-created` binds the work item.

@@ -23,7 +23,7 @@ use boss_protocol::{
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use super::super::pr_status;
+use super::super::{pr_status, review};
 use boss_engine_merge_poller::{
     MergeProbe, OpenPrCiStatus, OpenPrMergeability, OpenPrStatus, PrLifecycleProbe, PrLifecycleState, PrReviewState,
 };
@@ -294,6 +294,89 @@ async fn status_with_no_pr_yet_returns_all_none() {
     assert!(status.mergeable.is_none());
     assert!(!status.refreshed, "nothing to refresh with no bound PR");
     assert!(!status.refresh_throttled);
+}
+
+async fn asks_for_a_draft(fx: &PrFixture) -> bool {
+    status_view(call_status(&fx.server_state, Some(self_pid()), &fx.execution_id, false).await).create_draft
+}
+
+#[tokio::test]
+async fn status_asks_for_a_draft_unless_the_flag_is_off_and_nobody_publishes_by_hand() {
+    let fx = PrFixture::new();
+    assert!(asks_for_a_draft(&fx).await);
+
+    fx.server_state
+        .feature_flags
+        .set(boss_feature_flags::WORKER_PR_DRAFT_PUBLICATION_FLAG, false)
+        .unwrap();
+    assert!(!asks_for_a_draft(&fx).await);
+
+    fx.server_state.settings.set("default_pr_draft_mode", true).unwrap();
+    assert!(asks_for_a_draft(&fx).await);
+}
+
+#[tokio::test]
+async fn a_draft_cube_announces_is_adopted_as_the_status_call_asked_for_it() {
+    let (server_state, _dir) = test_server_state();
+    let db = &server_state.work_db;
+    let product = boss_engine_runtime::test_support::create_test_product(db);
+    let task = boss_engine_runtime::test_support::create_test_chore(db, product.id.clone(), "Draft me");
+    let execution = boss_engine_runtime::test_support::create_execution_started_now(db, &task.id);
+    server_state.worker_registry.register(self_pid(), execution.clone());
+    server_state.settings.set("default_pr_draft_mode", true).unwrap();
+
+    let status = status_view(call_status(&server_state, Some(self_pid()), &execution, false).await);
+    assert!(status.create_draft);
+
+    let url = "https://github.com/example/repo/pull/7";
+    // What `cube pr create` prints.
+    let output = format!("{url}\nhead {CHECKS_HEAD}\n");
+    let announce = |output: &str| {
+        pr_status::record_draft_creation(
+            db,
+            &execution,
+            "cube pr create --branch b --title t --body-file f",
+            output,
+            &[url.to_owned()],
+            false,
+        );
+        db.draft_publication(url).unwrap()
+    };
+    assert!(announce(&output).is_none(), "a normal PR is not adopted");
+    let published: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT head FROM pr_draft_published_heads WHERE pr_url = ?1 AND execution_id = ?2",
+            [url, execution.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(published, CHECKS_HEAD, "the head the run published is kept either way");
+
+    let adopted = announce(&format!("{output}draft true")).expect("the draft is adopted");
+    assert_eq!(adopted.work_item_id, task.id);
+    assert!(adopted.manual, "a person publishes this one");
+    assert_eq!(db.draft_pr_intent(&task.id).unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_draft_with_no_recorded_intent_follows_the_manual_draft_setting() {
+    for default_manual in [true, false] {
+        let fx = PrFixture::new();
+        let db = &fx.server_state.work_db;
+        // A second PR from an item that is already bound leaves no intent.
+        let url = "https://github.com/example/repo/pull/7";
+        pr_status::record_draft_creation(
+            db,
+            &fx.execution_id,
+            "cube pr create --branch b --title t --body-file f",
+            &format!("{url}\nhead {CHECKS_HEAD}\ndraft true"),
+            &[url.to_owned()],
+            default_manual,
+        );
+        assert_eq!(db.draft_publication(url).unwrap().unwrap().manual, default_manual);
+    }
 }
 
 #[tokio::test]
@@ -2433,7 +2516,6 @@ async fn recheck_pr_checks_returns_stored_patch_when_throttled() {
         "throttled recheck still returns the stored card patch, got {response:?}"
     );
 }
-
 fn bedrock_ci_wait_cap_secs() -> u64 {
     boss_engine_driver::prompt_cache_ci_wait_secs(
         WAIT_MAX_DURATION_SECS,
@@ -2584,4 +2666,123 @@ async fn checks_wait_on_bedrock_kill_switch_restores_uncapped_wait() {
     publish_settled_ci(&fx, OpenPrCiStatus::Clean, LeafVerdict::Pass);
     let view = checks_view(waiter.await.expect("wait"));
     assert_eq!(view.outcome, PrChecksOutcome::Pass);
+}
+
+#[tokio::test]
+async fn each_merge_click_on_an_owned_draft_records_the_request_without_an_error() {
+    let fx = PrFixture::new();
+    let db = &fx.server_state.work_db;
+    let product_id = match db.get_work_item(&fx.task_id).unwrap() {
+        WorkItem::Chore(task) | WorkItem::Task(task) => task.product_id,
+        other => panic!("fixture task is not a task row: {other:?}"),
+    };
+    db.set_product_merge_mechanism(&product_id, Some("trunk_queue"))
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&fx.task_id])
+        .unwrap();
+    db.record_draft_pr_created(&fx.pr_url, &fx.task_id, false).unwrap();
+
+    for click in ["first", "second"] {
+        let sink = make_session_sink();
+        let ctx = dispatch_with_peer(&fx.server_state, &sink, None);
+        review::handle_merge_when_ready(
+            ctx,
+            FrontendRequest::MergeWhenReady {
+                work_item_id: fx.task_id.clone(),
+                confirmed_revisions: Vec::new(),
+                design_plan_consent: None,
+            },
+        )
+        .await;
+        match sole_response(&sink).await {
+            FrontendEvent::MergeWhenReadyAccepted { action, .. } => {
+                assert_eq!(action, "merge_request_recorded", "{click} click")
+            }
+            other => panic!("{click} click: expected the request to be recorded, got {other:?}"),
+        }
+    }
+    let intent = db.get_active_trunk_merge_intent(&fx.task_id).unwrap().unwrap();
+    assert_eq!(
+        intent.last_trunk_state.as_deref(),
+        Some(boss_work_db::TRUNK_INTENT_AWAITING_PUBLICATION)
+    );
+}
+
+/// Press Merge on the fixture's card and expect the request to be recorded.
+async fn press_merge(fx: &PrFixture) {
+    let sink = make_session_sink();
+    review::handle_merge_when_ready(
+        dispatch_with_peer(&fx.server_state, &sink, None),
+        FrontendRequest::MergeWhenReady {
+            work_item_id: fx.task_id.clone(),
+            confirmed_revisions: Vec::new(),
+            design_plan_consent: None,
+        },
+    )
+    .await;
+    match sole_response(&sink).await {
+        FrontendEvent::MergeWhenReadyAccepted { action, .. } => assert_eq!(action, "merge_request_recorded"),
+        other => panic!("expected the request to be recorded, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_second_merge_click_restarts_publication_of_a_parked_draft() {
+    let fx = PrFixture::new();
+    let db = &fx.server_state.work_db;
+    let product_id = match db.get_work_item(&fx.task_id).unwrap() {
+        WorkItem::Chore(task) | WorkItem::Task(task) => task.product_id,
+        other => panic!("fixture task is not a task row: {other:?}"),
+    };
+    db.set_product_merge_mechanism(&product_id, Some("trunk_queue"))
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&fx.task_id])
+        .unwrap();
+    db.record_draft_pr_created(&fx.pr_url, &fx.task_id, false).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'running' WHERE id = ?1",
+            [&fx.execution_id],
+        )
+        .unwrap();
+    fx.seed_snapshot("MERGEABLE", "CLEAN", CHECKS_HEAD, "1");
+    let claim = |head: &str| {
+        let generation = db.pr_head_observation_generation(&fx.task_id).unwrap();
+        db.draft_publication_blocker(&fx.pr_url, head, generation, 1_000_000, true)
+            .unwrap()
+    };
+
+    // Pressed while the run is still working, so nothing is accepted.
+    press_merge(&fx).await;
+    assert_eq!(claim(CHECKS_HEAD), Some(boss_work_db::DraftBlocker::NotDelivered));
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed' WHERE id = ?1",
+            [&fx.execution_id],
+        )
+        .unwrap();
+    press_merge(&fx).await;
+    assert_eq!(claim(CHECKS_HEAD), None, "the next pass may publish");
+
+    // Publication gave up; pressing again allows another attempt.
+    db.connect()
+        .unwrap()
+        .execute("UPDATE pr_draft_publications SET stopped = 1, attempts = 3", [])
+        .unwrap();
+    assert_eq!(claim(CHECKS_HEAD), Some(boss_work_db::DraftBlocker::Stopped));
+    press_merge(&fx).await;
+    assert_eq!(claim(CHECKS_HEAD), None);
+
+    // The head moved outside a run; pressing again accepts the new one.
+    let moved = "b".repeat(40);
+    fx.seed_snapshot("MERGEABLE", "CLEAN", &moved, "2");
+    press_merge(&fx).await;
+    assert_eq!(claim(&moved), None);
 }

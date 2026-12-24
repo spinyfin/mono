@@ -287,7 +287,9 @@ pub(super) fn resolve_pr_body(args: &PrCreateArgs) -> Result<ResolvedPrBody> {
 }
 
 /// Open a new PR for `ctx.branch` via `gh pr create -R <owner/repo>` and
-/// return its URL. `body` is the already-resolved PR body from
+/// return its URL and whether it opened as a draft. `policy_draft` is the
+/// engine's creation policy, which gives way for a repository that does not
+/// support drafts. `body` is the already-resolved PR body from
 /// [`resolve_pr_body`] — this must not re-read `args.body_file` itself,
 /// since a stdin/pipe source can only be consumed once.
 fn gh_create_pr(
@@ -295,7 +297,8 @@ fn gh_create_pr(
     ctx: &PrContext,
     runner: &dyn CommandRunner,
     body: &ResolvedPrBody,
-) -> Result<String> {
+    policy_draft: bool,
+) -> Result<(String, bool)> {
     let default_branch = runner
         .run(&RealCommandRunner::invocation(
             &ctx.cwd,
@@ -333,15 +336,30 @@ fn gh_create_pr(
         create_args.push("--body");
         create_args.push(t.as_str());
     }
-    if args.draft {
+    let mut draft = args.draft || policy_draft;
+    if draft {
         create_args.push("--draft");
     }
 
-    let create_output = run_stage("creating PR", || {
-        runner
-            .run(&RealCommandRunner::invocation(&ctx.cwd, "gh", &create_args))
-            .map_err(|e| CubeError::InvalidArgument(format!("failed to create PR: {e}")))
-    })?;
+    let create = |create_args: &[&str]| {
+        run_stage("creating PR", || {
+            runner
+                .run(&RealCommandRunner::invocation(&ctx.cwd, "gh", create_args))
+                .map_err(|e| CubeError::InvalidArgument(format!("failed to create PR: {e}")))
+        })
+    };
+    let create_output = match create(&create_args) {
+        Err(err) if !args.draft && draft && err.to_string().contains(DRAFTS_UNSUPPORTED) => {
+            eprintln!(
+                "cube: {} does not support draft pull requests — opening a normal PR",
+                ctx.owner_repo
+            );
+            draft = false;
+            create_args.retain(|arg| *arg != "--draft");
+            create(&create_args)
+        }
+        other => other,
+    }?;
 
     let url = create_output.trim().to_string();
     if url.is_empty() {
@@ -349,7 +367,35 @@ fn gh_create_pr(
             "gh pr create produced no output — PR may not have been created".to_string(),
         ));
     }
-    Ok(url)
+    Ok((url, draft))
+}
+
+/// GitHub's refusal when a repository's plan has no draft pull requests.
+const DRAFTS_UNSUPPORTED: &str = "Draft pull requests are not supported";
+
+/// Create the PR for an already-pushed branch and report it. A draft the
+/// engine asked for is marked `draft true`, which is how the engine learns it
+/// owns publishing it.
+fn create_and_report(
+    args: &PrCreateArgs,
+    ctx: &PrContext,
+    runner: &dyn CommandRunner,
+    body: &ResolvedPrBody,
+    head: String,
+) -> Result<RunResult> {
+    let policy_draft = super::fix_history::create_draft(runner, &ctx.cwd)?;
+    let (url, draft) = gh_create_pr(args, ctx, runner, body, policy_draft)?;
+    let number = pr_number_from_url(&url);
+    let owned = policy_draft && draft;
+    let mut payload = publication_payload("created", &url, number, head);
+    if owned {
+        payload["draft"] = json!(true);
+    }
+    let mut result = publication_result(url, payload)?;
+    if owned {
+        result.message.push_str("\ndraft true");
+    }
+    Ok(result)
 }
 
 /// Open a new GitHub PR for the current jj bookmark.
@@ -397,9 +443,7 @@ pub(super) fn pr_create(args: PrCreateArgs, runner: &dyn CommandRunner) -> Resul
 
     let body = resolve_pr_body(&args)?;
     let head = push_branch_to_github(&ctx, runner, body.text.as_deref(), None)?;
-    let url = gh_create_pr(&args, &ctx, runner, &body)?;
-    let number = pr_number_from_url(&url);
-    publication_result(url.clone(), publication_payload("created", &url, number, head))
+    create_and_report(&args, &ctx, runner, &body, head)
 }
 
 /// A PR body change requested on `cube pr update`.
@@ -636,9 +680,7 @@ pub(super) fn ensure_pr_deprecated(args: PrCreateArgs, runner: &dyn CommandRunne
         return publication_result(url.clone(), publication_payload("exists", &url, number, &head));
     }
 
-    let url = gh_create_pr(&args, &ctx, runner, &body)?;
-    let number = pr_number_from_url(&url);
-    publication_result(url.clone(), publication_payload("created", &url, number, head))
+    create_and_report(&args, &ctx, runner, &body, head)
 }
 
 /// Verify that a just-pushed branch actually reached GitHub.

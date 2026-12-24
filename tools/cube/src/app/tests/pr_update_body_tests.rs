@@ -395,43 +395,6 @@ fn section_edit_refuses_an_unreadable_post_push_body() {
     );
 }
 
-struct WorkerSessionEnvGuard {
-    prev_run_id: Option<String>,
-    prev_boss_bin: Option<String>,
-}
-
-impl WorkerSessionEnvGuard {
-    fn set(run_id: &str, boss_bin: &str) -> Self {
-        let prev_run_id = std::env::var("BOSS_RUN_ID").ok();
-        let prev_boss_bin = std::env::var("BOSS_BIN").ok();
-        // SAFETY: callers hold `ENV_MUTEX`.
-        unsafe {
-            std::env::set_var("BOSS_RUN_ID", run_id);
-            std::env::set_var("BOSS_BIN", boss_bin);
-        }
-        Self {
-            prev_run_id,
-            prev_boss_bin,
-        }
-    }
-}
-
-impl Drop for WorkerSessionEnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: callers hold `ENV_MUTEX`.
-        unsafe {
-            match &self.prev_run_id {
-                Some(v) => std::env::set_var("BOSS_RUN_ID", v),
-                None => std::env::remove_var("BOSS_RUN_ID"),
-            }
-            match &self.prev_boss_bin {
-                Some(v) => std::env::set_var("BOSS_BIN", v),
-                None => std::env::remove_var("BOSS_BIN"),
-            }
-        }
-    }
-}
-
 fn run_protected(
     runner: &FakeRunner,
     extra: &[&str],
@@ -439,7 +402,6 @@ fn run_protected(
 ) -> crate::app::errors::Result<RunResult> {
     let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let _checkleft = CheckleftEnvGuard::with_gate_disabled();
-    let _session = WorkerSessionEnvGuard::set("run_test", "/boss");
     pr_update_with(update_args(extra), runner, confirm)
 }
 
@@ -494,7 +456,7 @@ fn protected_rewrite_with_body_file_introducing_reason_patches_before_push() {
     cmds.push(patch_body(&cwd, &new_body));
     cmds.extend(push(&cwd));
     cmds.push(pr_read(&cwd, SETTLED));
-    let runner = FakeRunner::new(cmds);
+    let runner = FakeRunner::new(cmds).in_worker_session();
 
     let result = run_protected(&runner, &["--body-file", &file, "--rewrite-reason", reason], quick())
         .expect("body edit introducing rewrite reason should authorize and publish");
@@ -514,7 +476,7 @@ fn protected_rewrite_with_body_section_aborts_before_push_on_concurrent_edit() {
     cmds.extend(rewrite_probe(&cwd));
     // Concurrent-section-edit check runs before any PATCH or push.
     cmds.push(pr_read(&cwd, &serde_json::json!({"body": concurrent}).to_string()));
-    let runner = FakeRunner::new(cmds);
+    let runner = FakeRunner::new(cmds).in_worker_session();
 
     let err = run_protected(
         &runner,
@@ -551,7 +513,7 @@ fn protected_rewrite_rejects_body_edit_that_removes_existing_reason() {
     let mut cmds = lookup(&cwd, &old_body);
     cmds.extend(rewrite_probe(&cwd));
     // Neither PATCH nor push should be attempted when the resulting body omits the reason.
-    let runner = FakeRunner::new(cmds);
+    let runner = FakeRunner::new(cmds).in_worker_session();
 
     let err = run_protected(&runner, &["--body-file", &file, "--rewrite-reason", reason], quick())
         .expect_err("removing rewrite reason in the same call must be rejected");

@@ -62,6 +62,7 @@ impl ProbeQueuer for NoopProbeQueuer {
 }
 
 mod converted_followup;
+mod draft_publication;
 mod merge_flow_event_bus;
 mod merge_flow_review_wakeup;
 mod merge_intent;

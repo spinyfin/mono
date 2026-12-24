@@ -252,6 +252,7 @@ pub(crate) async fn reconcile_batch_unlocked(
     // Probe only the requested URLs that still have a live candidate row.
     // A URL that has dropped off every list costs nothing here and is
     // reported as "no tier", which retires its adaptive slot.
+    let drafts = crate::pass::DraftWatches::load(work_db);
     let mut probe_seen = std::collections::HashSet::new();
     let lifecycle_urls: Vec<String> = in_review
         .iter()
@@ -262,6 +263,12 @@ pub(crate) async fn reconcile_batch_unlocked(
         .chain(held_active.iter())
         .map(|candidate| candidate.pr_url.clone())
         .chain(orphaned_chains.iter().map(|chain| chain.pr_url.clone()))
+        .chain(
+            drafts
+                .awaited_urls()
+                .filter(|url| wanted.contains(url))
+                .map(str::to_owned),
+        )
         .filter(|url| probe_seen.insert(url.clone()))
         .collect();
     let mut probe_urls = lifecycle_urls.clone();
@@ -428,6 +435,7 @@ pub(crate) async fn reconcile_batch_unlocked(
         )
         .await;
     }
+    drafts.publish(host, work_db, publisher, &probe_results).await;
     // On sub-sweep adaptive / shared-CI wakes, only query merge-queue dequeue
     // timelines for `in_review` rows that actually have a merge request/queue
     // state (or test stubs without `updatedAt`); the periodic full sweep covers

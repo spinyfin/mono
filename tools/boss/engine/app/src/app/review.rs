@@ -1447,6 +1447,21 @@ pub(super) async fn handle_trunk_queue_merge(
                     .await;
                     return;
                 }
+                Some(active)
+                    if active.pr_url == pr_url
+                        && active.last_trunk_state.as_deref()
+                            == Some(boss_work_db::TRUNK_INTENT_AWAITING_PUBLICATION) =>
+                {
+                    // Pressing Merge again on a parked draft accepts its
+                    // current head and restarts a stopped publication.
+                    if hold_trunk_merge_for_draft(&work_db, &work_item_id, &pr_url, &active.id) {
+                        server_state
+                            .event_bus
+                            .publish(Event::PrReconcileRequested { pr_url: pr_url.clone() });
+                    }
+                    reply_duplicate_trunk_merge_click(&sink, &request_id, work_item_id, pr_url, active);
+                    return;
+                }
                 Some(active) => {
                     // Duplicate click: an intent is already active for this
                     // work item. Never re-submit — repeatedly POSTing the same
@@ -1511,6 +1526,34 @@ pub(super) async fn handle_trunk_queue_merge(
             return;
         }
     };
+
+    // The queue refuses a draft. Keep the request until the engine publishes
+    // the PR, which hands it to the queue poller to submit.
+    if hold_trunk_merge_for_draft(&work_db, &work_item_id, &pr_url, &intent.id) {
+        record_after_rebase(&work_db, &work_item_id, &pr_url, after_rebase.as_ref());
+        remember_merge_request(&work_db, &work_item_id, &pr_url, None);
+        tracing::info!(
+            %work_item_id,
+            %pr_url,
+            intent_id = %intent.id,
+            outcome = "awaiting_publication",
+            "merge_when_ready: PR is still a draft; request kept until it is published",
+        );
+        if !reply_already_sent {
+            merge_status(
+                &sink,
+                &request_id,
+                work_item_id.clone(),
+                pr_url.clone(),
+                merge_when_ready::MergeAction::RequestRecorded.as_str(),
+            );
+        }
+        server_state.event_bus.publish(Event::PrReconcileRequested { pr_url });
+        publisher
+            .publish_work_item_changed(&product_id, &work_item_id, publish_reason)
+            .await;
+        return;
+    }
 
     let trunk_client = server_state.trunk_client.clone();
     let event_bus = server_state.event_bus.clone();
@@ -1795,6 +1838,22 @@ pub(super) async fn handle_trunk_queue_merge(
     });
 }
 
+fn hold_trunk_merge_for_draft(work_db: &WorkDb, work_item_id: &str, pr_url: &str, intent_id: &str) -> bool {
+    let held = || -> anyhow::Result<bool> {
+        let head = work_db
+            .get_pr_status_snapshot(work_item_id)?
+            .and_then(|snapshot| snapshot.head_sha)
+            .unwrap_or_default();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        work_db.accept_draft_pr_for_merge(pr_url, &head, now)?;
+        work_db.hold_trunk_intent_for_draft(intent_id, pr_url)
+    };
+    held().unwrap_or_else(|err| {
+        tracing::warn!(%work_item_id, %pr_url, ?err, "merge_when_ready: could not hold the merge of a draft PR");
+        false
+    })
+}
+
 fn record_after_rebase(work_db: &WorkDb, work_item_id: &str, pr_url: &str, after_rebase: Option<&AfterRebaseRecord>) {
     // Every caller reaches here only once a merge request was accepted, which
     // supersedes an earlier failed CI-merge rebase report for this work item.
@@ -1911,6 +1970,7 @@ pub(super) fn reply_duplicate_trunk_merge_click(
             | "pending_failure"
             | boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT
             | boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_AWAITING_RESUBMIT
+            | boss_work_db::TRUNK_INTENT_AWAITING_PUBLICATION
     ) {
         // A standing request is status, not a fresh queue submission.
         merge_status(

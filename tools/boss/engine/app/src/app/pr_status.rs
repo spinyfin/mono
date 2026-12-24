@@ -204,6 +204,73 @@ fn resolve_effective_pr(work_db: &WorkDb, task: &Task, execution: &boss_work_db:
     }
 }
 
+/// Whether a PR this run opens should start as a draft. A run with no PR yet
+/// also leaves an intent behind, so the engine can adopt the draft even if the
+/// publication announcement never reaches it.
+fn draft_creation_policy(server_state: &ServerState, work_db: &WorkDb, effective: &EffectivePr) -> bool {
+    let manual = server_state.settings.is_enabled("default_pr_draft_mode");
+    let create_draft = manual
+        || server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::WORKER_PR_DRAFT_PUBLICATION_FLAG);
+    if create_draft
+        && effective.pr_url.is_none()
+        && let Err(err) = work_db.record_draft_pr_intent(&effective.status_task_id, manual)
+    {
+        tracing::warn!(work_item_id = %effective.status_task_id, ?err, "failed to record draft PR intent");
+    }
+    create_draft
+}
+
+/// Record the head Cube says this run published, and take ownership of a draft
+/// it says it just opened. `candidate_urls` are the
+/// command's PR URLs that passed the product-repository gate. A draft with no
+/// recorded intent is left for a person when `default_manual` is set.
+pub fn record_draft_creation(
+    work_db: &WorkDb,
+    execution_id: &str,
+    command: &str,
+    output: &str,
+    candidate_urls: &[String],
+    default_manual: bool,
+) {
+    if !boss_engine_completion::pr_url_capture::is_pr_url_finalization_command_str(command) {
+        return;
+    }
+    let Some(published) = parse_published_announcement(output) else {
+        return;
+    };
+    let Some(url) = published.pr_url.filter(|url| candidate_urls.contains(url)) else {
+        return;
+    };
+    // The head this run delivered to the PR, should its delivery be accepted.
+    if let Err(err) = work_db.record_draft_pr_published_head(&url, execution_id, &published.sha) {
+        tracing::warn!(execution_id, pr_url = %url, ?err, "failed to record the published PR head");
+    }
+    if !opened_draft(output) {
+        return;
+    }
+    let record = || -> anyhow::Result<()> {
+        let work_item_id = work_db.get_execution(execution_id)?.work_item_id;
+        let manual = work_db.draft_pr_intent(&work_item_id)?.unwrap_or(default_manual);
+        work_db.record_draft_pr_created(&url, &work_item_id, manual)?;
+        work_db.clear_draft_pr_intent(&work_item_id)
+    };
+    if let Err(err) = record() {
+        tracing::warn!(execution_id, pr_url = %url, ?err, "failed to record draft PR creation");
+    }
+}
+
+fn opened_draft(output: &str) -> bool {
+    let json = output
+        .find('{')
+        .zip(output.rfind('}'))
+        .filter(|(start, end)| end > start)
+        .and_then(|(start, end)| serde_json::from_str::<serde_json::Value>(&output[start..=end]).ok());
+    json.is_some_and(|value| value.get("draft") == Some(&serde_json::Value::Bool(true)))
+        || output.lines().any(|line| line.trim() == "draft true")
+}
+
 pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
@@ -253,6 +320,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
         }
     };
     let effective = resolve_effective_pr(&work_db, &task, &execution);
+    let create_draft = draft_creation_policy(&server_state, &work_db, &effective);
     let append_only = execution.kind == ExecutionKind::RevisionImplementation
         && server_state
             .feature_flags
@@ -303,6 +371,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
                     .append_only(append_only)
                     .rebase_required(rebase_required)
                     .maybe_rebase_required_reason(rebase_required_reason)
+                    .create_draft(create_draft)
                     .maybe_pr_url(pr_url_for_display)
                     .maybe_mergeable(snapshot.mergeable)
                     .maybe_merge_state_status(snapshot.merge_state_status)
@@ -331,6 +400,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
                     .append_only(append_only)
                     .rebase_required(rebase_required)
                     .maybe_rebase_required_reason(rebase_required_reason)
+                    .create_draft(create_draft)
                     .pr_url(pr_url)
                     .maybe_mergeable(snapshot.mergeable)
                     .maybe_merge_state_status(snapshot.merge_state_status)
@@ -359,6 +429,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
                         .append_only(append_only)
                         .rebase_required(rebase_required)
                         .maybe_rebase_required_reason(rebase_required_reason)
+                        .create_draft(create_draft)
                         .pr_url(pr_url)
                         .maybe_mergeable(snapshot.mergeable)
                         .maybe_merge_state_status(snapshot.merge_state_status)
@@ -391,6 +462,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
                     .append_only(append_only)
                     .rebase_required(rebase_required)
                     .maybe_rebase_required_reason(rebase_required_reason)
+                    .create_draft(create_draft)
                     .pr_url(pr_url)
                     .maybe_mergeable(snapshot.mergeable)
                     .maybe_merge_state_status(snapshot.merge_state_status)
@@ -458,6 +530,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
                 .append_only(append_only)
                 .rebase_required(rebase_required)
                 .maybe_rebase_required_reason(rebase_required_reason)
+                .create_draft(create_draft)
                 .pr_url(pr_url)
                 .mergeable(mergeable)
                 .maybe_merge_state_status(merge_state_status)
@@ -684,6 +757,110 @@ pub fn announce_from_publication_output(
     let url = url?;
     observations.announce_head(url, &published.sha);
     Some(published.sha)
+}
+
+/// A push can move the PR head without printing a head that can be read, so
+/// what this run published earlier no longer stands.
+/// [`record_draft_creation`] records it again from output that names one.
+/// Mentions of a push inside a search or commit message, and a Cube
+/// invocation that reported it pushed nothing, leave the published head.
+pub fn forget_superseded_publication(work_db: &WorkDb, execution_id: &str, command: &str, output: &str) {
+    if is_superseding_push_command(command)
+        && !publication_pushed_nothing(output)
+        && let Err(err) = work_db.forget_draft_pr_published_heads(execution_id)
+    {
+        tracing::warn!(execution_id, ?err, "failed to forget the superseded PR head");
+    }
+}
+
+/// A command that actually invokes a push, not text that merely names one.
+pub(super) fn is_superseding_push_command(command: &str) -> bool {
+    if !boss_engine_completion::pr_url_capture::is_revision_push_command_str(command) {
+        return false;
+    }
+    let normalized = boss_engine_gh_invocation::with_named_binaries_as_bare_names(command);
+    boss_engine_gh_invocation::is_git_push(&normalized)
+        || cube_pr_push_unquoted(&normalized)
+        || cube_pr_push_in_shell_c(&normalized)
+}
+
+fn cube_pr_push_unquoted(command: &str) -> bool {
+    ["update", "ensure", "push"]
+        .iter()
+        .any(|verb| unquoted_contains(command, &format!("cube pr {verb}")))
+}
+
+/// Whole-command `bash`/`zsh`/`sh -c` wrapper whose quoted payload is a Cube push.
+fn cube_pr_push_in_shell_c(command: &str) -> bool {
+    let s = command.trim();
+    let after_path = s
+        .strip_prefix("/usr/bin/")
+        .or_else(|| s.strip_prefix("/bin/"))
+        .unwrap_or(s);
+    let mut rest = None;
+    for name in ["zsh", "bash", "sh"] {
+        if let Some(tail) = after_path.strip_prefix(name)
+            && (tail.is_empty() || tail.starts_with(char::is_whitespace))
+        {
+            rest = Some(tail.trim_start());
+            break;
+        }
+    }
+    let Some(rest) = rest else {
+        return false;
+    };
+    if !rest.starts_with('-') {
+        return false;
+    }
+    let Some((flags, after)) = rest.split_once(char::is_whitespace) else {
+        return false;
+    };
+    if !flags.contains('c') {
+        return false;
+    }
+    let after = after.trim();
+    let payload = after
+        .strip_prefix('\'')
+        .and_then(|inner| inner.strip_suffix('\''))
+        .or_else(|| after.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')));
+    payload.is_some_and(cube_pr_push_unquoted)
+}
+
+fn unquoted_contains(haystack: &str, needle: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = haystack.as_bytes();
+    let needle_b = needle.as_bytes();
+    let mut i = 0;
+    while i + needle_b.len() <= bytes.len() {
+        let c = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if c == b'\\' && in_double {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if c == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if c == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && bytes[i..].starts_with(needle_b) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 pub fn invalidate_unverified_push(

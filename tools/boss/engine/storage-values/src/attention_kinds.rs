@@ -552,6 +552,13 @@ declare_attention_kinds! {
          Reconciliation clears it once the work item has a bound PR, including a manual \
          `boss task update --pr-url` after the sweep has dropped the row.";
 
+    /// The engine owes this item's draft PR a publication and nothing that is
+    /// running or queued will lead to one.
+    PR_DRAFT_UNPUBLISHED = "pr_draft_unpublished",
+        ClearedBy::ProducerReconciles,
+        "The draft publication pass re-derives this from the PR's draft state, its executions and its checks, \
+         and resolves it once the PR is published or closed, a run is working on it, or the item is finished.";
+
     /// A newly bound PR has already merged into a branch other than the
     /// repository default. It cannot be retargeted, so the execution fails
     /// visibly instead of parking for a retarget, and the work item stays

@@ -4,6 +4,8 @@
 
 use std::collections::HashSet;
 
+use boss_work_db::DraftWatch;
+
 use super::deferred_review_admission::sweep_deferred_review_admission_with;
 use super::host::SweepHost;
 use super::pass_trace::PassPhase;
@@ -471,6 +473,47 @@ fn probed_terminal(results: &HashMap<String, std::result::Result<PrLifecycleProb
     )
 }
 
+/// The draft PRs one pass is watching for publication.
+pub(crate) struct DraftWatches(Option<Vec<DraftWatch>>);
+
+impl DraftWatches {
+    /// Read before probing, so no observation predates what it is judged
+    /// against.
+    pub(crate) fn load(work_db: &WorkDb) -> Self {
+        Self(
+            work_db
+                .draft_publication_watches()
+                .inspect_err(|err| tracing::warn!(?err, "merge poller: failed to list draft PRs"))
+                .ok(),
+        )
+    }
+
+    /// PRs to probe in full so the engine can publish them. A draft a person
+    /// publishes needs no extra observation.
+    pub(crate) fn awaited_urls(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .iter()
+            .flatten()
+            .filter(|watch| !watch.manual)
+            .map(|watch| watch.pr_url.as_str())
+    }
+
+    /// Hand this pass's observations to the host. Nothing is handed over when
+    /// the list could not be read: an empty one would clear the attention items
+    /// of drafts still waiting.
+    pub(crate) async fn publish(
+        &self,
+        host: Option<&dyn SweepHost>,
+        work_db: &WorkDb,
+        publisher: &dyn ExecutionPublisher,
+        probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+    ) {
+        if let (Some(host), Some(watches)) = (host, &self.0) {
+            host.publish_ready_drafts(work_db, publisher, watches, probes).await;
+        }
+    }
+}
+
 /// [`run_one_pass_observed`] for a caller that keeps a [`PassState`] across
 /// passes: the phase timing is written to `state` as the pass runs, and the
 /// candidate walks resume where the previous pass stopped.
@@ -485,6 +528,7 @@ fn probed_terminal(results: &HashMap<String, std::result::Result<PrLifecycleProb
 ///    is recorded before any open-PR upkeep runs. A merge costs the list
 ///    queries, the probe and its own transition — never the upkeep of the
 ///    candidates listed ahead of it.
+///    Drafts that are ready are then marked ready for review.
 /// 3. **Open walk, local upkeep, per-execution families.** These three
 ///    groups rotate their starting order across passes so a slow open walk
 ///    or slow upkeep cannot starve recovery forever. Terminal observation
@@ -576,6 +620,7 @@ pub async fn run_one_pass_tracked(
             Vec::new()
         }
     };
+    let drafts = DraftWatches::load(work_db);
     let pending_pr_recheck = match work_db.list_executions_pending_pr_detection() {
         Ok(items) => items,
         Err(err) => {
@@ -696,7 +741,11 @@ pub async fn run_one_pass_tracked(
                 .collect(),
         );
     }
-    if total == 0 && !super::deferred_review_admission::has_pending_review_admission(work_db, completion_handler) {
+    if total == 0
+        && drafts.awaited_urls().next().is_none()
+        && !super::deferred_review_admission::has_pending_review_admission(work_db, completion_handler)
+    {
+        drafts.publish(host, work_db, publisher, &HashMap::new()).await;
         // No candidates at all: an empty observation set, which retires every
         // remaining adaptive slot rather than leaving orphans behind, and clears
         // any previously active CI stall condition.
@@ -736,6 +785,7 @@ pub async fn run_one_pass_tracked(
         .map(|candidate| candidate.pr_url.clone())
         .chain(orphaned_chains.iter().map(|chain| chain.pr_url.clone()))
         .chain(ci_interests.iter().cloned())
+        .chain(drafts.awaited_urls().map(str::to_owned))
         .filter(|url| probe_url_seen.insert(url.clone()))
         .collect();
     state.probe_order.lock().unwrap().retain(&probe_urls);
@@ -756,6 +806,7 @@ pub async fn run_one_pass_tracked(
         .chain(stranded_blocked.iter())
         .chain(awaiting_ci.iter())
         .map(|candidate| candidate.pr_url.as_str())
+        .chain(drafts.awaited_urls())
         .collect();
     let mut head_observation_generations = snapshot_head_observation_generations(
         work_db,
@@ -897,6 +948,11 @@ pub async fn run_one_pass_tracked(
         .await;
         trace.finish_item();
     }
+
+    // Ahead of the rotated groups, so a full pass cannot leave a ready draft
+    // unpublished.
+    trace.enter(PassPhase::DraftPublication, 0);
+    drafts.publish(host, work_db, publisher, &snapshot.results).await;
 
     // Advance before any rotated group runs so a pass dropped in the open
     // walk still rotates: next pass starts with a later group.

@@ -845,6 +845,7 @@ mod doc_only_doc_link;
 mod done_history;
 mod done_sections;
 mod draft_publication;
+mod draft_publication_watch;
 mod driver;
 mod editorial;
 mod effort_escalation_release;
@@ -1044,6 +1045,7 @@ pub use doc_only_doc_link::is_doc_only_path;
 pub use draft_publication::{
     DRAFT_CREATED_PROPERTY, DRAFT_PUBLISHED_PROPERTY, DraftAttemptFailure, DraftBlocker, DraftClaim, DraftPublication,
 };
+pub use draft_publication_watch::{DraftProducers, DraftWatch, TRUNK_INTENT_AWAITING_PUBLICATION};
 pub use driver::*;
 pub use effort_escalation_release::EffortEscalationRelease;
 pub use engine_rebase_hold::{EngineRebaseBlocker, EngineRebaseHold};

@@ -35,6 +35,10 @@
   turns GitHub auto-merge off and requests the merge again, what ends a
   request, and the log record for each):
   [`tools/boss/docs/merge-intent.md`](merge-intent.md)
+- Draft PR publication (when a run's PR opens as a draft, what makes the
+  engine mark it ready for review, the GitHub calls it costs, and why a PR
+  is still a draft):
+  [`tools/boss/docs/draft-pr-publication.md`](draft-pr-publication.md)
 - Execution recovery pointers (the three bookmarks per execution, how they
   get damaged, and how dispatch reconciles or retires them):
   [`tools/boss/docs/execution-recovery-pointers.md`](execution-recovery-pointers.md)

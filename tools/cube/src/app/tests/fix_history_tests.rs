@@ -4,7 +4,8 @@ use std::time::Duration;
 use super::*;
 use crate::app::errors::CubeError;
 use crate::app::fix_history::{
-    ProtectedPublish, RevisionHistoryPolicy, publish_protected, push_append, read_policy, validate_rewrite_reason,
+    ProtectedPublish, RevisionHistoryPolicy, publish_protected, push_append, read_create_draft, read_policy,
+    validate_rewrite_reason,
 };
 use crate::app::pr::PrContext;
 use crate::app::tests::support::{ExpectedCommand, FakeRunner};
@@ -100,6 +101,20 @@ fn policy_is_read_live_and_rewrite_exceptions_require_a_published_explanation() 
     assert!(validate_rewrite_reason(Some(" "), " ").is_err());
     assert!(validate_rewrite_reason(Some("Resolve merge conflicts"), "Ordinary fix").is_err());
     validate_rewrite_reason(Some("Resolve merge conflicts"), "History: Resolve merge conflicts").unwrap();
+}
+
+#[test]
+fn an_unreadable_draft_policy_is_refused_rather_than_guessed() {
+    let cwd = Path::new("/workspace");
+    let runner = FakeRunner::new(vec![ExpectedCommand::ok(
+        cwd.to_path_buf(),
+        "/boss",
+        &["pr", "status", "--json"],
+        r#"{"create_draft":"yes"}"#,
+    )]);
+    let error = read_create_draft(&runner, cwd, "/boss").unwrap_err().to_string();
+    runner.assert_exhausted();
+    assert!(error.contains("create_draft"), "{error}");
 }
 
 /// Runner that enforces `push_append` uses `run_with_timeout` (never unbounded

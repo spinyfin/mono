@@ -38,6 +38,11 @@ pub struct PrStatusView {
     /// `rebase_required` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rebase_required_reason: Option<String>,
+    /// Live creation policy: a PR opened for this run starts as a draft.
+    /// Says nothing about a PR that already exists.
+    #[serde(default)]
+    #[builder(default)]
+    pub create_draft: bool,
     pub pr_url: Option<String>,
     /// Boss's normalized mergeability: `"mergeable"`, `"conflicting"`, or
     /// `"unknown"` — derived from GitHub's `mergeable` field. `None` before

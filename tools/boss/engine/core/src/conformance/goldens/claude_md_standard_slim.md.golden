@@ -384,6 +384,13 @@ code reference also works when an image is not needed.
 Messages may arrive between turns. Treat them as questions from a
 human reviewer — short, specific answers.
 
+## PR creation mode
+
+`"$CUBE_BIN" pr create` may open a new PR as a draft. That is expected: leave
+its draft state alone and do not run `gh pr ready`. It is marked ready
+for review automatically once your delivery is accepted and required
+checks pass.
+
 ## Worker completion protocol
 
 Finish the work and required validation. Publish your commits with `"$CUBE_BIN" pr create` or `"$CUBE_BIN" pr update`, then complete any required post-push validation. Verify that the published PR head matches the commit you intended to ship: `"$CUBE_BIN" pr update` prints the GitHub-confirmed head itself, and after `"$CUBE_BIN" pr create` you check it with `gh pr view <PR URL> --json headRefOid -R owner/repo`.

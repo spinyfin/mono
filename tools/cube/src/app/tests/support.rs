@@ -399,6 +399,22 @@ pub(super) fn audit_events(tempdir: &TempDir) -> Vec<serde_json::Value> {
 /// test binary.
 pub(super) const FAKE_CUBE_EXECUTABLE: &str = "/nonexistent/fake-cube";
 
+/// How a runner departs from a plain scripted one.
+#[derive(Default)]
+struct Departures {
+    /// When set, an invocation with no queued expectation fails like a
+    /// missing program instead of panicking. For tests of passes that must
+    /// tolerate every subprocess failing (the pool-GC throttle tests), where
+    /// enumerating the pass's commands would test nothing.
+    fail_unexpected: bool,
+    /// When set, [`CommandRunner::cube_executable`] fails the way a runner
+    /// that did not opt in does, so tests can cover the stamp-without-spawn
+    /// path.
+    fail_cube_executable: bool,
+    /// When set, the runner answers as a worker session whose `boss` is `/boss`.
+    worker_session: bool,
+}
+
 #[derive(Default)]
 pub(super) struct FakeRunner {
     pub(super) expectations: RefCell<VecDeque<ExpectedCommand>>,
@@ -411,15 +427,7 @@ pub(super) struct FakeRunner {
     /// ([`CommandRunner::spawn_detached`]), in call order. Nothing is ever
     /// started: the request is the whole observable.
     detached_spawns: RefCell<Vec<CommandInvocation>>,
-    /// When set, an invocation with no queued expectation fails like a
-    /// missing program instead of panicking. For tests of passes that must
-    /// tolerate every subprocess failing (the pool-GC throttle tests), where
-    /// enumerating the pass's commands would test nothing.
-    fail_unexpected: bool,
-    /// When set, [`CommandRunner::cube_executable`] fails the way a runner
-    /// that did not opt in does, so tests can cover the stamp-without-spawn
-    /// path.
-    fail_cube_executable: bool,
+    departures: Departures,
 }
 
 impl FakeRunner {
@@ -472,9 +480,14 @@ impl FakeRunner {
             ),
             observed_timeouts: RefCell::new(Vec::new()),
             detached_spawns: RefCell::new(Vec::new()),
-            fail_unexpected: false,
-            fail_cube_executable: false,
+            departures: Departures::default(),
         }
+    }
+
+    /// Run the code under test inside a scripted worker session.
+    pub(super) fn in_worker_session(mut self) -> Self {
+        self.departures.worker_session = true;
+        self
     }
 
     /// The same runner, expecting `commands` before everything already queued.
@@ -491,7 +504,10 @@ impl FakeRunner {
     /// (and still records detached spawns without starting them).
     pub(super) fn failing_every_command() -> Self {
         Self {
-            fail_unexpected: true,
+            departures: Departures {
+                fail_unexpected: true,
+                ..Departures::default()
+            },
             ..Self::new(Vec::new())
         }
     }
@@ -500,7 +516,7 @@ impl FakeRunner {
     /// opt in does. Detached spawns are still recorded if the code under test
     /// asks; the store-gc spawn path returns before that.
     pub(super) fn without_cube_executable(mut self) -> Self {
-        self.fail_cube_executable = true;
+        self.departures.fail_cube_executable = true;
         self
     }
 
@@ -508,7 +524,7 @@ impl FakeRunner {
     /// instead of panicking. Used when a lease continues into provision
     /// after the health-scan cases under test.
     pub(super) fn failing_unexpected(mut self) -> Self {
-        self.fail_unexpected = true;
+        self.departures.fail_unexpected = true;
         self
     }
 
@@ -558,7 +574,7 @@ impl FakeRunner {
         let next = self.expectations.borrow_mut().pop_front();
         let expected = match next {
             Some(expected) => expected,
-            None if self.fail_unexpected => {
+            None if self.departures.fail_unexpected => {
                 let args: Vec<&str> = invocation.args.iter().map(String::as_str).collect();
                 return ExpectedCommand::failing(
                     invocation.cwd.clone(),
@@ -580,6 +596,15 @@ impl FakeRunner {
 }
 
 impl CommandRunner for FakeRunner {
+    fn session_env(&self, name: &str) -> Option<String> {
+        let value = match name {
+            "BOSS_RUN_ID" => "run_test",
+            "BOSS_BIN" => "/boss",
+            _ => return None,
+        };
+        self.departures.worker_session.then(|| value.to_owned())
+    }
+
     fn lock_git_remotes(&self, _cwd: &std::path::Path) -> Result<crate::lock::RepoLock> {
         // As above: nothing contends a scripted runner's remote changes.
         let dir = tempfile::tempdir().unwrap();
@@ -591,7 +616,7 @@ impl CommandRunner for FakeRunner {
     }
 
     fn cube_executable(&self) -> Result<PathBuf> {
-        if self.fail_cube_executable {
+        if self.departures.fail_cube_executable {
             return Err(CubeError::NotImplemented(
                 "this command runner cannot locate a cube executable".to_owned(),
             ));

@@ -353,6 +353,12 @@ fn is_submit_failed(member: &ActiveTrunkMergeIntent) -> bool {
     member.intent.last_trunk_state.as_deref() == Some(TRUNK_INTENT_SUBMIT_FAILED)
 }
 
+/// Whether the Merge click landed while the PR was still a draft the engine
+/// has yet to publish, so it was never submitted.
+fn is_awaiting_publication(member: &ActiveTrunkMergeIntent) -> bool {
+    member.intent.last_trunk_state.as_deref() == Some(boss_work_db::TRUNK_INTENT_AWAITING_PUBLICATION)
+}
+
 /// Task statuses past which a merge intent is moot — the card has left the
 /// review lifecycle entirely, so there is nothing left to render or
 /// resubmit. Their intents are retired instead of polled forever (a PR
@@ -815,7 +821,8 @@ impl TrunkQueueProbe {
                     maybe_file_stalled_resubmit_attention(ctx, member, outcome).await;
                     None
                 }
-                None if is_submit_failed(member) => None,
+                // Publishing the draft flips this to awaiting resubmit.
+                None if is_submit_failed(member) || is_awaiting_publication(member) => None,
                 None => {
                     resolve_missing_entry(
                         ctx,

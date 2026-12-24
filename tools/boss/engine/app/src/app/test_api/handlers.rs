@@ -47,7 +47,7 @@ pub mod pr_status {
     pub use crate::app::pr_status::{
         CI_STILL_RUNNING_MESSAGE, PR_STATUS_REFRESHED_REASON, PrStatusRefreshBudget, PublishedAnnouncement,
         announce_from_publication_output, invalidate_unverified_push, parse_published_announcement,
-        parse_published_head, publication_pushed_nothing,
+        parse_published_head, publication_pushed_nothing, record_draft_creation,
     };
 
     pub async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
@@ -63,6 +63,9 @@ pub mod pr_status {
         crate::app::pr_status::handle_recheck_pr_checks(ctx, req).await
     }
 }
+wrap_rpc!(review {
+    handle_merge_when_ready
+});
 wrap_rpc!(review_guide {
     handle_generate_review_guide,
     handle_get_review_guide_summary,

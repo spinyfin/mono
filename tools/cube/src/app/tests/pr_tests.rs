@@ -7,6 +7,7 @@ use tempfile::TempDir;
 use crate::cli::Cli;
 
 use crate::app::dispatch::run_with_dependencies;
+use crate::app::errors::RunResult;
 
 #[test]
 fn ensure_pr_uses_body_file_flag_not_body_flag() {
@@ -1424,6 +1425,109 @@ fn pr_number_from_url_returns_none_for_non_numeric_suffix() {
         crate::app::pr::pr_number_from_url("https://github.com/owner/repo/pull/"),
         None
     );
+}
+
+// --- draft creation policy ---
+
+/// Run `cube pr create` in a worker session whose engine answers the status
+/// reads with `status`, expecting `attempts` of `gh pr create`.
+fn create_in_worker_session(status: &str, attempts: &[(bool, bool)]) -> crate::app::errors::Result<RunResult> {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _checkleft = CheckleftEnvGuard::with_gate_disabled();
+    let cwd = std::env::current_dir().expect("cwd");
+    let ok = |program: &str, args: &[&str], out: &str| ExpectedCommand::ok(cwd.clone(), program, args, out);
+    let status_read = || ok("/boss", &["pr", "status", "--json"], status);
+    let mut commands = vec![
+        ok(
+            "jj",
+            &["git", "remote", "list"],
+            "origin\tgit@github.com:spinyfin/mono.git\n",
+        ),
+        ok(
+            "gh",
+            &["api", "repos/spinyfin/mono/pulls?head=spinyfin:my-feature&state=open"],
+            "[]",
+        ),
+        status_read(),
+        ok(
+            "jj",
+            &[
+                "git",
+                "push",
+                "-b",
+                "my-feature",
+                "--remote",
+                "origin",
+                "--allow-new",
+                "--ignore-working-copy",
+            ],
+            "",
+        ),
+        ok(
+            "jj",
+            &["log", "-r", "my-feature", "--no-graph", "-T", "commit_id"],
+            "abc123\n",
+        ),
+        ok(
+            "gh",
+            &["api", "repos/spinyfin/mono/branches/my-feature", "--jq", ".commit.sha"],
+            "abc123\n",
+        ),
+        status_read(),
+        ok("gh", &["api", "repos/spinyfin/mono", "--jq", ".default_branch"], "main"),
+    ];
+    for &(draft, unsupported) in attempts {
+        let mut args = vec![
+            "pr",
+            "create",
+            "-R",
+            "spinyfin/mono",
+            "--head",
+            "my-feature",
+            "--base",
+            "main",
+            "--title",
+            "New PR",
+        ];
+        if draft {
+            args.push("--draft");
+        }
+        commands.push(if unsupported {
+            ExpectedCommand::failing(
+                cwd.clone(),
+                "gh",
+                &args,
+                "GraphQL: Draft pull requests are not supported in this repository.",
+            )
+        } else {
+            ok("gh", &args, "https://github.com/spinyfin/mono/pull/42")
+        });
+    }
+    let runner = FakeRunner::new(commands).in_worker_session();
+    let cli = Cli::parse_from(["cube", "pr", "create", "--branch", "my-feature", "--title", "New PR"]);
+    let result = run_with_dependencies(cli, None, &runner);
+    runner.assert_exhausted();
+    result
+}
+
+#[test]
+fn pr_create_follows_the_engines_draft_policy_and_reports_the_draft() {
+    let result = create_in_worker_session(r#"{"create_draft":true}"#, &[(true, false)]).unwrap();
+    assert_eq!(result.payload["draft"], true);
+    assert!(result.message.ends_with("\ndraft true"), "{}", result.message);
+
+    for status in [r#"{"create_draft":false}"#, "{}"] {
+        let result = create_in_worker_session(status, &[(false, false)]).unwrap();
+        assert!(result.payload.get("draft").is_none(), "{}", result.payload);
+        assert!(!result.message.contains("draft"), "{}", result.message);
+    }
+}
+
+#[test]
+fn pr_create_opens_a_normal_pr_where_drafts_are_not_supported() {
+    let result = create_in_worker_session(r#"{"create_draft":true}"#, &[(true, true), (false, false)]).unwrap();
+    assert!(result.payload.get("draft").is_none(), "{}", result.payload);
+    assert_eq!(result.payload["number"], 42);
 }
 
 fn pr_create_args(body: Option<&str>, body_file: Option<&str>) -> crate::cli::PrCreateArgs {
