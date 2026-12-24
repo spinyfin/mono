@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -10,23 +11,105 @@ import tempfile
 import threading
 import time
 
+FAKE_CONTRACT_SECRET = "FAKE_CONTRACT_SECRET"
+BRIDGE_STATUS_FILE = "bridge-status.json"
+DIAG_TAIL_CHARS = 6000
+
+
+def scrub_secret(text):
+    return text.replace(FAKE_CONTRACT_SECRET, "<REDACTED>")
+
+
+def write_bridge_status(root, status):
+    target = root / BRIDGE_STATUS_FILE
+    tmp = root / f"{BRIDGE_STATUS_FILE}.tmp"
+    try:
+        tmp.write_text(json.dumps(status))
+        os.replace(tmp, target)
+    except OSError:
+        pass
+
+
+def read_tail(path, limit=DIAG_TAIL_CHARS):
+    if not path.exists():
+        return "<missing>"
+    try:
+        text = path.read_text(errors="replace")
+    except OSError as exc:
+        return f"<unreadable: {type(exc).__name__}>"
+    return scrub_secret(text[-limit:])
+
+
+def emit_failure_diagnostics(root, probe_exit, elapsed_s, stage):
+    status = {}
+    status_path = root / BRIDGE_STATUS_FILE
+    if status_path.exists():
+        try:
+            loaded = json.loads(status_path.read_text(errors="replace"))
+            if isinstance(loaded, dict):
+                status = loaded
+        except (OSError, json.JSONDecodeError):
+            status = {}
+    raw_reason = status.get("exit_reason", "unknown")
+    reason = scrub_secret(str(raw_reason)).replace("\n", " ").replace("\r", " ")
+    host_exit = status.get("host_exit_code")
+    connected = bool(status.get("connected", False))
+    print(
+        f"ACP_CONTRACT_DIAG probe_exit={probe_exit} bridge_exit_reason={reason} "
+        f"host_exit_code={host_exit} socket_connected={str(connected).lower()} "
+        f"elapsed_s={elapsed_s:.2f} stage={stage}",
+        file=sys.stderr,
+        flush=True,
+    )
+    for name in ("agent.log", "probe.log", "host.jsonl"):
+        print(f"--- tail {name} ---", file=sys.stderr)
+        print(read_tail(root / name), file=sys.stderr, flush=True)
+
 
 def bridge(host, runtime, root):
     root = Path(root)
     sock = str(root / "a.sock")
+    started = time.monotonic()
+    connected = False
+    exit_reason = "running"
+    host_exit_code = None
+
+    def record_status():
+        write_bridge_status(
+            root,
+            {
+                "connected": connected,
+                "exit_reason": exit_reason,
+                "host_exit_code": host_exit_code,
+                "elapsed_s": round(time.monotonic() - started, 3),
+            },
+        )
+
+    def handle_sigterm(_signum, _frame):
+        nonlocal exit_reason
+        if exit_reason == "running":
+            exit_reason = "sigterm"
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, handle_sigterm)
     child = subprocess.Popen([host, "--socket", sock, "--journal", str(root / "host.jsonl"),
                               "--", runtime, "acp"])
+    record_status()
     connection = socket.socket(socket.AF_UNIX)
     try:
         for _ in range(1000):
             if child.poll() is not None:
+                exit_reason = f"host_exited_before_connect:{child.returncode}"
                 raise RuntimeError(f"host exited {child.returncode}")
             try:
                 connection.connect(sock)
+                connected = True
+                record_status()
                 break
             except FileNotFoundError:
                 time.sleep(.01)
         else:
+            exit_reason = "host_socket_timeout"
             raise RuntimeError("host socket did not appear")
         connection.sendall(b'{"replay_from":1}\n')
         buffer = b""
@@ -35,11 +118,13 @@ def bridge(host, runtime, root):
             if sys.stdin.buffer in readable:
                 line = os.read(sys.stdin.fileno(), 65536)
                 if not line:
+                    exit_reason = "stdin_eof"
                     break
                 connection.sendall(line)
             if connection in readable:
                 chunk = connection.recv(65536)
                 if not chunk:
+                    exit_reason = "host_closed_socket"
                     break
                 buffer += chunk
                 while b"\n" in buffer:
@@ -55,10 +140,21 @@ def bridge(host, runtime, root):
                         ):
                             (root / "work/CAPTURE_ACK").touch()
                         print(record["line"], flush=True)
+    except BaseException as exc:
+        if exit_reason == "running":
+            if isinstance(exc, OSError) and exc.errno is not None:
+                exit_reason = f"{type(exc).__name__}(errno={exc.errno})"
+            else:
+                exit_reason = type(exc).__name__
+        raise
     finally:
         connection.close()
         child.terminate()
         code = child.wait()
+        host_exit_code = code
+        if exit_reason == "running":
+            exit_reason = "completed"
+        record_status()
         print(f"host teardown exit code: {code}", file=sys.stderr)
 
 
@@ -107,7 +203,7 @@ else:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AWS_", "OPENCODE_"))}
     env.update({"HOME": str(root), "XDG_CONFIG_HOME": str(root / "config"),
                 "XDG_DATA_HOME": str(root / "data"), "XDG_CACHE_HOME": str(root / "cache"),
-                "XDG_STATE_HOME": str(root / "state"), "AWS_BEARER_TOKEN_BEDROCK": "FAKE_CONTRACT_SECRET",
+                "XDG_STATE_HOME": str(root / "state"), "AWS_BEARER_TOKEN_BEDROCK": FAKE_CONTRACT_SECRET,
                 "AWS_EC2_METADATA_DISABLED": "true", "AWS_CONFIG_FILE": "/dev/null",
                 "AWS_SHARED_CREDENTIALS_FILE": "/dev/null", "OPENCODE_BOSS_HOME": str(root),
                 "OPENCODE_BOSS_GUARDS": str(guards), "OPENCODE_DISABLE_AUTOUPDATE": "1",
@@ -134,6 +230,10 @@ else:
         {"op": "await_quiet", "quiet_ms": 1000, "timeout_ms": 10000},
         {"op": "shutdown"},
     ]
+    contract_started = time.monotonic()
+    stage = "probe_start"
+    result = None
+    failed = False
     try:
         with (root / "probe.log").open("w") as output:
             result = subprocess.Popen([probe, "converse", "--cwd", str(work), "--journal", str(root / "wire.jsonl"),
@@ -141,9 +241,18 @@ else:
                 sys.executable, str(Path(__file__).resolve()), "--bridge", host, runtime, str(root)],
                 env=env, stdin=subprocess.PIPE, stdout=output, stderr=output, text=True)
             try:
+                stage = "wait_cancel_started"
                 result.stdin.write("\n".join(map(json.dumps, commands)) + "\n")
                 result.stdin.flush()
-                assert mock.cancel_started.wait(120), (root / "probe.log").read_text()[-6000:]
+                deadline = time.monotonic() + 120
+                while not mock.cancel_started.wait(min(0.1, max(0.0, deadline - time.monotonic()))):
+                    if result.poll() is not None:
+                        raise AssertionError(
+                            f"probe exited with code {result.returncode} before cancel_started"
+                        )
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("timed out after 120s waiting for cancel_started")
+                stage = "probe_finish"
                 result.stdin.write("\n".join(map(json.dumps, finish)) + "\n")
                 result.stdin.close()
                 result.wait()
@@ -151,6 +260,7 @@ else:
                 if result.poll() is None:
                     result.terminate()
                     result.wait()
+        stage = "assertions"
         # Preserve the wire without flooding test logs with intentionally long output.
         for line in (root / "probe.log").read_text().splitlines():
             print(line[:1200])
@@ -216,13 +326,23 @@ else:
         assert not (config_dir / "node_modules").exists()
         assert not (config_dir / "package-lock.json").exists()
         for path in [root / "wire.jsonl", root / "host.jsonl", root / "probe.log", root / "agent.log", root / "usage.jsonl", root / "throttle-events.jsonl"]:
-            assert "FAKE_CONTRACT_SECRET" not in path.read_text(), path
+            assert FAKE_CONTRACT_SECRET not in path.read_text(), path
         for subdir in ["data", "config", "cache", "state"]:
             for path in (root / subdir).rglob("*"):
                 if path.is_file():
-                    assert b"FAKE_CONTRACT_SECRET" not in path.read_bytes(), path
+                    assert FAKE_CONTRACT_SECRET.encode() not in path.read_bytes(), path
         assert not mock.errors, mock.errors
+    except BaseException:
+        failed = True
+        raise
     finally:
+        if failed:
+            emit_failure_diagnostics(
+                root,
+                probe_exit=result.returncode if result is not None else None,
+                elapsed_s=time.monotonic() - contract_started,
+                stage=stage,
+            )
         config_dir.chmod(0o755)
         mock.release.set()
         mock.shutdown()
