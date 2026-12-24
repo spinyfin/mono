@@ -8,14 +8,8 @@ pub(crate) struct NormalizedShape {
     pub work_kind: String,
 }
 
-/// Estimates come from the coordinator's source inspection, not keyword matching
-/// on untrusted proposal prose. Enforce the resulting container at the write boundary.
-pub(crate) fn normalize(
-    member: &Attention,
-    origin: &Task,
-    overrides: &mut FollowupMemberOverride,
-    shape: &FollowupShapeAssessment,
-) -> Result<NormalizedShape> {
+/// Validate shape-assessment fields before routing or normalization.
+pub(crate) fn validate_shape(shape: &FollowupShapeAssessment) -> Result<()> {
     if shape.estimated_pr_count == 0
         || shape.estimated_file_count == 0
         || !(1..=FOLLOWUP_SINGLE_PR_FILE_TARGET).contains(&shape.single_pr_file_target)
@@ -25,15 +19,53 @@ pub(crate) fn normalize(
             "Follow-up shape assessment requires positive PR/file estimates, a file target from 1 to {FOLLOWUP_SINGLE_PR_FILE_TARGET}, and source evidence"
         );
     }
-    let proposed = overrides
-        .work_kind
+    Ok(())
+}
+
+/// Estimates come from the coordinator's source inspection, not keyword matching
+/// on untrusted proposal prose. Enforce the resulting container at the write boundary.
+pub(crate) fn normalize(
+    conn: &Connection,
+    member: &Attention,
+    origin: &Task,
+    overrides: &mut FollowupMemberOverride,
+    shape: &FollowupShapeAssessment,
+) -> Result<NormalizedShape> {
+    validate_shape(shape)?;
+    let target_product_id = overrides.product_id.as_deref().unwrap_or(&origin.product_id);
+    let same_product = target_product_id == origin.product_id;
+    let origin_project_id = crate::followup_placement::resolve_origin_project_in_tx(conn, origin)?;
+    let inheritable_project_id = if same_product {
+        crate::followup_placement::inheritable_origin_project_in_tx(
+            conn,
+            origin_project_id.as_deref(),
+            target_product_id,
+        )?
+    } else {
+        None
+    };
+    let explicit_project_id = overrides.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let override_kind = overrides.work_kind.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    // Refuse contradictory overrides before the work kind is rewritten below,
+    // which would otherwise hide the conflict from the placement rule.
+    if override_kind == Some("task") {
+        if overrides.no_project {
+            bail!("cannot combine no_project with work_kind = \"task\"");
+        }
+        if !same_product && explicit_project_id.is_none() {
+            bail!("re-parenting to product {target_product_id} as a task requires an explicit project_id");
+        }
+    }
+    let has_target_project =
+        !overrides.no_project && (explicit_project_id.is_some() || inheritable_project_id.is_some());
+    let proposed_kind = member
+        .proposed_work_kind
         .as_deref()
-        .or(member.proposed_work_kind.as_deref())
-        .unwrap_or(if overrides.project_id.is_some() || origin.project_id.is_some() {
-            "task"
-        } else {
-            "chore"
-        });
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let proposed = override_kind
+        .or(proposed_kind)
+        .unwrap_or(if has_target_project { "task" } else { "chore" });
     if !matches!(proposed, "task" | "chore" | "project") {
         bail!("Follow-up work kind must be task, chore, or project");
     }
@@ -41,13 +73,23 @@ pub(crate) fn normalize(
         .estimated_pr_count
         .max(shape.estimated_file_count.div_ceil(shape.single_pr_file_target));
     let corrected = if prs > 1 {
+        if overrides.no_project {
+            bail!("cannot combine no_project with a multi-PR follow-up (requires work_kind = \"project\")");
+        }
+        if explicit_project_id.is_some() && override_kind == Some("project") {
+            bail!("cannot combine work_kind = \"project\" with an explicit project_id");
+        }
+        if explicit_project_id.is_some() {
+            bail!(
+                "a multi-PR follow-up ({prs} PRs) cannot go into an existing project as one task; drop project_id \
+                 so a project is created, or split the proposal into single-PR follow-ups"
+            );
+        }
         "project"
-    } else if proposed == "project"
-        || (proposed == "task" && overrides.project_id.is_none() && origin.project_id.is_none())
-    {
-        "chore"
+    } else if has_target_project {
+        "task"
     } else {
-        proposed
+        "chore"
     };
     let summary = format!(
         "Shape check: estimated {} PR(s), {} changed files, target {} files/PR; {} -> {} (at least {} PR(s)). {}",

@@ -368,15 +368,15 @@ fn candidate_owner_accept_respects_chore_work_kind_below_postmortem_override() {
         )
         .unwrap();
 
-    // Candidate with work_kind = "chore" from a project task is filed as a chore.
+    // Candidate with work_kind = "chore" from a project task stays in the project.
     let mut chore_input = input(&project_origin, "work-kind-chore");
     chore_input.work_kind = Some("chore".into());
     let chore_cand_id = created(db.intake_candidate(&chore_input).unwrap());
     let accepted_chore = db.accept_candidate(&chore_cand_id, "human", true).unwrap();
-    assert_eq!(accepted_chore.kind, TaskKind::Chore);
-    assert!(accepted_chore.project_id.is_none());
+    assert_eq!(accepted_chore.kind, TaskKind::ProjectTask);
+    assert_eq!(accepted_chore.project_id.as_deref(), Some(project.id.as_str()));
     let tree = db.get_work_tree(&product.id).unwrap();
-    assert!(tree.chores.iter().any(|chore| chore.id == accepted_chore.id));
+    assert!(tree.tasks.iter().any(|task| task.id == accepted_chore.id));
 
     // Postmortem origin override stays above work_kind = "chore" in precedence.
     let postmortem_origin = db
@@ -404,6 +404,85 @@ fn candidate_owner_accept_respects_chore_work_kind_below_postmortem_override() {
     let accepted_pm = db.accept_candidate(&pm_cand_id, "human", true).unwrap();
     assert_eq!(accepted_pm.kind, TaskKind::ProjectTask);
     assert_eq!(accepted_pm.project_id.as_deref(), Some(project.id.as_str()));
+}
+
+#[test]
+fn candidate_owner_accept_takes_an_explicit_placement_choice() {
+    use crate::candidate_decisions::CandidatePlacementChoice;
+
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-owner-placement")).unwrap();
+    let product = create_test_product(&db);
+    let create_project = |name: &str| {
+        db.create_project(
+            CreateProjectInput::builder()
+                .product_id(&product.id)
+                .name(name)
+                .no_design_task(true)
+                .build(),
+        )
+        .unwrap()
+    };
+    let origin_project = create_project("Parser");
+    let other_project = create_project("Lexer");
+    let origin = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(&product.id)
+                .project_id(&origin_project.id)
+                .name("Build parser")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+
+    let detached_id = created(db.intake_candidate(&input(&origin, "detached")).unwrap());
+    let no_project = CandidatePlacementChoice {
+        no_project: true,
+        project_id: None,
+    };
+    let both = CandidatePlacementChoice {
+        no_project: true,
+        project_id: Some(&other_project.id),
+    };
+    assert!(
+        db.accept_candidate_with_placement(&detached_id, "human", true, both)
+            .is_err()
+    );
+    let detached = db
+        .accept_candidate_with_placement(&detached_id, "human", true, no_project)
+        .unwrap();
+    assert_eq!(detached.kind, TaskKind::Chore);
+    assert!(detached.project_id.is_none());
+    assert!(detached.description.contains("no_project"), "{}", detached.description);
+
+    let mut moved_input = input(&origin, "moved");
+    moved_input.name = "Tighten lexer token checks".into();
+    moved_input.description = "Reject malformed tokens".into();
+    let moved_id = created(db.intake_candidate(&moved_input).unwrap());
+    let choice = CandidatePlacementChoice {
+        no_project: false,
+        project_id: Some(&other_project.id),
+    };
+    let moved = db
+        .accept_candidate_with_placement(&moved_id, "human", true, choice)
+        .unwrap();
+    assert_eq!(moved.kind, TaskKind::ProjectTask);
+    assert_eq!(moved.project_id.as_deref(), Some(other_project.id.as_str()));
+    assert!(
+        moved.description.contains("by explicit choice"),
+        "{}",
+        moved.description
+    );
+
+    // Repeating the same choice is idempotent; a different one is refused.
+    let repeated = db
+        .accept_candidate_with_placement(&moved_id, "human", true, choice)
+        .unwrap();
+    assert_eq!(repeated.id, moved.id);
+    assert!(
+        db.accept_candidate_with_placement(&moved_id, "human", true, no_project)
+            .is_err()
+    );
 }
 
 #[test]

@@ -189,7 +189,11 @@ pub struct FollowupMemberOverride {
     /// Effort hint (`"trivial"` … `"max"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// `"task"` | `"chore"`.
+    /// `"task"` | `"chore"` | `"project"`.
+    ///
+    /// A `"chore"` hint describes size, not placement — it does not detach a
+    /// follow-up from its originating project. Set `no_project: true` to
+    /// explicitly place the item outside any project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_kind: Option<String>,
     /// Re-parent to a different product than the originating task's own —
@@ -200,6 +204,12 @@ pub struct FollowupMemberOverride {
     pub product_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Explicitly place the accepted follow-up outside any project as a
+    /// standalone chore. Required to leave the originating task's project;
+    /// conflicts with `project_id`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub no_project: bool,
     /// Repository the work belongs to, named explicitly. Only background
     /// follow-up triage reads it: the work is created in the one active
     /// product that owns this repository (or in `product_id`, which must own

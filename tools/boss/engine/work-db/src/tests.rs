@@ -793,6 +793,7 @@ fn small_followup_shape() -> boss_protocol::FollowupShapeAssessment {
     }
 }
 
+mod followup_placement_tests;
 mod followup_shape_tests;
 
 mod answer_provenance_tests;

@@ -1218,6 +1218,8 @@ fn describe_followup_override(
     effective_name: &str,
     override_: &FollowupMemberOverride,
     origin: &Task,
+    origin_project_id: Option<&str>,
+    placement: &crate::followup_placement::ResolvedFollowupPlacement,
     actor_label: &str,
 ) -> Option<String> {
     let mut changes = Vec::new();
@@ -1236,6 +1238,9 @@ fn describe_followup_override(
     }
     if let Some(work_kind) = override_.work_kind.as_deref()
         && Some(work_kind) != member.proposed_work_kind.as_deref()
+        // A `chore` size hint does not take an item out of its project.
+        && !(work_kind == "chore"
+            && matches!(placement.placement, crate::followup_placement::FollowupPlacement::ProjectTask { .. }))
     {
         changes.push(format!("work_kind -> {work_kind}"));
     }
@@ -1245,9 +1250,12 @@ fn describe_followup_override(
         changes.push(format!("re-parented to product {product_id}"));
     }
     if let Some(project_id) = override_.project_id.as_deref()
-        && Some(project_id) != origin.project_id.as_deref()
+        && Some(project_id) != origin_project_id
     {
         changes.push(format!("re-parented to project {project_id}"));
+    }
+    if let Some(note) = &placement.reason_note {
+        changes.push(note.clone());
     }
     if changes.is_empty() {
         None
@@ -1391,40 +1399,29 @@ pub(crate) fn create_followup_task_for_member_in_tx(
         .to_owned();
     let mut description = override_.description.clone().or_else(|| m.proposed_description.clone());
     let effort = parse_effort(override_.effort.as_deref().or(m.proposed_effort.as_deref()));
-    let work_kind = override_.work_kind.as_deref().or(m.proposed_work_kind.as_deref());
 
-    // Re-parenting: an explicit override product wins outright; an
-    // explicit override project must belong to the effective product.
-    // Without an override, both default to the originating task's own.
+    // Re-parenting: an explicit override product wins outright. Without an
+    // override, both product and (chain-resolved) project default to the
+    // originating task's own. A proposed `chore` describes size, not placement;
+    // leaving the origin's project requires explicit `no_project`, a different
+    // product/project, or an archived/missing origin project.
     let product_id = override_
         .product_id
         .clone()
         .unwrap_or_else(|| origin.product_id.clone());
-    let project_id = match override_.project_id.clone() {
-        Some(project_id) => {
-            let project = query_project(conn, &project_id)?
-                .with_context(|| format!("re-parent target project {project_id} does not exist"))?;
-            if project.product_id != product_id {
-                bail!(
-                    "re-parent target project {project_id} belongs to product {}, not {product_id}",
-                    project.product_id
-                );
-            }
-            Some(project_id)
-        }
-        // Re-parenting to a different product with no explicit project
-        // files a product-level chore there, mirroring the no-override
-        // "task has no project" case below — unless the caller explicitly
-        // asked for a `task`, in which case silently downgrading to a
-        // chore would contradict their gesture; refuse instead.
-        None if override_.product_id.is_some() => {
-            if work_kind == Some("task") {
-                bail!("re-parenting to product {product_id} as a task requires an explicit project_id");
-            }
-            None
-        }
-        None => origin.project_id.clone(),
-    };
+    let origin_project_id = crate::followup_placement::resolve_origin_project_in_tx(conn, origin)?;
+    let resolved_placement = crate::followup_placement::resolve_followup_placement_in_tx(
+        conn,
+        crate::followup_placement::FollowupPlacementRequest::builder()
+            .origin_product_id(&origin.product_id)
+            .maybe_origin_project_id(origin_project_id.as_deref())
+            .target_product_id(&product_id)
+            .maybe_proposed_work_kind(m.proposed_work_kind.as_deref())
+            .maybe_override_work_kind(override_.work_kind.as_deref())
+            .maybe_explicit_project_id(override_.project_id.as_deref())
+            .no_project(override_.no_project)
+            .build(),
+    )?;
 
     let (origin_task_short_id, origin_pr_number) = if matches!(mode, FollowupAcceptMode::Human) {
         (None, None)
@@ -1487,11 +1484,8 @@ pub(crate) fn create_followup_task_for_member_in_tx(
         FollowupAcceptMode::Human | FollowupAcceptMode::BackgroundCoordinatorForwardCard
     );
 
-    // Preserve inherited project placement when no kind was specified.
-    let as_chore = work_kind == Some("chore") || project_id.is_none();
-
-    let mut created = if work_kind == Some("project") {
-        crate::followup_shape::create_project_seed(
+    let mut created = match resolved_placement.placement.clone() {
+        crate::followup_placement::FollowupPlacement::NewProject => crate::followup_shape::create_project_seed(
             conn,
             CreateChoreInput::builder()
                 .product_id(product_id.clone())
@@ -1506,9 +1500,8 @@ pub(crate) fn create_followup_task_for_member_in_tx(
                 .build(),
             actor,
             provenance,
-        )?
-    } else if as_chore {
-        insert_chore_in_tx_as_actor_with_provenance(
+        )?,
+        crate::followup_placement::FollowupPlacement::Chore => insert_chore_in_tx_as_actor_with_provenance(
             conn,
             CreateChoreInput::builder()
                 .product_id(product_id.clone())
@@ -1524,43 +1517,50 @@ pub(crate) fn create_followup_task_for_member_in_tx(
                 .build(),
             actor,
             provenance,
-        )?
-    } else {
-        let project_id = project_id
-            .clone()
-            .expect("project_id is present when as_chore is false");
-        let task = insert_task_in_tx_as_actor_with_provenance(
-            conn,
-            CreateTaskInput::builder()
-                .product_id(product_id.clone())
-                .project_id(project_id)
-                .name(name.as_str())
-                .maybe_description(description)
-                .maybe_effort_level(effort)
-                .autostart(autostart)
-                .depends_on(depends_on)
-                .created_via(created_via)
-                .force_duplicate(force_duplicate)
-                .build(),
-            actor,
-            provenance,
-        )?;
-        if origin_task_short_id.is_some() || origin_pr_number.is_some() {
-            conn.execute(
-                "UPDATE tasks SET origin_task_short_id = ?2, origin_pr_number = ?3 WHERE id = ?1",
-                params![task.id, origin_task_short_id, origin_pr_number],
+        )?,
+        crate::followup_placement::FollowupPlacement::ProjectTask { project_id } => {
+            let task = insert_task_in_tx_as_actor_with_provenance(
+                conn,
+                CreateTaskInput::builder()
+                    .product_id(product_id.clone())
+                    .project_id(project_id)
+                    .name(name.as_str())
+                    .maybe_description(description)
+                    .maybe_effort_level(effort)
+                    .autostart(autostart)
+                    .depends_on(depends_on)
+                    .created_via(created_via)
+                    .force_duplicate(force_duplicate)
+                    .build(),
+                actor,
+                provenance,
             )?;
-            query_task(conn, &task.id)?
-                .with_context(|| format!("missing followup task after provenance stamp: {}", task.id))?
-        } else {
-            task
+            if origin_task_short_id.is_some() || origin_pr_number.is_some() {
+                conn.execute(
+                    "UPDATE tasks SET origin_task_short_id = ?2, origin_pr_number = ?3 WHERE id = ?1",
+                    params![task.id, origin_task_short_id, origin_pr_number],
+                )?;
+                query_task(conn, &task.id)?
+                    .with_context(|| format!("missing followup task after provenance stamp: {}", task.id))?
+            } else {
+                task
+            }
         }
     };
 
+    let placement_note = resolved_placement.reason_note.as_deref();
     let decision_reason = match mode {
         FollowupAcceptMode::Human => {
-            let reason = describe_followup_override(m, &name, override_, origin, "human")
-                .unwrap_or_else(|| "accepted as proposed".to_owned());
+            let reason = describe_followup_override(
+                m,
+                &name,
+                override_,
+                origin,
+                origin_project_id.as_deref(),
+                &resolved_placement,
+                "human",
+            )
+            .unwrap_or_else(|| "accepted as proposed".to_owned());
             mark_followup_proposal_decided_in_tx(
                 conn,
                 m.source_proposal_id.as_deref(),
@@ -1571,8 +1571,16 @@ pub(crate) fn create_followup_task_for_member_in_tx(
             reason
         }
         FollowupAcceptMode::BackgroundCoordinator { reason: note } => {
-            let mut reason = describe_followup_override(m, &name, override_, origin, "background coordinator")
-                .unwrap_or_else(|| "accepted by background coordinator (autostart off)".to_owned());
+            let mut reason = describe_followup_override(
+                m,
+                &name,
+                override_,
+                origin,
+                origin_project_id.as_deref(),
+                &resolved_placement,
+                "background coordinator",
+            )
+            .unwrap_or_else(|| "accepted by background coordinator (autostart off)".to_owned());
             if let Some(note) = note.map(str::trim).filter(|s| !s.is_empty()) {
                 reason.push_str(&format!("; {note}"));
             }
@@ -1587,7 +1595,10 @@ pub(crate) fn create_followup_task_for_member_in_tx(
         }
         FollowupAcceptMode::BackgroundCoordinatorForwardCard => {
             // Leave `worker_proposals` in `proposed` until the human answers the card.
-            "forwarded to human as decision card".to_owned()
+            match placement_note {
+                Some(note) => format!("forwarded to human as decision card; {note}"),
+                None => "forwarded to human as decision card".to_owned(),
+            }
         }
     };
 
@@ -1776,9 +1787,12 @@ fn append_description_note(existing: Option<String>, note: &str) -> String {
 /// / rejected). Returns `(produced_artifact_kind, produced_artifact_ref_json,
 /// produced_ids)`.
 ///
-/// An explicit chore kind from the proposal or human override creates a
-/// standalone product-level chore. Otherwise, the followup becomes a task in
-/// the effective project, or a chore when there is no project.
+/// A proposed `chore` describes size, not placement: when the origin belongs
+/// to an active (non-archived) project and the product does not change, the
+/// followup becomes a project task in that project unless the acceptor passes
+/// explicit `no_project` (or a different project). A `"project"` hint creates a
+/// new project with a design seed. An origin with no project (or an archived
+/// origin project) produces a standalone chore.
 ///
 /// When the source work item has an unmerged PR, follow-ups gain an atomic
 /// `blocks` edge onto the PR-owning task (unless that task is already

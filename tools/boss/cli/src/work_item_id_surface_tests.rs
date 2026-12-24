@@ -246,6 +246,11 @@ fn every_work_item_id_surface_routes_through_shared_resolver() {
             include_str!("decision_commands.rs"),
             &["resolve_selector_to_primary_id"],
         ),
+        (
+            "candidate_commands.rs",
+            include_str!("candidate_commands.rs"),
+            &["resolve_selector_to_primary_id"],
+        ),
         // comment_commands.rs is clap-only; handlers live in work_cmds.rs
         // (task/chore comment) and call resolve_selector_to_primary_id.
     ];

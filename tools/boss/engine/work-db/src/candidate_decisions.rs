@@ -63,6 +63,16 @@ fn check_duplicate(conn: &Connection, candidate: &CandidateTask) -> Result<()> {
     Ok(())
 }
 
+/// Where the accepter wants a candidate placed. The default follows the
+/// origin's project; the two fields are mutually exclusive.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CandidatePlacementChoice<'a> {
+    /// Leave any project and create a standalone chore.
+    pub no_project: bool,
+    /// Place the task in this project of the candidate's product.
+    pub project_id: Option<&'a str>,
+}
+
 /// Create and link an ordinary task inside the caller's transaction. Reusable by
 /// reviewer Start after that caller has checked its additional eligibility rules.
 /// Owner acceptance passes autostart=false, leaving work in Backlog.
@@ -73,10 +83,21 @@ pub fn create_task_from_candidate_in_transaction(
     actor: &str,
     autostart: bool,
     classified_routing: bool,
+    choice: CandidatePlacementChoice<'_>,
 ) -> Result<Task> {
     let candidate = get_candidate_in_tx(tx, id)?.context("candidate not found")?;
     if let Some(task_id) = &candidate.accepted_task_id {
-        return query_task(tx, task_id)?.context("accepted task no longer exists");
+        let task = query_task(tx, task_id)?.context("accepted task no longer exists")?;
+        // A repeated accept returns the same task, but never silently drops a
+        // placement choice the existing task does not satisfy.
+        anyhow::ensure!(
+            (!choice.no_project || task.project_id.is_none())
+                && choice
+                    .project_id
+                    .is_none_or(|id| task.project_id.as_deref() == Some(id.trim())),
+            "candidate was already accepted as task {task_id}; accepting again cannot change its project"
+        );
+        return Ok(task);
     }
     active_product(tx, &candidate)?;
     anyhow::ensure!(
@@ -85,17 +106,22 @@ pub fn create_task_from_candidate_in_transaction(
     );
     check_duplicate(tx, &candidate)?;
     let origins = candidate_origins_in_tx(tx, id)?;
-    let mut project_id = candidate.project_id.clone();
-    let mut postmortem_project_override = false;
+    let mut postmortem_project_id: Option<Option<String>> = None;
+    let mut first_origin_project_id: Option<String> = None;
     for origin in &origins {
-        if let Some(task) = query_task(tx, &origin.work_item_id)?
-            && task.kind == TaskKind::DesignPostmortem
-        {
-            project_id = task.project_id;
-            postmortem_project_override = project_id.is_some();
-            break;
+        if let Some(task) = query_task(tx, &origin.work_item_id)? {
+            let resolved = crate::followup_placement::resolve_origin_project_in_tx(tx, &task)?;
+            if task.kind == TaskKind::DesignPostmortem {
+                postmortem_project_id = Some(resolved);
+                break;
+            }
+            if first_origin_project_id.is_none() {
+                first_origin_project_id = resolved;
+            }
         }
     }
+    let origin_project_id =
+        postmortem_project_id.unwrap_or_else(|| candidate.project_id.clone().or(first_origin_project_id));
     let effort = candidate
         .effort
         .as_deref()
@@ -103,46 +129,91 @@ pub fn create_task_from_candidate_in_transaction(
         .transpose()
         .map_err(anyhow::Error::msg)?;
     let created_via = format!("{CREATED_VIA_CANDIDATE_PREFIX}{id}");
-    let as_chore = !postmortem_project_override && candidate.work_kind.as_deref() == Some("chore");
-    let task = if let Some(project_id) = project_id.filter(|_| !as_chore) {
-        insert_task_in_tx_as_actor(
+    let resolved_placement = crate::followup_placement::resolve_followup_placement_in_tx(
+        tx,
+        crate::followup_placement::FollowupPlacementRequest::builder()
+            .origin_product_id(&candidate.product_id)
+            .maybe_origin_project_id(origin_project_id.as_deref())
+            .target_product_id(&candidate.product_id)
+            .maybe_proposed_work_kind(candidate.work_kind.as_deref())
+            .no_project(choice.no_project)
+            .maybe_explicit_project_id(choice.project_id)
+            .build(),
+    )?;
+    // An explicit project is recorded just as `no_project` is by the placement rule.
+    let placement_note = match (&resolved_placement.placement, choice.project_id) {
+        (crate::followup_placement::FollowupPlacement::ProjectTask { project_id }, Some(_)) => {
+            let project = query_project(tx, project_id)?.context("target project is missing")?;
+            Some(format!(
+                "placed in project {} ({}) by explicit choice",
+                project.name, project.id
+            ))
+        }
+        _ => resolved_placement.reason_note.clone(),
+    };
+    // Candidates have no decision_reason column; persist the placement reason
+    // (an explicit choice, or an archived origin project) on the description.
+    let description = match &placement_note {
+        Some(note) if candidate.description.trim().is_empty() => format!("_Placement: {note}._"),
+        Some(note) => format!("{}\n\n_Placement: {note}._", candidate.description.trim_end()),
+        None => candidate.description.clone(),
+    };
+    let task = match resolved_placement.placement {
+        crate::followup_placement::FollowupPlacement::NewProject => crate::followup_shape::create_project_seed(
+            tx,
+            CreateChoreInput::builder()
+                .product_id(&candidate.product_id)
+                .name(&candidate.name)
+                .description(&description)
+                .maybe_effort_level(effort)
+                .autostart(autostart)
+                .force_duplicate(true)
+                .created_via(&created_via)
+                .build(),
+            actor,
+            None,
+        )?,
+        crate::followup_placement::FollowupPlacement::ProjectTask { project_id } => insert_task_in_tx_as_actor(
             tx,
             CreateTaskInput::builder()
                 .product_id(&candidate.product_id)
                 .project_id(project_id)
                 .name(&candidate.name)
-                .description(&candidate.description)
+                .description(&description)
                 .maybe_effort_level(effort)
                 .autostart(autostart)
                 .force_duplicate(true)
                 .created_via(&created_via)
                 .build(),
             actor,
-        )?
-    } else {
-        crate::insert_helpers::insert_chore_in_tx_as_actor(
+        )?,
+        crate::followup_placement::FollowupPlacement::Chore => crate::insert_helpers::insert_chore_in_tx_as_actor(
             tx,
             CreateChoreInput::builder()
                 .product_id(&candidate.product_id)
                 .name(&candidate.name)
-                .description(&candidate.description)
+                .description(&description)
                 .maybe_effort_level(effort)
                 .autostart(autostart)
                 .force_duplicate(true)
                 .created_via(&created_via)
                 .build(),
             actor,
-        )?
+        )?,
     };
     anyhow::ensure!(
         accept_candidate_for_owner_in_transaction(tx, id, &task.id, classified_routing)?,
         "candidate cannot be accepted"
     );
+    let finish_message = match &placement_note {
+        Some(note) => format!("Candidate accepted ({note})"),
+        None => "Candidate accepted".to_owned(),
+    };
     crate::candidate_review::finish_candidate_review_in_transaction(
         pending,
         tx,
         id,
-        "Candidate accepted",
+        &finish_message,
         "candidate_accepted",
     )?;
     stage_task_board_change(pending, tx, &task.id)?;
@@ -170,10 +241,21 @@ impl WorkDb {
     }
 
     pub fn accept_candidate(&self, id: &str, actor: &str, classified_routing: bool) -> Result<Task> {
+        self.accept_candidate_with_placement(id, actor, classified_routing, CandidatePlacementChoice::default())
+    }
+
+    pub fn accept_candidate_with_placement(
+        &self,
+        id: &str,
+        actor: &str,
+        classified_routing: bool,
+        choice: CandidatePlacementChoice<'_>,
+    ) -> Result<Task> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
-        let task = create_task_from_candidate_in_transaction(&tx, &mut pending, id, actor, false, classified_routing)?;
+        let task =
+            create_task_from_candidate_in_transaction(&tx, &mut pending, id, actor, false, classified_routing, choice)?;
         self.commit_pending(tx, pending)?;
         Ok(task)
     }

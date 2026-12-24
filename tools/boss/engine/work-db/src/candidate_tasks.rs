@@ -149,6 +149,7 @@ pub fn intake_candidate_in_transaction(
     let now = now_string();
     let id = matched.clone().unwrap_or_else(|| next_id("cand"));
     if matched.is_none() {
+        let origin_project_id = crate::followup_placement::resolve_origin_project_in_tx(tx, &origin)?;
         tx.execute(
             "INSERT INTO candidate_tasks
              (id, product_id, project_id, name, description, rationale, effort, work_kind, created_at, updated_at)
@@ -156,7 +157,7 @@ pub fn intake_candidate_in_transaction(
             params![
                 id,
                 origin.product_id,
-                origin.project_id,
+                origin_project_id,
                 input.name,
                 input.description,
                 input.rationale,

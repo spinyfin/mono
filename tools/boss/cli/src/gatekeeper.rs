@@ -116,7 +116,10 @@ impl HumanGateArgs {
 pub(crate) enum FollowupCommand {
     /// Accept a pending follow-up proposal (optionally editing name,
     /// description, target project, effort, or work kind). Always creates
-    /// the work item with autostart off (parked in the backlog).
+    /// the work item with autostart off (parked in the backlog). A follow-up
+    /// whose origin belongs to an active project stays in that project unless
+    /// `--no-project` or another `--project-id` / `--product-id` / `--target-repo`
+    /// is passed.
     Accept(FollowupAcceptArgs),
     /// Reject a pending follow-up proposal with a recorded reason.
     Reject(FollowupRejectArgs),
@@ -165,8 +168,13 @@ pub(crate) struct FollowupAcceptArgs {
     description: Option<String>,
     #[arg(long = "description-file", conflicts_with = "description")]
     description_file: Option<std::path::PathBuf>,
-    #[arg(long = "project-id", value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
+    #[arg(long = "project-id", value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME, conflicts_with = "no_project")]
     project_id: Option<String>,
+    /// Explicitly place this follow-up outside any project as a standalone
+    /// chore. Required to leave the originating task's project; `--work-kind
+    /// chore` alone describes size, not placement.
+    #[arg(long = "no-project", conflicts_with = "project_id")]
+    no_project: bool,
     /// Product (id or slug) that owns the work when it is not the asking
     /// item's product. Must be an active product.
     #[arg(long = "product-id")]
@@ -213,8 +221,13 @@ pub(crate) struct FollowupForwardArgs {
     description: Option<String>,
     #[arg(long = "description-file", conflicts_with = "description")]
     description_file: Option<std::path::PathBuf>,
-    #[arg(long = "project-id", value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
+    #[arg(long = "project-id", value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME, conflicts_with = "no_project")]
     project_id: Option<String>,
+    /// Explicitly place this follow-up outside any project as a standalone
+    /// chore. Required to leave the originating task's project; `--work-kind
+    /// chore` alone describes size, not placement.
+    #[arg(long = "no-project", conflicts_with = "project_id")]
+    no_project: bool,
     #[arg(long)]
     effort: Option<String>,
     #[arg(long = "work-kind")]
@@ -733,6 +746,7 @@ impl FollowupCommand {
                             work_kind: args.work_kind,
                             product_id: args.product,
                             project_id: args.project_id,
+                            no_project: args.no_project,
                             target_repo_remote_url: args.target_repo,
                         },
                         reason: args.reason,
@@ -779,6 +793,7 @@ impl FollowupCommand {
                             work_kind: args.work_kind,
                             product_id: None,
                             project_id: args.project_id,
+                            no_project: args.no_project,
                             target_repo_remote_url: None,
                         },
                     },
@@ -1327,6 +1342,52 @@ mod tests {
                 assert_eq!(overrides.effort.as_deref(), Some("small"));
                 assert_eq!(reason.as_deref(), Some("Verified against current source"));
             }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        assert!(
+            crate::commands::Cli::try_parse_from([
+                "boss",
+                "gatekeeper",
+                "followup",
+                "accept",
+                "gk_batch",
+                "prp_1",
+                "--no-project",
+                "--project-id",
+                "proj_target",
+                "--estimated-pr-count",
+                "1",
+                "--estimated-file-count",
+                "4",
+                "--shape-rationale",
+                "Parser and tests",
+            ])
+            .is_err(),
+            "--no-project must conflict with --project-id"
+        );
+        let GatekeeperCommand::Followup { command } = parse(&[
+            "boss",
+            "gatekeeper",
+            "followup",
+            "accept",
+            "gk_batch",
+            "prp_1",
+            "--no-project",
+            "--estimated-pr-count",
+            "1",
+            "--estimated-file-count",
+            "4",
+            "--shape-rationale",
+            "Parser and tests",
+        ]) else {
+            panic!("expected followup accept");
+        };
+        match command.request().unwrap() {
+            FrontendRequest::TriageFollowupProposal {
+                action: GatekeeperFollowupAction::Accept { overrides, .. },
+                ..
+            } => assert!(overrides.no_project),
             other => panic!("unexpected request: {other:?}"),
         }
 

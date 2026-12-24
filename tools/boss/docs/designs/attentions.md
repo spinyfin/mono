@@ -35,7 +35,6 @@ This doc designs **Attentions**: actionable notifications an agent raises to pul
 - **Auto-accepting followups.** A proposed followup is never turned into a task without an explicit human gesture.
 - **Cross-product attentions.** An attention belongs to exactly one product, inherited from its association.
 - **New friendly-id scheme beyond a per-product `A<n>` for groups.** Individual member attentions are referenced by primary id in the CLI (like `cir_…` ci-remediation ids today); only the actionable _group_ earns a short id.
-- **Auto-creating projects from followups (v1).** A followup carrying `proposed_work_kind = "project"` is materialized as a plain task in the originating project rather than spawning a project — a deliberate v1 simplification made in #1075.
 
 ## Alternatives considered
 
@@ -120,7 +119,7 @@ XOR CHECK: exactly one of `association_project_id` / `association_task_id` is no
 | `proposed_name`        | TEXT NULL        | pre-fills task name                                                                       |
 | `proposed_description` | TEXT NULL        | pre-fills task description                                                                |
 | `proposed_effort`      | TEXT NULL        | effort hint (`trivial`…`max`)                                                             |
-| `proposed_work_kind`   | TEXT NULL        | `task` \| `chore` \| `project` (`project` materializes as a task in v1)                   |
+| `proposed_work_kind`   | TEXT NULL        | `task` \| `chore` \| `project` (`project` creates a new project with a design seed)       |
 | `rationale`            | TEXT NULL        | why the agent suggested it                                                                |
 | `confidence_source`    | TEXT NOT NULL    | `structured` \| `extracted` (provenance / trust flag); DDL default `'structured'`         |
 
@@ -177,7 +176,7 @@ All state transitions go through one engine entry point, `ActionAttentionGroup` 
 
 Note the as-built fork triggers on _gate refusal_, not on an explicit "is the doc merged" check — same outcome, but a `gh` probe failure surfaces as an error rather than silently falling back. Either way the group flips to `actioned` and records the produced task so the card can link straight to it.
 
-**Followup group → batch task-create.** On action, the human has marked each member `answered` (accept) or `skipped`/`dismissed` (reject). The engine creates the accepted members in one transaction — one `insert_task_in_tx`/`insert_chore_in_tx` per member (with the duplicate guard bypassed), rather than the `CreateTask`/`CreateMany` RPCs the doc originally named. A member becomes a **chore** when `proposed_work_kind = "chore"` _or_ when the originating item has no project; a `"project"` hint becomes a plain task (v1 simplification, see Non-Goals). One human gesture, 0..N work items, one group closure. `produced_artifact_kind = tasks`.
+**Followup group → batch task-create.** On action, the human has marked each member `answered` (accept) or `skipped`/`dismissed` (reject). The engine creates the accepted members in one transaction — one `insert_task_in_tx`/`insert_chore_in_tx` per member (with the duplicate guard bypassed), rather than the `CreateTask`/`CreateMany` RPCs the doc originally named. Placement follows the originating item's project, resolved through its revision chain: a member becomes a task in that project, and a **chore** when the originating item has no project. A `proposed_work_kind = "chore"` hint describes size only. Leaving the project takes `no_project`, a different project or product, or an archived origin project. A `"project"` hint creates a new project with a design seed. One human gesture, 0..N work items, one group closure. `produced_artifact_kind = tasks`.
 
 All artifacts produced by actioning — revision, design task, and followup tasks/chores alike — are stamped `created_via = "attention"` (a new `KNOWN_CREATED_VIA` value, chosen over reusing `engine_auto`).
 

@@ -716,6 +716,7 @@ pub(crate) fn answer_raise_in_tx(
                     actor,
                     false,
                     classified_routing,
+                    crate::candidate_decisions::CandidatePlacementChoice::default(),
                 )?;
                 Some(task.id)
             }
