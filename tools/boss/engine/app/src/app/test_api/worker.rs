@@ -156,12 +156,24 @@ impl TestServer {
         self.inner.set_grok_teardown_lookup_budget_for_test(budget)
     }
 
+    pub fn set_grok_teardown_first_poll_budget_for_test(&self, budget: Duration) {
+        self.inner.set_grok_teardown_first_poll_budget_for_test(budget)
+    }
+
     pub fn set_grok_lookup_gate_for_test(
         &self,
         started: std::sync::mpsc::SyncSender<()>,
         proceed: std::sync::mpsc::Receiver<()>,
     ) {
         self.inner.set_grok_lookup_gate_for_test(started, proceed)
+    }
+
+    pub fn set_grok_first_poll_gate_for_test(
+        &self,
+        started: std::sync::mpsc::SyncSender<()>,
+        proceed: std::sync::mpsc::Receiver<()>,
+    ) {
+        self.inner.set_grok_first_poll_gate_for_test(started, proceed)
     }
 
     pub fn last_grok_teardown_settle_diag_for_test(&self) -> Option<crate::app::tmux_teardown::GrokTeardownSettleDiag> {

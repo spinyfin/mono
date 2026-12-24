@@ -913,10 +913,20 @@ struct ServerState {
     #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_teardown_lookup_budget_override: std::sync::Mutex<Option<Duration>>,
+    /// Test-only separate budget for Grok's initial transcript poll.
+    /// When set, the first poll runs under this budget and the short settle
+    /// window starts after the first poll completes.
+    #[cfg(any(test, feature = "test-support"))]
+    #[builder(default)]
+    grok_teardown_first_poll_budget_override: std::sync::Mutex<Option<Duration>>,
     /// Test-only handshake so Grok driver lookup can be paused deterministically.
     #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_lookup_gate: std::sync::Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// Test-only handshake so Grok's initial transcript poll can be paused deterministically.
+    #[cfg(any(test, feature = "test-support"))]
+    #[builder(default)]
+    grok_first_poll_gate: std::sync::Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// Test-only diagnostic snapshot of the most recent Grok pre-reap settle.
     #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]

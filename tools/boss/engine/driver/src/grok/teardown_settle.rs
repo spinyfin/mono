@@ -214,6 +214,9 @@ pub trait GrokSettleTransport {
     async fn poll(&mut self, progress: &mut GrokTurnProgress);
     async fn send_key(&mut self, key: &'static str) -> Result<(), Self::Error>;
 
+    fn after_initial_poll(&mut self, _progress: &GrokTurnProgress) -> Option<tokio::time::Instant> {
+        None
+    }
     fn on_cancel_start(&mut self, _progress: &GrokTurnProgress) {}
     fn on_send_error(&mut self, _error: Self::Error) {}
 }
@@ -240,7 +243,7 @@ async fn send_interrupt_gesture_via<T: GrokSettleTransport + Send + ?Sized>(
 
 /// Bounded Grok ACP settle state machine over caller-supplied [`GrokSettleTransport`].
 pub async fn settle_open_turn<T: GrokSettleTransport + Send + ?Sized>(
-    deadline: tokio::time::Instant,
+    mut deadline: tokio::time::Instant,
     poll_interval: Duration,
     plan: Option<InterruptPlan>,
     transport: &mut T,
@@ -254,6 +257,9 @@ pub async fn settle_open_turn<T: GrokSettleTransport + Send + ?Sized>(
             status: GrokSettleStatus::TimedOut,
             progress,
         };
+    }
+    if let Some(new_deadline) = transport.after_initial_poll(&progress) {
+        deadline = new_deadline;
     }
 
     let expected_completed = match progress.decision() {
