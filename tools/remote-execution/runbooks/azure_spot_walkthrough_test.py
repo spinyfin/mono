@@ -226,6 +226,109 @@ class AzureSpotScriptFixturesTest(unittest.TestCase):
         self.assertEqual(len(matches), 1, f"expected 1 step containing {marker!r}, got {len(matches)}")
         return matches[0]
 
+    def _step_tail(self, step_id: str, start: str) -> str:
+        """Return the step's own commands from the line beginning ``start`` to the end of that block."""
+        step = next(step for step in self.rb.steps if step.id == step_id)
+        matches = [code[code.index(start):] for code in step_code_texts(step) if start in code]
+        self.assertEqual(len(matches), 1, f"expected one {step_id} block containing {start!r}")
+        return matches[0]
+
+    def _run_with_fake_clock(self, code: str, **env: str) -> tuple[subprocess.CompletedProcess[str], int]:
+        """Run ``code`` with ``sleep`` advancing bash's ``SECONDS`` instead of waiting.
+
+        Returns the result and the number of seconds the commands slept.
+        """
+        log = self.tmp / "slept.log"
+        log.write_text("")
+        for counter in self.tmp.glob("*.calls"):
+            counter.unlink()
+        clock = 'sleep() { SECONDS=$((SECONDS + $1)); echo "$1" >> "$SLEEP_LOG"; }\n'
+        result = self._run_bash(clock + code, SLEEP_LOG=str(log), **env)
+        return result, sum(int(line) for line in log.read_text().split())
+
+    def test_reporter_check_waits_for_a_late_reporter_within_a_bound(self) -> None:
+        code = 'ts_ip=100.90.0.11\n' + self._step_tail("j22", "systemctl --user enable --now")
+        self._fake_command("systemctl", "")
+        self._fake_command("curl", """
+with open(os.environ["HOME"] + "/curl.calls", "a+") as f:
+    f.write("x")
+    f.seek(0)
+    calls = len(f.read())
+if calls <= int(os.environ["FAILURES"]):
+    sys.exit(7)
+print("REPORTER_ANSWER")
+""")
+
+        for failures in ("0", "5"):
+            result, _ = self._run_with_fake_clock(code, FAILURES=failures)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("REPORTER_ANSWER", result.stdout)
+
+        never, slept = self._run_with_fake_clock(code, FAILURES="1000")
+        self.assertNotEqual(never.returncode, 0)
+        self.assertIn("did not answer", never.stderr)
+        self.assertLessEqual(slept, 16)
+
+    def test_worker_must_be_installed_disabled_and_inactive_before_admission(self) -> None:
+        code = self._step_tail("j23", 'test "$(systemctl')
+        # Like systemd, ``is-enabled``/``is-active`` exit non-zero for a disabled, stopped unit,
+        # and ``show`` succeeds even for a unit that does not exist.
+        self._fake_command("systemctl", """
+state = {"UnitFileState": os.environ["UNIT_FILE_STATE"], "ActiveState": os.environ["ACTIVE_STATE"]}
+if "show" in sys.argv:
+    for name in sys.argv[sys.argv.index("-p") + 1].split(","):
+        print(state[name] if "--value" in sys.argv else f"{name}={state[name]}")
+    sys.exit(0)
+value = state["UnitFileState" if "is-enabled" in sys.argv else "ActiveState"]
+print(value)
+sys.exit(0 if value in ("enabled", "active") else 1)
+""")
+
+        for unit_file, active, passes in (
+            ("disabled", "inactive", True),
+            ("enabled", "inactive", False),
+            ("disabled", "active", False),
+            ("enabled", "active", False),
+            ("disabled", "failed", False),
+            ("", "inactive", False),  # missing unit
+        ):
+            with self.subTest(unit_file=unit_file, active=active):
+                result = self._run_bash(code, UNIT_FILE_STATE=unit_file, ACTIVE_STATE=active)
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+
+    def test_worker_start_waits_for_a_registration_from_this_start(self) -> None:
+        self._fake_command("systemctl", """
+if "show" in sys.argv:
+    print("current-start")
+""")
+        # The journal always holds a registration from an earlier start.
+        self._fake_command("journalctl", """
+with open(os.environ["HOME"] + "/journalctl.calls", "a+") as f:
+    f.write("x")
+    f.seek(0)
+    calls = len(f.read())
+matches = [arg for arg in sys.argv if arg.startswith("_SYSTEMD_INVOCATION_ID=")]
+if matches != ["_SYSTEMD_INVOCATION_ID=current-start"]:
+    print("Worker registered with scheduler OLD_START")
+elif calls > int(os.environ["EMPTY_READS"]):
+    print("Worker registered with scheduler THIS_START")
+""")
+
+        for step_id in ("j15", "j24"):
+            with self.subTest(step=step_id):
+                code = self._step_tail(step_id, "systemctl --user enable --now nativelink-worker.service")
+                for empty_reads in ("0", "8"):
+                    result, _ = self._run_with_fake_clock(code, EMPTY_READS=empty_reads)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("THIS_START", result.stdout)
+                    self.assertNotIn("OLD_START", result.stdout)
+
+                never, slept = self._run_with_fake_clock(code, EMPTY_READS="1000")
+                self.assertNotEqual(never.returncode, 0)
+                self.assertIn("did not register", never.stderr)
+                self.assertNotIn("OLD_START", never.stdout)
+                self.assertLessEqual(slept, 62)
+
     def test_failed_drain_never_stops_or_restarts_worker(self) -> None:
         step = self._step_by_marker("DRAINED_OK")
         code = step_code_texts(step)[0].replace("<host>", "horza")
