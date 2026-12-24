@@ -108,9 +108,10 @@ struct FixtureChatTransport: CoordinatorChatTransport {
 
         let bodies: [Boss_Client_V1_ChatItem.OneOf_Body] = [
             message(.user, "What is waiting on me this morning?"),
-            activity(.toolCall, "gh pr list", "2 open pull requests", "Completed"),
-            activity(.agent, "ci-watcher", "Watching the pairing copy checks", "Running"),
+            activity(.toolCall, "gh pr list", "2 open pull requests", "completed"),
+            activity(.agent, "ci-watcher", "Watching the pairing copy checks", "running"),
             message(.coordinator, reply),
+            activity(.notice, "login_required", "Run claude login.", ""),
             message(.user, "Merge the retry one."),
             .permission(permission),
         ]

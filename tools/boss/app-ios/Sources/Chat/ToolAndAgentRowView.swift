@@ -121,26 +121,13 @@ struct ChatNoticeRowView: View {
     let notice: Boss_Client_V1_ChatActivity
 
     var body: some View {
+        let kind = ChatNoticeKind(notice.title)
         Label {
-            Text(notice.text.isEmpty ? heading : "\(heading): \(notice.text)")
+            Text(notice.text.isEmpty ? kind.heading : "\(kind.heading): \(notice.text)")
         } icon: {
-            Image(systemName: isProblem ? "exclamationmark.triangle" : "info.circle")
+            Image(systemName: kind.isProblem ? "exclamationmark.triangle" : "info.circle")
         }
         .font(.caption)
-        .foregroundStyle(isProblem ? Color.red : Color.secondary)
-    }
-
-    private var isProblem: Bool {
-        notice.title == "Error" || notice.title == "LoginRequired"
-    }
-
-    private var heading: String {
-        switch notice.title {
-        case "SessionStarted": "Session started"
-        case "Compaction": "Context compacted"
-        case "Error": "Error"
-        case "LoginRequired": "Sign-in needed on the Mac"
-        default: "Notice"
-        }
+        .foregroundStyle(kind.isProblem ? Color.red : Color.secondary)
     }
 }
