@@ -34,7 +34,7 @@ set -euo pipefail
 # with the version the runbook names; ../tests/config_test.sh keeps it in step.
 NATIVELINK_REPOSITORY="https://github.com/spinyfin/nativelink"
 NATIVELINK_VERSION="1.8.6"
-NATIVELINK_COMMIT="8f78cbfd566016bc3e16cfa1a9994977067f4d9d"
+NATIVELINK_COMMIT="6b724d41e9af17cf1fa1200bfab4cfa0f30d71dd"
 # Stable Developer ID identifier. Grants carry across later signed UUIDs by
 # this identifier; do not change it per release.
 MACOS_SIGNING_IDENTIFIER="com.brianduff.nativelink"

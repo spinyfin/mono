@@ -290,6 +290,49 @@ The things to know when changing a step or a test are the ones listed for the Ma
 
 The workers compile with the same host C toolchain the agents use (the C/C++ toolchain is the one Bazel detects on the agent, recorded by absolute path), so every Linux agent and worker must have the same compiler at the same paths. That is the same "identical host configuration" rule the Linux hosts already follow; see [`linux-agents-runbook.md`](linux-agents-runbook.md), which also covers where the workers run, how to install the sandbox and restart a worker, and how to switch an agent between remote and local builds.
 
+## Remote execution priority
+
+The remote workers serve every build, and when they are busy an action waits in the hub's queue. A slow merge queue build delays every pull request behind it, so its actions should get a worker first. `remote-execution.sh` can send a priority with each build, on Linux and macOS alike, as `--remote_execution_priority=<n>` in `CI_BAZEL_FLAGS`:
+
+| Build type        | Priority | Which builds                                                                                   |
+| ----------------- | -------- | ---------------------------------------------------------------------------------------------- |
+| `merge-queue`     | 20       | `BUILDKITE_GITHUB_EVENT=merge_group`, or a branch under `gh-readonly-queue/` or `trunk-merge/` |
+| `main-or-release` | 10       | A tag, the default branch or a `release*` branch, with no pull request                         |
+| `pull-request`    | 0        | Everything else, including a branch whose pull request does not exist yet                      |
+
+**A higher number runs sooner.** The Remote Execution API text says the opposite; the hub's scheduler sorts the highest first. 0 is also what a build that sends nothing gets, so an old branch and a developer's build rank with the pull request builds. The priority is not part of an action's cache key, and nothing running is stopped for it.
+
+**A pull request action is passed over for at most 240 s.** After that (`max_priority_bypass_s` in [`hub.json5`](../tools/remote-execution/nativelink/hub.json5), which has the measurements behind the value) it goes ahead of everything that has waited less, whatever its priority. It can still wait for a worker with room.
+
+### The switch: `CI_REMOTE_EXECUTION_PRIORITY`
+
+It is **off** (`0`), and no build sends a priority. Before it is turned on, the live hub must run a NativeLink that has the `queued-priority` fork change ([spinyfin/nativelink#14](https://github.com/spinyfin/nativelink/pull/14), `6b724d41e9af` or later) with the wait limit set. An older hub would order the queue by priority too, but with no limit on how long pull request work waits, and a merge queue build that needs an action a pull request already queued would wait at the pull request's priority. Merging a change to the hub does not roll it out: that is the approval "Roll out NativeLink hub `<version>`?" on a release build ([hub rollout](../tools/remote-execution/nativelink/release/README.md#hub-zstd-cas-rollout)).
+
+Check it on the hub's host. This asks the running process, not a release bundle:
+
+```sh
+pid="$(systemctl show -p MainPID --value nativelink-macos-hub.service)"
+"/proc/$pid/exe" --version        # nativelink 1.8.6+spinyfin.6b724d41e9af, or a later fork commit
+config="$(tr '\0' '\n' < "/proc/$pid/cmdline" | grep 'hub\.json5$')"
+grep -n 'max_priority_bypass_s:' "$config"        # 240, not 0 and not missing
+ps -o lstart= -p "$pid"; stat -c %y "$config"     # the process started after the file was written
+```
+
+- **On:** change the default in `.buildkite/steps/remote-execution.sh` from `0` to `1` in a pull request. Merge queue and main builds send their priority from that merge on. A pull request branch sends its 0 once it has the change, which makes no difference to its place in the queue.
+- **Off:** revert that change. To turn it off without a merge, export `CI_REMOTE_EXECUTION_PRIORITY=0` in the agents' `environment` hooks: a value in the environment wins over the default, from each agent's next job. Actions already queued keep the priority they have.
+
+Only `1` is on. When it is, the step's `[ci-env] remote execution on` line ends with the priority and the build type.
+
+### Comparing wait times by build type
+
+Compare the same busy hours of the week before and after the switch, for each build type and each operating system apart. Outside busy hours nothing waits and there is nothing to see.
+
+1. Download the `bazel-execlogs/*/*.bin.zst` artifacts of the builds in those hours and convert them ("Diffing Bazel execution logs" below has the parser).
+2. Keep the spawns with `runner: "remote"` and `cache_hit: false`. `metrics.queue_time` is the time the action waited in the hub's queue. Count a negative value as 0: the start time is from the worker's clock and the queue time from the hub's.
+3. Group by build type, using the table above on the build's branch and pull request, and by `OSFamily` (none means macOS). Compare the median, p90 and p99.
+
+Merge queue waits should fall and pull request waits should rise by less. If many pull request actions wait close to 240 s, the queue is mostly overdue work and priority no longer decides its order: the pool is too small for the load, and a different limit will not fix that. Before any priorities, in the four busiest hours of 2026-12-21 and 2026-12-22 (execution logs of 51 builds), Linux actions of merge queue builds waited 48 s at the median and 134 s at p99, and those of pull request builds 44 s and 123 s: the merge queue had no advantage.
+
 ## Pushing from CI (queue heterogeneity and push identity)
 
 The `bazel-any` queue is a **heterogeneous fleet** mixing personal Macs and Linux cloud agents. Both currently push successfully to `spinyfin/mono`:

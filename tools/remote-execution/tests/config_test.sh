@@ -109,6 +109,7 @@ expect_setting "$hub" max_worker_loss_retries 6
 expect_setting "$hub" max_timeout_retries 1
 expect_setting "$hub" no_worker_action_timeout_s 120
 expect_setting "$hub" unsatisfiable_action_timeout_s 300
+expect_documented_setting "$hub" max_priority_bypass_s
 expect_documented_setting "$hub" hold_after_s
 expect_documented_setting "$hub" max_hold_s
 expect_documented_setting "$hub" max_held_workers
@@ -270,6 +271,16 @@ max_held="$(setting "$hub" max_held_workers)"
 unsatisfiable_timeout="$(setting "$hub" unsatisfiable_action_timeout_s)"
 if ((hold_after <= 0 || hold_after >= unsatisfiable_timeout)); then
   fail "hub.json5's hold_after_s (${hold_after}) must be positive and below unsatisfiable_action_timeout_s (${unsatisfiable_timeout})"
+fi
+# 0 is NativeLink's "no limit": pull request builds could starve. At or above
+# hub-health.sh's default queue age, an action held back for priority on one
+# pool is reported as a stuck scheduler while the other pool has free slots.
+priority_bypass="$(setting "$hub" max_priority_bypass_s)"
+health_queue_age="$(sed -n 's/^max_queue_age_s="${NL_HEALTH_MAX_QUEUE_AGE_S:-\([0-9]*\)}"$/\1/p' "$health")"
+if [[ -z "$health_queue_age" ]]; then
+  fail "hub-health.sh no longer sets max_queue_age_s from NL_HEALTH_MAX_QUEUE_AGE_S with a numeric default"
+elif ((priority_bypass <= 0 || priority_bypass >= health_queue_age)); then
+  fail "hub.json5's max_priority_bypass_s (${priority_bypass}) must be positive and below hub-health.sh's queue age limit (${health_queue_age})"
 fi
 if ((max_hold < hold_after)); then
   fail "hub.json5's max_hold_s (${max_hold}) must be at least hold_after_s (${hold_after})"
