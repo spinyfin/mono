@@ -284,7 +284,7 @@ The engine decides all of this; the app hides nothing.
 4. A linked work item never keeps a thread active, and its progress, review, merge or completion never brings one back. Its notices are still recorded in the thread's history.
 5. Asking about or discussing the item later reopens the same thread. A turn that merely mentions several items reopens nothing.
 6. The list does not flicker. Filings are processed once the whole turn has completed and the thread is resolved in the same pass, so a request filed in one turn is never published as active. A new thread is listed only if it is still open when the turn ends, or as soon as it starts a background agent.
-7. A question answered straight away opens nothing. A follow-up creates the thread with the earlier exchange included. A bare acknowledgement, a passing mention or a status roundup does nothing.
+7. A question answered straight away opens nothing. A follow-up creates the thread with the earlier exchange included. A bare acknowledgement, a passing mention or a status roundup does nothing. Reopening a resolved thread takes a positive signal in the owner's turn, recognised from its wording: a question, a request or a correction.
 
 Each filing is settled once, so a reopened thread stays open until something newer is filed from it. On its first pass the engine resolves open threads that only a work item was holding; their history and links are kept and they remain under `"Closed"`. Hand-made threads are never resolved this way.
 

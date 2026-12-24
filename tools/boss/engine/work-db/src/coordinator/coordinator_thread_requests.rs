@@ -230,48 +230,37 @@ pub(super) fn merge_requests(conn: &Connection, survivor: &str, retired: &str, r
     Ok(())
 }
 
-const COURTESIES: [&str; 6] = [
+/// Closing phrases that are a sign-off when they are the whole question.
+const SIGN_OFFS: [&str; 11] = [
     "anything else",
+    "is there anything else",
+    "anything else i can help with",
+    "is there anything else i can help with",
     "does that help",
     "does this help",
+    "does that make sense",
+    "does this make sense",
     "make sense",
     "any questions",
     "any other questions",
 ];
 
-const ACK_WORDS: [&str; 32] = [
-    "thanks",
-    "thank",
-    "thx",
-    "ty",
-    "got",
-    "it",
-    "you",
-    "for",
-    "the",
-    "a",
-    "an",
-    "and",
-    "on",
-    "to",
-    "of",
-    "noted",
-    "lgtm",
-    "looks",
-    "good",
-    "saw",
-    "merged",
-    "done",
-    "ok",
-    "okay",
-    "cool",
-    "great",
-    "perfect",
-    "understood",
-    "ack",
-    "cheers",
-    "nice",
-    "its",
+/// Words that open a question or a request when they lead a clause.
+const REQUEST_LEADS: [&str; 30] = [
+    "why", "what", "how", "when", "where", "which", "who", "can", "could", "should", "explain", "show", "tell",
+    "change", "add", "remove", "drop", "revert", "update", "fix", "rename", "move", "stop", "make", "use", "handle",
+    "include", "split", "let", "check",
+];
+
+/// Words that may come before a clause's lead without changing what it is.
+const LEAD_FILLERS: [&str; 11] = [
+    "and", "but", "so", "also", "ok", "okay", "yes", "no", "hey", "now", "then",
+];
+
+/// Words that mark a correction or complaint anywhere in an owner turn.
+const OBJECTIONS: [&str; 16] = [
+    "please", "pls", "but", "instead", "wrong", "broken", "not", "still", "needs", "fails", "failing", "failed",
+    "doesn", "isn", "shouldn", "don",
 ];
 
 /// A coordinator reply asks the owner something, anywhere in the message other
@@ -293,22 +282,37 @@ pub fn coordinator_reply_asks(reply: &str) -> bool {
     false
 }
 
-/// The owner is asking about or discussing an item, not only acknowledging it.
+/// The owner is asking about or discussing an item, not only acknowledging or
+/// mentioning it. Takes a positive signal: a question, a request or a
+/// correction.
 pub fn coordinator_owner_discussing(text: &str) -> bool {
     if coordinator_reply_asks(text) {
         return true;
     }
-    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|token| !token.is_empty() && !id_token(token))
-        .any(|token| !ACK_WORDS.contains(&token.to_ascii_lowercase().as_str()))
+    text.to_ascii_lowercase()
+        .split(['.', '!', '?', ',', ';', ':', '\n'])
+        .any(asks_for_something)
+}
+
+fn asks_for_something(clause: &str) -> bool {
+    let words: Vec<&str> = clause
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+        .collect();
+    let lead = words
+        .iter()
+        .find(|word| !LEAD_FILLERS.contains(word) && !id_token(word));
+    lead.is_some_and(|word| REQUEST_LEADS.contains(word))
+        || words.iter().any(|word| OBJECTIONS.contains(word))
+        // "too aggressive", not "that one too".
+        || words.windows(2).any(|pair| pair[0] == "too")
 }
 
 fn id_token(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    if lower.starts_with("task") || lower.starts_with("proj") || lower.starts_with("chore") {
+    if token.starts_with("task_") || token.starts_with("proj_") || token.starts_with("chore_") {
         return true;
     }
-    let rest = lower.trim_start_matches(['t', 'p']);
+    let rest = token.trim_start_matches(['t', 'p']);
     !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
 }
 
@@ -319,12 +323,16 @@ fn asks(line: &str) -> bool {
         let end = offset + sentence.len();
         let rest = &lower[end..];
         let ends_line_or_word = rest.is_empty() || rest.starts_with([' ', ')', '*', '_', '"']);
-        if sentence.ends_with('?') && ends_line_or_word && !COURTESIES.iter().any(|c| sentence.contains(c)) {
+        if sentence.ends_with('?') && ends_line_or_word && !is_sign_off(sentence) {
             return true;
         }
         offset = end;
     }
     false
+}
+
+fn is_sign_off(sentence: &str) -> bool {
+    SIGN_OFFS.contains(&sentence.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
 }
 
 fn backfill_turn_exchanges(conn: &rusqlite::Connection) -> Result<()> {
@@ -386,6 +394,17 @@ mod question_text {
     #[test]
     fn a_courtesy_sign_off_is_ignored() {
         assert!(!coordinator_reply_asks("Done. Does that help?"));
+        assert!(!coordinator_reply_asks("Filed it. **Any questions?**"));
+    }
+
+    #[test]
+    fn a_question_containing_a_sign_off_phrase_is_kept() {
+        assert!(coordinator_reply_asks(
+            "Filed it. Does it make sense to also delete the old blobs?"
+        ));
+        assert!(coordinator_reply_asks(
+            "Should this cover uploads only, or anything else that writes blobs?"
+        ));
     }
 
     #[test]
@@ -394,9 +413,33 @@ mod question_text {
     }
 
     #[test]
-    fn thanks_for_one_item_is_not_discussion() {
-        assert!(!coordinator_owner_discussing("Thanks, saw task_abc merged"));
-        assert!(coordinator_owner_discussing("How many attempts will task_abc make?"));
-        assert!(coordinator_owner_discussing("The retry on task_abc is too aggressive."));
+    fn acknowledgements_and_passing_mentions_are_not_discussion() {
+        for text in [
+            "Thanks, saw task_abc merged",
+            "Sounds good, task_abc",
+            "task_abc landed",
+            "yes, saw task_abc",
+            "awesome, thanks for doing task_abc",
+            "Thanks, saw task_abc is in review",
+            "Will do, task_abc",
+            "Nice, that one too",
+        ] {
+            assert!(!coordinator_owner_discussing(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn questions_requests_and_corrections_are_discussion() {
+        for text in [
+            "How many attempts will task_abc make?",
+            "The retry on task_abc is too aggressive.",
+            "Explain task_abc",
+            "ok, and change the delay on task_abc",
+            "task_abc should back off",
+            "Looks good but cap it at three",
+            "Please revisit task_abc",
+        ] {
+            assert!(coordinator_owner_discussing(text), "{text}");
+        }
     }
 }

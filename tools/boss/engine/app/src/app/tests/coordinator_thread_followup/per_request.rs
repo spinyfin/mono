@@ -1,11 +1,81 @@
 //! The follow-up pass under one thread per request.
 use super::*;
+use boss_protocol::CoordinatorThreadLink;
 
 fn open_threads(state: &ServerState, product: &str) -> Vec<CoordinatorThreadSummary> {
     state
         .work_db
         .list_coordinator_threads(Some(product), false, None, 50)
         .unwrap()
+}
+
+async fn dispatch_flag(state: &Arc<ServerState>, request: FrontendRequest) {
+    let ctx = Dispatch::builder()
+        .server_state(state.clone())
+        .work_db(Arc::new(state.work_db.query_connection().unwrap()))
+        .sink(make_session_sink())
+        .session_id("cli")
+        .request_id("toggle")
+        .recv_instant(std::time::Instant::now())
+        .decode_ms(0.0)
+        .build();
+    crate::app::dispatch::dispatch_request(ctx, request, false).await;
+}
+
+#[tokio::test]
+async fn the_set_flag_path_lets_running_work_hold_a_tracked_thread() {
+    let server = replying(r#"{"action":"none"}"#).await;
+    let (state, _dir) = state_for(&server);
+    let product = product(&state);
+    let task = chore(&state, &product, "Retry uploads");
+    let mut running = save_thread(&state, &product, "thr_retry", "Upload retries", Trigger::Followup);
+    running.links = vec![CoordinatorThreadLink {
+        target_kind: CoordinatorThreadLinkKind::WorkItem,
+        target_id: task.clone(),
+        product_id: Some(product.clone()),
+    }];
+    state.work_db.save_coordinator_thread(&running).unwrap();
+    state
+        .work_db
+        .track_coordinator_threads(&["thr_retry".to_owned()])
+        .unwrap();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status='active' WHERE id=?1", [&task])
+        .unwrap();
+    let report = |at| {
+        state
+            .work_db
+            .refresh_coordinator_thread_activity("thr_retry", Some("Result reported in chat"), true, at)
+            .unwrap()
+            .status
+    };
+    let name = boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG;
+
+    assert_eq!(report(BASE_MS + 10), CoordinatorThreadStatus::Reported);
+
+    dispatch_flag(
+        &state,
+        FrontendRequest::SetFeatureFlag {
+            name: name.into(),
+            enabled: false,
+            source: Some("cli".into()),
+        },
+    )
+    .await;
+    assert_eq!(report(BASE_MS + 20), CoordinatorThreadStatus::Active);
+
+    dispatch_flag(
+        &state,
+        FrontendRequest::UnsetFeatureFlag {
+            name: name.into(),
+            source: Some("cli".into()),
+        },
+    )
+    .await;
+    assert_eq!(report(BASE_MS + 30), CoordinatorThreadStatus::Reported);
 }
 
 #[tokio::test]
