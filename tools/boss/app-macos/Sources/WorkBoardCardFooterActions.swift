@@ -14,7 +14,9 @@ struct WorkBoardCardFooterActions: View, @MainActor Equatable {
     var onOpenAttachments: (() -> Void)? = nil
     var onOpenTerminal: (() -> Void)? = nil
     var mergeWorkItemID: String? = nil
+    var designPlanSignoff: WorkDesignPlanSignoff? = nil
     var onPresentMergeConfirmation: (() -> Void)? = nil
+    var onMergeWhenReadyWithConsent: ((WorkDesignPlanSignoff?) -> Void)? = nil
     var onMergeWhenReady: (() -> Void)? = nil
     var isRequestingMerge = false
     var onOpenReviewGuide: (() -> Void)? = nil
@@ -23,7 +25,9 @@ struct WorkBoardCardFooterActions: View, @MainActor Equatable {
     var onCreateTaskFromDeferredScope: ((String) -> Void)? = nil
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.slice == rhs.slice && lhs.isRequestingMerge == rhs.isRequestingMerge
+        lhs.slice == rhs.slice
+            && lhs.isRequestingMerge == rhs.isRequestingMerge
+            && lhs.designPlanSignoff == rhs.designPlanSignoff
     }
 
     var hasActions: Bool {
@@ -58,8 +62,15 @@ struct WorkBoardCardFooterActions: View, @MainActor Equatable {
                         isRequesting: isRequestingMerge,
                         workItemID: mergeWorkItemID,
                         surface: "board_card",
+                        designPlanSignoff: designPlanSignoff,
                         onPresentConfirmation: { onPresentMergeConfirmation?() },
-                        onConfirm: { onMergeWhenReady?() }
+                        onConfirmWithSignoff: { captured in
+                            if let onMergeWhenReadyWithConsent {
+                                onMergeWhenReadyWithConsent(captured)
+                            } else {
+                                onMergeWhenReady?()
+                            }
+                        }
                     )
                     .footerActionFrame("merge")
                     .fixedSize()

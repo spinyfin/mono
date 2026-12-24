@@ -378,11 +378,15 @@ struct WorkCardMergeNextStep: View {
     let handlers: WorkMergeActionHandlers
     @State private var confirmingMergeRequest: Bool
     @State private var mergeClickID = ""
+    @State private var capturedDesignPlanSignoff: WorkDesignPlanSignoff? = nil
 
     init(status: WorkCardStatus, handlers: WorkMergeActionHandlers, confirmingMergeRequest: Bool = false) {
         self.status = status
         self.handlers = handlers
         _confirmingMergeRequest = State(initialValue: confirmingMergeRequest)
+        // Capture fixtures mount already-confirming; live clicks set this in
+        // `beginMergeConfirmation` so a replaced plan is never shown.
+        _capturedDesignPlanSignoff = State(initialValue: confirmingMergeRequest ? handlers.designPlanSignoff : nil)
     }
 
     /// The button this popover shows: the offered step, when it has a label
@@ -402,6 +406,7 @@ struct WorkCardMergeNextStep: View {
 
     private func beginMergeConfirmation(input: String? = nil) {
         mergeClickID = UUID().uuidString
+        capturedDesignPlanSignoff = handlers.designPlanSignoff
         record("button_clicked", input.map { ["input": $0] } ?? [:])
         record("confirmation_shown", ["dialog": "merge_when_ready"])
         confirmingMergeRequest = true
@@ -439,15 +444,20 @@ struct WorkCardMergeNextStep: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 } else if confirmingMergeRequest {
-                    Text(MergeWhenReadyConsent.message)
+                    Text(MergeWhenReadyConsent.message(for: capturedDesignPlanSignoff))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 8) {
                         Button(MergeWhenReadyConsent.confirmTitle) {
+                            let captured = capturedDesignPlanSignoff
                             record("confirmation_answer", ["dialog": "merge_when_ready", "answer": "confirm"])
                             confirmingMergeRequest = false
-                            offered.handler()
+                            if let requestMergeWithConsent = handlers.requestMergeWithConsent {
+                                requestMergeWithConsent(captured)
+                            } else {
+                                offered.handler()
+                            }
                         }
                         Button("Cancel", role: .cancel) {
                             record("confirmation_answer", ["dialog": "merge_when_ready", "answer": "cancel"])

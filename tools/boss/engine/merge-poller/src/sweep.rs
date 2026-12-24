@@ -2807,9 +2807,10 @@ pub(crate) async fn mark_merged(
         }
         return false;
     }
-    let observation = match work_db.observe_chore_pr_merged_with_plan_gate(
+    let observation = match work_db.observe_chore_pr_merged_with_plan_gate_at_head(
         &candidate.work_item_id,
         &candidate.pr_url,
+        probe.head_ref_oid.as_deref(),
         publisher.feature_flag_enabled("background_coordinator"),
     ) {
         Ok(observation) => observation,

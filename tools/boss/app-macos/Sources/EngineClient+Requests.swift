@@ -723,12 +723,24 @@ extension EngineClient {
     /// engine replies with a `mergeWhenReadyAccepted` event and kicks the
     /// PR-reconciler so the kanban state updates promptly.
     @discardableResult
-    func sendMergeWhenReady(workItemID: String, confirmedRevisions: [OpenMergeRevision] = []) -> String? {
-        sendLine([
+    func sendMergeWhenReady(
+        workItemID: String,
+        confirmedRevisions: [OpenMergeRevision] = [],
+        designPlanConsent: WorkDesignPlanSignoff? = nil
+    ) -> String? {
+        var payload: [String: Any] = [
             "type": "merge_when_ready",
             "work_item_id": workItemID,
             "confirmed_revisions": confirmedRevisions.map(\.wirePayload),
-        ])
+        ]
+        if let consent = designPlanConsent, !consent.proposalId.isEmpty, !consent.reviewedPrUrl.isEmpty {
+            payload["design_plan_consent"] = [
+                "proposal_id": consent.proposalId,
+                "pr_url": consent.reviewedPrUrl,
+                "reviewed_head_sha": consent.reviewedPrHeadSha,
+            ]
+        }
+        return sendLine(payload)
     }
 
     /// Notify the engine that a review terminal window closed so it can

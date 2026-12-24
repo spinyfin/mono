@@ -1275,3 +1275,751 @@ fn design_revision_worker_proposals_list_surfaces_parent_design_plan_verdict() {
         "flag off must restore revision-only proposal listing"
     );
 }
+
+fn large_plan_with_entries(count: usize, files_each: usize, extra_first: usize) -> ProjectPlan {
+    let entries = (0..count)
+        .map(|idx| ProjectPlanEntry {
+            handle: Some(format!("unit-{}", idx + 1)),
+            title: format!("Capability slice {}", idx + 1),
+            kind: TaskKind::ProjectTask,
+            deliverables: vec![format!("Deliver slice {}", idx + 1)],
+            likely_changed_files: vec![format!("src/slice_{}.rs", idx + 1)],
+            estimated_changed_files: files_each + if idx == 0 { extra_first } else { 0 },
+            estimated_changed_lines: 240,
+            generated_deletions: None,
+            effort: EffortLevel::Medium,
+            reasoning: "Independent capability boundary.".to_owned(),
+            description: format!("Implement slice {}.", idx + 1),
+            ordinal: Some((idx + 1) as i64),
+            deferred: false,
+        })
+        .collect();
+    ProjectPlan {
+        entries,
+        edges: vec![],
+        merge_order_hints: vec![],
+        confidence: Default::default(),
+        notes: "Thirteen reviewable capability slices.".to_owned(),
+    }
+}
+
+#[test]
+fn merge_signoff_advances_large_plan_with_scope_decisions_to_review_and_approves_on_matching_head_merge() {
+    use boss_protocol::DesignPlanMergeSignoffState;
+
+    let (_dir, db, design, execution) = fixture();
+    let reviewed_head = "0720827462db0bccbcd08e85eda443fce60f5921";
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/5366', pr_head_sha = ?2 WHERE id = ?1",
+            params![design, reviewed_head],
+        )
+        .unwrap();
+
+    // Rounds 1 and 2 carry corrective findings; round 3 passes corrective review
+    // with 13 rows (~190 estimated files) and scope decisions S1-S4.
+    for round in 1..=2 {
+        let payload = ProjectPlanProposalPayload {
+            design_task_id: design.clone(),
+            submitted_execution_id: execution.clone(),
+            pr_url: Some("https://github.com/spinyfin/mono/pull/5366".to_owned()),
+            pr_head_sha: Some(reviewed_head.to_owned()),
+            plan: large_plan_with_entries(13, 14, 8 + round),
+        };
+        let _ = db
+            .submit_worker_proposal_with_apply_flags(
+                SubmitWorkerProposalInput {
+                    execution_id: &execution,
+                    work_item_id: &design,
+                    kind: ProposalKind::ProjectPlan,
+                    payload_json: &serde_json::to_string(&payload).unwrap(),
+                    idempotency_key: &format!("r-{round}"),
+                },
+                ProposalApplyFlags::default().with_background_coordinator(true),
+            )
+            .unwrap();
+        let binding = claim_review_event(&db, &design);
+        db.resolve_structured_gatekeeper_event(
+            &binding,
+            &review_outcome("Corrective findings."),
+            GatekeeperResolution::ProjectPlanReview {
+                verdict: ProjectPlanReviewVerdict::RequestChanges,
+                findings: vec![format!("Round {round} corrective finding.")],
+                question: None,
+            },
+        )
+        .unwrap();
+    }
+
+    // Round 3: 13 tasks, 12*14 + 22 = 190 estimated files.
+    let round3_plan = large_plan_with_entries(13, 14, 8);
+    let total_files: usize = round3_plan.entries.iter().map(|e| e.estimated_changed_files).sum();
+    assert_eq!(total_files, 190);
+    let payload_r3 = ProjectPlanProposalPayload {
+        design_task_id: design.clone(),
+        submitted_execution_id: execution.clone(),
+        pr_url: Some("https://github.com/spinyfin/mono/pull/5366".to_owned()),
+        pr_head_sha: Some(reviewed_head.to_owned()),
+        plan: round3_plan,
+    };
+    let proposal_r3 = db
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &execution,
+                work_item_id: &design,
+                kind: ProposalKind::ProjectPlan,
+                payload_json: &serde_json::to_string(&payload_r3).unwrap(),
+                idempotency_key: "r-3",
+            },
+            ProposalApplyFlags::default().with_background_coordinator(true),
+        )
+        .unwrap()
+        .unwrap()
+        .proposal;
+
+    let scope_decisions = vec![
+        "Decision S1: Keep v1 configuration in the existing product settings store.".to_owned(),
+        "Decision S2: Reuse the incremental board patch topic instead of adding a new stream.".to_owned(),
+        "Decision S3: Gate automatic rollouts behind a default-on runtime feature flag.".to_owned(),
+        "Decision S4: Defer cross-repository analytics until single-repo telemetry ships.".to_owned(),
+    ];
+    let binding_r3 = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding_r3,
+        &review_outcome("Corrective review passed in round 3; defer size and scope signoff to Merge."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: true,
+            size_note: Some("All 13 slices map cleanly to independent crate and UI boundaries.".to_owned()),
+            scope_decisions: scope_decisions.clone(),
+        },
+    )
+    .unwrap();
+
+    // Design is NOT blocked before Review: no OperatorQuestion exists, worker
+    // delivery is unblocked, and the task projects disclosures for Review.
+    assert!(db.list_operator_questions(&design).unwrap().is_empty());
+    assert_eq!(
+        db.unapproved_project_plan_blocker_for_execution(&execution, true)
+            .unwrap(),
+        None,
+        "AwaitingMergeApproval must let the design worker deliver cleanly to Review"
+    );
+
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert!(
+        db.project_plan_requires_editorial_approval(&stored, true).unwrap(),
+        "Populator must remain gated until a matching human Merge completes"
+    );
+    assert_eq!(stored.review.status, ProjectPlanReviewStatus::AwaitingMergeApproval);
+    assert_eq!(stored.review.round, 3);
+    let disclosures = stored.review.merge_disclosures.as_ref().expect("stored disclosures");
+    assert_eq!(disclosures.in_scope_entry_count, 13);
+    assert_eq!(disclosures.estimated_changed_files, 190);
+    assert_eq!(disclosures.scope_decisions, scope_decisions);
+    assert!(stored.review.merge_approval.is_none());
+
+    // Move design to InReview as PR completion does.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&design])
+        .unwrap();
+
+    let projected = task(&db, &design)
+        .design_plan_signoff
+        .expect("Task projection must carry design_plan_signoff");
+    assert_eq!(projected.state, DesignPlanMergeSignoffState::PendingMerge);
+    assert_eq!(projected.in_scope_entry_count, 13);
+    assert_eq!(projected.estimated_changed_files, 190);
+    assert_eq!(projected.scope_decisions, scope_decisions);
+    assert!(!projected.blocks_merge);
+    assert!(projected.approval_statement.contains("0720827"));
+
+    // Deliberate human Merge authorizes the exact reviewed head and proposal.
+    let (pinned_prop, pinned_head) = match db
+        .preflight_design_plan_merge_signoff(&design, "https://github.com/spinyfin/mono/pull/5366", true, true)
+        .unwrap()
+    {
+        DesignPlanMergePreflight::RequiresPinnedApproval {
+            proposal_id,
+            reviewed_head_sha,
+        } => (proposal_id, reviewed_head_sha),
+        other => panic!("expected RequiresPinnedApproval, got {other:?}"),
+    };
+    assert_eq!(pinned_prop, proposal_r3.id);
+    assert_eq!(pinned_head, reviewed_head);
+    assert!(
+        db.record_design_plan_merge_approval(
+            &design,
+            &pinned_prop,
+            "https://github.com/spinyfin/mono/pull/5366",
+            reviewed_head,
+            "review_merge",
+        )
+        .unwrap()
+    );
+    db.record_merge_intent(
+        &design,
+        "https://github.com/spinyfin/mono/pull/5366",
+        Some(reviewed_head),
+    )
+    .unwrap();
+
+    let queued_proj = task(&db, &design).design_plan_signoff.unwrap();
+    assert_eq!(queued_proj.state, DesignPlanMergeSignoffState::MergeRequested);
+    let stored_queued = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert!(
+        db.project_plan_requires_editorial_approval(&stored_queued, true)
+            .unwrap(),
+        "recording Merge intent must not pre-approve task creation before the PR merges"
+    );
+
+    // Merged PR at the exact reviewed head finalizes plan approval atomically.
+    let obs = db
+        .observe_chore_pr_merged_with_plan_gate_at_head(
+            &design,
+            "https://github.com/spinyfin/mono/pull/5366",
+            Some(reviewed_head),
+            true,
+        )
+        .unwrap();
+    assert!(obs.completed_task.is_some());
+    assert!(db.list_operator_questions(&design).unwrap().is_empty());
+    let finalized = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert!(!db.project_plan_requires_editorial_approval(&finalized, true).unwrap());
+    assert_eq!(finalized.review.status, ProjectPlanReviewStatus::Approved);
+    assert_eq!(
+        finalized.review.merge_approval.as_ref().unwrap().approved_proposal_id,
+        proposal_r3.id
+    );
+    assert_eq!(
+        task(&db, &design).design_plan_signoff.unwrap().state,
+        DesignPlanMergeSignoffState::Approved
+    );
+}
+
+#[test]
+fn merge_signoff_validation_distinguishes_clean_disclosures_from_defects_closed_designs_and_worker_questions() {
+    let (_dir, db, design, execution) = fixture();
+    submit_with_bg(&db, &design, &execution, &plan("Validated"), "v-1");
+    let binding = claim_review_event(&db, &design);
+
+    // ProjectPlanReview with MergeSignoff verdict is rejected (cannot smuggle findings/questions).
+    let wrong_variant = db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Wrong variant."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::MergeSignoff,
+            findings: vec!["Hidden defect.".into()],
+            question: None,
+        },
+    );
+    assert!(wrong_variant.is_err());
+
+    // Empty disclosures (neither size_signoff nor scope_decisions) are rejected.
+    let empty_disc = db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Empty signoff."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: false,
+            size_note: None,
+            scope_decisions: vec![],
+        },
+    );
+    assert!(empty_disc.is_err());
+
+    // Blank scope decision entry is rejected.
+    let blank_scope = db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Blank scope."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: false,
+            size_note: None,
+            scope_decisions: vec!["   ".into()],
+        },
+    );
+    assert!(blank_scope.is_err());
+
+    // Missing PR head SHA (neither plan row nor task row has one) refuses merge-signoff
+    // so signoff can never bind to an unknown commit, and a moved task head refuses too.
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = NULL WHERE id = ?1", [&design])
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE project_plan_proposals SET pr_head_sha = NULL WHERE design_task_id = ?1",
+            [&design],
+        )
+        .unwrap();
+    let missing_head = db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("No head sha."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: true,
+            size_note: None,
+            scope_decisions: vec![],
+        },
+    );
+    assert!(missing_head.is_err());
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE project_plan_proposals SET pr_head_sha = 'head-1' WHERE design_task_id = ?1",
+            [&design],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = 'head-2' WHERE id = ?1", [&design])
+        .unwrap();
+    let moved_head = db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Moved head sha."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: true,
+            size_note: None,
+            scope_decisions: vec![],
+        },
+    );
+    assert!(moved_head.is_err());
+
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = 'head-1' WHERE id = ?1", [&design])
+        .unwrap();
+
+    // An existing open worker question stays open and keeps the task Blocked when MergeSignoff resolves.
+    let worker_q_id = {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+            [&design],
+        )
+        .unwrap();
+        insert_open_yes_no_question(
+            &conn,
+            &design,
+            &OperatorQuestion {
+                text: "Use us-west for the v1 staging rollout?".into(),
+                explanation: "Context:\nTwo staging endpoints exist.\nYes:\nTarget us-west.\nNo:\nTarget eu-central.\nRecommendation:\nI recommend Yes.".into(),
+                answer_type: OperatorAnswerType::YesNo,
+            },
+            "1700000000",
+            &binding.event_id,
+            QUESTION_KIND_WORKER,
+        )
+        .unwrap()
+    };
+
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Plan itself only needs size signoff at Merge."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: true,
+            size_note: None,
+            scope_decisions: vec![],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        db.project_plan_for_design_task(&design).unwrap().unwrap().review.status,
+        ProjectPlanReviewStatus::AwaitingMergeApproval
+    );
+    let open_questions = db.list_operator_questions(&design).unwrap();
+    assert_eq!(open_questions.len(), 1);
+    assert_eq!(open_questions[0].question.id, worker_q_id);
+    assert_eq!(open_questions[0].status, boss_protocol::OperatorQuestionStatus::Open);
+    assert_eq!(task(&db, &design).status, TaskStatus::Blocked);
+
+    // Closed (`done`) design receiving ProjectPlanMergeSignoff escalates with DisclosuresCard
+    // rather than stranding in AwaitingMergeApproval with no Merge action left.
+    let (_dir2, db2, design2, exec2) = fixture();
+    submit_with_bg(&db2, &design2, &exec2, &plan("Already merged"), "closed-1");
+    let b2 = claim_review_event(&db2, &design2);
+    db2.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&exec2],
+        )
+        .unwrap();
+    db2.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&design2])
+        .unwrap();
+    db2.resolve_structured_gatekeeper_event(
+        &b2,
+        &review_outcome("Late merge-signoff after external merge."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: true,
+            size_note: None,
+            scope_decisions: vec!["Decision S1: Keep v1 local.".into()],
+        },
+    )
+    .unwrap();
+    let stored2 = db2.project_plan_for_design_task(&design2).unwrap().unwrap();
+    assert_eq!(stored2.review.status, ProjectPlanReviewStatus::Escalated);
+    let qid2 = stored2
+        .review
+        .escalation_question_id
+        .expect("closed design must raise owner card");
+    let q2 = db2
+        .list_operator_questions(&design2)
+        .unwrap()
+        .into_iter()
+        .find(|q| q.question.id == qid2)
+        .unwrap();
+    assert!(q2.question.explanation.contains("Decision S1: Keep v1 local."));
+    assert_eq!(task(&db2, &design2).status, TaskStatus::Done);
+}
+
+#[test]
+fn stale_merge_approval_invalidates_on_head_or_intent_changes_and_unsigned_external_merge_raises_owner_card() {
+    use boss_protocol::DesignPlanMergeSignoffState;
+
+    let (_dir, db, design, execution) = fixture();
+    let prop1 = submit_with_bg(&db, &design, &execution, &plan("Initial slice"), "st-1");
+    let binding = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Scope signoff at Merge."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: false,
+            size_note: None,
+            scope_decisions: vec!["Decision S1: Local SQLite cache only.".into()],
+        },
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&design])
+        .unwrap();
+
+    // Record human Merge approval and an active merge intent on head-1.
+    let pr_url = "https://github.com/o/r/pull/7";
+    assert!(
+        db.record_design_plan_merge_approval(&design, &prop1.id, pr_url, "head-1", "review_merge")
+            .unwrap()
+    );
+    let intent = db.record_merge_intent(&design, pr_url, Some("head-1")).unwrap();
+    assert!(
+        db.design_plan_merge_signoff_allows_continuation(&design, pr_url, Some("head-1"), true)
+            .unwrap()
+    );
+
+    // Ending the merge intent (e.g. queue rejection or failed merge) clears merge_approval_json via trigger.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET status = 'needs_review' WHERE id = ?1",
+            [&intent.id],
+        )
+        .unwrap();
+    assert!(
+        db.project_plan_for_design_task(&design)
+            .unwrap()
+            .unwrap()
+            .review
+            .merge_approval
+            .is_none(),
+        "ending merge_intents out of active must clear merge_approval_json"
+    );
+    assert!(
+        !db.design_plan_merge_signoff_allows_continuation(&design, pr_url, Some("head-1"), true)
+            .unwrap()
+    );
+
+    // Re-record human Merge approval, then cancel a Trunk intent: the
+    // trunk_merge_intents trigger must clear merge_approval_json.
+    assert!(
+        db.record_design_plan_merge_approval(&design, &prop1.id, pr_url, "head-1", "review_merge")
+            .unwrap()
+    );
+    let trunk = db
+        .insert_trunk_merge_intent(
+            crate::TrunkMergeIntentInsertInput::builder()
+                .work_item_id(&design)
+                .pr_url(pr_url)
+                .pr_number(7)
+                .repo("o/r")
+                .target_branch("main")
+                .build(),
+        )
+        .unwrap()
+        .expect("first trunk insert is not a duplicate");
+    assert!(db.retire_trunk_merge_intent(&trunk.id, "cancelled").unwrap());
+    assert!(
+        db.project_plan_for_design_task(&design)
+            .unwrap()
+            .unwrap()
+            .review
+            .merge_approval
+            .is_none(),
+        "retiring trunk_merge_intents as cancelled must clear merge_approval_json"
+    );
+
+    // Re-record human Merge approval on head-1, then advance PR head to head-2:
+    // SQLite trigger clears merge_approval_json, Task projection becomes StaleHead,
+    // Merge preflight refuses, and enqueue_project_plan_reviews re-opens coordinator review.
+    assert!(
+        db.record_design_plan_merge_approval(&design, &prop1.id, pr_url, "head-1", "review_merge")
+            .unwrap()
+    );
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = 'head-2' WHERE id = ?1", [&design])
+        .unwrap();
+    assert!(
+        db.project_plan_for_design_task(&design)
+            .unwrap()
+            .unwrap()
+            .review
+            .merge_approval
+            .is_none(),
+        "advancing tasks.pr_head_sha must invalidate recorded merge_approval_json"
+    );
+    let stale_proj = task(&db, &design).design_plan_signoff.unwrap();
+    assert_eq!(stale_proj.state, DesignPlanMergeSignoffState::StaleHead);
+    assert!(stale_proj.blocks_merge);
+    assert!(
+        matches!(
+            db.preflight_design_plan_merge_signoff(&design, pr_url, true, true)
+                .unwrap(),
+            DesignPlanMergePreflight::Refused(_)
+        ),
+        "Merge preflight must refuse a stale PR head"
+    );
+    assert!(
+        !db.design_plan_merge_signoff_allows_continuation(&design, pr_url, Some("head-2"), true)
+            .unwrap()
+    );
+
+    let re_enqueued = db.enqueue_project_plan_reviews().unwrap();
+    assert_eq!(
+        re_enqueued.len(),
+        1,
+        "stale-head sweep must re-open plan review on head-2"
+    );
+    assert_eq!(
+        db.project_plan_for_design_task(&design).unwrap().unwrap().review.status,
+        ProjectPlanReviewStatus::Pending
+    );
+    assert!(
+        db.design_plan_merge_signoff_allows_continuation(&design, pr_url, Some("head-2"), false)
+            .unwrap(),
+        "background_coordinator off must allow continuation for a Pending plan"
+    );
+    assert!(
+        !db.design_plan_merge_signoff_allows_continuation(&design, pr_url, Some("head-2"), true)
+            .unwrap(),
+        "background_coordinator on must block continuation for a Pending plan that needs review"
+    );
+
+    // Unsigned external merge recovery (including head mismatch against an approved older head):
+    let (_dir2, db2, design2, exec2) = fixture();
+    let prop2 = submit_with_bg(&db2, &design2, &exec2, &plan("External merge slice"), "ext-1");
+    let b2 = claim_review_event(&db2, &design2);
+    db2.resolve_structured_gatekeeper_event(
+        &b2,
+        &review_outcome("Defer scope signoff to Merge."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: true,
+            size_note: None,
+            scope_decisions: vec!["Decision S1: Keep CLI flag experimental.".into()],
+        },
+    )
+    .unwrap();
+    db2.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&exec2],
+        )
+        .unwrap();
+    db2.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&design2])
+        .unwrap();
+    // Human approved head-1, but someone pushed and merged head-2 directly on GitHub!
+    assert!(
+        db2.record_design_plan_merge_approval(&design2, &prop2.id, pr_url, "head-1", "review_merge")
+            .unwrap()
+    );
+    db2.observe_chore_pr_merged_with_plan_gate_at_head(&design2, pr_url, Some("head-2"), true)
+        .unwrap();
+
+    assert_eq!(task(&db2, &design2).status, TaskStatus::Done);
+    let post_merge = db2.project_plan_for_design_task(&design2).unwrap().unwrap();
+    assert!(
+        db2.project_plan_requires_editorial_approval(&post_merge, true).unwrap(),
+        "mismatched merged head must NOT be retroactively approved"
+    );
+    assert_eq!(post_merge.review.status, ProjectPlanReviewStatus::Escalated);
+    let qid = post_merge
+        .review
+        .escalation_question_id
+        .expect("unsigned/mismatched external merge must raise owner disclosure card");
+    let card = db2
+        .list_operator_questions(&design2)
+        .unwrap()
+        .into_iter()
+        .find(|q| q.question.id == qid)
+        .unwrap();
+    assert!(
+        card.question
+            .explanation
+            .contains("Decision S1: Keep CLI flag experimental.")
+    );
+
+    // Answering Yes approves the plan so tasks can populate without spawning a worker.
+    db2.answer_operator_question_from(
+        &qid,
+        boss_protocol::OperatorAnswer::YesNo { value: true },
+        db2.pr_state_checker.as_ref(),
+        "human",
+        None,
+        false,
+    )
+    .unwrap();
+    let approved2 = db2.project_plan_for_design_task(&design2).unwrap().unwrap();
+    assert!(!db2.project_plan_requires_editorial_approval(&approved2, true).unwrap());
+    assert_eq!(approved2.review.status, ProjectPlanReviewStatus::Approved);
+}
+
+#[test]
+fn merge_observed_without_head_sha_clears_approval_and_falls_back_to_owner_card() {
+    let (_dir, db, design, execution) = fixture();
+    let pr_url = "https://github.com/spinyfin/mono/pull/999";
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = ?2, pr_head_sha = 'head-1' WHERE id = ?1",
+            params![design, pr_url],
+        )
+        .unwrap();
+    let prop = submit_with_bg(&db, &design, &execution, &plan("Plan missing merged head"), "no-head-1");
+    let binding = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Defer scope signoff to Merge."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: true,
+            size_note: None,
+            scope_decisions: vec!["Decision S1: Keep CLI flag experimental.".into()],
+        },
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&design])
+        .unwrap();
+    assert!(
+        db.record_design_plan_merge_approval(&design, &prop.id, pr_url, "head-1", "board_card")
+            .unwrap()
+    );
+
+    // Merge probe reported no head SHA: must NOT fall back to the stored task head.
+    db.observe_chore_pr_merged_with_plan_gate_at_head(&design, pr_url, None, true)
+        .unwrap();
+
+    assert_eq!(task(&db, &design).status, TaskStatus::Done);
+    let post_merge = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(post_merge.review.status, ProjectPlanReviewStatus::Escalated);
+    assert!(
+        post_merge.review.merge_approval.is_none(),
+        "merge approval must be cleared when no merged head SHA was observed"
+    );
+    assert!(
+        post_merge.review.escalation_question_id.is_some(),
+        "missing merged head SHA must fall through to the owner disclosure card"
+    );
+}
+
+#[test]
+fn project_plan_merge_approval_kill_switch_restores_legacy_behavior_and_converts_in_flight_rows() {
+    let (_dir, db, design, execution) = fixture();
+    assert!(db.project_plan_merge_approval_enabled().unwrap());
+    assert!(editorial_review_guidance_with_merge_approval(true, true, true).contains("--verdict merge-signoff"));
+
+    submit_with_bg(&db, &design, &execution, &plan("In-flight signoff"), "ks-1");
+    let binding = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Defer scope signoff to Merge."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: true,
+            size_note: None,
+            scope_decisions: vec!["Decision S1: Use single table.".into()],
+        },
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&design])
+        .unwrap();
+
+    // Turning the kill switch OFF converts the in-flight AwaitingMergeApproval design
+    // back into an Escalated owner Yes/No decision card and blocks the design until answered.
+    db.set_project_plan_merge_approval(false).unwrap();
+    assert!(!db.project_plan_merge_approval_enabled().unwrap());
+    let legacy_guidance = editorial_review_guidance_with_merge_approval(true, true, false);
+    assert!(!legacy_guidance.contains("--verdict merge-signoff"));
+    assert!(legacy_guidance.contains("use `--verdict escalate` with a yes/no question"));
+    assert!(legacy_guidance.contains("**raise them to the owner** as a card using `--verdict escalate`"));
+
+    let rolled_back = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(rolled_back.review.status, ProjectPlanReviewStatus::Escalated);
+    assert!(rolled_back.review.escalation_question_id.is_some());
+    assert_eq!(task(&db, &design).status, TaskStatus::Blocked);
+    assert_eq!(
+        task(&db, &design).blocked_reason.as_deref(),
+        Some("awaiting_operator_answer")
+    );
+
+    // New MergeSignoff verdicts are refused while the kill switch is OFF.
+    let (_dir2, db2, design2, exec2) = fixture();
+    db2.set_project_plan_merge_approval(false).unwrap();
+    submit_with_bg(&db2, &design2, &exec2, &plan("Refused signoff"), "ks-2");
+    let b2 = claim_review_event(&db2, &design2);
+    let refused = db2.resolve_structured_gatekeeper_event(
+        &b2,
+        &review_outcome("Attempt merge-signoff while disabled."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: true,
+            size_note: None,
+            scope_decisions: vec![],
+        },
+    );
+    assert!(refused.is_err());
+}

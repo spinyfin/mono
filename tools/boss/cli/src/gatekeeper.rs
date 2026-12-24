@@ -368,6 +368,18 @@ pub(crate) struct ResolveArgs {
     /// Repository file-count limit (`--outcome split`, defaults to mono's limit when `--file-count` is used).
     #[arg(long = "file-count-limit")]
     file_count_limit: Option<u32>,
+    /// Record structured plan-size signoff for `--outcome project-plan-review --verdict merge-signoff`.
+    #[arg(long = "size-signoff")]
+    size_signoff: bool,
+    /// Optional reason plan size exceeds a single capability (`--verdict merge-signoff --size-signoff`).
+    #[arg(long = "size-reason")]
+    size_reason: Option<String>,
+    /// Verbatim scope decision from `## Scope vs. the ask` (`--verdict merge-signoff`, repeatable).
+    #[arg(long = "scope-decision")]
+    scope_decisions: Vec<String>,
+    /// File containing verbatim scope decisions, one per line (`--verdict merge-signoff`).
+    #[arg(long = "scope-decisions-file")]
+    scope_decisions_file: Option<std::path::PathBuf>,
 }
 
 fn read_file(path: &std::path::Path) -> Result<String, CliError> {
@@ -406,6 +418,15 @@ impl ResolveArgs {
         if has_retry_ci_flags && !matches!(self.outcome, Outcome::Forward | Outcome::RaiseCard) {
             return Err(CliError::usage(
                 "--retry-ci-job, --retry-ci-head, and --retry-ci-pr are only valid with --outcome raise-card or --outcome forward.",
+            ));
+        }
+        let has_merge_signoff_flags = self.size_signoff
+            || self.size_reason.is_some()
+            || !self.scope_decisions.is_empty()
+            || self.scope_decisions_file.is_some();
+        if has_merge_signoff_flags && !matches!(self.outcome, Outcome::ProjectPlanReview) {
+            return Err(CliError::usage(
+                "--size-signoff, --size-reason, --scope-decision, and --scope-decisions-file are only valid with --outcome project-plan-review --verdict merge-signoff.",
             ));
         }
         let resolution = match self.outcome {
@@ -488,11 +509,12 @@ impl ResolveArgs {
             Outcome::ProjectPlanReview => {
                 let verdict = match required(self.verdict, "verdict")?.as_str() {
                     "approve" => ProjectPlanReviewVerdict::Approve,
+                    "merge-signoff" => ProjectPlanReviewVerdict::MergeSignoff,
                     "request-changes" => ProjectPlanReviewVerdict::RequestChanges,
                     "escalate" => ProjectPlanReviewVerdict::Escalate,
                     _ => {
                         return Err(CliError::usage(
-                            "Invalid project-plan-review verdict; use approve, request-changes, or escalate.",
+                            "Invalid project-plan-review verdict; use approve, merge-signoff, request-changes, or escalate.",
                         ));
                     }
                 };
@@ -507,42 +529,86 @@ impl ResolveArgs {
                     }
                 }
                 findings.retain(|item| !item.trim().is_empty());
-                match verdict {
-                    ProjectPlanReviewVerdict::Approve => {
-                        if !findings.is_empty() {
-                            return Err(CliError::usage("An approve verdict must not include --finding."));
-                        }
-                        if self.question.is_some() || self.explanation_file.is_some() {
-                            return Err(CliError::usage("Only ESCALATE accepts an owner question."));
+                if verdict == ProjectPlanReviewVerdict::MergeSignoff {
+                    if !findings.is_empty() {
+                        return Err(CliError::usage(
+                            "A merge-signoff verdict must not include --finding; return request-changes when defects exist.",
+                        ));
+                    }
+                    if self.question.is_some() || self.explanation_file.is_some() {
+                        return Err(CliError::usage(
+                            "Only ESCALATE accepts --question or --explanation-file; merge-signoff presents disclosures in Review without a separate question card.",
+                        ));
+                    }
+                    let mut scope_decisions = self.scope_decisions;
+                    if let Some(path) = self.scope_decisions_file {
+                        let contents = read_file(&path)?;
+                        for line in contents.lines() {
+                            let trimmed = line.trim().trim_start_matches("- ").trim();
+                            if !trimmed.is_empty() {
+                                scope_decisions.push(trimmed.to_owned());
+                            }
                         }
                     }
-                    ProjectPlanReviewVerdict::RequestChanges => {
-                        if findings.is_empty() {
-                            return Err(CliError::usage(
-                                "request-changes requires at least one --finding or --findings-file.",
-                            ));
-                        }
-                        if self.question.is_some() || self.explanation_file.is_some() {
-                            return Err(CliError::usage("Only ESCALATE accepts an owner question."));
-                        }
+                    scope_decisions.retain(|item| !item.trim().is_empty());
+                    let size_note = self.size_reason.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                    if !self.size_signoff && size_note.is_some() {
+                        return Err(CliError::usage("--size-reason requires --size-signoff."));
                     }
-                    ProjectPlanReviewVerdict::Escalate => {}
-                }
-                let question = if verdict == ProjectPlanReviewVerdict::Escalate {
-                    let question = OperatorQuestion {
-                        text: required(self.question, "question")?,
-                        explanation: read_file(&required(self.explanation_file, "explanation-file")?)?,
-                        answer_type: OperatorAnswerType::YesNo,
-                    };
-                    boss_protocol::validate_gatekeeper_card(&question).map_err(CliError::usage)?;
-                    Some(Box::new(question))
+                    if !self.size_signoff && scope_decisions.is_empty() {
+                        return Err(CliError::usage(
+                            "merge-signoff requires --size-signoff and/or at least one --scope-decision (or --scope-decisions-file).",
+                        ));
+                    }
+                    GatekeeperResolution::ProjectPlanMergeSignoff {
+                        size_signoff: self.size_signoff,
+                        size_note,
+                        scope_decisions,
+                    }
                 } else {
-                    None
-                };
-                GatekeeperResolution::ProjectPlanReview {
-                    verdict,
-                    findings,
-                    question,
+                    if has_merge_signoff_flags {
+                        return Err(CliError::usage(
+                            "--size-signoff, --size-reason, --scope-decision, and --scope-decisions-file require --verdict merge-signoff.",
+                        ));
+                    }
+                    match verdict {
+                        ProjectPlanReviewVerdict::Approve => {
+                            if !findings.is_empty() {
+                                return Err(CliError::usage("An approve verdict must not include --finding."));
+                            }
+                            if self.question.is_some() || self.explanation_file.is_some() {
+                                return Err(CliError::usage("Only ESCALATE accepts an owner question."));
+                            }
+                        }
+                        ProjectPlanReviewVerdict::RequestChanges => {
+                            if findings.is_empty() {
+                                return Err(CliError::usage(
+                                    "request-changes requires at least one --finding or --findings-file.",
+                                ));
+                            }
+                            if self.question.is_some() || self.explanation_file.is_some() {
+                                return Err(CliError::usage("Only ESCALATE accepts an owner question."));
+                            }
+                        }
+                        ProjectPlanReviewVerdict::Escalate => {}
+                        ProjectPlanReviewVerdict::MergeSignoff => unreachable!(),
+                    }
+                    let question = if verdict == ProjectPlanReviewVerdict::Escalate {
+                        let question = OperatorQuestion {
+                            text: required(self.question, "question")?,
+                            explanation: read_file(&required(self.explanation_file, "explanation-file")?)?,
+                            answer_type: OperatorAnswerType::YesNo,
+                        };
+                        boss_protocol::validate_gatekeeper_card(&question).map_err(CliError::usage)?;
+                        Some(Box::new(question))
+                    } else {
+                        None
+                    };
+                    GatekeeperResolution::ProjectPlanReview {
+                        verdict,
+                        findings,
+                        question,
+                    }
                 }
             }
             Outcome::Answer => {

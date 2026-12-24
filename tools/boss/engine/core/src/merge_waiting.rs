@@ -83,7 +83,15 @@ pub async fn resume_waiting_merge(
     probe: &PrLifecycleProbe,
     executor: &dyn DirectMergeExecutor,
 ) -> bool {
-    match resume(db, candidate, probe, executor).await {
+    match resume_for_signoff(
+        db,
+        candidate,
+        probe,
+        executor,
+        publisher.feature_flag_enabled("background_coordinator"),
+    )
+    .await
+    {
         Ok(ResumeOutcome::Progressed) => {
             publisher
                 .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, "waiting_merge_progress")
@@ -104,11 +112,22 @@ pub async fn resume_waiting_merge(
     }
 }
 
+#[cfg(test)]
 async fn resume(
     db: &WorkDb,
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
     executor: &dyn DirectMergeExecutor,
+) -> Result<ResumeOutcome> {
+    resume_for_signoff(db, candidate, probe, executor, false).await
+}
+
+async fn resume_for_signoff(
+    db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+    executor: &dyn DirectMergeExecutor,
+    background_coordinator_enabled: bool,
 ) -> Result<ResumeOutcome> {
     let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
         return Ok(ResumeOutcome::Unchanged);
@@ -191,6 +210,18 @@ async fn resume(
     let Some(head) = probe.head_ref_oid.as_deref().filter(|head| !head.is_empty()) else {
         return Ok(ResumeOutcome::Unchanged);
     };
+    if !db.design_plan_merge_signoff_allows_continuation(
+        &candidate.work_item_id,
+        &candidate.pr_url,
+        Some(head),
+        background_coordinator_enabled,
+    )? {
+        db.clear_design_plan_merge_approval_logged(&candidate.work_item_id, "waiting merge continuation refused");
+        return pause(
+            MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+            "Merge paused: this design plan requires explicit Merge approval in Review for the current commit.".into(),
+        );
+    }
     if intent.approved_head_sha.as_deref() != Some(head) {
         if db.merge_intent_repaired_head(&intent, head)? || db.merge_intent_repair_pending(&intent)? {
             // A quick automatic repair can finish between two observations,

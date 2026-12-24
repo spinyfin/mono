@@ -45,6 +45,10 @@ struct WorkMergeActionHandlers {
     var startReview: (() -> Void)? = nil
     /// Sends the merge request, after the person confirms it.
     var requestMerge: (() -> Void)? = nil
+    /// Sends the merge request with the signoff captured when confirmation opened.
+    var requestMergeWithConsent: ((WorkDesignPlanSignoff?) -> Void)? = nil
+    /// Design plan signoff shown and captured by the inline merge confirmation.
+    var designPlanSignoff: WorkDesignPlanSignoff? = nil
     /// Records that the confirmation is on screen, before it is answered.
     var willConfirmMergeRequest: (() -> Void)? = nil
     var openRevision: (() -> Void)? = nil
@@ -73,22 +77,26 @@ struct WorkMergeActionHandlers {
     /// Starting AI review is left unwrapped: its pending label and inline
     /// error live only inside the merge popover, so dismissing first would
     /// hide both. The AI-review popover's Start review control stays open
-    /// for the same reason.
+    /// for the same reason. Other fields (including `designPlanSignoff`)
+    /// are copied so a later member cannot be dropped by this wrapper.
     func preceded(by first: @escaping () -> Void) -> Self {
         func wrap(_ action: (() -> Void)?) -> (() -> Void)? {
             action.map { action in { first(); action() } }
         }
-        return Self(
-            workItemID: workItemID,
-            startReview: startReview,
-            requestMerge: wrap(requestMerge),
-            willConfirmMergeRequest: willConfirmMergeRequest,
-            openRevision: wrap(openRevision),
-            openRunningRevision: wrap(openRunningRevision),
-            readReviewFindings: wrap(readReviewFindings),
-            unpark: wrap(unpark),
-            unparkProject: wrap(unparkProject),
-            resumeDispatch: wrap(resumeDispatch)
-        )
+        func wrapConsent(
+            _ action: ((WorkDesignPlanSignoff?) -> Void)?
+        ) -> ((WorkDesignPlanSignoff?) -> Void)? {
+            action.map { action in { captured in first(); action(captured) } }
+        }
+        var copy = self
+        copy.requestMerge = wrap(requestMerge)
+        copy.requestMergeWithConsent = wrapConsent(requestMergeWithConsent)
+        copy.openRevision = wrap(openRevision)
+        copy.openRunningRevision = wrap(openRunningRevision)
+        copy.readReviewFindings = wrap(readReviewFindings)
+        copy.unpark = wrap(unpark)
+        copy.unparkProject = wrap(unparkProject)
+        copy.resumeDispatch = wrap(resumeDispatch)
+        return copy
     }
 }

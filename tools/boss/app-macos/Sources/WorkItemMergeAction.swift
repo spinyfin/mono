@@ -37,6 +37,9 @@ struct WorkItemMergeAction: View {
             if task.deletedAt != nil || task.status == "archived" { return "Item is archived" }
             if task.mergeQueueState != nil { return "Merge already requested" }
             if !task.isMergeWhenReadyEligible {
+                if let blocked = task.designPlanSignoff?.mergeBlockedReason, task.designPlanSignoff?.blocksMerge == true {
+                    return blocked
+                }
                 if task.blockedReason == "review_feedback" { return "Resolve review feedback before requesting a merge" }
                 if task.blockedReason == "merge_conflict" { return "Resolve the merge conflict state before requesting a merge" }
                 return "Item must be ready for review before requesting a merge"
@@ -78,15 +81,16 @@ struct WorkItemMergeAction: View {
                     MergeWhenReadyControl(
                         isRequesting: value.requesting, style: .regular,
                         workItemID: task.id, surface: surface,
+                        designPlanSignoff: task.designPlanSignoff,
                         onPresentConfirmation: { model.presentInitialMergeConfirmation(for: task.id) },
-                        onConfirm: {
+                        onConfirmWithSignoff: { captured in
                             guard !isReadOnly, let live = model.task(withID: task.id),
                                   Value(task: live, connected: model.isConnected,
                                         requesting: model.mergingWhenReadyIDs.contains(task.id)).disabledReason == nil else {
                                 MergeWhenReadyConsent.record("click_dropped", workItemID: task.id, surface: surface, ["reason": "surface_guard"])
                                 return
                             }
-                            model.mergeWhenReady(for: live, origin: origin)
+                            model.mergeWhenReady(for: live, origin: origin, consent: .captured(captured))
                         }
                     )
                     .disabled(reason != nil)

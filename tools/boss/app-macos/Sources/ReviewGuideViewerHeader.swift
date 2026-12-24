@@ -46,6 +46,9 @@ struct ReviewGuideViewerHeader: View {
     @State private var findingsExpanded: Bool
     /// Inline readers only: the metadata disclosure under the title row.
     @State private var metadataExpanded: Bool
+    /// Viewer-local revision composer so "Request revision…" opens directly in
+    /// the standalone viewer window without competing with main-window sheets.
+    @State private var showingRevisionComposer = false
     /// The open version's generation timestamp (RFC 3339), or `nil` while
     /// still loading.
     let generatedAt: String?
@@ -110,12 +113,36 @@ struct ReviewGuideViewerHeader: View {
                     .disclosureGroupStyle(.fullRow)
                 } else {
                     metadata(for: task)
+                    if let signoff = task.designPlanSignoff {
+                        DesignPlanSignoffView(
+                            signoff: signoff,
+                            compact: true,
+                            actionsDisabled: actionsDisabled,
+                            onOpenDesignDoc: chatModel.workItemDocPresentation(for: task) != nil
+                                ? { chatModel.openWorkItemDoc(task) }
+                                : nil,
+                            onRequestRevision: !["done", "archived"].contains(task.status)
+                                ? { showingRevisionComposer = true }
+                                : nil
+                        )
+                    }
                 }
                 if inlineGuide == nil { mergeFeedbackRow(for: task) }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             .background(Color.secondary.opacity(0.06))
+            .sheet(isPresented: $showingRevisionComposer) {
+                WorkRevisionComposer(
+                    taskName: task.name,
+                    onSubmit: { description in
+                        if chatModel.submitRevision(parentTaskID: task.id, description: description) {
+                            showingRevisionComposer = false
+                        }
+                    },
+                    onCancel: { showingRevisionComposer = false }
+                )
+            }
             .task(id: "\(rootTaskId)|\(displayedSeriesId ?? "")|\(isActive)") {
                 // Skip until the guide on screen has a series id, then
                 // re-poll immediately when that series changes (same root,

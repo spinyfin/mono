@@ -115,6 +115,9 @@ struct WorkBoardCardItem: View {
         let onMergeWhenReady: (() -> Void)? = snapshot.showsMergeWhenReady
             ? { model.mergeWhenReady(for: task, origin: .board) }
             : nil
+        let onMergeWhenReadyWithConsent: ((WorkDesignPlanSignoff?) -> Void)? = snapshot.showsMergeWhenReady
+            ? { captured in model.mergeWhenReady(for: task, origin: .board, consent: .captured(captured)) }
+            : nil
         let onOpenReviewGuide: (() -> Void)? = snapshot.reviewGuidePresentation?.showsDocumentButton == true
             ? { model.openReviewGuide(for: task) }
             : nil
@@ -180,6 +183,11 @@ struct WorkBoardCardItem: View {
             },
             requestMerge: onMergeWhenReady
                 ?? (task.offersMergeRetryInMerging ? { model.mergeWhenReady(for: task, origin: .board) } : nil),
+            requestMergeWithConsent: onMergeWhenReadyWithConsent
+                ?? (task.offersMergeRetryInMerging
+                    ? { captured in model.mergeWhenReady(for: task, origin: .board, consent: .captured(captured)) }
+                    : nil),
+            designPlanSignoff: task.designPlanSignoff,
             willConfirmMergeRequest: { model.presentInitialMergeConfirmation(for: task.id) },
             openRevision: task.hasInProgressRevision ? revealActiveRevision : nil,
             openRunningRevision: revealRunningRevision,
@@ -189,58 +197,19 @@ struct WorkBoardCardItem: View {
             resumeDispatch: { model.resumeDispatch() }
         )
 
-        let selectCard = { model.selectWorkCard(snapshot.isSelected ? nil : task.id) }
+        let selectCard: () -> Void = { model.selectWorkCard(snapshot.isSelected ? nil : task.id) }
         VStack(alignment: .leading, spacing: 6) {
-            WorkBoardCardView(
-                snapshot: snapshot,
-                onFocusAgent: popover.onFocusAgent,
-                onCheckWorker: popover.onCheckWorker,
-                onRevealQueueBlocker: { blocker in
-                    if case .unreachable(let reason) = model.revealWorkCard(blocker.workItemID, productID: blocker.productID) {
-                        model.workErrorMessage = "Couldn't reveal \(blocker.label): \(reason)"
-                    }
-                },
-                isRevisionHighlighted: revisionHighlight.isHighlighted,
-                onOpenDesignDoc: onOpenDesignDoc,
-                onDepBadgeHover: { hovering in
-                    model.setDepBadgeHover(hovering ? task.id : nil)
-                },
-                onOpenAutomation: { model.openSourceAutomation(for: task) },
-                onRevisionBadgeHover: { hovering in
-                    model.setRevisionBadgeHover(hovering ? task.id : nil)
-                },
-                onRevisionBadgeTap: revealActiveRevision,
-                onGrantCiFixAttempt: popover.onGrantCiFixAttempt,
-                onStartAIReview: { target in
-                    model.startAIReview(target: target)
-                },
+            cardView(
+                popover: popover,
                 mergeActions: mergeActions,
+                onOpenDesignDoc: onOpenDesignDoc,
                 onOpenTerminal: onOpenTerminal,
-                onPresentMergeConfirmation: { model.presentInitialMergeConfirmation(for: task.id) },
                 onMergeWhenReady: onMergeWhenReady,
-                repairReviewActions: popover.repairReviewActions,
-                isRequestingMerge: isRequestingMerge,
+                onMergeWhenReadyWithConsent: onMergeWhenReadyWithConsent,
                 onOpenReviewGuide: onOpenReviewGuide,
                 onRetryReviewGuide: onRetryReviewGuide,
                 onOpenAttachments: onOpenAttachments,
-                onRevealAIReviewFindings: popover.onRevealFindings,
-                aiReviewFindingsTooltipNote: snapshot.aiReviewState == "reviewed_with_findings"
-                    ? model.aiReviewFindingsTooltipNote(revisionID: snapshot.aiReviewFindingsRevisionId)
-                    : nil,
-                onAcceptDeferredScope: { id in model.acceptDeferredScopeAttention(id: id) },
-                onCreateTaskFromDeferredScope: { id in
-                    model.createTaskFromDeferredScopeAttention(attentionID: id)
-                },
-                onAnswerOperatorQuestion: { answer in
-                    model.answerOperatorQuestion(for: task, answer: answer)
-                },
-                onDismissOperatorQuestion: { model.dismissOperatorQuestion(for: task) },
-                onOpenOperatorQuestionWorkItem: { id in
-                    if case .unreachable(let reason) = model.revealWorkCard(id, productID: task.productID) {
-                        model.workErrorMessage = "Couldn't open the work item: \(reason)"
-                    }
-                },
-                onOperatorQuestionCleared: { model.recordOperatorQuestionCardCleared(taskID: task.id) }
+                revealActiveRevision: revealActiveRevision
             )
             // `WorkBoardCardView` is `Equatable` over its snapshot and
             // keyed revision-hover boolean: without `.equatable()`, every
@@ -432,6 +401,73 @@ struct WorkBoardCardItem: View {
         }
     }
 
+    private func cardView(
+        popover: WorkCardPopoverActions,
+        mergeActions: WorkMergeActionHandlers,
+        onOpenDesignDoc: (() -> Void)?,
+        onOpenTerminal: (() -> Void)?,
+        onMergeWhenReady: (() -> Void)?,
+        onMergeWhenReadyWithConsent: ((WorkDesignPlanSignoff?) -> Void)?,
+        onOpenReviewGuide: (() -> Void)?,
+        onRetryReviewGuide: (() -> Void)?,
+        onOpenAttachments: (() -> Void)?,
+        revealActiveRevision: @escaping () -> Void
+    ) -> WorkBoardCardView {
+        WorkBoardCardView(
+            snapshot: snapshot,
+            onFocusAgent: popover.onFocusAgent,
+            onCheckWorker: popover.onCheckWorker,
+            onRevealQueueBlocker: { blocker in
+                if case .unreachable(let reason) = model.revealWorkCard(blocker.workItemID, productID: blocker.productID) {
+                    model.workErrorMessage = "Couldn't reveal \(blocker.label): \(reason)"
+                }
+            },
+            isRevisionHighlighted: revisionHighlight.isHighlighted,
+            onOpenDesignDoc: onOpenDesignDoc,
+            onDepBadgeHover: { hovering in
+                model.setDepBadgeHover(hovering ? task.id : nil)
+            },
+            onOpenAutomation: { model.openSourceAutomation(for: task) },
+            onRevisionBadgeHover: { hovering in
+                model.setRevisionBadgeHover(hovering ? task.id : nil)
+            },
+            onRevisionBadgeTap: revealActiveRevision,
+            onGrantCiFixAttempt: popover.onGrantCiFixAttempt,
+            onStartAIReview: { target in
+                model.startAIReview(target: target)
+            },
+            mergeActions: mergeActions,
+            onOpenTerminal: onOpenTerminal,
+            onPresentMergeConfirmation: { model.presentInitialMergeConfirmation(for: task.id) },
+            designPlanSignoff: task.designPlanSignoff,
+            onMergeWhenReadyWithConsent: onMergeWhenReadyWithConsent,
+            onMergeWhenReady: onMergeWhenReady,
+            repairReviewActions: popover.repairReviewActions,
+            isRequestingMerge: isRequestingMerge,
+            onOpenReviewGuide: onOpenReviewGuide,
+            onRetryReviewGuide: onRetryReviewGuide,
+            onOpenAttachments: onOpenAttachments,
+            onRevealAIReviewFindings: popover.onRevealFindings,
+            aiReviewFindingsTooltipNote: snapshot.aiReviewState == "reviewed_with_findings"
+                ? model.aiReviewFindingsTooltipNote(revisionID: snapshot.aiReviewFindingsRevisionId)
+                : nil,
+            onAcceptDeferredScope: { id in model.acceptDeferredScopeAttention(id: id) },
+            onCreateTaskFromDeferredScope: { id in
+                model.createTaskFromDeferredScopeAttention(attentionID: id)
+            },
+            onAnswerOperatorQuestion: { answer in
+                model.answerOperatorQuestion(for: task, answer: answer)
+            },
+            onDismissOperatorQuestion: { model.dismissOperatorQuestion(for: task) },
+            onOpenOperatorQuestionWorkItem: { id in
+                if case .unreachable(let reason) = model.revealWorkCard(id, productID: task.productID) {
+                    model.workErrorMessage = "Couldn't open the work item: \(reason)"
+                }
+            },
+            onOperatorQuestionCleared: { model.recordOperatorQuestionCardCleared(taskID: task.id) }
+        )
+    }
+
     // Emits a debug log entry capturing the full doc-link render state for
     // this card. Gated at .debug() so it is silent in normal builds; surface
     // via Console.app (filter subsystem "dev.spinyfin.bossmacapp", category
@@ -547,6 +583,10 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     var onOpenTerminal: (() -> Void)? = nil
     /// Records the click before the initial consent dialog is answered.
     var onPresentMergeConfirmation: (() -> Void)? = nil
+    /// Design plan signoff displayed and captured by the board card's Merge confirmation.
+    var designPlanSignoff: WorkDesignPlanSignoff? = nil
+    /// Invoked after the user confirms "Merge When Ready" with the captured signoff.
+    var onMergeWhenReadyWithConsent: ((WorkDesignPlanSignoff?) -> Void)? = nil
     /// Invoked after the user confirms "Merge When Ready".
     var onMergeWhenReady: (() -> Void)? = nil
     var repairReviewActions: MergeRepairReviewActions? = nil
@@ -589,6 +629,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.snapshot == rhs.snapshot
             && lhs.isRequestingMerge == rhs.isRequestingMerge
+            && lhs.designPlanSignoff == rhs.designPlanSignoff
             && lhs.isRevisionHighlighted == rhs.isRevisionHighlighted
             && lhs.aiReviewFindingsTooltipNote == rhs.aiReviewFindingsTooltipNote
     }
@@ -600,7 +641,9 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 onOpenAttachments: onOpenAttachments,
                 onOpenTerminal: onOpenTerminal,
                 mergeWorkItemID: snapshot.id,
+                designPlanSignoff: designPlanSignoff,
                 onPresentMergeConfirmation: onPresentMergeConfirmation,
+                onMergeWhenReadyWithConsent: onMergeWhenReadyWithConsent,
                 onMergeWhenReady: onMergeWhenReady,
                 isRequestingMerge: isRequestingMerge,
                 onOpenReviewGuide: onOpenReviewGuide,

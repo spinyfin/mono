@@ -73,9 +73,9 @@ pub(super) async fn verify_design_doc_read_before_approval(
     let approving = matches!(
         resolution,
         GatekeeperResolution::ProjectPlanReview {
-            verdict: ProjectPlanReviewVerdict::Approve,
+            verdict: ProjectPlanReviewVerdict::Approve | ProjectPlanReviewVerdict::MergeSignoff,
             ..
-        }
+        } | GatekeeperResolution::ProjectPlanMergeSignoff { .. }
     );
     if !approving
         || !ctx

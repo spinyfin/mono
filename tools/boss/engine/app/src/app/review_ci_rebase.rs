@@ -105,6 +105,16 @@ pub(super) struct CiFailureMergeRebaseContext {
     pub blocked_reason: String,
     pub mechanism: boss_engine_runtime::merge_mechanism::MergeMechanism,
     pub confirmed_revisions: Vec<boss_protocol::OpenMergeRevision>,
+    pub consented_design_plan: Option<ConsentedDesignPlan>,
+}
+
+/// The design plan a person consented to with this Merge click. The rebase
+/// path records it as an approval only when the head it is about to arm is
+/// still the reviewed one.
+pub(super) struct ConsentedDesignPlan {
+    pub proposal_id: String,
+    pub reviewed_head_sha: String,
+    pub surface: &'static str,
 }
 
 pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseContext) {
@@ -121,6 +131,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
         blocked_reason,
         mechanism,
         confirmed_revisions,
+        consented_design_plan,
     } = ctx;
     let merge_probe = server_state.merge_probe.clone();
     let cube_client = server_state.cube_client.clone();
@@ -213,6 +224,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                         .pr_url(pr_url)
                         .mechanism(mechanism)
                         .confirmed_revisions(confirmed_revisions)
+                        .maybe_consented_design_plan(consented_design_plan)
                         .publisher(publisher)
                         .build(),
                     after_rebase,
@@ -447,6 +459,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                         .pr_url(pr_url)
                         .mechanism(mechanism)
                         .confirmed_revisions(confirmed_revisions)
+                        .maybe_consented_design_plan(consented_design_plan)
                         .publisher(publisher)
                         .reply_already_sent(true)
                         .build(),
@@ -662,6 +675,7 @@ struct ArmAfterCiRebaseArgs {
     pr_url: String,
     mechanism: boss_engine_runtime::merge_mechanism::MergeMechanism,
     confirmed_revisions: Vec<boss_protocol::OpenMergeRevision>,
+    consented_design_plan: Option<ConsentedDesignPlan>,
     publisher: Arc<dyn boss_execution_contracts::ExecutionPublisher>,
     #[builder(default)]
     reply_already_sent: bool,
@@ -680,9 +694,88 @@ async fn arm_after_ci_rebase(args: ArmAfterCiRebaseArgs, after_rebase: AfterReba
         pr_url,
         mechanism,
         confirmed_revisions,
+        consented_design_plan,
         publisher,
         reply_already_sent,
     } = args;
+    let rebased_head = after_rebase.rebased_head_sha.as_deref();
+    // A rebase that moved the head invalidates the click's consent; an earlier
+    // rebase the person has already reviewed leaves it standing for this head.
+    let consented = consented_design_plan.filter(|plan| rebased_head == Some(plan.reviewed_head_sha.as_str()));
+    let recorded = match consented.as_ref() {
+        Some(plan) => work_db.record_design_plan_merge_approval(
+            &work_item_id,
+            &plan.proposal_id,
+            &pr_url,
+            &plan.reviewed_head_sha,
+            plan.surface,
+        ),
+        None => Ok(true),
+    };
+    let allowed = match recorded {
+        Ok(true) => work_db.design_plan_merge_signoff_allows_continuation(
+            &work_item_id,
+            &pr_url,
+            rebased_head,
+            publisher.feature_flag_enabled("background_coordinator"),
+        ),
+        refused_or_failed => refused_or_failed,
+    };
+    match allowed {
+        Ok(true) => {}
+        Ok(false) => {
+            work_db.clear_design_plan_merge_approval_logged(
+                &work_item_id,
+                "ci rebase changed the approved design plan head",
+            );
+            let message = "This design PR was updated onto its base branch; review the current plan disclosures and choose Merge again.".to_owned();
+            if reply_already_sent {
+                surface_ci_rebase_card_detail(
+                    &work_db,
+                    publisher.as_ref(),
+                    &product_id,
+                    &work_item_id,
+                    &pr_url,
+                    &message,
+                    "ci_merge_rebase_signoff_required",
+                )
+                .await;
+            } else {
+                refuse_merge_when_ready(&sink, &request_id, &work_item_id, message);
+            }
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(
+                %work_item_id,
+                %pr_url,
+                ?err,
+                "merge_when_ready: design plan signoff continuation check failed after CI rebase"
+            );
+            let message = merge_error(
+                &work_item_id,
+                Some(&pr_url),
+                "This merge request could not be verified after updating the PR; try merging again.",
+                &err,
+            );
+            if reply_already_sent {
+                surface_ci_rebase_card_detail(
+                    &work_db,
+                    publisher.as_ref(),
+                    &product_id,
+                    &work_item_id,
+                    &pr_url,
+                    &message,
+                    "ci_merge_rebase_signoff_check_failed",
+                )
+                .await;
+            } else {
+                refuse_merge_when_ready(&sink, &request_id, &work_item_id, message);
+            }
+            return;
+        }
+    }
+    let pinned_design_plan_head_sha = consented.map(|plan| plan.reviewed_head_sha);
     match mechanism {
         boss_engine_runtime::merge_mechanism::MergeMechanism::Direct => {
             arm_direct_github_merge(
@@ -703,6 +796,7 @@ async fn arm_after_ci_rebase(args: ArmAfterCiRebaseArgs, after_rebase: AfterReba
                     .always_publish(true)
                     .release_deferred_conflict_on_refusal(false)
                     .kick_reconciler_on_error(true)
+                    .maybe_pinned_design_plan_head_sha(pinned_design_plan_head_sha)
                     .after_rebase(after_rebase)
                     .reply_already_sent(reply_already_sent)
                     .build(),
@@ -723,6 +817,7 @@ async fn arm_after_ci_rebase(args: ArmAfterCiRebaseArgs, after_rebase: AfterReba
                     .retire_stale_and_retry(true)
                     .kick_pr_reconciler(true)
                     .publish_reason("ci_merge_rebase_trunk_submitted")
+                    .maybe_pinned_design_plan_head_sha(pinned_design_plan_head_sha)
                     .after_rebase(after_rebase)
                     .reply_already_sent(reply_already_sent)
                     .build(),

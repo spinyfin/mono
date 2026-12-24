@@ -398,6 +398,7 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         merge_blocking_state: None,
         merge_popover_status: None,
         file_count_allowance: None,
+        design_plan_signoff: None,
         // Derived; populated after mapping by attach_navigator.
         navigator: None,
         // Resolved per-task doc-link state. Computed by

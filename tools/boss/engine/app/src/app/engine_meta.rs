@@ -693,6 +693,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::PROJECT_PLAN_MERGE_APPROVAL_FLAG
+                && let Err(err) = server_state.work_db.set_project_plan_merge_approval(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             // Warn when a flag is enabled but its backing capability is
             // absent from this build.
             if enabled
@@ -1216,6 +1222,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::PROJECT_PLAN_SCOPE_REVIEW_FLAG
                 && let Err(err) = server_state.work_db.set_project_plan_scope_review(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::PROJECT_PLAN_MERGE_APPROVAL_FLAG
+                && let Err(err) = server_state.work_db.set_project_plan_merge_approval(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

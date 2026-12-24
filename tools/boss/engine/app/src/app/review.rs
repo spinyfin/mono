@@ -88,7 +88,7 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
     let FrontendRequest::MergeWhenReady {
         work_item_id,
         confirmed_revisions,
-        design_plan_consent: _,
+        design_plan_consent,
     } = req
     else {
         unreachable!()
@@ -269,6 +269,68 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
         } else {
             None
         };
+        let is_deliberate_human_caller = matches!(server_state.classify_peer(peer_pid), PeerClass::Other)
+            && resolve_status_actor(&server_state, peer_pid) == boss_protocol::LAST_STATUS_ACTOR_HUMAN;
+        let bg_coordinator_enabled = server_state.feature_flags.is_enabled("background_coordinator");
+        let design_plan_preflight = match work_db.preflight_design_plan_merge_signoff(
+            &work_item_id,
+            &pr_url,
+            is_deliberate_human_caller,
+            bg_coordinator_enabled,
+        ) {
+            Ok(boss_work_db::project_plans::DesignPlanMergePreflight::Refused(reason)) => {
+                refuse_merge_when_ready(&sink, &request_id, &work_item_id, reason);
+                return;
+            }
+            Ok(preflight) => preflight,
+            Err(err) => {
+                refuse_merge_when_ready(
+                    &sink,
+                    &request_id,
+                    &work_item_id,
+                    merge_error(
+                        &work_item_id,
+                        Some(&pr_url),
+                        "This design’s implementation plan could not be verified; try merging again.",
+                        &err,
+                    ),
+                );
+                return;
+            }
+        };
+        if let boss_work_db::project_plans::DesignPlanMergePreflight::RequiresPinnedApproval {
+            proposal_id,
+            reviewed_head_sha,
+        } = &design_plan_preflight
+        {
+            match design_plan_consent.as_ref() {
+                None => {
+                    refuse_merge_when_ready(
+                        &sink,
+                        &request_id,
+                        &work_item_id,
+                        "This merge request is missing the plan disclosures you reviewed; refresh Review and merge again."
+                            .to_owned(),
+                    );
+                    return;
+                }
+                Some(consent)
+                    if consent.proposal_id != *proposal_id
+                        || consent.reviewed_head_sha != *reviewed_head_sha
+                        || !boss_github::pr_url::same_pr(&consent.pr_url, &pr_url) =>
+                {
+                    refuse_merge_when_ready(
+                        &sink,
+                        &request_id,
+                        &work_item_id,
+                        "This merge request no longer matches the plan disclosures you reviewed; refresh Review and merge again."
+                            .to_owned(),
+                    );
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
         // The open revisions the person confirmed with this request. They are
         // stored with the request only once it is about to reach GitHub, so
         // every refusal before that point leaves nothing behind.
@@ -410,6 +472,17 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     blocked_reason: ci_blocked_reason,
                     mechanism,
                     confirmed_revisions: confirmed_now,
+                    consented_design_plan: match design_plan_preflight {
+                        boss_work_db::project_plans::DesignPlanMergePreflight::RequiresPinnedApproval {
+                            proposal_id,
+                            reviewed_head_sha,
+                        } => Some(super::review_ci_rebase::ConsentedDesignPlan {
+                            proposal_id,
+                            reviewed_head_sha,
+                            surface,
+                        }),
+                        _ => None,
+                    },
                 },
             )
             .await;
@@ -445,6 +518,48 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                 tracing::warn!(?err, %work_item_id, "could not record merge AI-review override observation");
             }
         }
+        let pinned_design_plan_head_sha = match design_plan_preflight {
+            boss_work_db::project_plans::DesignPlanMergePreflight::NotRequired => None,
+            boss_work_db::project_plans::DesignPlanMergePreflight::RequiresPinnedApproval {
+                proposal_id,
+                reviewed_head_sha,
+            } => {
+                match work_db.record_design_plan_merge_approval(
+                    &work_item_id,
+                    &proposal_id,
+                    &pr_url,
+                    &reviewed_head_sha,
+                    surface,
+                ) {
+                    Ok(true) => Some(reviewed_head_sha),
+                    Ok(false) => {
+                        refuse_merge_when_ready(
+                            &sink,
+                            &request_id,
+                            &work_item_id,
+                            "This design PR changed since its plan disclosures were reviewed; wait for plan review on the current commit before merging."
+                                .to_owned(),
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        refuse_merge_when_ready(
+                            &sink,
+                            &request_id,
+                            &work_item_id,
+                            merge_error(
+                                &work_item_id,
+                                Some(&pr_url),
+                                "This merge request could not be saved; try again.",
+                                &err,
+                            ),
+                        );
+                        return;
+                    }
+                }
+            }
+            boss_work_db::project_plans::DesignPlanMergePreflight::Refused(_) => unreachable!(),
+        };
         match mechanism {
             boss_engine_runtime::merge_mechanism::MergeMechanism::Direct => {
                 tracing::info!(%request_id, elapsed_ms = recv_instant.elapsed().as_secs_f64() * 1000.0, "merge request preflight completed");
@@ -465,6 +580,7 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                     .always_publish(false)
                     .release_deferred_conflict_on_refusal(true)
                     .kick_reconciler_on_error(false)
+                    .maybe_pinned_design_plan_head_sha(pinned_design_plan_head_sha)
                     .recv_instant(recv_instant)
                     .transient_retry_enabled(
                         server_state
@@ -491,6 +607,7 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                         .retire_stale_and_retry(false)
                         .kick_pr_reconciler(false)
                         .publish_reason("trunk_merge_submitted")
+                        .maybe_pinned_design_plan_head_sha(pinned_design_plan_head_sha)
                         .build(),
                 )
                 .await;
@@ -542,6 +659,7 @@ pub(super) struct DirectMergeArmRequest {
     pub release_deferred_conflict_on_refusal: bool,
     pub kick_reconciler_on_error: bool,
     pub after_rebase: Option<AfterRebaseRecord>,
+    pub pinned_design_plan_head_sha: Option<String>,
     pub recv_instant: Option<std::time::Instant>,
     /// True when an early `MergeWhenReadyAccepted { action: "rebasing_onto_base" }`
     /// was already sent to the caller before the rebase started. When set, no
@@ -577,6 +695,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
         release_deferred_conflict_on_refusal,
         kick_reconciler_on_error,
         after_rebase,
+        pinned_design_plan_head_sha,
         recv_instant,
         reply_already_sent,
         transient_retry_enabled,
@@ -591,6 +710,9 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
     let confirmation = match work_db.remember_confirmed_merge_revisions(&work_item_id, &pr_url, &confirmed_revisions) {
         Ok(confirmation) => confirmation,
         Err(err) => {
+            if pinned_design_plan_head_sha.is_some() {
+                work_db.clear_design_plan_merge_approval_logged(&work_item_id, "direct merge did not proceed");
+            }
             if reply_already_sent {
                 surface_ci_rebase_card_detail(
                     &work_db,
@@ -628,9 +750,11 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
         .ok()
         .flatten()
         .map(|intent| intent.id);
-    let expected_head_sha = after_rebase
-        .as_ref()
-        .and_then(|after| after.rebased_head_sha.as_deref());
+    let expected_head_sha = pinned_design_plan_head_sha.as_deref().or_else(|| {
+        after_rebase
+            .as_ref()
+            .and_then(|after| after.rebased_head_sha.as_deref())
+    });
     let external_started = std::time::Instant::now();
     // A click on an old base is recorded as waiting; the poller then updates it.
     let deferred_head = match after_rebase {
@@ -676,9 +800,45 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
     });
     match result {
         Ok(success) => {
+            if let Some(ref pinned_head) = pinned_design_plan_head_sha
+                && success.head_sha != *pinned_head
+            {
+                if let Err(err) = work_db.record_unrecorded_merge_disarm(
+                    &work_item_id,
+                    &pr_url,
+                    &success.head_sha,
+                    prior_intent.as_deref(),
+                ) {
+                    tracing::warn!(%work_item_id, %pr_url, ?err, "merge_when_ready: could not record the merge disarm");
+                }
+                work_db.clear_design_plan_merge_approval_logged(&work_item_id, "direct merge did not proceed");
+                event_bus.publish(Event::PrReconcileRequested { pr_url: pr_url.clone() });
+                let _ = work_db.forget_confirmed_merge_revisions(&confirmation);
+                let stale_msg =
+                    "This design PR changed since its plan disclosures were reviewed; wait for plan review on the current commit before merging."
+                        .to_owned();
+                if reply_already_sent {
+                    surface_ci_rebase_card_detail(
+                        &work_db,
+                        publisher.as_ref(),
+                        &product_id,
+                        &work_item_id,
+                        &pr_url,
+                        &stale_msg,
+                        "ci_merge_rebase_arm_failed",
+                    )
+                    .await;
+                } else {
+                    refuse_merge_when_ready(&sink, &request_id, &work_item_id, stale_msg);
+                }
+                return;
+            }
             if after_rebase.as_ref().and_then(|after| after.head_sha_before.as_deref())
                 == Some(success.head_sha.as_str())
             {
+                if pinned_design_plan_head_sha.is_some() {
+                    work_db.clear_design_plan_merge_approval_logged(&work_item_id, "direct merge did not proceed");
+                }
                 // GitHub already accepted `gh pr merge --auto` on the stale
                 // head; record a durable disarm obligation so the poller turns
                 // auto-merge off instead of leaving it armed and untracked.
@@ -738,6 +898,9 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             let record = match record {
                 Ok(record) => record,
                 Err(err) => {
+                    if pinned_design_plan_head_sha.is_some() {
+                        work_db.clear_design_plan_merge_approval_logged(&work_item_id, "direct merge did not proceed");
+                    }
                     if let Err(forget) = work_db.forget_confirmed_merge_revisions(&confirmation) {
                         tracing::warn!(work_item_id = %work_item_id, ?forget, "merge_when_ready: could not drop the unrecorded request's confirmation");
                     }
@@ -815,6 +978,20 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             let error = err
                 .downcast_ref::<merge_when_ready::MergeNotAnswered>()
                 .expect("typed temporary error");
+            if let (Some(pinned), Some(head)) = (pinned_design_plan_head_sha.as_deref(), error.head_sha.as_deref())
+                && pinned != head
+            {
+                work_db.clear_design_plan_merge_approval_logged(&work_item_id, "direct merge did not proceed");
+                let _ = work_db.forget_confirmed_merge_revisions(&confirmation);
+                refuse_merge_when_ready(
+                    &sink,
+                    &request_id,
+                    &work_item_id,
+                    "This design PR changed since its plan disclosures were reviewed; wait for plan review on the current commit before merging."
+                        .to_owned(),
+                );
+                return;
+            }
             waiting::accept_retry(
                 &work_db,
                 publisher.as_ref(),
@@ -848,6 +1025,20 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                         .map(|u| u.head_sha.as_str())
                 })
                 .expect("typed waiting or unsettled result");
+            if let Some(pinned) = pinned_design_plan_head_sha.as_deref()
+                && pinned != head_sha
+            {
+                work_db.clear_design_plan_merge_approval_logged(&work_item_id, "direct merge did not proceed");
+                let _ = work_db.forget_confirmed_merge_revisions(&confirmation);
+                refuse_merge_when_ready(
+                    &sink,
+                    &request_id,
+                    &work_item_id,
+                    "This design PR changed since its plan disclosures were reviewed; wait for plan review on the current commit before merging."
+                        .to_owned(),
+                );
+                return;
+            }
             waiting::accept(
                 &work_db,
                 publisher.as_ref(),
@@ -870,6 +1061,9 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             }
         }
         Err(err) => {
+            if pinned_design_plan_head_sha.is_some() {
+                work_db.clear_design_plan_merge_approval_logged(&work_item_id, "direct merge did not proceed");
+            }
             let message = format!("{err:#}");
             tracing::warn!(
                 work_item_id = %work_item_id,
@@ -1042,6 +1236,10 @@ pub(super) struct TrunkQueueMergeRequest {
     /// was already sent before the rebase started.
     #[builder(default)]
     pub reply_already_sent: bool,
+    /// Reviewed design-plan head this submission is pinned to. When set, Trunk
+    /// re-probes the live GitHub head immediately before submit and fails closed
+    /// on mismatch or probe failure.
+    pub pinned_design_plan_head_sha: Option<String>,
 }
 
 /// The `trunk_queue` branch of [`handle_merge_when_ready`]: submit the PR
@@ -1069,9 +1267,14 @@ pub(super) async fn handle_trunk_queue_merge(
         publish_reason,
         after_rebase,
         reply_already_sent,
+        pinned_design_plan_head_sha,
     } = req;
     let publisher = server_state.publisher.clone();
+    let has_design_plan_approval = pinned_design_plan_head_sha.is_some();
     let reply_or_surface_error = async |message: String| {
+        if has_design_plan_approval {
+            work_db.clear_design_plan_merge_approval_logged(&work_item_id, "trunk merge refused before submit");
+        }
         if reply_already_sent {
             surface_ci_rebase_card_detail(
                 &work_db,
@@ -1227,6 +1430,12 @@ pub(super) async fn handle_trunk_queue_merge(
                     // The queue rejected the PR for a conflict and the intent
                     // is parked. Merge means "get this merged": start or
                     // await the resolution, or resubmit if it is mergeable.
+                    // Conflict repair rewrites the head, so drop any approval
+                    // recorded for this click.
+                    if has_design_plan_approval {
+                        work_db
+                            .clear_design_plan_merge_approval_logged(&work_item_id, "trunk merge parked for conflict");
+                    }
                     resume_trunk_conflict_resolution(
                         &server_state,
                         &work_db,
@@ -1250,6 +1459,15 @@ pub(super) async fn handle_trunk_queue_merge(
                     // queue entry. Design: "a second merge click on an
                     // already-active intent is a no-op that re-reports
                     // current queue state".
+                    let live = boss_engine_merge_poller::trunk_merge::intent_is_live_in_queue(
+                        active.last_trunk_state.as_deref(),
+                    );
+                    if has_design_plan_approval && !live {
+                        work_db.clear_design_plan_merge_approval_logged(
+                            &work_item_id,
+                            "trunk duplicate click is not live in queue",
+                        );
+                    }
                     reply_duplicate_trunk_merge_click(&sink, &request_id, work_item_id, pr_url, active);
                     return;
                 }
@@ -1315,6 +1533,64 @@ pub(super) async fn handle_trunk_queue_merge(
             .pr(boss_trunk_client::TrunkPrRef::new(coords.number))
             .target_branch(target_branch.clone())
             .build();
+        if let Some(pinned) = pinned_design_plan_head_sha.as_deref() {
+            let refusal = match server_state_for_submit.merge_probe.probe(&pr_url).await {
+                Ok(probe) if probe.head_ref_oid.as_deref() == Some(pinned) => None,
+                Ok(probe) => {
+                    tracing::warn!(
+                        %work_item_id,
+                        %pr_url,
+                        pinned_head = %pinned,
+                        live_head = ?probe.head_ref_oid,
+                        "merge_when_ready: refusing Trunk submit; live head moved after plan review"
+                    );
+                    Some(
+                        "This design PR changed since its plan disclosures were reviewed; wait for plan review on the current commit before merging.",
+                    )
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %work_item_id,
+                        %pr_url,
+                        ?err,
+                        "merge_when_ready: live head probe failed before Trunk submit"
+                    );
+                    Some("This design PR could not be verified against GitHub; try merging again.")
+                }
+            };
+            if let Some(message) = refusal {
+                work_db.clear_design_plan_merge_approval_logged(&work_item_id, "trunk live head not verified");
+                if let Err(del_err) = work_db.delete_trunk_merge_intent(&intent.id) {
+                    tracing::error!(
+                        %work_item_id,
+                        intent_id = %intent.id,
+                        ?del_err,
+                        "merge_when_ready: failed to roll back trunk merge intent after live head check",
+                    );
+                }
+                if reply_already_sent {
+                    surface_ci_rebase_card_detail(
+                        &work_db,
+                        publisher.as_ref(),
+                        &product_id,
+                        &work_item_id,
+                        &pr_url,
+                        message,
+                        "ci_merge_rebase_arm_failed",
+                    )
+                    .await;
+                } else {
+                    send_response(
+                        &sink,
+                        &request_id,
+                        FrontendEvent::WorkError {
+                            message: message.to_owned(),
+                        },
+                    );
+                }
+                return;
+            }
+        }
         work_db.observe_merge_lifecycle(&work_item_id, MergeLedgerEvent::MergeAttempted, "trunk_submit");
         match trunk_client.submit_pull_request(&request).await {
             Ok(()) => {
@@ -1385,6 +1661,9 @@ pub(super) async fn handle_trunk_queue_merge(
                 }
             }
             Err(err) => {
+                if has_design_plan_approval {
+                    work_db.clear_design_plan_merge_approval_logged(&work_item_id, "trunk submit failed");
+                }
                 // The queue can refuse a PR because it conflicts (or while
                 // GitHub's mergeability is still UNKNOWN). That is not an
                 // error to show: park the submission the way a queue eviction

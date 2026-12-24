@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use boss_engine_pr_diff::{
     CanonicalPrId, PrDiffApiError, PrDiffApiErrorKind, PrDiffService, PrDiffSource, PrFileSource,
 };
+use boss_engine_runtime::merge_when_ready::DirectMergeExecutor;
 use boss_github::pr_files::{PrComparisonRevision, PrFileInventoryEntry};
 use boss_protocol::{
     GatekeeperOutcome, GatekeeperPrFilePage, GatekeeperRefusal, GatekeeperResolution, OperatorAnswerType,
@@ -15,19 +16,19 @@ use boss_protocol::{
 };
 use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 
-const PR_URL: &str = "https://github.com/spinyfin/mono/pull/5058";
-const DOC: &str = "tools/boss/docs/designs/release-mirror.md";
+pub(super) const PR_URL: &str = "https://github.com/spinyfin/mono/pull/5058";
+pub(super) const DOC: &str = "tools/boss/docs/designs/release-mirror.md";
 const BG_PID: libc::pid_t = 99_981;
 
 /// A design pull request on a fake GitHub.
-struct DesignPr {
+pub(super) struct DesignPr {
     head_sha: StdMutex<String>,
     files: StdMutex<Vec<(String, String)>>,
     unreachable: AtomicBool,
 }
 
 impl DesignPr {
-    fn new(files: &[(&str, &str)]) -> Arc<Self> {
+    pub(super) fn new(files: &[(&str, &str)]) -> Arc<Self> {
         Arc::new(Self {
             head_sha: StdMutex::new("head1".into()),
             files: StdMutex::new(
@@ -40,7 +41,7 @@ impl DesignPr {
         })
     }
 
-    fn push(&self, head_sha: &str) {
+    pub(super) fn push(&self, head_sha: &str) {
         *self.head_sha.lock().unwrap() = head_sha.to_owned();
     }
 
@@ -104,6 +105,22 @@ impl PrFileSource for DesignPr {
 
 /// A running design worker whose task is bound to `pr`.
 fn fixture_with_pr(pr: &Arc<DesignPr>) -> WorkerFixture {
+    fixture_with_pr_and_merge_executor(pr, None)
+}
+
+pub(super) fn fixture_with_pr_and_merge_executor(
+    pr: &Arc<DesignPr>,
+    direct_merge_executor: Option<Arc<dyn DirectMergeExecutor>>,
+) -> WorkerFixture {
+    fixture_with_pr_merge_executor_and_probe(pr, direct_merge_executor, None, None)
+}
+
+pub(super) fn fixture_with_pr_merge_executor_and_probe(
+    pr: &Arc<DesignPr>,
+    direct_merge_executor: Option<Arc<dyn DirectMergeExecutor>>,
+    merge_probe: Option<Arc<dyn boss_engine_runtime::merge_poller::MergeProbe>>,
+    trunk_client: Option<boss_trunk_client::TrunkClient>,
+) -> WorkerFixture {
     let fx = WorkerFixture::with_state(test_server_state_with_overrides(
         ServerStateOverrides::builder()
             .cube_client(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube))
@@ -113,6 +130,9 @@ fn fixture_with_pr(pr: &Arc<DesignPr>) -> WorkerFixture {
             )))
             .pr_diff(Arc::new(PrDiffService::with_source(pr.clone())))
             .pr_file_source(pr.clone())
+            .maybe_direct_merge_executor(direct_merge_executor)
+            .maybe_merge_probe(merge_probe)
+            .maybe_trunk_client(trunk_client)
             .build(),
     ));
     fx.server_state
@@ -121,6 +141,15 @@ fn fixture_with_pr(pr: &Arc<DesignPr>) -> WorkerFixture {
         .unwrap();
     let fx = into_design(fx.running());
     bind_pr(&fx, Some(PR_URL));
+    fx.server_state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2 WHERE id = ?1",
+            rusqlite::params![fx.work_item_id, pr.head_sha.lock().unwrap().as_str()],
+        )
+        .unwrap();
     fx
 }
 
@@ -202,17 +231,31 @@ fn start_turn(fx: &WorkerFixture, event_id: &str, spawn_token: &str) {
 }
 
 async fn resolve(fx: &WorkerFixture, event_id: &str, verdict: ProjectPlanReviewVerdict) -> FrontendEvent {
-    let (findings, question) = match verdict {
-        ProjectPlanReviewVerdict::Approve => (vec![], None),
-        ProjectPlanReviewVerdict::RequestChanges => (vec!["Publish the design doc's PR and resubmit.".into()], None),
-        ProjectPlanReviewVerdict::Escalate => (
-            vec!["The design doc could not be read.".into()],
-            Some(OperatorQuestion {
+    let resolution = match verdict {
+        ProjectPlanReviewVerdict::Approve => GatekeeperResolution::ProjectPlanReview {
+            verdict,
+            findings: vec![],
+            question: None,
+        },
+        ProjectPlanReviewVerdict::MergeSignoff => GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: true,
+            size_note: None,
+            scope_decisions: vec!["Decision S1: Keep v1 local.".into()],
+        },
+        ProjectPlanReviewVerdict::RequestChanges => GatekeeperResolution::ProjectPlanReview {
+            verdict,
+            findings: vec!["Publish the design doc's PR and resubmit.".into()],
+            question: None,
+        },
+        ProjectPlanReviewVerdict::Escalate => GatekeeperResolution::ProjectPlanReview {
+            verdict,
+            findings: vec!["The design doc could not be read.".into()],
+            question: Some(Box::new(OperatorQuestion {
                 text: "Approve the plan without a full read of its design?".into(),
                 answer_type: OperatorAnswerType::YesNo,
                 explanation: "Context:\nThe design could not be read.\nYes:\nApprove the plan as it is.\nNo:\nReturn it to the design worker.\nRecommendation:\nI recommend No because nobody checked it.".into(),
-            }),
-        ),
+            })),
+        },
     };
     call_plan_verb(
         &fx.server_state,
@@ -225,11 +268,7 @@ async fn resolve(fx: &WorkerFixture, event_id: &str, verdict: ProjectPlanReviewV
                 reason: "Compared with the design doc.".into(),
                 actions: vec!["Recorded the verdict.".into()],
             },
-            resolution: GatekeeperResolution::ProjectPlanReview {
-                verdict,
-                findings,
-                question: question.map(Box::new),
-            },
+            resolution,
         },
     )
     .await
@@ -386,4 +425,23 @@ async fn kill_switch_off_restores_approval_without_a_recorded_read() {
         .set(boss_feature_flags::BG_COORDINATOR_PR_FILE_READ_FLAG, false)
         .unwrap();
     assert_approved(&fx, &event_id).await;
+}
+
+#[tokio::test]
+async fn merge_signoff_verdict_requires_reading_the_design_doc_completely() {
+    let fx = fixture_with_pr(&DesignPr::new(&[(DOC, "# Design\n")]));
+    let event_id = start_review(&fx).await;
+    match resolve(&fx, &event_id, ProjectPlanReviewVerdict::MergeSignoff).await {
+        FrontendEvent::GatekeeperRejected { reason, message, .. } => {
+            assert_eq!(reason, GatekeeperRefusal::InvalidResolution);
+            assert!(message.contains("no page read"), "{message}");
+        }
+        other => panic!("expected merge-signoff without doc read to be refused, got {other:?}"),
+    }
+    assert_eq!(review_status(&fx), ProjectPlanReviewStatus::Pending);
+
+    read_whole_design_doc(&fx, BG_PID, &event_id).await;
+    let reply = resolve(&fx, &event_id, ProjectPlanReviewVerdict::MergeSignoff).await;
+    assert!(matches!(reply, FrontendEvent::GatekeeperEvent { .. }), "{reply:?}");
+    assert_eq!(review_status(&fx), ProjectPlanReviewStatus::AwaitingMergeApproval);
 }

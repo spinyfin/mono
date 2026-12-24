@@ -1681,6 +1681,20 @@ impl WorkerCompletionHandler {
             && let Some(ref project_id) = task.project_id
         {
             if merged && !binding_mismatch {
+                if task.kind == TaskKind::Design
+                    && let Err(err) = self.work_db.reconcile_merged_design_plan(
+                        &task.id,
+                        &pr_url,
+                        pr_head_after.as_deref(),
+                        self.feature_flags.is_enabled("background_coordinator"),
+                    )
+                {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        ?err,
+                        "failed to reconcile merged design plan"
+                    );
+                }
                 // Worker merged directly during its session; update
                 // the branch to main (base_ref_name unknown here,
                 // so the detector will fetch it from the PR).

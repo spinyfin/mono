@@ -8,6 +8,7 @@ struct MergeRequestBaseline {
     let intentID: String?
     var requestID: String? = nil
     var startedAt: ContinuousClock.Instant = .now
+    var designPlanConsent: WorkDesignPlanSignoff? = nil
 }
 
 enum MergeRequestDiagnostics {
@@ -67,9 +68,13 @@ extension ChatViewModel {
         recordMergeClick(for: taskID, outcome: "showing confirmation")
     }
 
-    func beginMergeRequestFeedback(for taskID: String) {
+    func beginMergeRequestFeedback(for taskID: String, designPlanConsent: WorkDesignPlanSignoff?) {
         let task = task(withID: taskID)
-        mergeRequestBaselines[taskID] = MergeRequestBaseline(prURL: task?.prURL, intentID: task?.mergeIntent?.id)
+        mergeRequestBaselines[taskID] = MergeRequestBaseline(
+            prURL: task?.prURL,
+            intentID: task?.mergeIntent?.id,
+            designPlanConsent: designPlanConsent
+        )
         let started = ContinuousClock.now
         mergeRequestStartedAt[taskID] = started
         MergeRequestDiagnostics.record("awaiting_reply", body: ["work_item_id": taskID])

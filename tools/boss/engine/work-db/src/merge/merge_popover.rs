@@ -100,6 +100,13 @@ fn can_request_merge(task: &Task) -> bool {
     if task.pr_url.as_deref().is_none_or(|url| url.is_empty()) {
         return false;
     }
+    if task
+        .design_plan_signoff
+        .as_ref()
+        .is_some_and(|signoff| signoff.blocks_merge)
+    {
+        return false;
+    }
     // The projection marks a standing request held in Merging; nothing has
     // been submitted to a queue for it.
     if task
@@ -167,6 +174,15 @@ fn build(task: &Task, summary: &str, detail: impl Into<String>, tone: &str, next
 /// take the request. On a card that cannot (the item is not in review yet),
 /// nothing is pending, and the text must not suggest a request it would refuse.
 fn unrequested(task: &Task, summary: &str, detail: &str, tone: &str) -> MergePopoverStatus {
+    if let Some(signoff) = task.design_plan_signoff.as_ref().filter(|signoff| signoff.blocks_merge) {
+        return build(
+            task,
+            "Merge: plan review pending",
+            format!("Plan: {}\n{}", signoff.size_summary, signoff.approval_statement),
+            "progress",
+            MergeStep::Boss,
+        );
+    }
     if can_request_merge(task) {
         return build(task, summary, detail, tone, ASK_AGAIN);
     }
@@ -331,6 +347,14 @@ pub(crate) fn attach(
                     .filter(|bounce| Some(bounce.current_head.as_str()) == current_head)
             {
                 status.detail = format!("{}\n{}", bounce.explanation(), status.detail);
+            }
+            if let Some(signoff) = card.design_plan_signoff.as_ref()
+                && !status.detail.contains(&signoff.approval_statement)
+            {
+                status.detail = format!(
+                    "{}\nPlan: {}\n{}",
+                    status.detail, signoff.size_summary, signoff.approval_statement
+                );
             }
             status
         });

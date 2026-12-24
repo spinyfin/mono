@@ -139,6 +139,9 @@ struct WorkTask: Identifiable, Hashable {
     var mergePopoverStatus: WorkMergePopoverStatus? = nil
     /// Recorded small-overage file-count allowance. Mirrors `Task.file_count_allowance`.
     var fileCountAllowance: WorkFileCountAllowance? = nil
+    /// Structured plan-size and scope-decision disclosures approved through
+    /// Merge in Review on design tasks. Mirrors `Task.design_plan_signoff`.
+    var designPlanSignoff: WorkDesignPlanSignoff? = nil
     /// Raw GitHub mergeability at last poll, independent of CI, review, and
     /// merge-queue state. One of `"mergeable"`, `"conflicting"`, or
     /// `"unknown"`; `nil` until the first probe completes. This is the only
@@ -708,6 +711,7 @@ extension WorkTask {
         boardColumn == .review
             && prURL.map { !$0.isEmpty } == true
             && mergeQueueState == nil
+            && designPlanSignoff?.blocksMerge != true
             && (status == "in_review"
                 || (status == "blocked"
                     && (blockedReason == "ci_failure"
@@ -1182,6 +1186,96 @@ struct WorkFileCountAllowance: Hashable {
             executionId: executionId,
             recordedAt: recordedAt,
             summary: summary
+        )
+    }
+}
+
+/// Engine-projected design plan size and `## Scope vs. the ask` disclosures
+/// (`Task.design_plan_signoff`), approved once through Merge in Review.
+struct WorkDesignPlanSignoff: Hashable {
+    enum State: String, Hashable {
+        case pendingMerge = "pending_merge"
+        case mergeRequested = "merge_requested"
+        case staleHead = "stale_head"
+        case approved = "approved"
+    }
+
+    var state: State
+    var proposalId: String = ""
+    var reviewedPrUrl: String = ""
+    var reviewedPrHeadSha: String
+    var currentPrHeadSha: String? = nil
+    var inScopeEntryCount: Int
+    var deferredEntryCount: Int = 0
+    var estimatedChangedFiles: Int
+    var estimatedChangedLines: Int
+    var sizeSignoffRequired: Bool = false
+    var sizeNote: String? = nil
+    var sizeSummary: String
+    var scopeDecisions: [String] = []
+    var approvalStatement: String
+    var blocksMerge: Bool = false
+    var mergeBlockedReason: String? = nil
+
+    var reviewedShortSha: String {
+        String(reviewedPrHeadSha.prefix(7))
+    }
+
+    var headline: String {
+        switch state {
+        case .pendingMerge:
+            switch (sizeSignoffRequired, !scopeDecisions.isEmpty) {
+            case (true, true): return "Plan size & scope approved via Merge"
+            case (true, false): return "Plan size approved via Merge"
+            case (false, true): return "Scope decisions approved via Merge"
+            case (false, false): return "Implementation plan disclosures"
+            }
+        case .mergeRequested:
+            return "Plan size & scope approved for queued merge"
+        case .staleHead:
+            return "Plan disclosures outdated on updated PR"
+        case .approved:
+            return "Plan size & scope approved via Merge"
+        }
+    }
+
+    static func parse(_ payload: Any?) -> WorkDesignPlanSignoff? {
+        guard let object = payload as? [String: Any],
+              let rawState = object["state"] as? String,
+              let state = State(rawValue: rawState),
+              let reviewedPrHeadSha = object["reviewed_pr_head_sha"] as? String,
+              let inScope = (object["in_scope_entry_count"] as? NSNumber)?.intValue,
+              let files = (object["estimated_changed_files"] as? NSNumber)?.intValue,
+              let lines = (object["estimated_changed_lines"] as? NSNumber)?.intValue,
+              let sizeSummary = object["size_summary"] as? String,
+              let approvalStatement = object["approval_statement"] as? String,
+              !sizeSummary.isEmpty,
+              !approvalStatement.isEmpty
+        else {
+            return nil
+        }
+        let decisions = (object["scope_decisions"] as? [Any] ?? []).compactMap { item -> String? in
+            guard let text = item as? String else { return nil }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return WorkDesignPlanSignoff(
+            state: state,
+            proposalId: object["proposal_id"] as? String ?? "",
+            reviewedPrUrl: object["reviewed_pr_url"] as? String ?? "",
+            reviewedPrHeadSha: reviewedPrHeadSha,
+            currentPrHeadSha: object["current_pr_head_sha"] as? String,
+            inScopeEntryCount: inScope,
+            deferredEntryCount: (object["deferred_entry_count"] as? NSNumber)?.intValue ?? 0,
+            estimatedChangedFiles: files,
+            estimatedChangedLines: lines,
+            sizeSignoffRequired: object["size_signoff_required"] as? Bool ?? false,
+            sizeNote: object["size_note"] as? String,
+            sizeSummary: sizeSummary,
+            scopeDecisions: decisions,
+            approvalStatement: approvalStatement,
+            blocksMerge: object["blocks_merge"] as? Bool ?? false,
+            mergeBlockedReason: object["merge_blocked_reason"] as? String
         )
     }
 }

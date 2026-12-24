@@ -2,7 +2,7 @@
 
 use boss_protocol::{
     DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS, OperatorAnswerType, OperatorQuestion, ProjectPlanEditorialReview,
-    ProjectPlanRecord, ProjectPlanReviewVerdict,
+    ProjectPlanMergeDisclosures, ProjectPlanRecord, ProjectPlanReviewVerdict,
 };
 
 /// A card to raise, together with the text the card contract is checked against.
@@ -217,6 +217,127 @@ impl<'a> RoundLimit<'a> {
              Latest review summary: {summary}",
             round = self.round,
             max_rounds = self.max_rounds,
+        );
+        yes_no(text, explanation)
+    }
+}
+
+/// Owner decision card for a plan carrying structured size and/or verbatim
+/// `## Scope vs. the ask` disclosures when Merge signoff cannot be used
+/// (closed/unsigned external merge, or `project_plan_merge_approval` turned off).
+pub(super) struct DisclosuresCard<'a> {
+    design_name: &'a str,
+    disclosures: &'a ProjectPlanMergeDisclosures,
+    task_titles: Vec<&'a str>,
+    design_is_closed: bool,
+}
+
+impl<'a> DisclosuresCard<'a> {
+    pub(super) fn from_stored(
+        design_name: &'a str,
+        stored: &'a ProjectPlanRecord,
+        disclosures: &'a ProjectPlanMergeDisclosures,
+        design_is_closed: bool,
+    ) -> Self {
+        Self {
+            design_name,
+            disclosures,
+            task_titles: stored.plan.entries.iter().map(|e| e.title.as_str()).collect(),
+            design_is_closed,
+        }
+    }
+
+    pub(super) fn card(&self) -> PlanOwnerCard {
+        let size_line = super::merge_signoff::format_size_summary(self.disclosures);
+        let scope_block = if self.disclosures.scope_decisions.is_empty() {
+            "None.".to_owned()
+        } else {
+            numbered(&self.disclosures.scope_decisions)
+        };
+        let tasks = self
+            .task_titles
+            .iter()
+            .map(|title| format!("- {}", sanitize_card_text(title)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let size_note = self.disclosures.size_note.as_deref().unwrap_or_default().trim();
+        PlanOwnerCard {
+            question: self.render(
+                &clean_design_name(self.design_name),
+                &size_line,
+                size_note,
+                &scope_block,
+                &tasks,
+            ),
+            contract_frame: Some(self.render("this design", "(plan size)", "", "(scope decisions)", "(tasks)")),
+        }
+    }
+
+    fn render(
+        &self,
+        design_name: &str,
+        size_line: &str,
+        size_note: &str,
+        scope_block: &str,
+        tasks: &str,
+    ) -> OperatorQuestion {
+        let clean = clean_design_name(design_name);
+        let mut text = if self.design_is_closed {
+            format!(
+                "Approve the implementation plan size and scope disclosures for {clean} now that the design PR has merged?"
+            )
+        } else {
+            format!("Approve the implementation plan size and scope disclosures for {clean}?")
+        };
+        if text.chars().count() > 500 {
+            text = if self.design_is_closed {
+                "Approve the implementation plan size and scope disclosures now that the design PR has merged?"
+                    .to_owned()
+            } else {
+                "Approve the implementation plan size and scope disclosures?".to_owned()
+            };
+        }
+        let why = if self.design_is_closed {
+            format!(
+                "The design PR for {clean} merged without recorded Merge approval in Boss for its plan disclosures. No tasks are created unless you approve them here."
+            )
+        } else {
+            format!(
+                "Editorial review cleared the implementation plan for {clean}, with plan size and/or scope disclosures requiring owner signoff before task creation."
+            )
+        };
+        let note_line = if size_note.is_empty() {
+            String::new()
+        } else {
+            format!("\nSize note: {}", sanitize_card_text(size_note))
+        };
+        let (when, no_outcome) = if self.design_is_closed {
+            (
+                "now, because the design PR has already merged",
+                "Creates no implementation tasks and leaves the merged design complete with its plan unapproved.",
+            )
+        } else {
+            (
+                "once the design PR merges",
+                "Returns the stored plan to a design worker for revision with a reset review round count.",
+            )
+        };
+        let task_count = self.task_titles.len();
+        let task_noun = if task_count == 1 { "task" } else { "tasks" };
+        let explanation = format!(
+            "Context:\n\
+             {why}\n\
+             Plan size: {size_line}{note_line}\n\
+             Scope decisions:\n\
+             {scope_block}\n\
+             Yes:\n\
+             Approves the stored plan at this size and scope. {task_count} implementation {task_noun} will be created {when}:\n\
+             \n\
+             {tasks}\n\
+             No:\n\
+             {no_outcome}\n\
+             Recommendation:\n\
+             I recommend Yes only if you accept the plan footprint and every scope decision above."
         );
         yes_no(text, explanation)
     }

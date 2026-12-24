@@ -621,6 +621,22 @@ pub async fn resume_after_conflict(
         if !db.merge_conflict_resolution_ready(&candidate.work_item_id, &candidate.pr_url)? {
             return Ok(false);
         }
+        let current_head = db
+            .get_pr_status_snapshot(&candidate.work_item_id)?
+            .and_then(|s| s.head_sha)
+            .filter(|sha| !sha.is_empty());
+        if !db.design_plan_merge_signoff_allows_continuation(
+            &candidate.work_item_id,
+            &candidate.pr_url,
+            current_head.as_deref(),
+            publisher.feature_flag_enabled("background_coordinator"),
+        )? {
+            db.clear_design_plan_merge_approval_logged(&candidate.work_item_id, "conflict continuation refused");
+            return db.stop_merge_conflict_resolution(
+                &candidate.work_item_id,
+                "This design PR changed; review and approve the plan disclosures in Review before merging",
+            );
+        }
         let attempt = db.latest_conflict_attempt_for_work_item(&candidate.work_item_id)?;
         let generation = (None::<String>, attempt.as_ref().map(|a| a.id.clone()));
         if CONFLICT_REFUSALS

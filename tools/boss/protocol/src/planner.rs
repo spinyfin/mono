@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::json;
 
-use crate::{EffortLevel, TaskKind};
+use crate::{EffortLevel, ProjectPlanMergeApproval, ProjectPlanMergeDisclosures, TaskKind};
 
 /// The Planner's confidence in the task-graph it extracted.
 ///
@@ -285,6 +285,7 @@ pub enum ProjectPlanReviewStatus {
     #[default]
     Pending,
     Approved,
+    AwaitingMergeApproval,
     ChangesRequested,
     Escalated,
 }
@@ -294,6 +295,7 @@ impl ProjectPlanReviewStatus {
         match self {
             Self::Pending => "pending",
             Self::Approved => "approved",
+            Self::AwaitingMergeApproval => "awaiting_merge_approval",
             Self::ChangesRequested => "changes_requested",
             Self::Escalated => "escalated",
         }
@@ -313,6 +315,7 @@ impl std::str::FromStr for ProjectPlanReviewStatus {
         match s {
             "pending" => Ok(Self::Pending),
             "approved" => Ok(Self::Approved),
+            "awaiting_merge_approval" => Ok(Self::AwaitingMergeApproval),
             "changes_requested" => Ok(Self::ChangesRequested),
             "escalated" => Ok(Self::Escalated),
             other => Err(format!("unknown project plan review status `{other}`")),
@@ -326,6 +329,7 @@ impl std::str::FromStr for ProjectPlanReviewStatus {
 #[serde(rename_all = "snake_case")]
 pub enum ProjectPlanReviewVerdict {
     Approve,
+    MergeSignoff,
     RequestChanges,
     Escalate,
 }
@@ -334,6 +338,7 @@ impl ProjectPlanReviewVerdict {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Approve => "approve",
+            Self::MergeSignoff => "merge_signoff",
             Self::RequestChanges => "request_changes",
             Self::Escalate => "escalate",
         }
@@ -352,6 +357,7 @@ impl std::str::FromStr for ProjectPlanReviewVerdict {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "approve" => Ok(Self::Approve),
+            "merge_signoff" => Ok(Self::MergeSignoff),
             "request_changes" => Ok(Self::RequestChanges),
             "escalate" => Ok(Self::Escalate),
             other => Err(format!("unknown project plan review verdict `{other}`")),
@@ -407,6 +413,10 @@ pub struct ProjectPlanEditorialReview {
     pub review_event_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_question_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_disclosures: Option<ProjectPlanMergeDisclosures>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_approval: Option<ProjectPlanMergeApproval>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub history: Vec<ProjectPlanReviewRound>,

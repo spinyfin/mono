@@ -1697,6 +1697,7 @@ fn attach_task_projections_with_merge_presentation(
     if present_merging {
         crate::merge_conflict_merging::project(conn, &mut tasks, &mut chores);
     }
+    crate::project_plans::attach_signoff(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     crate::merge_popover::attach(conn, &mut tasks, &mut chores, &rev_runtime_index);
     // Reads `ai_review_state`, so it must follow attach_ai_review_state.
     // merge_popover::attach must run first: the card summary reads merge_popover_status.
@@ -1745,6 +1746,7 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.merge_blocking_state = src.merge_blocking_state.clone();
     dst.merge_popover_status = src.merge_popover_status.clone();
     dst.file_count_allowance = src.file_count_allowance.clone();
+    dst.design_plan_signoff = src.design_plan_signoff.clone();
     dst.provenance = src.provenance.clone();
     dst.auto_stop_notice = src.auto_stop_notice.clone();
     dst.ci_failure_classifications = src.ci_failure_classifications.clone();

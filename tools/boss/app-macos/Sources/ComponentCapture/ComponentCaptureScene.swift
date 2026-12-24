@@ -100,6 +100,7 @@ enum ComponentCaptureRegistry {
         ReviewGuideHeaderComponentScene.scene,
         PlanReviewLimitComponentScene.scene,
         DesignReaderComponentScene.scene,
+        DesignPlanReviewComponentScene.scene,
         WorkHistoryComponentScene.scene,
         DoneHistoryComponentScene.scene,
         FriendlyDatesComponentScene.scene,

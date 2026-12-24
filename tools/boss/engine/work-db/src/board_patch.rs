@@ -240,6 +240,7 @@ pub(super) fn attach_board_derivations(
 
     // review_section is classified from the projected status and queue state.
     crate::merge_conflict_merging::project(conn, &mut tasks, chores);
+    crate::project_plans::attach_signoff(conn, &mut tasks, chores, caller);
     crate::merge_popover::attach(conn, &mut tasks, chores, runtimes);
     // Resolve which labelled Review-column section each card is grouped
     // under. Reads ready_for_review, has_in_progress_revision and

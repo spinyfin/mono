@@ -135,8 +135,16 @@ struct MergeRepairReviewDetail: View {
                 if let actions {
                     Button("Request revision") { close(); actions.requestRevision() }
                     MergeWhenReadyControl(style: .regular, workItemID: actions.workItemID, surface: "merge_repair_review",
+                                          designPlanSignoff: actions.designPlanSignoff,
                                           onPresentConfirmation: actions.presentConfirmation,
-                                          onConfirm: { close(); actions.merge() })
+                                          onConfirmWithSignoff: { captured in
+                                              close()
+                                              if let mergeWithConsent = actions.mergeWithConsent {
+                                                  mergeWithConsent(captured)
+                                              } else {
+                                                  actions.merge()
+                                              }
+                                          })
                 }
                 if let prURL { Link("Open pull request", destination: prURL) }
                 Spacer()
@@ -183,6 +191,10 @@ struct MergeRepairReviewActions {
     let presentConfirmation: () -> Void
     let merge: () -> Void
     let requestRevision: () -> Void
+    /// Design plan shown and captured by the merge confirmation in this window.
+    var designPlanSignoff: WorkDesignPlanSignoff? = nil
+    /// Sends the merge request with the signoff captured when confirmation opened.
+    var mergeWithConsent: ((WorkDesignPlanSignoff?) -> Void)? = nil
 }
 
 private struct MergeRepairReviewItemView: View {
@@ -210,17 +222,24 @@ extension ChatViewModel {
             workItemID: reviewed.id,
             presentConfirmation: { [weak self] in self?.presentInitialMergeConfirmation(for: reviewed.id) },
             merge: { [weak self] in
-                guard let self else { return }
-                guard let current = self.workTask(withID: reviewed.id), current.isMergeWhenReadyEligible,
-                      current.prURL == reviewed.prURL, current.mergeIntent == reviewed.mergeIntent,
-                      current.mergePopoverStatus == reviewed.mergePopoverStatus else {
-                    MergeRequestDiagnostics.record("click_dropped", body: ["work_item_id": reviewed.id, "reason": "review_changed"])
-                    self.workErrorMessage = "The pull request or its review changed while the details were open. Reopen the merge details before accepting the fix."
-                    return
-                }
-                self.mergeWhenReady(for: current, origin: .board)
+                self?.sendRepairReviewMerge(for: reviewed, consent: .task)
             },
-            requestRevision: { [weak self] in self?.revisionComposerTaskID = reviewed.id }
+            requestRevision: { [weak self] in self?.revisionComposerTaskID = reviewed.id },
+            designPlanSignoff: reviewed.designPlanSignoff,
+            mergeWithConsent: { [weak self] captured in
+                self?.sendRepairReviewMerge(for: reviewed, consent: .captured(captured))
+            }
         )
+    }
+
+    private func sendRepairReviewMerge(for reviewed: WorkTask, consent: DesignPlanConsentSource) {
+        guard let current = workTask(withID: reviewed.id), current.isMergeWhenReadyEligible,
+              current.prURL == reviewed.prURL, current.mergeIntent == reviewed.mergeIntent,
+              current.mergePopoverStatus == reviewed.mergePopoverStatus else {
+            MergeRequestDiagnostics.record("click_dropped", body: ["work_item_id": reviewed.id, "reason": "review_changed"])
+            workErrorMessage = "The pull request or its review changed while the details were open. Reopen the merge details before accepting the fix."
+            return
+        }
+        mergeWhenReady(for: current, origin: .board, consent: consent)
     }
 }

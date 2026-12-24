@@ -235,6 +235,17 @@ pub enum GatekeeperResolution {
         #[serde(default)]
         question: Option<Box<super::proposal::OperatorQuestion>>,
     },
+    /// Structured size and/or `## Scope vs. the ask` disclosures on an
+    /// otherwise clean project plan, advancing the design PR to Review so the
+    /// owner approves it once via Merge.
+    ProjectPlanMergeSignoff {
+        #[serde(default)]
+        size_signoff: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size_note: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scope_decisions: Vec<String>,
+    },
     Answer {
         /// Omit only when an audited dependency link has handled a bare blocker.
         #[serde(default)]

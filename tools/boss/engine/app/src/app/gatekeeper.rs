@@ -868,13 +868,21 @@ fn deliver_project_plan_review_feedback(ctx: &Dispatch, detail: &boss_protocol::
         "approved" => format!(
             "[project-plan-review] Background coordinator editorial review approved your submitted project plan (round {review_round}/{max_rounds}). You may proceed with declaring delivery."
         ),
+        "awaiting_merge_approval" => format!(
+            "[project-plan-review] Background coordinator editorial review cleared your submitted project plan for owner size/scope signoff via Merge in Review (round {review_round}/{max_rounds}). You may proceed with declaring delivery."
+        ),
         "escalated" => format!(
             "[project-plan-review] Background coordinator editorial review escalated your submitted project plan for an owner decision (round {review_round}/{max_rounds}). Wait for the owner's decision before declaring delivery or resubmitting."
         ),
         _ => return,
     };
 
-    if delivery_fix_enabled && matches!(review_status, "approved" | "changes_requested") {
+    if delivery_fix_enabled
+        && matches!(
+            review_status,
+            "approved" | "awaiting_merge_approval" | "changes_requested"
+        )
+    {
         release_project_plan_review_wait(&ctx.server_state, submitted_execution_id, target_work_item_id);
     }
 
@@ -889,7 +897,10 @@ fn deliver_project_plan_review_feedback(ctx: &Dispatch, detail: &boss_protocol::
     );
     if !probed {
         let stuck = delivery_fix_enabled
-            && matches!(review_status, "approved" | "changes_requested")
+            && matches!(
+                review_status,
+                "approved" | "awaiting_merge_approval" | "changes_requested"
+            )
             && surface_unroutable_project_plan_review_if_needed(
                 &ctx.server_state,
                 &ctx.work_db,

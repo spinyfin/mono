@@ -424,17 +424,20 @@ extension ChatViewModel {
 
     /// File the revision typed into the composer against its parent card.
     /// Blank text is ignored (the composer keeps its Create button disabled).
-    func submitRevision(parentTaskID: String, description: String) {
+    /// Returns `true` when the request was sent or retained for retry.
+    @discardableResult
+    func submitRevision(parentTaskID: String, description: String) -> Bool {
         let trimmed = description.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
         // A full retained-action ledger keeps the composer (and the draft it
         // alone holds) open instead of silently dropping the request.
-        guard canSubmitUserActions(describing: "Add revision") else { return }
+        guard canSubmitUserActions(describing: "Add revision") else { return false }
         let requestID = engine.sendCreateRevision(parentTaskId: parentTaskID, description: trimmed)
         // `nil` is either a retained request (saved for Retry — safe to close)
         // or a rejected one, which must not lose the draft.
-        guard requestID != nil || engine.hasUnsentAction(kind: "create_revision") else { return }
+        guard requestID != nil || engine.hasUnsentAction(kind: "create_revision") else { return false }
         revisionComposerTaskID = nil
+        return true
     }
 
     func cancelRevisionComposer() {
