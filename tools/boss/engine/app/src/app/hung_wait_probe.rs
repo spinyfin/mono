@@ -751,7 +751,10 @@ mod tests {
         assert_eq!(state.pending_probe_count("run"), 1);
         // The spawned dispatch task must run while the probe is still queued;
         // popping first makes it find nothing to deliver.
-        let dispatched_probe_id = tokio::time::timeout(Duration::from_secs(5), async {
+        // Sync file reads in this loop block the current-thread test runtime.
+        // Sleep rather than yield_now so the writer that records the probe
+        // event can run; the sibling interrupt test uses the same wait.
+        let dispatched_probe_id = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let events = boss_dispatch_reader::read_current(&state.dispatch_event_root)
                     .unwrap()
@@ -762,7 +765,7 @@ mod tests {
                 }) {
                     break event.details["probe_id"].clone();
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
