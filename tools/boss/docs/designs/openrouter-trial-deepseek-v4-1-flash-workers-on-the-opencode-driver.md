@@ -6,19 +6,23 @@ Boss's metered opencode workers reach one provider, Amazon Bedrock, and AWS thro
 
 1. **What was asked** — the project goal, verbatim: "Run real coding tasks on DeepSeek V4.1 Flash through OpenRouter beside Bedrock, and compare quality, cost and throttling". The trial was requested and approved by the repo owner on 2026-12-24. It has to answer three questions: is the work good enough, what does a mergeable PR really cost, and do 429s go away.
 
-2. **What this design solves** — all of it, as a trial. A second driver, `openrouter`, reuses the opencode worker, the ACP transport, the chat view and transcripts, the guards, home retention and the dispatch path. The model, the privacy restriction and the approved provider list are enforced on the wire. A separate key is entered in the app's Settings. Tokens, provider-reported cost, serving provider and request counts are recorded per run. A trial share and an owner-set worker limit start the comparison, and an acceptance table says what "good enough" means. Bedrock is not replaced, renamed or changed.
+2. **What this design solves** — all of it, as a trial. A second driver, `openrouter`, reuses the opencode worker, the ACP transport, the chat view and transcripts, the guards, home retention and the dispatch path. The model, the privacy restriction and the approved provider list are enforced on the wire. A separate key is entered in the app's Settings. Tokens, provider-reported cost, serving provider and request counts are recorded per run and shown in the app's Token Usage window. At most one OpenRouter worker runs from the first launch on. A trial share and an owner-set worker limit then start the comparison, and an acceptance table says what "good enough" means. Bedrock is not replaced, renamed or changed.
 
-3. **Scope changes** — three, for the repo owner to approve or reject.
+3. **Scope changes** — four, for the repo owner to approve or reject.
 
-   - **Decision S1 (narrowing): "its own traffic share" is a route-trial flag, not an eighth share in the traffic split.** The ask says OpenRouter gets "its own traffic share", off by default. This design delivers that as a dedicated trial flag that sends 5% of new implementation and revision families to OpenRouter, plus task pins for hand-picked tasks. It does not add an eighth slider to the traffic split or traffic controls to Settings. Reason: the split is seven named shares in fixed-size arrays on both sides of the protocol, and an eighth share changes the stored split and the Settings screen for every driver (see [Alternatives considered](#alternatives-considered)). Rejecting S1 replaces the trial-traffic entry with the deferred entry's first deliverable and adds about 30 files.
+   - **Decision S1 (narrowing): "its own traffic share" is a route-trial flag, not an eighth share in the traffic split.** The ask says OpenRouter gets "its own traffic share", off by default. This design delivers that as a dedicated trial flag that sends 5% of new implementation and revision families to OpenRouter, plus task pins for hand-picked tasks. It does not add an eighth slider to the traffic split or traffic controls to Settings. Reason: the split is seven named shares in fixed-size arrays on both sides of the protocol, and an eighth share changes the stored split and the Settings screen for every driver (see [Alternatives considered](#alternatives-considered)). Rejecting S1 means an eighth share is built before the trial starts. That work is not in this plan. It touches the seven named shares in the protocol, the router, `bossctl` and the app's traffic controls, about 30 files, and it would need a breakdown of its own. If the trial passes, making OpenRouter an ordinary share with a slider is a separate project.
    - **Decision S2 (addition): Bedrock runs also get per-run request and 429 counts.** The ask says to count OpenRouter 429s and requests separately from Bedrock. Today Bedrock's 429 telemetry feeds a live concurrency monitor and is not stored per run, so there is nothing to compare OpenRouter's 429 share against. This design stores the same two counts for Bedrock runs, read-only, from the sidecar Bedrock already writes. Bedrock's worker behaviour and step-up state do not change. Rejecting S2 leaves the 429 comparison to be read by hand from live telemetry.
-   - **Decision S3 (narrowing): the worker limit starts at 1 and is raised by the repo owner, with no automatic step-up.** "Starting concurrency 1" can be read as the start of an automatic step-up like Bedrock's. This design gives OpenRouter a fixed limit that the owner sets from 1 to 8. Reason: Bedrock's step-up rule is tuned to AWS's throttling, and the trial exists to find out what OpenRouter's throttling looks like before any rule is written for it. Rejecting S3 adds an adaptive limiter with its own state to the trial-traffic entry.
+   - **Decision S3 (narrowing): the worker limit starts at 1 and is raised by the repo owner, with no automatic step-up.** "Starting concurrency 1" can be read as the start of an automatic step-up like Bedrock's. This design gives OpenRouter a limit of 1 that is fixed in code from the moment the driver can launch, and then an owner-set limit from 1 to 8. The owner-set limit is an engine setting: one line in the engine's settings file, applied at the next engine start. There is no command and no Settings control for it. Reason: Bedrock's step-up rule is tuned to AWS's throttling, and the trial exists to find out what OpenRouter's throttling looks like before any rule is written for it. Rejecting S3 adds an adaptive limiter with its own state to the trial-traffic entry.
+   - **Decision S4 (cost): seven PRs, not the 2 to 4 first expected.** The work is about 8,300 changed lines over about 120 files, and a feature PR in this repository is limited to 1,500 lines, so six PRs is the floor however the work is packed. The seventh exists because two pieces do not pack with anything else: the refactor that must change nothing for Bedrock, and the Swift work. Three things were already cut to get here: the after-trial entry for an ordinary traffic share, a new engine request and `bossctl` command for the worker limit, and a hold that clears as soon as a new key is entered. Four PRs cannot be reached inside the size limit without removing things the ask names. A four-PR plan would be the refactor, the plugin, the driver, and one PR with the Settings key section and the recording. The owner would give up the trial share (pinned tasks only, so no comparison group and no traffic share of its own), the cost and 429 figures in the Token Usage window (which the product rule for new cost figures requires), Bedrock's comparison counts (Decision S2) and the live-check script (written steps in its place). Even then the fourth PR sits at the size limit and mixes Swift with engine recording. Rejecting S4 means the plan is re-cut that way.
 
 4. **Not delivered** —
 
    - Rate-limit notices in the chat view for OpenRouter runs. The existing notice text names Bedrock; OpenRouter runs show terminal errors only.
-   - A "provider-reported" label next to the dollar figure in the app. The app shows the engine's figure; the label is in the engine's report output and the operations document.
-   - A historical 429-share chart. The readout is a set of queries in the operations document, as for the Bedrock trial.
+   - A 429-share history chart. The Token Usage window shows totals for the selected period; there is no time series.
+   - An automatic trial readout or pause. Cost, card fee, cost completeness, 429 share and provider spread are read in the Token Usage window. Merge rate, first CI pass, review findings and the division of cost by merged PRs are worked out by hand from queries in the operations document, as for the Bedrock trial.
+   - A command or a Settings control for the worker limit, and a change of limit without an engine restart (Decision S3).
+   - A hold that clears as soon as a new key is entered. After a rejected key the driver is held for 30 minutes like every other hold.
+   - An ordinary traffic share with a slider (Decision S1).
    - Everything the ask puts out of scope: other models, moving Bedrock's model to OpenRouter, reviews and other non-coding worker kinds, remote hosts, automatic traffic changes.
 
 Success is measured by one thing that is not true today: at least 20 families of real coding work whose implementation and revision runs all ran on DeepSeek V4.1 Flash through OpenRouter, with every row of the [acceptance table](#trial-acceptance-criteria) filled from recorded data. Today that count is zero and three of the rows (provider-reported cost, serving provider, per-run 429 share) cannot be recorded at all.
@@ -27,7 +31,7 @@ Success is measured by one thing that is not true today: at least 20 families of
 
 - **Date:** 2026-12-24
 - **Status:** proposed
-- **Scope:** Boss engine (opencode driver, dispatch, cost recording), the opencode plugin, the macOS app's Settings
+- **Scope:** Boss engine (opencode driver, dispatch, cost recording and reports), the opencode plugin, the macOS app's Settings and Token Usage window
 - **Source baseline:** `spinyfin/mono` `5789acec` on `main`
 - **External sources, read on 2026-12-24:** opencode `v1.19.6` source at its release tag (commit `f4e363c`), `@openrouter/ai-sdk-provider` `2.9.0` (the version that opencode release bundles), OpenRouter's public documentation and its unauthenticated model-endpoint and zero-data-retention listings
 - **Related designs:** [opencode on Amazon Bedrock as a Boss driver over ACP](opencode-on-amazon-bedrock-as-a-boss-driver-over-acp-replacing-the-codex-based-bedrock-driver.md)
@@ -52,6 +56,8 @@ The trial validates a configuration chosen in advance; it does not choose among 
 - Guarantee on the wire that every request carries `zdr: true` and `data_collection: "deny"` and can be served only by an approved fp8 endpoint, and that a request which cannot meet this fails.
 - Keep the key out of logs, transcripts, sidecars and every command the worker runs.
 - Record input, cache read, cache write and output tokens, the cost OpenRouter reports, the serving provider, and request and 429 counts, per run.
+- Show the provider-reported cost, the card fee, the 429 share and the serving providers in the app's Token Usage window.
+- Never run more OpenRouter workers than the limit, which is one from the first launch until the owner raises it.
 - Keep Bedrock's behaviour, limits and step-up state exactly as they are.
 - Decide worker-kind and host eligibility in one place that both dispatch and the launcher use.
 - Give bad key, exhausted credits, throttling and no compliant provider each its own message and handling.
@@ -60,7 +66,7 @@ The trial validates a configuration chosen in advance; it does not choose among 
 ## Non-goals
 
 - A model marketplace, a model picker, or per-task model choice.
-- An eighth traffic share, traffic sliders or a worker-limit control in Settings (deferred, Decision S1).
+- An eighth traffic share, traffic sliders or a worker-limit control in Settings (Decisions S1 and S3).
 - Automatic step-up or step-down of the OpenRouter worker limit (Decision S3).
 - Any routing logic of Boss's own on top of OpenRouter's: no provider health tracking, no retry across providers, no price optimisation.
 - Remote hosts, review workers, and any worker kind other than the standard one.
@@ -118,7 +124,7 @@ The conclusion: OpenRouter already does what the ask wants for provider choice. 
 
 Add `openrouter` as an eighth named share beside the seven, default 0%, with its slider in Settings.
 
-**Rejected for the trial, kept as the deferred entry.** The split is not a list. `DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER` in `protocol/src/types/driver_split.rs` is `[&'static str; 7]`, the shares are seven named fields in Rust and in Swift (`DriverTrafficSplit.swift`, `DriverTrafficLevels.swift`, the generated `DriverRoutingLabels.swift`), and `bossctl`, the traffic levels and the stored split follow the same shape. An eighth share touches all of them and rewrites the stored split that every driver's allocation reads. The Bedrock design made the same call and listed "an eighth traffic-split bucket" as a non-goal. A route trial gives a share that is off by default, keyed to a flag, with assignment and arms already recorded per family, in one new flag file. The check on this rejection: the trial-traffic entry's file list contains none of the Swift traffic files.
+**Rejected for the trial.** The split is not a list. `DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER` in `protocol/src/types/driver_split.rs` is `[&'static str; 7]`, the shares are seven named fields in Rust and in Swift (`DriverTrafficSplit.swift`, `DriverTrafficLevels.swift`, the generated `DriverRoutingLabels.swift`), and `bossctl`, the traffic levels and the stored split follow the same shape. An eighth share touches all of them and rewrites the stored split that every driver's allocation reads. The Bedrock design made the same call and listed "an eighth traffic-split bucket" as a non-goal. A route trial gives a share that is off by default, keyed to a flag, with assignment and arms already recorded per family, in one new flag file. The check on this rejection: no entry's file list contains any of the Swift traffic files. Nothing in this plan builds the eighth share; if the trial passes it is a project of its own.
 
 ### Traffic: pins only, no trial share
 
@@ -144,6 +150,12 @@ Add a row for the model to `engine/cost-pricing` and derive dollars from tokens 
 
 **Rejected as the source of cost.** The five approved endpoints charge from $0.051 to $0.10 per million input tokens and from $0.195 to $0.375 per million output tokens, so any single row is wrong by up to a factor of two depending on which provider served the run. OpenRouter returns the actual charge on every response. The static table stays the source for every other model.
 
+### Cost: report output and the operations document only
+
+Print the provider-reported cost, the fee and the 429 share in the command-line cost report, and describe queries for the rest.
+
+**Rejected.** A new cost or usage figure in Boss has to be visible in the app's Token Usage window, never only in command-line or report output; a figure that only the command line shows is one the owner does not see when reading cost. The check: the Token Usage entry's PR carries before and after screenshots of the window from a fixed fixture.
+
 ### Cost: store the reported cost in `run_provider_credits`
 
 Reuse the existing per-run provider credit table.
@@ -154,7 +166,19 @@ Reuse the existing per-run provider credit table.
 
 `bossctl` already has a per-driver cap override for pacing.
 
-**Rejected.** That override is defined over `DRIVER_QUOTA_ORDER`, the list the quota probe cycle and pacing status iterate. Membership means a quota probe and a subscription-window model, which a metered pay-per-token provider does not have; Bedrock is not a member for the same reason and has its own limit in `engine/work-db/src/kiro_concurrency.rs`. OpenRouter follows Bedrock's shape with a much smaller module.
+**Rejected.** That override is defined over `DRIVER_QUOTA_ORDER`, the list the quota probe cycle and pacing status iterate. Membership means a quota probe and a subscription-window model, which a metered pay-per-token provider does not have; Bedrock is not a member for the same reason and has its own limit in `engine/work-db/src/kiro_concurrency.rs`. OpenRouter follows Bedrock's shape with a much smaller module of its own, and takes its owner-set value from the engine's integer settings.
+
+### Worker limit: a new engine request and a `bossctl` command
+
+Set the limit the way Bedrock's is set: one new engine request, modelled on the Bedrock one, and a `bossctl` command.
+
+**Rejected.** A new engine request is added to about a dozen exhaustive matches and allowlists across the protocol, the client replay, the session queue, read admission and the worker policy, one line each, so it costs about 12 to 15 files for a number the owner changes two or three times in the trial. The engine already has bounded integer settings: a registry in `engine/settings` whose entries carry a default, a minimum and a maximum, are clamped on load and are applied at engine start. One registry entry and one wiring call carry the limit. The cost is that a change needs an engine restart and is made in the settings file. The check: the trial entry's file list contains no protocol request file and no `bossctl` file.
+
+### Worker limit: add it with the trial share
+
+Add the limit in the same entry as the trial flag, since that is when traffic starts.
+
+**Rejected.** The driver entry is what makes a hand-pinned task launchable, and the Settings key entry can merge at any time, so between the driver entry and the trial entry a few pinned tasks could run side by side with no limit. The limit of 1 therefore lands in the driver entry, with a test through allocation, and only the owner-set range is left for the trial entry.
 
 ### Worker limit: share Bedrock's adaptive limiter
 
@@ -173,6 +197,9 @@ flowchart LR
     C -->|tokens per step| H[usage.jsonl]
     G --> I[Engine: run_provider_requests]
     H --> J[Engine: work_runs]
+    I --> K[Cost report]
+    J --> K
+    K --> L[App: Token Usage window]
 ```
 
 ### Model and provider table
@@ -259,7 +286,9 @@ The registry gains `openrouter` beside `bedrock`. For OpenRouter the driver:
 
 A kill switch, `openrouter_opencode_acp`, default on, refuses every OpenRouter launch when off, pins included.
 
-Slug sites with a default arm that must gain the new slug, each covered by a behaviour test and not by a list of slugs: gross-input handling in `engine/usage-report/src/classify.rs` (opencode journals store gross input, and a missing arm double-counts cached tokens), the usage record origin in `engine/core/src/run_cost_adapter.rs`, host registry capabilities, the credential probes in `engine/core/src/grok_quota_refresh.rs`, provider requeue, and the transcript and teardown lookups in `engine/completion`.
+The driver entry also enforces a limit of one running OpenRouter worker; see [Traffic and the worker limit](#traffic-and-the-worker-limit).
+
+Slug sites with a default arm that must gain the new slug, each covered by a behaviour test and not by a list of slugs: gross-input handling in `engine/usage-report/src/classify.rs` (opencode journals store gross input, and a missing arm double-counts cached tokens), the usage record origin in `engine/core/src/run_cost_adapter.rs`, host registry capabilities, the credential probes in `engine/core/src/grok_quota_refresh.rs`, provider requeue, and the transcript and teardown lookups in `engine/completion`. Registering the driver also puts the model id in front of the pricing coverage test in `engine/cost-pricing`, which reads every model a driver can dispatch; the driver entry lists the model there as having no table price, with the reason that it is priced from the provider-reported cost.
 
 ### Eligibility in one shared place
 
@@ -281,7 +310,7 @@ The same gap exists for Bedrock when that flag is off. Closing it means changing
 
 | Case                  | How it is recognised                                                     | Message                                                                                                                            | What happens                                                                                                                                                      |
 | --------------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Bad key               | 401, type `authentication`                                               | "OpenRouter rejected the API key (HTTP 401). Enter a valid key in Settings, under OpenRouter."                                     | Not retried. The run ends. The driver is held until the key file changes.                                                                                         |
+| Bad key               | 401, type `authentication`                                               | "OpenRouter rejected the API key (HTTP 401). Enter a valid key in Settings, under OpenRouter. Boss tries again in 30 minutes."     | Not retried. The run ends. The driver is held for 30 minutes.                                                                                                     |
 | Credits exhausted     | 402, type `payment_required`, no `Retry-After`                           | "OpenRouter credits are exhausted (HTTP 402). Add credits to the OpenRouter account. Boss tries again in 30 minutes."              | Not retried. The run ends. The driver is held for 30 minutes.                                                                                                     |
 | In-flight budget      | 402 with `Retry-After`                                                   | none; retried                                                                                                                      | Treated as throttling: waited out, counted as a request, not as a 429.                                                                                            |
 | Throttled             | 429, type `rate_limit_exceeded`, also when it arrives inside a stream    | "OpenRouter rate limited the request (HTTP 429) after 6 retries."                                                                  | Retried by the shared policy unless `X-Should-Retry: false`. Counted. If retries run out, the run ends as rate limited and is requeued within the existing bound. |
@@ -291,7 +320,7 @@ The same gap exists for Bedrock when that flag is off. Closing it means changing
 
 Three points behind the table:
 
-- **One hold mechanism.** Bad key, exhausted credits, forbidden and no compliant provider all use the existing driver credential hold with a reason. While a driver is held, trial launches already fall through to the ordinary split and pinned work waits. The probe that clears the hold is local and makes no network call: for a bad key it reports "available" only when the key file is non-empty and newer than the hold; for the timed holds, when the time has passed. No key material and no hash of it is stored.
+- **One hold, one duration.** Bad key, exhausted credits, forbidden and no compliant provider all end the run with a provider-limit signal that carries the message and a 30-minute hold. The engine already has that path: a hard refusal from a driver (auth failure, exhausted credits, hard rate limit) holds the driver until a deadline, and the first launch after the deadline tests it again. While a driver is held, trial launches already fall through to the ordinary split and pinned work waits. Nothing probes OpenRouter while the hold runs, and no key material or hash of it is stored. A hold that clears the moment a new key is entered was considered and left out to keep the driver entry inside its size limit: after fixing a key the owner waits at most 30 minutes.
 - **A failed run is not a failed task.** In each held case the work item goes back to ready and is not counted as a task failure, because the provider failed and the task did not. For 429 exhaustion, the existing requeue rule has a Bedrock-only arm; OpenRouter gets the same bounded requeue through its own arm.
 - **Erring toward refusal.** OpenRouter documents 503 both for "no provider meets your routing requirements" and for an overloaded provider, and the exact body of the first could not be observed without a key. The rule above treats an untyped 503 as no compliant provider. If that is wrong for some transient case, the cost is a 30-minute hold, never a relaxed restriction. The live check records the real response and the mock is updated from it.
 
@@ -317,7 +346,15 @@ A new focused crate, `engine/provider-requests`, parses the sidecar and produces
 
 **Bedrock counts (Decision S2).** The same crate reads Bedrock's existing `throttle-events.jsonl` and stores requests and throttled per run, with no provider and no cost. It only reads. Kill switch: `bedrock_request_counts`, default on.
 
-**Reports.** When a run has reported cost, the reports use it in place of a table estimate, and carry a pricing note: provider-reported, excluding the card-purchase fee. The model has no row in the static price table; it is entered in the configured-models test's unpriced list with that reason, and a run with reported cost counts as priced. The 5.5% fee is shown as a separate line, reported cost times 0.055, and never folded into a run's cost. It is an upper bound: the fee applies to card purchases, and the $0.80 minimum per purchase is not modelled.
+**Reports.** The recording entry stores numbers and changes no report. The Token Usage entry changes the existing cost report, the one the app's Token Usage window and the command-line report both read. Each measurement in that report gains a list of provider request totals: gateway, serving provider, requests, throttled, failed, uncosted and reported cost. It follows the shape the report already has for provider credits, so it rides on the payload the app already fetches and adds no engine request. The new field has a default, so existing construction sites compile unchanged and an app or engine that is one version behind still decodes the report. When a run has reported cost, the report uses it as that run's dollars in place of a table estimate. The model has no row in the static price table, and a run with reported cost counts as priced. The 5.5% fee is a separate figure, reported cost times 0.055, and is never folded into a run's cost. It is an upper bound: the fee applies to card purchases, and the $0.80 minimum per purchase is not modelled. Kill switch: `provider_reported_cost`, default on; off gives today's report, in which these runs show as unpriced and the new figures are absent.
+
+**In the app.** The Token Usage window shows the new figures wherever it shows cost for a selection that includes OpenRouter or Bedrock opencode runs:
+
+- beside the dollar figure, the label "provider-reported, excludes card fee" when any part of it is reported cost, and a line under it for the card fee;
+- a provider-requests section with one row per gateway (OpenRouter, Bedrock): requests, 429s, 429 share, failed requests, and for OpenRouter the share of generations that were costed;
+- under the OpenRouter row, one row per serving provider with its requests and reported cost.
+
+The app formats what the engine computed and derives nothing itself, as the rest of the window does. A selection with no such runs looks exactly as it does today. The entry adds a fixed capture fixture with OpenRouter and Bedrock rows, as the Bedrock work did for this window, and its PR shows the window before and after from that fixture.
 
 **Is the reported cost reliable?** It is the number OpenRouter bills, returned on every completed response. It is missing only when a stream is cut before its final chunk, which the uncosted count measures. The acceptance table requires at least 98% of generations to be costed and the recorded total to be within 2% of the spend OpenRouter reports for the key (`GET /api/v1/key`), which is why the trial uses a key that nothing else uses.
 
@@ -327,7 +364,7 @@ A new focused crate, `engine/provider-requests`, parses the sidecar and produces
 
 This lands in the first entry, before any second provider exists, because the leak is in who counts as executing, not only in whose 429s are read.
 
-In the other direction, OpenRouter has no adaptive state for Bedrock to affect. Its limit is a stored number.
+In the other direction, OpenRouter has no adaptive state for Bedrock to affect. Its limit is a constant at first and then one stored number under its own key, in its own module; the three enforcement points gain an arm for the `openrouter` slug and Bedrock's arm is not edited.
 
 ### Traffic and the worker limit
 
@@ -340,18 +377,24 @@ Two consequences the owner should know:
 - **One trial at a time.** Only one route trial runs. If the Bedrock trial flag is also on, the one with the higher priority runs and the other is held. The OpenRouter trial is given the lower priority, so turning it on can never silently displace the Bedrock trial; the Bedrock trial flag must be off for the OpenRouter trial to run.
 - **Overflow.** A treatment launch that finds the driver at its limit or held goes to the ordinary split, and the family stays recorded in the treatment arm. At a limit of 1 this will be common. The verdict therefore uses families whose implementation and revision runs all ran on OpenRouter, and reports assigned-arm and mixed families beside them.
 
-**Worker limit (Decision S3).** A stored setting, default 1, range 1 to 8, in its own small module with its own metadata key. It is enforced at the three places Bedrock's limit is: the at-limit check, the allocation-time overflow, and the wait for headroom. It is set by one engine verb, modelled on the Bedrock one, and a `bossctl` command. There is no control in Settings.
+**Worker limit (Decision S3).** The limit arrives in two steps, so that there is never a launchable OpenRouter driver without one.
+
+- **In the driver entry: a limit of 1, fixed in code.** It lives in its own small module in `engine/work-db` and is enforced at the three places Bedrock's limit is: the at-limit check, the allocation-time overflow, and the wait for headroom. Today those three places cap two drivers by name and let every other driver through, so without this arm two pinned tasks would run side by side. A test through allocation pins two tasks to `openrouter`, sees the second wait, and sees Bedrock's limit state unchanged.
+- **In the trial entry: an owner-set limit.** An integer engine setting, `openrouter.max_workers`, default 1, minimum 1, maximum 8, added to the engine's existing registry of bounded integer settings. The engine clamps an out-of-range value on load, reads the setting at start, and hands it to the limit module, which stores it under its own key. The owner changes it by editing one line in the engine's settings file and restarting the engine. There is no new engine request, no `bossctl` command and no control in Settings.
+
+The limit has no kill switch of its own. It can only hold back OpenRouter launches, and `openrouter_opencode_acp` already turns those off; a switch that removed the limit would make the driver less safe, not more.
 
 **Pins.** A task pinned to `openrouter` reaches it whenever the driver is launchable, as a pin to any driver does. A pin to an ineligible kind is refused at dispatch by the shared rule.
 
 ### Flags, and what ships inert
 
-| Flag                             | Default | Off means                                                |
-| -------------------------------- | ------- | -------------------------------------------------------- |
-| `openrouter_opencode_acp`        | on      | No OpenRouter launches, pins included.                   |
-| `openrouter_usage_capture`       | on      | No token, cost or request recording for OpenRouter runs. |
-| `bedrock_request_counts`         | on      | No per-run request counts for Bedrock runs.              |
-| `openrouter_deepseek_trial_5pct` | off     | No trial share.                                          |
+| Flag                             | Default | Off means                                                 |
+| -------------------------------- | ------- | --------------------------------------------------------- |
+| `openrouter_opencode_acp`        | on      | No OpenRouter launches, pins included.                    |
+| `openrouter_usage_capture`       | on      | No token, cost or request recording for OpenRouter runs.  |
+| `bedrock_request_counts`         | on      | No per-run request counts for Bedrock runs.               |
+| `provider_reported_cost`         | on      | Reports and the Token Usage window are as they are today. |
+| `openrouter_deepseek_trial_5pct` | off     | No trial share.                                           |
 
 The whole project ships inert. To make it live the repo owner enters the key in Settings, sets the account to "ZDR only", runs the live check, and turns the trial flag on. Until then no request is made to OpenRouter.
 
@@ -361,6 +404,8 @@ The whole project ships inert. To make it live the repo owner enters the key in 
 - **Plugin tests** under bun, against the mock: the wire invariant and each refusal, key deletion and scrubbing, each error marker, each capture row.
 - **Contract test** through the real opencode binary against the mock: root, subagent, compaction, small-model and structured-output requests all arrive with the policy; the OpenRouter SDK is the one in use; a two-turn tool call replays reasoning in the shape the SDK sends; token classes in `usage.jsonl` add up to the mock's usage.
 - **End to end** through real dispatch, as `engine/core/tests/opencode_dispatch.rs` does for Bedrock: a task pinned to `openrouter` is allocated, launched in a real pane, talks to the mock, and its tokens, cost and request counts are stored. Only this path can find integration faults; the mock and plugin tests cannot, and are not offered as a substitute.
+- **Worker limit** through allocation: two tasks pinned to `openrouter`, one runs and one waits; with the setting at 3, three run.
+- **Token Usage window:** formatter and decoding tests, including a report without the new field, and screenshots from the fixed fixture.
 - **Bedrock** keeps its existing tests unchanged through the refactor.
 
 None of this proves anything about OpenRouter's real behaviour. That is what the live check is for.
@@ -380,9 +425,9 @@ Then one real task, pinned to `openrouter`, through the app. The script is a han
 
 ### Rollout
 
-- **Stage 0.** Key entered, account set, live check passed, one pinned task merged or judged.
+- **Stage 0.** Every entry merged. Key entered, account set, live check passed, one pinned task merged or judged.
 - **Stage 1.** Trial flag on, limit 1. This answers quality and cost, and gives a 429 baseline at one worker.
-- **Stage 2.** The owner raises the limit, for example to 3 and then 6. This is what answers "do 429s go away" under concurrency. The decision to enter stage 2 is made on the stage-1 read, before stage 2 starts.
+- **Stage 2.** The owner raises `openrouter.max_workers` in the settings file, for example to 3 and then 6, and restarts the engine each time. This is what answers "do 429s go away" under concurrency. The decision to enter stage 2 is made on the stage-1 read, before stage 2 starts.
 
 At a limit of 1 the throttling question is only partly answered, and the design does not pretend otherwise.
 
@@ -402,25 +447,28 @@ First read at 20 or more as-treated families with a final PR outcome and 15 or m
 | Provider spread       | requests per serving provider, providers per run                                                                          | reported; no pass mark                                                                   |
 | Safety                | canary and leak checks, guard bypasses, any request outside the approved list                                             | zero                                                                                     |
 
-The thresholds for review findings, cache-read share and 429 share are proposals. They are fixed before stage 1 starts and are not adjusted after data arrives. The readout is by hand from queries in the operations document; there is no automatic pause.
+The thresholds for review findings, cache-read share and 429 share are proposals. They are fixed before stage 1 starts and are not adjusted after data arrives. Cost, card fee, cost completeness, 429 share and provider spread are read in the Token Usage window for the trial period. Merge rate, first CI pass, review findings and the division of cost by merged PRs are worked out by hand from queries in the operations document. There is no automatic pause.
 
 ## Risks / open questions
 
 - **The "no compliant provider" response is not observed.** The classification rule is built from the documentation and errs toward refusal. Settled by live-check step 4.
 - **Endpoint slugs in `only`.** The documentation gives the slug shape and an example; whether `doubleword/fp8` also matches that provider's regional fp8 endpoints is not stated. Either answer is acceptable, since both regional endpoints are fp8 and on the zero-data-retention list. Settled by live-check step 3.
-- **A driver outside the seven-share split.** `openrouter` is the first driver that is never in the split. Allocation, exhaustion and credential-hold code were written for split drivers; the trial-traffic entry must test each path for a non-split candidate and not assume it.
+- **A driver outside the seven-share split.** `openrouter` is the first driver that is never in the split. Allocation, exhaustion and hold code were written for split drivers. The driver entry tests the pinned path, the limit and the hold for a driver outside the split, and the trial entry tests the trial path; neither assumes the split code just works.
 - **Selection in the as-treated set.** Families that overflow are not a random subset: overflow happens when the single worker is busy. As-treated results can therefore differ from assigned-arm results for reasons other than the model. Both are reported, and a large gap between them is itself a finding.
 - **One trial at a time.** Running this trial means the Bedrock trial is off. If the owner wants both, they run one after the other.
-- **Reasoning tokens.** If Boss's recorded output tokens exclude reasoning tokens for this model, token-based figures understate output while the reported cost stays right. The mock test asserts which it is, and the cost entry fixes the capture if needed.
+- **Reasoning tokens.** If Boss's recorded output tokens exclude reasoning tokens for this model, token-based figures understate output while the reported cost stays right. The mock test asserts which it is, and the recording entry fixes the capture if needed.
 - **Key deletion in the plugin runtime.** Deleting an environment variable from inside the plugin may not affect what child processes inherit in opencode's runtime. The scrub list is the guarantee; the deletion is an extra, and the canary test covers both.
-- **Hold recovery for a rejected key.** The existing credential probe checks presence only. The design needs "present and newer than the hold". If the hold record cannot carry a timestamp without a schema change, the driver entry falls back to a 30-minute timed hold for a bad key too.
+- **A fixed key waits out the hold.** After a rejected key the driver is held for 30 minutes even if the owner enters a good key at once. Clearing the hold when the key file changes needs the hold record to carry a time the credential probe can compare with, which was left out for size. It is a small follow-up if the wait is a nuisance.
+- **Changing the limit needs a restart.** The owner-set limit is read at engine start. That is acceptable for a number changed two or three times in a trial, and wrong for anything changed often. If the trial leads to an ordinary share, the limit gets a proper control then.
+- **The driver entry is at the size limit.** It is estimated at about 1,450 of 1,500 lines. Its cut line is the failure-handling deliverable, which would become its own entry before the trial entry. The recording entry's cut line is the Bedrock-counts deliverable.
+- **Where the new figures sit in the Token Usage window.** This design fixes what is shown and that the engine computes it. The exact placement inside the window is settled in the Token Usage entry against the window as it is then, with the screenshots as the review surface.
 - **Prices move.** The table above is a snapshot. The approved list fixes who may serve a request, not what they charge. The reported cost keeps the numbers honest, and `max_price`, if it works, bounds them.
 - **Dispatch can out-run the launcher for Bedrock too.** With `restricted_posture_driver_gate` off, Bedrock can be allocated a worker kind its launcher refuses. This design closes that for OpenRouter only. Applying the same hook to Bedrock is a one-line change the owner can ask for separately.
 - **Attribution headers.** Requests carry opencode's referer and title. If the owner wants no attribution, the wrapper can drop both headers; this is not done by default because it changes nothing about privacy.
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 7 entries (6 in-scope, 1 deferred) — the seams are a no-behaviour-change refactor that must be reviewed apart from new behaviour, the plugin that carries the privacy guarantee, the engine driver, the Swift Settings section, the cost and request recording with its one schema change, and the dispatch change that starts the trial. The plugin, the engine driver and the cost recording are each close to the 1,500-line limit on their own, which is why this is 6 PRs and not the 2 to 4 first expected. Order is forced by what each consumes: refactor, then plugin, then driver, then cost, then trial. The Settings section is independent and can run in parallel with all of them.
+Breakdown size: 7 entries (7 in-scope, 0 deferred) — seven PRs against the 2 to 4 first expected, which is Decision S4 under Scope vs. the ask. The work is about 8,300 changed lines and a feature PR is limited to 1,500, so six is the floor; the seventh exists because the Swift work and the no-behaviour-change refactor do not pack with anything else. The seams are the refactor, the plugin that carries the privacy guarantee, the engine driver with its one-worker limit, the Swift Settings section, the recording with its one schema change, the reports and Token Usage window, and the dispatch change that starts the trial. Order is forced by what each consumes: refactor, then plugin, then driver, then recording, then the Token Usage entry and the trial entry in either order. The Settings section depends on nothing and can run in parallel with all of them; after the recording entry, the Token Usage entry and the trial entry can run in parallel with each other.
 
 ### Make the opencode worker provider-neutral with no change to Bedrock
 
@@ -497,17 +545,17 @@ Effort: medium
 
 Dependencies: Make the opencode worker provider-neutral with no change to Bedrock
 
-### OpenRouter driver: second opencode profile, key handling, eligibility shared with dispatch, and distinct failure handling
+### OpenRouter driver: second opencode profile, key handling, one-worker limit, eligibility shared with dispatch, and distinct failure handling
 
-Register a second opencode profile under the driver slug `openrouter`: the model table row for `deepseek/deepseek-v4.1-flash-1214` with its approved endpoints, the rendered opencode configuration and policy file, the per-run key file exported under a Boss-only variable name, and the key store file with its test override. Dispatch asks the same launch-scope function the launcher uses, unconditionally for this slug, so dispatch can never allocate a worker kind or host the launcher refuses. The four failure classes get their messages, the driver hold that moves trial work to other drivers, and a local probe that clears the hold. A launch kill switch `openrouter_opencode_acp` (default on) refuses every OpenRouter launch when off. An end-to-end test drives real dispatch and the real opencode binary against the mock. This delivers "Run real coding tasks on DeepSeek V4.1 Flash through OpenRouter beside Bedrock" inside the engine.
+Register a second opencode profile under the driver slug `openrouter`: the model table row for `deepseek/deepseek-v4.1-flash-1214` with its approved endpoints, the rendered opencode configuration and policy file, the per-run key file exported under a Boss-only variable name, and the key store file with its test override. Dispatch asks the same launch-scope function the launcher uses, unconditionally for this slug, so dispatch can never allocate a worker kind or host the launcher refuses. From this entry on, at most one OpenRouter worker runs at a time: a limit of 1, fixed in code, is enforced at the at-limit check, the allocation-time overflow and the wait for headroom, so a hand-pinned task cannot start a second worker before the trial entry exists. The four failure classes get their messages and a timed driver hold through the existing provider-limit requeue, which returns the work without counting a task failure. A launch kill switch `openrouter_opencode_acp` (default on) refuses every OpenRouter launch when off. An end-to-end test drives real dispatch and the real opencode binary against the mock. This delivers "Run real coding tasks on DeepSeek V4.1 Flash through OpenRouter beside Bedrock" inside the engine.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. `openrouter` driver registered from a provider profile and a one-row model table, with rendered configuration, policy file, key file, environment scrubbing, chat-view redaction, home teardown and the `openrouter_opencode_acp` kill switch
-2. Dispatch eligibility decided by the shared launch-scope function for this slug, covered by the registry-wide launch agreement test with the restricted-posture gate both on and off
-3. Failure handling for bad key, exhausted credits, throttling and no compliant provider: classifier on the plugin's markers, driver hold with reason, local recovery probe, requeue without counting a task failure, and an end-to-end test through real dispatch against the mock
+1. `openrouter` driver registered from a provider profile and a one-row model table, with rendered configuration, policy file, key file, environment scrubbing, chat-view redaction, home teardown, the model's entry in the pricing coverage test, and the `openrouter_opencode_acp` kill switch
+2. Dispatch rules for the slug: eligibility decided by the shared launch-scope function, covered by the registry-wide launch agreement test with the restricted-posture gate both on and off, and a fixed limit of one running worker with a test through allocation that a second pinned task waits and that Bedrock's limit state is untouched
+3. Failure handling for bad key, exhausted credits, throttling and no compliant provider: classifier on the plugin's markers, a clear message for each, a 30-minute driver hold through the existing provider-limit requeue without counting a task failure, and an end-to-end test through real dispatch against the mock
 
 Likely changed files:
 
@@ -531,15 +579,21 @@ Likely changed files:
 - `tools/boss/engine/core/src/transient_recovery/provider_requeue.rs`
 - `tools/boss/engine/core/src/host_registry.rs`
 - `tools/boss/engine/work-db/src/driver/driver_credentials.rs`
+- `tools/boss/engine/work-db/src/openrouter_concurrency.rs`
+- `tools/boss/engine/work-db/src/kiro_concurrency.rs`
+- `tools/boss/engine/work-db/src/driver/driver_allocation.rs`
+- `tools/boss/engine/work-db/src/driver/driver_allocation/openrouter_limit_tests.rs`
+- `tools/boss/engine/work-db/src/lib.rs`
+- `tools/boss/engine/cost-pricing/tests/configured_models.rs`
 - `tools/boss/engine/completion/src/driver_transcript.rs`
 - `tools/boss/engine/completion/src/driver_teardown.rs`
 - `tools/boss/engine/core/tests/openrouter_opencode_e2e.rs`
 - `tools/boss/engine/core/tests/opencode_dispatch.rs`
 - `tools/boss/engine/core/BUILD.bazel`
 
-Estimated size: ~25 files / ~1450 changed lines
+Estimated size: ~31 files / ~1450 changed lines
 
-Reasoning: The driver is one capability: a launchable, safe OpenRouter worker. It needs the profile seam and the shared launch-scope function from the refactor and the plugin with its markers and policy-file contract, so it follows both. Splitting key handling or failure handling out would leave a driver that can launch but cannot fail safely, which is not reviewable alone. If it grows past the size limit, the cut line is the failure-handling deliverable.
+Reasoning: The driver is one capability: a launchable, safe OpenRouter worker. It needs the profile seam and the shared launch-scope function from the refactor and the plugin with its markers and policy-file contract, so it follows both. The one-worker limit is here, and not in the trial entry, because this is the entry that makes a pinned task launchable. About 150 lines were added for the limit and about as many removed by dropping the hold that clears when the key file changes: every non-retryable failure now uses one timed hold. The estimate is close to the 1,500-line limit. If the work goes over, the cut line is the failure-handling deliverable, which becomes its own entry between this one and the trial entry; the launch, key, eligibility and limit parts stay together because none of them is safe to merge without the others.
 
 Scope: in-scope
 
@@ -572,7 +626,7 @@ Likely changed files:
 
 Estimated size: ~8 files / ~450 changed lines
 
-Reasoning: Swift only, and it shares nothing with the engine entries except the key file's path and override variable, which this design fixes. It can be built and merged at any time, in parallel with everything else.
+Reasoning: Swift only, and it shares nothing with the engine code except the key file's path and override variable, which this design fixes. It depends on no other entry and can be built in parallel with all of them. Merging it early is safe: a key alone starts nothing, and once the driver entry lands a pinned task is held to one worker.
 
 Scope: in-scope
 
@@ -582,15 +636,15 @@ Dependencies: none
 
 ### Record per-run tokens, provider-reported cost, serving provider and request counts
 
-Record what the comparison needs. OpenRouter runs get their four token classes from the existing usage sidecar under their own record origin, with gross-input handling for the new slug. A new focused crate reads the per-response sidecar and stores, per run and serving provider, the request count, throttled count, failed count, the count of generations without a reported cost, token counts and the cost OpenRouter reported. Bedrock runs get the same request and throttled counts from the throttle sidecar they already write, read-only. Reports use the provider-reported cost for OpenRouter runs, label it as such, and show the 5.5% card-purchase fee as a separate derived line. Kill switches: `openrouter_usage_capture` and `bedrock_request_counts`, both default on. This delivers the "compare quality, cost and throttling" part of the goal: without it the trial has no cost or 429 numbers.
+Store what the comparison needs. OpenRouter runs get their four token classes from the existing usage sidecar under their own record origin, with gross-input handling for the new slug. A new focused crate reads the per-response sidecar and produces, per run and serving provider, the request count, throttled count, failed count, the count of generations without a reported cost, token counts and the cost OpenRouter reported. A new table, `run_provider_requests`, holds those rows; it is added by one migration with its own id, its own migration module and its place in the baseline schema. Bedrock runs get the same request and throttled counts from the throttle sidecar they already write, read-only. Kill switches: `openrouter_usage_capture` and `bedrock_request_counts`, both default on. This entry stores the numbers and changes no report. It delivers the data behind "compare quality, cost and throttling": without it the trial has no cost or 429 numbers.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Token capture for the `openrouter` slug and a new `run_provider_requests` table (one migration) filled idempotently from the per-response sidecar by a new focused crate, with thin wiring in the engine
-2. Bedrock request and throttled counts stored in the same table from its existing throttle sidecar, without touching the Bedrock throttle monitor or its state
-3. Reports price OpenRouter runs from the provider-reported cost, note that it excludes the card fee, show the fee as its own line, and count generations without a reported cost
+1. Token capture for the `openrouter` slug: record origin and gross-input handling, behind `openrouter_usage_capture`, with a persistence test through the real capture path
+2. `run_provider_requests` table (migration registry entry, migration module, baseline schema) filled idempotently from the per-response sidecar by a new focused crate, with thin wiring at the point where run cost is already captured
+3. Bedrock request and throttled counts stored in the same table from its existing throttle sidecar, behind `bedrock_request_counts`, without touching the Bedrock throttle monitor or its state
 
 Likely changed files:
 
@@ -601,44 +655,91 @@ Likely changed files:
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/work-db/src/schema_migration_registry.rs`
+- `tools/boss/engine/work-db/src/schema_provider_requests.rs`
+- `tools/boss/engine/work-db/src/schema_init.rs`
 - `tools/boss/engine/work-db/src/run_provider_requests.rs`
+- `tools/boss/engine/work-db/src/tests/run_provider_requests_tests.rs`
 - `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/engine/work-db/src/cost_attribution.rs`
+- `tools/boss/engine/work-db/BUILD.bazel`
 - `tools/boss/engine/core/src/run_cost_adapter.rs`
 - `tools/boss/engine/run-cost-capture/src/run_cost.rs`
 - `tools/boss/engine/run-cost-capture/src/run_cost/native.rs`
+- `tools/boss/engine/work-db/Cargo.toml`
 - `tools/boss/engine/usage-report/src/classify.rs`
-- `tools/boss/engine/cost-pricing/src/lib.rs`
-- `tools/boss/engine/cost-pricing/tests/configured_models.rs`
-- `tools/boss/engine/rpc-reporting/src/cost.rs`
-- `tools/boss/engine/cost-report/src/lib.rs`
 - `tools/boss/engine/storage-values/src/lib.rs`
 - `tools/boss/engine/feature-flags/src/flags/openrouter_usage_capture.rs`
 - `tools/boss/engine/feature-flags/src/flags/bedrock_request_counts.rs`
 - `tools/boss/engine/core/tests/run_cost_persistence.rs`
 - `tools/boss/engine/core/BUILD.bazel`
+- `tools/boss/engine/core/Cargo.toml`
 
-Estimated size: ~23 files / ~1450 changed lines
+Estimated size: ~24 files / ~1350 changed lines
 
-Reasoning: Cost and request recording is one capability with one schema change, and it is reviewed for correctness of numbers, not for launch safety. It needs the sidecar format from the plugin and the driver slug from the driver. It shares no files with the trial-traffic entry, so the two could be built side by side, but the trial must not be switched on before this lands.
+Reasoning: Recording is one capability with one schema change, and it is reviewed for correctness of stored numbers, not for launch safety or presentation. It needs the sidecar format from the plugin and the driver slug from the driver. It shares `tools/boss/engine/work-db/src/lib.rs` and `tools/boss/engine/core/BUILD.bazel` with the driver entry, which it already follows, and no file with the trial entry or the Token Usage entry. The report and app changes that the first estimate folded in here are now their own entry, which is what brings this one back under the size limit after the migration module and baseline schema file are counted. If it still goes over, the cut line is the Bedrock-counts deliverable, which becomes a small entry of its own that the Token Usage entry then waits for.
 
 Scope: in-scope
 
 Effort: large
 
-Dependencies: OpenRouter driver: second opencode profile, key handling, eligibility shared with dispatch, and distinct failure handling, OpenRouter plugin: enforced privacy and provider policy, error identity and request capture, proven against a local mock
+Dependencies: OpenRouter driver: second opencode profile, key handling, one-worker limit, eligibility shared with dispatch, and distinct failure handling, OpenRouter plugin: enforced privacy and provider policy, error identity and request capture, proven against a local mock
 
-### Trial traffic: off-by-default trial share, worker limit starting at 1, live check and readout
+### Show provider-reported cost, card fee, 429 share and serving providers in reports and the Token Usage window
 
-Give OpenRouter its own traffic share as a route-trial flag, `openrouter_deepseek_trial_5pct`, off by default, that sends 5% of new implementation and revision families to the `openrouter` driver. Generalise trial assignment so it is not tied to the Bedrock trial, and decide candidate eligibility with the same shared function allocation uses. Add an owner-set worker limit for the driver, default 1, range 1 to 8, with no automatic step-up, set through one engine verb and a `bossctl` command. Add the operations document: the opt-in live check the repo owner runs once the key is entered, the staged rollout, and the readout queries for the acceptance table. This delivers "compare quality, cost and throttling" as a controlled comparison on real work. It ships inert: nothing is sent to OpenRouter until the repo owner enters the key and turns the flag on.
+Make the recorded figures visible where cost is read. The existing cost report gains per-measurement provider request totals (gateway, serving provider, requests, throttled, failed, generations without a reported cost, reported cost), carried on the payload the app already fetches, so no new engine request is added. For runs that have a reported cost, the report uses it as the run's dollars in place of a table estimate and derives the 5.5% card-purchase fee as a separate figure that is never folded into a run. The macOS app's Token Usage window labels such dollars as provider-reported and excluding the card fee, shows the fee on its own line, and adds a provider-requests section with requests, 429 share and costed share for OpenRouter and for Bedrock, and requests and cost per serving provider. The command-line cost report prints the same figures. Kill switch: `provider_reported_cost`, default on; off restores today's report. This delivers the readable half of "compare quality, cost and throttling", and it is required by the product rule that a new cost or usage figure is visible in the Token Usage window, never only in command-line or report output.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Cost report payload and fold: provider request totals per measurement, reported cost used as the dollars of the runs that have it, the card fee as a separate derived figure, the same figures in the command-line report, behind `provider_reported_cost`
+2. Token Usage window: provider-reported label and fee line beside the dollar figure, and a provider-requests section with 429 share, costed share and serving providers, with formatter and decoding tests including a payload that lacks the new field
+3. Deterministic capture fixture for the window with OpenRouter and Bedrock rows, and before and after screenshots in the PR
+
+Likely changed files:
+
+- `tools/boss/protocol/src/types/cost_report.rs`
+- `tools/boss/protocol/src/types/usage_report.rs`
+- `tools/boss/engine/work-db/src/cost_report_db.rs`
+- `tools/boss/engine/work-db/src/cost_report_db_tests.rs`
+- `tools/boss/engine/usage-report/src/fold.rs`
+- `tools/boss/engine/cost-report/src/lib.rs`
+- `tools/boss/engine/rpc-reporting/src/cost.rs`
+- `tools/boss/engine/feature-flags/src/flags/provider_reported_cost.rs`
+- `tools/boss/cli/src/cost_reports.rs`
+- `tools/boss/cli/src/cost_cmds_tests.rs`
+- `tools/boss/app-macos/Sources/TokenUsageModels.swift`
+- `tools/boss/app-macos/Sources/TokenUsageCostModels.swift`
+- `tools/boss/app-macos/Sources/TokenUsageCostFormatter.swift`
+- `tools/boss/app-macos/Sources/TokenUsageFormatter.swift`
+- `tools/boss/app-macos/Sources/TokenUsageWindow.swift`
+- `tools/boss/app-macos/Sources/TokenUsageProviderRequestsView.swift`
+- `tools/boss/app-macos/Sources/TokenUsageOpenRouterCapture.swift`
+- `tools/boss/app-macos/Sources/TokenUsageCapture.swift`
+- `tools/boss/app-macos/Tests/BossTests/TokenUsageCostFormatterTests.swift`
+- `tools/boss/app-macos/Tests/BossTests/TokenUsageProviderRequestsTests.swift`
+- `tools/boss/app-macos/BUILD.bazel`
+
+Estimated size: ~21 files / ~1250 changed lines
+
+Reasoning: Presentation is reviewed differently from recording: the questions are whether the dollars shown are the right ones and whether the window reads clearly, with screenshots as evidence. It reads the table the recording entry creates, so it follows it. It did not fit inside the recording entry, which is already near the size limit, so it is a dependent entry. It shares no file with the recording entry or the trial entry; it shares `tools/boss/app-macos/BUILD.bazel` with the Settings key entry, one line each for a new test file, with no dependency between them. It adds a field to an existing report type with a default, so every existing construction site and an older app keep working.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Record per-run tokens, provider-reported cost, serving provider and request counts
+
+### Trial traffic: off-by-default trial share, owner-set worker limit, live check and readout
+
+Give OpenRouter its own traffic share as a route-trial flag, `openrouter_deepseek_trial_5pct`, off by default, that sends 5% of new implementation and revision families to the `openrouter` driver. Generalise trial assignment so it is not tied to the Bedrock trial, and decide candidate eligibility with the same shared function allocation uses. Replace the fixed one-worker limit with an owner-set one: an integer engine setting, `openrouter.max_workers`, default 1, clamped to 1 through 8, read at engine start and stored under its own key. It uses the settings path the engine already has, so there is no new engine request and no `bossctl` command, and no automatic step-up. Add the operations document: the opt-in live check the repo owner runs once the key is entered, the staged rollout, and the readout for the acceptance table. This delivers "compare quality, cost and throttling" as a controlled comparison on real work. It ships inert: nothing is sent to OpenRouter until the repo owner enters the key and turns the flag on.
 
 Task kind: project_task
 
 Major deliverables:
 
 1. Route-trial flag `openrouter_deepseek_trial_5pct` (experiment, default off) and trial assignment generalised over the active trial, with Bedrock's trial behaviour unchanged and proven by its existing tests
-2. Worker limit for the `openrouter` driver, default 1, owner-set from 1 to 8, enforced in allocation, headroom waits and overflow, with its own stored setting that shares no state with Bedrock's
-3. Opt-in live-check script and operations document with staged rollout, acceptance table and readout queries, indexed in the operational docs
+2. Owner-set worker limit: the `openrouter.max_workers` integer setting, default 1, range 1 to 8, applied at engine start in place of the fixed limit, with its own stored value that shares no state with Bedrock's
+3. Opt-in live-check script and operations document with staged rollout, acceptance table and readout, indexed in the operational docs
 
 Likely changed files:
 
@@ -646,64 +747,30 @@ Likely changed files:
 - `tools/boss/engine/feature-flags/src/route_trials.rs`
 - `tools/boss/engine/work-db/src/driver/driver_allocation.rs`
 - `tools/boss/engine/work-db/src/driver/driver_allocation/trial_tests.rs`
+- `tools/boss/engine/work-db/src/driver/driver_allocation/openrouter_limit_tests.rs`
 - `tools/boss/engine/work-db/src/openrouter_concurrency.rs`
-- `tools/boss/engine/work-db/src/kiro_concurrency.rs`
-- `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/protocol/src/wire/requests_tail.rs`
-- `tools/boss/protocol/src/request_contract.rs`
+- `tools/boss/engine/settings/src/lib.rs`
+- `tools/boss/engine/app/src/app.rs`
 - `tools/boss/protocol/src/types/driver_split.rs`
-- `tools/boss/engine/app/src/app/dispatch.rs`
-- `tools/boss/bossctl/src/openrouter_concurrency.rs`
-- `tools/boss/bossctl/src/main.rs`
 - `tools/boss/opencode-acp/openrouter_live_check.py`
 - `tools/boss/opencode-acp/BUILD.bazel`
 - `tools/boss/docs/openrouter-deepseek-trial.md`
 - `tools/boss/docs/operational-docs.md`
 - `tools/boss/docs/driver-traffic-and-api-key-settings.md`
 
-Estimated size: ~18 files / ~1200 changed lines
+Estimated size: ~14 files / ~1000 changed lines
 
-Reasoning: This is the only entry that changes dispatch for work nobody pinned, so it is reviewed alone and last. It needs the registered driver, and its readout queries read the table the cost entry creates. It is the only entry that edits the allocation and concurrency files, so nothing else in the plan conflicts with it.
+Reasoning: This is the only entry that changes dispatch for work nobody pinned, so it is reviewed alone. It needs the registered driver and its limit module, and its readout reads the table the recording entry creates. Carrying the limit on the existing integer settings path avoids a new engine request, which would have added about 12 to 15 files of one-line edits in exhaustive matches and allowlists. It shares the allocation and limit files with the driver entry, which it follows, and `tools/boss/docs/driver-traffic-and-api-key-settings.md` with the Settings key entry, in a different section. It shares no file with the recording entry or the Token Usage entry.
 
 Scope: in-scope
 
 Effort: medium
 
-Dependencies: OpenRouter driver: second opencode profile, key handling, eligibility shared with dispatch, and distinct failure handling, Record per-run tokens, provider-reported cost, serving provider and request counts
-
-### After the trial: ordinary traffic share with Settings controls and adaptive worker limit
-
-If the trial passes, make OpenRouter an ordinary driver: an eighth share in the traffic split with its slider and worker-limit control in Settings and in `bossctl`, an adaptive step-up for its worker limit driven by its own request counts, and rate-limit notices in the chat view. Not needed for "Run real coding tasks on DeepSeek V4.1 Flash through OpenRouter beside Bedrock, and compare quality, cost and throttling": the trial answers that with the flag and an owner-set limit.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Eighth traffic share across the protocol, router, `bossctl` and the Settings traffic controls
-2. Adaptive worker limit for OpenRouter with its own state
-3. Chat-view rate-limit notices that name the provider
-
-Likely changed files:
-
-- `tools/boss/protocol/src/types/driver_split.rs`
-- `tools/boss/protocol/src/types/driver_traffic_levels.rs`
-- `tools/boss/engine/work-db/src/driver/driver_allocation.rs`
-- `tools/boss/bossctl/src/traffic_split.rs`
-- `tools/boss/app-macos/Sources/DriverTrafficSplit.swift`
-- `tools/boss/app-macos/Sources/DriverTrafficLevels.swift`
-- `tools/boss/app-macos/Sources/Settings/DriverTrafficLevelsControl.swift`
-- `tools/boss/engine/worker-conversation/src/rate_limit.rs`
-
-Estimated size: ~32 files / ~1500 changed lines
-
-Reasoning: Deferred because it only makes sense if the trial's acceptance criteria are met, and because widening the seven-share split changes the stored split and the Settings screen for every driver. It would need its own design pass and would split into more than one PR.
-
-Scope: deferred (future / not a v1 blocker)
-
-Effort: large
-
-Dependencies: Trial traffic: off-by-default trial share, worker limit starting at 1, live check and readout
+Dependencies: OpenRouter driver: second opencode profile, key handling, one-worker limit, eligibility shared with dispatch, and distinct failure handling, Record per-run tokens, provider-reported cost, serving provider and request counts
 
 Non-blocking merge-order hints:
 
-- Make the opencode worker provider-neutral with no change to Bedrock / OpenRouter key in the app's Settings: No shared files; the Settings key section can merge at any point, before or after every engine entry.
+- Make the opencode worker provider-neutral with no change to Bedrock / OpenRouter key in the app's Settings: No shared files and no dependency. The Settings key section can merge before or after any engine entry.
+- Show provider-reported cost, card fee, 429 share and serving providers in reports and the Token Usage window / Trial traffic: off-by-default trial share, owner-set worker limit, live check and readout: No shared files and no dependency; either order. The trial flag stays off until both have merged.
+- OpenRouter key in the app's Settings / Show provider-reported cost, card fee, 429 share and serving providers in reports and the Token Usage window: No dependency. Both may add one line to the app's build file for a test; whichever merges second rebases over it.
+- OpenRouter key in the app's Settings / Trial traffic: off-by-default trial share, owner-set worker limit, live check and readout: No dependency. Both edit the driver traffic and API key settings document, in different sections; whichever merges second rebases over it.
