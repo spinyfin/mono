@@ -39,7 +39,13 @@ fn held(execution_id: &str) -> Arc<crate::hold_registry::HoldRegistry> {
 }
 
 fn refusal(execution_id: &str) -> [(String, String); 1] {
-    [(execution_id.to_owned(), refused_no_op_probe(UNCONFIRMED_COMMAND))]
+    [(
+        execution_id.to_owned(),
+        format!(
+            "{}\n\nCalls with no confirmed result:\n- bazel test //tools/boss/...",
+            refused_no_op_probe(UNCONFIRMED_COMMAND),
+        ),
+    )]
 }
 
 #[tokio::test]
