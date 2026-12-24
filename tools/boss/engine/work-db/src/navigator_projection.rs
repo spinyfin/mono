@@ -626,6 +626,7 @@ fn activities(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
                     task_id: task.id.clone(),
                     execution_id: live.id.clone(),
                     run_id: live.run_id.clone(),
+                    started_at: live.started_at,
                 },
                 kind: activity_kind(task, &live.kind)?,
                 runtime: nav::Runtime {
@@ -649,6 +650,7 @@ fn activities(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
                 task_id: task.id.clone(),
                 execution_id: execution_id.clone(),
                 run_id: runtime.current_run_id.clone(),
+                started_at: 0,
             },
             kind: nav::ActivityKind::Implementing,
             runtime: nav::Runtime {
@@ -1111,6 +1113,7 @@ fn wire_activity(reference: &nav::ActivityRef) -> boss_protocol::NavigatorActivi
         execution_id: reference.execution_id.clone(),
         task_id: reference.task_id.clone(),
         run_id: reference.run_id.clone(),
+        started_at: (reference.started_at > 0).then_some(reference.started_at),
     }
 }
 

@@ -81,6 +81,7 @@ fn activity(id: &str, kind: ActivityKind) -> Activity {
             task_id: id.into(),
             execution_id: format!("exec-{id}"),
             run_id: Some(format!("run-{id}")),
+            started_at: 200,
         },
         kind,
         runtime: Runtime {

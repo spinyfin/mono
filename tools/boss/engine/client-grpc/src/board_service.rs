@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use boss_board_projection::{CatchUpPlan, NavigatorDeltaEntry, NavigatorDeltaRing, NavigatorResetReason, Recovery};
 use boss_protocol_client::{Validate, v1::*};
@@ -107,11 +107,16 @@ enum ProductUpdate {
     },
 }
 
+struct ProductRingState {
+    ring: NavigatorDeltaRing<NavigatorCard>,
+    engine_revision: u64,
+}
+
 struct ProductState {
-    ring: Mutex<Option<NavigatorDeltaRing<NavigatorCard>>>,
+    ring: Mutex<Option<ProductRingState>>,
     refresh_lock: Mutex<()>,
     tx: broadcast::Sender<ProductUpdate>,
-    watchers: AtomicUsize,
+    watchers: std::sync::Mutex<usize>,
 }
 
 impl ProductState {
@@ -121,7 +126,7 @@ impl ProductState {
             ring: Mutex::new(None),
             refresh_lock: Mutex::new(()),
             tx,
-            watchers: AtomicUsize::new(0),
+            watchers: std::sync::Mutex::new(0),
         }
     }
 }
@@ -134,8 +139,12 @@ struct ProductWatcherGuard {
 
 impl ProductWatcherGuard {
     fn enter(runtime: Arc<dyn BoardRuntime>, product_id: String, state: Arc<ProductState>) -> Self {
-        if state.watchers.fetch_add(1, Ordering::AcqRel) == 0 {
-            runtime.set_product_watched(&product_id, true);
+        {
+            let mut count = state.watchers.lock().expect("product watchers lock");
+            if *count == 0 {
+                runtime.set_product_watched(&product_id, true);
+            }
+            *count += 1;
         }
         Self {
             runtime,
@@ -147,7 +156,9 @@ impl ProductWatcherGuard {
 
 impl Drop for ProductWatcherGuard {
     fn drop(&mut self) {
-        if self.state.watchers.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let mut count = self.state.watchers.lock().expect("product watchers lock");
+        *count = count.saturating_sub(1);
+        if *count == 0 {
             self.runtime.set_product_watched(&self.product_id, false);
         }
     }
@@ -195,28 +206,49 @@ impl NavigatorHub {
     /// Spawn the background listener that refreshes tracked products on
     /// `BoardChange` notifications from the runtime until `shutdown` flips true.
     pub fn spawn_change_listener(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+        const INITIAL_RETRY_BACKOFF: Duration = Duration::from_millis(50);
+        const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+
         let hub = Arc::clone(self);
         let mut changes = self.runtime.subscribe_board_changes();
         tokio::spawn(async move {
+            let mut pending_retries = BTreeSet::<String>::new();
+            let mut retry_backoff = INITIAL_RETRY_BACKOFF;
+            let retry_sleep = tokio::time::sleep(INITIAL_RETRY_BACKOFF);
+            tokio::pin!(retry_sleep);
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
+                let has_retries = !pending_retries.is_empty();
                 tokio::select! {
                     biased;
                     _ = shutdown.changed() => break,
                     event = changes.recv() => match event {
                         Ok(change) => {
                             let product = hub.products.lock().await.get(&change.product_id).cloned();
-                            if let Some(state) = product
-                                && let Err(error) = hub.refresh_locked(&change.product_id, &state).await
-                            {
-                                tracing::warn!(
-                                    product_id = %change.product_id,
-                                    revision = change.revision,
-                                    error = %error.message(),
-                                    "failed to refresh navigator projection after board change"
-                                );
+                            if let Some(state) = product {
+                                match hub.refresh_locked(&change.product_id, &state).await {
+                                    Ok(()) => {
+                                        pending_retries.remove(&change.product_id);
+                                        if pending_retries.is_empty() {
+                                            retry_backoff = INITIAL_RETRY_BACKOFF;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            product_id = %change.product_id,
+                                            revision = change.revision,
+                                            error = %error.message(),
+                                            "failed to refresh navigator projection after board change; scheduling retry"
+                                        );
+                                        let was_empty = pending_retries.is_empty();
+                                        pending_retries.insert(change.product_id);
+                                        if was_empty {
+                                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + retry_backoff);
+                                        }
+                                    }
+                                }
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -229,17 +261,62 @@ impl NavigatorHub {
                                 .map(|(id, state)| (id.clone(), Arc::clone(state)))
                                 .collect();
                             for (product_id, state) in tracked {
-                                if let Err(error) = hub.refresh_locked(&product_id, &state).await {
-                                    tracing::warn!(
-                                        %product_id,
-                                        error = %error.message(),
-                                        "failed to refresh navigator projection after lag"
-                                    );
+                                match hub.refresh_locked(&product_id, &state).await {
+                                    Ok(()) => {
+                                        pending_retries.remove(&product_id);
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            %product_id,
+                                            error = %error.message(),
+                                            "failed to refresh navigator projection after lag; scheduling retry"
+                                        );
+                                        let was_empty = pending_retries.is_empty();
+                                        pending_retries.insert(product_id);
+                                        if was_empty {
+                                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + retry_backoff);
+                                        }
+                                    }
                                 }
+                            }
+                            if pending_retries.is_empty() {
+                                retry_backoff = INITIAL_RETRY_BACKOFF;
                             }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     },
+                    _ = &mut retry_sleep, if has_retries => {
+                        let to_retry: Vec<String> = pending_retries.iter().cloned().collect();
+                        let mut still_failing = BTreeSet::new();
+                        for product_id in to_retry {
+                            let product = hub.products.lock().await.get(&product_id).cloned();
+                            let Some(state) = product else {
+                                continue;
+                            };
+                            if *state.watchers.lock().expect("product watchers lock") == 0 {
+                                continue;
+                            }
+                            match hub.refresh_locked(&product_id, &state).await {
+                                Ok(()) => {}
+                                Err(error) => {
+                                    tracing::warn!(
+                                        %product_id,
+                                        error = %error.message(),
+                                        retry_in_ms = retry_backoff.as_millis() as u64,
+                                        "retry refreshing navigator projection failed"
+                                    );
+                                    still_failing.insert(product_id);
+                                }
+                            }
+                        }
+                        pending_retries = still_failing;
+                        if pending_retries.is_empty() {
+                            retry_backoff = INITIAL_RETRY_BACKOFF;
+                        } else {
+                            retry_backoff = (retry_backoff * 2).min(MAX_RETRY_BACKOFF);
+                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + retry_backoff);
+                        }
+                    }
                 }
             }
         })
@@ -258,6 +335,18 @@ impl NavigatorHub {
             .clone()
     }
 
+    async fn remove_if_uninitialized(&self, product_id: &str, state: &Arc<ProductState>) {
+        let mut products = self.products.lock().await;
+        if let Some(entry) = products.get(product_id)
+            && Arc::ptr_eq(entry, state)
+            && *entry.watchers.lock().expect("product watchers lock") == 0
+            && entry.refresh_lock.try_lock().is_ok()
+            && entry.ring.try_lock().is_ok_and(|ring| ring.is_none())
+        {
+            products.remove(product_id);
+        }
+    }
+
     async fn refresh_locked(&self, product_id: &str, state: &Arc<ProductState>) -> Result<(), Box<Status>> {
         let _refresh_guard = state.refresh_lock.lock().await;
         self.load_and_apply(product_id, state).await
@@ -271,40 +360,72 @@ impl NavigatorHub {
         match ring_guard.as_mut() {
             None => {
                 let epoch_id = self.next_epoch_id();
-                let ring = NavigatorDeltaRing::new(epoch_id.clone(), self.ring_capacity, snapshot.revision, next_cards);
+                let seq = 1u64;
+                let ring = NavigatorDeltaRing::new(epoch_id.clone(), self.ring_capacity, seq, next_cards);
                 let cards = ring.cards_vec();
-                *ring_guard = Some(ring);
+                *ring_guard = Some(ProductRingState {
+                    ring,
+                    engine_revision: snapshot.revision,
+                });
                 let _ = state.tx.send(ProductUpdate::Reset {
                     epoch_id,
-                    revision: snapshot.revision,
+                    revision: seq,
                     cards,
                     reason: ResetReason::Unspecified,
                 });
             }
-            Some(ring) => match ring.apply_revision(snapshot.revision, next_cards.clone()) {
-                Ok(Some(entry)) => {
-                    let epoch_id = ring.epoch_id().to_owned();
-                    let _ = state.tx.send(ProductUpdate::Delta { epoch_id, entry });
-                }
-                Ok(None) => {}
-                Err(Recovery::RevisionGap | Recovery::TooManyAffected) => {
+            Some(current) => {
+                if snapshot.revision < current.engine_revision {
                     let epoch_id = self.next_epoch_id();
-                    ring.reset(epoch_id.clone(), snapshot.revision, next_cards);
-                    let cards = ring.cards_vec();
+                    let seq = 1u64;
+                    current.ring.reset(epoch_id.clone(), seq, next_cards);
+                    current.engine_revision = snapshot.revision;
+                    let cards = current.ring.cards_vec();
                     tracing::info!(
                         product_id,
                         revision = snapshot.revision,
                         new_epoch = %epoch_id,
-                        "navigator delta ring reset to new epoch after revision gap"
+                        "navigator delta ring reset to new epoch after engine revision regression"
                     );
                     let _ = state.tx.send(ProductUpdate::Reset {
                         epoch_id,
-                        revision: snapshot.revision,
+                        revision: seq,
                         cards,
                         reason: ResetReason::EpochChanged,
                     });
+                } else {
+                    let next_seq = current.ring.revision().saturating_add(1);
+                    match current.ring.apply_revision(next_seq, next_cards.clone()) {
+                        Ok(Some(entry)) => {
+                            current.engine_revision = snapshot.revision;
+                            let epoch_id = current.ring.epoch_id().to_owned();
+                            let _ = state.tx.send(ProductUpdate::Delta { epoch_id, entry });
+                        }
+                        Ok(None) => {
+                            current.engine_revision = current.engine_revision.max(snapshot.revision);
+                        }
+                        Err(Recovery::RevisionGap | Recovery::TooManyAffected) => {
+                            let epoch_id = self.next_epoch_id();
+                            let seq = 1u64;
+                            current.ring.reset(epoch_id.clone(), seq, next_cards);
+                            current.engine_revision = snapshot.revision;
+                            let cards = current.ring.cards_vec();
+                            tracing::info!(
+                                product_id,
+                                revision = snapshot.revision,
+                                new_epoch = %epoch_id,
+                                "navigator delta ring reset to new epoch after revision gap"
+                            );
+                            let _ = state.tx.send(ProductUpdate::Reset {
+                                epoch_id,
+                                revision: seq,
+                                cards,
+                                reason: ResetReason::EpochChanged,
+                            });
+                        }
+                    }
                 }
-            },
+            }
         }
         Ok(())
     }
@@ -326,16 +447,21 @@ impl NavigatorHub {
     > {
         let state = self.product_state(product_id).await;
         let guard = ProductWatcherGuard::enter(Arc::clone(&self.runtime), product_id.to_owned(), Arc::clone(&state));
-        let _refresh_guard = state.refresh_lock.lock().await;
+        let refresh_guard = state.refresh_lock.lock().await;
         // Subscribe BEFORE loading/reading the ring so no update published after
         // catch-up can slip between catch-up and live streaming.
         let rx = state.tx.subscribe();
-        self.load_and_apply(product_id, &state).await?;
+        if let Err(error) = self.load_and_apply(product_id, &state).await {
+            drop(refresh_guard);
+            drop(guard);
+            self.remove_if_uninitialized(product_id, &state).await;
+            return Err(error);
+        }
         let ring_guard = state.ring.lock().await;
-        let ring = ring_guard
+        let current = ring_guard
             .as_ref()
             .expect("load_and_apply must initialize the product delta ring");
-        let frames = catch_up_frames_from_ring(ring, filter, resume_cursor.as_ref());
+        let frames = catch_up_frames_from_ring(&current.ring, filter, resume_cursor.as_ref());
         Ok((guard, frames, rx))
     }
 
@@ -347,13 +473,17 @@ impl NavigatorHub {
         resume_cursor: Option<Cursor>,
     ) -> Result<Vec<NavigatorFrame>, Box<Status>> {
         let state = self.product_state(product_id).await;
-        let _refresh_guard = state.refresh_lock.lock().await;
-        if state.ring.lock().await.is_none() {
-            self.load_and_apply(product_id, &state).await?;
+        let refresh_guard = state.refresh_lock.lock().await;
+        if state.ring.lock().await.is_none()
+            && let Err(error) = self.load_and_apply(product_id, &state).await
+        {
+            drop(refresh_guard);
+            self.remove_if_uninitialized(product_id, &state).await;
+            return Err(error);
         }
         let ring_guard = state.ring.lock().await;
-        let ring = ring_guard.as_ref().expect("product delta ring must be initialized");
-        Ok(catch_up_frames_from_ring(ring, filter, resume_cursor.as_ref()))
+        let current = ring_guard.as_ref().expect("product delta ring must be initialized");
+        Ok(catch_up_frames_from_ring(&current.ring, filter, resume_cursor.as_ref()))
     }
 }
 
@@ -740,7 +870,11 @@ pub fn navigator_card_from_task(task: &boss_protocol::Task, only_v1_sections: bo
             work_item_id: activity.task_id.clone(),
             run_id: activity.run_id.clone(),
             label: activity_label.clone(),
-            started_at_ms: None,
+            started_at_ms: activity
+                .started_at
+                .filter(|&ts| ts > 0)
+                .and_then(|ts| u64::try_from(ts).ok())
+                .and_then(|secs| secs.checked_mul(1000)),
         })
         .collect();
     let ci_status = task
@@ -869,11 +1003,20 @@ mod tests {
             root_task_id: "task-1".into(),
             root: Some(
                 NavigatorRoot::builder()
-                    .activities(vec![NavigatorActivityRef {
-                        execution_id: "exec-1".into(),
-                        task_id: "task-1".into(),
-                        run_id: Some("run-1".into()),
-                    }])
+                    .activities(vec![
+                        NavigatorActivityRef {
+                            execution_id: "exec-1".into(),
+                            task_id: "task-1".into(),
+                            run_id: Some("run-1".into()),
+                            started_at: Some(1_766_540_000),
+                        },
+                        NavigatorActivityRef {
+                            execution_id: "exec-2".into(),
+                            task_id: "task-1".into(),
+                            run_id: None,
+                            started_at: Some(0),
+                        },
+                    ])
                     .default_detail(boss_protocol::NavigatorDetail::Activity)
                     .reason(NavigatorReason::Active {
                         activity: boss_protocol::NavigatorActivityKind::Implementing,
@@ -892,8 +1035,10 @@ mod tests {
         assert_eq!(card.sort_key, "1-0001");
         assert_eq!(card.ci_status, "passing");
         assert_eq!(card.short_id, Some(42));
-        assert_eq!(card.activities.len(), 1);
+        assert_eq!(card.activities.len(), 2);
         assert_eq!(card.activities[0].label, "Implementing");
+        assert_eq!(card.activities[0].started_at_ms, Some(1_766_540_000_000));
+        assert_eq!(card.activities[1].started_at_ms, None);
 
         let item = work_item_from_task(&task, Some(card.clone()));
         assert_eq!(item.work_item_id, "task-1");

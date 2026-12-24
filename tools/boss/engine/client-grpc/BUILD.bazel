@@ -77,7 +77,6 @@ rust_test(
     deps = [
         ":client-grpc",
         ":test_support",
-        "//tools/boss/engine/coordinator-chat:mock_host",
     ] + DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
