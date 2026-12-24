@@ -216,6 +216,55 @@ fn persist_history(db: &WorkDb, instance_id: &str, session_id: &str, ts: i64, te
 }
 
 #[tokio::test]
+async fn watch_on_a_reaped_secondary_serves_idle_without_spawning_until_ensured() {
+    let mut fixture = Fixture::start().await;
+    let instance_id = "device:lazy-watch";
+    assert!(fixture.runtime.live(instance_id).await.unwrap().is_none());
+
+    let mut stream = fixture
+        .coordinator
+        .watch_conversation(request(
+            WatchConversationRequest {
+                instance_id: instance_id.into(),
+                resume_cursor: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let snapshot = next_frame(&mut stream).await;
+    match snapshot.body {
+        Some(conversation_frame::Body::Snapshot(snapshot)) => {
+            assert!(snapshot.items.is_empty());
+            assert_eq!(
+                snapshot.state.as_ref().map(|state| state.phase),
+                Some(ConversationPhase::Idle as i32)
+            );
+        }
+        other => panic!("expected idle snapshot, got {other:?}"),
+    }
+    assert!(matches!(
+        next_frame(&mut stream).await.body,
+        Some(conversation_frame::Body::CaughtUp(_))
+    ));
+    assert!(
+        fixture.runtime.live(instance_id).await.unwrap().is_none(),
+        "opening WatchConversation must not spawn a secondary session"
+    );
+
+    let ensured = fixture.runtime.ensure_instance(instance_id).await.unwrap();
+    let next = next_frame(&mut stream).await;
+    match next.body {
+        Some(conversation_frame::Body::Snapshot(_)) => {
+            assert_eq!(next.cursor.unwrap().epoch_id, ensured.generation_id);
+        }
+        other => panic!("expected snapshot from the newly ensured session, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn watch_send_and_concurrent_subscribers() {
     let mut fixture = Fixture::start().await;
     let mut first = fixture

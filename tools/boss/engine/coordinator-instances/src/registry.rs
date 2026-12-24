@@ -16,8 +16,8 @@ pub trait InstanceSlot: Default {
 /// Registry holding `main` plus lazy per-device `device:<device_id>` ACP
 /// coordinator instances, keyed by `instance_id`.
 ///
-/// Secondary instances do not have an idle-reap timer yet; reaping waits for
-/// measured traffic/RSS bounds under `client_api_limits`.
+/// Quiet secondary instances may be reaped by the `client_api_limits` idle
+/// sweep in [`crate::secondary_idle`].
 pub struct CoordinatorRegistry<S> {
     slots: BTreeMap<String, S>,
     instance_locks: BTreeMap<String, Arc<Mutex<()>>>,

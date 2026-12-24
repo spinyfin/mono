@@ -4,8 +4,8 @@
 //! The conversation operations are served by the live [`ChatService`] instances
 //! in `boss_engine_coordinator_chat`; this module owns the `ServerState` registry
 //! holding `main` plus lazy per-device `device:<device_id>` ACP instances (gated
-//! by `remote_coordinator_instances`, with no automatic idle reaper until
-//! traffic/RSS is measured), forwards `main`'s [`ChatPush`] events and fatal
+//! by `remote_coordinator_instances`, with quiet secondary instances reaped by
+//! the `client_api_limits` idle sweep), forwards `main`'s [`ChatPush`] events and fatal
 //! status transitions onto [`TOPIC_COORDINATOR_CHAT`], records startup/runtime
 //! failure reasons per instance, and maps service answers onto the app protocol.
 //!
@@ -311,7 +311,8 @@ impl ServerState {
 
     /// Lazily create or adopt a coordinator instance. Secondary `device:<id>`
     /// instances always run on `CoordinatorBackend::Chat` and are gated by
-    /// `remote_coordinator_instances` (no idle reaper yet).
+    /// `remote_coordinator_instances`. Quiet secondary instances are reaped by
+    /// the idle sweep when `client_api_limits` is on.
     pub(super) async fn ensure_coordinator_instance(
         self: &Arc<Self>,
         instance_id: &CoordinatorInstanceId,
@@ -489,6 +490,28 @@ impl ServerState {
         instance_id: &CoordinatorInstanceId,
         id_str: &str,
     ) -> anyhow::Result<()> {
+        self.stop_coordinator_instance_locked_inner(instance_id, id_str, false)
+            .await
+    }
+
+    /// Idle-reap teardown. The DB record is deliberately retained so the next
+    /// `EnsureInstance` can identify the previous generation and deliver the
+    /// handoff that generation wrote before stopping.
+    pub(super) async fn reap_coordinator_instance_locked(
+        &self,
+        instance_id: &CoordinatorInstanceId,
+        id_str: &str,
+    ) -> anyhow::Result<()> {
+        self.stop_coordinator_instance_locked_inner(instance_id, id_str, true)
+            .await
+    }
+
+    async fn stop_coordinator_instance_locked_inner(
+        &self,
+        instance_id: &CoordinatorInstanceId,
+        id_str: &str,
+        preserve_secondary_record: bool,
+    ) -> anyhow::Result<()> {
         // Detach the live ChatService and clear the secondary pane PID before
         // fallible tmux teardown so explicit stop / revocation revokes
         // coordinator authority immediately even when tmux is unavailable.
@@ -506,15 +529,18 @@ impl ServerState {
             .await
             .map_err(|err| anyhow::anyhow!("cannot kill coordinator instance {id_str} tmux session: {err}"))?;
         // Capture the outgoing instance's final turns before clearing its
-        // metadata and registry slot, so usage written since the last refresh
-        // is not lost.
+        // registry slot, so usage written since the last refresh is not lost.
         self.sync_coordinator_usage_best_effort(None).await;
         if !instance_id.is_main() {
-            self.work_db
-                .clear_coordinator_instance_metadata(id_str)
-                .map_err(|err| {
-                    anyhow::anyhow!("killed coordinator instance {id_str} but failed to clear its metadata: {err:#}")
-                })?;
+            if !preserve_secondary_record {
+                self.work_db
+                    .clear_coordinator_instance_metadata(id_str)
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "killed coordinator instance {id_str} but failed to clear its metadata: {err:#}"
+                        )
+                    })?;
+            }
             self.coordinator
                 .chat
                 .lock()
@@ -950,11 +976,7 @@ impl ServerState {
         service: ChatService,
         _lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
     ) {
-        self.coordinator
-            .pending_secondary_teardown
-            .lock()
-            .expect("pending_secondary_teardown lock")
-            .remove(instance_id);
+        self.coordinator.secondary_idle_reaper.clear_pending(instance_id);
         let generation_id = service.generation_id().to_owned();
         let (previous_service, previous_forwarder) = {
             let mut registry = self.coordinator.chat.lock().expect("coordinator_chat lock");

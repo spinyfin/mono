@@ -3,6 +3,7 @@
 
 mod instance_id;
 mod registry;
+mod secondary_idle;
 
 pub use boss_protocol::MAIN_COORDINATOR_INSTANCE_ID;
 pub use instance_id::{
@@ -10,3 +11,6 @@ pub use instance_id::{
     DEVICE_INSTANCE_PREFIX, ensure_shared_memory_link,
 };
 pub use registry::{CoordinatorRegistry, InstanceSlot};
+pub use secondary_idle::{
+    ReapPreparation, SecondaryIdleActivity, SecondaryIdleReaper, SecondaryIdleRuntime, SecondaryIdleTracker,
+};
