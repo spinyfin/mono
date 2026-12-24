@@ -616,21 +616,24 @@ mod tests {
         // regressed, never that some agent happened to have a different
         // shell setup that run.
         let login_shell = temp.path().join("profile-login-shell");
-        fs::write(
-            &login_shell,
-            format!(
-                "#!/bin/sh\n\
-                 unset -f test command\n\
-                 test \"$1\" = -l || exit 41\n\
-                 test \"$2\" = -i || exit 42\n\
-                 test \"$PATH\" = \"{}\" || exit 43\n\
-                 shift 2\n\
-                 exec env -i PATH=\"{}:$PATH\" /bin/sh \"$@\"\n",
-                crate::spawn_flow::WORKER_SANITIZED_PATH,
-                profile_bin.display(),
-            ),
-        )
-        .unwrap();
+        let login_shell_script = format!(
+            "#!/bin/sh\n\
+             unset -f test command\n\
+             test \"$1\" = -l || exit 41\n\
+             test \"$2\" = -i || exit 42\n\
+             test \"$PATH\" = \"{}\" || exit 43\n\
+             shift 2\n\
+             exec env -i PATH=\"{}:$PATH\" /bin/sh \"$@\"\n",
+            crate::spawn_flow::WORKER_SANITIZED_PATH,
+            profile_bin.display(),
+        );
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh"])
+            .arg(&login_shell_script)
+            .arg(&login_shell)
+            .status()
+            .unwrap();
+        assert!(written.success(), "writing the fake login shell failed");
         fs::set_permissions(&login_shell, fs::Permissions::from_mode(0o755)).unwrap();
 
         let pane_launch = crate::spawn_flow::WorkerPaneLaunch::with_login_shell(login_shell);
