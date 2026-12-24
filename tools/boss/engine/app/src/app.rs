@@ -1756,6 +1756,12 @@ impl ServerState {
                 .to_string(),
         )?;
         work_db.set_metadata(
+            boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG)
+                .to_string(),
+        )?;
+        work_db.set_metadata(
             boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG)
