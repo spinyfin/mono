@@ -30,6 +30,7 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
     }
 
     func testScrollingBackToOversizedOlderMessageStaysVisible() throws {
+        var timing = PhaseTimer(self)
         let model = CoordinatorLargeMessageFixture.model()
         let host = NSHostingView(rootView: CoordinatorChatPanel(model: model)
             .preferredColorScheme(.light).frame(width: 480, height: 720))
@@ -39,14 +40,18 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         window.appearance = NSAppearance(named: .aqua)
         defer { window.contentView = nil }
         settle(host)
+        timing.end("mount")
         CoordinatorLargeMessageFixture.deliver(CoordinatorLargeMessageFixture.text, to: model)
         settle(host)
+        timing.end("deliver")
         try expandMessage(in: host, text: CoordinatorLargeMessageFixture.text)
+        timing.end("expand")
         for seq in UInt64(3)..<203 {
             model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .item(
                 message(id: "later-\(seq)", seq: seq, text: "Later reply \(seq).\n\nIt is an ordinary short message."))))
         }
         settle(host)
+        timing.end("append_later_replies")
         let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
         // Expanding pauses tail-follow, so explicitly visit the later replies.
         let document = try XCTUnwrap(scroll.documentView)
@@ -54,6 +59,7 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         scroll.reflectScrolledClipView(scroll.contentView)
         settle(host)
         XCTAssertGreaterThan(try visibleInk(in: host, scroll: scroll), 100, "Tail is blank")
+        timing.end("tail")
         // The older message must be expanded before walking its full extent.
         // A collapsed preview plus these replies is shorter than 60,000 points;
         // NSClipView.scroll(to:) can put the viewport beyond that document.
@@ -64,10 +70,12 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
             scroll.reflectScrolledClipView(scroll.contentView)
             settle(host)
             XCTAssertGreaterThan(try visibleInk(in: host, scroll: scroll), 100, "Blank at offset \(offset)")
+            timing.end("offset_\(Int(offset))")
         }
     }
 
     func testAppendedMarkdownRepliesRemainVisibleWithoutResize() throws {
+        var timing = PhaseTimer(self)
         let model = CoordinatorChatPerformanceFixture.model(historyItems: 500)
         let host = NSHostingView(rootView: HostedCoordinatorChatPanel(model: model)
             .preferredColorScheme(.light).frame(width: 320, height: 500))
@@ -82,23 +90,24 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         let ordinary = paragraph + "\n\n" + (1...5).map {
             "- **Check \($0):** Review the implementation and its evidence, preserve the reader's position, and report the result clearly."
         }.joined(separator: "\n") + "\n\n" + paragraph + "\n\n" + paragraph
-        // Let SwiftUI perform its own layout: explicitly laying out the host
-        // here could repair the same missing layout that resizing repairs.
-        func waitForRendering() {
-            RunLoop.current.run(until: Date().addingTimeInterval(1))
-        }
-        waitForRendering()
-        let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+        let scroll = try waitForTail(in: host, grownPast: 0, timeout: 10)
+        timing.end("mount")
+        func documentHeight() -> CGFloat { scroll.documentView?.frame.height ?? 0 }
         for index in 0..<12 {
             let text = index == 11 ? String(repeating: ordinary + "\n\n", count: 8) : ordinary
+            var previousHeight = documentHeight()
             model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .delta(
                 CoordinatorChatMessageDelta(itemId: "appended-\(index)", seq: UInt64(1000 + index * 2),
                     offset: 0, text: text))))
-            waitForRendering()
+            _ = try waitForTail(in: host, grownPast: previousHeight)
+            timing.end("reply_\(index)_stream_wait")
             XCTAssertGreaterThan(try visibleInk(in: host, scroll: scroll), 100, "Streaming reply blank")
+            timing.end("reply_\(index)_stream_capture")
+            previousHeight = documentHeight()
             model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .item(
                 message(id: "appended-\(index)", seq: UInt64(1001 + index * 2), text: text))))
-            waitForRendering()
+            _ = try waitForTail(in: host, grownPast: previousHeight)
+            timing.end("reply_\(index)_commit_wait")
             print("APPEND \(index) visible=\(scroll.documentVisibleRect) document=\(String(describing: scroll.documentView?.frame))")
             if let output = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"],
                index == 0 || index == 11 {
@@ -111,10 +120,42 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
             XCTAssertEqual(window.frame, originalFrame)
             XCTAssertGreaterThan(try visibleInk(in: host, scroll: scroll), 100,
                                  "Transcript blank after appended markdown reply \(index)")
+            timing.end("reply_\(index)_commit_capture")
         }
     }
 
+    /// Waits for the transcript to show what was just applied: the document
+    /// has grown past `height`, the viewport has reached its new tail, and
+    /// neither has moved for a quiet period. It only runs the run loop.
+    /// Unlike `settle`, it never asks for layout, which could repair the same
+    /// missing layout that resizing repairs.
+    /// The default timeout is short so that a broken transcript, which misses
+    /// most of these waits, still fails well inside the target's time limit.
+    private func waitForTail(in host: NSView, grownPast height: CGFloat, timeout: TimeInterval = 3,
+                             file: StaticString = #filePath, line: UInt = #line) throws -> NSScrollView {
+        let deadline = Date().addingTimeInterval(timeout)
+        var previous: (visible: NSRect, height: CGFloat)?
+        var unchangedSince = Date()
+        repeat {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            guard let scroll = CoordinatorChatFollowFixture.findScroll(in: host),
+                  let document = scroll.documentView else { continue }
+            let next = (visible: scroll.documentVisibleRect, height: document.frame.height)
+            if previous.map({ $0 != next }) ?? true { unchangedSince = Date() }
+            previous = next
+            if next.height > height, next.visible.maxY >= next.height - 1,
+               Date().timeIntervalSince(unchangedSince) >= 0.25 {
+                return scroll
+            }
+        } while Date() < deadline
+        XCTFail("Transcript tail did not settle past height \(height): \(String(describing: previous))",
+                file: file, line: line)
+        return try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+    }
+
     func testOnlyOversizedMessagesStayMounted() {
+        var timing = PhaseTimer(self)
+        defer { timing.end("segments") }
         let large = String(repeating: "a", count: CoordinatorChatTimelineSegment.mountedMessageBytes + 1)
         let items = [message(id: "1", seq: 1, text: "short"), message(id: "2", seq: 2, text: large),
                      message(id: "3", seq: 3, text: "short"), message(id: "4", seq: 4, text: "short")]
@@ -141,6 +182,7 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
     }
 
     private func assertVisible(text: String, minimumHeight: CGFloat) throws {
+        var timing = PhaseTimer(self)
         let model = CoordinatorLargeMessageFixture.model()
         let host = NSHostingView(rootView: CoordinatorChatPanel(model: model)
             .preferredColorScheme(.light).frame(width: 480, height: 720))
@@ -150,11 +192,14 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         window.appearance = NSAppearance(named: .aqua)
         defer { window.contentView = nil }
         settle(host)
+        timing.end("mount")
         // Deliver after the first layout: preloading a large item before the
         // window mounts does not reproduce the disappearing lazy row.
         CoordinatorLargeMessageFixture.deliver(text, to: model)
         settle(host)
+        timing.end("deliver")
         try expandMessage(in: host, text: text)
+        timing.end("expand")
         XCTAssertFalse(window.isVisible)
         let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
         let document = try XCTUnwrap(scroll.documentView)
@@ -164,16 +209,19 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         let height = document.frame.height
         // Check the automatic arrival position before manually scrolling.
         XCTAssertGreaterThan(try visibleInk(in: host, scroll: scroll), 100)
+        timing.end("arrival_capture")
         for fraction in [CGFloat(0), 0.5, 1] {
             let offset = max(0, height - scroll.contentView.bounds.height) * fraction
             scroll.contentView.scroll(to: NSPoint(x: 0, y: offset))
             scroll.reflectScrolledClipView(scroll.contentView)
             settle(host)
+            timing.end("position_\(fraction)_settle")
             XCTAssertEqual(document.frame.height, height, accuracy: 1, "Scrolling changed the message extent")
             XCTAssertEqual(scroll.documentVisibleRect.minY, offset, accuracy: 1)
             let ink = try visibleInk(in: host, scroll: scroll)
             print("large message bytes=\(text.utf8.count) height=\(document.frame.height) position=\(fraction) ink=\(ink)")
             XCTAssertGreaterThan(ink, 100, "Message is blank at \(fraction)")
+            timing.end("position_\(fraction)_capture")
         }
     }
 
@@ -197,7 +245,7 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
             .insetBy(dx: 40, dy: 40)
         let bitmap = try XCTUnwrap(frameView.bitmapImageRepForCachingDisplay(in: rect))
         frameView.cacheDisplay(in: rect, to: bitmap)
-        return darkPixelCount(bitmap)
+        return try darkPixelCount(bitmap)
     }
 
     private func settle(_ host: NSView, file: StaticString = #filePath, line: UInt = #line) {
@@ -220,17 +268,60 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
                        file: file, line: line)
     }
 
-    private func darkPixelCount(_ bitmap: NSBitmapImageRep) -> Int {
+    /// Counts the dark pixels on every second row and column. Converting a
+    /// color for every sample costs more than the rendering under test, mostly
+    /// on a Retina display, so each distinct pixel value is converted once.
+    private func darkPixelCount(_ bitmap: NSBitmapImageRep) throws -> Int {
+        let data = try XCTUnwrap(bitmap.bitmapData)
+        // The lookup below reads one packed four-byte pixel at a time.
+        XCTAssertEqual(bitmap.bitsPerPixel, 32)
+        XCTAssertFalse(bitmap.isPlanar)
+        var isDark: [UInt32: Bool] = [:]
         var count = 0
         for y in stride(from: 0, to: bitmap.pixelsHigh, by: 2) {
             for x in stride(from: 0, to: bitmap.pixelsWide, by: 2) {
-                if let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
-                   color.alphaComponent > 0.9,
-                   max(color.redComponent, color.greenComponent, color.blueComponent) < 0.5 {
-                    count += 1
+                let pixel = UnsafeRawPointer(data + y * bitmap.bytesPerRow + x * 4)
+                    .loadUnaligned(as: UInt32.self)
+                let dark: Bool
+                if let known = isDark[pixel] {
+                    dark = known
+                } else {
+                    let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB)
+                    dark = color.map {
+                        $0.alphaComponent > 0.9
+                            && max($0.redComponent, $0.greenComponent, $0.blueComponent) < 0.5
+                    } ?? false
+                    isDark[pixel] = dark
                 }
+                if dark { count += 1 }
             }
         }
         return count
+    }
+}
+
+/// Writes one `LARGE_MESSAGE_RENDER_TIMING` line as each test phase ends. It goes
+/// to unbuffered stderr, so a run killed at the time limit still shows which
+/// phase used the time.
+private struct PhaseTimer {
+    private let test: String
+    private let started = ContinuousClock.now
+    private var phaseStarted: ContinuousClock.Instant
+
+    init(_ testCase: XCTestCase) {
+        // `name` is "-[Module.Class testMethod]".
+        test = String(testCase.name.split(separator: " ").last?.dropLast() ?? "unknown")
+        phaseStarted = started
+    }
+
+    mutating func end(_ phase: String) {
+        let now = ContinuousClock.now
+        fputs("LARGE_MESSAGE_RENDER_TIMING test=\(test) phase=\(phase) "
+            + "phase_ms=\(Self.milliseconds(now - phaseStarted)) test_ms=\(Self.milliseconds(now - started))\n", stderr)
+        phaseStarted = now
+    }
+
+    private static func milliseconds(_ duration: Duration) -> Int64 {
+        duration.components.seconds * 1000 + duration.components.attoseconds / 1_000_000_000_000_000
     }
 }
