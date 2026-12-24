@@ -461,6 +461,206 @@ fn rerun_as_is_on_pr_bound_design_queues_run_with_no_plan_and_with_pending_plan(
     }
 }
 
+fn create_revision(db: &WorkDb, design: &str, name: &str, status: &str) -> String {
+    let parent = task(db, design);
+    let revision = db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(parent.product_id)
+                .project_id(parent.project_id.unwrap())
+                .name(name)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?2, status = ?3 WHERE id = ?1",
+            params![revision.id, design, status],
+        )
+        .unwrap();
+    revision.id
+}
+
+fn declared_incomplete_card(db: &WorkDb, design: &str) -> String {
+    db.list_operator_questions(design)
+        .unwrap()
+        .into_iter()
+        .find(|record| {
+            record.status == OperatorQuestionStatus::Open
+                && record
+                    .question
+                    .id
+                    .starts_with(boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX)
+        })
+        .expect("expected declared-incomplete stop card")
+        .question
+        .id
+}
+
+fn answer_rerun_as_is(db: &WorkDb, card: &str) -> Result<()> {
+    db.answer_operator_question_from(
+        card,
+        OperatorAnswer::MultipleChoice {
+            value: "Re-run as is".into(),
+        },
+        db.pr_state_checker.as_ref(),
+        "human",
+        None,
+        false,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn no_on_plan_card_with_in_review_revision_queues_a_run() {
+    let (_dir, db, design, execution, card) = escalated();
+    let expected_pr = task(&db, &design).pr_url.expect("design has bound PR");
+    let _finished_rev = create_revision(&db, &design, "Finished doc revision", "in_review");
+    stop(&db, &design, &execution);
+
+    answer(&db, &card, false);
+
+    let queued = pending_runs(&db, &design);
+    assert_eq!(
+        queued.len(),
+        1,
+        "finished in_review revision must not block plan-card No"
+    );
+    assert_eq!(
+        db.get_execution(&queued[0]).unwrap().pr_url.as_deref(),
+        Some(expected_pr.as_str())
+    );
+}
+
+#[test]
+fn no_on_plan_card_with_live_unlinked_revision_fails_visibly() {
+    let (_dir, db, design, execution, card) = escalated();
+    let _live_rev = create_revision(&db, &design, "Active unlinked revision", "todo");
+    stop(&db, &design, &execution);
+
+    let err = db
+        .answer_operator_question_from(
+            &card,
+            OperatorAnswer::YesNo { value: false },
+            db.pr_state_checker.as_ref(),
+            "human",
+            None,
+            false,
+        )
+        .expect_err("live unlinked revision must fail plan-card No visibly");
+    assert!(
+        err.to_string().contains("live revision"),
+        "expected live revision error, got {err:#}"
+    );
+    assert_eq!(pending_runs(&db, &design), Vec::<String>::new());
+    assert_eq!(open_questions(&db, &design).len(), 1, "plan card must remain open");
+}
+
+#[test]
+fn rerun_as_is_with_in_review_revision_queues_a_run() {
+    let (_dir, db, design, execution) = fixture();
+    let expected_pr = task(&db, &design).pr_url.expect("design has bound PR");
+    set_status(&db, &execution, "ready");
+    db.start_execution_run(&execution, "worker", "session", "lease", "workspace", "/tmp/workspace")
+        .unwrap();
+    let _finished_rev = create_revision(&db, &design, "Finished doc revision", "in_review");
+    stop(&db, &design, &execution);
+    db.reconcile_declared_incomplete_decisions(false).unwrap();
+    let card = declared_incomplete_card(&db, &design);
+
+    answer_rerun_as_is(&db, &card).unwrap();
+
+    let queued = pending_runs(&db, &design);
+    assert_eq!(
+        queued.len(),
+        1,
+        "finished in_review revision must not refuse Re-run as is"
+    );
+    assert_eq!(
+        db.get_execution(&queued[0]).unwrap().pr_url.as_deref(),
+        Some(expected_pr.as_str())
+    );
+}
+
+#[test]
+fn rerun_as_is_on_pr_bound_design_respects_kill_switch() {
+    let (_dir, db, design, execution) = fixture();
+    db.set_metadata("design_plan_answer_restart", "false").unwrap();
+    set_status(&db, &execution, "ready");
+    db.start_execution_run(&execution, "worker", "session", "lease", "workspace", "/tmp/workspace")
+        .unwrap();
+    // Even with a live unlinked revision present, flag OFF must neither refuse
+    // the answer nor queue a bound-PR writer run.
+    let _live_rev = create_revision(&db, &design, "Active unlinked revision", "todo");
+    stop(&db, &design, &execution);
+    db.reconcile_declared_incomplete_decisions(false).unwrap();
+    let card = declared_incomplete_card(&db, &design);
+
+    answer_rerun_as_is(&db, &card).unwrap();
+
+    assert_eq!(
+        pending_runs(&db, &design),
+        Vec::<String>::new(),
+        "flag OFF must not queue a bound-PR writer run on Re-run as is"
+    );
+}
+
+#[test]
+fn prerequisite_gated_rerun_as_is_on_pr_bound_design_queues_waiting_run_and_promotes() {
+    let (_dir, db, design, execution) = fixture();
+    let expected_pr = task(&db, &design).pr_url.expect("design has bound PR");
+    let parent = task(&db, &design);
+    let prereq = db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(parent.product_id)
+                .project_id(parent.project_id.unwrap())
+                .name("Unmet prerequisite")
+                .build(),
+        )
+        .unwrap();
+    set_status(&db, &execution, "ready");
+    db.start_execution_run(&execution, "worker", "session", "lease", "workspace", "/tmp/workspace")
+        .unwrap();
+    stop(&db, &design, &execution);
+    db.reconcile_declared_incomplete_decisions(false).unwrap();
+    let card = declared_incomplete_card(&db, &design);
+    db.add_dependency(boss_protocol::AddDependencyInput {
+        dependent: design.clone(),
+        prerequisite: prereq.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+
+    answer_rerun_as_is(&db, &card).unwrap();
+
+    let waiting = pending_runs(&db, &design);
+    assert_eq!(
+        waiting.len(),
+        1,
+        "gated Re-run as is must queue a waiting_dependency run"
+    );
+    let waiting_exec = db.get_execution(&waiting[0]).unwrap();
+    assert_eq!(waiting_exec.status, ExecutionStatus::WaitingDependency);
+    assert_eq!(waiting_exec.pr_url.as_deref(), Some(expected_pr.as_str()));
+
+    // Clearing the prerequisite and reconciling promotes that waiting execution to ready.
+    db.update_task(
+        &prereq.id,
+        boss_protocol::WorkItemPatch {
+            status: Some("done".into()),
+            ..Default::default()
+        },
+        "human",
+    )
+    .unwrap();
+    db.reconcile_product_executions(&task(&db, &design).product_id).unwrap();
+    let promoted = db.get_execution(&waiting[0]).unwrap();
+    assert_eq!(promoted.status, ExecutionStatus::Ready);
+    assert_eq!(promoted.pr_url.as_deref(), Some(expected_pr.as_str()));
+}
+
 fn is_parked(item: boss_protocol::WorkItem) -> bool {
     match item {
         boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task) => task.is_parked(),

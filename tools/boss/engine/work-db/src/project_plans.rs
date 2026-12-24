@@ -42,8 +42,9 @@ pub(super) const EDITORIAL_REVIEW_MIGRATION_ID: &str = "20261212_1900_project_pl
 pub(super) const REVIEW_ATTEMPTS_MIGRATION_ID: &str = "20261213_0000_project_plan_review_attempts";
 pub(crate) const PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY: &str = "project_plan_review_delivery";
 
-pub(crate) use self::owner_decision::{PlanCardAnswer, bound_pr_owes_a_run};
-
+pub(crate) use self::owner_decision::{
+    PlanCardAnswer, bound_pr_owes_a_run, enabled as design_plan_answer_restart_enabled, has_live_revision_writer,
+};
 
 pub(crate) fn project_plan_review_delivery_enabled(conn: &Connection) -> Result<bool> {
     let raw: Option<String> = conn

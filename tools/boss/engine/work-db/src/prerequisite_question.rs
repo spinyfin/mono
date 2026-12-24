@@ -747,18 +747,8 @@ pub(super) fn continue_after_answer(
     // attempt, whereas reconciling first would settle the row blocked and
     // release its same-chain dependents before the reopen.
     let task = query_task(tx, &task.id).require("task", &task.id)?;
-    let stop_card_design_restart = crate::declared_incomplete::is_decision(question) && task.kind == TaskKind::Design;
-    let has_pr = primary_pr_awaits_review(tx, &task.id)?;
-    let allow_bound_pr_design_restart = if stop_card_design_restart && has_pr {
-        anyhow::ensure!(
-            crate::parking::open_revision_ids(tx, &task.id)?.is_empty(),
-            "Cannot re-run design {} while an open revision is updating its PR.",
-            task.id
-        );
-        true
-    } else {
-        false
-    };
+    let restart_policy = stop_card_design_restart_policy(tx, &task, question)?;
+    let allow_bound_pr_design_restart = restart_policy.allow_bound_pr;
     if !suppress_start {
         let preferred_workspace_id = (!question.execution_id.is_empty())
             .then(|| query_execution(tx, &question.execution_id))
@@ -831,7 +821,7 @@ pub(super) fn continue_after_answer(
             &question.execution_id,
             ExecutionStatus::Ready,
             allow_bound_pr_design_restart,
-            stop_card_design_restart,
+            restart_policy.require_queued,
         )?;
     }
     if options.background_admission {
@@ -883,6 +873,38 @@ pub(super) fn queue_ready_execution(conn: &Connection, task: &Task, question: &O
     queue_continuation_execution(conn, task, question, ExecutionStatus::Ready)
 }
 
+struct StopCardDesignRestart {
+    allow_bound_pr: bool,
+    require_queued: bool,
+}
+
+/// Whether answering this stop card may restart a PR-bound design.
+/// Gated on the `design_plan_answer_restart` kill switch so turning it off
+/// restores the previous behaviour (no bound-PR writer run and no refusal).
+fn stop_card_design_restart_policy(
+    conn: &Connection,
+    task: &Task,
+    question: &OperatorQuestionView,
+) -> Result<StopCardDesignRestart> {
+    let stop_card_design_restart = crate::declared_incomplete::is_decision(question)
+        && task.kind == TaskKind::Design
+        && crate::project_plans::design_plan_answer_restart_enabled(conn)?;
+    let allow_bound_pr = if stop_card_design_restart && primary_pr_awaits_review(conn, &task.id)? {
+        anyhow::ensure!(
+            !crate::project_plans::has_live_revision_writer(conn, &task.id)?,
+            "Cannot re-run design {} while a live revision is updating its PR.",
+            task.id
+        );
+        true
+    } else {
+        false
+    };
+    Ok(StopCardDesignRestart {
+        allow_bound_pr,
+        require_queued: stop_card_design_restart,
+    })
+}
+
 fn queue_continuation_execution(
     conn: &Connection,
     task: &Task,
@@ -892,7 +914,15 @@ fn queue_continuation_execution(
     if execution_kind_for_work_item(conn, &task.id)? == ExecutionKind::RevisionImplementation {
         return Ok(());
     }
-    queue_continuation_for_execution(conn, task, &question.execution_id, status)
+    let restart_policy = stop_card_design_restart_policy(conn, task, question)?;
+    queue_continuation_for_execution_inner(
+        conn,
+        task,
+        &question.execution_id,
+        status,
+        restart_policy.allow_bound_pr,
+        restart_policy.require_queued,
+    )
 }
 
 pub(crate) fn queue_continuation_for_execution(

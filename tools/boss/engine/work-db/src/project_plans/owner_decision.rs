@@ -14,7 +14,7 @@ use boss_protocol::OperatorQuestionView;
 /// `metadata` mirror of the `design_plan_answer_restart` kill switch.
 const METADATA_KEY: &str = "design_plan_answer_restart";
 
-pub(super) fn enabled(conn: &Connection) -> Result<bool> {
+pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
     let raw: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key = ?1", [METADATA_KEY], |row| {
             row.get(0)
@@ -41,14 +41,26 @@ pub(crate) fn returned_plan_owes_a_run(conn: &Connection, work_item_id: &str) ->
     )?)
 }
 
+/// Whether any non-terminal revision under `parent_id` is currently a live
+/// writer per [`crate::live_chain_writer_sql`]. Finished revisions resting in
+/// `in_review` without an active implementation run do not hold the PR.
+pub(crate) fn has_live_revision_writer(conn: &Connection, parent_id: &str) -> Result<bool> {
+    for revision_id in crate::parking::open_revision_ids(conn, parent_id)? {
+        if crate::is_live_chain_writer(conn, &revision_id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `work_item_id` still owes a primary run despite having a bound PR:
-/// its submitted plan is returned (`changes_requested`) and no open revision
-/// is already writing to that PR (keeping one writer per PR).
+/// its submitted plan is returned (`changes_requested`) and no live revision
+/// writer is already updating that PR (keeping one writer per PR).
 pub(crate) fn bound_pr_owes_a_run(conn: &Connection, work_item_id: &str) -> Result<bool> {
     if !returned_plan_owes_a_run(conn, work_item_id)? {
         return Ok(false);
     }
-    Ok(crate::parking::open_revision_ids(conn, work_item_id)?.is_empty())
+    Ok(!has_live_revision_writer(conn, work_item_id)?)
 }
 
 impl WorkDb {
@@ -100,6 +112,11 @@ pub(super) fn apply_without_live_run_in_tx(
         // Approved, merged, or being revised by a revision: nothing to queue.
         restore_plan_approval_from_pr_state_in_tx(tx, pending, target, yes, attribution.actor, options.now)?;
         return Ok(RestartAfterAnswer::none());
+    }
+    // Fail visibly rather than leaving the design `todo` with nothing queued
+    // when an unlinked live revision already owns writes to its PR.
+    if enabled(tx)? && has_live_revision_writer(tx, target)? {
+        anyhow::bail!("Cannot restart design {target} from its plan card while a live revision is updating its PR.");
     }
     // The revising run continues in the stopped run's workspace.
     let mut question = question.clone();
