@@ -59,7 +59,7 @@ use std::collections::{BTreeMap, HashSet};
 /// Run-level states that are authoritative evidence the worker has exited.
 /// `completed` is not among them: the dispatch path marks the spawn run
 /// completed while the execution stays live (see `record_run_completion`).
-const RUN_EXITED: [&str; 2] = ["failed", "orphaned"];
+pub(crate) const RUN_EXITED: [&str; 2] = ["failed", "orphaned"];
 
 /// Complete the Navigator projection of every family in the given cards.
 /// `runtimes` is keyed by work item id and covers every card. Cards the Work

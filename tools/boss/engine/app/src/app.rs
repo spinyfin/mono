@@ -1820,6 +1820,9 @@ impl ServerState {
             feature_flags.is_enabled(boss_feature_flags::CHURN_GUARD_IGNORES_ACCEPTED_SPLITS_FLAG),
         )?;
         work_db.set_merge_intent_board(feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_BOARD_FLAG))?;
+        work_db.set_merge_running_repair_cards(
+            feature_flags.is_enabled(boss_feature_flags::MERGE_RUNNING_REPAIR_CARDS_FLAG),
+        )?;
         work_db.set_reconcile_parent_on_active_revision(
             feature_flags.is_enabled(boss_feature_flags::RECONCILE_PARENT_ON_ACTIVE_REVISION_FLAG),
         )?;

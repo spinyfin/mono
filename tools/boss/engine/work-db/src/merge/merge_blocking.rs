@@ -631,6 +631,7 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
     }
 
     attach_active_revisions(tasks, chores, &mut signals);
+    label_revisions_without_a_worker(conn, &mut signals);
 
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         project(task, signals.get(&task.id));
@@ -770,6 +771,28 @@ fn revision_run_label(status: &TaskStatus) -> &'static str {
     }
 }
 
+/// A revision stays `active` while Boss replaces a dead worker; nothing is
+/// running it until the next one starts, so do not say it is.
+fn label_revisions_without_a_worker(conn: &Connection, signals: &mut HashMap<String, MergeBlockingSignals>) {
+    for revision in signals.values_mut().flat_map(|sig| &mut sig.active_revisions) {
+        if revision.status == "running" && lost_its_worker(conn, &revision.id).unwrap_or(false) {
+            revision.status = WAITING_FOR_WORKER.to_owned();
+        }
+    }
+}
+
+fn lost_its_worker(conn: &Connection, revision_id: &str) -> Result<bool> {
+    let launched: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM work_runs r JOIN work_executions e ON e.id = r.execution_id
+                        WHERE e.work_item_id = ?1)",
+        [revision_id],
+        |row| row.get(0),
+    )?;
+    Ok(launched && !crate::merge_intent_board::has_running_worker(conn, revision_id)?)
+}
+
+const WAITING_FOR_WORKER: &str = "waiting for a worker";
+
 fn record_active_revision(entry: &mut MergeBlockingSignals, id: &str, title: &str, status_label: &str) {
     if entry.active_revisions.iter().any(|r| r.id == id) {
         return;
@@ -783,7 +806,7 @@ fn record_active_revision(entry: &mut MergeBlockingSignals, id: &str, title: &st
 
 fn revision_work(revisions: &[ActiveRevisionSummary]) -> Option<String> {
     let mut sentences = Vec::new();
-    for status in ["running", "queued", "pending"] {
+    for status in ["running", WAITING_FOR_WORKER, "queued", "pending"] {
         let titles: Vec<&str> = revisions
             .iter()
             .filter(|r| r.status == status)

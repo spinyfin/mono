@@ -234,7 +234,7 @@ fn classify_light_row(
         });
     }
     if is_board_folded_revision(&row.kind, &state.status, merging.blocked_reason.as_deref())
-        || (merging.running_repair_parent_intent && crate::merge_intent_board::enabled(conn)?)
+        || (merging.running_repair_parent_intent && crate::merge_intent_board::folds_repair(conn, &row.id)?)
     {
         return Ok(IndexedRow {
             project_id: row.project_id.clone(),

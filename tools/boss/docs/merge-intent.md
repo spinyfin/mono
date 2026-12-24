@@ -111,13 +111,22 @@ With no merge request, a conflict may wait: see [just-in-time conflict resolutio
 
 A merge request can be accepted by GitHub on a PR that conflicts with its base: GitHub arms auto-merge and waits. The engine then resolves the conflict. A mechanical rebase keeps the attempt alive and re-requests the merge on the rebased head. When the conflict needs a worker, the attempt is stopped instead:
 
-1. The card stays in Merging while its standing merge request is active. The conflict repair folds onto the card as a revision row, with **Show running revision** in the merge popover.
+1. The card stays in Merging while its standing merge request is active, with **Show running revision** in the merge popover. The conflict repair is a revision row on that card while it is queued, and has its own Doing card while a worker is running it.
 2. On its next pass the merge poller runs `gh pr merge --disable-auto`. GitHub's timeline shows this as auto-merge "manually disabled" by the engine's account, seconds after it was enabled.
 3. The merge intent stays `active`.
 
 Auto-merge is turned off because GitHub's auto-merge is not tied to a head: left armed, it would merge whatever the worker pushes the moment checks pass, before the automatic review has seen it. Turning it off is safe because the request is kept and settled when the item is mergeable again, as the next section describes. A merge stopped after a rebase that left CI failing (`ci_merge_rebase`) is turned off and kept the same way.
 
-Active merge intent owns the Merging lane until the pull request merges or the request ends. After a repair pushes, the card stays there while required checks and review run, showing the current gate and check links instead of continuing to say resolving conflicts. Queued and active conflict, CI, and review-finding repairs fold onto the parent card; withdrawing the request restores their ordinary board placement. This is a presentation rule, and does not relax merge readiness. The default-on `merge_intent_board` runtime kill switch restores the previous conflict-handoff-only lane membership and separate running repair cards when disabled.
+Active merge intent owns the Merging lane until the pull request merges or the request ends. After a repair pushes, the card stays there while required checks and review run, showing the current gate and check links instead of continuing to say resolving conflicts. Where a conflict, CI, or review-finding repair is drawn depends on whether a worker is running it:
+
+| Repair revision                                   | Original card                   | Repair                                                          |
+| ------------------------------------------------- | ------------------------------- | --------------------------------------------------------------- |
+| Queued, or finished coding                        | Merging                         | Folded onto the original                                        |
+| Worker running, including one waiting on a person | Merging                         | Its own card in Doing                                           |
+| Worker died and no replacement has started        | Merging                         | Folded onto the original, which says it is waiting for a worker |
+| Parked, or dispatch failed                        | Merging, saying the fix stopped | Its own card with the failure                                   |
+
+"Running" means a live execution of a code-writing kind whose latest run has not exited. The default-on `merge_running_repair_cards` runtime kill switch, when disabled, folds running repairs onto the original card as well. Withdrawing the request restores the ordinary board placement of both. This is a presentation rule, and does not relax merge readiness. The default-on `merge_intent_board` runtime kill switch restores the previous conflict-handoff-only lane membership and separate running repair cards when disabled.
 
 ## When the item is mergeable again
 

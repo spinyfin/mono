@@ -277,25 +277,7 @@ pub(crate) fn attach(
             Vec::new()
         })
     };
-    let mut repairs: Vec<&Task> = tasks
-        .iter()
-        .chain(chores.iter())
-        .filter(|task| {
-            task.board_folded_revision
-                && super::merge_intent_board::is_running_repair(&task.kind, &task.status, &task.created_via, false)
-        })
-        .collect();
-    // Prefer an active writer to a queued repair, with stable ordering across
-    // board snapshots, single-item reads, and incremental response copies.
-    repairs.sort_by_key(|task| (task.status != TaskStatus::Active, task.revision_seq, &task.id));
-    let mut running_repairs = HashMap::new();
-    for repair in repairs {
-        if let Some(parent) = &repair.parent_task_id {
-            running_repairs
-                .entry(parent.clone())
-                .or_insert_with(|| repair.id.clone());
-        }
-    }
+    let running_repairs = super::merge_intent_board::running_repairs(conn, tasks, chores);
     for card in tasks.iter_mut().chain(chores.iter_mut()) {
         let hold = runtimes.get(card.id.as_str()).copied();
         let current_head = heads.get(card.id.as_str()).map(String::as_str);
