@@ -179,12 +179,19 @@ fn review_profiles_use_driver_menus_and_role_qualification() {
                         *driver == "claude"
                     };
                     if !qualified {
-                        if task_kind == TaskKind::Design && actual.rejection == Some(Rejection::MissingCapability) {
-                            continue;
-                        }
+                        // A driver that cannot launch a review run at all is
+                        // refused on capability before role qualification.
+                        let capable = !registry
+                            .eligible_drivers_for_kind(&task_kind, Some(&ExecutionKind::PrReview), &[*driver])
+                            .is_empty();
+                        let expected = if capable {
+                            Rejection::PendingRoleQualification
+                        } else {
+                            Rejection::MissingCapability
+                        };
                         assert_eq!(
                             actual.rejection,
-                            Some(Rejection::PendingRoleQualification),
+                            Some(expected),
                             "{role:?}/{profile:?}/{task_kind:?}/{driver}"
                         );
                         continue;

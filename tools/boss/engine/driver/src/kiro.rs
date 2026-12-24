@@ -91,7 +91,7 @@ mod progress_tests;
 #[cfg(test)]
 mod shell_guard_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod turn_attribution_tests;
 
@@ -506,6 +506,7 @@ impl AgentDriver for KiroDriver {
             Capability::ProgressObservation,
             Capability::TurnBoundary,
             Capability::PromptComposition,
+            Capability::RestrictedWorkerPostures,
         ])
     }
 

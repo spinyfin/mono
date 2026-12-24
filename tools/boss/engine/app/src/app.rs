@@ -1587,6 +1587,9 @@ impl ServerState {
         boss_engine_driver::opencode::set_durable_progress_root_enabled(
             feature_flags.is_enabled(boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG),
         );
+        boss_engine_driver::set_restricted_posture_gate_enabled(
+            feature_flags.is_enabled(boss_feature_flags::RESTRICTED_POSTURE_DRIVER_GATE_FLAG),
+        );
         boss_engine_driver::codex::set_batched_command_results_enabled(
             feature_flags.is_enabled(boss_feature_flags::CODEX_BATCHED_COMMAND_RESULTS_FLAG),
         );

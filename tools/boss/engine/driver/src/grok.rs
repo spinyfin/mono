@@ -382,6 +382,7 @@ impl AgentDriver for GrokDriver {
             // rollout `exit_code`/`status` fields were investigated and
             // found unreliable; absent that evidence, this stays
             // undeclared rather than assumed.
+            Capability::RestrictedWorkerPostures,
         ])
     }
 
@@ -1012,4 +1013,4 @@ fn decode_tool_utf8(value: &Value) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

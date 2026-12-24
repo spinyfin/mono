@@ -114,29 +114,21 @@ impl WorkerKind {
 }
 
 /// Map a dispatched [`ExecutionKind`] to the [`WorkerKind`] whose permission
-/// posture it must run under. The single source of truth shared by the local
-/// spawn path (`PaneSpawnRunner`) and the remote spawn path
-/// (`host_adapter`) so the two can never diverge — a new execution
-/// kind that needs a restricted surface is wired here once.
+/// posture it must run under. Shared by the local spawn path
+/// (`PaneSpawnRunner`) and the remote spawn path (`host_adapter`).
 ///
-/// Security-critical, so the match is **exhaustive** (no `_` arm): adding a new
-/// [`ExecutionKind`] forces a compile error here, making every new kind decide
-/// its permission posture explicitly rather than silently inheriting
-/// [`WorkerKind::Standard`] (full write/push access).
+/// The mapping itself lives in [`boss_engine_driver::worker_kind_for_execution`]
+/// so driver eligibility and spawn permissions read the same table; this is
+/// only the conversion to this crate's [`WorkerKind`], exhaustive so a new
+/// posture cannot be dropped.
 pub fn worker_kind_for_execution(kind: &ExecutionKind) -> WorkerKind {
-    match kind {
-        ExecutionKind::PrReview => WorkerKind::Reviewer,
-        ExecutionKind::AutomationTriage => WorkerKind::Triage,
-        ExecutionKind::AnswerAgent => WorkerKind::AnswerAgent,
-        ExecutionKind::PrReviewGuide => WorkerKind::ReviewGuide,
-        ExecutionKind::Progression => WorkerKind::Progression,
-        ExecutionKind::ChoreImplementation
-        | ExecutionKind::CiRemediation
-        | ExecutionKind::ConflictResolution
-        | ExecutionKind::InvestigationImplementation
-        | ExecutionKind::ProductDesign
-        | ExecutionKind::ProjectDesign
-        | ExecutionKind::RevisionImplementation
-        | ExecutionKind::TaskImplementation => WorkerKind::Standard,
+    use boss_engine_driver::WorkerKind as Posture;
+    match boss_engine_driver::worker_kind_for_execution(kind) {
+        Posture::Standard => WorkerKind::Standard,
+        Posture::Reviewer => WorkerKind::Reviewer,
+        Posture::Triage => WorkerKind::Triage,
+        Posture::AnswerAgent => WorkerKind::AnswerAgent,
+        Posture::ReviewGuide => WorkerKind::ReviewGuide,
+        Posture::Progression => WorkerKind::Progression,
     }
 }

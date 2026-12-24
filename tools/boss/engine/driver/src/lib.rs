@@ -287,6 +287,30 @@ mod permission_args;
 
 /// A named capability Boss needs from an agent driver.
 ///
+/// Declares [`Capability`] and its `ALL` list from one variant list, so a new
+/// variant cannot be left out of [`Capability::all`].
+macro_rules! capability_enum {
+    ($(#[$em:meta])* pub enum $name:ident { $( $(#[$vm:meta])* $variant:ident ),+ $(,)? }) => {
+        $(#[$em])*
+        pub enum $name { $( $(#[$vm])* $variant ),+ }
+
+        impl $name {
+            /// Every defined capability variant in a stable, canonical order.
+            pub const ALL: &'static [Self] = &[$($name::$variant),+];
+
+            /// Returns all defined capability variants in a stable, canonical order.
+            ///
+            /// Used by [`CapabilityResolver::check_dispatch`] to iterate every
+            /// capability and resolve its effective disposition for a `(kind, driver)`
+            /// pair. Generated from the enum definition so variants cannot drift.
+            pub fn all() -> impl Iterator<Item = Self> {
+                Self::ALL.iter().copied()
+            }
+        }
+    };
+}
+
+capability_enum! {
 /// A driver declares, per capability, that it provides that capability; for
 /// any capability not declared the absence disposition applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -375,34 +399,16 @@ pub enum Capability {
     /// collapsing the two would make an absent signal indistinguishable from
     /// a confirmed pass.
     CommandOutcomeObservation,
+    /// Launch a worker in a restricted posture: any [`WorkerKind`] other than
+    /// [`WorkerKind::Standard`]. A driver omits this when its launch
+    /// configuration can only express a standard coding worker; execution
+    /// kinds with a restricted posture then require it strictly (see
+    /// [`worker_kind_for_execution`]).
+    RestrictedWorkerPostures,
+}
 }
 
 impl Capability {
-    /// Returns all defined capability variants in a stable, canonical order.
-    ///
-    /// Used by [`CapabilityResolver::check_dispatch`] to iterate every
-    /// capability and resolve its effective disposition for a `(kind, driver)`
-    /// pair. New capabilities should be appended here when added to the enum.
-    pub fn all() -> impl Iterator<Item = Self> {
-        [
-            Self::Spawn,
-            Self::WorkspaceProvisioning,
-            Self::PermissionPolicy,
-            Self::ModelAndEffortMenu,
-            Self::ProgressObservation,
-            Self::ToolUseInterception,
-            Self::TurnBoundary,
-            Self::StructuredOutput,
-            Self::TranscriptAccess,
-            Self::ControlVerbs,
-            Self::ToolProvisioning,
-            Self::PromptComposition,
-            Self::AwaitingInputSignal,
-            Self::CommandOutcomeObservation,
-        ]
-        .into_iter()
-    }
-
     /// Default absence disposition: what Boss does when a driver does not
     /// declare this capability. Per-kind escalation via [`KindRequirements`]
     /// can upgrade Degrade/Synthesize to Refuse.
@@ -422,6 +428,9 @@ impl Capability {
             Self::PromptComposition => AbsenceDisposition::Refuse,
             Self::AwaitingInputSignal => AbsenceDisposition::Degrade,
             Self::CommandOutcomeObservation => AbsenceDisposition::Degrade,
+            // Irrelevant to standard coding work; refused via
+            // `KindRequirements` for the executions that need it.
+            Self::RestrictedWorkerPostures => AbsenceDisposition::Degrade,
         }
     }
 }
@@ -677,6 +686,11 @@ impl KindRequirements {
             Some(ExecutionKind::ConflictResolution) | Some(ExecutionKind::CiRemediation)
         ) {
             required_strict.insert(Capability::CommandOutcomeObservation);
+        }
+        if restricted_posture_gate_enabled()
+            && execution_kind.is_some_and(|execution| worker_kind_for_execution(execution) != WorkerKind::Standard)
+        {
+            required_strict.insert(Capability::RestrictedWorkerPostures);
         }
         Self { required_strict }
     }
@@ -2822,9 +2836,15 @@ pub use registry::{
     DriverRegistry, UnknownDriverSlug, agy_helium_default_enabled, bedrock_opencode_acp_enabled,
     live_agy_review_member_model, set_agy_helium_default_enabled, set_bedrock_opencode_acp_enabled,
 };
+pub use worker_posture::{
+    restricted_posture_gate_enabled, set_restricted_posture_gate_enabled, worker_kind_for_execution,
+};
 
 pub mod test_support;
+mod worker_posture;
 
+#[cfg(test)]
+mod launch_eligibility_tests;
 #[cfg(test)]
 mod tests;
 

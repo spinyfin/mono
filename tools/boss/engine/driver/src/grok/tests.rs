@@ -22,7 +22,7 @@ fn spawn_request<'a>(model: &'a str, run_id: &'a str) -> SpawnRequest<'a> {
 }
 
 /// Point homes + auth at a temp tree; skip live inspect when requested.
-struct EnvGuard {
+pub(crate) struct EnvGuard {
     // Present unless `HOME` is already guarded by `HomeOverride`.
     // In either case, the environment remains serialised for this guard's
     // lifetime.
@@ -50,7 +50,7 @@ fn restore(key: &str, prior: Option<&std::ffi::OsString>) {
     }
 }
 
-fn env_for_provision(homes: &Path, auth_src: &Path, skip_inspect: bool) -> EnvGuard {
+pub(crate) fn env_for_provision(homes: &Path, auth_src: &Path, skip_inspect: bool) -> EnvGuard {
     let lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     env_for_provision_with_lock(homes, auth_src, skip_inspect, Some(lock))
 }
@@ -89,7 +89,7 @@ fn env_for_provision_with_lock(
     }
 }
 
-fn write_fake_auth(path: &Path) {
+pub(crate) fn write_fake_auth(path: &Path) {
     fs::write(
         path,
         r#"{"token":"test-only-not-a-real-credential","provider":"grok.com"}"#,

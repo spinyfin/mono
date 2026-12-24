@@ -2156,6 +2156,7 @@ impl AgentDriver for CodexDriver {
             // This becomes earnable the moment Codex's stream carries a
             // record that means it — an interactive approval request, say —
             // at which point that record is the measured mapping.
+            Capability::RestrictedWorkerPostures,
         ])
     }
 

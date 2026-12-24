@@ -453,14 +453,11 @@ fn coarse_and_minimal_fidelity_are_exempt_from_cadence_staleness() {
 }
 
 #[test]
-fn all_capabilities_covers_every_variant() {
+fn all_capabilities_has_unique_variants_matching_all_slice() {
     let all: Vec<_> = Capability::all().collect();
-    // Every variant must appear exactly once.
-    assert_eq!(all.len(), 14, "Capability::all() must cover all 14 variants");
-    // Spot-check a few to ensure the enum and all() stay in sync.
-    assert!(all.contains(&Capability::Spawn));
-    assert!(all.contains(&Capability::StructuredOutput));
-    assert!(all.contains(&Capability::PromptComposition));
+    let unique: std::collections::HashSet<_> = all.iter().copied().collect();
+    assert_eq!(unique.len(), all.len(), "Capability::all() must not contain duplicates");
+    assert_eq!(all.as_slice(), Capability::ALL);
 }
 
 #[test]

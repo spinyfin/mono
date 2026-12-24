@@ -442,6 +442,11 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             if name == boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG {
                 boss_engine_driver::set_agy_helium_default_enabled(enabled);
             }
+            if name == boss_feature_flags::RESTRICTED_POSTURE_DRIVER_GATE_FLAG {
+                boss_engine_driver::set_restricted_posture_gate_enabled(enabled);
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
             if name == boss_feature_flags::REMOTE_SCREENSHOT_CAPTURE_FLAG {
                 server_state.capture.set_admissions_enabled(enabled);
             }
@@ -950,6 +955,11 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG {
                 boss_engine_driver::set_agy_helium_default_enabled(enabled);
+            }
+            if name == boss_feature_flags::RESTRICTED_POSTURE_DRIVER_GATE_FLAG {
+                boss_engine_driver::set_restricted_posture_gate_enabled(enabled);
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
             }
             if name == boss_feature_flags::REMOTE_SCREENSHOT_CAPTURE_FLAG {
                 server_state.capture.set_admissions_enabled(enabled);
