@@ -2519,3 +2519,26 @@ fn selected_product_state_reports_a_reason_for_every_unavailable_case() {
         assert_eq!(state.product_id(), None, "{state:?} must not offer a product id");
     }
 }
+
+#[test]
+fn a_patch_is_description_only_when_nothing_else_rides_along() {
+    let edit = WorkItemPatch::builder().description("New text").build();
+    assert!(edit.is_description_only());
+    // Permission to shrink the text is part of the same edit.
+    assert!(
+        WorkItemPatch {
+            force_shrink: true,
+            ..edit.clone()
+        }
+        .is_description_only()
+    );
+    assert!(!WorkItemPatch::default().is_description_only());
+    assert!(!WorkItemPatch::builder().name("New name").build().is_description_only());
+    assert!(
+        !WorkItemPatch {
+            autostart: Some(true),
+            ..edit
+        }
+        .is_description_only()
+    );
+}

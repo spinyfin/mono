@@ -13,7 +13,7 @@ use boss_engine_runtime::board_invalidation_metrics as metrics;
 use boss_engine_runtime::test_support::create_test_product_with_repo;
 use boss_protocol::{
     CreateProjectInput, CreateTaskInput, InvalidationClass, SetTaskDocPointerInput, TopicEventPayload, WorkItem,
-    work_product_topic,
+    WorkItemPatch, work_product_topic,
 };
 use boss_work_db::WorkDbTestCreators;
 
@@ -391,6 +391,104 @@ async fn the_doc_pointer_handler_answers_and_pushes_runtime_class_without_reconc
             .is_empty(),
         "setting a doc pointer must not reconcile the product"
     );
+}
+
+/// Sends `patch` for the seeded task through the real handler and reports the
+/// class of the push and whether the product was reconciled.
+async fn update_seeded(seeded: &Seeded, patch: WorkItemPatch) -> (InvalidationClass, bool) {
+    let sink = make_session_sink();
+    work_items::handle_update_work_item(
+        dispatch(&seeded.state, &sink, "req-update"),
+        FrontendRequest::UpdateWorkItem {
+            id: seeded.task_id.clone(),
+            patch: Box::new(patch),
+        },
+    )
+    .await;
+    sink.close();
+    match sink.next().await.expect("the handler must answer").payload {
+        FrontendEvent::WorkItemUpdated {
+            item: WorkItem::Task(task),
+        } => assert_eq!(task.id, seeded.task_id),
+        other => panic!("expected WorkItemUpdated(task), got {other:?}"),
+    }
+    let (class, reason, item_ids) = next_push(&seeded.watcher).await;
+    assert_eq!(reason, "work_item_updated");
+    assert_eq!(item_ids, vec![seeded.task_id.clone()]);
+    let executions = seeded.state.work_db.list_executions(Some(&seeded.task_id)).unwrap();
+    (class, !executions.is_empty())
+}
+
+#[tokio::test]
+async fn a_description_edit_pushes_runtime_class_without_reconciling() {
+    let seeded = seeded().await;
+    let patch = WorkItemPatch::builder().description("Reworded").build();
+    assert_eq!(update_seeded(&seeded, patch).await, (InvalidationClass::Runtime, false));
+}
+
+#[tokio::test]
+async fn a_description_edit_reconciles_again_with_the_kill_switch_off() {
+    let seeded = seeded().await;
+    seeded
+        .state
+        .feature_flags
+        .set(boss_feature_flags::DESCRIPTION_EDIT_RUNTIME_PUSH_FLAG, false)
+        .unwrap();
+    let patch = WorkItemPatch::builder().description("Reworded").build();
+    assert_eq!(
+        update_seeded(&seeded, patch).await,
+        (InvalidationClass::Structural, true)
+    );
+}
+
+#[tokio::test]
+async fn an_edit_that_changes_more_than_the_description_stays_structural() {
+    for patch in [
+        WorkItemPatch::builder().name("Renamed").build(),
+        WorkItemPatch::builder()
+            .description("Reworded")
+            .priority("high")
+            .build(),
+    ] {
+        let seeded = seeded().await;
+        assert_eq!(
+            update_seeded(&seeded, patch).await,
+            (InvalidationClass::Structural, true)
+        );
+    }
+}
+
+/// Saving the brief of a card that waits for a brief edit moves the card, so
+/// the push must not claim that only text changed.
+#[tokio::test]
+async fn a_description_edit_that_moves_the_card_stays_structural() {
+    let seeded = seeded().await;
+    let question = boss_protocol::OperatorQuestion {
+        text: "Run this again?".into(),
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+        explanation: "The worker stopped.".into(),
+    };
+    {
+        let conn = seeded.state.work_db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_brief_edit', description = 'Brief' WHERE id = ?1",
+            [&seeded.task_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO operator_questions (id, work_item_id, question_json, status, answered_by, answered_at, created_at)
+             VALUES (?1, ?2, ?3, 'answered', 'human', '2', '1')",
+            rusqlite::params![
+                format!("{}1", boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX),
+                seeded.task_id,
+                serde_json::to_string(&question).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    // Saving the text unchanged cancels the edit and reopens the question.
+    let (class, _) = update_seeded(&seeded, WorkItemPatch::builder().description("Brief").build()).await;
+    assert_eq!(class, InvalidationClass::Structural);
 }
 
 #[tokio::test]

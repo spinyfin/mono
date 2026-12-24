@@ -79,6 +79,23 @@ pub(super) fn migrate_work_runs_created_at_index(conn: &Connection) -> Result<()
     )
 }
 
+/// Live cards of one product by status, so the execution reconcile reads
+/// neither finished cards nor other products' cards under the write lock.
+/// The `autostart` predicate repeats a term of that query on purpose: a partial
+/// index serves only queries carrying its terms, which keeps the planner from
+/// moving other `tasks` reads onto this one.
+pub(super) const PRODUCT_STATUS_INDEX_MIGRATION_ID: &str = "20261223_2359_tasks_product_status_idx";
+
+pub(super) fn migrate_product_status_index(conn: &Connection) -> Result<()> {
+    apply_with_stat1_guard(
+        conn,
+        "CREATE INDEX IF NOT EXISTS tasks_product_status_idx
+             ON tasks(product_id, status)
+             WHERE deleted_at IS NULL AND (status <> 'todo' OR autostart <> 0);",
+        "ANALYZE tasks_product_status_idx;",
+    )
+}
+
 fn execution_statuses_sql(terminal: bool) -> String {
     boss_protocol::ExecutionStatus::ALL
         .iter()

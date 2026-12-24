@@ -1579,6 +1579,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: recurring_read_indexes::migrate_merge_queue_index,
         },
         Migration {
+            id: recurring_read_indexes::PRODUCT_STATUS_INDEX_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: recurring_read_indexes::migrate_product_status_index,
+        },
+        Migration {
             id: crate::utility_call_usage::MIGRATION_ID.into(),
             legacy_version: None,
             apply: crate::utility_call_usage::migrate,

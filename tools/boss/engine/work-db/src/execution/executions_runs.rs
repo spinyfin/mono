@@ -1590,8 +1590,7 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let _product = query_product(&tx, product_id).require("product", product_id)?;
-        let _projects = list_projects_for_product(&tx, product_id)?;
-        let tasks = list_tasks_for_product(&tx, product_id)?;
+        let tasks = list_reconcilable_tasks_for_product(&tx, product_id)?;
         let mut result = ExecutionReconcileResult::default();
         let mut pending = PendingEvents::new();
 

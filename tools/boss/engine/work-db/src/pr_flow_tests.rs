@@ -181,7 +181,7 @@ fn declined_answer_text_grants_no_authorization() {
 /// `map_task` used to return regardless of the stored column. Exercises
 /// both `get_work_item` (the `boss task show --json` path, via
 /// `map_task_with_parent_provenance_and_archived_reason`) and the plain
-/// `map_task` base reached by `list_tasks_for_product`.
+/// `map_task` base reached by `list_tasks`.
 #[test]
 fn review_cycle_and_last_reviewed_sha_survive_through_task_show() {
     let (_tmp, db) = open_db();

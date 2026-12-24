@@ -326,8 +326,6 @@ use handler_helpers::send_response;
 use handler_helpers::send_response_with_revision;
 use handler_helpers::send_work_error;
 use handler_helpers::tail_lines_from_content;
-use handler_helpers::task_name_description_for_id;
-use handler_helpers::task_status_for_id;
 use handler_helpers::task_transitioned_to_active;
 use handler_helpers::terminal_chore_execution;
 use handler_helpers::transport_default_created_via;

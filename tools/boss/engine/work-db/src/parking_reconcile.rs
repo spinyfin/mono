@@ -280,7 +280,7 @@ impl WorkDb {
         let task = query_task(&tx, work_item_id).require("task", work_item_id)?;
         let tasks = match (&task.kind, task.project_id.as_deref()) {
             (TaskKind::ProjectTask | TaskKind::Design, Some(project_id)) => {
-                crate::query_ensure::list_tasks_for_product(&tx, &task.product_id)?
+                crate::query_ensure::list_reconcilable_tasks_for_product(&tx, &task.product_id)?
                     .into_iter()
                     .filter(|candidate| candidate.project_id.as_deref() == Some(project_id))
                     .collect()

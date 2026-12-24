@@ -15,7 +15,8 @@ use super::*;
 #[serde(rename_all = "snake_case")]
 pub enum InvalidationClass {
     /// Only runtime fields of the named cards changed (dispatch wait, PR poll
-    /// state, merge-queue position, doc pointer): no card was added,
+    /// state, merge-queue position, doc pointer), or only the description
+    /// text of one: no card was added,
     /// removed, re-parented or re-statused, and no dependency edge moved.
     /// Consumers may re-read just the named cards.
     Runtime,

@@ -259,6 +259,23 @@ pub(crate) fn update_execution_status(
     ))
 }
 
+/// The status half of [`task_accepts_execution`].
+fn status_accepts_execution(status: &TaskStatus) -> bool {
+    !matches!(status, TaskStatus::Done | TaskStatus::Archived | TaskStatus::InReview)
+}
+
+/// Every status a row can hold and still pass [`task_accepts_execution`], as
+/// the body of an SQL `IN` list. An index on `status` can seek a list of
+/// statuses but not a `NOT IN`.
+pub(crate) fn statuses_accepting_execution_sql() -> String {
+    TaskStatus::ALL
+        .iter()
+        .filter(|status| status_accepts_execution(status))
+        .map(|status| format!("'{}'", status.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub fn task_accepts_execution(task: &Task) -> bool {
     // A worker failure is not a dependency wait: only an explicit retry may
     // start another attempt. Ordinary blocked dependency work still reconciles.
@@ -304,10 +321,7 @@ pub fn task_accepts_execution(task: &Task) -> bool {
     // ensures that dependency-blocked tasks never receive a `ready`/dispatch
     // execution — they only get `waiting_dependency` rows until all
     // prerequisites are complete.
-    if matches!(
-        task.status,
-        TaskStatus::Done | TaskStatus::Archived | TaskStatus::InReview
-    ) {
+    if !status_accepts_execution(&task.status) {
         return false;
     }
     // Honour the per-task autostart opt-out while the chore/task is
@@ -793,6 +807,40 @@ mod tests {
         assert!(!task_accepts_execution(&task(TaskStatus::Todo, false, None)));
         // Once active, autostart no longer gates (it is cleared at start).
         assert!(task_accepts_execution(&task(TaskStatus::Active, false, None)));
+    }
+
+    /// The reconcile's query may leave out only rows this gate refuses.
+    #[test]
+    fn the_reconcile_query_loads_exactly_the_live_rows_the_gate_accepts() {
+        let (_dir, db) = crate::test_support::open_db();
+        let product = crate::test_support::create_test_product(&db);
+        let conn = db.connect().unwrap();
+        for status in TaskStatus::ALL {
+            for autostart in [false, true] {
+                conn.execute(
+                    "INSERT INTO tasks(id, product_id, kind, name, description, status, autostart, created_at, updated_at)
+                     VALUES (?1, ?2, 'chore', ?1, '', ?3, ?4, '1', '1')",
+                    params![format!("task_{status}_{autostart}"), product.id, status.as_str(), autostart],
+                )
+                .unwrap();
+            }
+        }
+        let accepted: std::collections::BTreeSet<String> = conn
+            .prepare("SELECT id FROM tasks")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|id| query_task(&conn, &id.unwrap()).unwrap().unwrap())
+            .filter(task_accepts_execution)
+            .map(|task| task.id)
+            .collect();
+        let loaded: std::collections::BTreeSet<String> = list_reconcilable_tasks_for_product(&conn, &product.id)
+            .unwrap()
+            .into_iter()
+            .map(|task| task.id)
+            .collect();
+        assert!(!accepted.is_empty());
+        assert_eq!(loaded, accepted);
     }
 
     #[test]

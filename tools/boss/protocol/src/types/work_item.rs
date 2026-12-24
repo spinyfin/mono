@@ -405,6 +405,23 @@ impl WorkItemPatch {
             (Ok(rest), Ok(empty)) if rest == empty
         )
     }
+
+    /// `true` when this patch sets the description and changes nothing else.
+    /// `force_shrink` only permits a much shorter description, so it may ride
+    /// along. Compared against the serialized default patch for the reason
+    /// given on [`Self::is_parking_only`].
+    pub fn is_description_only(&self) -> bool {
+        if self.description.is_none() {
+            return false;
+        }
+        let mut rest = self.clone();
+        rest.description = None;
+        rest.force_shrink = false;
+        matches!(
+            (serde_json::to_value(&rest), serde_json::to_value(WorkItemPatch::default())),
+            (Ok(rest), Ok(empty)) if rest == empty
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]

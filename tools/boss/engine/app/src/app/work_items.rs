@@ -1295,27 +1295,30 @@ pub(super) async fn apply_work_item_patch_from(
         // can detect a transition into `active` after the patch
         // applies. We only care about task/chore — products and
         // projects have no execution lifecycle.
-        let previous_task_status = task_status_for_id(&work_db, &id);
+        //
+        // One read serves every "before" value below, because each
+        // read projects the whole card.
         let previous_task = work_db.get_work_item(&id).ok().and_then(|item| match item {
             WorkItem::Task(t) | WorkItem::Chore(t) => Some(t),
             _ => None,
         });
+        let previous_task_status = previous_task.as_ref().map(|task| task.status.clone());
         let previous_deferred = previous_task.as_ref().is_some_and(|task| task.deferred);
-        let previous_block = previous_task.map(|task| (task.blocked_reason, task.blocked_detail));
+        let previous_block = previous_task
+            .as_ref()
+            .map(|task| (task.blocked_reason.clone(), task.blocked_detail.clone()));
         // Capture name+description before the update so the
         // chore-update worker notification can report old → new.
-        // Only read when the patch touches these fields to avoid
-        // an unconditional DB round-trip on status-only patches.
-        let previous_spec = if patch.name.is_some() || patch.description.is_some() {
-            task_name_description_for_id(&work_db, &id)
-        } else {
-            None
-        };
+        let previous_spec = previous_task
+            .as_ref()
+            .filter(|_| patch.name.is_some() || patch.description.is_some())
+            .map(|task| (task.name.clone(), task.description.clone()));
         // A parking-only patch does not change lifecycle status. The
         // in_review / terminal teardown helpers look at the resulting
         // status, not at whether this patch moved it, so they would
         // otherwise force-release a live execution on an in_review park.
         let parking_only = patch.is_parking_only();
+        let description_only = patch.is_description_only();
         // Bug #679: when the patch is a kanban drag-to-Doing
         // (a task/chore transitioning from non-active to
         // `active`) and dispatch would deterministically fail
@@ -1339,14 +1342,7 @@ pub(super) async fn apply_work_item_patch_from(
         // DB value OR an in-patch flip to true so a single
         // `--human-driven true --status active` update does not reject
         // on missing-repo before the row is reclassified.
-        let db_human_driven = work_db
-            .get_work_item(&id)
-            .ok()
-            .and_then(|item| match item {
-                WorkItem::Task(t) | WorkItem::Chore(t) => Some(t.human_driven),
-                _ => None,
-            })
-            .unwrap_or(false);
+        let db_human_driven = previous_task.as_ref().is_some_and(|task| task.human_driven);
         let is_human_driven = db_human_driven || patch.human_driven == Some(true);
         if intends_active_transition
             && !is_human_driven
@@ -1382,17 +1378,8 @@ pub(super) async fn apply_work_item_patch_from(
             send_refusal(&sink, &request_id, board_gesture, &id, refusal);
             return;
         }
-        // Only a patch that carries a priority needs the row's current
-        // level (to tell a raise from a re-assertion); skip the read
-        // otherwise so status-only patches pay nothing extra.
-        let current_priority = if patch.priority.is_some() {
-            work_db.get_work_item(&id).ok().and_then(|item| match item {
-                WorkItem::Task(t) | WorkItem::Chore(t) => Some(t.priority),
-                _ => None,
-            })
-        } else {
-            None
-        };
+        // The row's current level tells a raise from a re-assertion.
+        let current_priority = previous_task.as_ref().map(|task| task.priority.clone());
         let actor = match resolve_write_actor(
             &server_state,
             peer_pid,
@@ -1853,16 +1840,44 @@ pub(super) async fn apply_work_item_patch_from(
                         });
                     }
                 }
-                let revision = publish_work_invalidation(
-                    &server_state,
-                    &session_id,
-                    &request_id,
-                    topics,
-                    "work_item_updated",
-                    Some(product_id),
-                    vec![work_item_id(&item)],
-                )
-                .await;
+                // New description text moves no card and no dependency, so
+                // it does not owe the product-wide reconcile. An edit that
+                // answers a card waiting for its brief also restarts the
+                // card, which the status or the blocked reason shows.
+                let text_only = description_only
+                    && server_state
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::DESCRIPTION_EDIT_RUNTIME_PUSH_FLAG)
+                    && matches!(
+                        (&item, &previous_task),
+                        (WorkItem::Task(after) | WorkItem::Chore(after), Some(before))
+                            if after.status == before.status && after.blocked_reason == before.blocked_reason
+                    );
+                let item_ids = vec![work_item_id(&item)];
+                let reason = "work_item_updated";
+                let revision = if text_only {
+                    publish_runtime_work_invalidation(
+                        &server_state,
+                        &session_id,
+                        &request_id,
+                        topics,
+                        reason,
+                        Some(product_id),
+                        item_ids,
+                    )
+                    .await
+                } else {
+                    publish_work_invalidation(
+                        &server_state,
+                        &session_id,
+                        &request_id,
+                        topics,
+                        reason,
+                        Some(product_id),
+                        item_ids,
+                    )
+                    .await
+                };
                 // Un-park reconciliation (design section 1.5): the database
                 // steps are done and the board has been told; leave their trace
                 // and run the steps that call GitHub in the background.
