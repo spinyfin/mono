@@ -2,8 +2,129 @@
 
 use super::*;
 use boss_client_grpc::auth_interceptor::LocalPeerClass;
-use boss_client_grpc::{ClientServer, ClientServerStart, EngineHealth, EngineStatus, ProductSummary, RunningServer};
+use boss_client_grpc::{
+    BoardChange, BoardRuntime, ClientServer, ClientServerStart, EngineHealth, EngineStatus, NavigatorProductSnapshot,
+    ProductSummary, RunningServer, board_service,
+};
 use boss_work_db::MAIN_COORDINATOR_INSTANCE_ID;
+
+const BOARD_CHANGE_CHANNEL_CAPACITY: usize = 1024;
+
+#[derive(Clone)]
+struct AppBoardRuntime {
+    state: Arc<ServerState>,
+    changes_tx: tokio::sync::broadcast::Sender<BoardChange>,
+    watch_tx: tokio::sync::mpsc::UnboundedSender<(String, bool)>,
+}
+
+impl AppBoardRuntime {
+    fn load_tree(&self, product_id: &str) -> Result<(u64, boss_protocol::WorkTree), Box<boss_client_grpc::Status>> {
+        let reader = self.state.work_db.reader().map_err(|error| {
+            tracing::error!(%error, product_id, "failed to open board reader for client gRPC");
+            Box::new(boss_client_grpc::Status::internal("board storage is unavailable"))
+        })?;
+        let mut trace = boss_metrics::population_timing::PopulationTrace::disabled();
+        let loaded = self
+            .state
+            .work_tree_loads
+            .load(
+                &reader,
+                &self.state.work_revision,
+                &self.state.metrics,
+                product_id,
+                None,
+                &mut trace,
+            )
+            .map_err(|error| {
+                tracing::error!(%error, product_id, "failed to load board projection for client gRPC");
+                Box::new(boss_client_grpc::Status::internal("board projection is unavailable"))
+            })?;
+        loaded
+            .value
+            .as_ref()
+            .map(|(snapshot_revision, tree)| (*snapshot_revision, tree.clone()))
+            .map_err(|error| {
+                tracing::error!(%error, product_id, "board projection load failed for client gRPC");
+                Box::new(boss_client_grpc::Status::internal("board projection is unavailable"))
+            })
+    }
+}
+
+#[async_trait::async_trait]
+impl BoardRuntime for AppBoardRuntime {
+    async fn load_navigator_snapshot(
+        &self,
+        product_id: &str,
+    ) -> Result<NavigatorProductSnapshot, Box<boss_client_grpc::Status>> {
+        let runtime = self.clone();
+        let product_id = product_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let (revision, tree) = runtime.load_tree(&product_id)?;
+            let cards = tree
+                .tasks
+                .iter()
+                .chain(&tree.chores)
+                .filter_map(|task| board_service::navigator_card_from_task(task, true))
+                .collect();
+            Ok(NavigatorProductSnapshot { revision, cards })
+        })
+        .await
+        .map_err(|error| Box::new(boss_client_grpc::Status::internal(error.to_string())))?
+    }
+
+    async fn get_work_item(
+        &self,
+        work_item_id: &str,
+    ) -> Result<boss_client_grpc::ClientWorkItem, Box<boss_client_grpc::Status>> {
+        let runtime = self.clone();
+        let work_item_id = work_item_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let item = runtime.state.work_db.get_work_item(&work_item_id).map_err(|error| {
+                let message = error.to_string();
+                if message.contains("unknown ") {
+                    Box::new(boss_client_grpc::Status::not_found(message))
+                } else {
+                    tracing::error!(%error, work_item_id, "failed to load work item for client gRPC");
+                    Box::new(boss_client_grpc::Status::internal("work item storage is unavailable"))
+                }
+            })?;
+            let task = match item {
+                boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task) => task,
+                boss_protocol::WorkItem::Product(_) | boss_protocol::WorkItem::Project(_) => {
+                    return Err(Box::new(boss_client_grpc::Status::not_found(format!(
+                        "work item {work_item_id} is not a task or chore"
+                    ))));
+                }
+            };
+            let root_card = runtime.load_tree(&task.product_id).ok().and_then(|(_, tree)| {
+                let root_id = tree
+                    .tasks
+                    .iter()
+                    .chain(&tree.chores)
+                    .find(|candidate| candidate.id == task.id)
+                    .and_then(|candidate| candidate.navigator.as_deref())
+                    .map(|projection| projection.root_task_id.as_str())
+                    .unwrap_or(task.id.as_str());
+                tree.tasks
+                    .iter()
+                    .chain(&tree.chores)
+                    .find(|candidate| candidate.id == root_id)
+                    .and_then(|root| board_service::navigator_card_from_task(root, false))
+            });
+            Ok(board_service::work_item_from_task(&task, root_card))
+        })
+        .await
+        .map_err(|error| Box::new(boss_client_grpc::Status::internal(error.to_string())))?
+    }
+
+    fn subscribe_board_changes(&self) -> tokio::sync::broadcast::Receiver<BoardChange> {
+        self.changes_tx.subscribe()
+    }
+
+    fn set_product_watched(&self, product_id: &str, active: bool) {
+        let _ = self.watch_tx.send((product_id.to_owned(), active));
+    }
+}
 
 pub(super) async fn start(
     state: Arc<ServerState>,
@@ -32,6 +153,13 @@ pub(super) async fn start(
     });
     let initial = snapshot(&state).await;
     let (status_tx, status_rx) = tokio::sync::watch::channel(initial);
+    let (board_changes_tx, _) = tokio::sync::broadcast::channel(BOARD_CHANGE_CHANNEL_CAPACITY);
+    let (board_watch_tx, mut board_watch_rx) = tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
+    let board_runtime = Arc::new(AppBoardRuntime {
+        state: state.clone(),
+        changes_tx: board_changes_tx.clone(),
+        watch_tx: board_watch_tx,
+    });
     let server = ClientServer::start_with_coordinator(
         ClientServerStart::builder()
             .path(path)
@@ -44,6 +172,7 @@ pub(super) async fn start(
             .coordinator(Arc::new(super::super::coordinator_chat::AppCoordinatorRuntime {
                 state: state.clone(),
             }))
+            .board(board_runtime)
             .build(),
     )
     .await?;
@@ -55,27 +184,77 @@ pub(super) async fn start(
     let mut watchers = server.subscribe_status_watchers();
     let topics = [TOPIC_ENGINE_HEALTH.to_owned(), TOPIC_WORK_PRODUCTS.to_owned()];
     boss_task_scope::spawn(async move {
-        let mut subscribed = false;
+        let mut subscribed_status = false;
+        let mut watched_products = std::collections::BTreeSet::<String>::new();
         loop {
-            let active = *watchers.borrow_and_update() > 0;
-            if active && !subscribed {
+            let active_status = *watchers.borrow_and_update() > 0;
+            if active_status && !subscribed_status {
                 state.topic_broker.subscribe(&session_id, &topics).await;
-                subscribed = true;
+                subscribed_status = true;
                 publish_snapshot(&state, &status_tx).await;
-            } else if !active && subscribed {
+            } else if !active_status && subscribed_status {
                 state.topic_broker.unsubscribe(&session_id, &topics).await;
-                subscribed = false;
+                subscribed_status = false;
             }
+            let any_subscribed = subscribed_status || !watched_products.is_empty();
             tokio::select! {
                 _ = shutdown.changed() => break,
                 _ = &mut closed_rx => break,
                 changed = watchers.changed() => {
                     if changed.is_err() { break; }
                 }
-                next = sink.next_laned(), if subscribed => {
-                    if next.is_none() { break; }
-                    if *watchers.borrow() > 0 {
-                        publish_snapshot(&state, &status_tx).await;
+                watch_update = board_watch_rx.recv() => {
+                    let Some((product_id, active)) = watch_update else {
+                        break;
+                    };
+                    let topic = [work_product_topic(&product_id)];
+                    if active {
+                        if watched_products.insert(product_id) {
+                            state.topic_broker.subscribe(&session_id, &topic).await;
+                        }
+                    } else if watched_products.remove(&product_id) {
+                        state.topic_broker.unsubscribe(&session_id, &topic).await;
+                    }
+                }
+                next = sink.next_laned(), if any_subscribed => {
+                    let Some((_, envelope)) = next else { break; };
+                    match envelope.payload {
+                        FrontendEvent::TopicEvent {
+                            topic,
+                            revision,
+                            event: TopicEventPayload::WorkInvalidated { product_id, .. },
+                            ..
+                        } => {
+                            if let Some(pid) = product_id
+                                .or_else(|| topic.strip_prefix("work.product.").map(str::to_owned))
+                                && watched_products.contains(&pid)
+                            {
+                                let _ = board_changes_tx.send(BoardChange { product_id: pid, revision });
+                            }
+                            if topic == TOPIC_WORK_PRODUCTS && *watchers.borrow() > 0 {
+                                publish_snapshot(&state, &status_tx).await;
+                            }
+                        }
+                        FrontendEvent::TopicEvent {
+                            revision,
+                            event: TopicEventPayload::ResyncRequired,
+                            ..
+                        } => {
+                            for pid in &watched_products {
+                                let _ = board_changes_tx.send(BoardChange {
+                                    product_id: pid.clone(),
+                                    revision,
+                                });
+                            }
+                            if *watchers.borrow() > 0 {
+                                publish_snapshot(&state, &status_tx).await;
+                            }
+                        }
+                        _ => {
+                            if *watchers.borrow() > 0 {
+                                publish_snapshot(&state, &status_tx).await;
+                            }
+                        }
                     }
                 }
             }

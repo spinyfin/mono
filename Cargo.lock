@@ -671,6 +671,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "bon",
+ "boss-board-projection",
  "boss-client-auth",
  "boss-engine-coordinator-chat",
  "boss-engine-coordinator-instances",

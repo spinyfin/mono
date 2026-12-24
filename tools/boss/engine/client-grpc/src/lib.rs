@@ -1,6 +1,7 @@
 //! Client session gRPC router, independent of the legacy frontend socket.
 
 pub mod auth_interceptor;
+pub mod board_service;
 mod coordinator_mapping;
 pub mod coordinator_service;
 pub mod limits;
@@ -11,11 +12,13 @@ mod transport;
 
 use anyhow::{Context, Result, bail};
 use auth_interceptor::{ClientAuthInterceptor, LocalPeerClass};
+use board_service::Boards;
 use boss_client_auth::{
     ClientApiConfig, ClientAuthStore, ClientListenerPlan, ClientTlsSource, TlsIdentitySpec,
     load_or_create_tls_identity, load_override_tls_identity,
 };
 use boss_feature_flags::{CLIENT_API_LIMITS_FLAG, CLIENT_NETWORK_API_FLAG, FeatureFlagsStore};
+use boss_protocol_client::v1::board_service_server::BoardServiceServer;
 use boss_protocol_client::v1::coordinator_service_server::CoordinatorServiceServer;
 use boss_protocol_client::v1::session_service_server::SessionServiceServer;
 use coordinator_service::Coordinators;
@@ -33,8 +36,9 @@ use tokio::{
 };
 use tonic::transport::Server;
 
+pub use board_service::{BoardChange, BoardRuntime, NavigatorHub, NavigatorProductSnapshot};
 pub use boss_client_auth::ClientApiConfig as ApiConfig;
-pub use boss_protocol_client::v1::{EngineHealth, EngineStatus, ProductSummary};
+pub use boss_protocol_client::v1::{EngineHealth, EngineStatus, ProductSummary, WorkItem as ClientWorkItem};
 pub use coordinator_service::{CoordinatorRuntime, InstanceSnapshot};
 pub use tonic::Status;
 
@@ -84,6 +88,8 @@ pub struct ClientServerStart {
     classify: Arc<dyn Fn(i32) -> LocalPeerClass + Send + Sync>,
     status: watch::Receiver<EngineStatus>,
     coordinator: Option<Arc<dyn CoordinatorRuntime>>,
+    board: Option<Arc<dyn BoardRuntime>>,
+    navigator_ring_capacity: Option<usize>,
 }
 
 impl ClientServer {
@@ -124,6 +130,8 @@ impl ClientServer {
             classify,
             status,
             coordinator,
+            board,
+            navigator_ring_capacity,
         } = start;
         if !fixture {
             let parent = path.parent().context("client socket has no parent directory")?;
@@ -166,6 +174,13 @@ impl ClientServer {
         let local_incoming = transport::local(local, classify);
         let (shutdown, mut shutdown_rx) = watch::channel(false);
         let (status_watchers_tx, status_watchers_rx) = watch::channel(0usize);
+        let board_hub = board.map(|runtime| match navigator_ring_capacity {
+            Some(capacity) => NavigatorHub::with_capacity(runtime, capacity),
+            None => NavigatorHub::new(runtime),
+        });
+        let board_listener = board_hub
+            .as_ref()
+            .map(|hub| hub.spawn_change_listener(shutdown_rx.clone()));
         if let Some(runtime) = coordinator.clone() {
             let mut revocations = auth.subscribe_revocations();
             let auth = auth.clone();
@@ -218,6 +233,7 @@ impl ClientServer {
                     status_watchers_tx.clone(),
                     endpoint_rx.clone(),
                     coordinator.clone(),
+                    board_hub.clone(),
                 );
                 {
                     let mut target = accept_target.lock().expect("client gRPC accept target lock");
@@ -303,6 +319,9 @@ impl ClientServer {
             if let Some(accept) = accept_task.take() {
                 accept.abort();
             }
+            if let Some(listener) = board_listener {
+                let _ = listener.await;
+            }
             if let Err(error) = tokio::fs::remove_file(cleanup).await {
                 tracing::warn!(%error, "remove client gRPC socket");
             }
@@ -345,6 +364,7 @@ fn spawn_server_generation(
     status_watchers_tx: watch::Sender<usize>,
     endpoint_rx: watch::Receiver<Option<RemoteEndpoint>>,
     coordinator: Option<Arc<dyn CoordinatorRuntime>>,
+    board_hub: Option<Arc<NavigatorHub>>,
 ) -> SpawnedGeneration {
     let (gen_shutdown_tx, gen_shutdown_rx) = watch::channel(false);
     let (force_close_tx, _) = watch::channel(false);
@@ -358,18 +378,27 @@ fn spawn_server_generation(
         .maybe_coordinator(coordinator.clone())
         .build();
     let coordinators = Coordinators {
-        auth: auth_interceptor,
+        auth: auth_interceptor.clone(),
         runtime: coordinator,
+        shutdown: gen_shutdown_rx.clone(),
+    };
+    let boards = Boards {
+        auth: auth_interceptor,
+        hub: board_hub,
         shutdown: gen_shutdown_rx,
     };
     let mut session_service = SessionServiceServer::new(sessions);
     let mut coordinator_service = CoordinatorServiceServer::new(coordinators);
+    let mut board_service = BoardServiceServer::new(boards);
     let mut server = Server::builder();
     if let Some(limits) = active_limits {
         session_service = session_service
             .max_decoding_message_size(limits.max_frame_bytes)
             .max_encoding_message_size(limits.max_frame_bytes);
         coordinator_service = coordinator_service
+            .max_decoding_message_size(limits.max_frame_bytes)
+            .max_encoding_message_size(limits.max_frame_bytes);
+        board_service = board_service
             .max_decoding_message_size(limits.max_frame_bytes)
             .max_encoding_message_size(limits.max_frame_bytes);
         server = server
@@ -392,6 +421,7 @@ fn spawn_server_generation(
         if let Err(error) = server
             .add_service(session_service)
             .add_service(coordinator_service)
+            .add_service(board_service)
             .serve_with_incoming_shutdown(gen_incoming, std::future::pending::<()>())
             .await
         {

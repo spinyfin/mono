@@ -4,6 +4,7 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 exports_files(["Cargo.toml"])
 
 DEPS = [
+    "//tools/boss/engine/board-projection",
     "//tools/boss/engine/client-auth",
     "//tools/boss/engine/coordinator-chat",
     "//tools/boss/engine/coordinator-instances",
@@ -60,6 +61,22 @@ rust_library(
     visibility = ["//visibility:private"],
     deps = [
         ":client-grpc",
+        "//tools/boss/engine/coordinator-chat:mock_host",
+    ] + DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "board_stream_test",
+    size = "small",
+    srcs = ["tests/board_stream_test.rs"],
+    edition = "2024",
+    deps = [
+        ":client-grpc",
+        ":test_support",
         "//tools/boss/engine/coordinator-chat:mock_host",
     ] + DEPS + all_crate_deps(
         cargo_only = True,

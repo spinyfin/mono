@@ -1,0 +1,685 @@
+use boss_client_auth::{ClientApiConfig, ClientAuthStore};
+use boss_client_grpc::auth_interceptor::LocalPeerClass;
+use boss_client_grpc::limits::{ClientApiLimits, NAVIGATOR_DELTA_RING_CAPACITY};
+use boss_client_grpc::session_service::now_epoch_s;
+use boss_client_grpc::{
+    BoardChange, BoardRuntime, ClientServer, ClientServerStart, EngineHealth, EngineStatus, NavigatorHub,
+    NavigatorProductSnapshot, RunningServer,
+};
+use boss_client_grpc_test_support::connect_unix;
+use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, FeatureFlagsStore};
+use boss_protocol_client::v1::{
+    board_service_client::BoardServiceClient, session_service_client::SessionServiceClient, *,
+};
+use futures::StreamExt;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{broadcast, watch};
+use tonic::{
+    Code, Request, Status,
+    transport::{Certificate, Channel, ClientTlsConfig, Endpoint},
+};
+
+struct ProductBoard {
+    revision: u64,
+    cards: Vec<NavigatorCard>,
+}
+
+struct TestBoardRuntime {
+    boards: Mutex<HashMap<String, ProductBoard>>,
+    items: Mutex<HashMap<String, WorkItem>>,
+    changes: broadcast::Sender<BoardChange>,
+    watched_events: Mutex<Vec<(String, bool)>>,
+}
+
+impl TestBoardRuntime {
+    fn new() -> Arc<Self> {
+        let (changes, _) = broadcast::channel(256);
+        Arc::new(Self {
+            boards: Mutex::new(HashMap::new()),
+            items: Mutex::new(HashMap::new()),
+            changes,
+            watched_events: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn set_board(&self, product_id: &str, revision: u64, cards: Vec<NavigatorCard>) {
+        self.boards
+            .lock()
+            .unwrap()
+            .insert(product_id.to_owned(), ProductBoard { revision, cards });
+        let _ = self.changes.send(BoardChange {
+            product_id: product_id.to_owned(),
+            revision,
+        });
+    }
+
+    fn set_item(&self, item: WorkItem) {
+        self.items.lock().unwrap().insert(item.work_item_id.clone(), item);
+    }
+
+    fn watched_events(&self) -> Vec<(String, bool)> {
+        self.watched_events.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl BoardRuntime for TestBoardRuntime {
+    async fn load_navigator_snapshot(&self, product_id: &str) -> Result<NavigatorProductSnapshot, Box<Status>> {
+        let boards = self.boards.lock().unwrap();
+        let board = boards
+            .get(product_id)
+            .ok_or_else(|| Status::not_found(format!("unknown product: {product_id}")))?;
+        Ok(NavigatorProductSnapshot {
+            revision: board.revision,
+            cards: board.cards.clone(),
+        })
+    }
+
+    async fn get_work_item(&self, work_item_id: &str) -> Result<WorkItem, Box<Status>> {
+        self.items
+            .lock()
+            .unwrap()
+            .get(work_item_id)
+            .cloned()
+            .ok_or_else(|| Status::not_found(format!("unknown work item: {work_item_id}")).into())
+    }
+
+    fn subscribe_board_changes(&self) -> broadcast::Receiver<BoardChange> {
+        self.changes.subscribe()
+    }
+
+    fn set_product_watched(&self, product_id: &str, active: bool) {
+        self.watched_events
+            .lock()
+            .unwrap()
+            .push((product_id.to_owned(), active));
+    }
+}
+
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+struct Fixture {
+    _directory: tempfile::TempDir,
+    runtime: Arc<TestBoardRuntime>,
+    store: ClientAuthStore,
+    flags: Arc<FeatureFlagsStore>,
+    _server: RunningServer,
+    board: BoardServiceClient<Channel>,
+    remote_board: BoardServiceClient<Channel>,
+    remote_session: SessionServiceClient<Channel>,
+}
+
+impl Fixture {
+    async fn start(ring_capacity: Option<usize>) -> Self {
+        let (directory, db) = boss_work_db::test_support::open_db();
+        let store = ClientAuthStore::open(db).unwrap();
+        let flags = Arc::new(FeatureFlagsStore::new(directory.path().join("flags.toml")));
+        let (_status, receiver) = watch::channel(EngineStatus {
+            health: EngineHealth::Healthy as i32,
+            engine_version: "test-engine".into(),
+            ..Default::default()
+        });
+        let runtime = TestBoardRuntime::new();
+        let tls = directory.path().join("tls");
+        let server = ClientServer::start_with_coordinator(
+            ClientServerStart::builder()
+                .path(directory.path().join("engine.grpc.sock"))
+                .config(
+                    ClientApiConfig::builder()
+                        .listen("127.0.0.1:0")
+                        .tls_dir(tls.clone())
+                        .build(),
+                )
+                .fixture(true)
+                .auth(store.clone())
+                .flags(flags.clone())
+                .classify(Arc::new(|_| LocalPeerClass::Operator))
+                .status(receiver)
+                .board(runtime.clone())
+                .maybe_navigator_ring_capacity(ring_capacity)
+                .build(),
+        )
+        .await
+        .unwrap();
+        let local = connect_unix(&server.local_path).await;
+        let ca = std::fs::read(tls.join("ca.pem")).unwrap();
+        let remote = Endpoint::from_shared(format!("https://{}", server.remote_address.unwrap()))
+            .unwrap()
+            .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        Self {
+            _directory: directory,
+            runtime,
+            store,
+            flags,
+            _server: server,
+            board: BoardServiceClient::new(local),
+            remote_board: BoardServiceClient::new(remote.clone()),
+            remote_session: SessionServiceClient::new(remote),
+        }
+    }
+
+    async fn pair(&mut self) -> RedeemPairingTokenResponse {
+        let invite = self.store.create_invite("Phone", now_epoch_s()).unwrap();
+        self.remote_session
+            .redeem_pairing_token(RedeemPairingTokenRequest {
+                pairing_token: invite.secret.encode(),
+                device_name: "Phone".into(),
+                client_platform: "ios".into(),
+                client_version: "1".into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+    }
+}
+
+fn request<T>(value: T, token: Option<&str>) -> Request<T> {
+    let mut request = Request::new(value);
+    request.metadata_mut().insert("x-boss-wire-epoch", "1".parse().unwrap());
+    if let Some(token) = token {
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    }
+    request
+}
+
+fn card(root_id: &str, section: NavigatorSection, sort_key: &str, title: &str) -> NavigatorCard {
+    NavigatorCard {
+        root_id: root_id.into(),
+        product_id: "prod-1".into(),
+        title: title.into(),
+        section: section as i32,
+        sort_key: sort_key.into(),
+        reason_label: match section {
+            NavigatorSection::Ready => "Ready to merge".into(),
+            NavigatorSection::Working => "Implementing".into(),
+            NavigatorSection::Unspecified => String::new(),
+        },
+        activities: vec![],
+        pr_url: (section == NavigatorSection::Ready)
+            .then(|| format!("https://github.com/spinyfin/mono/pull/{root_id}")),
+        ci_status: "passing".into(),
+        merge_readiness: "ready".into(),
+        short_id: Some(7),
+    }
+}
+
+async fn next_frame(stream: &mut tonic::Streaming<NavigatorFrame>) -> NavigatorFrame {
+    tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("timed out waiting for navigator frame")
+        .expect("navigator stream ended unexpectedly")
+        .expect("navigator stream returned error")
+}
+
+#[test]
+fn default_navigator_hub_uses_calibrated_n_ring_capacity() {
+    let runtime = TestBoardRuntime::new();
+    let hub = NavigatorHub::new(runtime);
+    assert_eq!(hub.ring_capacity(), NAVIGATOR_DELTA_RING_CAPACITY);
+    assert_eq!(
+        hub.ring_capacity(),
+        ClientApiLimits::CALIBRATED.navigator_delta_ring_capacity
+    );
+}
+
+#[tokio::test]
+async fn watch_navigator_validates_requests_and_projects_only_v1_sections() {
+    let mut fixture = Fixture::start(None).await;
+    fixture.runtime.set_board(
+        "prod-1",
+        10,
+        vec![
+            card("w-b", NavigatorSection::Working, "1-b", "Working B"),
+            card("r-1", NavigatorSection::Ready, "0-a", "Ready A"),
+            card("w-a", NavigatorSection::Working, "1-a", "Working A"),
+            card("other", NavigatorSection::Unspecified, "2-x", "Ignored"),
+        ],
+    );
+
+    let err = fixture
+        .board
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: String::new(),
+                sections: vec![],
+                resume_cursor: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    let err = fixture
+        .board
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![NavigatorSection::Unspecified as i32],
+                resume_cursor: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    let mut stream = fixture
+        .board
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![],
+                resume_cursor: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let snapshot_frame = next_frame(&mut stream).await;
+    let cursor = snapshot_frame.cursor.unwrap();
+    assert_eq!(cursor.seq, 10);
+    let Some(navigator_frame::Body::Snapshot(snapshot)) = snapshot_frame.body else {
+        panic!("expected snapshot frame");
+    };
+    assert_eq!(snapshot.reset_reason, ResetReason::Unspecified as i32);
+    let ids: Vec<&str> = snapshot.cards.iter().map(|c| c.root_id.as_str()).collect();
+    assert_eq!(ids, ["r-1", "w-a", "w-b"]);
+
+    let caught_up = next_frame(&mut stream).await;
+    assert!(matches!(caught_up.body, Some(navigator_frame::Body::CaughtUp(_))));
+    assert_eq!(caught_up.cursor.unwrap(), cursor);
+
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let events = fixture.runtime.watched_events();
+            if events.contains(&("prod-1".to_owned(), true)) && events.contains(&("prod-1".to_owned(), false)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("watcher guard should notify runtime on subscribe and drop");
+}
+
+#[tokio::test]
+async fn multi_client_streaming_filters_sections_and_transitions_cards() {
+    let mut fixture = Fixture::start(None).await;
+    fixture.runtime.set_board(
+        "prod-1",
+        10,
+        vec![card("item-1", NavigatorSection::Working, "1-a", "Initial")],
+    );
+
+    let mut all_stream = fixture
+        .board
+        .clone()
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![],
+                resume_cursor: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut ready_stream = fixture
+        .board
+        .clone()
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![NavigatorSection::Ready as i32],
+                resume_cursor: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut working_stream = fixture
+        .board
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![NavigatorSection::Working as i32],
+                resume_cursor: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+
+    // Drain initial Snapshot + CaughtUp on all 3 streams.
+    for stream in [&mut all_stream, &mut ready_stream, &mut working_stream] {
+        let _ = next_frame(stream).await;
+        let _ = next_frame(stream).await;
+    }
+
+    // Move item-1 from Working -> Ready at a non-contiguous global revision (15).
+    fixture.runtime.set_board(
+        "prod-1",
+        15,
+        vec![card("item-1", NavigatorSection::Ready, "0-a", "PR ready")],
+    );
+
+    let all_delta = next_frame(&mut all_stream).await;
+    assert_eq!(all_delta.cursor.unwrap().seq, 15);
+    let Some(navigator_frame::Body::Delta(all_body)) = all_delta.body else {
+        panic!("expected delta for all_stream");
+    };
+    assert_eq!(all_body.base_seq, 10);
+    assert_eq!(all_body.upserted_cards.len(), 1);
+    assert_eq!(all_body.upserted_cards[0].section, NavigatorSection::Ready as i32);
+    assert!(all_body.removed_root_ids.is_empty());
+
+    let ready_delta = next_frame(&mut ready_stream).await;
+    let Some(navigator_frame::Body::Delta(ready_body)) = ready_delta.body else {
+        panic!("expected delta for ready_stream");
+    };
+    assert_eq!(ready_body.base_seq, 10);
+    assert_eq!(
+        ready_body
+            .upserted_cards
+            .iter()
+            .map(|c| c.root_id.as_str())
+            .collect::<Vec<_>>(),
+        ["item-1"]
+    );
+    assert!(ready_body.removed_root_ids.is_empty());
+
+    let working_delta = next_frame(&mut working_stream).await;
+    let Some(navigator_frame::Body::Delta(working_body)) = working_delta.body else {
+        panic!("expected delta for working_stream");
+    };
+    assert_eq!(working_body.base_seq, 10);
+    assert!(working_body.upserted_cards.is_empty());
+    assert_eq!(working_body.removed_root_ids, ["item-1"]);
+
+    // Remove item-1 completely at revision 22.
+    fixture.runtime.set_board("prod-1", 22, vec![]);
+    let working_delta2 = next_frame(&mut working_stream).await;
+    assert_eq!(working_delta2.cursor.unwrap().seq, 22);
+    let Some(navigator_frame::Body::Delta(body2)) = working_delta2.body else {
+        panic!("expected delta advancing working_stream cursor");
+    };
+    assert_eq!(body2.base_seq, 15);
+    assert_eq!(body2.removed_root_ids, ["item-1"]);
+}
+
+#[tokio::test]
+async fn reconnect_serves_deltas_within_n_ring_and_snapshots_on_expiry_or_epoch_change() {
+    let mut fixture = Fixture::start(Some(4)).await;
+    fixture.runtime.set_board(
+        "prod-1",
+        1,
+        vec![card("card-1", NavigatorSection::Working, "1-a", "v1")],
+    );
+
+    // Cold connect records the initial (epoch, seq=1) cursor.
+    let mut stream = fixture
+        .board
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![],
+                resume_cursor: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let initial = next_frame(&mut stream).await;
+    let _ = next_frame(&mut stream).await;
+    let start_cursor = initial.cursor.unwrap();
+    assert_eq!(start_cursor.seq, 1);
+
+    // Keep one live watcher open so each revision is pushed into the ring.
+    let mut keeper = fixture
+        .board
+        .clone()
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![],
+                resume_cursor: Some(start_cursor.clone()),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    // Resuming at exact head emits immediate CaughtUp with zero snapshot/delta.
+    let head_caught_up = next_frame(&mut keeper).await;
+    assert!(matches!(head_caught_up.body, Some(navigator_frame::Body::CaughtUp(_))));
+    drop(stream);
+
+    // Push 4 revisions (exact N_ring = 4 boundary) and wait for keeper to observe rev 5.
+    for rev in 2..=5u64 {
+        fixture.runtime.set_board(
+            "prod-1",
+            rev,
+            vec![card("card-1", NavigatorSection::Working, "1-a", &format!("v{rev}"))],
+        );
+        let frame = next_frame(&mut keeper).await;
+        assert_eq!(frame.cursor.unwrap().seq, rev);
+    }
+
+    // Reconnect from start_cursor (seq=1): still within N_ring=4, so deltas only!
+    let mut catch_up = fixture
+        .board
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![],
+                resume_cursor: Some(start_cursor.clone()),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut expected_base = 1u64;
+    for rev in 2..=5u64 {
+        let frame = next_frame(&mut catch_up).await;
+        let cursor = frame.cursor.unwrap();
+        assert_eq!(cursor.epoch_id, start_cursor.epoch_id);
+        assert_eq!(cursor.seq, rev);
+        let Some(navigator_frame::Body::Delta(delta)) = frame.body else {
+            panic!("expected delta frame at rev {rev}");
+        };
+        assert_eq!(delta.base_seq, expected_base);
+        assert_eq!(delta.upserted_cards[0].title, format!("v{rev}"));
+        expected_base = rev;
+    }
+    let caught_up = next_frame(&mut catch_up).await;
+    assert!(matches!(caught_up.body, Some(navigator_frame::Body::CaughtUp(_))));
+    drop(catch_up);
+
+    // Push one more revision (rev=6): now 5 deltas since seq=1, exceeding N_ring=4.
+    fixture.runtime.set_board(
+        "prod-1",
+        6,
+        vec![card("card-1", NavigatorSection::Working, "1-a", "v6")],
+    );
+    let _ = next_frame(&mut keeper).await;
+
+    // Reconnect from start_cursor (seq=1): must transparently reset with CURSOR_EXPIRED.
+    let mut expired = fixture
+        .board
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![],
+                resume_cursor: Some(start_cursor.clone()),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let snap_frame = next_frame(&mut expired).await;
+    assert_eq!(snap_frame.cursor.as_ref().unwrap().seq, 6);
+    let Some(navigator_frame::Body::Snapshot(snapshot)) = snap_frame.body else {
+        panic!("expected CURSOR_EXPIRED snapshot");
+    };
+    assert_eq!(snapshot.reset_reason, ResetReason::CursorExpired as i32);
+    assert_eq!(snapshot.cards[0].title, "v6");
+    let _ = next_frame(&mut expired).await;
+    drop(expired);
+
+    // Reconnect with a foreign epoch (simulating engine restart): EPOCH_CHANGED.
+    let mut restarted = fixture
+        .board
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![],
+                resume_cursor: Some(Cursor {
+                    epoch_id: "previous-engine-epoch".into(),
+                    seq: 6,
+                }),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let restart_snap = next_frame(&mut restarted).await;
+    let Some(navigator_frame::Body::Snapshot(snapshot)) = restart_snap.body else {
+        panic!("expected EPOCH_CHANGED snapshot");
+    };
+    assert_eq!(snapshot.reset_reason, ResetReason::EpochChanged as i32);
+    let _ = next_frame(&mut restarted).await;
+    drop(restarted);
+
+    // Trigger a RevisionGap (revision moves backwards 6 -> 2): live subscriber
+    // receives an automatic SNAPSHOT with a brand new epoch_id.
+    fixture.runtime.set_board(
+        "prod-1",
+        2,
+        vec![card("card-1", NavigatorSection::Ready, "0-a", "after-gap")],
+    );
+    let gap_snap = next_frame(&mut keeper).await;
+    let new_cursor = gap_snap.cursor.unwrap();
+    assert_ne!(new_cursor.epoch_id, start_cursor.epoch_id);
+    assert_eq!(new_cursor.seq, 2);
+    let Some(navigator_frame::Body::Snapshot(snapshot)) = gap_snap.body else {
+        panic!("expected EPOCH_CHANGED snapshot on revision gap");
+    };
+    assert_eq!(snapshot.reset_reason, ResetReason::EpochChanged as i32);
+    assert_eq!(snapshot.cards[0].title, "after-gap");
+    let gap_caught_up = next_frame(&mut keeper).await;
+    assert!(matches!(gap_caught_up.body, Some(navigator_frame::Body::CaughtUp(_))));
+}
+
+#[tokio::test]
+async fn get_work_item_and_remote_auth_enforcement() {
+    let mut fixture = Fixture::start(None).await;
+    let item_card = card("task-1", NavigatorSection::Ready, "0-a", "Ship board service");
+    fixture.runtime.set_board("prod-1", 1, vec![item_card.clone()]);
+    fixture.runtime.set_item(WorkItem {
+        work_item_id: "task-1".into(),
+        root_id: "task-1".into(),
+        product_id: "prod-1".into(),
+        title: "Ship board service".into(),
+        description_markdown: "# Details".into(),
+        status: "in_review".into(),
+        card: Some(item_card),
+        short_id: Some(7),
+    });
+
+    let item = fixture
+        .board
+        .get_work_item(request(
+            GetWorkItemRequest {
+                work_item_id: "task-1".into(),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(item.title, "Ship board service");
+    assert_eq!(item.description_markdown, "# Details");
+
+    let missing = fixture
+        .board
+        .get_work_item(request(
+            GetWorkItemRequest {
+                work_item_id: "nope".into(),
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), Code::NotFound);
+
+    // Remote paired device streams over TLS and terminates on revocation.
+    let paired = fixture.pair().await;
+    let mut remote_stream = fixture
+        .remote_board
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![],
+                resume_cursor: None,
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let _ = next_frame(&mut remote_stream).await;
+    let _ = next_frame(&mut remote_stream).await;
+
+    fixture.store.revoke_device(&paired.device_id, now_epoch_s()).unwrap();
+    let terminated = tokio::time::timeout(Duration::from_secs(5), remote_stream.next())
+        .await
+        .expect("revoked remote stream should close promptly")
+        .expect("expected terminal status")
+        .unwrap_err();
+    assert_eq!(terminated.code(), Code::Unauthenticated);
+
+    // Disabling client_network_api terminates a second device's active stream.
+    let paired2 = fixture.pair().await;
+    let mut remote_stream2 = fixture
+        .remote_board
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![],
+                resume_cursor: None,
+            },
+            Some(&paired2.bearer_token),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let _ = next_frame(&mut remote_stream2).await;
+    let _ = next_frame(&mut remote_stream2).await;
+
+    fixture.flags.set(CLIENT_NETWORK_API_FLAG, false).unwrap();
+    let disabled = tokio::time::timeout(Duration::from_secs(5), remote_stream2.next())
+        .await
+        .expect("stream should close when client_network_api turns off")
+        .expect("expected terminal status")
+        .unwrap_err();
+    assert_eq!(disabled.code(), Code::Unavailable);
+}

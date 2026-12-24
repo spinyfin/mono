@@ -9,6 +9,7 @@ anyhow = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 bon = { workspace = true }
+boss-board-projection = { path = "../board-projection" }
 boss-client-auth = { path = "../client-auth" }
 boss-engine-coordinator-chat = { path = "../coordinator-chat" }
 boss-engine-coordinator-instances = { path = "../coordinator-instances" }
