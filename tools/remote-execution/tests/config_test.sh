@@ -575,15 +575,26 @@ import json
 import re
 import sys
 
-dash_path, alert_path = sys.argv[1], sys.argv[2]
+dash_path, alert_path, hosts_path, hub_json_path = sys.argv[1:5]
 with open(dash_path) as f:
     dash = json.load(f)
+
+hosts_doc = json.loads(open(hosts_path).read())
+hub_doc = json.loads(open(hub_json_path).read())
+assert "ephemeral_hosts" not in hosts_doc, "production hosts.json must ship inert"
+assert "ephemeral_workers" not in hub_doc, "production hub.json must ship inert"
+assert hub_doc["expected_workers"] == len(hosts_doc["hosts"]), (
+    hub_doc["expected_workers"],
+    len(hosts_doc["hosts"]),
+)
 
 from pathlib import Path
 preview_text = (Path(dash_path).parent.parent / "preview-alerts.py").read_text()
 ast.parse(preview_text)
 assert "omit=(\"nativelink_hub_start_time_seconds\",)" in preview_text
 assert "omit=(\"nativelink_hub_expected_workers\",)" in preview_text
+assert "omit=(\"nativelink_hub_unexpected_workers\",)" in preview_text
+assert "nativelink_hub_unexpected_workers" in preview_text
 assert "node_textfile_mtime_seconds=\"time() - 180\"" in preview_text
 assert "nativelink_hub_start_time_seconds_changes" in preview_text
 assert "nl-hub-version-drift" in preview_text
@@ -663,7 +674,7 @@ assert "node_textfile_mtime_seconds{file=~\".*nativelink_hub.prom\"}" in alert_t
 for m in re.finditer(r"panelId:\s*(\d+)", alert_text):
     pid = int(m.group(1))
     assert pid in ids, f"alert rule references nonexistent panelId {pid}"
-' "$grafana_overview" "$grafana_alerts"; then
+' "$grafana_overview" "$grafana_alerts" "${dir}/nativelink/release/hosts.json" "${dir}/nativelink/release/hub.json"; then
   fail "Grafana dashboard or alerting validation failed"
 fi
 

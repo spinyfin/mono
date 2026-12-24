@@ -147,7 +147,7 @@ unreported() { event "$1" WARN "Worker no longer reports an operation it acknowl
 # with one ordinary line in it.
 reset_hub() {
   now="$(date +%s)"
-  rm -f "${hub}"/*.code "${hub}/requests" "${hub}/journalctl-args" "${hub}/journal.log" "${tmp}/health.state" "${tmp}/alerts"
+  rm -f "${hub}"/*.code "${hub}/requests" "${hub}/journalctl-args" "${hub}/journal.log" "${tmp}/health.state" "${tmp}/health.state.ephemeral-ids" "${tmp}/alerts"
   printf '%s' "$status_ok" > "${hub}/status.body"
   set_workers \
     "$(worker anaplian 3 10 false false)" "$(worker arbitrary 0 12 false false)" \
@@ -466,6 +466,275 @@ fi
 set_workers
 check NL_HEALTH_ALERT_CMD="exit 3"
 expect "alert: failing command" 1 "no worker is connected"
+
+# ---------------------------------------------------------------------------
+# Ephemeral Spot workers: static fleet derived from release/hosts.json,
+# optional arrivals, scale-in, silence evictions, masked static loss,
+# stuck-queue isolation, strict identity/tier validation, and rollback switch.
+# ---------------------------------------------------------------------------
+
+hosts_json="${workspace}/tools/remote-execution/nativelink/release/hosts.json"
+static_csv="$(python3 -c 'import json,sys; print(",".join(sorted(h["name"] for h in json.load(open(sys.argv[1]))["hosts"])))' "$hosts_json")"
+static_count="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["hosts"]))' "$hosts_json")"
+static_total_slots="$(python3 -c 'import json,sys; print(sum(h["slots"] for h in json.load(open(sys.argv[1]))["hosts"]))' "$hosts_json")"
+
+write_fleet_fixture() {
+  python3 -c '
+import json, sys
+
+hosts_path, out_path, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+fleet = json.load(open(hosts_path))["hosts"]
+
+def row(name, osf, slots, running=0, tier=None, wid=None, include_host=True, paused=False, draining=False):
+    props = {"cpu_count": str(slots), "OSFamily": osf}
+    if include_host:
+        props["worker-host"] = name
+    if tier is not None:
+        props["worker_tier"] = tier
+    return {
+        "id": wid if wid is not None else f"{name}-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280",
+        "running_actions": running,
+        "max_inflight_tasks": slots,
+        "is_paused": paused,
+        "is_draining": draining,
+        "platform_properties": props,
+        "available_platform_properties": {"cpu_count": str(max(0, slots - running)), "OSFamily": osf},
+    }
+
+rows = []
+for idx, h in enumerate(fleet):
+    if mode.startswith("missing-empiricist") and h["name"] == "empiricist":
+        continue
+    osf = "macos" if h["platform"].startswith("darwin") else "linux"
+    tier = None if mode == "legacy-static" else ("local" if idx % 2 == 0 else None)
+    if mode == "static-mislabelled-spot" and h["name"] == "empiricist":
+        tier = "spot"
+    busy = h["slots"] if mode.startswith("saturated-static") else 0
+    rows.append(row(h["name"], osf, h["slots"], running=busy, tier=tier))
+
+if mode in ("plus-two-spot", "missing-empiricist-two-spot"):
+    rows.append(row("az-spot-1", "linux", 16, running=3, tier="spot"))
+    rows.append(row("az-spot-2", "linux", 16, running=2, tier="spot", draining=True))
+elif mode in ("plus-one-spot", "missing-empiricist-one-spot"):
+    rows.append(row("az-spot-1", "linux", 16, running=3, tier="spot"))
+elif mode in ("saturated-static-with-idle-spot",):
+    rows.append(row("az-spot-1", "linux", 16, running=0, tier="spot"))
+elif mode == "unapproved-prefix-spot":
+    rows.append(row("az-spot-3", "linux", 16, running=0, tier="spot"))
+elif mode == "spot-missing-tier":
+    rows.append(row("az-spot-1", "linux", 16, running=0, tier=None))
+elif mode == "spot-local-tier":
+    rows.append(row("az-spot-1", "linux", 16, running=0, tier="local"))
+elif mode == "unknown-legacy-worker":
+    rows.append(row("mystery-host", "linux", 8, running=0, tier=None))
+elif mode == "duplicate-spot":
+    rows.append(row("az-spot-1", "linux", 16, running=1, tier="spot", wid="az-spot-1-11111111-5c8d-6b6c-929e-f6eb2520d280"))
+    rows.append(row("az-spot-1", "linux", 16, running=1, tier="spot", wid="az-spot-1-22222222-5c8d-6b6c-929e-f6eb2520d280"))
+elif mode == "mismatched-spot-id":
+    rows.append(row("az-spot-1", "linux", 16, running=0, tier="spot", wid="rogue-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"))
+elif mode == "spot-wrong-os":
+    rows.append(row("az-spot-1", "macos", 16, running=0, tier="spot"))
+elif mode == "spot-slot-drift":
+    rows.append(row("az-spot-1", "linux", 8, running=0, tier="spot"))
+
+json.dump(rows, open(out_path, "w"))
+' "$hosts_json" "${hub}/workers.body" "$1"
+}
+
+check_ephemeral() {
+  status=0
+  line="$(env NL_HUB_ADMIN_LISTEN=127.0.0.1:50071 \
+    NL_HEALTH_EXPECTED_WORKERS="$static_count" \
+    NL_HEALTH_STATIC_WORKERS="$static_csv" \
+    NL_HEALTH_EPHEMERAL_WORKERS="az-spot-1,az-spot-2" \
+    NL_HEALTH_STATE_FILE="${tmp}/health.state" "$@" "$health" --log-file "$log" 2>&1)" || status=$?
+}
+
+# 1. Full static fleet alone (older static payloads without worker_tier, and derived expected count).
+reset_hub
+write_fleet_fixture legacy-static
+status=0
+line="$(env NL_HUB_ADMIN_LISTEN=127.0.0.1:50071 \
+  NL_HEALTH_STATIC_WORKERS="$static_csv" \
+  NL_HEALTH_EPHEMERAL_WORKERS="az-spot-1,az-spot-2" \
+  NL_HEALTH_STATE_FILE="${tmp}/health.state" "$health" --log-file "$log" 2>&1)" || status=$?
+expect "static fleet alone (derived expected count)" 0 \
+  "healthy: ${static_count}/${static_count} workers, 0 of ${static_total_slots} slots busy, 0 queued"
+
+# 2. Full static fleet + 2 optional Spot workers, then scale-in to 1 and 0.
+reset_hub
+write_fleet_fixture plus-two-spot
+check_ephemeral
+expect "static fleet plus two spot workers" 0 \
+  "healthy: ${static_count}/${static_count} workers, 0 of ${static_total_slots} slots busy (+2 spot: 5 of 32 slots busy), 0 queued"
+
+reset_hub
+write_fleet_fixture plus-one-spot
+check_ephemeral
+expect "spot scale-in to one worker" 0 \
+  "healthy: ${static_count}/${static_count} workers, 0 of ${static_total_slots} slots busy (+1 spot: 3 of 16 slots busy), 0 queued"
+
+# Record validated Spot IDs while they are connected, then scale in to zero
+# and evict those exact IDs (keep the ids file; prefix-only matching is not enough).
+reset_hub
+write_fleet_fixture plus-two-spot
+check_ephemeral
+: > "$log"
+write_fleet_fixture legacy-static
+event 300 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
+event 180 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-2-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
+event 60 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
+check_ephemeral
+expect "spot scale-in to zero after three spot silence evictions" 0 \
+  "healthy: ${static_count}/${static_count} workers" "0 forced evictions (3 spot silence evictions)"
+
+# Approved-name workers that were never validated (missing tier) stay on the
+# primary eviction counter after they leave the listing.
+reset_hub
+write_fleet_fixture spot-missing-tier
+check_ephemeral
+: > "$log"
+write_fleet_fixture legacy-static
+event 300 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
+event 180 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
+event 60 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
+check_ephemeral
+expect "unvalidated approved-name silence evictions stay on the primary counter" 1 \
+  "UNHEALTHY: 3 workers were evicted"
+
+# Kill-ack evictions on Spot are unexpected faults and still count toward forced_evictions.
+reset_hub
+write_fleet_fixture plus-one-spot
+event 300 WARN "Worker did not acknowledge a kill in time, removing from pool" '"worker_id":"az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280","unacknowledged_kill_timeout_s":60'
+event 180 WARN "Worker did not acknowledge a kill in time, removing from pool" '"worker_id":"az-spot-1-2f1e39f0-5c8d-6b6c-929e-f6eb2520d280","unacknowledged_kill_timeout_s":60'
+event 60 WARN "Worker did not acknowledge a kill in time, removing from pool" '"worker_id":"az-spot-1-3f1e39f0-5c8d-6b6c-929e-f6eb2520d280","unacknowledged_kill_timeout_s":60'
+check_ephemeral
+expect "spot kill-ack evictions remain unhealthy" 1 \
+  "UNHEALTHY: 3 workers were evicted for being silent or for not acknowledging a kill"
+
+# Silence evictions of an unapproved az-spot-* prefix still count as forced evictions.
+reset_hub
+write_fleet_fixture legacy-static
+event 300 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-9-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
+event 180 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-9-2f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
+event 60 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-9-3f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
+check_ephemeral
+expect "unapproved spot prefix silence evictions are not ignored" 1 \
+  "UNHEALTHY: 3 workers were evicted"
+
+# 3. Loss of a static worker while Spot keeps total worker count >= expected static count.
+missing_static_count=$((static_count - 1))
+reset_hub
+write_fleet_fixture missing-empiricist-one-spot
+check_ephemeral
+expect "missing static worker not masked by one spot worker" 1 \
+  "UNHEALTHY: ${missing_static_count} of ${static_count} workers are connected (missing: empiricist)" \
+  "${missing_static_count}/${static_count} workers" "(+1 spot:"
+
+reset_hub
+write_fleet_fixture missing-empiricist-two-spot
+check_ephemeral
+expect "missing static worker not masked by two spot workers" 1 \
+  "UNHEALTHY: ${missing_static_count} of ${static_count} workers are connected (missing: empiricist)" \
+  "${missing_static_count}/${static_count} workers" "(+2 spot:"
+
+# 4. Stuck-queue isolation: idle test-only Spot capacity does not false-fail a queued
+#    local_only=1 compile action, while a queued spot-eligible Linux test still trips.
+reset_hub
+write_fleet_fixture saturated-static-with-idle-spot
+printf '[{"operation_id":"op-compile","queued_since_ms":%s,"priority":0,"platform_properties":{"OSFamily":"linux","cpu_count":"1","local_only":"1"},"client_last_seen_ms":%s}]' \
+  "$(((now - 400) * 1000))" "$((now * 1000))" > "${hub}/demand.body"
+check_ephemeral
+expect "queued local_only compile with only spot slots free stays healthy" 0 \
+  "healthy: ${static_count}/${static_count} workers" "(+1 spot: 0 of 16 slots busy), 1 queued"
+
+printf '[{"operation_id":"op-test","queued_since_ms":%s,"priority":0,"platform_properties":{"OSFamily":"linux","cpu_count":"1"},"client_last_seen_ms":%s}]' \
+  "$(((now - 400) * 1000))" "$((now * 1000))" > "${hub}/demand.body"
+check_ephemeral
+expect "queued spot-eligible test with free spot slots trips stuck queue" 1 \
+  "UNHEALTHY: 1 actions are queued, the oldest for 4" "while 16 slots are free"
+
+printf '[{"operation_id":"op-test0","queued_since_ms":%s,"priority":0,"platform_properties":{"OSFamily":"linux","cpu_count":"1","local_only":"0"},"client_last_seen_ms":%s}]' \
+  "$(((now - 400) * 1000))" "$((now * 1000))" > "${hub}/demand.body"
+check_ephemeral
+expect "queued local_only=0 test still uses spot slots" 1 \
+  "UNHEALTHY: 1 actions are queued, the oldest for 4" "while 16 slots are free"
+
+printf '[{"operation_id":"op-test-false","queued_since_ms":%s,"priority":0,"platform_properties":{"OSFamily":"linux","cpu_count":"1","local_only":"false"},"client_last_seen_ms":%s}]' \
+  "$(((now - 400) * 1000))" "$((now * 1000))" > "${hub}/demand.body"
+check_ephemeral
+expect "queued local_only=false test still uses spot slots" 1 \
+  "UNHEALTHY: 1 actions are queued, the oldest for 4" "while 16 slots are free"
+
+# 5. Strict validation of unapproved, tier-mismatched, unknown, and duplicate registrations.
+for case_spec in \
+  "unapproved-prefix-spot|unapproved spot worker connected: az-spot-3" \
+  "spot-missing-tier|invalid worker_tier None" \
+  "spot-local-tier|invalid worker_tier 'local'" \
+  "static-mislabelled-spot|Static worker empiricist has mismatched worker_tier 'spot'" \
+  "unknown-legacy-worker|unexpected worker connected: mystery-host" \
+  "duplicate-spot|Duplicate ephemeral worker registration: az-spot-1" \
+  "mismatched-spot-id|mismatched worker id"
+do
+  fixture_mode="${case_spec%%|*}"
+  want_msg="${case_spec#*|}"
+  reset_hub
+  write_fleet_fixture "$fixture_mode"
+  check_ephemeral
+  expect "reject ${fixture_mode}" 1 "UNHEALTHY:" "$want_msg"
+done
+
+# 6. Runtime rollback switch NL_HEALTH_EPHEMERAL_WORKERS_ENABLED=0 restores prior counting.
+reset_hub
+write_fleet_fixture plus-one-spot
+check_ephemeral NL_HEALTH_EPHEMERAL_WORKERS_ENABLED=0
+plus_one_total=$((static_count + 1))
+expect "rollback switch restores total worker count" 0 \
+  "healthy: ${plus_one_total}/${static_count} workers"
+
+# Configuration errors fail closed with exit status 2.
+reset_hub
+write_fleet_fixture legacy-static
+check_ephemeral NL_HEALTH_EPHEMERAL_WORKERS="empiricist"
+expect "overlapping static and ephemeral config fails closed" 2 "overlap"
+check_ephemeral NL_HEALTH_STATIC_WORKERS="" NL_HEALTH_EXPECTED_WORKERS=""
+expect "ephemeral list without static list fails closed" 2 "requires a non-empty NL_HEALTH_STATIC_WORKERS"
+check_ephemeral NL_HEALTH_EPHEMERAL_WORKERS_ENABLED="maybe"
+expect "invalid rollback switch fails closed" 2 "NL_HEALTH_EPHEMERAL_WORKERS_ENABLED must be 0 or 1"
+
+# Wrong OSFamily / slot drift via hub.env-rendered NL_HEALTH_EPHEMERAL_SPECS (without NL_FLEET_HOSTS_JSON).
+reset_hub
+write_fleet_fixture spot-wrong-os
+check_ephemeral NL_HEALTH_EPHEMERAL_SPECS="az-spot-1:linux-x86_64:16,az-spot-2:linux-x86_64:16"
+expect "wrong OSFamily spot worker via NL_HEALTH_EPHEMERAL_SPECS fails closed" 1 "mismatched OSFamily"
+reset_hub
+write_fleet_fixture spot-slot-drift
+check_ephemeral NL_HEALTH_EPHEMERAL_SPECS="az-spot-1:linux-x86_64:16,az-spot-2:linux-x86_64:16"
+expect "slot-drift spot worker via NL_HEALTH_EPHEMERAL_SPECS fails closed" 1 "Slot drift on ephemeral worker az-spot-1"
+reset_hub
+write_fleet_fixture legacy-static
+check_ephemeral NL_HEALTH_EPHEMERAL_SPECS="az-spot-1:bad-platform:16"
+expect "invalid NL_HEALTH_EPHEMERAL_SPECS fails closed" 1 "invalid static/ephemeral worker configuration"
+
+# Wrong OSFamily / slot drift with hosts.json specs (same fixtures as fleet_ready).
+eph_hosts="${tmp}/hosts-ephemeral.json"
+python3 -c '
+import json, sys
+doc = json.load(open(sys.argv[1]))
+doc["ephemeral_hosts"] = [
+    {"name": "az-spot-1", "platform": "linux-x86_64", "tier": "spot", "slots": 16},
+    {"name": "az-spot-2", "platform": "linux-x86_64", "tier": "spot", "slots": 16},
+]
+json.dump(doc, open(sys.argv[2], "w"))
+' "$hosts_json" "$eph_hosts"
+reset_hub
+write_fleet_fixture spot-wrong-os
+check_ephemeral NL_FLEET_HOSTS_JSON="$eph_hosts"
+expect "wrong OSFamily spot worker fails closed" 1 "mismatched OSFamily"
+reset_hub
+write_fleet_fixture spot-slot-drift
+check_ephemeral NL_FLEET_HOSTS_JSON="$eph_hosts"
+expect "slot-drift spot worker fails closed" 1 "Slot drift on ephemeral worker az-spot-1"
 
 if [[ "$failures" -ne 0 ]]; then
   echo "${failures} assertion(s) failed" >&2

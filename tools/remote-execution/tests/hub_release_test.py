@@ -203,6 +203,9 @@ class HubReleaseTests(unittest.TestCase):
             (SOURCE / "worker-slots-exporter.py").read_bytes()
         )
         (install_dir / "worker-slots-exporter.py").chmod(0o755)
+        (install_dir / "worker_identity.py").write_bytes(
+            (SOURCE / "worker_identity.py").read_bytes()
+        )
         alerts_file = self.root / "grafana/nativelink-hub.yaml"
         alerts_file.parent.mkdir(parents=True, exist_ok=True)
         alerts_file.write_text(alerts_content)
@@ -317,6 +320,7 @@ class HubReleaseTests(unittest.TestCase):
             "hub/hub.json5",
             "hub/hub.env",
             "hub/worker-slots-exporter.py",
+            "hub/worker_identity.py",
             "hub/nativelink-hub-alerts.yaml",
         ):
             self.assertIn(name, manifest["files"])

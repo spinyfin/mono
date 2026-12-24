@@ -1,15 +1,94 @@
 """Scheduler observations and draining for a single release transaction."""
 
 import json
+from pathlib import Path
 import subprocess
+import sys
 import time
 import urllib.parse
 import urllib.request
+
+from config import ephemeral_workers_enabled
+
+_IDENTITY_DIR = str(Path(__file__).resolve().parent.parent)
+if _IDENTITY_DIR not in sys.path:
+    sys.path.insert(0, _IDENTITY_DIR)
+from worker_identity import (  # noqa: E402
+    KIND_EPHEMERAL,
+    KIND_STATIC,
+    classify_worker,
+)
 
 # The controller forwards the client API to this loopback port on each worker.
 # Probes need only loopback access on a Mac; they do not introduce another
 # local-network privacy grant alongside the signed worker's grant.
 CLIENT_ENDPOINT = "http://127.0.0.1:19782"
+
+
+def partition_fleet_workers(workers, hosts, ephemeral_hosts=(), allow_ephemeral=None):
+    """Validate and partition scheduler workers into required static vs approved ephemeral sets.
+
+    Older static payloads (without worker_tier) and fork static payloads (worker_tier='local')
+    are accepted for declared static hosts only. Approved ephemeral workers require both an
+    explicitly configured name in ephemeral_hosts and worker_tier='spot' with matching worker id
+    and OSFamily; prefix or tier alone never classifies an unknown, mismatched, or duplicate
+    worker as optional.
+    """
+    enabled = ephemeral_workers_enabled() if allow_ephemeral is None else bool(allow_ephemeral)
+    expected_static = {h["name"]: h for h in hosts}
+    if len(expected_static) != len(hosts):
+        raise ValueError("Duplicate host in static hosts configuration")
+    approved_ephemeral = {}
+    if enabled and ephemeral_hosts:
+        for spec in ephemeral_hosts:
+            name = spec["name"]
+            if name in expected_static or name in approved_ephemeral:
+                raise ValueError(f"Duplicate or colliding ephemeral host: {name}")
+            if spec.get("tier") != "spot":
+                raise ValueError(f"Ephemeral host {name} must declare tier 'spot'")
+            approved_ephemeral[name] = spec
+
+    static_by_name = {}
+    ephemeral_by_name = {}
+    seen_static = set()
+    seen_ephemeral = set()
+    unexpected = []
+
+    for worker in workers:
+        result = classify_worker(
+            worker,
+            expected_static,
+            approved_ephemeral,
+            seen_static,
+            seen_ephemeral,
+            enabled=enabled,
+        )
+        if result.kind == KIND_EPHEMERAL:
+            ephemeral_by_name[result.host] = worker
+        elif result.kind == KIND_STATIC and result.host in expected_static:
+            if result.host in static_by_name:
+                all_actual = [(w.get("platform_properties") or {}).get("worker-host") for w in workers]
+                raise RuntimeError(
+                    f"Fleet inventory mismatch: expected={sorted(expected_static)}, connected={all_actual}"
+                )
+            static_by_name[result.host] = worker
+        else:
+            unexpected.append(result)
+
+    if unexpected:
+        first = unexpected[0]
+        if first.reason:
+            raise RuntimeError(first.reason)
+        all_actual = [(w.get("platform_properties") or {}).get("worker-host") for w in workers]
+        raise RuntimeError(
+            f"Fleet inventory mismatch: expected={sorted(expected_static)}, connected={all_actual}"
+        )
+    if set(static_by_name) != set(expected_static) or len(static_by_name) != len(expected_static):
+        all_actual = [(w.get("platform_properties") or {}).get("worker-host") for w in workers]
+        raise RuntimeError(
+            f"Fleet inventory mismatch: expected={sorted(expected_static)}, connected={all_actual}"
+        )
+    return {"static": static_by_name, "ephemeral": ephemeral_by_name}
 
 
 def registration_slots(host):

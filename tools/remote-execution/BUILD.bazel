@@ -24,6 +24,7 @@ filegroup(
         "nativelink/macos-worker-info.plist",
         "nativelink/worker-macos.json5",
         "nativelink/worker-slots-exporter.py",
+        "nativelink/worker_identity.py",
         "//tools/remote-execution/grafana:alerting/nativelink-hub.yaml",
     ],
     visibility = ["//tools/remote-execution/runbooks:__pkg__"],
@@ -67,6 +68,7 @@ sh_test(
         "nativelink/macos-worker-signing.md",
         "nativelink/verify-launchdaemon-network.py",
         "tests/developer_tools_test.py",
+        "tests/ephemeral_workers_test.py",
         "tests/hub_release_test.py",
         "tests/local_network_scan_test.py",
         "tests/local_network_test.py",
@@ -205,7 +207,11 @@ sh_test(
     name = "hub_health_test",
     size = "small",
     srcs = ["tests/hub_health_test.sh"],
-    data = ["nativelink/hub-health.sh"],
+    data = [
+        "nativelink/hub-health.sh",
+        "nativelink/release/hosts.json",
+        "nativelink/worker_identity.py",
+    ],
 )
 
 # The developer-side bound on a hub that goes silent mid-build: the same
@@ -230,7 +236,9 @@ sh_test(
     data = [
         "nativelink/hub.json5",
         "nativelink/hub-textfile-metrics.sh",
+        "nativelink/release/hosts.json",
         "nativelink/worker-slots-exporter.py",
+        "nativelink/worker_identity.py",
     ],
 )
 
@@ -293,8 +301,11 @@ sh_test(
         "nativelink/nativelink-macos-hub-health.service",
         "nativelink/nativelink-macos-hub-health.timer",
         "nativelink/nativelink-worker-slots-exporter.service",
+        "nativelink/release/hosts.json",
+        "nativelink/release/hub.json",
         "nativelink/worker-macos.json5",
         "nativelink/worker-slots-exporter.py",
+        "nativelink/worker_identity.py",
         "remote-status.sh",
         "//tools/remote-execution/grafana:alert_preview.py",
         "//tools/remote-execution/grafana:alerting/nativelink-hub.yaml",
@@ -313,6 +324,10 @@ sh_test(
 )
 
 exports_files(
-    ["nativelink/release/hosts.json"],
+    [
+        "nativelink/release/hosts.json",
+        "nativelink/worker-slots-exporter.py",
+        "nativelink/worker_identity.py",
+    ],
     visibility = ["//tools/remote-execution/prometheus:__pkg__"],
 )

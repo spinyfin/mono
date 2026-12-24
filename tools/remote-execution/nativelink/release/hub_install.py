@@ -25,6 +25,7 @@ import urllib.request
 from bundle import digest, verify
 import data_fs
 from config import (
+    ephemeral_workers_enabled,
     hub_config,
     hub_store_layout,
     inventory,
@@ -34,6 +35,15 @@ from config import (
 )
 from health import Scheduler
 from install import RESTORED_EXIT_CODE, RestoredAfterFailure, atomic, run, save
+
+_IDENTITY_DIR = str(Path(__file__).resolve().parent.parent)
+if _IDENTITY_DIR not in sys.path:
+    sys.path.insert(0, _IDENTITY_DIR)
+from worker_identity import (  # noqa: E402
+    KIND_EPHEMERAL,
+    KIND_STATIC,
+    classify_worker,
+)
 
 # The hub deploy committed and is healthy, but post-commit Grafana alert sync
 # failed. Distinct from RESTORED_EXIT_CODE: nothing is rolled back, and the
@@ -46,11 +56,20 @@ class AlertsSyncFailed(RuntimeError):
 
 
 HUB_MANAGED_FILES = ("nativelink", "hub.json5", "hub.env", "worker-slots-exporter.py")
+# Introduced after existing hubs; required in new bundles, optional in old snapshots.
+HUB_EXPORTER_LIBS = ("worker_identity.py",)
+HUB_INSTALL_FILES = HUB_MANAGED_FILES + HUB_EXPORTER_LIBS
 HUB_CORE_FILES = ("nativelink", "hub.json5", "hub.env")
 HUB_EXECUTABLE_FILES = frozenset(("nativelink", "worker-slots-exporter.py"))
 _UNIT_OWNED_NL_ENV_VARS = frozenset(("NL_LOG",))
 # Keys intentionally superseded by rendered hub.env that may be dropped on upgrade.
-_RETIRED_HUB_ENV_KEYS = frozenset(("NL_HUB_CAS_MAX_BYTES",))
+_RETIRED_HUB_ENV_KEYS = frozenset((
+    "NL_HUB_CAS_MAX_BYTES",
+    "NL_HEALTH_STATIC_WORKERS",
+    "NL_HEALTH_EPHEMERAL_WORKERS",
+    "NL_HEALTH_EPHEMERAL_SPECS",
+    "NL_HEALTH_EPHEMERAL_WORKERS_ENABLED",
+))
 
 # How long to wait for a started hub to answer /status with HTTP 200 (deploy and the
 # automatic/explicit rollback restart alike). The hub spends its start-up between
@@ -884,13 +903,15 @@ class HubInstallation:
         if manifest["platform"] != "linux-x86_64":
             raise RuntimeError(f"Hub requires linux-x86_64 bundle, got {manifest['platform']}")
         cand_dir = self._candidate_dir()
-        for name in HUB_MANAGED_FILES:
+        for name in HUB_INSTALL_FILES:
             path = cand_dir / name
             if not path.is_file() or path.is_symlink():
                 raise RuntimeError(f"Missing hub release artifact: hub/{name}")
         hub_json5_text = (cand_dir / "hub.json5").read_text()
-        hub_config(self.hub, hub_json5_text=hub_json5_text)
-        expected_env = render_hub_env(self.hub, hub_json5_text=hub_json5_text)
+        hub_config(self.hub, hub_json5_text=hub_json5_text, fleet=self.fleet)
+        expected_env = render_hub_env(
+            self.hub, hub_json5_text=hub_json5_text, fleet=self.fleet
+        )
         actual_env = (cand_dir / "hub.env").read_bytes()
         if actual_env != expected_env:
             raise RuntimeError("Bundle hub/hub.env does not match hub.json rendering")
@@ -924,7 +945,7 @@ class HubInstallation:
             print(f"-installed: {inst_ver} (sha256={inst_sha})", flush=True)
             print(f"+candidate: {cand_ver} (sha256={cand_sha})", flush=True)
 
-        for name in ("hub.json5", "hub.env", "worker-slots-exporter.py"):
+        for name in ("hub.json5", "hub.env", "worker-slots-exporter.py", "worker_identity.py"):
             installed = self.root / name
             old_text = installed.read_text() if installed.is_file() else None
             self._print_file_diff(name, old_text, (cand_dir / name).read_text(), f"installed:{installed}")
@@ -1010,6 +1031,12 @@ class HubInstallation:
             dst = directory / name
             shutil.copy2(src, dst)
             files[name] = digest(dst)
+        for name in HUB_EXPORTER_LIBS:
+            src = self.root / name
+            if src.is_file() and not src.is_symlink():
+                dst = directory / name
+                shutil.copy2(src, dst)
+                files[name] = digest(dst)
         return {
             "directory": str(directory),
             "version": self.state.get("version", "imported"),
@@ -1025,8 +1052,11 @@ class HubInstallation:
             or not directory.is_dir()
         ):
             raise RuntimeError("Invalid hub rollback snapshot directory")
-        expected = set(HUB_MANAGED_FILES)
-        if set(record["files"]) != expected or {p.name for p in directory.iterdir()} != expected:
+        expected_core = set(HUB_MANAGED_FILES)
+        allowed = expected_core | set(HUB_EXPORTER_LIBS)
+        recorded = set(record["files"])
+        on_disk = {p.name for p in directory.iterdir()}
+        if not expected_core <= recorded or recorded != on_disk or not recorded <= allowed:
             raise RuntimeError("Incomplete or unexpected hub rollback snapshot files")
         for name, checksum in record["files"].items():
             path = directory / name
@@ -1035,9 +1065,11 @@ class HubInstallation:
         return directory
 
     def write_installation(self, directory):
-        for name in HUB_MANAGED_FILES:
+        for name in HUB_INSTALL_FILES:
             src = Path(directory) / name
             if not src.is_file() or src.is_symlink():
+                if name in HUB_EXPORTER_LIBS:
+                    continue
                 raise RuntimeError(f"Missing hub file to install: {name}")
             mode = 0o755 if name in HUB_EXECUTABLE_FILES else 0o644
             dst = self.root / name
@@ -1067,10 +1099,46 @@ class HubInstallation:
                 removed.append(str(target))
         return removed
 
+    def _approved_ephemeral_specs(self):
+        if not ephemeral_workers_enabled(hub=self.hub):
+            return {}
+        return {h["name"]: h for h in (self.fleet or {}).get("ephemeral_hosts", [])}
+
+    def _static_specs(self):
+        return {h["name"]: h for h in (self.fleet or {}).get("hosts", [])}
+
+    def _classify_connected_workers(self, workers):
+        """Partition scheduler workers; optional-worker anomalies are logged and excluded."""
+        enabled = ephemeral_workers_enabled(hub=self.hub)
+        static_specs = self._static_specs()
+        ephemeral_specs = self._approved_ephemeral_specs()
+        seen_static = set()
+        seen_ephemeral = set()
+        static_workers = []
+        for worker in workers:
+            result = classify_worker(
+                worker,
+                static_specs,
+                ephemeral_specs,
+                seen_static,
+                seen_ephemeral,
+                enabled=enabled,
+            )
+            if result.kind == KIND_EPHEMERAL:
+                continue
+            if result.kind == KIND_STATIC:
+                static_workers.append(worker)
+                continue
+            print(
+                f"WARNING: ignoring optional/invalid worker during hub worker wait: {result.reason}",
+                flush=True,
+            )
+        return static_workers
+
     def _connected_host_names(self):
         workers = self.scheduler.workers()
         names = set()
-        for worker in workers:
+        for worker in self._classify_connected_workers(workers):
             host = (worker.get("platform_properties") or {}).get("worker-host")
             if host:
                 names.add(host)
@@ -1154,9 +1222,12 @@ class HubInstallation:
                 w for w in workers
                 if not w.get("is_paused") and not w.get("is_draining")
             ]
+            static_active = [
+                w for w in self._classify_connected_workers(active_workers)
+            ]
             connected = {
                 (w.get("platform_properties") or {}).get("worker-host")
-                for w in active_workers
+                for w in static_active
             }
             connected.discard(None)
             last_connected = connected
@@ -1165,7 +1236,7 @@ class HubInstallation:
                     f"Verified hub /status 200 and {len(connected)} re-registered worker(s)",
                     flush=True,
                 )
-                return active_workers
+                return static_active
             if self._monotonic() >= workers_deadline:
                 missing = sorted(expected_hosts - last_connected)
                 raise RuntimeError(
@@ -1358,30 +1429,40 @@ class HubInstallation:
         cand_dir = self._candidate_dir()
 
         if self._core_already_running_candidate(cand_dir, retirements):
-            exporter_src = cand_dir / "worker-slots-exporter.py"
-            exporter_dst = self.root / "worker-slots-exporter.py"
-            exporter_changed = (
-                not exporter_dst.is_file()
-                or exporter_dst.is_symlink()
-                or digest(exporter_dst) != digest(exporter_src)
-            )
-            if exporter_changed:
-                old_exporter = exporter_dst.read_bytes() if exporter_dst.is_file() else None
-                try:
-                    atomic(exporter_dst, exporter_src.read_bytes(), 0o755)
-                    if digest(exporter_dst) != digest(exporter_src):
-                        raise RuntimeError("Installed hub exporter checksum mismatch")
+            exporter_changed = False
+            previous = {}
+            try:
+                for name in ("worker-slots-exporter.py",) + HUB_EXPORTER_LIBS:
+                    src = cand_dir / name
+                    dst = self.root / name
+                    mode = 0o755 if name in HUB_EXECUTABLE_FILES else 0o644
+                    if (
+                        not dst.is_file()
+                        or dst.is_symlink()
+                        or digest(dst) != digest(src)
+                    ):
+                        exporter_changed = True
+                    if dst.is_file() and not dst.is_symlink():
+                        previous[name] = (dst.read_bytes(), stat.S_IMODE(dst.stat().st_mode))
+                    atomic(dst, src.read_bytes(), mode)
+                    if digest(dst) != digest(src):
+                        raise RuntimeError(f"Installed hub file checksum mismatch: {name}")
+                if exporter_changed:
                     self.runtime.restart_exporter()
-                except BaseException:
-                    if old_exporter is not None:
-                        atomic(exporter_dst, old_exporter, 0o755)
-                        try:
-                            self.runtime.restart_exporter()
-                        except Exception:
-                            pass
-                    raise
-            elif not self.runtime.exporter_active():
-                self.runtime.restart_exporter()
+                elif not self.runtime.exporter_active():
+                    self.runtime.restart_exporter()
+            except BaseException:
+                for name, (payload, mode) in previous.items():
+                    try:
+                        atomic(self.root / name, payload, mode)
+                    except Exception:
+                        pass
+                if previous:
+                    try:
+                        self.runtime.restart_exporter()
+                    except Exception:
+                        pass
+                raise
             pid = self.runtime.main_pid()
             self._verify_hub_up_and_workers(expected_hosts, pid)
             build_number, commit = _parse_build_number(manifest["version"])
@@ -1644,8 +1725,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     release = args.release.resolve()
-    hub_cfg = hub_config(release / "hub.json", hub_json5_text=(release / "hub/hub.json5").read_text())
     fleet = inventory(release / "hosts.json")
+    hub_cfg = hub_config(
+        release / "hub.json",
+        hub_json5_text=(release / "hub/hub.json5").read_text(),
+        fleet=fleet,
+    )
     if (
         socket.gethostname().split(".")[0] != hub_cfg["host"]
         or platform.system() != "Linux"
