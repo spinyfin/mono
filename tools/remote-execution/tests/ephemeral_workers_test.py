@@ -522,25 +522,31 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
             (SOURCE / "worker_identity.py").read_bytes()
         )
 
-        # Put az-spot-1 FIRST in workers list before non-headcrash static Linux worker
-        # to prove _run_health_probes skips az-spot-1 and picks a static Linux worker,
-        # and drop az-spot-1 after hub restart to prove Spot eviction does not fail hub deploy.
+        # Put horza FIRST in workers list before non-headcrash static Linux worker
+        # to prove _run_health_probes skips horza and picks a static Linux worker,
+        # and drop horza after hub restart to prove Spot eviction does not fail hub deploy.
         empiricist = next(h for h in fleet["hosts"] if h["name"] == "empiricist")
         anaplian = next(h for h in fleet["hosts"] if h["name"] == "anaplian")
-        spot1 = self._spot_row("az-spot-1", slots=16, idx=401)
-        static_subset = [self._static_row(empiricist, idx=1), self._static_row(anaplian, idx=2)]
+        # The hub admits only Spot workers that hub.json5 names in spot_hosts.
+        spot1 = self._spot_row("horza", slots=16, idx=401)
+        static_subset = [
+            self._static_row(empiricist, idx=1, tier="local"),
+            self._static_row(anaplian, idx=2, tier="local"),
+        ]
+        for row in static_subset:
+            row["platform_properties"]["local_only"] = "1"
         current_workers = [spot1, *static_subset]
 
         runtime = FakeHubRuntime(install_dir, alerts_file=alerts_file)
-        # Keep az-spot-1 connected immediately after start for probe selection, then
+        # Keep horza connected immediately after start for probe selection, then
         # simulate Spot eviction before watch-window completion check.
         scheduler = Mock()
         call_count = {"n": 0}
 
         def workers_after_restart():
             call_count["n"] += 1
-            # Preflight (1), post-start re-registration (2) see az-spot-1 + static;
-            # post-watch check (3+) sees only static workers (az-spot-1 evicted).
+            # Preflight (1), post-start re-registration (2) see horza + static;
+            # post-watch check (3+) sees only static workers (horza evicted).
             if call_count["n"] <= 2:
                 return copy.deepcopy(current_workers)
             return copy.deepcopy(static_subset)
@@ -573,7 +579,7 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
 
         probed_hosts = {cmd[2] for cmd in probed}
         self.assertEqual(probed_hosts, {"empiricist", "anaplian"})
-        self.assertNotIn("az-spot-1", probed_hosts)
+        self.assertNotIn("horza", probed_hosts)
 
         # Now retire ephemeral_hosts back to inert production fleet and confirm preflight
         # allows dropping NL_HEALTH_STATIC_WORKERS, NL_HEALTH_EPHEMERAL_WORKERS, and
