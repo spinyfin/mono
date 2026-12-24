@@ -239,6 +239,16 @@ impl WorkDb {
         Ok(())
     }
 
+    /// Drop the heads recorded for `execution_id`, so its delivery is read
+    /// from the head its completion verified.
+    pub fn forget_draft_pr_published_heads(&self, execution_id: &str) -> Result<()> {
+        self.connect()?.execute(
+            "DELETE FROM pr_draft_published_heads WHERE execution_id = ?1",
+            params![execution_id],
+        )?;
+        Ok(())
+    }
+
     /// Unpublished owned drafts, and PRs of items with an unused intent. Items
     /// that are finished, archived, deleted or bound to another PR are no
     /// longer watched.

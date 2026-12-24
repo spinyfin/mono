@@ -926,6 +926,51 @@ async fn default_cube_pr_create_output_announces_the_published_head() {
     );
 }
 
+/// A push whose output loses the head must not leave the run's earlier
+/// published head standing as what it delivered.
+#[tokio::test]
+async fn a_push_with_no_readable_head_delivers_the_head_verified_at_completion() {
+    let (server_state, _dir) = test_server_state();
+    let (execution_id, chore_id) = spawned_source_capture_worker(&server_state);
+    let first = "a".repeat(40);
+    let verified = "b".repeat(40);
+    let push = |command: &str, stdout: String| {
+        boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+            WorkerEvent::PostToolUse {
+                session_id: "claude-sess-1".into(),
+                tool_name: "Bash".into(),
+                tool_input: serde_json::json!({ "command": command }),
+                tool_response: serde_json::json!({ "stdout": stdout }),
+            },
+            Some(execution_id.clone()),
+            None,
+        )
+    };
+    let create = push(
+        "cube pr create --branch b --title t --body-file f",
+        format!("{SOURCE_CAPTURE_PR_URL}\nhead {first}\n"),
+    );
+    dispatch_worker_event_fanout(&server_state, &create).await;
+    let update = push("cube pr update --branch b | tail -1", "done\n".to_owned());
+    dispatch_worker_event_fanout(&server_state, &update).await;
+
+    server_state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed', run_done_outcome = 'delivered', pr_head_after = ?2 \
+             WHERE id = ?1",
+            [&execution_id, &verified],
+        )
+        .unwrap();
+    let producers = server_state
+        .work_db
+        .draft_pr_producers(SOURCE_CAPTURE_PR_URL, &chore_id, true)
+        .unwrap();
+    assert_eq!(producers.delivered_head, Some(verified));
+}
+
 /// Follow-up create output cites the origin PR before the new URL. The
 /// deployed two-line `{url}\nhead {sha}` form must still announce the new
 /// PR's SHA before `boss propose pr-created` binds the work item.

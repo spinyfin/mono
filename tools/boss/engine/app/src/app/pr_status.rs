@@ -224,13 +224,15 @@ fn draft_creation_policy(server_state: &ServerState, work_db: &WorkDb, effective
 
 /// Record the head Cube says this run published, and take ownership of a draft
 /// it says it just opened. `candidate_urls` are the
-/// command's PR URLs that passed the product-repository gate.
+/// command's PR URLs that passed the product-repository gate. A draft with no
+/// recorded intent is left for a person when `default_manual` is set.
 pub fn record_draft_creation(
     work_db: &WorkDb,
     execution_id: &str,
     command: &str,
     output: &str,
     candidate_urls: &[String],
+    default_manual: bool,
 ) {
     if !boss_engine_completion::pr_url_capture::is_pr_url_finalization_command_str(command) {
         return;
@@ -250,7 +252,7 @@ pub fn record_draft_creation(
     }
     let record = || -> anyhow::Result<()> {
         let work_item_id = work_db.get_execution(execution_id)?.work_item_id;
-        let manual = work_db.draft_pr_intent(&work_item_id)?.unwrap_or(false);
+        let manual = work_db.draft_pr_intent(&work_item_id)?.unwrap_or(default_manual);
         work_db.record_draft_pr_created(&url, &work_item_id, manual)?;
         work_db.clear_draft_pr_intent(&work_item_id)
     };
@@ -755,6 +757,17 @@ pub fn announce_from_publication_output(
     let url = url?;
     observations.announce_head(url, &published.sha);
     Some(published.sha)
+}
+
+/// A push can move the PR head without printing a head that can be read, so
+/// what this run published earlier no longer stands.
+/// [`record_draft_creation`] records it again from output that names one.
+pub fn forget_superseded_publication(work_db: &WorkDb, execution_id: &str, command: &str) {
+    if boss_engine_completion::pr_url_capture::is_revision_push_command_str(command)
+        && let Err(err) = work_db.forget_draft_pr_published_heads(execution_id)
+    {
+        tracing::warn!(execution_id, ?err, "failed to forget the superseded PR head");
+    }
 }
 
 pub fn invalidate_unverified_push(

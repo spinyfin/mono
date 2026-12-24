@@ -1447,6 +1447,21 @@ pub(super) async fn handle_trunk_queue_merge(
                     .await;
                     return;
                 }
+                Some(active)
+                    if active.pr_url == pr_url
+                        && active.last_trunk_state.as_deref()
+                            == Some(boss_work_db::TRUNK_INTENT_AWAITING_PUBLICATION) =>
+                {
+                    // Pressing Merge again on a parked draft accepts its
+                    // current head and restarts a stopped publication.
+                    if hold_trunk_merge_for_draft(&work_db, &work_item_id, &pr_url, &active.id) {
+                        server_state
+                            .event_bus
+                            .publish(Event::PrReconcileRequested { pr_url: pr_url.clone() });
+                    }
+                    reply_duplicate_trunk_merge_click(&sink, &request_id, work_item_id, pr_url, active);
+                    return;
+                }
                 Some(active) => {
                     // Duplicate click: an intent is already active for this
                     // work item. Never re-submit — repeatedly POSTing the same
