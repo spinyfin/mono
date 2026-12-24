@@ -823,11 +823,11 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
-            if name == boss_feature_flags::BEDROCK_REQUEST_CONFIRMED_CREDITING_FLAG {
-                if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
+            if name == boss_feature_flags::BEDROCK_REQUEST_CONFIRMED_CREDITING_FLAG
+                && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
             }
             if name == boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG {
                 if let Err(err) = server_state.work_db.set_bedrock_adaptive_concurrency(enabled) {
@@ -1303,11 +1303,11 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
-            if name == boss_feature_flags::BEDROCK_REQUEST_CONFIRMED_CREDITING_FLAG {
-                if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
+            if name == boss_feature_flags::BEDROCK_REQUEST_CONFIRMED_CREDITING_FLAG
+                && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
             }
             if name == boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG {
                 if let Err(err) = server_state.work_db.set_bedrock_adaptive_concurrency(enabled) {
