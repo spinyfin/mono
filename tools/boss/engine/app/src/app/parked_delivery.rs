@@ -69,7 +69,7 @@ fn confirm_turn_start(
                 && server
                     .requeue_for_pane_provider_limit(&write.run_id, driver.as_ref(), pane_tail)
                     .await
-                    .is_some()
+                    .is_some_and(|dialog| dialog.requeued)
             {
                 return;
             }

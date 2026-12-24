@@ -1445,6 +1445,11 @@ pub trait ProbeQueuer: Send + Sync {
     /// it happened and why. A discard that leaves the probe reading `queued`
     /// is the silent-drop defect this parameter exists to prevent.
     fn clear_pending_probes(&self, run_id: &str, reason: &str);
+
+    /// Settle pending and in-flight engine-originated probes as `Dropped`
+    /// right before tearing down a provider-limited run so pane release does
+    /// not file spurious undelivered-probe attention items.
+    fn drop_engine_probes_for_provider_limit(&self, _run_id: &str, _detail: &str) {}
 }
 
 /// Whether the most recent nudge reached the worker. See

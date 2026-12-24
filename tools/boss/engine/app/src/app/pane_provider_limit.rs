@@ -8,6 +8,7 @@ use super::*;
 pub struct ProviderLimitDialogOnScreen {
     pub driver: String,
     pub provider_message: String,
+    pub requeued: bool,
 }
 
 impl ProviderLimitDialogOnScreen {
@@ -20,9 +21,14 @@ impl ProviderLimitDialogOnScreen {
 
 impl std::fmt::Display for ProviderLimitDialogOnScreen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let outcome = if self.requeued {
+            "execution requeued"
+        } else {
+            "execution requeue failed"
+        };
         write!(
             f,
-            "{} pane input refused because {} is stopped on a provider usage-limit dialog ({}); execution requeued",
+            "{} pane input refused because {} is stopped on a provider usage-limit dialog ({}); {outcome}",
             Self::PREFIX,
             self.driver,
             self.provider_message,
@@ -31,6 +37,12 @@ impl std::fmt::Display for ProviderLimitDialogOnScreen {
 }
 
 impl std::error::Error for ProviderLimitDialogOnScreen {}
+
+enum ProviderLimitRequeueAttempt {
+    Skipped,
+    Requeued { driver_slug: String },
+    Failed { driver_slug: String },
+}
 
 impl ServerState {
     fn driver_slug_for_pane_limit(&self, run_id: &str, driver: &dyn boss_engine_driver::AgentDriver) -> String {
@@ -42,21 +54,80 @@ impl ServerState {
             .unwrap_or_else(|| driver.descriptor().name.to_owned())
     }
 
-    /// Settle pending and in-flight engine-originated probes (`AutoNudge`,
-    /// `HungWait`, `Declaration`, `WaitResume`) as `Dropped` before tearing
-    /// down a provider-limited run so `release_worker_pane` does not file
-    /// spurious undelivered-probe attention items for engine nudges.
-    fn drop_engine_probes_for_provider_limit(&self, run_id: &str, detail: &str) {
+    /// Settle pending and in-flight engine-originated probes
+    /// ([`ProbeOrigin::is_engine_originated`], i.e. everything except
+    /// `Requested`: `AutoNudge`, `HungWait`, `Declaration`, `WaitResume`,
+    /// `ProjectPlanReview`, and `TaskUpdate`) as `Dropped` right before
+    /// tearing down a provider-limited run so `release_worker_pane` does not
+    /// file spurious undelivered-probe attention items.
+    pub(super) fn drop_engine_probes_for_provider_limit(&self, run_id: &str, detail: &str) {
         self.drain_pending_probes_matching(run_id, ProbeDeliveryState::Dropped, detail, |probe| {
-            probe.origin != ProbeOrigin::Requested
+            probe.origin.is_engine_originated()
         });
         if let Some(in_flight_id) = self.in_flight_probe_id(run_id)
             && self
                 .probe_record(&in_flight_id)
-                .is_some_and(|record| record.origin != ProbeOrigin::Requested)
+                .is_some_and(|record| record.origin.is_engine_originated())
         {
             self.take_in_flight_probe_if(run_id, &in_flight_id, |_| true);
             self.set_probe_lifecycle_detail(&in_flight_id, ProbeDeliveryState::Dropped, Some(detail.to_owned()));
+        }
+    }
+
+    async fn attempt_provider_limit_requeue(
+        &self,
+        run_id: &str,
+        driver: &dyn boss_engine_driver::AgentDriver,
+        signal: boss_engine_driver::ProviderLimitSignal,
+        now: i64,
+        trigger: &str,
+    ) -> ProviderLimitRequeueAttempt {
+        let driver_slug = self.driver_slug_for_pane_limit(run_id, driver);
+        if self
+            .work_db
+            .provider_limit_suppressed(&driver_slug, &signal)
+            .unwrap_or(false)
+        {
+            return ProviderLimitRequeueAttempt::Skipped;
+        }
+        let provider_message = signal.provider_message.clone();
+        match self
+            .completion_handler
+            .try_requeue_live_provider_limited(run_id, &driver_slug, signal, now)
+            .await
+        {
+            None => ProviderLimitRequeueAttempt::Skipped,
+            Some(boss_engine_completion::StopOutcome::DbError) => {
+                tracing::error!(
+                    run_id,
+                    driver = %driver_slug,
+                    provider_message = %provider_message,
+                    trigger,
+                    "failed to requeue provider-limited execution; keeping probes pending for retry",
+                );
+                ProviderLimitRequeueAttempt::Failed { driver_slug }
+            }
+            Some(boss_engine_completion::StopOutcome::AlreadyTerminal) => {
+                tracing::debug!(
+                    run_id,
+                    driver = %driver_slug,
+                    provider_message = %provider_message,
+                    trigger,
+                    "execution already terminal before provider-limit requeue",
+                );
+                ProviderLimitRequeueAttempt::Skipped
+            }
+            Some(outcome) => {
+                tracing::warn!(
+                    run_id,
+                    driver = %driver_slug,
+                    provider_message = %provider_message,
+                    trigger,
+                    ?outcome,
+                    "classified run as stopped by a provider limit and requeued",
+                );
+                ProviderLimitRequeueAttempt::Requeued { driver_slug }
+            }
         }
     }
 
@@ -85,8 +156,9 @@ impl ServerState {
     }
 
     /// When `pane_text` shows an active provider quota-exhaustion dialog for
-    /// `driver`, settle engine probes cleanly and requeue `run_id` through
-    /// [`boss_engine_completion::WorkerCompletionHandler::try_requeue_live_provider_limited`].
+    /// `driver`, requeue `run_id` through
+    /// [`boss_engine_completion::WorkerCompletionHandler::try_requeue_live_provider_limited`]
+    /// and refuse pane input.
     pub(super) async fn requeue_for_pane_provider_limit(
         &self,
         run_id: &str,
@@ -105,32 +177,23 @@ impl ServerState {
         if signal.worker_error_class(now) != boss_engine_driver::WorkerErrorClass::QuotaExhausted {
             return None;
         }
-        let driver_slug = self.driver_slug_for_pane_limit(run_id, driver);
-        if self
-            .work_db
-            .provider_limit_suppressed(&driver_slug, &signal)
-            .unwrap_or(false)
+        let provider_message = signal.provider_message.clone();
+        match self
+            .attempt_provider_limit_requeue(run_id, driver, signal, now, "pane usage-limit dialog")
+            .await
         {
-            return None;
+            ProviderLimitRequeueAttempt::Skipped => None,
+            ProviderLimitRequeueAttempt::Requeued { driver_slug } => Some(ProviderLimitDialogOnScreen {
+                driver: driver_slug,
+                provider_message,
+                requeued: true,
+            }),
+            ProviderLimitRequeueAttempt::Failed { driver_slug } => Some(ProviderLimitDialogOnScreen {
+                driver: driver_slug,
+                provider_message,
+                requeued: false,
+            }),
         }
-        let dialog = ProviderLimitDialogOnScreen {
-            driver: driver_slug.clone(),
-            provider_message: signal.provider_message.clone(),
-        };
-        let detail = dialog.to_string();
-        self.drop_engine_probes_for_provider_limit(run_id, &detail);
-        let outcome = self
-            .completion_handler
-            .try_requeue_live_provider_limited(run_id, &driver_slug, signal, now)
-            .await?;
-        tracing::warn!(
-            run_id,
-            driver = %driver_slug,
-            provider_message = %dialog.provider_message,
-            ?outcome,
-            "worker pane shows provider usage-limit dialog; classified run as stopped by a provider limit and requeued",
-        );
-        Some(dialog)
     }
 
     /// Pre-keystroke guard for drivers whose usage-limit dialog stays live in
@@ -207,29 +270,86 @@ impl ServerState {
             }
             None => return false,
         };
-        let driver_slug = self.driver_slug_for_pane_limit(run_id, driver.as_ref());
-        if self
-            .work_db
-            .provider_limit_suppressed(&driver_slug, &signal)
-            .unwrap_or(false)
-        {
-            return false;
-        }
-        let detail = format!(
-            "{} StopFailure reported provider usage limit ({}); execution requeued",
-            driver_slug, signal.provider_message
+        matches!(
+            self.attempt_provider_limit_requeue(run_id, driver.as_ref(), signal, now, "Grok StopFailure hook")
+                .await,
+            ProviderLimitRequeueAttempt::Requeued { .. }
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::test_server_state;
+    use boss_engine_driver::{AgentDriver, GrokDriver};
+
+    const WEEKLY_LIMIT_PANE: &str = "\
+        Worked for 12m\n\
+        ╭──────────────────────────────────────────────╮\n\
+        │ You hit your weekly limit                    │\n\
+        │ 1 (●) Buy more credits                       │\n\
+        │ 2 (○) Try again                              │\n\
+        ╰──────────────────────────────────────────────╯\n\
+        Shift+Tab:mode  │  Ctrl+.:shortcuts\n";
+
+    #[tokio::test]
+    async fn db_error_reports_requeue_failure_keeps_probes_and_lets_stop_failure_continue() {
+        let (state, _dir) = test_server_state();
+        let missing_run_id = "exec-missing-for-db-error";
+        let grok = GrokDriver::default();
+        let probe_id = state.queue_engine_probe(
+            missing_run_id.to_owned(),
+            "wait check".to_owned(),
+            ProbeOrigin::HungWait,
         );
-        self.drop_engine_probes_for_provider_limit(run_id, &detail);
-        let outcome = self
-            .completion_handler
-            .try_requeue_live_provider_limited(run_id, &driver_slug, signal, now)
-            .await;
-        tracing::warn!(
-            run_id,
-            driver = %driver_slug,
-            ?outcome,
-            "Grok StopFailure reported provider quota exhaustion; requeued execution",
+
+        // Pane dialog path: still refuses input, reports failure truthfully,
+        // and leaves the pending probe queued for retry.
+        let dialog = state
+            .requeue_for_pane_provider_limit(missing_run_id, &grok, WEEKLY_LIMIT_PANE)
+            .await
+            .expect("dialog refusal must still be returned on DbError");
+        assert!(!dialog.requeued);
+        let rendered = dialog.to_string();
+        assert!(
+            rendered.contains("execution requeue failed"),
+            "expected truthful failure message, got: {rendered}"
         );
-        outcome.is_some()
+        assert!(
+            !rendered.contains("execution requeued"),
+            "must not claim requeue succeeded on DbError: {rendered}"
+        );
+        assert_ne!(
+            state.probe_lifecycle_state(&probe_id),
+            Some(ProbeDeliveryState::Dropped),
+            "pending engine probe must not be dropped when requeue fails"
+        );
+
+        // StopFailure path: returns false so event fan-out continues.
+        let event = grok
+            .normalize_progress_event(&serde_json::json!({
+                "hookEventName": "stop_failure",
+                "sessionId": "grok-sess",
+                "error": "rate_limit",
+                "errorDetails": "You hit your weekly limit.",
+            }))
+            .unwrap();
+        let incoming = boss_engine_runtime::events_socket::IncomingHookEvent::resolve(
+            &grok,
+            event,
+            Some(missing_run_id.to_owned()),
+            None,
+            None,
+        );
+        assert!(
+            !state.requeue_on_grok_stop_failure_if_provider_limited(&incoming).await,
+            "StopFailure must return false on DbError so event fan-out continues"
+        );
+        assert_ne!(
+            state.probe_lifecycle_state(&probe_id),
+            Some(ProbeDeliveryState::Dropped),
+            "pending engine probe must remain untouched after failed StopFailure requeue"
+        );
     }
 }

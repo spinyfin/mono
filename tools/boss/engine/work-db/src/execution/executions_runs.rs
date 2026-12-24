@@ -78,6 +78,7 @@ struct ProviderLimitResume<'a> {
     signal: &'a boss_engine_driver::ProviderLimitSignal,
     now: i64,
     observe_kiro_concurrency: bool,
+    record_driver_exhaustion: bool,
 }
 
 impl ProviderLimitRequeue {
@@ -633,7 +634,7 @@ impl WorkDb {
         now: i64,
         reason: &str,
     ) -> Result<ProviderLimitRequeue> {
-        self.requeue_provider_limit_inner(execution_id, driver, signal, now, reason, true)
+        self.requeue_provider_limit_inner(execution_id, driver, signal, now, reason, true, true)
     }
 
     /// Same as [`Self::requeue_provider_limit`], but the Kiro cap for this
@@ -646,7 +647,22 @@ impl WorkDb {
         now: i64,
         reason: &str,
     ) -> Result<ProviderLimitRequeue> {
-        self.requeue_provider_limit_inner(execution_id, driver, signal, now, reason, false)
+        self.requeue_provider_limit_inner(execution_id, driver, signal, now, reason, false, true)
+    }
+
+    /// Requeue a run stopped because an existing quota hold already excludes
+    /// `driver`, preserving the existing exhaustion entry (e.g. a `QuotaRead`
+    /// hold that a later healthy snapshot can clear) and keeping the
+    /// successor's quota dispatch-wait reason.
+    pub fn requeue_provider_limit_from_existing_hold(
+        &self,
+        execution_id: &str,
+        driver: &str,
+        signal: &boss_engine_driver::ProviderLimitSignal,
+        now: i64,
+        reason: &str,
+    ) -> Result<ProviderLimitRequeue> {
+        self.requeue_provider_limit_inner(execution_id, driver, signal, now, reason, false, false)
     }
 
     fn requeue_provider_limit_inner(
@@ -657,6 +673,7 @@ impl WorkDb {
         now: i64,
         reason: &str,
         observe_kiro_concurrency: bool,
+        record_driver_exhaustion: bool,
     ) -> Result<ProviderLimitRequeue> {
         self.resume_execution_with_limit(
             execution_id,
@@ -668,6 +685,7 @@ impl WorkDb {
                 signal,
                 now,
                 observe_kiro_concurrency,
+                record_driver_exhaustion,
             }),
         )
     }
@@ -708,7 +726,9 @@ impl WorkDb {
                 new_count = new_count.saturating_add(1);
             }
             if signal.worker_error_class(now) == boss_engine_driver::WorkerErrorClass::QuotaExhausted {
-                crate::driver_exhaustion::record_exhaustion(&tx, driver, dead_execution_id, signal, now)?;
+                if provider.record_driver_exhaustion {
+                    crate::driver_exhaustion::record_exhaustion(&tx, driver, dead_execution_id, signal, now)?;
+                }
                 source = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA;
             } else {
                 crate::driver_exhaustion::clear_own_probe(&tx, driver, dead_execution_id)?;

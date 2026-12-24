@@ -396,3 +396,71 @@ async fn grok_ordinary_delivery_failure_with_quota_available_and_scrollback_ment
         "nudge breaker attention must be filed on genuine delivery failure",
     );
 }
+
+#[tokio::test]
+async fn kill_switch_off_leaves_grok_pane_dialog_on_ordinary_nudge_path() {
+    let (state, _dir) = test_grok_server();
+    state
+        .feature_flags
+        .set(boss_feature_flags::PROVIDER_LIMIT_PANE_AND_NUDGE_REQUEUE_FLAG, false)
+        .unwrap();
+    let (_ws, work_item_id, run_id, runner) =
+        spawn_unpinned_grok_worker(&state, false, true, GROK_WEEKLY_LIMIT_PANE).await;
+
+    dispatch_worker_event_fanout(&state, &grok_stop_event(&run_id)).await;
+
+    assert!(
+        runner.wrote_text(),
+        "with kill switch off, ordinary parked-nudge delivery must run"
+    );
+    let exec = state.work_db.get_execution(&run_id).unwrap();
+    assert_ne!(exec.status, ExecutionStatus::Orphaned);
+    assert!(
+        state
+            .work_db
+            .list_ready_executions()
+            .unwrap()
+            .into_iter()
+            .all(|e| e.work_item_id != work_item_id),
+        "with kill switch off, pane dialog must not requeue"
+    );
+}
+
+#[tokio::test]
+async fn kill_switch_off_leaves_grok_stop_failure_on_ordinary_event_path() {
+    let (state, _dir) = test_grok_server();
+    state
+        .feature_flags
+        .set(boss_feature_flags::PROVIDER_LIMIT_PANE_AND_NUDGE_REQUEUE_FLAG, false)
+        .unwrap();
+    let (_ws, work_item_id, run_id, _runner) = spawn_unpinned_grok_worker(&state, true, true, "").await;
+
+    let grok = GrokDriver::default();
+    let event = grok
+        .normalize_progress_event(&serde_json::json!({
+            "hookEventName": "stop_failure",
+            "sessionId": "grok-sess",
+            "error": "rate_limit",
+            "errorDetails": "You hit your weekly limit.",
+        }))
+        .unwrap();
+    let incoming =
+        boss_engine_runtime::events_socket::IncomingHookEvent::resolve(&grok, event, Some(run_id.clone()), None, None);
+    dispatch_worker_event_fanout(&state, &incoming).await;
+
+    let exec = state.work_db.get_execution(&run_id).unwrap();
+    assert!(
+        exec.status.is_live(),
+        "with kill switch off, StopFailure must not requeue execution (got {:?})",
+        exec.status
+    );
+    assert!(
+        state
+            .work_db
+            .list_ready_executions()
+            .unwrap()
+            .into_iter()
+            .all(|e| e.work_item_id != work_item_id),
+        "with kill switch off, StopFailure must not create a ready successor"
+    );
+}

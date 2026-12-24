@@ -16,21 +16,22 @@
 //! > (503/529) fold into `rate_limit` as in Claude, and `billing_error` is
 //! > never emitted (no signal).
 //!
-//! `StopFailure` itself is not a channel this classifier reads from — it is
-//! documented but never observed firing in practice, so it must not be
-//! relied on. Consequently Grok has no fatal-path error source:
-//! `extract_error_from_transcript` returns `None` (the ACP stream carries no
-//! error record), `last_error_lines` keeps its `None` default (no private
-//! error log), and `StopFailure` is deliberately left out of the wired hook
-//! events rather than adding an ingestion surface on an unverified premise.
-//! Only the alive path (error text captured by transient recovery) is
-//! classified. Revisit once a real `StopFailure` payload is captured from a
-//! live session. See the turn-end-recovery module for the same caution applied
-//! to `events.jsonl`. The categories above are still the right vocabulary
-//! for classifying whatever raw error text Grok's own error rendering
-//! surfaces elsewhere (the transcript, a rendered error line), because they
-//! are xAI's own documented taxonomy for exactly this failure population —
-//! not a guess imported from Claude's classifier.
+//! `StopFailure` is wired in `GROK_HOOK_EVENTS` (`grok/hooks.rs`) and drives
+//! the provider-limit requeue path when a live session reports quota
+//! exhaustion (falling back to the visible pane dialog when `errorDetails`
+//! lacks quota wording). What remains unverified is the exact live
+//! `StopFailure` payload format emitted for Grok's weekly-limit dialog, since
+//! no real capture has been observed yet. Consequently Grok still has no
+//! fatal-path transcript error source: `extract_error_from_transcript` returns
+//! `None` (the ACP stream carries no error record) and `last_error_lines`
+//! keeps its `None` default (no private error log). Only the alive path (error
+//! text captured by transient recovery), the wired `StopFailure` hook, and the
+//! visible pane dialog are classified. See the turn-end-recovery module for
+//! the same caution applied to `events.jsonl`. The categories above are still
+//! the right vocabulary for classifying whatever raw error text Grok's own
+//! error rendering surfaces elsewhere (the transcript, a rendered error line),
+//! because they are xAI's own documented taxonomy for exactly this failure
+//! population — not a guess imported from Claude's classifier.
 //!
 //! ## Classification rules
 //!
@@ -183,7 +184,11 @@ fn is_grok_boxed_composer_start(line: &str) -> bool {
     let Some(rest) = line.strip_prefix(['│', '┃', '║', '|']) else {
         return false;
     };
-    rest.trim_start().starts_with('❯')
+    let Some(after_prompt) = rest.trim_start().strip_prefix('❯') else {
+        return false;
+    };
+    let lower = after_prompt.to_ascii_lowercase();
+    !crate::provider_limit::contains_any(&lower, PANE_LIMIT_CHOICE_MARKERS)
 }
 
 fn is_grok_box_bottom_border(line: &str) -> bool {
@@ -465,5 +470,20 @@ mod tests {
             2 (●) Yes, proceed\n\
             3 (○) No, reject (type to add feedback)\n";
         assert_eq!(extract_grok_pane_provider_limit(approval_dialog, 1_000), None);
+    }
+
+    #[test]
+    fn boxed_choice_row_with_prompt_glyph_is_not_mistaken_for_composer() {
+        let dialog = "\
+            Worked for 14m\n\
+            ╭──────────────────────────────────────────────╮\n\
+            │ You hit your weekly limit                    │\n\
+            │ ❯ Buy more credits                           │\n\
+            │   Try again                                  │\n\
+            ╰──────────────────────────────────────────────╯\n\
+            Shift+Tab:mode  │  Ctrl+.:shortcuts\n";
+        let signal = extract_grok_pane_provider_limit(dialog, 1_000).expect("boxed choice row must not hide dialog");
+        assert_eq!(signal.kind, crate::ProviderLimitKind::QuotaExhausted);
+        assert_eq!(signal.provider_message, "You hit your weekly limit");
     }
 }

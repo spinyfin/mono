@@ -877,3 +877,51 @@ async fn kill_switch_off_restores_nudge_delivery_failure_when_driver_is_exhauste
             .all(|exec| exec.work_item_id != chore_id)
     );
 }
+
+#[tokio::test]
+async fn healthy_quota_snapshot_clears_hold_after_nudge_path_requeue_from_quota_read() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(25, 25, 25, 25))
+        .unwrap();
+    db.record_execution_launch_config(&execution_id, "grok", "grok-4.6", None)
+        .unwrap();
+
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let reset = now + 29 * 3600;
+    record_grok_quota_reading(&db, now - 600, 100.0, reset);
+
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let breaker = Arc::new(crate::nudge_breaker::NudgeBreaker::new());
+    let handler = handler.with_nudge_breaker(breaker);
+
+    assert!(matches!(
+        handler.on_stop(&execution_id).await,
+        StopOutcome::AwaitingInput
+    ));
+    probes.set_delivery(failed(PROBE_ONE));
+    let outcome = handler.recheck_background_nudge(&execution_id).await;
+    assert!(
+        matches!(outcome, Some(StopOutcome::ProviderLimitRequeued { .. })),
+        "expected ProviderLimitRequeued, got {outcome:?}"
+    );
+
+    let entry = db
+        .list_driver_exhaustion()
+        .unwrap()
+        .remove("grok")
+        .expect("QuotaRead hold remains in place until a healthy reading arrives");
+    assert!(
+        matches!(entry.source, crate::work::DriverExhaustionSource::QuotaRead),
+        "nudge-path requeue from QuotaRead must not convert source to FailedRun, got {:?}",
+        entry.source
+    );
+    assert_eq!(entry.refusal_until_epoch_s, None);
+    assert_eq!(entry.until_epoch_s, reset);
+
+    record_grok_quota_reading(&db, now + 60, 35.0, reset);
+    assert!(
+        !db.list_driver_exhaustion().unwrap().contains_key("grok"),
+        "healthy 35% snapshot must clear the QuotaRead hold after nudge-path requeue"
+    );
+}

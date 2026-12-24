@@ -1135,13 +1135,13 @@ impl WorkerCompletionHandler {
         let detail_signal = crate::driver_transcript::driver_for_spawned_execution(&self.work_db, &execution.id)
             .and_then(|driver| driver.extract_provider_limit(detail, now))
             .filter(|signal| signal.worker_error_class(now) == crate::driver::WorkerErrorClass::QuotaExhausted);
-        let signal = match detail_signal {
-            Some(signal) => signal,
+        let (signal, from_existing_hold) = match detail_signal {
+            Some(signal) => (signal, false),
             None => match self
                 .work_db
                 .active_driver_quota_exhaustion_signal(&driver_slug, &execution.id, now)
             {
-                Ok(Some(signal)) => signal,
+                Ok(Some(signal)) => (signal, true),
                 Ok(None) => return None,
                 Err(err) => {
                     tracing::warn!(
@@ -1160,12 +1160,18 @@ impl WorkerCompletionHandler {
             driver = %driver_slug,
             provider_message = %signal.provider_message,
             reset_epoch_s = ?signal.reset_epoch_s,
+            from_existing_hold,
             delivery_failure = detail,
             "auto-nudge: nudge delivery failed while driver is quota-exhausted; classifying run as \
              stopped by a provider limit and requeuing",
         );
-        self.try_requeue_live_provider_limited(&execution.id, &driver_slug, signal, now)
-            .await
+        if from_existing_hold {
+            self.try_requeue_live_provider_limited_from_existing_hold(&execution.id, &driver_slug, signal, now)
+                .await
+        } else {
+            self.try_requeue_live_provider_limited(&execution.id, &driver_slug, signal, now)
+                .await
+        }
     }
 
     /// Surface repeated auto-nudge delivery failures for a worker that is still

@@ -2840,7 +2840,7 @@ fn active_driver_quota_exhaustion_signal_distinguishes_exhausted_from_available_
     assert_eq!(signal.kind, ProviderLimitKind::QuotaExhausted);
     assert_eq!(
         signal.reset_epoch_s, None,
-        "long QuotaRead windows stay unset so record_driver_exhaustion preserves the QuotaRead deadline without stretching refusal_until_epoch_s"
+        "long QuotaRead windows stay unset so the QuotaRead deadline is preserved without stretching refusal_until_epoch_s"
     );
     assert!(
         signal
@@ -2849,21 +2849,32 @@ fn active_driver_quota_exhaustion_signal_distinguishes_exhausted_from_available_
         "{}",
         signal.provider_message
     );
-    db.record_driver_exhaustion("grok", "exec_live", &signal, observed + 600)
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, &product.id, "nudge requeue from quota read");
+    let exec = create_ready_chore_execution(&db, &task.id);
+    db.requeue_provider_limit_from_existing_hold(&exec.id, "grok", &signal, observed + 600, "quota read hold")
         .unwrap();
+    let entry = &db.list_driver_exhaustion().unwrap()["grok"];
     assert_eq!(
-        db.list_driver_exhaustion().unwrap()["grok"].until_epoch_s,
-        reset,
-        "recording the quota-stopped run must preserve the 29h QuotaRead deadline"
+        entry.until_epoch_s, reset,
+        "requeueing from an existing QuotaRead hold must preserve the 29h deadline"
     );
-    db.clear_driver_refusal("grok").unwrap();
+    assert!(
+        matches!(entry.source, DriverExhaustionSource::QuotaRead { .. }),
+        "requeueing from an existing QuotaRead hold must keep source as QuotaRead, got {:?}",
+        entry.source
+    );
+    assert_eq!(
+        entry.refusal_until_epoch_s, None,
+        "requeueing from an existing QuotaRead hold must not stamp refusal_until_epoch_s"
+    );
     assert_eq!(
         db.active_driver_quota_exhaustion_signal("claude", "exec_live", observed + 600)
             .unwrap(),
         None
     );
 
-    // Once quota refreshes below 100%, the active signal clears.
+    // Once quota refreshes below 100%, the active signal clears without clear_driver_refusal.
     assert!(
         db.record_quota_snapshot(&grok_snapshot(observed + 700, 35.0), observed + 700)
             .unwrap()
@@ -2878,7 +2889,6 @@ fn active_driver_quota_exhaustion_signal_distinguishes_exhausted_from_available_
     // while every other execution still observes the active probe hold.
     db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 0, 0, 100))
         .unwrap();
-    let product = create_test_product(&db);
     record_exhaustion(&db.connect().unwrap(), "agy", "failed", &quota(None), observed - 3600).unwrap();
     let task = create_test_chore(&db, &product.id, "reprobe owner");
     let probe_exec = create_ready_chore_execution(&db, &task.id);
