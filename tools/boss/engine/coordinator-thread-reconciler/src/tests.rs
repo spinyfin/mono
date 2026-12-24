@@ -10,6 +10,7 @@ use boss_work_db_fixtures::WorkDbFixtures;
 
 mod grouping;
 mod native_completions;
+mod per_request;
 mod work_notice_provenance;
 
 /// One pass with no memory of earlier ones, as after an engine restart.

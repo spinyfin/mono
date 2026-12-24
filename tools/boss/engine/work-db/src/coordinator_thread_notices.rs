@@ -189,6 +189,13 @@ impl WorkDb {
                 )?;
             }
         }
+        // A caption passed as reported is the agents' result reaching the chat.
+        if reported && subagent_line.is_some() {
+            tx.execute(
+                "UPDATE coordinator_thread_requests SET agent_reported_at=MAX(?2,agent_at) WHERE thread_id=?1",
+                params![id, now],
+            )?;
+        }
         let line = status::project(&tx, &thread)?;
         let open_work = has_open_work(&tx, id)?;
         tx.execute(
@@ -248,6 +255,15 @@ impl WorkDb {
         live_generation: &str,
         now: i64,
     ) -> Result<Vec<CoordinatorThreadSummary>> {
+        // An agent of an ended session has no result left to report.
+        self.connect()?.execute(
+            "UPDATE coordinator_thread_requests SET agent_reported_at=agent_at
+             WHERE agent_at>COALESCE(agent_reported_at,-1) AND NOT EXISTS(
+                SELECT 1 FROM coordinator_thread_links l
+                WHERE l.thread_id=coordinator_thread_requests.thread_id AND l.target_kind='subagent'
+                  AND substr(l.target_id,1,length(?1)+1)=?1||':')",
+            [live_generation],
+        )?;
         self.clear_agent_activity_matching(
             "SELECT a.thread_id FROM coordinator_thread_agent_activity a
              WHERE NOT EXISTS(

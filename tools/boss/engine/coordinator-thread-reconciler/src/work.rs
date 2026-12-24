@@ -4,7 +4,7 @@ use boss_protocol::{OperatorQuestionStatus, ProjectStatus, TaskStatus, WorkItem}
 /// Reconcile only the invalidated work items. Human questions can promote a
 /// latent filing; hidden gatekeeper traffic never appears as an open question.
 pub fn reconcile_work(db: &WorkDb, ids: &[String], now: i64) -> Result<Changes> {
-    reconcile_work_with_notice_policy(db, ids, now, true)
+    reconcile_work_with_notice_policy(db, ids, now, true, false)
 }
 
 pub fn reconcile_work_with_notice_policy(
@@ -12,16 +12,24 @@ pub fn reconcile_work_with_notice_policy(
     ids: &[String],
     now: i64,
     provenance_notices: bool,
+    per_request: bool,
 ) -> Result<Changes> {
     let mut changes = Changes::default();
     for id in ids {
         let Some(entity) = selectors::entity(db, id)? else {
             continue;
         };
-        let mut threads = db.coordinator_threads_for_link(&entity.link)?;
+        // A filed item's thread is already resolved; it still keeps the history.
+        let mut threads = if per_request {
+            let mut all = db.coordinator_thread_candidates(&entity.link)?;
+            all.retain(|thread| thread.status != ThreadStatus::Closed);
+            all
+        } else {
+            db.coordinator_threads_for_link(&entity.link)?
+        };
         let questions = db.list_operator_questions(id)?;
         let open = questions.iter().any(|q| q.status == OperatorQuestionStatus::Open);
-        if open && threads.is_empty() {
+        if open && threads.is_empty() && !per_request {
             let anchors = db.coordinator_latent_turns(&entity.link.target_id)?;
             if !anchors.is_empty() {
                 let seed = entity.seed(
@@ -83,12 +91,13 @@ pub fn reconcile_work_with_notice_policy(
         }
         for thread in threads {
             // Work completion must not finish a thread that also has a live
-            // background agent; the chat snapshot owns that lifecycle.
+            // background agent; the chat snapshot owns that lifecycle. Under
+            // per-request, work state never drives listed/reported either.
             let live_agents = db.coordinator_thread_has_live_agents(&thread.id)?;
             changes.threads.push(db.refresh_coordinator_thread_activity(
                 &thread.id,
                 None,
-                snapshot.terminal && !live_agents,
+                snapshot.terminal && !live_agents && !per_request,
                 now,
             )?);
         }

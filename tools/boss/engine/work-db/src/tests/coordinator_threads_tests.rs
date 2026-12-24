@@ -704,3 +704,41 @@ fn a_manual_turn_tag_extends_to_items_appended_to_the_turn() {
         .unwrap();
     assert_eq!(db.count_coordinator_thread_items("thr_a").unwrap(), items.len());
 }
+
+#[test]
+fn turning_per_request_off_lets_running_work_hold_a_tracked_thread() {
+    let (_dir, db) = crate::test_support::open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, &product.id, "Deploy cache");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status='active' WHERE id=?1", [&chore.id])
+        .unwrap();
+    let mut t = thread("thr_a", &product.id);
+    t.links = vec![link(LinkKind::WorkItem, &chore.id)];
+    db.save_coordinator_thread(&t).unwrap();
+    db.track_coordinator_threads(&[t.id.clone()]).unwrap();
+
+    let reported = db
+        .refresh_coordinator_thread_activity("thr_a", Some("Result reported in chat"), true, 210)
+        .unwrap();
+    assert_eq!(reported.status, Status::Reported);
+
+    db.refresh_coordinator_thread_status_line("thr_a", 220).unwrap();
+    assert_eq!(
+        db.get_coordinator_thread("thr_a").unwrap().unwrap().status,
+        Status::Reported
+    );
+
+    db.set_metadata(boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG, "false")
+        .unwrap();
+    db.refresh_coordinator_thread_status_line("thr_a", 230).unwrap();
+    assert_eq!(
+        db.get_coordinator_thread("thr_a").unwrap().unwrap().status,
+        Status::Active
+    );
+    let kept = db
+        .refresh_coordinator_thread_activity("thr_a", Some("Result reported in chat"), true, 240)
+        .unwrap();
+    assert_eq!(kept.status, Status::Active);
+}

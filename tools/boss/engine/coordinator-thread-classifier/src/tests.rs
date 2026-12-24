@@ -35,6 +35,7 @@ fn input() -> FollowupInput {
         current: turn("gen:a:turn:9", "How is the batch going?", "Checking."),
         threads: vec![thread("thr_cache", "Cache rollout")],
         prior_turns: vec![turn("gen:a:turn:7", "File three cleanup chores", "Filed three chores.")],
+        allow_open_request: false,
     }
 }
 

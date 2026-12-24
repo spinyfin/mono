@@ -127,7 +127,8 @@ impl WorkDb {
                 "SELECT DISTINCT t.id FROM coordinator_thread_items i
                  JOIN coordinator_threads t ON t.id=i.thread_id
                  JOIN coordinator_history_turns h ON h.turn_uid=i.turn_uid
-                 WHERE i.turn_uid=?1 AND t.status IN ('active','reported') AND h.started_at=t.created_at AND (
+                 WHERE i.turn_uid=?1 AND h.started_at=t.created_at
+                    AND (t.status IN ('active','reported') OR (t.status='resolved' AND t.creation_trigger='work_item')) AND (
                     (t.creation_trigger='subagent' AND i.tag_source='engine_subagent') OR
                     (t.creation_trigger='work_item' AND i.tag_source='engine_work_item'))
                  ORDER BY t.id",
@@ -211,7 +212,11 @@ impl WorkDb {
         );
         if survivor == retired
             || !open(&keep)
-            || !open(&gone)
+            // A turn's own filing thread is resolved at birth; it may still
+            // turn out to be part of this conversation.
+            || !(open(&gone)
+                || (gone.status == CoordinatorThreadStatus::Resolved
+                    && gone.creation_trigger == CoordinatorThreadCreationTrigger::WorkItem))
             || separate_projects
             || gone.creation_trigger == CoordinatorThreadCreationTrigger::Manual
             || !keep.product_ids.iter().any(|p| gone.product_ids.contains(p))
@@ -272,6 +277,7 @@ impl WorkDb {
              WHERE id=?1 AND manual_status_line IS NULL",
             ids,
         )?;
+        requests::merge_requests(&tx, &survivor, &retired, open(&gone))?;
         // Before the survivor takes over the project: only one open thread may own it.
         tx.execute("DELETE FROM coordinator_threads WHERE id=?1", [&retired])?;
         tx.execute(

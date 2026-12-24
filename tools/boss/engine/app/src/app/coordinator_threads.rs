@@ -23,6 +23,14 @@ pub(super) fn topic_grouping_enabled(state: &ServerState) -> bool {
             .is_enabled(boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)
 }
 
+/// Whether each request's thread resolves once its work is filed.
+pub(super) fn filing_resolution_enabled(state: &ServerState) -> bool {
+    enabled(state)
+        && state
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG)
+}
+
 pub(super) async fn publish(
     state: &ServerState,
     threads: Vec<CoordinatorThreadSummary>,

@@ -119,6 +119,18 @@ fn capture(name: &str, threads: &[Thread]) {
 }
 
 #[test]
+fn native_completion_still_reports_a_subagent_only_thread_when_per_request() {
+    let (_dir, db, product) = fixture();
+    let mut chat = NativeChat::new();
+    chat.reconciler.set_resolve_on_filing(true);
+    chat.launch(&[("git", "Git owner")]);
+    chat.complete("git");
+    let threads = chat.archive(&db, &product, true);
+    assert_eq!(linked(&threads, "git").status, CoordinatorThreadStatus::Reported);
+    assert_eq!(linked(&threads, "git").status_line, "Result reported in chat");
+}
+
+#[test]
 fn idle_native_completion_reports_each_generation_and_repairs_durable_rows() {
     let (_dir, db, product) = fixture();
     let mut chat = NativeChat::new();

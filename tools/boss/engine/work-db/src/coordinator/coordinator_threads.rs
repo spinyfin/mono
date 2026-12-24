@@ -22,6 +22,9 @@ pub use merge::{CoordinatorThreadEvidence, CoordinatorThreadMerge, CoordinatorTh
 #[path = "../coordinator_thread_reconciliation.rs"]
 pub(crate) mod reconciliation;
 
+#[path = "coordinator_thread_requests.rs"]
+pub(crate) mod requests;
+
 const COLUMNS: &str = "id, primary_product_id, product_source, title, title_source, status_line,
     status, creation_trigger, primary_project_id, session_mode, fork_generation_id,
     pending_notice_text, created_at, updated_at, last_activity_at, reported_at, last_seen_at,

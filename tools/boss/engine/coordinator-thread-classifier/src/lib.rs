@@ -80,6 +80,8 @@ pub struct FollowupInput {
     pub threads: Vec<ThreadCandidate>,
     /// Recent turns in the same product that belong to no thread, newest first.
     pub prior_turns: Vec<TurnExcerpt>,
+    /// Whether an unfinished request may open a thread of its own.
+    pub allow_open_request: bool,
 }
 
 /// A validated classification outcome.
@@ -89,6 +91,8 @@ pub enum FollowupDecision {
     None,
     /// The turn continues these offered threads.
     AttachExisting { thread_ids: Vec<String> },
+    /// The turn is a request that is still being worked out in conversation.
+    OpenRequest { title: String, status_line: String },
     /// The turn follows up on these earlier offered turns, which together with
     /// the current turn deserve a new thread.
     PromotePriorTurns {
@@ -199,6 +203,21 @@ Open or recently active threads:\n"
     }
     out.push_str("\nNewest turn, the one to classify:\n");
     fence_turn(&mut out, nonce, "NEWEST_OWNER", "NEWEST_REPLY", &input.current);
+    let (open_request, open_action) = if input.allow_open_request {
+        (
+            format!(
+                "- \"open_request\": the newest turn asks for something on a topic no listed thread or turn covers, and it is \
+still being worked out: the coordinator asked a question back, proposed a plan, or the two are discussing it. Never \
+use it for an answered question, a completed action, an acknowledgement, a status roundup, or a passing mention. \
+Give \"new_thread\" with a \"title\" (3 to 6 words, at most {MAX_TITLE_CHARS} characters) and a \"status_line\".\n\
+An \"attach_existing\" turn may also be a short answer to a question asked in a thread, or ask about or discuss the \
+work of a resolved thread.\n"
+            ),
+            "|\"open_request\"",
+        )
+    } else {
+        (String::new(), "")
+    };
     out.push_str(&format!(
         "\n\
 Choose exactly one action:\n\
@@ -211,11 +230,12 @@ is \"none\". Prefer \"none\" whenever you are unsure.\n\
 example asking how a batch of chores filed earlier is going. Put those turn ids in \"prior_turn_uids\", and give \
 \"new_thread\" with a \"title\" (a noun phrase of 3 to 6 words, at most {MAX_TITLE_CHARS} characters) and a \
 \"status_line\" (at most {MAX_STATUS_LINE_CHARS} characters) for the new thread.\n\
+{open_request}\
 \n\
 Reject loose theme similarity and passing mentions. Use only ids listed above.\n\
 \n\
 Respond with ONLY a JSON object, no explanation and no markdown fences, of the shape \
-{{\"action\": \"none\"|\"attach_existing\"|\"promote_prior_turns\", \"confidence\": <number from 0.0 to 1.0>, \
+{{\"action\": \"none\"|\"attach_existing\"|\"promote_prior_turns\"{open_action}, \"confidence\": <number from 0.0 to 1.0>, \
 \"thread_ids\": [...], \"prior_turn_uids\": [...], \"new_thread\": {{\"title\": \"...\", \"status_line\": \"...\"}}}}."
     ));
     out
@@ -360,6 +380,19 @@ fn parse_followup_reply(text: &str, input: &FollowupInput) -> Result<FollowupDec
             }
             Ok(FollowupDecision::PromotePriorTurns {
                 prior_turn_uids,
+                title,
+                status_line: clean_line(&reply.new_thread.status_line, MAX_STATUS_LINE_CHARS),
+            })
+        }
+        "open_request" if input.allow_open_request => {
+            if !confident {
+                return Ok(FollowupDecision::None);
+            }
+            let title = clean_line(&reply.new_thread.title, MAX_TITLE_CHARS);
+            if title.is_empty() {
+                return Err("open_request reply is missing a title".to_owned());
+            }
+            Ok(FollowupDecision::OpenRequest {
                 title,
                 status_line: clean_line(&reply.new_thread.status_line, MAX_STATUS_LINE_CHARS),
             })
