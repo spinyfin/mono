@@ -107,7 +107,10 @@ pub struct PrBodyView {
 /// is known, [`Self::Pending`] when a complete observation is still
 /// in-flight, and [`Self::Pass`] / [`Self::Fail`] when CI has settled.
 /// `--wait` holds until [`Self::Pass`] / [`Self::Fail`], or reports
-/// [`Self::Timeout`] / [`Self::Cancelled`] / [`Self::Error`].
+/// [`Self::Timeout`] / [`Self::Cancelled`] / [`Self::Error`]. Drivers whose
+/// prompt cache expires may return [`Self::Pending`] before that cache's
+/// retention so the next model request can refresh it; that result is not a
+/// pass or fail.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PrChecksOutcome {

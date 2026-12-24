@@ -388,6 +388,11 @@ pub const ERGO_MODEL: &str = "global.amazon.ergo-1.0";
 pub const BEDROCK_RUNTIME_BASE_URL: &str = "https://bedrock-runtime.us-east-2.amazonaws.com/openai/v1";
 pub(crate) const BEDROCK_TOKEN_FILENAME: &str = "bedrock-token";
 
+/// How long Amazon Bedrock keeps a prompt-cache prefix after a request.
+/// A CI wait that holds past this window makes the next model request rewrite
+/// the whole context.
+pub const BEDROCK_PROMPT_CACHE_RETENTION: Duration = Duration::from_secs(30 * 60);
+
 fn bedrock_effort_value_for_level(level: EffortLevel) -> Option<&'static str> {
     codex_effort_value_for_level(level)
 }

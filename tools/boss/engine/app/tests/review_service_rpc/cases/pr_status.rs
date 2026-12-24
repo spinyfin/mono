@@ -17,7 +17,8 @@ use async_trait::async_trait;
 use boss_github::LeafVerdict;
 use boss_observation_contracts::ci_observations::{CheckRole, CiCheck, CiChecks, CiCompleteness};
 use boss_protocol::{
-    PrBodyView, PrChecksOutcome, PrChecksView, PrStatusView, ProposalErrorCode, WAIT_MAX_DURATION_SECS,
+    DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, PrBodyView, PrChecksOutcome, PrChecksView, PrStatusView,
+    ProposalErrorCode, WAIT_MAX_DURATION_SECS,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -105,6 +106,18 @@ impl PrFixture {
 
     fn new() -> Self {
         Self::new_with_probe(None)
+    }
+
+    fn pin_driver(&self, driver: &str) {
+        self.server_state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET driver = ?1 WHERE id = ?2",
+                rusqlite::params![driver, self.task_id],
+            )
+            .unwrap();
     }
 
     /// Stamp the merge-poller-shaped snapshot columns directly, standing in
@@ -1207,6 +1220,11 @@ async fn wait_until_declared(state: &TestServer, execution_id: &str) {
         }
         if tokio::time::Instant::now() >= deadline {
             panic!("pr checks wait was not declared");
+        }
+        tokio::task::yield_now().await;
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        if state.wait_registry.active(execution_id, now).is_some() {
+            return;
         }
         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
     }
@@ -2414,4 +2432,156 @@ async fn recheck_pr_checks_returns_stored_patch_when_throttled() {
         matches!(response, FrontendEvent::WorkRuntimePatch { .. }),
         "throttled recheck still returns the stored card patch, got {response:?}"
     );
+}
+
+fn bedrock_ci_wait_cap_secs() -> u64 {
+    boss_engine_driver::prompt_cache_ci_wait_secs(
+        WAIT_MAX_DURATION_SECS,
+        boss_engine_driver::prompt_cache_retention_for(DRIVER_SLUG_BEDROCK),
+    )
+}
+
+fn publish_in_flight_ci(fx: &PrFixture) {
+    fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    publish_for(
+        &fx.server_state,
+        &fx.pr_url,
+        settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD,
+            OpenPrCiStatus::InFlight,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::InFlight, true)],
+        ),
+    );
+}
+
+fn publish_settled_ci(fx: &PrFixture, status: OpenPrCiStatus, verdict: LeafVerdict) {
+    publish_for(
+        &fx.server_state,
+        &fx.pr_url,
+        settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD,
+            status,
+            vec![ci_leaf("build", CheckRole::Ci, verdict, true)],
+        ),
+    );
+}
+
+async fn spawn_checks_wait(fx: &PrFixture) -> tokio::task::JoinHandle<FrontendEvent> {
+    let waiter = tokio::spawn({
+        let state = fx.server_state.clone();
+        let execution_id = fx.execution_id.clone();
+        async move { call_checks(&state, Some(self_pid()), &execution_id, true, None).await }
+    });
+    wait_until_declared(&fx.server_state, &fx.execution_id).await;
+    waiter
+}
+
+#[tokio::test(start_paused = true)]
+async fn checks_wait_on_bedrock_yields_before_prompt_cache_retention_then_picks_up_pass() {
+    let fx = PrFixture::new();
+    fx.pin_driver(DRIVER_SLUG_BEDROCK);
+    assert_eq!(
+        fx.server_state
+            .work_db
+            .get_execution_driver_slug(&fx.execution_id)
+            .unwrap()
+            .as_deref(),
+        Some(DRIVER_SLUG_BEDROCK)
+    );
+    let _keep = fx.server_state.ci_observations.subscribe(&fx.pr_url);
+    publish_in_flight_ci(&fx);
+
+    let waiter = spawn_checks_wait(&fx).await;
+    let cap = bedrock_ci_wait_cap_secs();
+    tokio::time::advance(tokio::time::Duration::from_secs(cap.saturating_sub(1))).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !waiter.is_finished(),
+        "wait must still hold one second before the prompt-cache cap"
+    );
+
+    tokio::time::advance(tokio::time::Duration::from_secs(2)).await;
+    let view = checks_view(waiter.await.expect("first wait"));
+    assert_eq!(view.outcome, PrChecksOutcome::Pending);
+    assert_eq!(view.error.as_deref(), Some(pr_status::CI_STILL_RUNNING_MESSAGE));
+    assert_eq!(view.checks[0].verdict, "in_flight");
+    assert!(
+        fx.server_state
+            .wait_registry
+            .active(&fx.execution_id, boss_engine_utils::epoch_time::now_epoch_secs())
+            .is_none()
+    );
+
+    publish_settled_ci(&fx, OpenPrCiStatus::Clean, LeafVerdict::Pass);
+    let view = checks_view(call_checks(&fx.server_state, Some(self_pid()), &fx.execution_id, true, None).await);
+    assert_eq!(view.outcome, PrChecksOutcome::Pass);
+}
+
+#[tokio::test(start_paused = true)]
+async fn checks_wait_on_bedrock_following_wait_picks_up_fail() {
+    let fx = PrFixture::new();
+    fx.pin_driver(DRIVER_SLUG_BEDROCK);
+    let _keep = fx.server_state.ci_observations.subscribe(&fx.pr_url);
+    publish_in_flight_ci(&fx);
+
+    let waiter = spawn_checks_wait(&fx).await;
+    tokio::time::advance(tokio::time::Duration::from_secs(bedrock_ci_wait_cap_secs() + 1)).await;
+    let view = checks_view(waiter.await.expect("first wait"));
+    assert_eq!(view.outcome, PrChecksOutcome::Pending);
+
+    publish_settled_ci(
+        &fx,
+        OpenPrCiStatus::Failing { failures: vec![] },
+        LeafVerdict::Fail {
+            conclusion: "FAILURE".into(),
+        },
+    );
+    let view = checks_view(call_checks(&fx.server_state, Some(self_pid()), &fx.execution_id, true, None).await);
+    assert_eq!(view.outcome, PrChecksOutcome::Fail);
+}
+
+#[tokio::test(start_paused = true)]
+async fn checks_wait_on_other_drivers_holds_past_bedrock_retention() {
+    let fx = PrFixture::new();
+    fx.pin_driver(DRIVER_SLUG_CLAUDE);
+    let _keep = fx.server_state.ci_observations.subscribe(&fx.pr_url);
+    publish_in_flight_ci(&fx);
+
+    let waiter = spawn_checks_wait(&fx).await;
+    tokio::time::advance(tokio::time::Duration::from_secs(bedrock_ci_wait_cap_secs() + 60)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !waiter.is_finished(),
+        "drivers without prompt-cache retention must not yield at the Bedrock cap"
+    );
+
+    publish_settled_ci(&fx, OpenPrCiStatus::Clean, LeafVerdict::Pass);
+    let view = checks_view(waiter.await.expect("wait"));
+    assert_eq!(view.outcome, PrChecksOutcome::Pass);
+}
+
+#[tokio::test(start_paused = true)]
+async fn checks_wait_on_bedrock_kill_switch_restores_uncapped_wait() {
+    let fx = PrFixture::new();
+    fx.pin_driver(DRIVER_SLUG_BEDROCK);
+    fx.server_state
+        .feature_flags
+        .set(boss_feature_flags::PROMPT_CACHE_CI_WAIT_CAP_FLAG, false)
+        .unwrap();
+    let _keep = fx.server_state.ci_observations.subscribe(&fx.pr_url);
+    publish_in_flight_ci(&fx);
+
+    let waiter = spawn_checks_wait(&fx).await;
+    tokio::time::advance(tokio::time::Duration::from_secs(bedrock_ci_wait_cap_secs() + 60)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !waiter.is_finished(),
+        "kill switch off must wait past prompt-cache retention"
+    );
+
+    publish_settled_ci(&fx, OpenPrCiStatus::Clean, LeafVerdict::Pass);
+    let view = checks_view(waiter.await.expect("wait"));
+    assert_eq!(view.outcome, PrChecksOutcome::Pass);
 }
