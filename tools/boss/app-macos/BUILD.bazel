@@ -547,6 +547,7 @@ swift_library(
     name = "engine_upgrade_handoff_integration_tests_lib",
     testonly = True,
     srcs = [
+        "Tests/EngineIntegration/EngineHandoffOrderDiagnostics.swift",
         "Tests/EngineIntegration/EngineUpgradeHandoffIntegrationTests.swift",
     ],
     module_name = "EngineUpgradeHandoffIntegrationTests",
