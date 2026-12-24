@@ -10,7 +10,9 @@ pub mod coordinator_usage;
 pub use coordinator_guidance_cache::{
     COORDINATOR_GUIDANCE_CACHE_NAMESPACE, CachedGuidance, REPO_BOSS_GUIDANCE_CACHE_NAMESPACE,
 };
-pub use coordinator_handoff_store::{HANDOFF_METADATA_KEY, HandoffWriteOutcome, instance_handoff_metadata_key};
+pub use coordinator_handoff_store::{
+    HANDOFF_METADATA_KEY, HandoffWriteOutcome, SuccessorHandoff, instance_handoff_metadata_key,
+};
 pub use coordinator_history::{
     COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION, COORDINATOR_HISTORY_SOURCE_CLAUDE_TRANSCRIPT,
     COORDINATOR_HISTORY_SOURCE_CODEX_TRANSCRIPT, CoordinatorHistoryCursor, CoordinatorHistoryItemInput,

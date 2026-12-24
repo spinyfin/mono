@@ -98,14 +98,23 @@ pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendR
     } else {
         None
     };
-    let current = match current_spawn_token_for_instance(&work_db, &caller_instance_id) {
-        Ok(current) => current,
-        Err(message) => {
-            tracing::error!(%message, "get_coordinator_handoff failed");
-            return send_work_error(&sink, &request_id, message);
+    let record = match work_db.coordinator_tmux_record_for_instance(&caller_instance_id) {
+        Ok(record) => record,
+        Err(err) => {
+            tracing::error!(?err, "get_coordinator_handoff failed");
+            return send_work_error(
+                &sink,
+                &request_id,
+                format!("failed to read the coordinator session record: {err:#}"),
+            );
         }
     };
-    match work_db.coordinator_handoff_state() {
+    let replaced = record.as_ref().and_then(|r| r.previous_spawn_token.as_deref());
+    let current = record.as_ref().map(|r| r.spawn_token.clone());
+    match work_db
+        .coordinator_successor_handoff(&caller_instance_id, replaced)
+        .state
+    {
         HandoffState::Missing => {
             send_response(
                 &sink,

@@ -26,6 +26,15 @@ pub enum HandoffWriteOutcome {
     },
 }
 
+/// What a successor session of a coordinator instance is handed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuccessorHandoff {
+    pub state: HandoffState,
+    /// The global write id the successor's first compare-and-swap should
+    /// expect. `None` when nothing can be assumed.
+    pub cas_cursor: Option<String>,
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Read the stored handoff. Never errors: every failure mode is a
@@ -42,16 +51,47 @@ impl WorkDb {
         self.coordinator_handoff_state_at(&instance_handoff_metadata_key(instance_id))
     }
 
-    /// Prefer this instance's own handoff, then the global record. A first
-    /// spawn of a secondary still sees main's facts; an idle-reap respawn
-    /// sees the body that instance wrote before it was stopped.
-    pub fn coordinator_handoff_state_preferring_instance(&self, instance_id: &str) -> HandoffState {
-        match self.coordinator_handoff_state_for_instance(instance_id) {
-            HandoffState::Missing if instance_id != crate::MAIN_COORDINATOR_INSTANCE_ID => {
-                self.coordinator_handoff_state()
+    /// The handoff for the session of `instance_id` that replaces the one
+    /// holding `replaced_spawn_token`. A secondary's idle-reap note counts
+    /// only while the replaced session is the one that wrote it; otherwise
+    /// the global record is current. Start briefs and `handoff show` both
+    /// read through here so they agree.
+    ///
+    /// The cursor is always a global write id, because that is what later
+    /// writes are compared against. For an idle-reap note it is the last
+    /// global write its author had seen.
+    pub fn coordinator_successor_handoff(
+        &self,
+        instance_id: &str,
+        replaced_spawn_token: Option<&str>,
+    ) -> SuccessorHandoff {
+        if instance_id != crate::MAIN_COORDINATOR_INSTANCE_ID {
+            match self.coordinator_handoff_state_for_instance(instance_id) {
+                HandoffState::Present(note) if replaced_spawn_token == Some(note.writer_spawn_token.as_str()) => {
+                    return SuccessorHandoff {
+                        state: HandoffState::Present(note),
+                        cas_cursor: self
+                            .get_metadata(&super::coordinator_tmux::handoff_seen_global_key(instance_id))
+                            .ok()
+                            .flatten(),
+                    };
+                }
+                state @ HandoffState::Unreadable(_) => {
+                    return SuccessorHandoff {
+                        state,
+                        cas_cursor: None,
+                    };
+                }
+                HandoffState::Present(_) | HandoffState::Missing => {}
             }
-            other => other,
         }
+        let state = self.coordinator_handoff_state();
+        let cas_cursor = match &state {
+            HandoffState::Present(handoff) => Some(handoff.write_id.clone()),
+            HandoffState::Missing => Some(String::new()),
+            HandoffState::Unreadable(_) => None,
+        };
+        SuccessorHandoff { state, cas_cursor }
     }
 
     fn coordinator_handoff_state_at(&self, key: &str) -> HandoffState {
@@ -202,7 +242,37 @@ impl WorkDb {
             params![metadata_key, raw],
         )
         .context("persisting coordinator handoff")?;
-        if !writer_spawn_token.is_empty() {
+        let writes_global = metadata_key == HANDOFF_METADATA_KEY;
+        if writer_instance_id != crate::MAIN_COORDINATOR_INSTANCE_ID {
+            if writes_global {
+                // A normal write supersedes this instance's idle-reap note.
+                tx.execute(
+                    "DELETE FROM metadata WHERE key = ?1",
+                    [instance_handoff_metadata_key(writer_instance_id)],
+                )?;
+            } else {
+                // Keep what the author had seen of the global record, for
+                // the successor's compare-and-swap cursor.
+                let seen = tx
+                    .query_row(
+                        "SELECT value FROM metadata WHERE key = ?1",
+                        [super::coordinator_tmux::handoff_last_delivered_key(writer_instance_id)],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|raw| super::coordinator_tmux::last_delivered_for(&raw, writer_spawn_token))
+                    .unwrap_or_default();
+                tx.execute(
+                    "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![
+                        super::coordinator_tmux::handoff_seen_global_key(writer_instance_id),
+                        seen
+                    ],
+                )?;
+            }
+        }
+        if writes_global && !writer_spawn_token.is_empty() {
             let delivered_key = super::coordinator_tmux::handoff_last_delivered_key(writer_instance_id);
             let delivered_value =
                 super::coordinator_tmux::encode_last_delivered_handoff(writer_spawn_token, &handoff.write_id)?;
@@ -326,17 +396,18 @@ mod tests {
             HandoffState::Present(h) => assert_eq!(h.write_id, secondary.write_id),
             other => panic!("instance handoff must be Present, got {other:?}"),
         }
-        match db.coordinator_handoff_state_preferring_instance("device:phone") {
-            HandoffState::Present(h) => assert_eq!(h.write_id, secondary.write_id),
-            other => panic!("preferring instance must return the idle-reap body, got {other:?}"),
-        }
-        match db.coordinator_handoff_state_preferring_instance("device:other") {
-            HandoffState::Present(h) => assert_eq!(h.write_id, global.write_id),
-            other => panic!("a secondary with no instance handoff must see main's, got {other:?}"),
-        }
-        match db.coordinator_handoff_state_preferring_instance(crate::MAIN_COORDINATOR_INSTANCE_ID) {
-            HandoffState::Present(h) => assert_eq!(h.write_id, global.write_id),
-            other => panic!("main preferring-instance must be the global record, got {other:?}"),
-        }
+        let chosen =
+            |instance: &str, replaced: &str| match db.coordinator_successor_handoff(instance, Some(replaced)).state {
+                HandoffState::Present(h) => h.write_id,
+                other => panic!("expected a handoff, got {other:?}"),
+            };
+        assert_eq!(chosen("device:phone", "token-phone"), secondary.write_id);
+        // A later session never reads an older session's idle-reap note.
+        assert_eq!(chosen("device:phone", "token-later"), global.write_id);
+        assert_eq!(chosen("device:other", "token-phone"), global.write_id);
+        assert_eq!(
+            chosen(crate::MAIN_COORDINATOR_INSTANCE_ID, "token-main"),
+            global.write_id
+        );
     }
 }

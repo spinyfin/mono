@@ -567,7 +567,10 @@ async fn recreate_missing_session(
         .pending_start_reason
         .as_deref()
         .and_then(CoordinatorStartReason::from_audit_label)
-        .filter(|reason| record.spawn_state == "intended" || *reason == CoordinatorStartReason::IdleReap)
+        // A stored reason describes this loss only for an unfinished launch or
+        // a session the idle reaper stopped; a `created` session that vanishes
+        // was lost unexpectedly.
+        .filter(|_| matches!(record.spawn_state.as_str(), "intended" | "reaped"))
         .unwrap_or(CoordinatorStartReason::SessionMissing);
     recreate_and_record(
         spawn,

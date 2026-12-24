@@ -342,29 +342,16 @@ pub(super) fn prepare_session_start_brief_for_instance(
         codex_inline_handoff_write,
         threads_enabled,
     } = credential;
-    let state = work_db.coordinator_handoff_state_preferring_instance(instance_id);
-    match &state {
-        HandoffState::Present(handoff) => {
-            if let Err(error) =
-                work_db.record_coordinator_handoff_write_id_delivered(instance_id, spawn_token, &handoff.write_id)
-            {
-                tracing::warn!(
-                    instance_id,
-                    error = %format!("{error:#}"),
-                    "coordinator handoff: could not record initial handoff write_id"
-                );
-            }
-        }
-        HandoffState::Missing => {
-            if let Err(error) = work_db.record_coordinator_handoff_write_id_delivered(instance_id, spawn_token, "") {
-                tracing::warn!(
-                    instance_id,
-                    error = %format!("{error:#}"),
-                    "coordinator handoff: could not record missing initial handoff state"
-                );
-            }
-        }
-        HandoffState::Unreadable(_) => {}
+    let crate::work::SuccessorHandoff { state, cas_cursor } =
+        work_db.coordinator_successor_handoff(instance_id, previous.map(|p| p.spawn_token.as_str()));
+    if let Some(write_id) = cas_cursor
+        && let Err(error) = work_db.record_coordinator_handoff_write_id_delivered(instance_id, spawn_token, &write_id)
+    {
+        tracing::warn!(
+            instance_id,
+            error = %format!("{error:#}"),
+            "coordinator handoff: could not record the initial handoff write_id"
+        );
     }
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let driver = work_db

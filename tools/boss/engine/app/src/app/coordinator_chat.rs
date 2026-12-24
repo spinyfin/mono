@@ -534,7 +534,7 @@ impl ServerState {
         if !instance_id.is_main() {
             if preserve_secondary_record {
                 self.work_db
-                    .set_coordinator_pending_start_reason_for_instance(id_str, "idle_reap")
+                    .mark_coordinator_idle_reaped_for_instance(id_str)
                     .map_err(|err| {
                         anyhow::anyhow!(
                             "killed coordinator instance {id_str} but failed to record idle-reap start reason: {err:#}"

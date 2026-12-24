@@ -1296,3 +1296,65 @@ async fn adopting_a_healthy_session_refreshes_stale_instructions_and_nudges() {
         "{calls:?}"
     );
 }
+
+const PHONE: &str = "device:phone";
+
+/// A secondary whose session ran under `token-phone` and was then stopped
+/// by the idle reaper. The fake tmux never lists a session, so every ensure
+/// finds the recorded one missing and replaces it.
+fn idle_reaped_secondary() -> (WorkDb, Tmux, tempfile::TempDir) {
+    let (db, tmux, _server, dir) = fixture(FakeTmux::new(vec![], None, "0"));
+    db.record_coordinator_tmux_spawn_intent_with_driver_for_instance(
+        crate::work::CoordinatorSpawnTarget {
+            instance_id: PHONE,
+            session_name: "boss-coordinator-phone",
+            spawn_token: "token-phone",
+        },
+        ("opus", None),
+        (crate::work::CoordinatorDriver::Claude, None),
+        CoordinatorBackend::Terminal,
+        (None, None, Some("first_creation")),
+    )
+    .unwrap();
+    db.record_coordinator_tmux_session_created_for_instance(PHONE, "token-phone")
+        .unwrap();
+    db.mark_coordinator_idle_reaped_for_instance(PHONE).unwrap();
+    (db, tmux, dir)
+}
+
+async fn respawn_phone(db: &WorkDb, tmux: &Tmux, dir: &Path) -> CoordinatorTmuxRecord {
+    let mut spawn = spawn_ctx(db, tmux, tmux, "opus", dir, &NoneProbe);
+    spawn.instance_id = PHONE;
+    spawn.session_name = "boss-coordinator-phone";
+    ensure_for_attach(&spawn).await.unwrap()
+}
+
+#[tokio::test]
+async fn an_idle_reap_reason_applies_to_one_respawn_only() {
+    let (db, tmux, dir) = idle_reaped_secondary();
+
+    let respawned = respawn_phone(&db, &tmux, dir.path()).await;
+    assert_eq!(respawned.pending_start_reason.as_deref(), Some("idle_reap"));
+
+    let replaced = respawn_phone(&db, &tmux, dir.path()).await;
+    assert_ne!(replaced.spawn_token, respawned.spawn_token);
+    assert_eq!(replaced.pending_start_reason.as_deref(), Some("session_missing"));
+}
+
+#[tokio::test]
+async fn a_later_handoff_is_not_shadowed_by_an_old_idle_reap_note() {
+    let (db, tmux, dir) = idle_reaped_secondary();
+    db.set_coordinator_idle_reap_handoff("- idle note", "token-phone", PHONE, 1_756_800_000)
+        .unwrap();
+
+    let respawned = respawn_phone(&db, &tmux, dir.path()).await;
+    assert!(start_brief(dir.path()).contains("- idle note"));
+
+    db.set_coordinator_handoff_for_instance("- newer fact", &respawned.spawn_token, PHONE, 1_756_800_100, None)
+        .unwrap();
+    respawn_phone(&db, &tmux, dir.path()).await;
+
+    let brief = start_brief(dir.path());
+    assert!(brief.contains("- newer fact"), "{brief}");
+    assert!(!brief.contains("- idle note"), "{brief}");
+}

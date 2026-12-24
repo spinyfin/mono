@@ -49,7 +49,8 @@ public struct ConversationProjection: StreamProjection {
 
     public mutating func apply(_ frame: Boss_Client_V1_ConversationFrame) -> StreamFrameOutcome {
         // Frames from a newer engine may carry bodies this client does not know.
-        guard frame.hasCursor, let body = frame.body else { return .ignored }
+        guard let body = frame.body else { return .ignored }
+        guard frame.hasCursor else { return applyIdle(body) }
         let cursor = frame.cursor
 
         if case .snapshot(let snapshot) = body {
@@ -90,6 +91,23 @@ public struct ConversationProjection: StreamProjection {
         }
         if !isReplaying { seenSeq = max(seenSeq, cursor.seq) }
         return .applied
+    }
+
+    /// The engine describes a coordinator with no running session in frames
+    /// without a cursor. The transcript and cursor stay where they are.
+    private mutating func applyIdle(_ body: Boss_Client_V1_ConversationFrame.OneOf_Body) -> StreamFrameOutcome {
+        switch body {
+        case .state(let newState):
+            state = newState
+            return .applied
+        case .caughtUp:
+            // Nothing is running, so no message is still streaming.
+            inProgress = nil
+            isInProgressStale = false
+            return .caughtUp
+        case .snapshot, .item, .delta, .inProgress:
+            return .ignored
+        }
     }
 
     private mutating func replace(with snapshot: Boss_Client_V1_ConversationSnapshot, at cursor: Boss_Client_V1_Cursor) {

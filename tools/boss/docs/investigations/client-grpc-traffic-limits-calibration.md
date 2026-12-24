@@ -127,7 +127,7 @@ Therefore, under untouched `tonic 0.12.3` defaults, any `SendMessageRequest` att
 
 From `hub-invalidation-measurement-2026-10-22.md` §4–5 and `board-invalidation-routing.md`:
 
-- **64-worker steady-state lifecycle rate (modeled estimate):** `17.1` invalidations/min (`~257` revisions over a **15-minute** mobile offline/tunnel drop), estimated from stated per-execution lifecycle assumptions in `hub-invalidation-measurement-2026-10-22.md` §5 rather than directly measured from a live invalidation replay fixture. Re-derive `N_ring` from measured `BoardService` traffic (including full-board invalidation bursts and a 5-minute offline gap) when that service lands; do not treat 4,096 as a live-calibrated board figure.
+- **64-worker steady-state lifecycle rate (modeled estimate):** `17.1` invalidations/min (`~257` revisions over a **15-minute** mobile offline/tunnel drop), estimated from stated per-execution lifecycle assumptions in `hub-invalidation-measurement-2026-10-22.md` §5 rather than directly measured from a live invalidation replay fixture. `BoardService` now enforces this modeled 4,096 default, but re-measurement from live `BoardService` traffic (including full-board invalidation bursts and a 5-minute offline gap) is still outstanding; do not treat 4,096 as a live-calibrated board figure.
 - **Merge-poller burst upper bound:** 1 sweep every 60 s across 64 open PRs moving on _every_ sweep for 15 straight minutes = `960` uncoalesced revisions (coalescing at 150 ms / 1 s reduces this substantially).
 - **Combined 15-minute active-product ceiling (64 workers):** `257 + 960 = 1,217` revisions.
 - **Choice:** `N_ring = 4,096` revisions per product (exported from `boss_client_grpc::limits::CALIBRATED.navigator_delta_ring_capacity` for `BoardService`).

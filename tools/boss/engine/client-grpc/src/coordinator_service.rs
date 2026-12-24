@@ -323,8 +323,8 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         //
         // Idle frames carry no cursor: an empty epoch_id is rejected on resume,
         // and a Snapshot with no items would wipe the client's transcript.
-        // iOS ignores cursor-less frames, so history and the last real cursor
-        // stay put until a live generation attaches.
+        // iOS applies cursor-less State and CaughtUp without moving its cursor,
+        // so it goes live with its history intact.
         let coordinators = self.clone();
         let mut shutdown = self.shutdown.clone();
         let mut ctx = ctx;
@@ -694,12 +694,13 @@ fn trim_snapshot_to_budget(mut snapshot: ConversationSnapshot, max_frame_bytes: 
 
     // Drop an oversized in-progress prefix rather than truncating it: later
     // deltas carry offsets into the full text, and a shortened prefix would
-    // force the client to reopen. Resume replay sends the untrimmed text.
-    if snapshot
-        .in_progress
-        .as_ref()
-        .is_some_and(|in_progress| in_progress.encoded_len() > 1024 * 1024 || snapshot.encoded_len() > budget)
-    {
+    // force the client to reopen. Resume replay sends the untrimmed text. A
+    // small one stays and older items make room for it.
+    let state_bytes = snapshot.state.as_ref().map_or(0, Message::encoded_len);
+    if snapshot.in_progress.as_ref().is_some_and(|in_progress| {
+        let bytes = in_progress.encoded_len();
+        bytes > 1024 * 1024 || bytes.saturating_add(state_bytes).saturating_add(64) > budget
+    }) {
         snapshot.in_progress = None;
     }
     if snapshot.encoded_len() <= budget {
@@ -1452,6 +1453,41 @@ mod live_frame_tests {
         assert!(trimmed.in_progress.is_none());
         assert_eq!(trimmed.items.len(), 1);
         assert!(trimmed.encoded_len() <= MAX_FRAME_BYTES);
+    }
+
+    #[test]
+    fn snapshot_trim_drops_older_items_before_a_small_in_progress() {
+        let items = (1..=8u64)
+            .map(|seq| ChatItem {
+                id: format!("msg-{seq}"),
+                seq,
+                updated_seq: seq,
+                timestamp_ms: 0,
+                body: Some(chat_item::Body::Message(ChatMessage {
+                    role: MessageRole::Coordinator as i32,
+                    text: "x".repeat(MAX_FRAME_BYTES / 4),
+                    client_message_id: None,
+                    images: Vec::new(),
+                    sender: None,
+                })),
+            })
+            .collect();
+        let snapshot = ConversationSnapshot {
+            items,
+            state: Some(ConversationState::default()),
+            in_progress: Some(InProgressMessage {
+                item_id: "msg-9".into(),
+                started_seq: 9,
+                updated_seq: 9,
+                role: MessageRole::Coordinator as i32,
+                text: "still typing".into(),
+            }),
+            reset_reason: ResetReason::Unspecified as i32,
+        };
+
+        let trimmed = trim_snapshot_to_budget(snapshot, MAX_FRAME_BYTES);
+        assert_eq!(trimmed.in_progress.unwrap().text, "still typing");
+        assert_eq!(trimmed.items.last().unwrap().id, "msg-8");
     }
 
     #[test]
