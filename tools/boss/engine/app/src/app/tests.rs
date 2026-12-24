@@ -481,6 +481,11 @@ mod finding_decision_loop {
         assert_eq!(stored_question(&state.work_db).text, "Legitimate run headline?");
     }
 
+    /// Deadline for agent scripts that do their work and then hang. It always
+    /// expires, so it must be long enough for a loaded host to reach the hang;
+    /// a sub-second value can kill the script before it has printed its usage.
+    const STALLED_AGENT_DEADLINE: Duration = Duration::from_secs(10);
+
     #[tokio::test]
     async fn timeout_and_prose_without_proposal_restore_original_and_never_parse_prose() {
         let script_dir = tempfile::tempdir().unwrap();
@@ -501,7 +506,7 @@ mod finding_decision_loop {
         });
         let (task_id, original) = seed_confirmation_with_task(&state.work_db, true);
 
-        super::super::finding_decision::prepare_with_deadline(&state, true, Duration::from_millis(400))
+        super::super::finding_decision::prepare_with_deadline(&state, true, STALLED_AGENT_DEADLINE)
             .await
             .unwrap();
 
@@ -571,9 +576,9 @@ mod finding_decision_loop {
             script_dir.path(),
             "stall-after-submit.sh",
             &format!(
-                "cat > scratch/decisions.json <<'JSON'\n{payload}\nJSON\n\
+                "printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_stall_1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":210,\"output_tokens\":88,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}}}}'\n\
+                 cat > scratch/decisions.json <<'JSON'\n{payload}\nJSON\n\
                  \"$BOSS_BIN\" propose finding-decision --question-id oq_example --file scratch/decisions.json >/dev/null\n\
-                 printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_stall_1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":210,\"output_tokens\":88,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}}}}'\n\
                  sleep 60 & echo $! > '{}'\n\
                  wait",
                 pid_file.display()
@@ -585,7 +590,7 @@ mod finding_decision_loop {
         });
         let (task_id, _) = seed_confirmation_with_task(&state.work_db, true);
 
-        super::super::finding_decision::prepare_with_deadline(&state, true, Duration::from_millis(600))
+        super::super::finding_decision::prepare_with_deadline(&state, true, STALLED_AGENT_DEADLINE)
             .await
             .unwrap();
 

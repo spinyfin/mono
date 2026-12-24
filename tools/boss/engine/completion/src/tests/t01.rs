@@ -2744,7 +2744,10 @@ async fn no_op_declaration_is_refused_when_a_command_was_left_unobserved() {
         probes.snapshot(),
         [(
             execution_id.clone(),
-            refused_no_op_probe("a command in this run has no confirmed result")
+            format!(
+                "{}\n\nCalls with no confirmed result:\n- bazel test //tools/boss/...",
+                refused_no_op_probe("a command in this run has no confirmed result"),
+            )
         )],
         "the refusal must tell the worker to verify and declare again",
     );

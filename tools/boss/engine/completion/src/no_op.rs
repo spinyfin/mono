@@ -5,6 +5,51 @@
 
 use super::*;
 
+/// Unconfirmed calls named in one refusal; the rest are only counted.
+const MAX_NAMED_CALLS: usize = 5;
+
+/// Added to the refusal while a `run_command` is still running, because
+/// declaring again cannot clear it.
+const RUNNING_COMMAND_GUIDANCE: &str = "A command listed above is still running, and declaring again will be \
+     refused until it exits. Wait for it to finish, or make it exit with a later command that it obeys itself \
+     (a stop file it watches, or its own shutdown command). `kill`, `pkill` and `manage_task` cannot end it. \
+     If nothing can make it exit, run `\"$BOSS_BIN\" propose done --outcome blocked --summary \"<the command \
+     that is still running>\"` instead.";
+
+/// Append the calls that have no confirmed result so the worker can resolve
+/// them.
+fn append_unconfirmed_calls(mut probe: String, unconfirmed: &[String], overflow: usize, running: bool) -> String {
+    if unconfirmed.is_empty() && overflow == 0 {
+        return probe;
+    }
+    probe.push_str("\n\nCalls with no confirmed result:");
+    for call in unconfirmed.iter().take(MAX_NAMED_CALLS) {
+        probe.push_str("\n- ");
+        probe.push_str(call);
+    }
+    let more = unconfirmed
+        .len()
+        .saturating_sub(MAX_NAMED_CALLS)
+        .saturating_add(overflow);
+    if more > 0 {
+        probe.push_str(&format!("\n- and {more} more"));
+    }
+    if running {
+        probe.push_str("\n\n");
+        probe.push_str(RUNNING_COMMAND_GUIDANCE);
+    }
+    probe
+}
+
+/// Why a `no-changes-needed` declaration was refused, together with any calls
+/// that lacked a confirmed result.
+pub(super) struct NoOpRefusal {
+    reason: &'static str,
+    unconfirmed: Vec<String>,
+    overflow: usize,
+    running: bool,
+}
+
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct PaneParkedFailure<'a> {
@@ -31,8 +76,8 @@ impl WorkerCompletionHandler {
         if !self.worker_signalled_no_op(&execution.id) {
             return None;
         }
-        if let Some(reason) = self.refuse_no_op_declaration(execution) {
-            return Some(on_heap(|| self.nudge_refused_no_op(execution, reason)).await);
+        if let Some(refusal) = self.refuse_no_op_declaration(execution) {
+            return Some(on_heap(|| self.nudge_refused_no_op(execution, refusal)).await);
         }
         let attention = Self::revision_no_op_attention_input(bound_pr_url, contribution);
         Some(on_heap(|| self.finalize_no_op_completion_retaining(execution, Some(contribution), Some(attention))).await)
@@ -41,16 +86,27 @@ impl WorkerCompletionHandler {
     pub(super) async fn nudge_refused_no_op(
         &self,
         execution: &crate::work::WorkExecution,
-        reason: &str,
+        refusal: NoOpRefusal,
     ) -> StopOutcome {
         if self.stranded_nudge_recovery() {
-            let probe = refused_no_op_probe(reason);
+            let probe = append_unconfirmed_calls(
+                refused_no_op_probe(refusal.reason),
+                &refusal.unconfirmed,
+                refusal.overflow,
+                refusal.running,
+            );
             return on_heap(|| self.nudge_refused_declaration(execution, &probe, "no_op_declaration_refused")).await;
         }
+        let probe = append_unconfirmed_calls(
+            NO_OP_DECLARATION_REFUSED_PROBE.to_owned(),
+            &refusal.unconfirmed,
+            refusal.overflow,
+            refusal.running,
+        );
         on_heap(|| {
             self.nudge_or_park(
                 execution,
-                NO_OP_DECLARATION_REFUSED_PROBE,
+                &probe,
                 "no_op_declaration_refused",
                 None,
                 StopOutcome::AwaitingInput,
@@ -62,12 +118,13 @@ impl WorkerCompletionHandler {
     /// The one guard every `no-changes-needed` acceptance path runs before
     /// closing a run as a no-op — the Stop-boundary paths (`on_stop_inner`'s
     /// primary arm, [`Self::try_revision_no_op`], and the declaration seam).
-    /// Returns why the declaration is refused, in words for the worker, or
+    /// Returns why the declaration is refused (plus any unconfirmed calls), or
     /// `None` to accept it.
     ///
     /// Refuses when (a) an unobserved tool is staged
-    /// ([`crate::codex_unobserved_command::UnobservedCommandTracker::consume_unresolved`]:
-    /// read-and-clear for every driver),
+    /// ([`crate::codex_unobserved_command::UnobservedCommandTracker::take_unresolved`]:
+    /// read-and-clear for every driver, except that a still-running
+    /// Antigravity `run_command` keeps refusing while its kill switch is on),
     /// or (b) for a revision, an observed contribution contradicts the claim
     /// (or the lookup failed, so the claim is unverifiable). Uses local DB
     /// reads and writes plus in-memory state, with no network I/O. This is
@@ -76,8 +133,13 @@ impl WorkerCompletionHandler {
     /// A refusal **consumes the declaration**: the durable `run_done` stamp
     /// is cleared, so a later Stop boundary cannot re-accept the same claim
     /// without the worker declaring again.
-    pub(super) fn refuse_no_op_declaration(&self, execution: &crate::work::WorkExecution) -> Option<&'static str> {
-        let (reason, told) = if self.staged_unobserved_commands.consume_unresolved(&execution.id) {
+    pub(super) fn refuse_no_op_declaration(&self, execution: &crate::work::WorkExecution) -> Option<NoOpRefusal> {
+        let (unconfirmed, overflow) = self.staged_unobserved_commands.take_unresolved_with_overflow(
+            &execution.id,
+            self.feature_flags
+                .is_enabled(feature_flags::AGY_RUNNING_COMMANDS_PERSIST_NO_OP_BLOCK_FLAG),
+        );
+        let (reason, told) = if !unconfirmed.is_empty() || overflow > 0 {
             (
                 "this run has unconfirmed tool execution evidence",
                 "a command in this run has no confirmed result",
@@ -102,13 +164,18 @@ impl WorkerCompletionHandler {
                 _ => return None,
             }
         };
-        tracing::warn!(execution_id = %execution.id, kind = %execution.kind, reason,
+        tracing::warn!(execution_id = %execution.id, kind = %execution.kind, reason, ?unconfirmed, overflow,
             "no-op claim refused; consuming the declaration (the worker must declare again)");
         if let Err(err) = self.work_db.clear_no_changes_needed_declaration(&execution.id) {
             tracing::error!(execution_id = %execution.id, ?err,
                 "no-op claim refused, but clearing the declaration failed");
         }
-        Some(told)
+        Some(NoOpRefusal {
+            reason: told,
+            unconfirmed,
+            overflow,
+            running: self.staged_unobserved_commands.has_active(&execution.id),
+        })
     }
 
     /// Finalize a sanctioned no-op by ending the execution and releasing its
@@ -699,5 +766,25 @@ impl WorkerCompletionHandler {
                 "pr_review finalize: failed to file review-result give-up attention item",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_no_op_probe_lists_five_calls_and_counts_remainder_and_overflow() {
+        let calls: Vec<String> = (1..=7).map(|i| format!("call-{i}")).collect();
+        let probe = append_unconfirmed_calls(NO_OP_DECLARATION_REFUSED_PROBE.to_owned(), &calls, 0, false);
+        for i in 1..=5 {
+            assert!(probe.contains(&format!("\n- call-{i}")), "{probe}");
+        }
+        assert!(!probe.contains("\n- call-6"), "{probe}");
+        assert!(probe.ends_with("\n- and 2 more"), "{probe}");
+
+        let capped: Vec<String> = (1..=50).map(|i| format!("call-{i}")).collect();
+        let probe = append_unconfirmed_calls(NO_OP_DECLARATION_REFUSED_PROBE.to_owned(), &capped, 7, false);
+        assert!(probe.ends_with("\n- and 52 more"), "{probe}");
     }
 }

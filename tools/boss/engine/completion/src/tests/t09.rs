@@ -105,7 +105,10 @@ async fn no_op_declaration_requires_a_fresh_declaration_on_a_later_clean_turn_af
         probes.snapshot(),
         [(
             execution_id.clone(),
-            refused_no_op_probe("a command in this run has no confirmed result")
+            format!(
+                "{}\n\nCalls with no confirmed result:\n- bazel test //tools/boss/...",
+                refused_no_op_probe("a command in this run has no confirmed result"),
+            )
         )],
         "turn N must explain that the declaration was discarded",
     );

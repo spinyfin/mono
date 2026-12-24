@@ -814,8 +814,8 @@ impl WorkerCompletionHandler {
             && self.worker_signalled_no_op(execution_id)
         {
             on_heap(|| self.detect_and_file_unobserved_command_signal(&execution)).await;
-            if let Some(reason) = self.refuse_no_op_declaration(&execution) {
-                return on_heap(|| self.nudge_refused_no_op(&execution, reason)).await;
+            if let Some(refusal) = self.refuse_no_op_declaration(&execution) {
+                return on_heap(|| self.nudge_refused_no_op(&execution, refusal)).await;
             }
             let (contribution, attention) = self.declared_run_done_no_op_inputs(&execution);
             return on_heap(|| self.finalize_no_op_completion_retaining(&execution, contribution, attention)).await;
@@ -1944,16 +1944,18 @@ must not be asked to open one",
                     // claim and fall through to the normal produce-a-PR
                     // nudge rather than closing the task as done.
                     //
-                    // `consume_unresolved` (not `list`) is the
+                    // `take_unresolved` (not `list`) is the
                     // right read here. For Codex it answers "has a command gone
                     // unobserved since the last time this gate fired?" and
                     // clears that flag so a later clean turn gets a fair
                     // no-changes-needed evaluation — see
                     // `codex_unobserved_command::UnobservedCommandTracker`.
                     // Antigravity refused tools use the same read-and-clear
-                    // policy; its permanent audit trail stays visible.
-                    if let Some(reason) = self.refuse_no_op_declaration(&execution) {
-                        return on_heap(|| self.nudge_refused_no_op(&execution, reason)).await;
+                    // policy; its permanent audit trail stays visible. The
+                    // exception is a still-running `run_command`, which keeps
+                    // refusing until it exits.
+                    if let Some(refusal) = self.refuse_no_op_declaration(&execution) {
+                        return on_heap(|| self.nudge_refused_no_op(&execution, refusal)).await;
                     }
                     return on_heap(|| self.finalize_no_op_completion(&execution, None, None)).await;
                 }

@@ -484,6 +484,20 @@ pub(super) fn dispatch_codex_unobserved_command_on_notification(
     let WorkerEvent::Notification { message, .. } = &incoming.event else {
         return;
     };
+    if let Some(resolved) = message.strip_prefix(boss_engine_driver::agy::COMMAND_RESOLVED_MARKER) {
+        if let Some(run_id) = incoming.run_id.as_deref()
+            && server_state
+                .completion_handler
+                .resolve_unobserved_active_command(run_id, resolved.trim())
+        {
+            tracing::info!(
+                execution_id = run_id,
+                command = resolved.trim(),
+                "unobserved_command: active agy command completed; no-op block released",
+            );
+        }
+        return;
+    }
     let Some(command) = message.strip_prefix(boss_engine_driver::codex::UNOBSERVED_COMMAND_MARKER) else {
         return;
     };

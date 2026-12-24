@@ -736,8 +736,9 @@ fn decode_incoming_event(
     let Some(event) = events.pop() else {
         return Ok(None);
     };
-    // Currently the only multi-event hook batch is internal Notifications
-    // followed by its qualifying Stop. Refuse other shapes rather than
+    // Multi-event hook batches are internal Notifications followed by the hook's
+    // own event: unobserved calls before a Stop, or a resolved command before a
+    // PostToolUse or PostToolUseFailure. Refuse other shapes rather than
     // silently assigning the final event's boundary to earlier events.
     if events
         .iter()

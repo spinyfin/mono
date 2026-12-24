@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use boss_protocol::{PROPOSAL_CAP_PER_KIND_PER_EXECUTION, ReviewBatchPhase};
 
 mod agy_review_loop;
+mod agy_tool_outcomes;
 mod effort_escalation;
 mod major_deferred_scope;
 mod pr_created_seam;

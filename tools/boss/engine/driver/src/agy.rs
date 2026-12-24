@@ -63,7 +63,9 @@ pub use environment::{
     AGY_BIN_ENV, AGY_VERSION_TIMEOUT, AgyNotInstalled, DISABLE_AUTO_UPDATE_ENV, DISABLE_AUTO_UPDATE_VALUE,
     MIN_QUALIFIED_AGY_VERSION, parse_agy_version, run_agy_bounded, version_at_least,
 };
-pub use pending_tools::REFUSED_TOOL_PREFIX;
+pub use pending_tools::{
+    COMMAND_RESOLVED_MARKER, REFUSED_TOOL_PREFIX, RUNNING_COMMAND_TAG, unobserved_call_cannot_change_files,
+};
 pub use progress::canonical_tool_call;
 /// Isolated provisioning fixtures shared with runner integration tests.
 #[doc(hidden)]
