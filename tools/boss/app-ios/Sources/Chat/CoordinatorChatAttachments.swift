@@ -75,18 +75,13 @@ enum ChatAttachmentPreparer {
         for part in message.dropFirst(prefix.count).components(separatedBy: "; ") {
             let fields = part.split(separator: ":", maxSplits: 1)
             guard fields.count == 2, let index = Int(fields[0]) else { continue }
-            let reason = fields[1]
             reasons[index] =
-                if reason.hasPrefix("TooManyAttachments") {
-                    "Only 8 images per message"
-                } else if reason.hasPrefix("TotalTooLarge") {
-                    "Images exceed 15 MB together"
-                } else if reason.hasPrefix("TooLarge") {
-                    "Larger than 3.75 MB"
-                } else if reason.hasPrefix("InvalidDimensions") {
-                    "Larger than 8000 px"
-                } else {
-                    "Unsupported image"
+                switch String(fields[1]) {
+                case "too_many_attachments": "Only 8 images per message"
+                case "total_too_large": "Images exceed 15 MB together"
+                case "too_large": "Larger than 3.75 MB"
+                case "invalid_dimensions": "Larger than 8000 px"
+                default: "Unsupported image"
                 }
         }
         return reasons.isEmpty ? nil : reasons

@@ -208,7 +208,7 @@ final class CoordinatorChatViewModelTests: XCTestCase {
 
     func testAnOversizeRefusalReturnsTheMessageAndMarksItsChip() async {
         transport.script.withLock {
-            $0.uploadError = RPCError(code: .invalidArgument, message: "image attachments rejected: 0:TooLarge")
+            $0.uploadError = RPCError(code: .invalidArgument, message: "image attachments rejected: 0:too_large")
         }
         let chat = model()
         chat.draft = "look"
@@ -293,7 +293,7 @@ final class CoordinatorChatViewModelTests: XCTestCase {
     func testARefusalAfterSwitchingReturnsToTheCoordinatorItWasSentTo() async {
         let release = holdUploads()
         transport.script.withLock {
-            $0.uploadError = RPCError(code: .invalidArgument, message: "image attachments rejected: 0:TooLarge")
+            $0.uploadError = RPCError(code: .invalidArgument, message: "image attachments rejected: 0:too_large")
         }
         let chat = model()
         chat.draft = "for mobile"

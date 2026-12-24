@@ -86,6 +86,32 @@ final class CoordinatorChatTimelineTests: XCTestCase {
         XCTAssertEqual(rows.map(\.content), [.unsupported, .unsupported])
     }
 
+    func testEngineStatusNamesAreRecognised() {
+        let expected: [String: ChatActivityStatus] = [
+            "pending": .pending, "in_progress": .running, "running": .running, "completed": .completed,
+            "failed": .failed, "stopped": .stopped, "unknown": .unknown,
+        ]
+        for (wire, status) in expected {
+            XCTAssertEqual(ChatActivityStatus(wire), status, wire)
+        }
+    }
+
+    func testEngineNoticeKindsSetTheHeadingAndWarningStyle() {
+        let expected: [(wire: String, heading: String, isProblem: Bool)] = [
+            ("session_started", "Session started", false),
+            ("compaction", "Context compacted", false),
+            ("error", "Error", true),
+            ("login_required", "Sign-in needed on the Mac", true),
+            ("info", "Notice", false),
+            ("unknown", "Notice", false),
+        ]
+        for (wire, heading, isProblem) in expected {
+            let kind = ChatNoticeKind(wire)
+            XCTAssertEqual(kind.heading, heading, wire)
+            XCTAssertEqual(kind.isProblem, isProblem, wire)
+        }
+    }
+
     func testOnlyUneventfulTurnEndsAreSilent() {
         var boundary = Boss_Client_V1_TurnBoundary()
         boundary.stopReason = "end_turn"
@@ -142,8 +168,12 @@ final class CoordinatorChatTimelineTests: XCTestCase {
     func testEngineRejectionsAreReadByImageIndex() {
         XCTAssertEqual(
             ChatAttachmentPreparer.rejections(
-                in: "image attachments rejected: 0:TooLarge { bytes: 9 }; 2:InvalidDimensions"),
-            [0: "Larger than 3.75 MB", 2: "Larger than 8000 px"])
+                in: "image attachments rejected: 0:too_large; 1:total_too_large; 2:invalid_dimensions; "
+                    + "8:too_many_attachments; 9:unsupported_format"),
+            [
+                0: "Larger than 3.75 MB", 1: "Images exceed 15 MB together", 2: "Larger than 8000 px",
+                8: "Only 8 images per message", 9: "Unsupported image",
+            ])
         XCTAssertNil(ChatAttachmentPreparer.rejections(in: "message text is too long"))
     }
 

@@ -44,14 +44,14 @@ struct ChatToolRow: Identifiable, Equatable {
 enum ChatActivityStatus: Equatable {
     case pending, running, completed, failed, stopped, unknown
 
-    /// The engine sends its own status names.
+    /// Reads the tool and subagent status names the engine sends.
     init(_ raw: String) {
         switch raw {
-        case "Pending": self = .pending
-        case "InProgress", "Running": self = .running
-        case "Completed": self = .completed
-        case "Failed": self = .failed
-        case "Stopped": self = .stopped
+        case "pending": self = .pending
+        case "in_progress", "running": self = .running
+        case "completed": self = .completed
+        case "failed": self = .failed
+        case "stopped": self = .stopped
         default: self = .unknown
         }
     }
@@ -65,6 +65,36 @@ enum ChatActivityStatus: Equatable {
         case .stopped: "Stopped"
         case .unknown: "Unknown"
         }
+    }
+}
+
+/// What a notice row is about, carried in the activity's `title`.
+enum ChatNoticeKind: Equatable {
+    case sessionStarted, compaction, error, loginRequired, other
+
+    /// Reads the notice kind names the engine sends.
+    init(_ raw: String) {
+        switch raw {
+        case "session_started": self = .sessionStarted
+        case "compaction": self = .compaction
+        case "error": self = .error
+        case "login_required": self = .loginRequired
+        default: self = .other
+        }
+    }
+
+    var heading: String {
+        switch self {
+        case .sessionStarted: "Session started"
+        case .compaction: "Context compacted"
+        case .error: "Error"
+        case .loginRequired: "Sign-in needed on the Mac"
+        case .other: "Notice"
+        }
+    }
+
+    var isProblem: Bool {
+        self == .error || self == .loginRequired
     }
 }
 
