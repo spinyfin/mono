@@ -420,6 +420,7 @@ finally:
         try:
             line = proc.stdout.readline()
             proc.stdin.close()
+            proc.stdin = None
             stdout_rest, stderr = proc.communicate(timeout=10)
         except BaseException:
             proc.kill()
